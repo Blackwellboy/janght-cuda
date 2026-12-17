@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CMD="${1:-help}"
+shift || true
+
+usage() {
+  cat <<'EOF'
+ergospark — 4x NVIDIA DGX Spark Cluster CLI for Ergo-UNCENSORED-JANGHT3.0
+
+Usage:
+  ./ergospark discover [--nodes ip0,ip1,ip2,ip3] [--out fleet.conf]
+      Auto-detect 4 DGX Sparks, inspect dual-200GbE ConnectX-7 RoCEv2 ports,
+      verify pairwise 1-hop links, solve the 4-node ring, and write fleet.conf.
+
+  ./ergospark pack --model <path-to-Ergo-UNCENSORED-JANGHT3.0>
+      Pack Hugging Face safetensors + dspark/ into per-rank .e3w shards
+      in parallel across all 4 Sparks (one-time setup).
+
+  ./ergospark start --model <path-to-Ergo-UNCENSORED-JANGHT3.0> [--port 8000] [--kv-pages 16384] [--api-key <key>] [--model-name <id>] [--max-conc 4]
+      Boot all 4 ergo_rank daemons + ergofront (OpenAI Chat, Responses & Anthropic Messages) and wait until ready.
+
+  ./ergospark restart --model <path-to-Ergo-UNCENSORED-JANGHT3.0> [same flags as start]
+      Cleanly stop and restart all 4 ergo_rank daemons + ergofront.
+
+  ./ergospark stop
+      Cleanly stop ergofront and all 4 ergo_rank daemons.
+
+  ./ergospark status
+      Show per-Spark daemon status, MemAvailable, GPU clocks, .e3w shards, and API health.
+
+  ./ergospark logs [0|1|2|3|front]
+      Show recent daemon logs from rank 0..3 or ergofront (default: rank 0).
+EOF
+}
+
+case "$CMD" in
+  discover|doctor)
+    exec bash "$ROOT_DIR/scripts/discover_sparks.sh" "$@"
+    ;;
+  pack)
+    exec bash "$ROOT_DIR/scripts/pack_weights.sh" "$@"
+    ;;
+  start|up)
+    if [[ $# -gt 0 ]]; then
+      printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
+    fi
+    exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
+    ;;
+  restart|reload)
+    bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
+    if [[ $# -gt 0 ]]; then
+      printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
+      exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
+    elif [[ -f "$ROOT_DIR/.last_start_args" ]]; then
+      eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
+      exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
+    else
+      exec bash "$ROOT_DIR/scripts/start_cluster.sh"
+    fi
+    ;;
+  stop|down)
+    exec bash "$ROOT_DIR/scripts/stop_cluster.sh" "$@"
+    ;;
+  status|ps)
+    exec bash "$ROOT_DIR/scripts/status_cluster.sh" "$@"
+    ;;
+  logs|log)
+    FLEET_CONF="${FLEET_CONF:-$ROOT_DIR/fleet.conf}"
+    [[ -f "$FLEET_CONF" ]] || { echo "Missing $FLEET_CONF" >&2; exit 1; }
+    while IFS= read -r _l || [[ -n "$_l" ]]; do
+      _l="${_l%%#*}"; _l="${_l%$'\r'}"
+      [[ "$_l" =~ ^[[:space:]]*([A-Z0-9_]+)=([^[:space:]]+)[[:space:]]*$ ]] && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
+    done < "$FLEET_CONF"
+    TARGET="${1:-0}"
+    if [[ "$TARGET" == "front" || "$TARGET" == "http" ]]; then
+      exec ssh -o StrictHostKeyChecking=no "$RANK0_SSH" "tail -n 60 $LOG_DIR/ergofront.log"
+    else
+      ssh_var="RANK${TARGET}_SSH"
+      exec ssh -o StrictHostKeyChecking=no "${!ssh_var}" "tail -n 60 $LOG_DIR/rank${TARGET}.log"
+    fi
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "Unknown command: $CMD" >&2
+    usage
+    exit 1
+    ;;
+esac

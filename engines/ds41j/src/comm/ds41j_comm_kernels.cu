@@ -1,0 +1,190 @@
+#define DS41J_WITH_CUDA 1
+#include "ds41j_comm.h"
+#include "ds41j_config.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+
+namespace ds41j::comm {
+namespace {
+
+// Exact rank-ordered BF16 AllReduce: rank0 + rank1 in FP32 -> 0-ULP rank-identical!
+__global__ void __launch_bounds__(256, 4) k_reduce_bf16_pair_ordered(
+    __nv_bfloat16* __restrict__ d_buf,
+    const __nv_bfloat16* __restrict__ h_peer,
+    size_t count,
+    int rank
+) {
+    const size_t idx = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4ULL;
+    if (idx >= count) return;
+    if (idx + 4ULL <= count) {
+        uint2 a = *reinterpret_cast<const uint2*>(d_buf + idx);
+        uint2 b = *reinterpret_cast<const uint2*>(h_peer + idx);
+        // Ensure exact rank0 + rank1 order on BOTH ranks!
+        const uint2 r0 = (rank == 0) ? a : b;
+        const uint2 r1 = (rank == 0) ? b : a;
+        auto add2 = [](uint32_t u0, uint32_t u1) -> uint32_t {
+            float f0a = __uint_as_float(u0 << 16);
+            float f0b = __uint_as_float(u0 & 0xffff0000u);
+            float f1a = __uint_as_float(u1 << 16);
+            float f1b = __uint_as_float(u1 & 0xffff0000u);
+            __nv_bfloat162 out = __floats2bfloat162_rn(f0a + f1a, f0b + f1b);
+            return *reinterpret_cast<const uint32_t*>(&out);
+        };
+        uint2 res = make_uint2(add2(r0.x, r1.x), add2(r0.y, r1.y));
+        *reinterpret_cast<uint2*>(d_buf + idx) = res;
+    } else {
+        for (size_t i = idx; i < count; ++i) {
+            float a = __bfloat162float(d_buf[i]);
+            float b = __bfloat162float(h_peer[i]);
+            d_buf[i] = __float2bfloat16((rank == 0) ? (a + b) : (b + a));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_reduce_f32_pair_ordered(
+    float* __restrict__ d_buf,
+    const float* __restrict__ h_peer,
+    size_t count,
+    int rank
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float a = d_buf[idx];
+    float b = h_peer[idx];
+    d_buf[idx] = (rank == 0) ? (a + b) : (b + a);
+}
+
+__global__ void __launch_bounds__(256, 4) k_reduce_f32_to_bf16_ordered(
+    const float* __restrict__ d_in,
+    const float* __restrict__ h_peer,
+    __nv_bfloat16* __restrict__ d_out,
+    size_t count,
+    int rank
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float a = d_in[idx];
+    float b = h_peer[idx];
+    d_out[idx] = __float2bfloat16((rank == 0) ? (a + b) : (b + a));
+}
+
+} // namespace
+
+void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream) {
+    if (world_size_ <= 1 || count == 0) return;
+    const size_t max_elems = buf_bytes_ / sizeof(__nv_bfloat16);
+    for (size_t off = 0; off < count; off += max_elems) {
+        const size_t cur = std::min(max_elems, count - off);
+        const size_t nbytes = cur * sizeof(__nv_bfloat16);
+        const int slot = next_slot_;
+        next_slot_ ^= 1;
+
+        CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_buf + off, nbytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(slot, nbytes)) {
+            die("DirectComm::allreduce_bf16_inplace RDMA exchange failed");
+        }
+        const int grid = static_cast<int>(((cur + 3ULL) / 4ULL + 255ULL) / 256ULL);
+        k_reduce_bf16_pair_ordered<<<grid, 256, 0, stream>>>(
+            d_buf + off, static_cast<const __nv_bfloat16*>(h_recv_[slot]), cur, rank_);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += nbytes;
+    }
+}
+
+void DirectComm::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream) {
+    if (world_size_ <= 1 || count == 0) return;
+    const size_t max_elems = buf_bytes_ / sizeof(float);
+    for (size_t off = 0; off < count; off += max_elems) {
+        const size_t cur = std::min(max_elems, count - off);
+        const size_t nbytes = cur * sizeof(float);
+        const int slot = next_slot_;
+        next_slot_ ^= 1;
+
+        CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_buf + off, nbytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(slot, nbytes)) {
+            die("DirectComm::allreduce_f32_inplace RDMA exchange failed");
+        }
+        const int grid = static_cast<int>((cur + 255ULL) / 256ULL);
+        k_reduce_f32_pair_ordered<<<grid, 256, 0, stream>>>(
+            d_buf + off, static_cast<const float*>(h_recv_[slot]), cur, rank_);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += nbytes;
+    }
+}
+
+void DirectComm::allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, size_t count, cudaStream_t stream) {
+    if (world_size_ <= 1 || count == 0) {
+        // Simple F32 -> BF16 cast on TP=1
+        const int grid = static_cast<int>((count + 255ULL) / 256ULL);
+        k_reduce_f32_to_bf16_ordered<<<grid, 256, 0, stream>>>(d_in, d_in, d_out, 0, 0);
+        return;
+    }
+    const size_t max_elems = buf_bytes_ / sizeof(float);
+    for (size_t off = 0; off < count; off += max_elems) {
+        const size_t cur = std::min(max_elems, count - off);
+        const size_t nbytes = cur * sizeof(float);
+        const int slot = next_slot_;
+        next_slot_ ^= 1;
+
+        CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in + off, nbytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(slot, nbytes)) {
+            die("DirectComm::allreduce_f32_to_bf16 RDMA exchange failed");
+        }
+        const int grid = static_cast<int>((cur + 255ULL) / 256ULL);
+        k_reduce_f32_to_bf16_ordered<<<grid, 256, 0, stream>>>(
+            d_in + off, static_cast<const float*>(h_recv_[slot]), d_out + off, cur, rank_);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += nbytes;
+    }
+}
+
+void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream) {
+    if (count_per_rank == 0) return;
+    const size_t nbytes = count_per_rank * sizeof(__nv_bfloat16);
+    if (world_size_ <= 1) {
+        if (d_in != d_out) CUDA_CHECK(cudaMemcpyAsync(d_out, d_in, nbytes, cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    const int slot = next_slot_;
+    next_slot_ ^= 1;
+    CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in, nbytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(rank_) * count_per_rank, d_in, nbytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!rdma_exchange_pinned(slot, nbytes)) {
+        die("DirectComm::allgather_bf16 RDMA exchange failed");
+    }
+    const int peer = rank_ ^ 1;
+    CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(peer) * count_per_rank, h_recv_[slot], nbytes,
+                               cudaMemcpyHostToDevice, stream));
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += nbytes;
+}
+
+void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream) {
+    if (world_size_ <= 1 || count == 0) return;
+    const size_t max_elems = buf_bytes_ / sizeof(__nv_bfloat16);
+    for (size_t off = 0; off < count; off += max_elems) {
+        const size_t cur = std::min(max_elems, count - off);
+        const size_t nbytes = cur * sizeof(__nv_bfloat16);
+        const int slot = next_slot_;
+        next_slot_ ^= 1;
+        if (rank_ == 0) {
+            CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_buf + off, nbytes, cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(slot, nbytes)) {
+            die("DirectComm::bcast_bf16_from_r0 RDMA exchange failed");
+        }
+        if (rank_ == 1) {
+            CUDA_CHECK(cudaMemcpyAsync(d_buf + off, h_recv_[slot], nbytes, cudaMemcpyHostToDevice, stream));
+        }
+    }
+}
+
+} // namespace ds41j::comm

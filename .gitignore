@@ -1,0 +1,11 @@
+build/
+target/
+*.o
+*.a
+*.ds41j
+*.safetensors
+.DS_Store
+__pycache__/
+*.pyc
+*.log
+/tmp/

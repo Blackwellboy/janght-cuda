@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+FLEET_CONF="${FLEET_CONF:-$ROOT_DIR/fleet.conf}"
+
+if [[ ! -f "$FLEET_CONF" ]]; then
+  echo "Missing $FLEET_CONF" >&2
+  exit 1
+fi
+
+source "$FLEET_CONF"
+
+for r in 0 1 2 3; do
+  ssh_var="RANK${r}_SSH"
+  host="${!ssh_var}"
+  ssh -n -o StrictHostKeyChecking=no "$host" "killall -q -w k3front k3gb10_rank || true"
+done
+echo "Stopped k3gb10 cluster."
