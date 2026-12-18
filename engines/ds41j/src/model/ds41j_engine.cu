@@ -3440,16 +3440,12 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
         sl.prefill_done += chunk;
 
-        // Capture exact 0-ULP checkpoint at explicit/auto `cache_breakpoint`, penultimate chunk,
-        // periodic 8192-token boundaries, near-end chunk, or end-of-prefill!
+        // Capture exact 0-ULP checkpoint ONLY when all 40 layers' SWA rings are 100% populated
+        // (i.e. `is_bp_chunk` where `target_end == cache_breakpoint`, or `is_final_chunk` where `target_end == prompt_len`).
+        // Never capture mid-pyramid chunks where causal decoder layers 20..39 were intentionally skipped!
         if (!is_final_chunk) {
-            const int done_pos = start_pos + chunk;
-            const bool is_penultimate = (done_pos + max_prefill_chunk_ >= sl.prompt_len);
-            const bool is_periodic_8k = ((done_pos & 8191) == 0);
-            if (!sl.bypass_cache && cfg_.reuse_exact &&
-                (is_bp_chunk || is_penultimate || is_periodic_8k ||
-                 done_pos >= sl.prompt_len - (kSwaWindow + 1))) {
-                maybe_capture_checkpoint(pf_slot, /*force=*/is_bp_chunk);
+            if (!sl.bypass_cache && cfg_.reuse_exact && is_bp_chunk) {
+                maybe_capture_checkpoint(pf_slot, /*force=*/true);
             }
         } else {
             // Prefill complete! Seed DSpark SWA window ONLY when speculative decoding is enabled!

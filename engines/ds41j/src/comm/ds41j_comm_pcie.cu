@@ -686,20 +686,22 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
     const size_t tail_bytes = nbytes & 15ULL;
     const size_t lo = (total_u4 * static_cast<size_t>(b)) / kMaxP2pCtas;
     const size_t hi = (total_u4 * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
+    const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
+    const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
 
+    const bool in_aligned16  = ((reinterpret_cast<uintptr_t>(d_in_v) & 15ULL) == 0);
+    const bool out_aligned16 = ((reinterpret_cast<uintptr_t>(d_out_v) & 15ULL) == 0) && ((nbytes & 15ULL) == 0);
     const uint4* in_u4 = static_cast<const uint4*>(d_in_v);
+    const uint8_t* in_b = static_cast<const uint8_t*>(d_in_v);
     uint8_t* out_b = static_cast<uint8_t*>(d_out_v);
 
     // Copy own slice into d_out_all[r * nbytes] (skip when in-place!)
-    if (out_b + static_cast<size_t>(r) * nbytes != static_cast<const uint8_t*>(d_in_v)) {
-        uint4* own_dst = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(r) * nbytes);
-        if ((nbytes & 15ULL) == 0) {
+    if (out_b + static_cast<size_t>(r) * nbytes != in_b) {
+        if (in_aligned16 && out_aligned16) {
+            uint4* own_dst = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(r) * nbytes);
             for (size_t i = lo + tid; i < hi; i += blockDim.x) own_dst[i] = in_u4[i];
         } else {
-            const uint8_t* in_b = static_cast<const uint8_t*>(d_in_v);
             uint8_t* dst_b = out_b + static_cast<size_t>(r) * nbytes;
-            const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
-            const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
             for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_b[i] = in_b[i];
         }
     }
@@ -709,14 +711,19 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
 #pragma unroll
         for (int stage = 1; stage < 4; ++stage) {
             const int dst = (r + stage) & 3;
-            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
-            for (size_t i = lo + tid; i < hi; i += blockDim.x) {
-                st_global_wt_u4(dst_u4 + i, in_u4[i]);
-            }
-            if (b == 0 && tid == 0 && tail_bytes > 0) {
-                const uint8_t* s_tail = static_cast<const uint8_t*>(d_in_v) + (total_u4 << 4);
-                uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
-                for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+            if (in_aligned16) {
+                uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
+                for (size_t i = lo + tid; i < hi; i += blockDim.x) {
+                    st_global_wt_u4(dst_u4 + i, in_u4[i]);
+                }
+                if (b == 0 && tid == 0 && tail_bytes > 0) {
+                    const uint8_t* s_tail = in_b + (total_u4 << 4);
+                    uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
+                    for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+                }
+            } else {
+                uint8_t* dst_b = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]);
+                for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_b[i] = in_b[i];
             }
         }
         __syncthreads();
@@ -731,15 +738,13 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
 #pragma unroll
         for (int stage = 1; stage < 4; ++stage) {
             const int src = (r - stage + 4) & 3;
-            if ((nbytes & 15ULL) == 0) {
+            if (out_aligned16) {
                 const uint4* src_u4 = static_cast<const uint4*>(a.my_recv_src[slot][src]);
                 uint4* dst_out = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(src) * nbytes);
                 for (size_t i = lo + tid; i < hi; i += blockDim.x) dst_out[i] = ld_global_cv_u4(src_u4 + i);
             } else {
                 const uint8_t* src_b = static_cast<const uint8_t*>(a.my_recv_src[slot][src]);
                 uint8_t* dst_out = out_b + static_cast<size_t>(src) * nbytes;
-                const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
-                const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
                 for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_out[i] = src_b[i];
             }
         }
@@ -750,14 +755,19 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
             const int dst = (r + stage) & (W - 1);
             const int src = (r - stage + W) & (W - 1);
 
-            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
-            for (size_t i = lo + tid; i < hi; i += blockDim.x) {
-                st_global_wt_u4(dst_u4 + i, in_u4[i]);
-            }
-            if (b == 0 && tid == 0 && tail_bytes > 0) {
-                const uint8_t* s_tail = static_cast<const uint8_t*>(d_in_v) + (total_u4 << 4);
-                uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
-                for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+            if (in_aligned16) {
+                uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
+                for (size_t i = lo + tid; i < hi; i += blockDim.x) {
+                    st_global_wt_u4(dst_u4 + i, in_u4[i]);
+                }
+                if (b == 0 && tid == 0 && tail_bytes > 0) {
+                    const uint8_t* s_tail = in_b + (total_u4 << 4);
+                    uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
+                    for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+                }
+            } else {
+                uint8_t* dst_b = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]);
+                for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_b[i] = in_b[i];
             }
             __syncthreads();
             if (tid == 0) {
@@ -768,15 +778,13 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
             __syncthreads();
 
             // Copy received slice from src into d_out_all[src * nbytes]
-            if ((nbytes & 15ULL) == 0) {
+            if (out_aligned16) {
                 const uint4* src_u4 = static_cast<const uint4*>(a.my_recv_src[slot][src]);
                 uint4* dst_out = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(src) * nbytes);
                 for (size_t i = lo + tid; i < hi; i += blockDim.x) dst_out[i] = ld_global_cv_u4(src_u4 + i);
             } else {
                 const uint8_t* src_b = static_cast<const uint8_t*>(a.my_recv_src[slot][src]);
                 uint8_t* dst_out = out_b + static_cast<size_t>(src) * nbytes;
-                const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
-                const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
                 for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_out[i] = src_b[i];
             }
         }
