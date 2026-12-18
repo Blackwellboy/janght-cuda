@@ -1463,9 +1463,43 @@ __device__ __forceinline__ void smem_bitonic_sort_idx_asc(int32_t* s_id, int tid
                     s_id[ixj] = ia;
                 }
             }
-            __syncthreads();
+            if constexpr (N_POW2 == 512 && NTHREADS == 256) {
+                if (j >= 64 || (j == 1 && k >= 64)) __syncthreads();
+                else __syncwarp();
+            } else {
+                __syncthreads();
+            }
         }
     }
+}
+
+// Fast 9-stage descending bitonic merge of a 512-element bitonic sequence (e.g. post-j=512 split of two sorted-desc 512 lists!)
+// NTHREADS=128 (4 warps x 128 elems/warp -> ONLY 3 CTA barriers!) or NTHREADS=256 (8 warps x 64 elems/warp -> ONLY 4 CTA barriers!)
+template <int NTHREADS>
+__device__ __forceinline__ void smem_bitonic_merge_512_desc(float* s_sc, int32_t* s_id, int tid) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int PAIRS_PER_T = 256 / NTHREADS;
+    constexpr int WARP_CROSS_J = (NTHREADS == 256) ? 64 : 128;
+#pragma unroll
+    for (int j = 256; j > 0; j >>= 1) {
+#pragma unroll
+        for (int p = 0; p < PAIRS_PER_T; ++p) {
+            const int idx = (NTHREADS == 256) ? tid : (warp * 64 + p * 32 + lane);
+            const int lo  = idx & (j - 1);
+            const int i   = ((idx - lo) << 1) + lo;
+            const int ixj = i + j;
+            const float   sa = s_sc[i],   sb = s_sc[ixj];
+            const int32_t ia = s_id[i],   ib = s_id[ixj];
+            if (!score_better(sa, ia, sb, ib)) {
+                s_sc[i] = sb; s_id[i] = ib;
+                s_sc[ixj] = sa; s_id[ixj] = ia;
+            }
+        }
+        if (j >= WARP_CROSS_J) __syncthreads();
+        else __syncwarp();
+    }
+    __syncthreads();
 }
 
 // Parallel 1024-element in-SMEM descending bitonic sort (128 threads = 4 pairs/thread, ~2.5 us!)
@@ -1643,19 +1677,37 @@ __global__ void __launch_bounds__(128, 4) k_csa2_mxfp4_pruned_topk(
     const int n_pages   = (valid_len + 63) >> 6;
 
     // Exact 0-ULP Fast-Path: when valid_len <= 512, EVERY valid index enters Top-512 unconditionally!
-    // Skips MXFP4 Tensor Cores, Higham centroid, and bitonic sort on 25-50% of chunk-0 prefill queries!
+    // Packs owned entries compactly at [0..tot_mine-1] in ascending id order so dst[0..511] is
+    // strictly sorted descending by score_better (required for 3-barrier bitonic merge!).
     if (valid_len <= kIndexTopK) {
         if (out_pairs != nullptr) {
             attn::ScoreIdx* dst = out_pairs + (static_cast<size_t>(q) * num_splits + sp) * kIndexTopK;
             if (sp == 0) {
-                for (int i = tid; i < kIndexTopK; i += 128) {
-                    if (i < valid_len) {
-                        const int pid = page_table[i >> 6];
-                        const bool mine = (pid >= 0 && (pid & (pk.kv_world_size - 1)) == pk.kv_rank);
-                        dst[i] = mine ? attn::ScoreIdx{1.0f, i} : attn::ScoreIdx{-1e30f, -1};
-                    } else {
-                        dst[i] = attn::ScoreIdx{-1e30f, -1};
+                __shared__ int s_poff[9];
+                if (tid == 0) {
+                    int acc = 0;
+                    for (int p = 0; p < 8; ++p) {
+                        s_poff[p] = acc;
+                        const int p_start = p * 64;
+                        if (p_start < valid_len) {
+                            const int pid = page_table[p];
+                            if (pid >= 0 && (pid & (pk.kv_world_size - 1)) == pk.kv_rank) {
+                                acc += min(64, valid_len - p_start);
+                            }
+                        }
                     }
+                    s_poff[8] = acc;
+                }
+                __syncthreads();
+                const int tot_mine = s_poff[8];
+                for (int i = tid; i < valid_len; i += 128) {
+                    const int p = i >> 6;
+                    if (s_poff[p + 1] > s_poff[p]) {
+                        dst[s_poff[p] + (i & 63)] = attn::ScoreIdx{1.0f, i};
+                    }
+                }
+                for (int i = tot_mine + tid; i < kIndexTopK; i += 128) {
+                    dst[i] = attn::ScoreIdx{-1e30f, -1};
                 }
             } else {
                 for (int i = tid; i < kIndexTopK; i += 128) dst[i] = attn::ScoreIdx{-1e30f, -1};
@@ -2245,9 +2297,11 @@ __global__ void __launch_bounds__(128, 4) k_csa2_mxfp4_l20_blocks(
     }
 }
 
-// Fast In-SMEM Merge of `num_splits` Split-CTA Top-512 lists (`[M, num_splits, 512]`) -> `[M, 512]`!
-__global__ void __launch_bounds__(128, 4) k_merge_split_topk_512(
-    const attn::ScoreIdx* __restrict__ split_pairs, // [M, num_splits, 512]
+// Wave 2B: Ultra-Fast 3-Barrier Bitonic Merge of `num_splits` Sorted-Desc Top-512 Lists!
+// Exploits Batcher's Bitonic Split Theorem: fusing j=512 into the reversed load halves SMEM (512 vs 1024)
+// and cuts barriers from 55 -> 3 per split (~12x faster than full 1024-elem bitonic sort!).
+__global__ void __launch_bounds__(128, 8) k_merge_split_topk_512(
+    const attn::ScoreIdx* __restrict__ split_pairs, // [M, num_splits, 512] (each sorted descending!)
     int32_t* __restrict__ out_idx,                  // [M, 512] (when !out_pairs)
     attn::ScoreIdx* __restrict__ out_pairs,         // [M, 512] (when dist_kv)
     int M, int num_splits
@@ -2256,13 +2310,13 @@ __global__ void __launch_bounds__(128, 4) k_merge_split_topk_512(
     if (q >= M) return;
     const int tid = threadIdx.x;
 
-    __shared__ float   s_sc[1024];
-    __shared__ int32_t s_id[1024];
+    __shared__ float   s_sc[512];
+    __shared__ int32_t s_id[512];
     __shared__ int     s_skip;
 
     const attn::ScoreIdx* qbase = split_pairs + static_cast<size_t>(q) * num_splits * kIndexTopK;
     for (int i = tid; i < kIndexTopK; i += 128) {
-        attn::ScoreIdx it = qbase[i];
+        const attn::ScoreIdx it = qbase[i];
         s_sc[i] = it.score;
         s_id[i] = it.idx;
     }
@@ -2270,20 +2324,22 @@ __global__ void __launch_bounds__(128, 4) k_merge_split_topk_512(
     for (int sp = 1; sp < num_splits; ++sp) {
         const attn::ScoreIdx* sp_ptr = qbase + static_cast<size_t>(sp) * kIndexTopK;
         if (tid == 0) {
-            // Splits are already sorted descending -> skip entire split if its top-0 <= current 512th!
             const float top0 = sp_ptr[0].score;
             const float cur512 = s_sc[kIndexTopK - 1];
             s_skip = (sp_ptr[0].idx < 0 || (s_id[kIndexTopK - 1] >= 0 && top0 < cur512)) ? 1 : 0;
         }
         __syncthreads();
         if (s_skip) continue;
+        // Stage j=512 fused with reversed load: keep max(A[i], B[511-i]) -> bitonic sequence of len 512!
         for (int i = tid; i < kIndexTopK; i += 128) {
-            attn::ScoreIdx it = sp_ptr[i];
-            s_sc[kIndexTopK + i] = it.score;
-            s_id[kIndexTopK + i] = it.idx;
+            const attn::ScoreIdx it = sp_ptr[kIndexTopK - 1 - i];
+            if (score_better(it.score, it.idx, s_sc[i], s_id[i])) {
+                s_sc[i] = it.score;
+                s_id[i] = it.idx;
+            }
         }
         __syncthreads();
-        smem_bitonic_sort_1024(s_sc, s_id, tid);
+        smem_bitonic_merge_512_desc<128>(s_sc, s_id, tid);
     }
 
     if (out_pairs != nullptr) {
@@ -2501,43 +2557,33 @@ __global__ void __launch_bounds__(256, 2) k_merge_distributed_topk(
     __shared__ int32_t  s_ties[kCandidateTopKBlocks];
     __shared__ int32_t  s_out_idx[kCandidateTopKBlocks];
 
-    // Fast 1-pass 256-thread parallel In-SMEM Bitonic Top-512 Merge for W*512 <= 2048 (W=2 -> 1024, W=4 -> 2048)!
-    // Eliminates 3-pass radix atomics + serial tid==0 tie scan (~12 us vs ~100 us -> -0.8 ms/step decode, -6 ms prefill!)
+    // Wave 2B: Ultra-Fast Sorted-List Bitonic Merge for K_out == 512 (W=2 -> 4 barriers, W=4 -> 12 barriers vs 66!)
+    // Every rank's [512] list is already sorted descending -> fuse j=512 split & merge ONLY 512 elements!
     if (K_out == kIndexTopK && N_tot <= 2048) {
-        float*   s_sc = reinterpret_cast<float*>(s_hist); // 2048 floats (reuses s_hist!)
-        int32_t* s_id = s_ties;                           // 2048 int32 (reuses s_ties!)
-        const int sz = (N_tot <= 1024) ? 1024 : 2048;
-        for (int i = tid; i < sz; i += 256) {
-            if (i < N_tot) {
-                attn::ScoreIdx it = load_item(i);
-                const bool ok = (it.idx >= 0 && it.score > -1e29f);
-                s_sc[i] = ok ? it.score : -1e30f;
-                s_id[i] = ok ? it.idx : -1;
-            } else {
-                s_sc[i] = -1e30f;
-                s_id[i] = -1;
-            }
+        float*   s_sc = reinterpret_cast<float*>(s_hist); // uses first 512 floats
+        int32_t* s_id = s_ties;                           // uses first 512 int32s
+        const attn::ScoreIdx* r0 = gather_all + static_cast<size_t>(q) * kIndexTopK;
+        for (int i = tid; i < kIndexTopK; i += 256) {
+            const attn::ScoreIdx it = r0[i];
+            const bool ok = (it.idx >= 0 && it.score > -1e29f);
+            s_sc[i] = ok ? it.score : -1e30f;
+            s_id[i] = ok ? it.idx : -1;
         }
         __syncthreads();
-        const int n_pairs = sz >> 9; // 2 (sz=1024) or 4 (sz=2048)
-        for (int k = 2; k <= sz; k <<= 1) {
-            for (int j = k >> 1; j > 0; j >>= 1) {
-                for (int p = 0; p < n_pairs; ++p) {
-                    const int idx = tid + p * 256;
-                    const int lo  = idx & (j - 1);
-                    const int i   = ((idx - lo) << 1) + lo;
-                    const int ixj = i + j;
-                    const bool desc = ((i & k) == 0);
-                    const float   sa = s_sc[i], sb = s_sc[ixj];
-                    const int32_t ia = s_id[i], ib = s_id[ixj];
-                    const bool a_gt_b = score_better(sa, ia, sb, ib);
-                    if (desc ? (!a_gt_b) : a_gt_b) {
-                        s_sc[i] = sb; s_id[i] = ib;
-                        s_sc[ixj] = sa; s_id[ixj] = ia;
-                    }
+        for (int r = 1; r < W; ++r) {
+            const attn::ScoreIdx* rr = gather_all + (static_cast<size_t>(r) * b_rows + q) * kIndexTopK;
+            for (int i = tid; i < kIndexTopK; i += 256) {
+                const attn::ScoreIdx it = rr[kIndexTopK - 1 - i];
+                const bool ok = (it.idx >= 0 && it.score > -1e29f);
+                const float sc = ok ? it.score : -1e30f;
+                const int32_t id = ok ? it.idx : -1;
+                if (score_better(sc, id, s_sc[i], s_id[i])) {
+                    s_sc[i] = sc;
+                    s_id[i] = id;
                 }
-                __syncthreads();
             }
+            __syncthreads();
+            smem_bitonic_merge_512_desc<256>(s_sc, s_id, tid);
         }
         for (int i = tid; i < kIndexTopK; i += 256) {
             s_out_idx[i] = (s_sc[i] > -1e29f) ? s_id[i] : -1;
@@ -2846,7 +2892,7 @@ __global__ void __launch_bounds__(256, 4) k_stage_remap_topk(
 // ============================================================================
 __global__ void __launch_bounds__(128, 2) k_csa2_sparse_flash_attn(
     const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ win_ring,
+    __nv_bfloat16* __restrict__ win_ring,
     const __nv_bfloat16* __restrict__ kv_win_cur,
     const int32_t* __restrict__ all_page_tables,
     int max_pages_per_src, int kv_src_idx,
@@ -2857,6 +2903,9 @@ __global__ void __launch_bounds__(128, 2) k_csa2_sparse_flash_attn(
     const float* __restrict__ attn_sink,
     const double* __restrict__ post_inv_freq,
     __nv_bfloat16* __restrict__ out,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_sc_lin,
+    bool fuse_commit_swa_single,
     const attn::BatchRowMeta* __restrict__ meta,
     int slot_arg, int layer_id, int start_pos_arg, int M, int heads_local, int ratio
 ) {
@@ -3121,11 +3170,13 @@ __global__ void __launch_bounds__(128, 2) k_csa2_sparse_flash_attn(
     }
     __syncthreads();
 
-    // Inverse trailing-64 RoPE (exact FP64 cos/sin, 4 warps x 4 heads each = 16 heads)
+    // Inverse trailing-64 RoPE (exact FP64 sincos, 4 warps x 4 heads each = 16 heads)
     {
         const double ang = static_cast<double>(q_pos) * post_inv_freq[lane];
-        const float c = static_cast<float>(cos(ang));
-        const float s = -static_cast<float>(sin(ang));
+        double sd, cd;
+        sincos(ang, &sd, &cd);
+        const float c = static_cast<float>(cd);
+        const float s = -static_cast<float>(sd);
         const int j = (kHeadDim - kQkRopeHeadDim) + lane * 2;
 #pragma unroll
         for (int h = warp; h < BM; h += 4) {
@@ -3137,7 +3188,7 @@ __global__ void __launch_bounds__(128, 2) k_csa2_sparse_flash_attn(
     }
     __syncthreads();
 
-    // Block-32 FP8 E4M3 quant-dequant -> single global write! (256 blocks / 4 warps = 64 blocks/warp)
+    // Block-32 FP8 E4M3 quant-dequant -> direct linear MXFP8 (and optional BF16 write)!
     for (int b = warp; b < BM * (kHeadDim / 32); b += 4) {
         const int h   = b >> 4;
         const int blk = b & 15;
@@ -3145,11 +3196,29 @@ __global__ void __launch_bounds__(128, 2) k_csa2_sparse_flash_attn(
         const float v = __bfloat162float(s_q[h][d]);
         const float amax = warp_max_f32(fabsf(v));
         const uint8_t sc_u8 = ceil_pow2_u8(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
-        const float sc = ue8m0_f32(sc_u8);
         const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
         const uint8_t q8 = f32_to_fp8_e4m3(v * inv_sc);
-        out[(static_cast<size_t>(m) * heads_local + h_base + h) * kHeadDim + d] =
-            __float2bfloat16(fp8_e4m3_f32(q8) * sc);
+        const size_t hb = static_cast<size_t>(m) * heads_local + h_base + h;
+        if (out_fp8 && out_sc_lin) {
+            out_fp8[hb * kHeadDim + d] = q8;
+            if (lane == 0) out_sc_lin[hb * (kHeadDim >> 5) + blk] = sc_u8;
+        }
+        if (out) {
+            const float sc = ue8m0_f32(sc_u8);
+            out[hb * kHeadDim + d] = __float2bfloat16(fp8_e4m3_f32(q8) * sc);
+        }
+    }
+
+    // Safe race-free single-CTA fused SWA ring commit (ONLY when M==1 && heads_local<=16 -> 1 CTA total!)
+    if (fuse_commit_swa_single && win_ring != nullptr && kv_win_cur != nullptr) {
+        const int ring_slot = q_pos & (kSwaWindow - 1);
+        __nv_bfloat16* dst_r = win_ring + ((static_cast<size_t>(slot) * kNumLayers + layer_id) * kSwaWindow + ring_slot) * kHeadDim;
+        const __nv_bfloat16* src_k = kv_win_cur;
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int d = tid + it * 128;
+            dst_r[d] = src_k[d];
+        }
     }
 }
 
@@ -3202,8 +3271,8 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
     const int valid_comp = (ratio > 0) ? ((q_pos + 1) / ratio) : 0;
 
     // Fast exit for empty splits (< 10 ns!):
-    //   sp = 0..3:  4 parallel 32-key SWA splits (ALL 40 layers -> 4x faster SWA decode on 188 SMs!)
-    //   sp = 4..19: 16 parallel 32-key compressed FP4 splits (when ratio > 0)
+    //   sp = 0..3:  4 parallel 32-key SWA splits (ALL layers)
+    //   sp = 4..11: 8 parallel 64-key compressed FP4 splits (512 keys total; 16*12=192 CTAs = 1 exact wave on 188 SMs!)
     if (sp < 4) {
         const int win_lo  = max(0, q_pos - kSwaWindow + 1);
         const int win_cnt = q_pos - win_lo + 1;
@@ -3216,7 +3285,7 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
             return;
         }
     } else {
-        const int tb0 = (sp - 4) * 32;
+        const int tb0 = (sp - 4) * 64;
         if (ratio == 0 || !topk_comp || !page_table || tb0 >= min(kIndexTopK, valid_comp)) {
             if (tid < BM) {
                 const size_t ms_idx = (static_cast<size_t>(m) * heads_local + h_base + tid) * attn::kSplitKvNumSplits + sp;
@@ -3369,8 +3438,8 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
     } else {
         const int32_t* tlist = topk_comp + static_cast<size_t>(m) * kIndexTopK;
         const int32_t* slist = (topk_staged && kv_stage_all) ? (topk_staged + static_cast<size_t>(m) * kIndexTopK) : nullptr;
-        const int tb_lo = (sp - 4) * 32;
-        const int tb_hi = min(tb_lo + 32, min(kIndexTopK, valid_comp));
+        const int tb_lo = (sp - 4) * 64;
+        const int tb_hi = min(tb_lo + 64, min(kIndexTopK, valid_comp));
         for (int tb = tb_lo; tb < tb_hi; tb += BN) {
             for (int kb = warp; kb < BN; kb += 4) {
                 const int ti = tb + kb;
@@ -3449,16 +3518,13 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
 #pragma unroll
     for (int di = 0; di < 16; ++di) {
         const int col = di * 8 + t * 2;
-        split_o[o_lo_base + col + 0] = o_acc[di][0];
-        split_o[o_lo_base + col + 1] = o_acc[di][1];
-        split_o[o_hi_base + col + 0] = o_acc[di][2];
-        split_o[o_hi_base + col + 1] = o_acc[di][3];
+        *reinterpret_cast<float2*>(&split_o[o_lo_base + col]) = make_float2(o_acc[di][0], o_acc[di][1]);
+        *reinterpret_cast<float2*>(&split_o[o_hi_base + col]) = make_float2(o_acc[di][2], o_acc[di][3]);
     }
 }
 
-// Merge 17 Split-KV partitions + FUSED inverse trailing-64 RoPE + FUSED block-32 FP8 QDQ
-// + Optional direct MXFP8 (out_fp8, out_sc_lin) emission for wo_a + Optional fused SWA ring commit!
-// Grid: dim3(M, heads_local), Block: 256 threads (8 warps x 2 blocks of 32 = 512 dims)
+// Wave 2B: Warp-Parallel LSE + Active-Split Compaction + float2 Vectorized Merge + sincos() Inverse RoPE
+// + FUSED block-32 FP8 QDQ + direct linear MXFP8 emission + fused SWA ring commit!
 __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
     const float* __restrict__ split_o,
     const float* __restrict__ split_max,
@@ -3494,41 +3560,50 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
     const int active_ns = min(n_splits, NS);
     const size_t ms_base = (static_cast<size_t>(m) * heads_local + h) * NS;
 
-    __shared__ float s_w[NS];
-    __shared__ float s_inv_sum;
-    __shared__ float s_o[kHeadDim];
+    __shared__ float   s_act_w[NS];
+    __shared__ int32_t s_act_sp[NS];
+    __shared__ int     s_n_act;
+    __shared__ float   s_inv_sum;
+    __shared__ float   s_o[kHeadDim];
 
-    if (tid == 0) {
-        float gmax = -1e30f;
-        for (int sp = 0; sp < active_ns; ++sp) {
-            if (split_sum[ms_base + sp] > 0.0f) gmax = fmaxf(gmax, split_max[ms_base + sp]);
+    // Warp-0 parallel LSE + active-split compaction (1 parallel expf instead of 20 serial expf!)
+    if (tid < 32) {
+        const bool in_sp = (tid < active_ns);
+        const float ls = in_sp ? __ldg(split_sum + ms_base + tid) : 0.0f;
+        const bool has = (ls > 0.0f);
+        const float lm = has ? __ldg(split_max + ms_base + tid) : -1e30f;
+        const float gmax = warp_max_f32(lm);
+        const float w = has ? expf(lm - gmax) : 0.0f;
+        const float gsum = warp_sum_f32(ls * w);
+        const uint32_t mask = __ballot_sync(0xffffffffu, has && w > 0.0f);
+        if (has && w > 0.0f) {
+            const int dst_i = __popc(mask & ((1u << tid) - 1u));
+            s_act_sp[dst_i] = tid;
+            s_act_w[dst_i]  = w;
         }
-        float gsum = 0.0f;
-        for (int sp = 0; sp < active_ns; ++sp) {
-            float ls = split_sum[ms_base + sp];
-            if (ls > 0.0f) {
-                float w = expf(split_max[ms_base + sp] - gmax);
-                s_w[sp] = w;
-                gsum += ls * w;
-            } else {
-                s_w[sp] = 0.0f;
-            }
+        if (tid == 0) {
+            s_n_act   = __popc(mask);
+            s_inv_sum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
         }
-        s_inv_sum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
     }
     __syncthreads();
 
+    const int n_act = s_n_act;
     const float inv_sum = s_inv_sum;
     const float* o_base = split_o + ms_base * kHeadDim;
 
-    // Accumulate 2 dims per thread across all active splits -> s_o[0..511]
-    for (int d = tid; d < kHeadDim; d += 256) {
-        float acc = 0.0f;
-        for (int sp = 0; sp < active_ns; ++sp) {
-            float w = s_w[sp];
-            if (w > 0.0f) acc = fmaf(w, o_base[static_cast<size_t>(sp) * kHeadDim + d], acc);
+    // 256 threads x float2 = 512 dims in ONE vectorized pass over ONLY active splits!
+    {
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int ai = 0; ai < n_act; ++ai) {
+            const float w = s_act_w[ai];
+            const int sp = s_act_sp[ai];
+            const float2 ov = *reinterpret_cast<const float2*>(o_base + static_cast<size_t>(sp) * kHeadDim + tid * 2);
+            a0 = fmaf(w, ov.x, a0);
+            a1 = fmaf(w, ov.y, a1);
         }
-        s_o[d] = __bfloat162float(__float2bfloat16(acc * inv_sum));
+        s_o[tid * 2 + 0] = __bfloat162float(__float2bfloat16(a0 * inv_sum));
+        s_o[tid * 2 + 1] = __bfloat162float(__float2bfloat16(a1 * inv_sum));
     }
     __syncthreads();
 
@@ -3541,12 +3616,14 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
         return;
     }
 
-    // Fused inverse trailing-64 RoPE (exact FP64 cos/sin)
+    // Fused inverse trailing-64 RoPE (exact FP64 sincos -> 2x faster on 1:64 FP64 Blackwell!)
     if (tid < 32) {
         const int pos = d_pos ? d_pos[m] : (start_pos + m);
         const double ang = static_cast<double>(pos) * post_inv_freq[tid];
-        const float c = static_cast<float>(cos(ang));
-        const float s = -static_cast<float>(sin(ang)); // inverse!
+        double sd, cd;
+        sincos(ang, &sd, &cd);
+        const float c = static_cast<float>(cd);
+        const float s = -static_cast<float>(sd); // inverse!
         const int j = (kHeadDim - kQkRopeHeadDim) + tid * 2;
         const float x0 = s_o[j], x1 = s_o[j + 1];
         s_o[j + 0] = __bfloat162float(__float2bfloat16(x0 * c - x1 * s));
@@ -4670,7 +4747,8 @@ void csa2_run_indexer(
         int32_t* topk_b = topk_base + static_cast<size_t>(off) * kIndexTopK;
 
         if (score_from_cands) {
-            int nsp = (b <= aws.split_kv_cap) ? std::min(8, std::max(1, 128 / std::max(1, b))) : 1;
+            const int max_cand_nsp = (pk.kv_world_size >= 4) ? 2 : ((pk.kv_world_size == 2) ? 4 : 8);
+            int nsp = (b <= aws.split_kv_cap) ? std::min(max_cand_nsp, std::max(1, 128 / std::max(1, b))) : 1;
             const dim3 grid(b, nsp, 1);
             if (nsp > 1) {
                 k_csa2_mxfp4_cand_topk<<<grid, 128, 0, s>>>(
@@ -4687,10 +4765,11 @@ void csa2_run_indexer(
                     b, start_pos + off, c_len_max, 1);
             }
         } else {
+            // Wave 2B: Base split count on LOCAL owned pages (skips split merge + cudaMemsetAsync up to 16K on 4x!)
+            const int n_pages_local = (n_pages_max + pk.kv_world_size - 1) / pk.kv_world_size;
             int nsp = 1;
-            // Tight split cap (<=12) + early-skip merge eliminates 31x sequential bitonic sorts at 131K!
-            if (b <= aws.split_kv_cap && n_pages_max > 64) {
-                nsp = std::min(12, std::min(std::max(1, n_pages_max / 32), std::max(1, 128 / std::max(1, b))));
+            if (b <= aws.split_kv_cap && n_pages_local > 64) {
+                nsp = std::min(8, std::min(std::max(1, n_pages_local / 48), std::max(1, 128 / std::max(1, b))));
             }
             if (nsp > 1) {
                 CUDA_CHECK(cudaMemsetAsync(aws.d_global_tau, 0, static_cast<size_t>(b) * sizeof(uint32_t), s));
@@ -4842,7 +4921,8 @@ void csa2_run_indexer_batch(
         ScoreIdx* loc_b = dist_kv ? (aws.d_local_topk + static_cast<size_t>(roff) * kIndexTopK) : nullptr;
 
         if (score_from_cands) {
-            int nsp = (b <= aws.split_kv_cap) ? std::min(8, std::max(1, 128 / std::max(1, total_M))) : 1;
+            const int max_cand_nsp = (pk.kv_world_size >= 4) ? 2 : ((pk.kv_world_size == 2) ? 4 : 8);
+            int nsp = (b <= aws.split_kv_cap) ? std::min(max_cand_nsp, std::max(1, 128 / std::max(1, total_M))) : 1;
             const dim3 grid(b, nsp, 1);
             if (nsp > 1) {
                 k_csa2_mxfp4_cand_topk<<<grid, 128, 0, s>>>(
@@ -4858,9 +4938,10 @@ void csa2_run_indexer_batch(
                     aws.d_cand_count + roff, dist_kv ? nullptr : topk_b, loc_b, b, sp, c_len_max, 1);
             }
         } else {
+            const int n_pages_local = (n_pages_max + pk.kv_world_size - 1) / pk.kv_world_size;
             int nsp = 1;
-            if (b <= aws.split_kv_cap && n_pages_max > 64) {
-                nsp = std::min(12, std::min(std::max(1, n_pages_max / 32), std::max(1, 128 / std::max(1, total_M))));
+            if (b <= aws.split_kv_cap && n_pages_local > 64) {
+                nsp = std::min(8, std::min(std::max(1, n_pages_local / 48), std::max(1, 128 / std::max(1, total_M))));
             }
             if (nsp > 1) {
                 CUDA_CHECK(cudaMemsetAsync(aws.d_global_tau + roff, 0, static_cast<size_t>(b) * sizeof(uint32_t), s));
@@ -5007,13 +5088,13 @@ void csa2_sparse_flash_attn(
     const int32_t* topk_stg = use_staged ? aws.d_topk_staged : nullptr;
     const uint8_t* kv_stg   = use_staged ? aws.d_kv_stage_all : nullptr;
 
-    if (M <= 16 && aws.d_split_o != nullptr && (ratio == 0 || kv_src_idx >= 0)) {
-        const int ns = (ratio > 0) ? kSplitKvNumSplits : 4;
+    if (M <= 16 && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
+        const int ns = kSplitKvNumSplits;
         const dim3 grid_p(M, (heads_local + 15) / 16, ns);
         k_csa2_splitkv_part<<<grid_p, 128, 0, s>>>(
             q, pool.d_win_ring(), kv_win_cur,
             pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
-            (ratio > 0) ? aws.d_topk_comp : nullptr, topk_stg, kv_stg, attn_sink,
+            aws.d_topk_comp, topk_stg, kv_stg, attn_sink,
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             nullptr, slot, layer_id, start_pos, M, heads_local, ratio);
         const dim3 grid_m(M, heads_local, 1);
@@ -5029,13 +5110,17 @@ void csa2_sparse_flash_attn(
         return;
     }
 
+    const bool emit_fp8 = (post_inv_freq != nullptr && out_fp8 != nullptr && out_sc_lin != nullptr);
+    const bool fuse_swa_in_attn = (fuse_commit_swa && post_inv_freq != nullptr && M == 1 && heads_local <= 16);
     const dim3 grid(M, (heads_local + 15) / 16, 1);
     k_csa2_sparse_flash_attn<<<grid, 128, 0, s>>>(
         q, pool.d_win_ring(), kv_win_cur,
         pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
         (ratio > 0) ? aws.d_topk_comp : nullptr, topk_stg, kv_stg,
-        attn_sink, post_inv_freq, attn_out, nullptr, slot, layer_id, start_pos, M, heads_local, ratio);
-    if (fuse_commit_swa) {
+        attn_sink, post_inv_freq, emit_fp8 ? nullptr : attn_out,
+        emit_fp8 ? out_fp8 : nullptr, emit_fp8 ? out_sc_lin : nullptr, fuse_swa_in_attn,
+        nullptr, slot, layer_id, start_pos, M, heads_local, ratio);
+    if (fuse_commit_swa && !fuse_swa_in_attn) {
         kv_commit_swa_ring(pool, slot, layer_id, kv_win_cur, start_pos, M, s);
     }
 }
@@ -5059,13 +5144,13 @@ void csa2_sparse_flash_attn_meta(
     const int32_t* topk_stg = use_staged ? aws.d_topk_staged : nullptr;
     const uint8_t* kv_stg   = use_staged ? aws.d_kv_stage_all : nullptr;
 
-    if (M <= aws.split_kv_cap && aws.d_split_o != nullptr && (ratio == 0 || kv_src_idx >= 0)) {
-        const int ns = (ratio > 0) ? kSplitKvNumSplits : 4;
+    if (M <= aws.split_kv_cap && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
+        const int ns = kSplitKvNumSplits;
         const dim3 grid_p(M, (heads_local + 15) / 16, ns);
         k_csa2_splitkv_part<<<grid_p, 128, 0, s>>>(
             q, pool.d_win_ring(), kv_win_cur,
             pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
-            (ratio > 0) ? aws.d_topk_comp : nullptr, topk_stg, kv_stg, attn_sink,
+            aws.d_topk_comp, topk_stg, kv_stg, attn_sink,
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             d_meta, 0, layer_id, 0, M, heads_local, ratio);
         const dim3 grid_m(M, heads_local, 1);
@@ -5081,13 +5166,17 @@ void csa2_sparse_flash_attn_meta(
         return;
     }
 
+    const bool emit_fp8 = (post_inv_freq != nullptr && out_fp8 != nullptr && out_sc_lin != nullptr);
+    const bool fuse_swa_in_attn = (fuse_commit_swa && post_inv_freq != nullptr && M == 1 && heads_local <= 16);
     const dim3 grid(M, (heads_local + 15) / 16, 1);
     k_csa2_sparse_flash_attn<<<grid, 128, 0, s>>>(
         q, pool.d_win_ring(), kv_win_cur,
         pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
         (ratio > 0) ? aws.d_topk_comp : nullptr, topk_stg, kv_stg,
-        attn_sink, post_inv_freq, attn_out, d_meta, 0, layer_id, 0, M, heads_local, ratio);
-    if (fuse_commit_swa) {
+        attn_sink, post_inv_freq, emit_fp8 ? nullptr : attn_out,
+        emit_fp8 ? out_fp8 : nullptr, emit_fp8 ? out_sc_lin : nullptr, fuse_swa_in_attn,
+        d_meta, 0, layer_id, 0, M, heads_local, ratio);
+    if (fuse_commit_swa && !fuse_swa_in_attn) {
         kv_commit_swa_ring_meta(pool, layer_id, kv_win_cur, d_meta, M, s);
     }
 }

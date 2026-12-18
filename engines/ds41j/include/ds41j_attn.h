@@ -195,7 +195,7 @@ private:
 
 // Scratch workspace for CSA2 indexer + Split-KV FlashAttention + Zero-Duplication DCP=TP Local KV Staging
 inline constexpr int kSplitKvMaxM        = kMaxVerifyRows;
-inline constexpr int kSplitKvNumSplits   = 20; // 4 parallel SWA splits (32 keys each) + 16 compressed FP4 splits (32 keys each)
+inline constexpr int kSplitKvNumSplits   = 12; // 4 parallel SWA splits (32 keys each) + 8 compressed FP4 splits (64 keys each; 16*12=192=1 wave on 188 SMs!)
 inline constexpr int kDcpStageCapPerRank = 32768; // 32K unique entries/rank (9 MiB/rank; 0 bytes on TP=1!)
 
 struct AttnWorkspace {

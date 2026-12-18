@@ -147,11 +147,13 @@ struct MoeWorkspace {
     int32_t* d_topk_ids = nullptr;          // [max_M, 6]
     float*   d_topk_wts = nullptr;          // [max_M, 6]
 
-    // Decode/Verify expert grouping (M <= 16, routes <= 96)
-    int32_t* d_grp_exp   = nullptr;         // [96]
-    int32_t* d_grp_cnt   = nullptr;         // [96]
-    int32_t* d_grp_slots = nullptr;         // [96 * 16]
-    int32_t* d_num_grps  = nullptr;         // [1]
+    // Decode/Verify expert grouping (M <= 48, routes <= 288)
+    int32_t* d_grp_exp   = nullptr;         // [dec_routes] (cnt >= 2, or all when host-mapped)
+    int32_t* d_grp_cnt   = nullptr;         // [dec_routes]
+    int32_t* d_grp_slots = nullptr;         // [dec_routes * 16]
+    int32_t* d_grp1_exp  = nullptr;         // [dec_routes] (cnt == 1 fast path!)
+    int32_t* d_grp1_slot = nullptr;         // [dec_routes]
+    int32_t* d_num_grps  = nullptr;         // [2]: [0]=multi-hit groups, [1]=single-hit experts
 
     // Rotated activations for decode/verify
     __half2* d_x_rot_h2  = nullptr;         // [max_M, 5120/2] (shared su for gate+up)

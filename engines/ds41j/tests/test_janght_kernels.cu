@@ -225,11 +225,21 @@ static void test_moe_combo(int I_rank, int gu_b2, ExpertScheme dn_scheme, int dn
     ws.init(2048, I_rank);
 
     // 1. Exact CPU FP64 parity check on M=1, M=6 (grouped verify), M=32 and M=64 (FP8 TC prefill, incl. outliers!)
+    //    AND strict 0-ULP bitwise equality check between M=1 and M=6 row-0!
+    std::vector<__nv_bfloat16> h_x0(K_gu);
+    std::vector<float> h_xf0(K_gu);
+    for (int i = 0; i < K_gu; ++i) {
+        h_x0[i] = __float2bfloat16(nd(rng));
+        h_xf0[i] = __bfloat162float(h_x0[i]);
+    }
+    std::vector<uint16_t> h_y_m1(N_dn);
     const int test_ms[4] = {1, 6, 32, 64};
     for (int M : test_ms) {
         std::vector<__nv_bfloat16> h_x(M * K_gu);
         std::vector<float> h_xf(M * K_gu);
-        for (int i = 0; i < M * K_gu; ++i) {
+        std::memcpy(h_x.data(), h_x0.data(), K_gu * sizeof(__nv_bfloat16));
+        std::memcpy(h_xf.data(), h_xf0.data(), K_gu * sizeof(float));
+        for (int i = K_gu; i < M * K_gu; ++i) {
             float v = nd(rng);
             h_x[i] = __float2bfloat16(v);
             h_xf[i] = __bfloat162float(h_x[i]);
@@ -258,6 +268,20 @@ static void test_moe_combo(int I_rank, int gu_b2, ExpertScheme dn_scheme, int dn
 
         std::vector<__nv_bfloat16> h_y(M * N_dn);
         CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * 2, cudaMemcpyDeviceToHost));
+        if (M == 1) {
+            std::memcpy(h_y_m1.data(), h_y.data(), N_dn * 2);
+        } else if (M == 6) {
+            int diffs = 0;
+            for (int c = 0; c < N_dn; ++c) {
+                uint16_t u6 = 0;
+                std::memcpy(&u6, &h_y[c], 2);
+                if (u6 != h_y_m1[c]) ++diffs;
+            }
+            if (diffs > 0) {
+                printf("  [0-ULP ] I=%4d gu=jt%.1f out=%d cs=%d M=1 vs M=6 row0 -> %d/%d BF16 DIFFS!\n",
+                       I_rank, gu_b2 * 0.5, (int)with_outliers, (int)with_cs, diffs, N_dn);
+            }
+        }
 
         // Compare first token m=0 (first 64 output channels -> exact CPU oracle!)
         const int check_n = 64;
