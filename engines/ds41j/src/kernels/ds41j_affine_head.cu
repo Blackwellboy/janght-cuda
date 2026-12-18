@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <climits>
 #include <cmath>
 
 namespace ds41j::kernels {
@@ -435,6 +436,263 @@ __global__ void __launch_bounds__(64, 8) k_sample_local_shard_p2(
     }
 }
 
+__device__ __forceinline__ uint32_t float_to_ord_dev(float x) {
+    if (isnan(x)) return 0u;
+    if (x == 0.0f) x = 0.0f; // canonicalize -0.0f == +0.0f
+    uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__global__ void __launch_bounds__(256, 4) k_apply_penalties_shard(
+    float* __restrict__ logits,
+    int V_local,
+    const PenaltyEntry* __restrict__ entries,
+    int n_entries
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_entries) return;
+    const PenaltyEntry e = entries[idx];
+    float* p = logits + static_cast<size_t>(e.row) * V_local + e.local_id;
+    float lv = *p;
+    if (e.rep_pen != 1.0f && e.rep_pen > 0.0f) {
+        lv = (lv > 0.0f) ? (lv / e.rep_pen) : (lv * e.rep_pen);
+    }
+    if (e.add_pen != 0.0f) {
+        lv -= e.add_pen;
+    }
+    *p = lv;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sample_radix_hist(
+    const float* __restrict__ logits,
+    int M, int V_local,
+    const uint8_t*  __restrict__ active,
+    const uint32_t* __restrict__ min_ord,
+    const uint32_t* __restrict__ prefix,
+    int shift,
+    const float* __restrict__ gmax,
+    const float* __restrict__ temps,
+    RadixBin* __restrict__ bins_out // [M, 256]
+) {
+    const int m = blockIdx.x;
+    if (m >= M || (active && active[m] == 0)) return;
+    const int tid = threadIdx.x;
+    __shared__ uint32_t s_cnt[256];
+    __shared__ double   s_prob[256];
+    s_cnt[tid]  = 0u;
+    s_prob[tid] = 0.0;
+    __syncthreads();
+
+    const float* row = logits + static_cast<size_t>(m) * V_local;
+    const uint32_t min_o = min_ord[m];
+    const uint32_t pref  = prefix[m];
+    const double gm      = static_cast<double>(gmax[m]);
+    const float temp     = temps[m];
+    const bool need_p    = (temp > 1e-6f);
+    const double inv_t   = need_p ? (1.0 / static_cast<double>(temp)) : 0.0;
+
+    for (int i = tid; i < V_local; i += 256) {
+        const float lv = __ldg(row + i);
+        const uint32_t ord = float_to_ord_dev(lv);
+        if (ord < min_o) continue;
+        if (shift < 24 && (ord >> (shift + 8)) != pref) continue;
+        const uint32_t b = (ord >> shift) & 0xFFu;
+        atomicAdd(&s_cnt[b], 1u);
+        if (need_p) {
+            const double p = exp((static_cast<double>(lv) - gm) * inv_t);
+            atomicAdd(&s_prob[b], p);
+        }
+    }
+    __syncthreads();
+    RadixBin out{};
+    out.count    = s_cnt[tid];
+    out.pad      = 0u;
+    out.prob_sum = s_prob[tid];
+    bins_out[static_cast<size_t>(m) * 256 + tid] = out;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sample_prob_stat(
+    const float* __restrict__ logits,
+    int M, int V_local,
+    const uint32_t* __restrict__ tau_ord,
+    const float* __restrict__ gmax,
+    const float* __restrict__ temps,
+    FilterProbStat* __restrict__ out
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(m) * V_local;
+    const uint32_t tau_o = tau_ord[m];
+    const double gm      = static_cast<double>(gmax[m]);
+    const float temp     = temps[m];
+    const double inv_t   = (temp > 1e-6f) ? (1.0 / static_cast<double>(temp)) : 0.0;
+
+    double sum_gt = 0.0;
+    double p_eq_one = 0.0;
+    uint32_t c_gt = 0u, c_eq = 0u;
+    for (int i = tid; i < V_local; i += 256) {
+        const float lv = __ldg(row + i);
+        const uint32_t ord = float_to_ord_dev(lv);
+        if (ord > tau_o) {
+            if (temp > 1e-6f) sum_gt += exp((static_cast<double>(lv) - gm) * inv_t);
+            ++c_gt;
+        } else if (ord == tau_o) {
+            if (c_eq == 0u && temp > 1e-6f) p_eq_one = exp((static_cast<double>(lv) - gm) * inv_t);
+            ++c_eq;
+        }
+    }
+    __shared__ double   sm_s[256];
+    __shared__ double   sm_eq[256];
+    __shared__ uint32_t sm_gt[256];
+    __shared__ uint32_t sm_ce[256];
+    sm_s[tid]  = sum_gt;
+    sm_eq[tid] = p_eq_one;
+    sm_gt[tid] = c_gt;
+    sm_ce[tid] = c_eq;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            sm_s[tid]  += sm_s[tid + st];
+            sm_gt[tid] += sm_gt[tid + st];
+            sm_ce[tid] += sm_ce[tid + st];
+            if (sm_eq[tid] == 0.0) sm_eq[tid] = sm_eq[tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out[m].sum_gt  = sm_s[0];
+        out[m].prob_eq = sm_eq[0] * static_cast<double>(sm_ce[0]);
+        out[m].cnt_gt  = sm_gt[0];
+        out[m].cnt_eq  = sm_ce[0];
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_find_nth_tie_gid(
+    const float* __restrict__ logits,
+    int M, int V_local, int vocab_offset,
+    const uint32_t* __restrict__ tau_ord,
+    const int32_t*  __restrict__ nth_arr,
+    int32_t* __restrict__ out_gid
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int target = nth_arr[m];
+    if (target <= 0) return;
+    const int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(m) * V_local;
+    const uint32_t tau_o = tau_ord[m];
+
+    __shared__ uint32_t s_flag[256];
+    __shared__ int32_t  s_found;
+    if (tid == 0) s_found = -1;
+    __syncthreads();
+
+    int seen = 0;
+    for (int base = 0; base < V_local && s_found < 0; base += 256) {
+        const int i = base + tid;
+        const uint32_t match = (i < V_local && float_to_ord_dev(__ldg(row + i)) == tau_o) ? 1u : 0u;
+        s_flag[tid] = match;
+        __syncthreads();
+        if (tid == 0) {
+            for (int k = 0; k < 256 && base + k < V_local; ++k) {
+                if (s_flag[k]) {
+                    ++seen;
+                    if (seen == target) {
+                        s_found = vocab_offset + base + k;
+                        break;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_gid[m] = s_found;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sample_local_shard_masked_p1(
+    const float* __restrict__ logits,
+    int M, int V_local, int vocab_offset,
+    const uint64_t* __restrict__ seeds,
+    const uint64_t* __restrict__ steps,
+    const float*    __restrict__ temps,
+    const uint32_t* __restrict__ tau_ord,
+    const int32_t*  __restrict__ max_tie_gid,
+    ShardSampleCand* __restrict__ part_out // [M, kSampleTiles]
+) {
+    const int tile = blockIdx.x;
+    const int m    = blockIdx.y;
+    if (m >= M || tile >= kSampleTiles) return;
+    const int tid = threadIdx.x;
+    const float* row      = logits + static_cast<size_t>(m) * V_local;
+    const float temp      = temps ? temps[m] : 0.0f;
+    const uint64_t seed   = seeds ? seeds[m] : 0ULL;
+    const uint64_t step   = steps ? steps[m] : 0ULL;
+    const uint32_t tau_o  = tau_ord ? tau_ord[m] : 0u;
+    const int32_t max_tie = max_tie_gid ? max_tie_gid[m] : INT32_MAX;
+
+    const int chunk = (V_local + kSampleTiles - 1) / kSampleTiles;
+    const int lo = tile * chunk;
+    const int hi = min(V_local, lo + chunk);
+
+    double best_sc  = -1e300;
+    int32_t best_id = INT32_MAX;
+    float best_raw  = -1e30f;
+
+    if (temp <= 1e-6f) {
+        for (int i = lo + tid; i < hi; i += 256) {
+            const float lv = __ldg(row + i);
+            if (lv > best_raw) best_raw = lv;
+            const double sc = static_cast<double>(lv);
+            const int32_t gid = vocab_offset + i;
+            if (sc > best_sc || (sc == best_sc && gid < best_id)) {
+                best_sc = sc;
+                best_id = gid;
+            }
+        }
+    } else {
+        const double inv_t = 1.0 / static_cast<double>(temp);
+        for (int i = lo + tid; i < hi; i += 256) {
+            const float lv = __ldg(row + i);
+            if (lv > best_raw) best_raw = lv;
+            const int32_t gid = vocab_offset + i;
+            const uint32_t ord = float_to_ord_dev(lv);
+            if (ord < tau_o || (ord == tau_o && gid > max_tie)) continue;
+            const double sc = static_cast<double>(lv) * inv_t + philox_gumbel_f64(seed, step, static_cast<uint32_t>(gid));
+            if (sc > best_sc || (sc == best_sc && gid < best_id)) {
+                best_sc = sc;
+                best_id = gid;
+            }
+        }
+    }
+
+    __shared__ double  sm_sc[256];
+    __shared__ int32_t sm_id[256];
+    __shared__ float   sm_raw[256];
+    sm_sc[tid]  = best_sc;
+    sm_id[tid]  = best_id;
+    sm_raw[tid] = best_raw;
+    __syncthreads();
+
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            if (sm_sc[tid + st] > sm_sc[tid] ||
+                (sm_sc[tid + st] == sm_sc[tid] && sm_id[tid + st] < sm_id[tid])) {
+                sm_sc[tid] = sm_sc[tid + st];
+                sm_id[tid] = sm_id[tid + st];
+            }
+            if (sm_raw[tid + st] > sm_raw[tid]) sm_raw[tid] = sm_raw[tid + st];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        auto& dst = part_out[static_cast<size_t>(m) * kSampleTiles + tile];
+        dst.score     = sm_sc[0];
+        dst.token_id  = sm_id[0];
+        dst.max_logit = sm_raw[0];
+    }
+}
+
 struct SamplePartScratch {
     ShardSampleCand* d_part = nullptr;
     int cap_M = 0;
@@ -526,6 +784,18 @@ void affine_lm_head(
     }
 }
 
+void apply_penalties_shard(
+    float* d_logits,
+    int V_local,
+    const PenaltyEntry* d_entries,
+    int n_entries,
+    cudaStream_t s
+) {
+    if (n_entries <= 0 || !d_entries) return;
+    const int grid = (n_entries + 255) / 256;
+    k_apply_penalties_shard<<<grid, 256, 0, s>>>(d_logits, V_local, d_entries, n_entries);
+}
+
 void sample_local_shard(
     const float* d_logits,
     int M, int V_local, int vocab_offset,
@@ -545,6 +815,85 @@ void sample_local_shard(
     ShardSampleCand* d_part = g_sample_scratch[dev].ensure(M);
     k_sample_local_shard_p1<<<dim3(kSampleTiles, M, 1), 256, 0, s>>>(
         d_logits, M, V_local, vocab_offset, d_seeds, d_steps, d_temps, d_part);
+    k_sample_local_shard_p2<<<M, kSampleTiles, 0, s>>>(d_part, d_out, M);
+}
+
+void sample_local_minmax(
+    const float* d_logits,
+    int M, int V_local, int vocab_offset,
+    ShardSampleCand* d_out,
+    cudaStream_t s
+) {
+    if (M <= 0) return;
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 16) dev = 0;
+    ShardSampleCand* d_part = g_sample_scratch[dev].ensure(M);
+    k_sample_local_shard_p1<<<dim3(kSampleTiles, M, 1), 256, 0, s>>>(
+        d_logits, M, V_local, vocab_offset, nullptr, nullptr, nullptr, d_part);
+    k_sample_local_shard_p2<<<M, kSampleTiles, 0, s>>>(d_part, d_out, M);
+}
+
+void sample_local_radix_hist(
+    const float* d_logits,
+    int M, int V_local,
+    const uint8_t*  d_active,
+    const uint32_t* d_min_ord,
+    const uint32_t* d_prefix,
+    int shift,
+    const float* d_gmax,
+    const float* d_temps,
+    RadixBin* d_bins,
+    cudaStream_t s
+) {
+    if (M <= 0) return;
+    k_sample_radix_hist<<<M, 256, 0, s>>>(
+        d_logits, M, V_local, d_active, d_min_ord, d_prefix, shift, d_gmax, d_temps, d_bins);
+}
+
+void sample_local_prob_stat(
+    const float* d_logits,
+    int M, int V_local,
+    const uint32_t* d_tau_ord,
+    const float* d_gmax,
+    const float* d_temps,
+    FilterProbStat* d_out,
+    cudaStream_t s
+) {
+    if (M <= 0) return;
+    k_sample_prob_stat<<<M, 256, 0, s>>>(d_logits, M, V_local, d_tau_ord, d_gmax, d_temps, d_out);
+}
+
+void sample_find_nth_tie_gid(
+    const float* d_logits,
+    int M, int V_local, int vocab_offset,
+    const uint32_t* d_tau_ord,
+    const int32_t*  d_nth,
+    int32_t* d_out_gid,
+    cudaStream_t s
+) {
+    if (M <= 0) return;
+    k_find_nth_tie_gid<<<M, 256, 0, s>>>(d_logits, M, V_local, vocab_offset, d_tau_ord, d_nth, d_out_gid);
+}
+
+void sample_local_shard_masked(
+    const float* d_logits,
+    int M, int V_local, int vocab_offset,
+    const uint64_t* d_seeds,
+    const uint64_t* d_steps,
+    const float* d_temps,
+    const uint32_t* d_tau_ord,
+    const int32_t*  d_max_tie_gid,
+    ShardSampleCand* d_out,
+    cudaStream_t s
+) {
+    if (M <= 0) return;
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 16) dev = 0;
+    ShardSampleCand* d_part = g_sample_scratch[dev].ensure(M);
+    k_sample_local_shard_masked_p1<<<dim3(kSampleTiles, M, 1), 256, 0, s>>>(
+        d_logits, M, V_local, vocab_offset, d_seeds, d_steps, d_temps, d_tau_ord, d_max_tie_gid, d_part);
     k_sample_local_shard_p2<<<M, kSampleTiles, 0, s>>>(d_part, d_out, M);
 }
 

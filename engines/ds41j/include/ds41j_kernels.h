@@ -384,12 +384,28 @@ void affine_lm_head(
 );
 
 // Exact FP64 Philox4x32 Gumbel-Max / greedy local shard reduction:
-// Produces per-row best (local_score_or_gumbel, global_token_id, logsumexp) so TP=2 merges in 16 bytes!
+// Produces per-row best (local_score_or_gumbel, global_token_id, logsumexp) so TP=2/4 merges in 16 bytes!
 struct ShardSampleCand {
     double score;                           // Gumbel-perturbed logit (or raw logit at T==0)
     int32_t token_id;
     float   max_logit;
 };
+
+struct PenaltyEntry {
+    int32_t row;                            // row index in [0..M-1]
+    int32_t local_id;                       // local vocab index in [0..V_local-1]
+    float   rep_pen;                        // >0 (1.0 = no-op)
+    float   add_pen;                        // subtracted from logit (pres_pen + freq_pen * gen_cnt)
+};
+
+// Apply exact HF repetition_penalty + OpenAI presence/frequency penalties in-place on local logit shard!
+void apply_penalties_shard(
+    float* d_logits,                        // [M, V_local]
+    int V_local,
+    const PenaltyEntry* d_entries,
+    int n_entries,
+    cudaStream_t s
+);
 
 void sample_local_shard(
     const float* d_logits,                  // [M, V_local]
@@ -400,6 +416,71 @@ void sample_local_shard(
     const float* d_top_ps,                  // [M]
     const int32_t* d_top_ks,                // [M]
     ShardSampleCand* d_out,                 // [M]
+    cudaStream_t s
+);
+
+// Exact Distributed GPU top_k / top_p / min_p primitives (4-pass 256-bin IEEE-float radix, TP=1/2/4 invariant!)
+struct RadixBin {
+    uint32_t count;
+    uint32_t pad;
+    double   prob_sum;
+};
+
+struct FilterProbStat {
+    double   sum_gt;                        // sum of exp((l - gmax)/T) for ord > tau_ord
+    double   prob_eq;                       // exp((tau - gmax)/T) * cnt_eq (if cnt_eq > 0)
+    uint32_t cnt_gt;
+    uint32_t cnt_eq;
+};
+
+void sample_local_minmax(
+    const float* d_logits,
+    int M, int V_local, int vocab_offset,
+    ShardSampleCand* d_out,                 // [M]: max_logit + argmax token_id
+    cudaStream_t s
+);
+
+void sample_local_radix_hist(
+    const float* d_logits,
+    int M, int V_local,
+    const uint8_t*  d_active,               // [M] 1 if row active this pass
+    const uint32_t* d_min_ord,              // [M] lower bound inclusive (from min_p / prior stage)
+    const uint32_t* d_prefix,               // [M] matched upper bits
+    int shift,                              // 24, 16, 8, or 0
+    const float* d_gmax,                    // [M]
+    const float* d_temps,                   // [M]
+    RadixBin* d_bins,                       // [M, 256]
+    cudaStream_t s
+);
+
+void sample_local_prob_stat(
+    const float* d_logits,
+    int M, int V_local,
+    const uint32_t* d_tau_ord,              // [M]
+    const float* d_gmax,                    // [M]
+    const float* d_temps,                   // [M]
+    FilterProbStat* d_out,                  // [M]
+    cudaStream_t s
+);
+
+void sample_find_nth_tie_gid(
+    const float* d_logits,
+    int M, int V_local, int vocab_offset,
+    const uint32_t* d_tau_ord,              // [M]
+    const int32_t*  d_nth,                  // [M]: 1-based rank needed in this shard (<=0 => skip)
+    int32_t* d_out_gid,                     // [M]
+    cudaStream_t s
+);
+
+void sample_local_shard_masked(
+    const float* d_logits,
+    int M, int V_local, int vocab_offset,
+    const uint64_t* d_seeds,
+    const uint64_t* d_steps,
+    const float* d_temps,
+    const uint32_t* d_tau_ord,              // [M]: ordered IEEE float threshold (0 => unfiltered)
+    const int32_t*  d_max_tie_gid,          // [M]: max allowed global token_id when ord == tau_ord
+    ShardSampleCand* d_out,
     cudaStream_t s
 );
 

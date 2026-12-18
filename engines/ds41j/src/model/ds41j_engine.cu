@@ -593,6 +593,10 @@ void Engine::destroy() {
     engram_kv_aliased_ = false;
     freep(d_taps_); freep(d_logits_);
     freep(d_seeds_); freep(d_steps_); freep(d_temps_); freep(d_topps_); freep(d_topks_); freep(d_cands_);
+    freep(d_samp_active_); freep(d_samp_min_ord_); freep(d_samp_prefix_);
+    freep(d_samp_gmax_); freep(d_samp_bins_); freep(d_samp_pstat_);
+    freep(d_samp_tau_); freep(d_samp_max_tie_); freep(d_samp_nth_);
+    freep(d_pen_entries_); pen_entries_cap_ = 0;
     freep(d_row_meta_);
     if (h_row_meta_)   { cudaFreeHost(h_row_meta_);   h_row_meta_ = nullptr; }
     if (h_tokens_pin_) { cudaFreeHost(h_tokens_pin_); h_tokens_pin_ = nullptr; }
@@ -635,7 +639,7 @@ ds41_status_t Engine::info(ds41_engine_info_t* out_info) const {
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = DS41_ABI_VERSION;
     out_info->max_model_len = cfg_.max_model_len;
-    uint64_t caps = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT | DS41_CAP_CONF_ROW_ALLOC;
+    uint64_t caps = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT | DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SAMPLING_EXT;
     if (dspark_.available()) caps |= DS41_CAP_DSPARK_NATIVE;
     if (cfg_.enable_skeleton_sam) caps |= DS41_CAP_SKELETON_SAM;
     if (engram_mode_ > 0) caps |= DS41_CAP_ENGRAM_DRAFT_PF;
@@ -2252,8 +2256,22 @@ void Engine::forward_batch_meta(
 }
 
 // ============================================================================
-// Exact FP64 Philox4x32 Gumbel-Max / Greedy Distributed Sampling
+// Exact FP64 Philox4x32 Gumbel-Max / Greedy + Exact Distributed GPU top_k /
+// top_p / min_p / repetition / presence / frequency Penalties (TP=1/2/4!)
 // ============================================================================
+void Engine::ensure_filter_sample_scratch() {
+    if (d_samp_bins_) return;
+    CUDA_CHECK(cudaMalloc(&d_samp_active_,  kMaxVerifyRows * sizeof(uint8_t)));
+    CUDA_CHECK(cudaMalloc(&d_samp_min_ord_, kMaxVerifyRows * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_samp_prefix_,  kMaxVerifyRows * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_samp_gmax_,    kMaxVerifyRows * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_samp_bins_,    static_cast<size_t>(kMaxVerifyRows) * 256ULL * sizeof(kernels::RadixBin)));
+    CUDA_CHECK(cudaMalloc(&d_samp_pstat_,   kMaxVerifyRows * sizeof(kernels::FilterProbStat)));
+    CUDA_CHECK(cudaMalloc(&d_samp_tau_,     kMaxVerifyRows * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&d_samp_max_tie_, kMaxVerifyRows * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_samp_nth_,     kMaxVerifyRows * sizeof(int32_t)));
+}
+
 void Engine::sample_rows_batch(
     int n_rows,
     const uint64_t* seeds,
@@ -2261,18 +2279,382 @@ void Engine::sample_rows_batch(
     const float* temps,
     const float* top_ps,
     const int32_t* top_ks,
-    int32_t* h_out_tokens
+    int32_t* h_out_tokens,
+    const float* min_ps,
+    const std::vector<kernels::PenaltyEntry>* penalties
 ) {
+    // 1. Optional exact per-row repetition / presence / frequency penalties on GPU (0 launches when unused!)
+    if (penalties && !penalties->empty()) {
+        const size_t np = penalties->size();
+        if (np > pen_entries_cap_) {
+            if (d_pen_entries_) cudaFree(d_pen_entries_);
+            pen_entries_cap_ = std::max(np, static_cast<size_t>(4096));
+            CUDA_CHECK(cudaMalloc(&d_pen_entries_, pen_entries_cap_ * sizeof(kernels::PenaltyEntry)));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_pen_entries_, penalties->data(),
+                                   np * sizeof(kernels::PenaltyEntry), cudaMemcpyHostToDevice, stream_));
+        kernels::apply_penalties_shard(d_logits_, v_local_, d_pen_entries_, static_cast<int>(np), stream_);
+    }
+
     CUDA_CHECK(cudaMemcpyAsync(d_seeds_, seeds,  n_rows * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_steps_, steps,  n_rows * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_temps_, temps,  n_rows * sizeof(float),    cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_topps_, top_ps, n_rows * sizeof(float),    cudaMemcpyHostToDevice, stream_));
     CUDA_CHECK(cudaMemcpyAsync(d_topks_, top_ks, n_rows * sizeof(int32_t),  cudaMemcpyHostToDevice, stream_));
 
-    kernels::sample_local_shard(d_logits_, n_rows, v_local_, vocab_offset_,
-                                d_seeds_, d_steps_, d_temps_, d_topps_, d_topks_,
-                                d_cands_, stream_);
+    bool any_filter = false;
+    for (int i = 0; i < n_rows; ++i) {
+        if (temps[i] > 1e-6f &&
+            ((top_ps[i] > 0.0f && top_ps[i] < 1.0f) ||
+             (top_ks[i] > 0 && top_ks[i] < kVocabSize) ||
+             (min_ps && min_ps[i] > 0.0f))) {
+            any_filter = true;
+            break;
+        }
+    }
 
+    // Fast path (0 overhead when greedy or unfiltered T>0!)
+    if (!any_filter) {
+        kernels::sample_local_shard(d_logits_, n_rows, v_local_, vocab_offset_,
+                                    d_seeds_, d_steps_, d_temps_, d_topps_, d_topks_,
+                                    d_cands_, stream_);
+
+        kernels::ShardSampleCand local_c[kMaxVerifyRows]{};
+        CUDA_CHECK(cudaMemcpyAsync(local_c, d_cands_, n_rows * sizeof(kernels::ShardSampleCand), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        if (!comm_.is_distributed()) {
+            for (int i = 0; i < n_rows; ++i) h_out_tokens[i] = local_c[i].token_id;
+        } else {
+            kernels::ShardSampleCand all_c[comm::kMaxWorld * kMaxVerifyRows]{};
+            comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+            for (int i = 0; i < n_rows; ++i) {
+                kernels::ShardSampleCand best = all_c[i];
+                for (int r = 1; r < comm_.world_size(); ++r) {
+                    const auto& cand = all_c[r * n_rows + i];
+                    if (cand.score > best.score || (cand.score == best.score && cand.token_id < best.token_id)) {
+                        best = cand;
+                    }
+                }
+                h_out_tokens[i] = best.token_id;
+            }
+        }
+        return;
+    }
+
+    // Exact Distributed GPU top_k / top_p / min_p (4-pass 256-bin IEEE float radix, 100% TP=1/2/4 invariant!)
+    ensure_filter_sample_scratch();
+    auto float_to_ord_host = [](float x) -> uint32_t {
+        if (std::isnan(x)) return 0u;
+        if (x == 0.0f) x = 0.0f;
+        uint32_t u = 0;
+        std::memcpy(&u, &x, 4);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    };
+
+    // Step 1: Exact global max logit per row
+    kernels::sample_local_minmax(d_logits_, n_rows, v_local_, vocab_offset_, d_cands_, stream_);
+    kernels::ShardSampleCand loc_mm[kMaxVerifyRows]{};
+    CUDA_CHECK(cudaMemcpyAsync(loc_mm, d_cands_, n_rows * sizeof(kernels::ShardSampleCand), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    float    gmax[kMaxVerifyRows]{};
+    uint32_t gmax_ord[kMaxVerifyRows]{};
+    if (!comm_.is_distributed()) {
+        for (int i = 0; i < n_rows; ++i) {
+            gmax[i]     = loc_mm[i].max_logit;
+            gmax_ord[i] = float_to_ord_host(gmax[i]);
+        }
+    } else {
+        kernels::ShardSampleCand all_mm[comm::kMaxWorld * kMaxVerifyRows]{};
+        comm_.allgather_small(loc_mm, all_mm, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+        for (int i = 0; i < n_rows; ++i) {
+            float mx = all_mm[i].max_logit;
+            for (int r = 1; r < comm_.world_size(); ++r) {
+                if (all_mm[r * n_rows + i].max_logit > mx) mx = all_mm[r * n_rows + i].max_logit;
+            }
+            gmax[i]     = mx;
+            gmax_ord[i] = float_to_ord_host(mx);
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_samp_gmax_, gmax, n_rows * sizeof(float), cudaMemcpyHostToDevice, stream_));
+
+    uint32_t tau_ord[kMaxVerifyRows]{};
+    int32_t  tie_allow[kMaxVerifyRows]{};
+    for (int i = 0; i < n_rows; ++i) {
+        tau_ord[i]   = 0u;
+        tie_allow[i] = kVocabSize;
+    }
+
+    // Helper: 4-pass 256-bin exact IEEE-float radix search across all ranks (for top_k OR top_p!)
+    std::vector<kernels::RadixBin> h_loc_bins(static_cast<size_t>(n_rows) * 256ULL);
+    std::vector<kernels::RadixBin> h_all_bins;
+    std::vector<kernels::RadixBin> h_sum_bins(static_cast<size_t>(n_rows) * 256ULL);
+    auto run_radix_4pass = [&](const uint8_t* active, const uint32_t* min_o, bool mode_topp,
+                               const int32_t* tgt_k, const double* tgt_p,
+                               uint32_t* out_tau, uint32_t* out_above_cnt, double* out_above_prob,
+                               uint32_t* out_bin_cnt, double* out_bin_prob) {
+        uint32_t prefix[kMaxVerifyRows]{};
+        for (int i = 0; i < n_rows; ++i) {
+            prefix[i] = 0u;
+            out_above_cnt[i]  = 0u;
+            out_above_prob[i] = 0.0;
+            out_bin_cnt[i]    = 0u;
+            out_bin_prob[i]   = 0.0;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_samp_active_,  active, n_rows * sizeof(uint8_t),  cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_samp_min_ord_, min_o,  n_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+
+        // Compact active row list so allgather transfers ONLY active rows!
+        int act_rows[kMaxVerifyRows];
+        int n_act = 0;
+        for (int i = 0; i < n_rows; ++i) if (active[i]) act_rows[n_act++] = i;
+        if (n_act == 0) return;
+        std::vector<kernels::RadixBin> pack_loc(static_cast<size_t>(n_act) * 256ULL);
+        if (comm_.is_distributed()) {
+            h_all_bins.resize(static_cast<size_t>(comm_.world_size()) * n_act * 256ULL);
+        }
+
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - pass * 8;
+            CUDA_CHECK(cudaMemcpyAsync(d_samp_prefix_, prefix, n_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+            kernels::sample_local_radix_hist(
+                d_logits_, n_rows, v_local_, d_samp_active_, d_samp_min_ord_, d_samp_prefix_,
+                shift, d_samp_gmax_, d_temps_, d_samp_bins_, stream_);
+            CUDA_CHECK(cudaMemcpyAsync(h_loc_bins.data(), d_samp_bins_,
+                                       static_cast<size_t>(n_rows) * 256ULL * sizeof(kernels::RadixBin),
+                                       cudaMemcpyDeviceToHost, stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            for (int a = 0; a < n_act; ++a) {
+                std::memcpy(pack_loc.data() + static_cast<size_t>(a) * 256ULL,
+                            h_loc_bins.data() + static_cast<size_t>(act_rows[a]) * 256ULL,
+                            256ULL * sizeof(kernels::RadixBin));
+            }
+            if (comm_.is_distributed()) {
+                comm_.allgather_small(pack_loc.data(), h_all_bins.data(),
+                                      static_cast<size_t>(n_act) * 256ULL * sizeof(kernels::RadixBin));
+                for (int a = 0; a < n_act; ++a) {
+                    const int m = act_rows[a];
+                    for (int b = 0; b < 256; ++b) {
+                        uint32_t c = 0u;
+                        double p = 0.0;
+                        for (int r = 0; r < comm_.world_size(); ++r) {
+                            const auto& rb = h_all_bins[(static_cast<size_t>(r) * n_act + a) * 256ULL + b];
+                            c += rb.count;
+                            p += rb.prob_sum;
+                        }
+                        h_sum_bins[static_cast<size_t>(m) * 256ULL + b] = kernels::RadixBin{c, 0u, p};
+                    }
+                }
+            } else {
+                for (int a = 0; a < n_act; ++a) {
+                    const int m = act_rows[a];
+                    std::memcpy(h_sum_bins.data() + static_cast<size_t>(m) * 256ULL,
+                                pack_loc.data() + static_cast<size_t>(a) * 256ULL,
+                                256ULL * sizeof(kernels::RadixBin));
+                }
+            }
+
+            for (int a = 0; a < n_act; ++a) {
+                const int m = act_rows[a];
+                const auto* bins = h_sum_bins.data() + static_cast<size_t>(m) * 256ULL;
+                uint32_t chosen = 0u;
+                bool found = false;
+                uint32_t last_nz = 0u;
+                bool has_nz = false;
+                for (int b = 255; b >= 0; --b) {
+                    if (bins[b].count > 0u) { last_nz = static_cast<uint32_t>(b); has_nz = true; }
+                    if (!mode_topp) {
+                        if (bins[b].count > 0u &&
+                            out_above_cnt[m] + bins[b].count >= static_cast<uint32_t>(tgt_k[m])) {
+                            chosen = static_cast<uint32_t>(b);
+                            found = true;
+                            break;
+                        }
+                        out_above_cnt[m]  += bins[b].count;
+                        out_above_prob[m] += bins[b].prob_sum;
+                    } else {
+                        if (bins[b].count > 0u &&
+                            out_above_prob[m] + bins[b].prob_sum >= tgt_p[m]) {
+                            chosen = static_cast<uint32_t>(b);
+                            found = true;
+                            break;
+                        }
+                        out_above_cnt[m]  += bins[b].count;
+                        out_above_prob[m] += bins[b].prob_sum;
+                    }
+                }
+                if (!found && has_nz) chosen = last_nz;
+                prefix[m] = (prefix[m] << 8) | chosen;
+                if (pass == 3) {
+                    out_tau[m]      = prefix[m];
+                    out_bin_cnt[m]  = (found || has_nz) ? bins[chosen].count : 0u;
+                    out_bin_prob[m] = (found || has_nz) ? bins[chosen].prob_sum : 0.0;
+                }
+            }
+        }
+    };
+
+    // Step 2: Apply `top_k` first (standard HF / vLLM order: top_k -> top_p -> min_p, always keeping argmax!)
+    uint8_t  act_k[kMaxVerifyRows]{};
+    bool any_k = false;
+    for (int i = 0; i < n_rows; ++i) {
+        if (temps[i] > 1e-6f && top_ks[i] > 0 && top_ks[i] < kVocabSize) {
+            act_k[i] = 1u;
+            any_k = true;
+        }
+    }
+    if (any_k) {
+        uint32_t out_tau[kMaxVerifyRows]{}, above_c[kMaxVerifyRows]{}, bin_c[kMaxVerifyRows]{};
+        double   above_p[kMaxVerifyRows]{}, bin_p[kMaxVerifyRows]{}, dummy_p[kMaxVerifyRows]{};
+        run_radix_4pass(act_k, tau_ord, /*mode_topp=*/false, top_ks, dummy_p,
+                        out_tau, above_c, above_p, bin_c, bin_p);
+        for (int i = 0; i < n_rows; ++i) {
+            if (!act_k[i]) continue;
+            uint32_t tk = std::min(out_tau[i], gmax_ord[i]);
+            if (tk > tau_ord[i]) {
+                tau_ord[i] = tk;
+                int rem = top_ks[i] - static_cast<int>(above_c[i]);
+                tie_allow[i] = std::max(1, std::min(rem, static_cast<int>(std::max(1u, bin_c[i]))));
+            }
+        }
+    }
+
+    // Step 3: Apply `top_p` over the surviving set (after top_k)!
+    uint8_t act_p[kMaxVerifyRows]{};
+    bool any_p = false;
+    for (int i = 0; i < n_rows; ++i) {
+        if (temps[i] > 1e-6f && top_ps[i] > 0.0f && top_ps[i] < 1.0f) {
+            act_p[i] = 1u;
+            any_p = true;
+        }
+    }
+    if (any_p) {
+        CUDA_CHECK(cudaMemcpyAsync(d_samp_tau_, tau_ord, n_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+        kernels::sample_local_prob_stat(d_logits_, n_rows, v_local_, d_samp_tau_, d_samp_gmax_, d_temps_, d_samp_pstat_, stream_);
+        kernels::FilterProbStat loc_ps[kMaxVerifyRows]{};
+        CUDA_CHECK(cudaMemcpyAsync(loc_ps, d_samp_pstat_, n_rows * sizeof(kernels::FilterProbStat), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        double target_p[kMaxVerifyRows]{};
+        if (!comm_.is_distributed()) {
+            for (int i = 0; i < n_rows; ++i) {
+                double one_eq = (loc_ps[i].cnt_eq > 0u) ? (loc_ps[i].prob_eq / loc_ps[i].cnt_eq) : 0.0;
+                double z_surv = loc_ps[i].sum_gt + one_eq * std::min<double>(tie_allow[i], loc_ps[i].cnt_eq);
+                target_p[i] = static_cast<double>(top_ps[i]) * z_surv;
+            }
+        } else {
+            kernels::FilterProbStat all_ps[comm::kMaxWorld * kMaxVerifyRows]{};
+            comm_.allgather_small(loc_ps, all_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat));
+            for (int i = 0; i < n_rows; ++i) {
+                double s_gt = 0.0, s_eq = 0.0;
+                uint32_t c_eq = 0u;
+                for (int r = 0; r < comm_.world_size(); ++r) {
+                    const auto& st = all_ps[r * n_rows + i];
+                    s_gt += st.sum_gt;
+                    s_eq += st.prob_eq;
+                    c_eq += st.cnt_eq;
+                }
+                double one_eq = (c_eq > 0u) ? (s_eq / c_eq) : 0.0;
+                double z_surv = s_gt + one_eq * std::min<double>(tie_allow[i], c_eq);
+                target_p[i] = static_cast<double>(top_ps[i]) * z_surv;
+            }
+        }
+
+        uint32_t out_tau[kMaxVerifyRows]{}, above_c[kMaxVerifyRows]{}, bin_c[kMaxVerifyRows]{};
+        double   above_p[kMaxVerifyRows]{}, bin_p[kMaxVerifyRows]{};
+        int32_t  dummy_k[kMaxVerifyRows]{};
+        run_radix_4pass(act_p, tau_ord, /*mode_topp=*/true, dummy_k, target_p,
+                        out_tau, above_c, above_p, bin_c, bin_p);
+        for (int i = 0; i < n_rows; ++i) {
+            if (!act_p[i]) continue;
+            uint32_t tp = std::min(out_tau[i], gmax_ord[i]);
+            double one_p = (bin_c[i] > 0u) ? (bin_p[i] / bin_c[i]) : 0.0;
+            double rem_p = std::max(0.0, target_p[i] - above_p[i]);
+            int need_ties = (one_p > 0.0) ? std::max(1, static_cast<int>(std::ceil(rem_p / one_p))) : 1;
+            if (bin_c[i] > 0u) need_ties = std::min(need_ties, static_cast<int>(bin_c[i]));
+            if (tp > tau_ord[i]) {
+                tau_ord[i]   = tp;
+                tie_allow[i] = need_ties;
+            } else if (tp == tau_ord[i]) {
+                tie_allow[i] = std::min(tie_allow[i], need_ties);
+            }
+        }
+    }
+
+    // Step 4: Apply `min_p` cutoff: keep tokens with p_i >= min_p * p_max <=> logit >= gmax + T * log(min_p)
+    if (min_ps) {
+        for (int i = 0; i < n_rows; ++i) {
+            if (temps[i] > 1e-6f && min_ps[i] > 0.0f) {
+                const double mp = std::min<double>(min_ps[i], 1.0);
+                const float cut = static_cast<float>(static_cast<double>(gmax[i]) +
+                                                     static_cast<double>(temps[i]) * std::log(mp));
+                const uint32_t mp_ord = std::min(float_to_ord_host(cut), gmax_ord[i]);
+                if (mp_ord > tau_ord[i]) {
+                    tau_ord[i]   = mp_ord;
+                    tie_allow[i] = kVocabSize; // min_p includes all ties >= cut (and always >=1 via gmax_ord clamp)
+                }
+            }
+        }
+    }
+
+    // Step 5: Exact rank-invariant deterministic tie-break at `tau_ord` (lowest global token_id first!)
+    int32_t max_tie_gid[kMaxVerifyRows]{};
+    int32_t need_nth[kMaxVerifyRows]{};
+    bool any_tie_cap = false;
+    for (int i = 0; i < n_rows; ++i) {
+        max_tie_gid[i] = INT32_MAX;
+        need_nth[i]    = 0;
+        if (temps[i] > 1e-6f && tie_allow[i] < kVocabSize) any_tie_cap = true;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_samp_tau_, tau_ord, n_rows * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+    if (any_tie_cap) {
+        kernels::sample_local_prob_stat(d_logits_, n_rows, v_local_, d_samp_tau_, d_samp_gmax_, d_temps_, d_samp_pstat_, stream_);
+        kernels::FilterProbStat loc_ps[kMaxVerifyRows]{};
+        CUDA_CHECK(cudaMemcpyAsync(loc_ps, d_samp_pstat_, n_rows * sizeof(kernels::FilterProbStat), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        kernels::FilterProbStat all_ps[comm::kMaxWorld * kMaxVerifyRows]{};
+        if (comm_.is_distributed()) {
+            comm_.allgather_small(loc_ps, all_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat));
+        } else {
+            std::memcpy(all_ps, loc_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat));
+        }
+        bool any_nth = false;
+        for (int i = 0; i < n_rows; ++i) {
+            if (temps[i] <= 1e-6f || tie_allow[i] >= kVocabSize) continue;
+            uint32_t tot_eq = 0u, prev_eq = 0u;
+            for (int r = 0; r < comm_.world_size(); ++r) {
+                uint32_t ce = all_ps[r * n_rows + i].cnt_eq;
+                if (r < weights_.rank) prev_eq += ce;
+                tot_eq += ce;
+            }
+            if (static_cast<int32_t>(tot_eq) <= tie_allow[i]) continue; // all ties allowed!
+            const int32_t my_eq = static_cast<int32_t>(all_ps[weights_.rank * n_rows + i].cnt_eq);
+            if (static_cast<int32_t>(prev_eq) >= tie_allow[i]) {
+                max_tie_gid[i] = -1;
+            } else if (static_cast<int32_t>(prev_eq) + my_eq <= tie_allow[i]) {
+                max_tie_gid[i] = INT32_MAX;
+            } else {
+                need_nth[i] = tie_allow[i] - static_cast<int32_t>(prev_eq);
+                any_nth = true;
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_samp_max_tie_, max_tie_gid, n_rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        if (any_nth) {
+            CUDA_CHECK(cudaMemcpyAsync(d_samp_nth_, need_nth, n_rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+            kernels::sample_find_nth_tie_gid(d_logits_, n_rows, v_local_, vocab_offset_,
+                                             d_samp_tau_, d_samp_nth_, d_samp_max_tie_, stream_);
+        }
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(d_samp_max_tie_, max_tie_gid, n_rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    }
+
+    // Step 6: Final masked exact FP64 Philox4x32 Gumbel-Max + P2P/RoCE merge!
+    kernels::sample_local_shard_masked(d_logits_, n_rows, v_local_, vocab_offset_,
+                                       d_seeds_, d_steps_, d_temps_, d_samp_tau_, d_samp_max_tie_,
+                                       d_cands_, stream_);
     kernels::ShardSampleCand local_c[kMaxVerifyRows]{};
     CUDA_CHECK(cudaMemcpyAsync(local_c, d_cands_, n_rows * sizeof(kernels::ShardSampleCand), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -2302,18 +2684,21 @@ void Engine::sample_rows(
     float temp,
     float top_p,
     int32_t top_k,
-    int32_t* h_out_tokens
+    int32_t* h_out_tokens,
+    float min_p,
+    const std::vector<kernels::PenaltyEntry>* penalties
 ) {
     uint64_t h_seeds[kMaxVerifyRows];
-    float h_temps[kMaxVerifyRows], h_topps[kMaxVerifyRows];
+    float h_temps[kMaxVerifyRows], h_topps[kMaxVerifyRows], h_minps[kMaxVerifyRows];
     int32_t h_topks[kMaxVerifyRows];
     for (int i = 0; i < n_rows; ++i) {
         h_seeds[i] = seed;
         h_temps[i] = temp;
         h_topps[i] = top_p;
         h_topks[i] = top_k;
+        h_minps[i] = min_p;
     }
-    sample_rows_batch(n_rows, h_seeds, steps, h_temps, h_topps, h_topks, h_out_tokens);
+    sample_rows_batch(n_rows, h_seeds, steps, h_temps, h_topps, h_topks, h_out_tokens, h_minps, penalties);
 }
 
 // ============================================================================
@@ -2609,6 +2994,7 @@ ds41_status_t Engine::submit_impl(
     const int32_t* prompt_tokens,
     size_t prompt_len,
     const ds41_submit_opts_t& opts,
+    const ds41_sampling_ext_t& samp_ext,
     const std::vector<VlSpanMeta>& vl_metas,
     uint32_t* out_cached_tokens
 ) {
@@ -2725,6 +3111,13 @@ ds41_status_t Engine::submit_impl(
     sl.cache_salt_hash = opts.cache_salt_hash;
     sl.last_used_tick = ++tick_counter_;
     sl.params = params;
+    sl.samp_ext = samp_ext;
+    if (sl.samp_ext.repetition_penalty <= 0.0f) sl.samp_ext.repetition_penalty = 1.0f;
+    sl.all_tok_cnt.clear();
+    sl.gen_tok_cnt.clear();
+    if (sl.samp_ext.repetition_penalty != 1.0f) {
+        for (size_t i = 0; i < prompt_len; ++i) sl.all_tok_cnt[prompt_tokens[i]]++;
+    }
     sl.ignore_eos = (opts.ignore_eos != 0);
     sl.bypass_cache = bypass_cache;
     sl.cache_breakpoint = (opts.cache_breakpoint > 0 && opts.cache_breakpoint < prompt_len)
@@ -2799,6 +3192,9 @@ ds41_status_t Engine::submit_impl(
         dspark_.reset_slot(dst);
         prefix_cache_misses_.fetch_add(1);
     }
+    if (sl.cache_breakpoint > 0 && sl.cache_breakpoint <= cached + 16) {
+        sl.cache_breakpoint = 0; // Already covered by prefix cache hit (avoid tiny 1-token EOS split!)
+    }
 
     if (out_cached_tokens) *out_cached_tokens = static_cast<uint32_t>(cached);
     return DS41_OK;
@@ -2811,13 +3207,19 @@ ds41_status_t Engine::submit_ex(
     const ds41_submit_opts_t* opts,
     const ds41_image_input_t* images,
     size_t num_images,
-    uint32_t* out_cached_tokens
+    uint32_t* out_cached_tokens,
+    const ds41_sampling_ext_t* sampling_ext
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return DS41_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
     ds41_submit_opts_t sopts{};
     if (opts) sopts = *opts;
+    ds41_sampling_ext_t sext{0.0f, 1.0f, 0.0f, 0.0f};
+    if (sampling_ext) {
+        sext = *sampling_ext;
+        if (sext.repetition_penalty <= 0.0f) sext.repetition_penalty = 1.0f;
+    }
 
     // Hash Vision images on CPU first (<10 us) and skip 32-layer ViT encode for spans already
     // covered by an exact ParkedSlotPrefixManager hit -> 0.00 ms VL encode on multi-turn continuations!
@@ -2897,6 +3299,7 @@ ds41_status_t Engine::submit_ex(
         comm_.bcast_ctrl(&op, sizeof(op));
         comm_.bcast_ctrl(const_cast<ds41_req_params_t*>(&params), sizeof(params));
         comm_.bcast_ctrl(&sopts, sizeof(sopts));
+        comm_.bcast_ctrl(&sext, sizeof(sext));
         uint64_t plen = static_cast<uint64_t>(prompt_len);
         comm_.bcast_ctrl(&plen, sizeof(plen));
         comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
@@ -2912,7 +3315,7 @@ ds41_status_t Engine::submit_ex(
         }
     }
 
-    return submit_impl(params, prompt_tokens, prompt_len, sopts, vl_metas, out_cached_tokens);
+    return submit_impl(params, prompt_tokens, prompt_len, sopts, sext, vl_metas, out_cached_tokens);
 }
 
 ds41_status_t Engine::cancel_impl(uint64_t request_id) {
@@ -3037,10 +3440,15 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
         sl.prefill_done += chunk;
 
-        // Capture exact 0-ULP checkpoint at explicit `cache_breakpoint`, near-end chunk, or end-of-prefill!
+        // Capture exact 0-ULP checkpoint at explicit/auto `cache_breakpoint`, penultimate chunk,
+        // periodic 8192-token boundaries, near-end chunk, or end-of-prefill!
         if (!is_final_chunk) {
+            const int done_pos = start_pos + chunk;
+            const bool is_penultimate = (done_pos + max_prefill_chunk_ >= sl.prompt_len);
+            const bool is_periodic_8k = ((done_pos & 8191) == 0);
             if (!sl.bypass_cache && cfg_.reuse_exact &&
-                (is_bp_chunk || start_pos + chunk >= sl.prompt_len - (kSwaWindow + 1))) {
+                (is_bp_chunk || is_penultimate || is_periodic_8k ||
+                 done_pos >= sl.prompt_len - (kSwaWindow + 1))) {
                 maybe_capture_checkpoint(pf_slot, /*force=*/is_bp_chunk);
             }
         } else {
@@ -3056,10 +3464,22 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
 
             int32_t first_tok = 0;
             uint64_t step0 = static_cast<uint64_t>(sl.prompt_len);
-            sample_rows(1, sl.params.seed, &step0, sl.params.temperature, sl.params.top_p, sl.params.top_k, &first_tok);
+            std::vector<kernels::PenaltyEntry> pf_pen;
+            if (sl.samp_ext.repetition_penalty != 1.0f && !sl.all_tok_cnt.empty()) {
+                for (const auto& kv : sl.all_tok_cnt) {
+                    int lid = kv.first - vocab_offset_;
+                    if (lid >= 0 && lid < v_local_) {
+                        pf_pen.push_back(kernels::PenaltyEntry{0, lid, sl.samp_ext.repetition_penalty, 0.0f});
+                    }
+                }
+            }
+            sample_rows(1, sl.params.seed, &step0, sl.params.temperature, sl.params.top_p, sl.params.top_k,
+                        &first_tok, sl.samp_ext.min_p, pf_pen.empty() ? nullptr : &pf_pen);
             sl.generated = 1;
             sl.pending_tok = first_tok;
             sl.tokens.push_back(first_tok);
+            if (sl.samp_ext.repetition_penalty != 1.0f) sl.all_tok_cnt[first_tok]++;
+            if (sl.samp_ext.presence_penalty != 0.0f || sl.samp_ext.frequency_penalty != 0.0f) sl.gen_tok_cnt[first_tok]++;
             if (cfg_.enable_skeleton_sam) sl.sam.feed_one(first_tok);
 
             bool eos = (!sl.ignore_eos && first_tok == kEosTokenId);
@@ -3120,6 +3540,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     float    row_temps[kMaxVerifyRows]{};
     float    row_topps[kMaxVerifyRows]{};
     int32_t  row_topks[kMaxVerifyRows]{};
+    float    row_minps[kMaxVerifyRows]{};
 
     // Pass 1: Decide SAM vs Batched DSpark draft budgets across all B slots!
     // Pack C8: For B == 4, compute ONE batch-optimal uniform Dinkelbach K_batch across non-SAM slots
@@ -3298,6 +3719,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             row_temps[m] = sl.params.temperature;
             row_topps[m] = sl.params.top_p;
             row_topks[m] = sl.params.top_k;
+            row_minps[m] = sl.samp_ext.min_p;
         }
         total_M += row_len;
     }
@@ -3335,9 +3757,54 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     auto tv0 = std::chrono::steady_clock::now();
     forward_batch_meta(segs, B, total_M, batch_toks, /*engram_l1_prefetched=*/fetch_engram_early, need_dspark_taps);
 
-    // Sample all M rows in ONE exact FP64 Philox4x32 Gumbel-Max + P2P allgather!
+    // Build exact per-row repetition / presence / frequency penalties (including prior draft tokens on verify rows j>0 -> 0-ULP Spec == Pure AR!)
+    std::vector<kernels::PenaltyEntry> batch_pen;
+    for (int b = 0; b < B; ++b) {
+        const auto& sl = slots_[segs[b].slot_idx];
+        const bool has_rep = (sl.samp_ext.repetition_penalty != 1.0f && sl.samp_ext.repetition_penalty > 0.0f);
+        const bool has_pf  = (sl.samp_ext.presence_penalty != 0.0f || sl.samp_ext.frequency_penalty != 0.0f);
+        if (!has_rep && !has_pf) continue;
+        const int row_off = segs[b].row_off;
+        const int row_len = segs[b].row_len;
+        for (int j = 0; j < row_len; ++j) {
+            const int m = row_off + j;
+            // Collect local-shard unique tokens across base history + drafts[0..j-1]
+            std::unordered_map<int32_t, std::pair<int32_t, int32_t>> row_cnt; // lid -> {all_seen, gen_cnt}
+            if (has_rep) {
+                for (const auto& kv : sl.all_tok_cnt) {
+                    int lid = kv.first - vocab_offset_;
+                    if (lid >= 0 && lid < v_local_) row_cnt[lid].first += kv.second;
+                }
+            }
+            if (has_pf) {
+                for (const auto& kv : sl.gen_tok_cnt) {
+                    int lid = kv.first - vocab_offset_;
+                    if (lid >= 0 && lid < v_local_) row_cnt[lid].second += kv.second;
+                }
+            }
+            for (int d = 0; d < j; ++d) {
+                int lid = draft_toks[b][d] - vocab_offset_;
+                if (lid >= 0 && lid < v_local_) {
+                    if (has_rep) row_cnt[lid].first += 1;
+                    if (has_pf)  row_cnt[lid].second += 1;
+                }
+            }
+            for (const auto& kv : row_cnt) {
+                float rp = (has_rep && kv.second.first > 0) ? sl.samp_ext.repetition_penalty : 1.0f;
+                float ap = (has_pf && kv.second.second > 0)
+                               ? (sl.samp_ext.presence_penalty + sl.samp_ext.frequency_penalty * static_cast<float>(kv.second.second))
+                               : 0.0f;
+                if (rp != 1.0f || ap != 0.0f) {
+                    batch_pen.push_back(kernels::PenaltyEntry{m, kv.first, rp, ap});
+                }
+            }
+        }
+    }
+
+    // Sample all M rows in ONE exact FP64 Philox4x32 Gumbel-Max (+ exact distributed top_k/top_p/min_p/penalties)!
     int32_t target_toks[kMaxVerifyRows]{};
-    sample_rows_batch(total_M, row_seeds, row_steps, row_temps, row_topps, row_topks, target_toks);
+    sample_rows_batch(total_M, row_seeds, row_steps, row_temps, row_topps, row_topks, target_toks,
+                      row_minps, batch_pen.empty() ? nullptr : &batch_pen);
     auto tv1 = std::chrono::steady_clock::now();
     const float ver_ms_total = std::chrono::duration<float, std::milli>(tv1 - tv0).count();
 
@@ -3391,10 +3858,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
 
         bool finished = false;
+        const bool sl_has_rep = (sl.samp_ext.repetition_penalty != 1.0f && sl.samp_ext.repetition_penalty > 0.0f);
+        const bool sl_has_pf  = (sl.samp_ext.presence_penalty != 0.0f || sl.samp_ext.frequency_penalty != 0.0f);
         for (int j = 0; j < n_acc && !finished; ++j) {
             int32_t tok = draft_toks[b][j];
             sl.generated++;
             sl.tokens.push_back(tok);
+            if (sl_has_rep) sl.all_tok_cnt[tok]++;
+            if (sl_has_pf)  sl.gen_tok_cnt[tok]++;
             if (cfg_.enable_skeleton_sam) sl.sam.feed_one(tok);
             bool eos = (!sl.ignore_eos && tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
@@ -3408,6 +3879,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             sl.generated++;
             sl.pending_tok = next_tok;
             sl.tokens.push_back(next_tok);
+            if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
+            if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
             if (cfg_.enable_skeleton_sam) sl.sam.feed_one(next_tok);
             bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
@@ -3599,9 +4072,11 @@ int Engine::run_worker_loop() {
         } else if (op == CtrlOp::Submit) {
             ds41_req_params_t params{};
             ds41_submit_opts_t sopts{};
+            ds41_sampling_ext_t sext{0.0f, 1.0f, 0.0f, 0.0f};
             uint64_t plen = 0;
             comm_.bcast_ctrl(&params, sizeof(params));
             comm_.bcast_ctrl(&sopts, sizeof(sopts));
+            comm_.bcast_ctrl(&sext, sizeof(sext));
             comm_.bcast_ctrl(&plen, sizeof(plen));
             std::vector<int32_t> ptoks(plen);
             comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
@@ -3620,7 +4095,7 @@ int Engine::run_worker_loop() {
                     comm_.bcast_bf16_from_r0(vl_metas[i].d_embeds, static_cast<size_t>(vh.l) * kHiddenSize, stream_);
                 }
             }
-            submit_impl(params, ptoks.data(), static_cast<size_t>(plen), sopts, vl_metas, nullptr);
+            submit_impl(params, ptoks.data(), static_cast<size_t>(plen), sopts, sext, vl_metas, nullptr);
         } else if (op == CtrlOp::Cancel) {
             uint64_t rid = 0;
             comm_.bcast_ctrl(&rid, sizeof(rid));
@@ -3826,7 +4301,22 @@ ds41_status_t ds41_engine_submit_vl_ex(
     uint32_t* out_cached_tokens
 ) {
     if (!engine || !params) return DS41_ERR_INVALID_ARG;
-    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, opts, images, num_images, out_cached_tokens);
+    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, opts, images, num_images, out_cached_tokens, nullptr);
+}
+
+ds41_status_t ds41_engine_submit_ext(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_image_input_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    const ds41_sampling_ext_t* sampling_ext,
+    uint32_t* out_cached_tokens
+) {
+    if (!engine || !params) return DS41_ERR_INVALID_ARG;
+    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, opts, images, num_images, out_cached_tokens, sampling_ext);
 }
 
 ds41_status_t ds41_engine_prompt_logprobs(

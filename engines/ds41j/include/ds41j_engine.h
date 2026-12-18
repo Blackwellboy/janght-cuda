@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ds41j {
@@ -50,7 +51,8 @@ public:
         const ds41_submit_opts_t* opts,
         const ds41_image_input_t* images,
         size_t num_images,
-        uint32_t* out_cached_tokens
+        uint32_t* out_cached_tokens,
+        const ds41_sampling_ext_t* sampling_ext = nullptr
     );
     ds41_status_t prompt_logprobs(
         const int32_t* prompt_tokens,
@@ -89,10 +91,13 @@ private:
         uint64_t cache_salt_hash = 0;
         uint64_t last_used_tick = 0;
         ds41_req_params_t params{};
+        ds41_sampling_ext_t samp_ext{0.0f, 1.0f, 0.0f, 0.0f};
         bool ignore_eos = false;
         bool bypass_cache = false;
         int  cache_breakpoint = 0;          // optional explicit prompt checkpoint offset (Anthropic cache_control!)
         int  last_ckpt_gen = 0;             // generated count at last periodic decode checkpoint
+        std::unordered_map<int32_t, int32_t> all_tok_cnt; // populated ONLY when repetition_penalty != 1.0
+        std::unordered_map<int32_t, int32_t> gen_tok_cnt; // populated ONLY when presence/frequency_penalty != 0
 
         // Full token history (prompt + emitted tokens) for Engram prev3, SAM, and Prefix Cache matching!
         std::vector<int32_t> tokens;
@@ -174,6 +179,7 @@ private:
         const int32_t* prompt_tokens,
         size_t prompt_len,
         const ds41_submit_opts_t& opts,
+        const ds41_sampling_ext_t& samp_ext,
         const std::vector<VlSpanMeta>& vl_metas,
         uint32_t* out_cached_tokens
     );
@@ -216,7 +222,7 @@ private:
         bool capture_taps = true
     );
 
-    // Sample `n_rows` rows from `d_logits_` using exact FP64 Philox4x32 Gumbel-Max (+ TP merge)
+    // Sample `n_rows` rows from `d_logits_` using exact FP64 Philox4x32 Gumbel-Max (+ exact distributed top_k/top_p/min_p/penalties!)
     void sample_rows(
         int n_rows,
         uint64_t seed,
@@ -224,7 +230,9 @@ private:
         float temp,
         float top_p,
         int32_t top_k,
-        int32_t* h_out_tokens
+        int32_t* h_out_tokens,
+        float min_p = 0.0f,
+        const std::vector<kernels::PenaltyEntry>* penalties = nullptr
     );
 
     void sample_rows_batch(
@@ -234,8 +242,11 @@ private:
         const float* temps,
         const float* top_ps,
         const int32_t* top_ks,
-        int32_t* h_out_tokens
+        int32_t* h_out_tokens,
+        const float* min_ps = nullptr,
+        const std::vector<kernels::PenaltyEntry>* penalties = nullptr
     );
+    void ensure_filter_sample_scratch();
 
     // Slot management & 0-ULP Branching Prefix Cache + Decoupled ParkedPrefixPool + Host RAM L2
     int allocate_slot(int protect_slot = -1);
@@ -350,6 +361,18 @@ private:
     float*    d_topps_ = nullptr;
     int32_t*  d_topks_ = nullptr;
     kernels::ShardSampleCand* d_cands_ = nullptr;
+    // Lazy-allocated device buffers for exact distributed top_k/top_p/min_p & penalties (0 B when unused!)
+    uint8_t*                 d_samp_active_  = nullptr;
+    uint32_t*                d_samp_min_ord_ = nullptr;
+    uint32_t*                d_samp_prefix_  = nullptr;
+    float*                   d_samp_gmax_    = nullptr;
+    kernels::RadixBin*       d_samp_bins_    = nullptr;
+    kernels::FilterProbStat* d_samp_pstat_   = nullptr;
+    uint32_t*                d_samp_tau_     = nullptr;
+    int32_t*                 d_samp_max_tie_ = nullptr;
+    int32_t*                 d_samp_nth_     = nullptr;
+    kernels::PenaltyEntry*   d_pen_entries_  = nullptr;
+    size_t                   pen_entries_cap_ = 0;
 
     // 11-segment CUDA Graph cache + fixed-address batch metadata ([capture_taps][M = 1..kMaxVerifyRows])
     attn::BatchRowMeta* d_row_meta_   = nullptr;

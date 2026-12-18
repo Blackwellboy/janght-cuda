@@ -141,11 +141,25 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
 }
 
+#[allow(dead_code)]
 pub fn encode_messages_1214(
     messages: &[ChatMessage],
     thinking_mode: bool,
     reasoning_effort: u32,
 ) -> Result<EncodedPrompt, String> {
+    encode_messages_1214_with_prefill(messages, thinking_mode, reasoning_effort, false)
+        .map(|(p, _)| p)
+}
+
+/// Encode 1214 messages with optional trailing assistant prefill (`prefix: true` / Anthropic assistant prefill).
+/// Returns `(encoded_prompt, output_starts_in_thinking)` where `output_starts_in_thinking` is `true` iff
+/// the prompt ends inside an open `<think>` block (so the response parser knows whether to expect `</think>`).
+pub fn encode_messages_1214_with_prefill(
+    messages: &[ChatMessage],
+    thinking_mode: bool,
+    reasoning_effort: u32,
+    trailing_assistant_prefill: bool,
+) -> Result<(EncodedPrompt, bool), String> {
     // Merge consecutive leading `system`/`developer` messages into one leading `system`
     // message (avoiding duplicate `<｜System｜>`), and merge consecutive `tool` messages
     // into a `user` message containing ToolResult blocks (1214 spec).
@@ -197,7 +211,12 @@ pub fn encode_messages_1214(
         String::new()
     };
 
+    let total_msgs = normalized.len();
+    let mut ended_with_prefill = false;
+    let mut output_in_thinking = thinking_mode;
+
     for (idx, m) in normalized.iter().enumerate() {
+        let is_last = idx + 1 == total_msgs;
         let role = match m.role.as_str() {
             "developer" => "system",
             role => role,
@@ -234,6 +253,37 @@ pub fn encode_messages_1214(
                 }
             }
             "assistant" => {
+                let is_prefill = is_last && trailing_assistant_prefill;
+                if is_prefill {
+                    p.push_special(ASSISTANT_TOKEN);
+                    let has_text = m.blocks.iter().any(|b| matches!(b, ContentBlock::Text(t) if !t.is_empty()));
+                    let has_reasoning = m.reasoning.as_ref().is_some_and(|r| !r.is_empty());
+                    if thinking_mode && has_reasoning && !has_text && m.tool_calls.is_empty() {
+                        // Prefilling inside <think>...</think>: keep <think> open for continuation!
+                        p.push_special(THINK_START);
+                        if let Some(rc) = &m.reasoning { p.push_assistant_content(rc); }
+                        output_in_thinking = true;
+                    } else {
+                        // Prefilling final answer text (e.g. "{" or "Sure, here is..."): close </think>
+                        // and emit partial assistant text WITHOUT <｜end▁of▁sentence｜><｜Assistant｜>!
+                        if thinking_mode && has_reasoning {
+                            p.push_special(THINK_START);
+                            if let Some(rc) = &m.reasoning { p.push_assistant_content(rc); }
+                        }
+                        p.push_special(THINK_END);
+                        let mut prev_text = false;
+                        for b in &m.blocks {
+                            if let ContentBlock::Text(t) = b {
+                                if prev_text { p.push_literal("\n\n"); }
+                                p.push_assistant_content(t);
+                                prev_text = true;
+                            }
+                        }
+                        output_in_thinking = false;
+                    }
+                    ended_with_prefill = true;
+                    continue;
+                }
                 p.push_special(ASSISTANT_TOKEN);
                 if thinking_mode {
                     p.push_special(THINK_START);
@@ -286,9 +336,12 @@ pub fn encode_messages_1214(
         }
     }
 
-    p.push_special(ASSISTANT_TOKEN);
-    if thinking_mode { p.push_special(THINK_START); } else { p.push_special(THINK_END); }
-    Ok(p)
+    if !ended_with_prefill {
+        p.push_special(ASSISTANT_TOKEN);
+        if thinking_mode { p.push_special(THINK_START); } else { p.push_special(THINK_END); }
+        output_in_thinking = thinking_mode;
+    }
+    Ok((p, output_in_thinking))
 }
 
 fn encode_user_block(p: &mut EncodedPrompt, b: &ContentBlock) -> Result<(), String> {

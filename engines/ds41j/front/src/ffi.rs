@@ -5,6 +5,8 @@ use std::ffi::{c_char, c_void, CString};
 pub const DS41_ABI_VERSION: u32 = 2;
 pub const DS41_CAP_VISION_PACK_1214: u64 = 1u64 << 7;
 pub const DS41_CAP_WEIGHTLESS_GLP: u64 = 1u64 << 8;
+#[allow(dead_code)]
+pub const DS41_CAP_SAMPLING_EXT: u64 = 1u64 << 9;
 pub const DS41_GLP_ALPHA_MAX: f32 = 8.0;
 #[allow(dead_code)]
 pub const DS41_GLP_HOOK_NONE: u8 = 0;
@@ -127,8 +129,48 @@ pub struct Ds41ReqParams {
 pub struct Ds41SubmitOpts {
     pub cache_salt_hash: u64,
     pub ignore_eos: u8,
-    pub reserved: [u8; 7],
+    pub bypass_cache: u8,
+    pub reserved: [u8; 2],
+    pub cache_breakpoint: u32,
 }
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Ds41SamplingExt {
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl Default for Ds41SamplingExt {
+    fn default() -> Self {
+        Self {
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+        }
+    }
+}
+
+impl Ds41SamplingExt {
+    pub fn is_default(&self) -> bool {
+        self.min_p == 0.0
+            && (self.repetition_penalty == 1.0 || self.repetition_penalty <= 0.0)
+            && self.presence_penalty == 0.0
+            && self.frequency_penalty == 0.0
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Ds41SubmitOpts>() == 16);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_salt_hash) == 0);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, bypass_cache) == 9);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_breakpoint) == 12);
+    assert!(std::mem::size_of::<Ds41SamplingExt>() == 16);
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -214,6 +256,17 @@ type FnSubmitVlEx = unsafe extern "C" fn(
     *const Ds41SubmitOpts,
     *mut u32,
 ) -> i32;
+type FnSubmitExt = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *const Ds41ImageInput,
+    usize,
+    *const Ds41SubmitOpts,
+    *const Ds41SamplingExt,
+    *mut u32,
+) -> i32;
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
@@ -275,6 +328,7 @@ pub struct LoadedEngine {
     fn_prompt_logprobs: Option<FnPromptLogprobs>,
     fn_submit_vl: FnSubmitVl,
     fn_submit_vl_ex: Option<FnSubmitVlEx>,
+    fn_submit_ext: Option<FnSubmitExt>,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
     fn_step: FnStep,
@@ -384,6 +438,8 @@ impl LoadedEngine {
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
             let fn_submit_vl_ex: Option<FnSubmitVlEx> =
                 opt_sym("ds41_engine_submit_vl_ex").map(|p| std::mem::transmute(p));
+            let fn_submit_ext: Option<FnSubmitExt> =
+                opt_sym("ds41_engine_submit_ext").map(|p| std::mem::transmute(p));
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
@@ -459,6 +515,7 @@ impl LoadedEngine {
                 fn_prompt_logprobs,
                 fn_submit_vl,
                 fn_submit_vl_ex,
+                fn_submit_ext,
                 fn_cancel,
                 fn_abort_all,
                 fn_step,
@@ -562,6 +619,7 @@ impl LoadedEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn submit_vl_ex(
         &self,
         params: &Ds41ReqParams,
@@ -569,10 +627,37 @@ impl LoadedEngine {
         images: &[Ds41ImageInput],
         opts: &Ds41SubmitOpts,
     ) -> Result<u32, i32> {
-        if images.is_empty() {
-            return self.submit_ex(params, prompt, opts);
-        }
-        if let Some(f) = self.fn_submit_vl_ex {
+        self.submit_ext(params, prompt, images, opts, &Ds41SamplingExt::default())
+    }
+
+    pub fn submit_ext(
+        &self,
+        params: &Ds41ReqParams,
+        prompt: &[i32],
+        images: &[Ds41ImageInput],
+        opts: &Ds41SubmitOpts,
+        sampling_ext: &Ds41SamplingExt,
+    ) -> Result<u32, i32> {
+        if let Some(f) = self.fn_submit_ext {
+            let mut cached: u32 = 0;
+            let img_ptr = if images.is_empty() { std::ptr::null() } else { images.as_ptr() };
+            let rc = unsafe {
+                f(
+                    self.eng,
+                    params,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    img_ptr,
+                    images.len(),
+                    opts,
+                    sampling_ext,
+                    &mut cached,
+                )
+            };
+            if rc == DS41_OK { Ok(cached) } else { Err(rc) }
+        } else if images.is_empty() {
+            self.submit_ex(params, prompt, opts)
+        } else if let Some(f) = self.fn_submit_vl_ex {
             let mut cached: u32 = 0;
             let rc = unsafe {
                 f(

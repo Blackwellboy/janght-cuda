@@ -150,15 +150,18 @@ static bool run_single_request(
     bool ignore_eos,
     GenResult& res,
     const ds41_image_input_t* images = nullptr,
-    size_t num_images = 0
+    size_t num_images = 0,
+    float top_p_ovr = -1.0f,
+    int32_t top_k_ovr = 0,
+    const ds41_sampling_ext_t* samp_ext = nullptr
 ) {
     res = GenResult{};
     ds41_req_params_t p{};
     p.request_id = req_id;
     p.max_tokens = max_tokens;
     p.temperature = temp;
-    p.top_p = (temp > 0.0f) ? 0.95f : 1.0f;
-    p.top_k = 0;
+    p.top_p = (top_p_ovr > 0.0f) ? top_p_ovr : ((temp > 0.0f) ? 0.95f : 1.0f);
+    p.top_k = top_k_ovr;
     p.seed = seed;
 
     ds41_submit_opts_t opts{};
@@ -170,7 +173,9 @@ static bool run_single_request(
 
     auto t_start = Clock::now();
     ds41_status_t st = DS41_OK;
-    if (images && num_images > 0) {
+    if (samp_ext != nullptr) {
+        st = ds41_engine_submit_ext(eng, &p, prompt.data(), prompt.size(), images, num_images, &opts, samp_ext, &res.cached_tokens);
+    } else if (images && num_images > 0) {
         st = ds41_engine_submit_vl_ex(eng, &p, prompt.data(), prompt.size(), images, num_images, &opts, &res.cached_tokens);
     } else {
         st = ds41_engine_submit_ex(eng, &p, prompt.data(), prompt.size(), &opts, &res.cached_tokens);
@@ -325,7 +330,8 @@ int main(int argc, char** argv) {
     // PHASE A: Pure AR Reference + 11-Segment CUDA Graphs Parity + Cold Load
     // ------------------------------------------------------------------------
     std::vector<int32_t> prompt_64 = make_prompt_tokens(64, 1001, false);
-    std::vector<int32_t> ref_greedy_ar, ref_stoch_ar;
+    std::vector<int32_t> ref_greedy_ar, ref_stoch_ar, ref_full_samp_ar;
+    const ds41_sampling_ext_t full_samp_ext{0.05f, 1.15f, 0.20f, 0.10f};
 
     if (run_parity || run_perf) {
         std::printf("\n[1/6] Pure AR (DS41J_DISABLE_SPEC=1) + Cold Load + AR Decode Perf...\n");
@@ -358,9 +364,17 @@ int main(int argc, char** argv) {
         std::printf("  => Pure AR (M=1, Graphs ON) MEDIAN: %.2f tok/s\n", median_of(ar_tps));
 
         if (run_parity) {
-            GenResult rs{};
+            GenResult rs{}, rfull{}, rtopk1{};
             run_single_request(eng_ar, next_req_id++, prompt_64, 64, 0.7f, 777777ULL, 1999, true, rs);
             ref_stoch_ar = rs.tokens;
+            // Full distributed GPU sampling (top_k=40, top_p=0.9, min_p=0.05, rep=1.15, pres=0.2, freq=0.1)
+            run_single_request(eng_ar, next_req_id++, prompt_64, 64, 0.8f, 888888ULL, 1998, true, rfull,
+                               nullptr, 0, 0.90f, 40, &full_samp_ext);
+            ref_full_samp_ar = rfull.tokens;
+            // Exact top_k=1 with T=0.8 MUST equal Greedy T=0 0-ULP bit-exact!
+            run_single_request(eng_ar, next_req_id++, prompt_64, gen_tokens, 0.8f, 999999ULL, 1997, true, rtopk1,
+                               nullptr, 0, 1.0f, 1, nullptr);
+            if (!compare_token_vecs("Distributed GPU top_k=1 (T=0.8) == Greedy (T=0)", ref_greedy_ar, rtopk1.tokens)) ++failures;
         }
         ds41_engine_destroy(eng_ar);
 
@@ -420,9 +434,14 @@ int main(int argc, char** argv) {
         std::printf("  => Adaptive DSpark+SAM Prose MEDIAN: %.2f tok/s\n", median_of(spec_tps));
 
         if (run_parity && !ref_stoch_ar.empty()) {
-            GenResult rs{};
+            GenResult rs{}, rfull{};
             run_single_request(eng, next_req_id++, prompt_64, 64, 0.7f, 777777ULL, 3199, true, rs);
-            if (!compare_token_vecs("DSpark+SAM vs Pure AR (Stochastic T=0.7 Philox)", ref_stoch_ar, rs.tokens)) ++failures;
+            if (!compare_token_vecs("DSpark+SAM vs Pure AR (Stochastic T=0.7 top_p=0.95 Philox)", ref_stoch_ar, rs.tokens)) ++failures;
+            if (!ref_full_samp_ar.empty()) {
+                run_single_request(eng, next_req_id++, prompt_64, 64, 0.8f, 888888ULL, 3198, true, rfull,
+                                   nullptr, 0, 0.90f, 40, &full_samp_ext);
+                if (!compare_token_vecs("DSpark+SAM vs Pure AR (top_k=40+top_p=0.9+min_p=0.05+rep/pres/freq)", ref_full_samp_ar, rfull.tokens)) ++failures;
+            }
         }
 
         // Repetitive / Edit Skeleton SAM workload

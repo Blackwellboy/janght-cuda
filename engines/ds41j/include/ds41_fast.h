@@ -21,6 +21,7 @@ extern "C" {
 #define DS41_CAP_ENGRAM_DRAFT_PF   (1ULL << 6)
 #define DS41_CAP_VISION_PACK_1214  (1ULL << 7)
 #define DS41_CAP_WEIGHTLESS_GLP    (1ULL << 8)
+#define DS41_CAP_SAMPLING_EXT      (1ULL << 9)
 
 // Weightless GLP hook points reported in ds41_engine_info_t::glp_hook_point
 #define DS41_GLP_HOOK_NONE                0u
@@ -243,6 +244,30 @@ ds41_status_t ds41_engine_submit_vl_ex(
     const ds41_image_input_t* images,
     size_t num_images,
     const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+);
+// Optional extended sampling parameters for ds41_engine_submit_ext() (zero-initialized = no-op defaults).
+typedef struct ds41_sampling_ext_t {
+    float min_p;                  // offset  0 (4 B): [0, 1]; 0 = disabled
+    float repetition_penalty;     // offset  4 (4 B): > 0; 0 or 1.0 = disabled (HF/vLLM prompt+gen)
+    float presence_penalty;       // offset  8 (4 B): [-2, 2]; 0 = disabled (OpenAI gen)
+    float frequency_penalty;      // offset 12 (4 B): [-2, 2]; 0 = disabled (OpenAI gen)
+} ds41_sampling_ext_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(ds41_sampling_ext_t) == 16, "ds41_sampling_ext_t ABI v2 size mismatch");
+#endif
+
+// Extended Multimodal + Sampling submission (superset of submit_ex and submit_vl_ex).
+ds41_status_t ds41_engine_submit_ext(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_image_input_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    const ds41_sampling_ext_t* sampling_ext,
     uint32_t* out_cached_tokens
 );
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id);

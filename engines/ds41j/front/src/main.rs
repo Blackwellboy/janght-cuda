@@ -59,12 +59,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn format_anthropic_usage_fields(
     prompt_tokens: usize,
     cached_tokens: u32,
     output_tokens: usize,
 ) -> String {
-    if cached_tokens > 0 {
+    format_anthropic_usage_fields_ext(prompt_tokens, cached_tokens, 0, output_tokens, false)
+}
+
+fn format_anthropic_usage_fields_ext(
+    prompt_tokens: usize,
+    cached_tokens: u32,
+    cache_creation_tokens: u32,
+    output_tokens: usize,
+    emit_cache_creation: bool,
+) -> String {
+    if emit_cache_creation {
+        let uncached = prompt_tokens
+            .saturating_sub(cached_tokens as usize)
+            .saturating_sub(cache_creation_tokens as usize);
+        format!(
+            "\"input_tokens\":{uncached},\"cache_creation_input_tokens\":{cache_creation_tokens},\"cache_read_input_tokens\":{cached_tokens},\"output_tokens\":{output_tokens}"
+        )
+    } else if cached_tokens > 0 {
         let uncached = prompt_tokens.saturating_sub(cached_tokens as usize);
         format!(
             "\"input_tokens\":{uncached},\"cache_read_input_tokens\":{cached_tokens},\"output_tokens\":{output_tokens}"
@@ -72,6 +91,17 @@ fn format_anthropic_usage_fields(
     } else {
         format!("\"input_tokens\":{prompt_tokens},\"output_tokens\":{output_tokens}")
     }
+}
+
+fn cors_preflight_response() -> String {
+    "HTTP/1.1 204 No Content\r\n\
+     Access-Control-Allow-Origin: *\r\n\
+     Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+     Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta\r\n\
+     Access-Control-Max-Age: 86400\r\n\
+     Content-Length: 0\r\n\
+     Connection: close\r\n\r\n"
+        .to_string()
 }
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -946,9 +976,12 @@ fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, Str
         let function = if let Some(function) = tool.get("function") {
             function
         } else {
-            // Anthropic input_schema is the OpenAI function's parameters object.
+            // Anthropic input_schema OR OpenAI Responses flat function parameters object.
             let name = tool.get("name").ok_or("missing tool name")?;
-            let schema = tool.get("input_schema").ok_or("missing input_schema")?;
+            let schema = tool
+                .get("input_schema")
+                .or_else(|| tool.get("parameters"))
+                .ok_or("missing input_schema")?;
             let mut fields = vec![("name".to_string(), name.clone())];
             if let Some(description) = tool.get("description") {
                 fields.push(("description".to_string(), description.clone()));
@@ -1187,13 +1220,145 @@ fn json_bool_or(root: &JsonVal, key: &str, default: bool) -> bool {
     root.get(key).and_then(JsonVal::as_bool).unwrap_or(default)
 }
 
+fn thinking_flag_allowed(val: Option<&JsonVal>) -> bool {
+    match val {
+        None | Some(JsonVal::Null) => true,
+        Some(JsonVal::Bool(b)) => *b,
+        Some(JsonVal::Str(s)) => !matches!(s.as_str(), "disabled" | "off" | "none" | "false"),
+        Some(JsonVal::Obj(_)) => {
+            !matches!(val.and_then(|v| v.get("type")).and_then(JsonVal::as_str), Some("disabled" | "off" | "none"))
+        }
+        _ => true,
+    }
+}
+
 fn thinking_allowed(root: &JsonVal) -> bool {
     json_bool_or(root, "enable_thinking", true)
-        && json_bool_or(root, "thinking", true)
+        && thinking_flag_allowed(root.get("thinking"))
         && root.get("chat_template_kwargs").is_none_or(|kwargs| {
             json_bool_or(kwargs, "enable_thinking", true)
-                && json_bool_or(kwargs, "thinking", true)
+                && thinking_flag_allowed(kwargs.get("thinking"))
         })
+}
+
+fn parse_effort_json_val(val: &JsonVal) -> Option<i32> {
+    match val {
+        JsonVal::Str(s) => match s.as_str() {
+            "none" => Some(0),
+            "minimal" | "low" => Some(50),
+            "medium" | "high" | "xhigh" => Some(75),
+            "max" => Some(100),
+            _ => None,
+        },
+        JsonVal::Num(n) => n.parse::<i32>().ok().filter(|v| (0..=100).contains(v)),
+        _ => None,
+    }
+}
+
+fn parse_sampling_ext(root: &JsonVal, anthropic_fmt: bool) -> Result<ffi::Ds41SamplingExt, String> {
+    let err = |key: &str, msg: &str| {
+        if anthropic_fmt {
+            anthropic_invalid_error(&format!("{key}: {msg}"))
+        } else {
+            sampling_error(key, msg, "invalid_parameter")
+        }
+    };
+    let num = |key: &str, default: f64| match root.get(key) {
+        None | Some(JsonVal::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| err(key, "Expected a finite number")),
+    };
+    let min_p = num("min_p", 0.0)?;
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err(err("min_p", "Expected min_p in [0, 1]"));
+    }
+    let rep_pen = num("repetition_penalty", 1.0)?;
+    if !(rep_pen > 0.0 && rep_pen <= 100.0) {
+        return Err(err("repetition_penalty", "Expected repetition_penalty in (0, 100]"));
+    }
+    let pres_pen = num("presence_penalty", 0.0)?;
+    if !(-2.0..=2.0).contains(&pres_pen) {
+        return Err(err("presence_penalty", "Expected presence_penalty in [-2, 2]"));
+    }
+    let freq_pen = num("frequency_penalty", 0.0)?;
+    if !(-2.0..=2.0).contains(&freq_pen) {
+        return Err(err("frequency_penalty", "Expected frequency_penalty in [-2, 2]"));
+    }
+    Ok(ffi::Ds41SamplingExt {
+        min_p: min_p as f32,
+        repetition_penalty: rep_pen as f32,
+        presence_penalty: pres_pen as f32,
+        frequency_penalty: freq_pen as f32,
+    })
+}
+
+fn openai_has_trailing_assistant_prefill(root: &JsonVal) -> bool {
+    if json_bool_or(root, "continue_final_message", false) {
+        return root
+            .get("messages")
+            .and_then(JsonVal::as_arr)
+            .and_then(|a| a.last())
+            .and_then(|m| m.get("role"))
+            .and_then(JsonVal::as_str)
+            == Some("assistant");
+    }
+    root.get("messages")
+        .and_then(JsonVal::as_arr)
+        .and_then(|a| a.last())
+        .is_some_and(|m| {
+            m.get("role").and_then(JsonVal::as_str) == Some("assistant")
+                && json_bool_or(m, "prefix", false)
+        })
+}
+
+fn anthropic_has_trailing_assistant_prefill(msgs: &[encoding1214::ChatMessage]) -> bool {
+    msgs.last().is_some_and(|m| m.role == "assistant")
+}
+
+fn block_has_cache_control(val: &JsonVal) -> bool {
+    match val {
+        JsonVal::Obj(_) => matches!(val.get("cache_control"), Some(JsonVal::Obj(_))),
+        JsonVal::Arr(items) => items.iter().any(block_has_cache_control),
+        _ => false,
+    }
+}
+
+/// Detect Anthropic `cache_control` breakpoints and return `(has_cache_control, breakpoint_msg_count)`
+/// where `breakpoint_msg_count` is the count of prefix messages covered by the last `cache_control`
+/// marker (0 = none or whole prompt).
+fn anthropic_cache_control_markers(root: &JsonVal, has_top_system: bool) -> (bool, usize) {
+    let mut has_cc = false;
+    let mut bp_msg_count = 0usize;
+    if let Some(sys) = root.get("system") {
+        if block_has_cache_control(sys) {
+            has_cc = true;
+            if has_top_system {
+                bp_msg_count = 1;
+            }
+        }
+    }
+    if let Some(tools) = root.get("tools") {
+        if block_has_cache_control(tools) {
+            has_cc = true;
+            if has_top_system {
+                bp_msg_count = bp_msg_count.max(1);
+            }
+        }
+    }
+    if let Some(arr) = root.get("messages").and_then(JsonVal::as_arr) {
+        let offset = usize::from(has_top_system);
+        for (idx, msg) in arr.iter().enumerate() {
+            let msg_cc = block_has_cache_control(msg)
+                || msg.get("content").is_some_and(block_has_cache_control);
+            if msg_cc {
+                has_cc = true;
+                bp_msg_count = offset + idx + 1;
+            }
+        }
+    }
+    (has_cc, bp_msg_count)
 }
 
 fn parse_seed(value: &str) -> Option<u64> {
@@ -1268,13 +1433,8 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(invalid("top_p", "Expected top_p in (0, 1]"));
     }
-    if temperature > 0.0 && (top_p < 1.0 || top_k > 0) {
-        return Err(sampling_error(
-            if top_p < 1.0 { "top_p" } else { "top_k" },
-            "TP4 sampling with temperature > 0 requires top_p=1 and top_k=0 or -1",
-            "unsupported_sampling_parameter",
-        ));
-    }
+    // Validate extended sampling parameters (min_p, repetition/presence/frequency_penalty)
+    let _ = parse_sampling_ext(root, false)?;
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => Some(next_random_seed()),
         Some(JsonVal::Num(n)) => parse_seed(n),
@@ -1288,18 +1448,22 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
             _ => None,
         };
         match n {
-            Some(v) if v >= 1 => Ok(v.min(32768) as i32),
+            Some(v) if v >= 1 => Ok(v.min(i32::MAX as i64) as i32),
             _ => Err(invalid(key, "Expected an integer >= 1")),
         }
     };
-    let completion_limit = max_tok_clamped("max_completion_tokens", DEFAULT_MAX_TOKENS)?;
+    let output_limit = max_tok_clamped("max_output_tokens", DEFAULT_MAX_TOKENS)?;
+    let completion_limit = max_tok_clamped("max_completion_tokens", output_limit)?;
     let max_tokens = max_tok_clamped("max_tokens", completion_limit)?;
-    let reasoning_effort = match root.get("reasoning_effort").and_then(JsonVal::as_str) {
-        Some("none") => 0,
-        Some("minimal" | "low") => 50,
-        Some("medium" | "high" | "xhigh") => 75,
-        Some("max") => 100,
-        _ => integer("reasoning_effort", 75, 0, 100)?,
+    let effort_val = root
+        .get("reasoning_effort")
+        .or_else(|| root.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")))
+        .or_else(|| root.get("reasoning").and_then(|r| r.get("effort")))
+        .or_else(|| root.get("output_config").and_then(|oc| oc.get("effort")));
+    let reasoning_effort = match effort_val {
+        None | Some(JsonVal::Null) => 75,
+        Some(v) => parse_effort_json_val(v)
+            .ok_or_else(|| invalid("reasoning_effort", "Expected an integer in [0, 100] or effort name"))?,
     };
     let reasoning_effort = if thinking_allowed(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
@@ -1330,7 +1494,13 @@ fn parse_submit_opts(root: &JsonVal) -> Result<ffi::Ds41SubmitOpts, String> {
         Some(JsonVal::Bool(b)) => *b,
         _ => return Err(sampling_error("ignore_eos", "Expected a boolean", "invalid_parameter")),
     };
-    let cache_salt_hash = match root.get("cache_salt") {
+    let bypass_cache = match root.get("cache_prompt") {
+        None | Some(JsonVal::Null) => false,
+        Some(JsonVal::Bool(b)) => !*b,
+        _ => return Err(sampling_error("cache_prompt", "Expected a boolean", "invalid_parameter")),
+    };
+    let salt_val = root.get("cache_salt").or_else(|| root.get("prompt_cache_key"));
+    let cache_salt_hash = match salt_val {
         None | Some(JsonVal::Null) => 0u64,
         Some(JsonVal::Str(s)) => hash_cache_salt(s),
         _ => return Err(sampling_error("cache_salt", "Expected a string", "invalid_parameter")),
@@ -1338,7 +1508,9 @@ fn parse_submit_opts(root: &JsonVal) -> Result<ffi::Ds41SubmitOpts, String> {
     Ok(ffi::Ds41SubmitOpts {
         cache_salt_hash,
         ignore_eos: u8::from(ignore_eos),
-        reserved: [0u8; 7],
+        bypass_cache: u8::from(bypass_cache),
+        reserved: [0u8; 2],
+        cache_breakpoint: 0,
     })
 }
 
@@ -1425,15 +1597,14 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
     let max_tokens = match root.get("max_tokens") {
         None | Some(JsonVal::Null) => DEFAULT_MAX_TOKENS,
         Some(JsonVal::Num(n)) => match n.parse::<i64>().ok() {
-            Some(v) if v >= 1 => v.min(32768) as i32,
+            Some(v) if v >= 1 => v.min(i32::MAX as i64) as i32,
             _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
         },
         _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
     };
     let top_p = number("top_p", 1.0)?;
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
-    let default_temp = if top_p < 1.0 || top_k > 0 { 0.0 } else { 1.0 };
-    let temperature = number("temperature", default_temp)?;
+    let temperature = number("temperature", 1.0)?;
     if temperature < 0.0 || !(temperature as f32).is_finite()
         || (temperature > 0.0 && temperature as f32 == 0.0)
     {
@@ -1442,11 +1613,7 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
     if top_p as f32 <= 0.0 || top_p > 1.0 {
         return Err(anthropic_invalid_error("top_p: expected a float in (0, 1]"));
     }
-    if temperature > 0.0 && (top_p < 1.0 || top_k > 0) {
-        return Err(anthropic_invalid_error(
-            "TP4 sampling with temperature > 0 requires top_p=1 and top_k=0 or -1",
-        ));
-    }
+    let _ = parse_sampling_ext(root, true)?;
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => Some(next_random_seed()),
         Some(JsonVal::Num(n)) => parse_seed(n),
@@ -1520,6 +1687,7 @@ struct SubmitJob {
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
     opts: ffi::Ds41SubmitOpts,
+    sampling_ext: ffi::Ds41SamplingExt,
     reply_rc: SyncSender<Result<u32, i32>>,
     tok_tx: SyncSender<StepResult>,
     queued_at: Option<Instant>,
@@ -1851,7 +2019,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         opts: ffi::Ds41SubmitOpts,
     ) -> Result<(Receiver<StepResult>, u32), i32> {
-        self.submit_inner(params, prompt_ids, Vec::new(), opts)
+        self.submit_inner(params, prompt_ids, Vec::new(), opts, ffi::Ds41SamplingExt::default())
     }
 
     fn submit_vl(
@@ -1860,8 +2028,14 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
     ) -> Result<Receiver<StepResult>, i32> {
-        self.submit_inner(params, prompt_ids, images, ffi::Ds41SubmitOpts::default())
-            .map(|(rx, _)| rx)
+        self.submit_inner(
+            params,
+            prompt_ids,
+            images,
+            ffi::Ds41SubmitOpts::default(),
+            ffi::Ds41SamplingExt::default(),
+        )
+        .map(|(rx, _)| rx)
     }
 
     fn submit_vl_ex(
@@ -1871,7 +2045,18 @@ impl EngineDriver {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
     ) -> Result<(Receiver<StepResult>, u32), i32> {
-        self.submit_inner(params, prompt_ids, images, opts)
+        self.submit_inner(params, prompt_ids, images, opts, ffi::Ds41SamplingExt::default())
+    }
+
+    fn submit_ext(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        sampling_ext: ffi::Ds41SamplingExt,
+    ) -> Result<(Receiver<StepResult>, u32), i32> {
+        self.submit_inner(params, prompt_ids, images, opts, sampling_ext)
     }
 
     fn submit_inner(
@@ -1880,6 +2065,7 @@ impl EngineDriver {
         prompt_ids: Vec<i32>,
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
+        sampling_ext: ffi::Ds41SamplingExt,
     ) -> Result<(Receiver<StepResult>, u32), i32> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
@@ -1888,6 +2074,7 @@ impl EngineDriver {
             prompt_ids,
             images,
             opts,
+            sampling_ext,
             reply_rc: reply_tx,
             tok_tx,
             queued_at: self.profile.then(Instant::now),
@@ -2140,7 +2327,7 @@ fn driver_loop(
             }
             let req_id = job.params.request_id;
             let timing = job.queued_at.filter(|_| solo).map(|queued| (queued, Instant::now()));
-            let res = if job.images.is_empty() {
+            let res = if job.images.is_empty() && job.sampling_ext.is_default() {
                 engine.submit_ex(&job.params, &job.prompt_ids, &job.opts)
             } else {
                 let c_imgs: Vec<ffi::Ds41ImageInput> = job
@@ -2156,7 +2343,7 @@ fn driver_loop(
                         span_len: img.span_tokens,
                     })
                     .collect();
-                engine.submit_vl_ex(&job.params, &job.prompt_ids, &c_imgs, &job.opts)
+                engine.submit_ext(&job.params, &job.prompt_ids, &c_imgs, &job.opts, &job.sampling_ext)
             };
             if res.is_ok() {
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
@@ -2427,6 +2614,20 @@ trait EngineBackend {
     ) -> Result<(StepRecv<'a>, u32), i32> {
         self.submit_request_vl(params, prompt_ids, images).map(|rx| (rx, 0u32))
     }
+    fn submit_request_ext<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        _sampling_ext: ffi::Ds41SamplingExt,
+    ) -> Result<(StepRecv<'a>, u32), i32> {
+        if images.is_empty() {
+            self.submit_request_ex(params, prompt_ids, opts)
+        } else {
+            self.submit_request_vl_ex(params, prompt_ids, images, opts)
+        }
+    }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
     fn queue_depth(&self) -> u64 {
         0
@@ -2504,6 +2705,26 @@ impl EngineBackend for EngineDriver {
         opts: ffi::Ds41SubmitOpts,
     ) -> Result<(StepRecv<'a>, u32), i32> {
         let (rx, cached) = self.submit_vl_ex(params, prompt_ids, images, opts)?;
+        Ok((
+            StepRecv::Driver {
+                driver: self,
+                req_id: params.request_id,
+                rx,
+                finished: false,
+            },
+            cached,
+        ))
+    }
+
+    fn submit_request_ext<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        sampling_ext: ffi::Ds41SamplingExt,
+    ) -> Result<(StepRecv<'a>, u32), i32> {
+        let (rx, cached) = self.submit_ext(params, prompt_ids, images, opts, sampling_ext)?;
         Ok((
             StepRecv::Driver {
                 driver: self,
@@ -2617,7 +2838,18 @@ impl EngineBackend for ffi::LoadedEngine {
         images: Vec<vision::PreparedImage>,
         opts: ffi::Ds41SubmitOpts,
     ) -> Result<(StepRecv<'a>, u32), i32> {
-        let cached = if images.is_empty() {
+        self.submit_request_ext(params, prompt_ids, images, opts, ffi::Ds41SamplingExt::default())
+    }
+
+    fn submit_request_ext<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+        sampling_ext: ffi::Ds41SamplingExt,
+    ) -> Result<(StepRecv<'a>, u32), i32> {
+        let cached = if images.is_empty() && sampling_ext.is_default() {
             self.submit_ex(params, &prompt_ids, &opts)?
         } else {
             let c_imgs: Vec<ffi::Ds41ImageInput> = images
@@ -2632,7 +2864,7 @@ impl EngineBackend for ffi::LoadedEngine {
                     span_len: img.span_tokens,
                 })
                 .collect();
-            self.submit_vl_ex(params, &prompt_ids, &c_imgs, &opts)?
+            self.submit_ext(params, &prompt_ids, &c_imgs, &opts, &sampling_ext)?
         };
         Ok((
             StepRecv::Direct {
@@ -3170,12 +3402,40 @@ fn format_anthropic_message_response_with_stop(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn format_anthropic_message_response_with_stop_and_cache(
     req_id: u64,
     stream: bool,
     prompt_tokens: usize,
     cached_tokens: u32,
+    completion_tokens: usize,
+    finish_reason_code: u8,
+    parsed: &dsml_parser::ParsedCompletion,
+    matched_stop: Option<&str>,
+) -> String {
+    format_anthropic_message_response_full(
+        req_id,
+        stream,
+        prompt_tokens,
+        cached_tokens,
+        0,
+        false,
+        completion_tokens,
+        finish_reason_code,
+        parsed,
+        matched_stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_anthropic_message_response_full(
+    req_id: u64,
+    stream: bool,
+    prompt_tokens: usize,
+    cached_tokens: u32,
+    cache_creation_tokens: u32,
+    emit_cache_creation: bool,
     completion_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
@@ -3214,7 +3474,13 @@ fn format_anthropic_message_response_with_stop_and_cache(
     if stream {
         let mut sse = String::new();
         let anth_model = served_model_name("DeepSeek-V4.1-Flash-1214");
-        let start_usage = format_anthropic_usage_fields(prompt_tokens, cached_tokens, 0);
+        let start_usage = format_anthropic_usage_fields_ext(
+            prompt_tokens,
+            cached_tokens,
+            cache_creation_tokens,
+            0,
+            emit_cache_creation,
+        );
         sse.push_str(&format!(
             "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{anth_model}\",\"content\":[],\"usage\":{{{start_usage}}}}}}}\n\n"
         ));
@@ -3318,7 +3584,13 @@ fn format_anthropic_message_response_with_stop_and_cache(
             content_blocks.push("{\"type\":\"text\",\"text\":\"\"}".to_string());
         }
         let anth_model = served_model_name("DeepSeek-V4.1-Flash-1214");
-        let usage_fields = format_anthropic_usage_fields(prompt_tokens, cached_tokens, completion_tokens);
+        let usage_fields = format_anthropic_usage_fields_ext(
+            prompt_tokens,
+            cached_tokens,
+            cache_creation_tokens,
+            completion_tokens,
+            emit_cache_creation,
+        );
         let resp_body = format!(
             "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{anth_model}\",\
               \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field},\
@@ -3430,7 +3702,7 @@ fn handle_chat_completions<B: EngineBackend>(
 fn prepare_chat_with_vision(
     root: &JsonVal,
     vision_enabled: bool,
-) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
+) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>, bool), String> {
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let params = parse_chat_req_params(root, req_id)?;
     let (msgs, images) = parse_chat_messages_with_images(root, vision_enabled).map_err(|err| {
@@ -3442,25 +3714,88 @@ fn prepare_chat_with_vision(
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
         http_json_error(status, &msg)
     })?;
-    let encoded = encoding1214::encode_messages_1214(
+    let trailing_prefill = openai_has_trailing_assistant_prefill(root);
+    let (encoded, output_in_thinking) = encoding1214::encode_messages_1214_with_prefill(
         &msgs,
         params.thinking_mode != 0,
         params.reasoning_effort as u32,
+        trailing_prefill,
     )
     .map_err(|err| {
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
         http_json_error("400 Bad Request", &msg)
     })?;
-    Ok((params, encoded, images))
+    Ok((params, encoded, images, output_in_thinking))
 }
 
 #[cfg(test)]
 fn prepare_chat(
     root: &JsonVal,
 ) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
-    prepare_chat_with_vision(root, false)
+    prepare_chat_with_vision(root, false).map(|(p, e, i, _)| (p, e, i))
 }
 
+/// Fast O(N) scan (zero double-BPE!) for the automatic shared-prefix cache breakpoint:
+/// returns the token index of the last `<｜User｜>` boundary when `>= min_tokens` and `< prompt_ids.len()`.
+/// Because `encoding1214` strictly prevents special-token injection inside literal text,
+/// `<｜User｜>` ONLY appears at genuine turn boundaries (right after `system` or prior `assistant + EOS`).
+fn auto_prefix_breakpoint_tok(
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    prompt_ids: &[i32],
+    min_tokens: usize,
+) -> u32 {
+    let Some(user_id) = tokenizer.special_token_id(encoding1214::USER_TOKEN) else {
+        return 0;
+    };
+    if let Some(pos) = prompt_ids.iter().rposition(|&id| id == user_id) {
+        if pos >= min_tokens && pos < prompt_ids.len() {
+            return pos as u32;
+        }
+    }
+    0
+}
+
+fn exact_anthropic_breakpoint_tok(
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    msgs: &[encoding1214::ChatMessage],
+    bp_msg_count: usize,
+    thinking_on: bool,
+    effort: u32,
+    prompt_ids: &[i32],
+) -> u32 {
+    if bp_msg_count == 0 || bp_msg_count >= msgs.len() {
+        return 0;
+    }
+    // Fast path: system-prompt breakpoint sits right at the first `<｜User｜>` special token (O(N), zero re-BPE!).
+    if bp_msg_count == 1 && msgs[0].role == "system" {
+        if let Some(user_id) = tokenizer.special_token_id(encoding1214::USER_TOKEN) {
+            if let Some(pos) = prompt_ids.iter().position(|&id| id == user_id) {
+                if pos > 0 && pos < prompt_ids.len() {
+                    return pos as u32;
+                }
+            }
+        }
+    }
+    if let Ok((bp_enc, _)) = encoding1214::encode_messages_1214_with_prefill(
+        &msgs[..bp_msg_count],
+        thinking_on,
+        effort,
+        false,
+    ) {
+        let bp_ids = tokenizer.encode_prompt(&bp_enc);
+        let common = bp_ids
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common > 0 && common < prompt_ids.len() {
+            return common as u32;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
 fn submit_chat<'a, B: EngineBackend>(
     backend: &'a B,
     root: &JsonVal,
@@ -3468,23 +3803,40 @@ fn submit_chat<'a, B: EngineBackend>(
     prompt_ids: Vec<i32>,
     images: Vec<vision::PreparedImage>,
 ) -> Result<(StepRecv<'a>, u32), String> {
-    let opts = parse_submit_opts(root)?;
+    submit_chat_with_bp(backend, root, params, prompt_ids, images, 0)
+}
+
+fn submit_chat_with_bp<'a, B: EngineBackend>(
+    backend: &'a B,
+    root: &JsonVal,
+    params: &mut ffi::Ds41ReqParams,
+    prompt_ids: Vec<i32>,
+    images: Vec<vision::PreparedImage>,
+    auto_cache_breakpoint: u32,
+) -> Result<(StepRecv<'a>, u32), String> {
+    let mut opts = parse_submit_opts(root)?;
+    let samp_ext = parse_sampling_ext(root, false)?;
     let prompt_len = prompt_ids.len();
+    if opts.bypass_cache == 0 && opts.cache_breakpoint == 0 && images.is_empty() &&
+        auto_cache_breakpoint > 0 && (auto_cache_breakpoint as usize) < prompt_len
+    {
+        opts.cache_breakpoint = auto_cache_breakpoint;
+    }
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
         return Err(sampling_error("messages", "No context left for completion", "context_length_exceeded"));
     }
-    if ["max_tokens", "max_completion_tokens"].iter()
+    if ["max_tokens", "max_completion_tokens", "max_output_tokens"].iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
         params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(i32::MAX as usize) as i32;
     }
-    let res = if images.is_empty() {
+    let res = if images.is_empty() && samp_ext.is_default() {
         backend.submit_request_ex(params, prompt_ids, opts)
     } else {
-        backend.submit_request_vl_ex(params, prompt_ids, images, opts)
+        backend.submit_request_ext(params, prompt_ids, images, opts, samp_ext)
     };
     res.map_err(|rc| submit_error_openai(rc, params, prompt_len))
 }
@@ -3501,7 +3853,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
+    let (mut params, encoded, mut images, output_in_thinking) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
         Ok(chat) => chat,
         Err(response) => return response,
     };
@@ -3527,15 +3879,20 @@ fn handle_parsed_chat<B: EngineBackend>(
     };
     drop(encoded);
     let prompt_len = prompt_ids.len();
+    let auto_bp = if images.is_empty() {
+        auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256)
+    } else {
+        0
+    };
 
-    let (stream_rx, cached_tokens) = match submit_chat(backend, &root, &mut params, prompt_ids, images) {
+    let (stream_rx, cached_tokens) = match submit_chat_with_bp(backend, &root, &mut params, prompt_ids, images, auto_bp) {
         Ok(s) => s,
         Err(response) => return response,
     };
     drop(root);
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
-    let thinking_on = params.thinking_mode != 0;
+    let thinking_on = output_in_thinking;
     let (gen, early_stop) = match run_stream_to_completion_with_stops(
         stream_rx,
         max_steps,
@@ -3608,8 +3965,13 @@ fn handle_parsed_anthropic_count_tokens(
         Err(err) => return anthropic_invalid_error(&err),
     };
     drop(root);
-    let encoded = match encoding1214::encode_messages_1214(&msgs, thinking_on, effort) {
-        Ok(enc) => enc,
+    let encoded = match encoding1214::encode_messages_1214_with_prefill(
+        &msgs,
+        thinking_on,
+        effort,
+        anthropic_has_trailing_assistant_prefill(&msgs),
+    ) {
+        Ok((enc, _)) => enc,
         Err(err) => return anthropic_invalid_error(&err),
     };
     drop(msgs);
@@ -3661,9 +4023,13 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     let thinking_on = params.thinking_mode != 0;
     let effort = params.reasoning_effort as u32;
 
-    let submit_opts = match parse_submit_opts(&root) {
+    let mut submit_opts = match parse_submit_opts(&root) {
         Ok(o) => o,
-        Err(_) => return anthropic_invalid_error("invalid cache_salt or ignore_eos"),
+        Err(_) => return anthropic_invalid_error("invalid cache_salt, prompt_cache_key, cache_prompt, or ignore_eos"),
+    };
+    let samp_ext = match parse_sampling_ext(&root, true) {
+        Ok(s) => s,
+        Err(resp) => return resp,
     };
     let (msgs, mut images) = match parse_chat_messages_with_images(&root, backend.vision_enabled()) {
         Ok(m) => m,
@@ -3678,12 +4044,15 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
             return anthropic_invalid_error(&err);
         }
     };
+    let has_top_sys = msgs.first().is_some_and(|m| m.role == "system");
+    let (has_cache_control, bp_msg_count) = anthropic_cache_control_markers(&root, has_top_sys);
+    let trailing_prefill = anthropic_has_trailing_assistant_prefill(&msgs);
     drop(root);
-    let encoded = match encoding1214::encode_messages_1214(&msgs, thinking_on, effort) {
-        Ok(e) => e,
-        Err(err) => return anthropic_invalid_error(&err),
-    };
-    drop(msgs);
+    let (encoded, output_in_thinking) =
+        match encoding1214::encode_messages_1214_with_prefill(&msgs, thinking_on, effort, trailing_prefill) {
+            Ok(e) => e,
+            Err(err) => return anthropic_invalid_error(&err),
+        };
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
     } else {
@@ -3699,22 +4068,47 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         }
     };
     drop(encoded);
+    // Compute exact Wave 5D `cache_breakpoint` token offset for Anthropic `cache_control` (or automatic system/turn prefix)!
+    if submit_opts.bypass_cache == 0 && images.is_empty() {
+        if has_cache_control && bp_msg_count > 0 && bp_msg_count < msgs.len() {
+            submit_opts.cache_breakpoint = exact_anthropic_breakpoint_tok(
+                tokenizer, &msgs, bp_msg_count, thinking_on, effort, &prompt_ids,
+            );
+        } else {
+            submit_opts.cache_breakpoint = auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256);
+        }
+    }
+    drop(msgs);
     let prompt_len = prompt_ids.len();
+    if submit_opts.cache_breakpoint as usize >= prompt_len {
+        submit_opts.cache_breakpoint = 0;
+    }
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
         return anthropic_invalid_error("prompt exceeds max_model_len");
     }
     if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(i32::MAX as usize) as i32;
     }
-    let submit_res = if images.is_empty() {
+    let submit_res = if images.is_empty() && samp_ext.is_default() {
         backend.submit_request_ex(&params, prompt_ids, submit_opts)
     } else {
-        backend.submit_request_vl_ex(&params, prompt_ids, images, submit_opts)
+        backend.submit_request_ext(&params, prompt_ids, images, submit_opts, samp_ext)
     };
     let (stream_rx, cached_tokens) = match submit_res {
         Ok(s) => s,
         Err(submit_rc) => return submit_error_anthropic(submit_rc),
+    };
+    let emit_cache_creation = has_cache_control && submit_opts.bypass_cache == 0;
+    let cache_creation_tokens = if emit_cache_creation {
+        let target_bp = if submit_opts.cache_breakpoint > 0 {
+            submit_opts.cache_breakpoint as usize
+        } else {
+            prompt_len
+        };
+        target_bp.saturating_sub(cached_tokens as usize) as u32
+    } else {
+        0u32
     };
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
@@ -3724,7 +4118,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         generation_timeout(stream),
         disconnected,
         Some(tokenizer),
-        thinking_on,
+        output_in_thinking,
         &stop_sequences,
     ) {
         Ok(g) => g,
@@ -3740,15 +4134,17 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
 
     let raw_text = tokenizer.decode(&gen.tokens);
     let (effective_raw, trunc_stop) =
-        dsml_parser::truncate_at_stop_sequence(&raw_text, thinking_on, &stop_sequences);
+        dsml_parser::truncate_at_stop_sequence(&raw_text, output_in_thinking, &stop_sequences);
     let matched_stop = trunc_stop.or(early_stop);
     // Arguments are serialized directly from this request and never cached.
-    let parsed = dsml_parser::parse_completion_with_think(effective_raw, thinking_on, tools_enabled);
-    format_anthropic_message_response_with_stop_and_cache(
+    let parsed = dsml_parser::parse_completion_with_think(effective_raw, output_in_thinking, tools_enabled);
+    format_anthropic_message_response_full(
         req_id,
         stream,
         prompt_len,
         cached_tokens,
+        cache_creation_tokens,
+        emit_cache_creation,
         gen.completion_tokens,
         gen.finish_reason_code,
         &parsed,
@@ -3822,7 +4218,7 @@ fn handle_http(engine: &ffi::LoadedEngine, req: &str) -> String {
 
 // SO_SNDTIMEO bounds each blocking write. Also bound retries so a client
 // reading a few bytes at a time cannot reset the budget for a whole frame.
-fn write_sse_frame(tcp: &mut impl Write, frame: &str) -> std::io::Result<()> {
+fn write_sse_frame(tcp: &mut (impl Write + ?Sized), frame: &str) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let deadline = Instant::now() + WRITE_TIMEOUT;
     let mut bytes = frame.as_bytes();
@@ -3953,7 +4349,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             return;
         }
     };
-    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
+    let (mut params, encoded, mut images, output_in_thinking) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
         Ok(chat) => chat,
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
@@ -3961,7 +4357,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
     };
     let req_id = params.request_id;
-    let thinking_on = params.thinking_mode != 0;
+    let thinking_on = output_in_thinking;
     let tokenize_start = trace_start.map(|_| Instant::now());
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
@@ -3984,9 +4380,14 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     };
     drop(encoded);
     let prompt_len = prompt_ids.len();
+    let auto_bp = if images.is_empty() {
+        auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256)
+    } else {
+        0
+    };
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let (mut stream, cached_tokens) = match submit_chat(backend, &root, &mut params, prompt_ids, images) {
+    let (mut stream, cached_tokens) = match submit_chat_with_bp(backend, &root, &mut params, prompt_ids, images, auto_bp) {
         Ok(s) => s,
         Err(resp) => {
             let _ = tcp.write_all(resp.as_bytes());
@@ -4256,10 +4657,17 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let thinking_on = params.thinking_mode != 0;
     let effort = params.reasoning_effort as u32;
 
-    let submit_opts = match parse_submit_opts(&root) {
+    let mut submit_opts = match parse_submit_opts(&root) {
         Ok(o) => o,
         Err(_) => {
-            let resp = anthropic_invalid_error("invalid cache_salt or ignore_eos");
+            let resp = anthropic_invalid_error("invalid cache_salt, prompt_cache_key, cache_prompt, or ignore_eos");
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let samp_ext = match parse_sampling_ext(&root, true) {
+        Ok(s) => s,
+        Err(resp) => {
             let _ = tcp.write_all(resp.as_bytes());
             return;
         }
@@ -4280,16 +4688,19 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             return;
         }
     };
+    let has_top_sys = msgs.first().is_some_and(|m| m.role == "system");
+    let (has_cache_control, bp_msg_count) = anthropic_cache_control_markers(&root, has_top_sys);
+    let trailing_prefill = anthropic_has_trailing_assistant_prefill(&msgs);
     drop(root);
-    let encoded = match encoding1214::encode_messages_1214(&msgs, thinking_on, effort) {
-        Ok(e) => e,
-        Err(err) => {
-            let resp = anthropic_invalid_error(&err);
-            let _ = tcp.write_all(resp.as_bytes());
-            return;
-        }
-    };
-    drop(msgs);
+    let (encoded, output_in_thinking) =
+        match encoding1214::encode_messages_1214_with_prefill(&msgs, thinking_on, effort, trailing_prefill) {
+            Ok(e) => e,
+            Err(err) => {
+                let resp = anthropic_invalid_error(&err);
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        };
     let tokenize_start = trace_start.map(|_| Instant::now());
     let prompt_ids = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)
@@ -4310,7 +4721,20 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     };
     drop(encoded);
+    if submit_opts.bypass_cache == 0 && images.is_empty() {
+        if has_cache_control && bp_msg_count > 0 && bp_msg_count < msgs.len() {
+            submit_opts.cache_breakpoint = exact_anthropic_breakpoint_tok(
+                tokenizer, &msgs, bp_msg_count, thinking_on, effort, &prompt_ids,
+            );
+        } else {
+            submit_opts.cache_breakpoint = auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256);
+        }
+    }
+    drop(msgs);
     let prompt_len = prompt_ids.len();
+    if submit_opts.cache_breakpoint as usize >= prompt_len {
+        submit_opts.cache_breakpoint = 0;
+    }
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
         let resp = anthropic_invalid_error("prompt exceeds max_model_len");
@@ -4318,15 +4742,15 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         return;
     }
     if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(i32::MAX as usize) as i32;
     }
 
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let submit_res = if images.is_empty() {
+    let submit_res = if images.is_empty() && samp_ext.is_default() {
         backend.submit_request_ex(&params, prompt_ids, submit_opts)
     } else {
-        backend.submit_request_vl_ex(&params, prompt_ids, images, submit_opts)
+        backend.submit_request_ext(&params, prompt_ids, images, submit_opts, samp_ext)
     };
     let (mut stream, cached_tokens) = match submit_res {
         Ok(s) => s,
@@ -4336,10 +4760,27 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             return;
         }
     };
+    let emit_cache_creation = has_cache_control && submit_opts.bypass_cache == 0;
+    let cache_creation_tokens = if emit_cache_creation {
+        let target_bp = if submit_opts.cache_breakpoint > 0 {
+            submit_opts.cache_breakpoint as usize
+        } else {
+            prompt_len
+        };
+        target_bp.saturating_sub(cached_tokens as usize) as u32
+    } else {
+        0u32
+    };
 
     let msg_id = format!("msg_ds41_{req_id}");
     let anth_model = served_model_name("DeepSeek-V4.1-Flash-1214");
-    let start_usage = format_anthropic_usage_fields(prompt_len, cached_tokens, 0);
+    let start_usage = format_anthropic_usage_fields_ext(
+        prompt_len,
+        cached_tokens,
+        cache_creation_tokens,
+        0,
+        emit_cache_creation,
+    );
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
          event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{anth_model}\",\"content\":[],\"usage\":{{{start_usage}}}}}}}\n\n"
@@ -4355,8 +4796,8 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut pending_bytes: Vec<u8> = Vec::with_capacity(16);
     let mut raw_delta = String::with_capacity(64);
     let mut filtered_delta = String::with_capacity(64);
-    let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
-    let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
+    let mut stop_filter = dsml_parser::PostThinkStopFilter::new(output_in_thinking, stop_sequences);
+    let mut sse_state = dsml_parser::StreamingDsmlSseState::new(output_in_thinking, tools_enabled);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
     let mut progress_steps: usize = 0;
@@ -4946,6 +5387,13 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             return;
         }
     };
+    let samp_ext = match parse_sampling_ext(&root, false) {
+        Ok(s) => s,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
     let mut params = match parse_completion_req_params(&root, req_id) {
         Ok(p) => p,
         Err(resp) => {
@@ -4960,22 +5408,33 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         let _ = tcp.write_all(resp.as_bytes());
         return;
     }
-    if ["max_tokens", "max_completion_tokens"]
+    if ["max_tokens", "max_completion_tokens", "max_output_tokens"]
         .iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
         params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
-        params.max_tokens = remaining.min(32768) as i32;
+        params.max_tokens = remaining.min(i32::MAX as usize) as i32;
     }
     drop(root);
 
-    let (mut stream, cached_tokens) = match backend.submit_request_ex(&params, prompt_ids, opts) {
-        Ok(s) => s,
-        Err(rc) => {
-            let resp = submit_error_openai(rc, &params, prompt_len);
-            let _ = tcp.write_all(resp.as_bytes());
-            return;
+    let (mut stream, cached_tokens) = if samp_ext.is_default() {
+        match backend.submit_request_ex(&params, prompt_ids, opts) {
+            Ok(s) => s,
+            Err(rc) => {
+                let resp = submit_error_openai(rc, &params, prompt_len);
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        }
+    } else {
+        match backend.submit_request_ext(&params, prompt_ids, Vec::new(), opts, samp_ext) {
+            Ok(s) => s,
+            Err(rc) => {
+                let resp = submit_error_openai(rc, &params, prompt_len);
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
         }
     };
 
@@ -5130,6 +5589,690 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
     let _ = write_sse_frame(tcp, &tail);
 }
 
+// ============================================================================
+// OpenAI POST /v1/responses (Codex / OpenAI Agents SDK / TensorFold)
+// Full streaming SSE + non-streaming JSON + tools + reasoning + VL + caching
+// ============================================================================
+fn parse_responses_content_blocks(
+    val: &JsonVal,
+    vision_enabled: bool,
+    images: &mut Vec<vision::PreparedImage>,
+    total_vis_tokens: &mut u32,
+) -> Result<Vec<encoding1214::ContentBlock>, String> {
+    match val {
+        JsonVal::Str(s) => Ok(vec![encoding1214::ContentBlock::Text(s.clone())]),
+        JsonVal::Arr(items) => {
+            let mut blocks = Vec::new();
+            for item in items {
+                let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("input_text");
+                match kind {
+                    "input_text" | "output_text" | "text" => {
+                        if let Some(t) = item.get("text").and_then(JsonVal::as_str) {
+                            blocks.push(encoding1214::ContentBlock::Text(t.to_string()));
+                        }
+                    }
+                    "input_image" | "image_url" | "image" => {
+                        if !vision_enabled {
+                            return Err("vision is disabled; start server with --vision".to_string());
+                        }
+                        if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
+                            return Err(format!(
+                                "too many images in request (max {})",
+                                vision::MAX_IMAGES_PER_REQUEST
+                            ));
+                        }
+                        let prepared = if kind == "input_image" {
+                            let url = item
+                                .get("image_url")
+                                .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(JsonVal::as_str)))
+                                .ok_or_else(|| "input_image missing 'image_url'".to_string())?;
+                            let raw = vision::parse_data_image_url(url)?;
+                            vision::prepare_image_from_bytes(&raw)?
+                        } else {
+                            parse_image_block_to_prepared(item)?
+                        };
+                        let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
+                        if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
+                            return Err(format!(
+                                "total image tokens ({next_total}) exceeds per-request limit ({})",
+                                vision::MAX_VISION_TOKENS_PER_REQUEST
+                            ));
+                        }
+                        *total_vis_tokens = next_total;
+                        images.push(prepared);
+                        blocks.push(encoding1214::ContentBlock::ImagePlaceholder);
+                    }
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(JsonVal::as_str) {
+                            blocks.push(encoding1214::ContentBlock::Text(t.to_string()));
+                        }
+                    }
+                }
+            }
+            Ok(blocks)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn parse_responses_messages_with_images(
+    root: &JsonVal,
+    vision_enabled: bool,
+) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
+    let mut msgs = Vec::new();
+    let mut images = Vec::new();
+    let mut total_vis_tokens = 0u32;
+
+    if let Some(inst) = root.get("instructions").and_then(JsonVal::as_str) {
+        if !inst.is_empty() {
+            msgs.push(encoding1214::ChatMessage {
+                role: "system".to_string(),
+                blocks: vec![encoding1214::ContentBlock::Text(inst.to_string())],
+                reasoning: None,
+                tool_calls: Vec::new(),
+            });
+        }
+    }
+
+    let input_val = root
+        .get("input")
+        .ok_or_else(|| "missing 'input' field".to_string())?;
+    match input_val {
+        JsonVal::Str(s) => {
+            msgs.push(encoding1214::ChatMessage {
+                role: "user".to_string(),
+                blocks: vec![encoding1214::ContentBlock::Text(s.clone())],
+                reasoning: None,
+                tool_calls: Vec::new(),
+            });
+        }
+        JsonVal::Arr(items) => {
+            for item in items {
+                let itype = item.get("type").and_then(JsonVal::as_str);
+                match itype {
+                    Some("function_call") => {
+                        let tcs = parse_assistant_tool_calls(&JsonVal::Obj(vec![(
+                            "tool_calls".to_string(),
+                            JsonVal::Arr(vec![item.clone()]),
+                        )]));
+                        if !tcs.is_empty() {
+                            if let Some(last) = msgs.last_mut() {
+                                if last.role == "assistant" {
+                                    last.tool_calls.extend(tcs);
+                                    continue;
+                                }
+                            }
+                            msgs.push(encoding1214::ChatMessage {
+                                role: "assistant".to_string(),
+                                blocks: Vec::new(),
+                                reasoning: None,
+                                tool_calls: tcs,
+                            });
+                        }
+                    }
+                    Some("function_call_output") => {
+                        let out_str = match item.get("output") {
+                            Some(JsonVal::Str(s)) => s.clone(),
+                            Some(other) => other.to_json_string(),
+                            None => String::new(),
+                        };
+                        msgs.push(encoding1214::ChatMessage {
+                            role: "tool".to_string(),
+                            blocks: vec![encoding1214::ContentBlock::Text(out_str)],
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                        });
+                    }
+                    Some("reasoning") => {
+                        let mut parts = Vec::new();
+                        if let Some(summary) = item.get("summary").and_then(JsonVal::as_arr) {
+                            for sb in summary {
+                                if let Some(t) = sb.get("text").and_then(JsonVal::as_str) {
+                                    parts.push(t);
+                                }
+                            }
+                        }
+                        if !parts.is_empty() {
+                            let joined = parts.join("\n");
+                            msgs.push(encoding1214::ChatMessage {
+                                role: "assistant".to_string(),
+                                blocks: Vec::new(),
+                                reasoning: Some(joined),
+                                tool_calls: Vec::new(),
+                            });
+                        }
+                    }
+                    _ => {
+                        let role = item
+                            .get("role")
+                            .and_then(JsonVal::as_str)
+                            .unwrap_or("user")
+                            .to_string();
+                        let prev_imgs = images.len();
+                        let blocks = match item.get("content") {
+                            Some(c) => parse_responses_content_blocks(
+                                c,
+                                vision_enabled,
+                                &mut images,
+                                &mut total_vis_tokens,
+                            )?,
+                            None => Vec::new(),
+                        };
+                        if matches!(role.as_str(), "system" | "developer" | "assistant")
+                            && images.len() > prev_imgs
+                        {
+                            return Err(format!("images are not supported in '{role}' messages"));
+                        }
+                        if role == "assistant" {
+                            if let Some(last) = msgs.last_mut() {
+                                if last.role == "assistant" && last.blocks.is_empty() && last.tool_calls.is_empty() {
+                                    last.blocks = blocks;
+                                    continue;
+                                }
+                            }
+                        }
+                        msgs.push(encoding1214::ChatMessage {
+                            role,
+                            blocks,
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        _ => return Err("'input' must be a string or an array of input items".to_string()),
+    }
+
+    if msgs.is_empty() {
+        return Err("'input' must not be empty".to_string());
+    }
+    if let Some(tools) = parse_tools(root)? {
+        if !matches!(msgs[0].role.as_str(), "system" | "developer") {
+            msgs.insert(
+                0,
+                encoding1214::ChatMessage {
+                    role: "system".to_string(),
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                },
+            );
+        }
+        msgs[0].blocks.push(tools);
+    }
+    Ok((msgs, images))
+}
+
+fn build_responses_output_items_json(
+    req_id: u64,
+    reasoning: &str,
+    content: &str,
+    tool_calls: &[dsml_parser::ToolCall],
+) -> String {
+    let mut items = Vec::new();
+    if !reasoning.is_empty() {
+        items.push(format!(
+            "{{\"id\":\"rs_ds41_{req_id}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"{}\"}}]}}",
+            json_escape(reasoning)
+        ));
+    }
+    if !content.is_empty() || tool_calls.is_empty() {
+        items.push(format!(
+            "{{\"id\":\"msg_ds41_{req_id}\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\",\"annotations\":[]}}]}}",
+            json_escape(content)
+        ));
+    }
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        let args_json = tool_call_args_json(tc);
+        items.push(format!(
+            "{{\"id\":\"fc_ds41_{req_id}_{idx}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_{req_id}_{idx}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+            json_escape(&tc.name),
+            json_escape(&args_json)
+        ));
+    }
+    format!("[{}]", items.join(","))
+}
+
+fn serve_parsed_openai_responses_live<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    root: JsonVal,
+    tcp: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+) {
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let stream_flag = json_bool_or(&root, "stream", false);
+    let tools_enabled = request_has_tools_enabled(&root);
+    let stop_sequences = match parse_openai_stop_sequences(&root) {
+        Ok(s) => s,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let mut params = match parse_chat_req_params(&root, req_id) {
+        Ok(p) => p,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let (msgs, mut images) = match parse_responses_messages_with_images(&root, backend.vision_enabled()) {
+        Ok(m) => m,
+        Err(err) => {
+            let status = if err.contains("vision host memory budget exceeded") {
+                "503 Service Unavailable"
+            } else {
+                "400 Bad Request"
+            };
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+            let _ = tcp.write_all(http_json_error(status, &msg).as_bytes());
+            return;
+        }
+    };
+    let (encoded, thinking_on) = match encoding1214::encode_messages_1214_with_prefill(
+        &msgs,
+        params.thinking_mode != 0,
+        params.reasoning_effort as u32,
+        false,
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+            let _ = tcp.write_all(http_json_error("400 Bad Request", &msg).as_bytes());
+            return;
+        }
+    };
+    drop(msgs);
+
+    let prompt_ids = if images.is_empty() {
+        tokenizer.encode_prompt(&encoded)
+    } else {
+        let span_lens: Vec<u32> = images.iter().map(|img| img.span_tokens).collect();
+        match tokenizer.encode_prompt_vl(&encoded, &span_lens) {
+            Ok((ids, starts)) => {
+                for (img, st) in images.iter_mut().zip(starts) {
+                    img.span_start = st;
+                }
+                ids
+            }
+            Err(err) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+                let _ = tcp.write_all(http_json_error("400 Bad Request", &msg).as_bytes());
+                return;
+            }
+        }
+    };
+    drop(encoded);
+    let prompt_len = prompt_ids.len();
+    let auto_bp = if images.is_empty() {
+        auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256)
+    } else {
+        0
+    };
+
+    let (mut stream, cached_tokens) = match submit_chat_with_bp(backend, &root, &mut params, prompt_ids, images, auto_bp) {
+        Ok(s) => s,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    drop(root);
+
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let resp_id = format!("resp_ds41_{req_id}");
+    let oai_model = served_model_name("deepseek-v4.1-flash-1214");
+    let max_steps = compute_max_steps(prompt_len, params.max_tokens);
+
+    if !stream_flag {
+        let (gen, early_stop) = match run_stream_to_completion_with_stops(
+            stream,
+            max_steps,
+            generation_timeout(false),
+            disconnected,
+            Some(tokenizer),
+            thinking_on,
+            &stop_sequences,
+        ) {
+            Ok(g) => g,
+            Err(GenerationError::Disconnected) => return,
+            Err(error) => {
+                let msg = format!(r#"{{"error":"{}"}}"#, error.message());
+                let _ = tcp.write_all(http_json_error("500 Internal Server Error", &msg).as_bytes());
+                return;
+            }
+        };
+        let raw_text = tokenizer.decode(&gen.tokens);
+        let (effective_raw, trunc_stop) =
+            dsml_parser::truncate_at_stop_sequence(&raw_text, thinking_on, &stop_sequences);
+        let matched_stop = trunc_stop.or(early_stop);
+        let parsed = dsml_parser::parse_completion_with_think(effective_raw, thinking_on, tools_enabled);
+        let status = if matched_stop.is_some() || (!parsed.truncated_tool_call && (gen.finish_reason_code == 1 || !parsed.tool_calls.is_empty())) {
+            "completed"
+        } else {
+            "incomplete"
+        };
+        let output_json = build_responses_output_items_json(req_id, &parsed.reasoning, &parsed.content, &parsed.tool_calls);
+        let body = format!(
+            "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"{status}\",\"model\":\"{oai_model}\",\
+              \"output\":{output_json},\
+              \"usage\":{{\"input_tokens\":{prompt_len},\"input_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\
+              \"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{}}}}}",
+            gen.completion_tokens,
+            prompt_len + gen.completion_tokens,
+        );
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = tcp.write_all(http.as_bytes());
+        return;
+    }
+
+    // Streaming OpenAI Responses SSE
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
+         event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"in_progress\",\"model\":\"{oai_model}\",\"output\":[]}}}}\n\n\
+         event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"in_progress\",\"model\":\"{oai_model}\",\"output\":[]}}}}\n\n"
+    );
+    if write_sse_frame(tcp, &hdr).is_err() {
+        stream.cancel();
+        return;
+    }
+
+    let mut wait = GenerationWait::new(generation_timeout(true), disconnected);
+    let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
+    let mut pending_bytes: Vec<u8> = Vec::with_capacity(16);
+    let mut raw_delta = String::with_capacity(64);
+    let mut filtered_delta = String::with_capacity(64);
+    let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
+    let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
+    let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
+    let mut completion_tokens: usize = 0;
+    let mut progress_steps: usize = 0;
+    let mut sse_buf = String::with_capacity(512);
+    let finish_reason_code: u8;
+
+    let mut next_output_index: usize = 0;
+    let mut reasoning_out_idx: Option<usize> = None;
+    let mut reasoning_closed = false;
+    let mut reasoning_acc = String::new();
+    let mut msg_out_idx: Option<usize> = None;
+    let mut msg_closed = false;
+    let mut text_acc = String::new();
+    let mut tool_items: Vec<(usize, String, String)> = Vec::new();
+
+    let close_reasoning = |r_idx: Option<usize>, r_closed: &mut bool, r_acc: &str, buf: &mut String, tcp: &mut dyn Write| -> std::io::Result<()> {
+        if let Some(oi) = r_idx {
+            if !*r_closed {
+                *r_closed = true;
+                buf.clear();
+                let esc = json_escape(r_acc);
+                let _ = write!(
+                    buf,
+                    "event: response.reasoning_summary_text.done\ndata: {{\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"rs_ds41_{req_id}\",\"output_index\":{oi},\"summary_index\":0,\"text\":\"{esc}\"}}\n\n\
+                     event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{oi},\"item\":{{\"id\":\"rs_ds41_{req_id}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"{esc}\"}}]}}}}\n\n"
+                );
+                return write_sse_frame(tcp, buf);
+            }
+        }
+        Ok(())
+    };
+    let close_msg = |m_idx: Option<usize>, m_closed: &mut bool, t_acc: &str, buf: &mut String, tcp: &mut dyn Write| -> std::io::Result<()> {
+        if let Some(oi) = m_idx {
+            if !*m_closed {
+                *m_closed = true;
+                buf.clear();
+                let esc = json_escape(t_acc);
+                let _ = write!(
+                    buf,
+                    "event: response.output_text.done\ndata: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg_ds41_{req_id}\",\"output_index\":{oi},\"content_index\":0,\"text\":\"{esc}\"}}\n\n\
+                     event: response.content_part.done\ndata: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg_ds41_{req_id}\",\"output_index\":{oi},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"{esc}\",\"annotations\":[]}}}}\n\n\
+                     event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{oi},\"item\":{{\"id\":\"msg_ds41_{req_id}\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{esc}\",\"annotations\":[]}}]}}}}\n\n"
+                );
+                return write_sse_frame(tcp, buf);
+            }
+        }
+        Ok(())
+    };
+
+    loop {
+        let next = if progress_steps >= max_steps {
+            Err(GenerationError::TimedOut)
+        } else {
+            stream.recv_next(&mut wait)
+        };
+        let toks = match next {
+            Ok(v) => v,
+            Err(error) => {
+                stream.cancel();
+                write_sse_error(tcp, error);
+                return;
+            }
+        };
+        if toks.is_empty() {
+            continue;
+        }
+        progress_steps += 1;
+        let (done_opt, stop_hit) = decode_step_with_stop_filter(
+            &toks,
+            tokenizer,
+            &mut pending_bytes,
+            &mut stop_filter,
+            None,
+            &mut step_tok_ids,
+            &mut completion_tokens,
+            &mut raw_delta,
+            &mut filtered_delta,
+        );
+        let effective_done = done_opt.is_some() || stop_hit;
+        if stop_hit && done_opt.is_none() {
+            stream.cancel();
+        }
+        events.clear();
+        sse_state.push_str(
+            &filtered_delta,
+            effective_done,
+            &format_non_string_param_json,
+            &mut events,
+        );
+
+        for ev in &events {
+            match ev {
+                dsml_parser::StreamEvent::ReasoningDelta(delta) => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    let oi = match reasoning_out_idx {
+                        Some(i) => i,
+                        None => {
+                            let i = next_output_index;
+                            next_output_index += 1;
+                            reasoning_out_idx = Some(i);
+                            sse_buf.clear();
+                            let _ = write!(
+                                sse_buf,
+                                "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"id\":\"rs_ds41_{req_id}\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}}}\n\n"
+                            );
+                            if write_sse_frame(tcp, &sse_buf).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            i
+                        }
+                    };
+                    reasoning_acc.push_str(delta);
+                    sse_buf.clear();
+                    let _ = write!(
+                        sse_buf,
+                        "event: response.reasoning_summary_text.delta\ndata: {{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_ds41_{req_id}\",\"output_index\":{oi},\"summary_index\":0,\"delta\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, delta);
+                    sse_buf.push_str("\"}\n\n");
+                    if write_sse_frame(tcp, &sse_buf).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                }
+                dsml_parser::StreamEvent::TextDelta(delta) => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    if close_reasoning(reasoning_out_idx, &mut reasoning_closed, &reasoning_acc, &mut sse_buf, tcp).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                    let oi = match msg_out_idx {
+                        Some(i) => i,
+                        None => {
+                            let i = next_output_index;
+                            next_output_index += 1;
+                            msg_out_idx = Some(i);
+                            sse_buf.clear();
+                            let _ = write!(
+                                sse_buf,
+                                "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"id\":\"msg_ds41_{req_id}\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n\
+                                 event: response.content_part.added\ndata: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg_ds41_{req_id}\",\"output_index\":{i},\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}}}\n\n"
+                            );
+                            if write_sse_frame(tcp, &sse_buf).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            i
+                        }
+                    };
+                    text_acc.push_str(delta);
+                    sse_buf.clear();
+                    let _ = write!(
+                        sse_buf,
+                        "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_ds41_{req_id}\",\"output_index\":{oi},\"content_index\":0,\"delta\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, delta);
+                    sse_buf.push_str("\"}\n\n");
+                    if write_sse_frame(tcp, &sse_buf).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                }
+                dsml_parser::StreamEvent::ToolStart { index, name } => {
+                    if close_reasoning(reasoning_out_idx, &mut reasoning_closed, &reasoning_acc, &mut sse_buf, tcp).is_err()
+                        || close_msg(msg_out_idx, &mut msg_closed, &text_acc, &mut sse_buf, tcp).is_err()
+                    {
+                        stream.cancel();
+                        return;
+                    }
+                    let oi = next_output_index;
+                    next_output_index += 1;
+                    while tool_items.len() <= *index {
+                        tool_items.push((oi, String::new(), String::new()));
+                    }
+                    tool_items[*index] = (oi, name.clone(), String::new());
+                    sse_buf.clear();
+                    let _ = write!(
+                        sse_buf,
+                        "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{oi},\"item\":{{\"id\":\"fc_ds41_{req_id}_{index}\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_{req_id}_{index}\",\"name\":\"{}\",\"arguments\":\"\"}}}}\n\n",
+                        json_escape(name)
+                    );
+                    if write_sse_frame(tcp, &sse_buf).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                }
+                dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } => {
+                    if json_delta.is_empty() {
+                        continue;
+                    }
+                    if let Some((oi, _, args)) = tool_items.get_mut(*index) {
+                        args.push_str(json_delta);
+                        sse_buf.clear();
+                        let _ = write!(
+                            sse_buf,
+                            "event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_ds41_{req_id}_{index}\",\"output_index\":{oi},\"delta\":\""
+                        );
+                        push_json_escaped(&mut sse_buf, json_delta);
+                        sse_buf.push_str("\"}\n\n");
+                        if write_sse_frame(tcp, &sse_buf).is_err() {
+                            stream.cancel();
+                            return;
+                        }
+                    }
+                }
+                dsml_parser::StreamEvent::ToolEnd { index } => {
+                    if let Some((oi, name, args)) = tool_items.get(*index) {
+                        sse_buf.clear();
+                        let esc_name = json_escape(name);
+                        let esc_args = json_escape(args);
+                        let _ = write!(
+                            sse_buf,
+                            "event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_ds41_{req_id}_{index}\",\"output_index\":{oi},\"arguments\":\"{esc_args}\"}}\n\n\
+                             event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":{oi},\"item\":{{\"id\":\"fc_ds41_{req_id}_{index}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_{req_id}_{index}\",\"name\":\"{esc_name}\",\"arguments\":\"{esc_args}\"}}}}\n\n"
+                        );
+                        if write_sse_frame(tcp, &sse_buf).is_err() {
+                            stream.cancel();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if stop_hit {
+            finish_reason_code = 1;
+            break;
+        }
+        if let Some(fc) = done_opt {
+            finish_reason_code = fc;
+            break;
+        }
+    }
+
+    if close_reasoning(reasoning_out_idx, &mut reasoning_closed, &reasoning_acc, &mut sse_buf, tcp).is_err()
+        || close_msg(msg_out_idx, &mut msg_closed, &text_acc, &mut sse_buf, tcp).is_err()
+    {
+        return;
+    }
+
+    let status = if stop_filter.matched().is_some()
+        || (!sse_state.had_truncated_tool_call() && (finish_reason_code == 1 || sse_state.completed_tool_calls() > 0))
+    {
+        "completed"
+    } else {
+        "incomplete"
+    };
+    let mut final_items = Vec::new();
+    if !reasoning_acc.is_empty() {
+        final_items.push(format!(
+            "{{\"id\":\"rs_ds41_{req_id}\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[{{\"type\":\"summary_text\",\"text\":\"{}\"}}]}}",
+            json_escape(&reasoning_acc)
+        ));
+    }
+    if !text_acc.is_empty() || tool_items.is_empty() {
+        final_items.push(format!(
+            "{{\"id\":\"msg_ds41_{req_id}\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{}\",\"annotations\":[]}}]}}",
+            json_escape(&text_acc)
+        ));
+    }
+    for (idx, (_, name, args)) in tool_items.iter().enumerate() {
+        final_items.push(format!(
+            "{{\"id\":\"fc_ds41_{req_id}_{idx}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_{req_id}_{idx}\",\"name\":\"{}\",\"arguments\":\"{}\"}}",
+            json_escape(name),
+            json_escape(args)
+        ));
+    }
+    let ev_name = if status == "completed" { "response.completed" } else { "response.incomplete" };
+    let tail = format!(
+        "event: {ev_name}\ndata: {{\"type\":\"{ev_name}\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"{status}\",\"model\":\"{oai_model}\",\"output\":[{}],\"usage\":{{\"input_tokens\":{prompt_len},\"input_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{}}}}}}}\n\n",
+        final_items.join(","),
+        prompt_len + completion_tokens,
+    );
+    let _ = write_sse_frame(tcp, &tail);
+}
+
 fn serve_owned_http_request(
     driver: &EngineDriver,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
@@ -5149,10 +6292,11 @@ fn serve_owned_http_request(
         };
         match (method, path) {
             ("POST", "/v1/chat/completions") => 1u8,
-            ("POST", "/v1/messages") => 2u8,
-            ("POST", "/v1/messages/count_tokens") => 3u8,
+            ("POST", "/v1/messages") | ("POST", "/anthropic/v1/messages") => 2u8,
+            ("POST", "/v1/messages/count_tokens") | ("POST", "/anthropic/v1/messages/count_tokens") => 3u8,
             ("POST", "/v1/completions") => 4u8,
             ("POST", "/tokenize") => 5u8,
+            ("POST", "/v1/responses") => 6u8,
             _ => 0u8,
         }
     };
@@ -5242,6 +6386,24 @@ fn serve_owned_http_request(
             let _ = writer.write_all(resp.as_bytes());
             let _ = writer.flush();
         }
+        6 => {
+            let parsed = {
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                parse_json(body)
+            };
+            drop(req);
+            match parsed {
+                Ok(root) => {
+                    serve_parsed_openai_responses_live(driver, tokenizer, root, writer, disconnected);
+                    let _ = writer.flush();
+                }
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    let _ = writer.write_all(http_json_error("400 Bad Request", &msg).as_bytes());
+                    let _ = writer.flush();
+                }
+            }
+        }
         _ => {
             let resp = handle_http_with_backend(driver, tokenizer, allow_remote_bind, &req, disconnected);
             drop(req);
@@ -5262,6 +6424,38 @@ fn handle_http_with_backend<B: EngineBackend>(
         Ok(target) => target,
         Err(response) => return response,
     };
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        return cors_preflight_response();
+    }
+
+    if method == "GET" {
+        if let Some(model_id) = path.strip_prefix("/v1/models/") {
+            if !model_id.is_empty() && !model_id.contains('/') {
+                let served = served_model_name("deepseek-v4.1-flash-1214");
+                if model_id == served
+                    || model_id == "deepseek-v4.1-flash-1214"
+                    || model_id == "DeepSeek-V4.1-Flash-1214"
+                {
+                    let body = format!(
+                        r#"{{"id":"{}","object":"model","created":0,"owned_by":"dealignai","max_model_len":{}}}"#,
+                        json_escape(model_id),
+                        backend.max_model_len()
+                    );
+                    return format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                }
+                let err = format!(
+                    r#"{{"error":{{"message":"The model '{}' does not exist","type":"invalid_request_error","code":"model_not_found"}}}}"#,
+                    json_escape(model_id)
+                );
+                return http_json_error("404 Not Found", &err);
+            }
+        }
+    }
 
     match (method, path) {
         ("GET", "/health") => {
@@ -5348,13 +6542,27 @@ fn handle_http_with_backend<B: EngineBackend>(
                 }
             }
         }
-        ("POST", "/v1/messages") => {
+        ("POST", "/v1/messages") | ("POST", "/anthropic/v1/messages") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             handle_anthropic_messages(backend, tokenizer, body, disconnected)
         }
-        ("POST", "/v1/messages/count_tokens") => {
+        ("POST", "/v1/messages/count_tokens") | ("POST", "/anthropic/v1/messages/count_tokens") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled())
+        }
+        ("POST", "/v1/responses") => {
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            match parse_json(body) {
+                Ok(root) => {
+                    let mut out = Vec::new();
+                    serve_parsed_openai_responses_live(backend, tokenizer, root, &mut out, disconnected);
+                    String::from_utf8_lossy(&out).into_owned()
+                }
+                Err(err) => {
+                    let msg = format!("{{\"error\":\"invalid JSON: {}\"}}", json_escape(&err));
+                    http_json_error("400 Bad Request", &msg)
+                }
+            }
         }
         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_string(),
     }
@@ -7208,18 +8416,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let lib = default_lib_path();
         let eng = ffi::LoadedEngine::load(lib, 16).expect("load mock lib");
 
-        // 1. T > 0 with top_p < 1.0 must fail closed with 400 Bad Request (NOT 503!)
-        let bad_top_p = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+        // 1. Distributed GPU sampling: T > 0 with top_p < 1.0 and top_k > 0 MUST succeed (200 OK!)
+        let ok_top_p = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
             {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4,\"temperature\":0.7,\"top_p\":0.9}";
-        let r_tp = handle_http(&eng, bad_top_p);
-        assert!(r_tp.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for top_p<1 at T>0, got: {r_tp}");
-        assert!(r_tp.contains("top_p"), "missing top_p error explanation: {r_tp}");
+        let r_tp = handle_http(&eng, ok_top_p);
+        assert!(r_tp.starts_with("HTTP/1.1 200 OK"), "expected 200 for top_p<1 at T>0, got: {r_tp}");
 
-        // 2. T > 0 with top_k > 0 must fail closed with 400 Bad Request
-        let bad_top_k = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
-            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4,\"temperature\":1.0,\"top_p\":1.0,\"top_k\":40}";
-        let r_tk = handle_http(&eng, bad_top_k);
-        assert!(r_tk.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for top_k>0 at T>0, got: {r_tk}");
+        // 2. Distributed GPU sampling: T > 0 with top_k > 0 + min_p + penalties MUST succeed (200 OK!)
+        let ok_top_k = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4,\"temperature\":1.0,\"top_p\":0.95,\"top_k\":40,\"min_p\":0.05,\"repetition_penalty\":1.1}";
+        let r_tk = handle_http(&eng, ok_top_k);
+        assert!(r_tk.starts_with("HTTP/1.1 200 OK"), "expected 200 for top_k>0 at T>0, got: {r_tk}");
 
         // 3. Speedbench contracts: T=0 and (T=1.0, top_p=1.0, top_k=0) MUST succeed with 200 OK
         let ok_t0 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
@@ -7265,17 +8472,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             String::from_utf8(out).unwrap()
         };
         for fields in [
-            r#""top_p":0.95"#, r#""top_k":5"#, r#""top_k":-2"#, r#""top_k":0.5"#,
+            r#""top_k":-2"#, r#""top_k":0.5"#,
             r#""top_p":0"#, r#""top_p":1.1"#, r#""temperature":-1"#, r#""temperature":1e100"#,
             r#""temperature":"0""#, r#""max_tokens":0"#, r#""max_completion_tokens":-1"#,
             r#""reasoning_effort":101"#, r#""seed":18446744073709551616"#, r#""seed":1.5"#,
+            r#""min_p":-0.1"#, r#""min_p":1.1"#, r#""repetition_penalty":0"#,
+            r#""presence_penalty":2.5"#, r#""frequency_penalty":-2.5"#,
         ] {
             let response = request(false, fields);
             assert!(response.starts_with("HTTP/1.1 400 Bad Request"), "{fields}: {response}");
             assert_eq!(request(true, fields), response);
         }
         assert_eq!(driver.metrics().emitted_tokens_total, 0);
-        assert!(request(true, r#""top_k":1"#).contains("unsupported_sampling_parameter"));
+        // Valid distributed sampling with temperature > 0 and top_p/top_k/min_p MUST succeed!
+        assert!(request(false, r#""top_p":0.95,"top_k":5,"min_p":0.05,"max_tokens":1"#).starts_with("HTTP/1.1 200 OK"));
         let params = parse_chat_req_params(&parse_json(
             r#"{"seed":18446744073709551615,"top_k":-1}"#,
         ).unwrap(), 1).unwrap();
@@ -8127,8 +9337,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"top_p":0}"#,
             r#"{"top_p":1.1}"#,
             r#"{"top_k":-2}"#,
-            r#"{"temperature":0.7,"top_p":0.9}"#,
-            r#"{"temperature":0.7,"top_k":10}"#,
+            r#"{"min_p":1.5}"#,
+            r#"{"repetition_penalty":0.0}"#,
             r#"{"seed":1.5}"#,
         ] {
             let root = parse_json(bad).unwrap();
@@ -8315,13 +9525,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(count_with_think.starts_with("HTTP/1.1 200 OK"), "{count_with_think}");
         assert!(count_with_think.contains("Connection: close\r\n"), "{count_with_think}");
 
-        // 4. max_tokens > 32768 clamps cleanly to 32768 (and then remaining context)
+        // 4. max_tokens > 32768 is no longer hardcoded-clamped; clamped cleanly to remaining context!
         let big_oai = parse_chat_req_params(&parse_json(r#"{"max_tokens":64000}"#).unwrap(), 601).unwrap();
-        assert_eq!(big_oai.max_tokens, 32768);
+        assert_eq!(big_oai.max_tokens, 64000);
         let big_comp = parse_chat_req_params(&parse_json(r#"{"max_completion_tokens":64000}"#).unwrap(), 602).unwrap();
-        assert_eq!(big_comp.max_tokens, 32768);
+        assert_eq!(big_comp.max_tokens, 64000);
         let big_anth = parse_anthropic_req_params(&parse_json(r#"{"max_tokens":64000}"#).unwrap(), 603).unwrap();
-        assert_eq!(big_anth.max_tokens, 32768);
+        assert_eq!(big_anth.max_tokens, 64000);
         assert!(parse_chat_req_params(&parse_json(r#"{"max_tokens":0}"#).unwrap(), 604).is_err());
         assert!(parse_anthropic_req_params(&parse_json(r#"{"max_tokens":"64000"}"#).unwrap(), 605).is_err());
         // Clamp to remaining context when max_model_len is tight
@@ -8506,7 +9716,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             "expected early vision-disabled 400, got: {disabled_err}"
         );
 
-        let (_params, encoded, mut imgs) = prepare_chat_with_vision(&root, true).unwrap();
+        let (_params, encoded, mut imgs, _) = prepare_chat_with_vision(&root, true).unwrap();
         assert_eq!(imgs.len(), 1);
         let span_lens: Vec<u32> = imgs.iter().map(|i| i.span_tokens).collect();
         let (ids, starts) = tok.encode_prompt_vl(&encoded, &span_lens).unwrap();
@@ -9837,10 +11047,10 @@ sys.stdout.buffer.write(out.tobytes())
             }
         }
 
-        // 4. Anthropic top_p/top_k without explicit temperature defaults to 0.0 (greedy).
+        // 4. Anthropic top_p/top_k without explicit temperature uses standard Anthropic default temperature=1.0!
         let anth_top_p = parse_json(r#"{"top_p":0.95,"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
         let p_tp = parse_anthropic_req_params(&anth_top_p, 801).unwrap();
-        assert_eq!(p_tp.temperature, 0.0);
+        assert_eq!(p_tp.temperature, 1.0);
         assert_eq!(p_tp.top_p, 0.95);
         assert_eq!(p_tp.max_tokens, 8192);
 
@@ -10031,5 +11241,111 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(sse_str.contains(r#""content":""#) && !sse_str.contains(r#""reasoning_content":""#), "{sse_str}");
         assert!(sse_str.contains(r#""completion_tokens":8"#), "{sse_str}");
         assert!(sse_str.contains(r#""cached_tokens":0"#), "{sse_str}");
+    }
+
+    #[test]
+    fn test_unified_api_parity_endpoints_sampling_thinking_prefill_and_cache() {
+        let tok = default_fallback_tokenizer();
+        let make_backend = |text: &str| {
+            let ids = tok.encode_prompt(&encoding1214::EncodedPrompt {
+                text: text.to_string(),
+                special_spans: Vec::new(),
+            });
+            ScriptedBackend::from_token_chunks(vec![(ids, Some(1u8))])
+        };
+
+        // 1. OPTIONS CORS preflight (no auth required, returns 204 + Access-Control-Allow-*)
+        let b0 = make_backend("ok");
+        let opt_resp = handle_http_with_backend(&b0, tok, false, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", &|| false);
+        assert!(opt_resp.starts_with("HTTP/1.1 204 No Content"), "{opt_resp}");
+        assert!(opt_resp.contains("Access-Control-Allow-Origin: *"), "{opt_resp}");
+
+        // 2. GET /v1/models/{id} (200 for known model, 404 JSON for unknown)
+        let m_ok = handle_http_with_backend(&b0, tok, false, "GET /v1/models/deepseek-v4.1-flash-1214 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", &|| false);
+        assert!(m_ok.starts_with("HTTP/1.1 200 OK"), "{m_ok}");
+        assert!(m_ok.contains(r#""object":"model""#), "{m_ok}");
+        let m_404 = handle_http_with_backend(&b0, tok, false, "GET /v1/models/nonexistent-model HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", &|| false);
+        assert!(m_404.starts_with("HTTP/1.1 404 Not Found"), "{m_404}");
+        assert!(m_404.contains("model_not_found"), "{m_404}");
+
+        // 3. Sampling 400 trap lifted + extended sampling params + max_tokens > 32768
+        let p_samp = parse_chat_req_params(
+            &parse_json(r#"{"temperature":0.8,"top_p":0.9,"top_k":40,"min_p":0.05,"repetition_penalty":1.15,"presence_penalty":0.2,"frequency_penalty":0.1,"max_tokens":65536}"#).unwrap(),
+            10,
+        ).unwrap();
+        assert_eq!((p_samp.top_k, p_samp.max_tokens), (40, 65536));
+        assert!((p_samp.top_p - 0.9).abs() < 1e-6);
+        let sext = parse_sampling_ext(
+            &parse_json(r#"{"min_p":0.05,"repetition_penalty":1.15,"presence_penalty":0.2,"frequency_penalty":0.1}"#).unwrap(),
+            false,
+        ).unwrap();
+        assert!((sext.min_p - 0.05).abs() < 1e-6);
+        assert!((sext.repetition_penalty - 1.15).abs() < 1e-6);
+        assert!((sext.presence_penalty - 0.2).abs() < 1e-6);
+        assert!((sext.frequency_penalty - 0.1).abs() < 1e-6);
+
+        // 4. Thinking object {"type":"disabled"} + chat_template_kwargs.reasoning_effort + reasoning.effort + output_config.effort
+        let p_dis = parse_chat_req_params(&parse_json(r#"{"thinking":{"type":"disabled"}}"#).unwrap(), 1).unwrap();
+        assert_eq!((p_dis.thinking_mode, p_dis.reasoning_effort), (0, 0));
+        let p_ctk = parse_chat_req_params(&parse_json(r#"{"chat_template_kwargs":{"reasoning_effort":"low"}}"#).unwrap(), 2).unwrap();
+        assert_eq!((p_ctk.thinking_mode, p_ctk.reasoning_effort), (1, 50));
+        let p_rsn = parse_chat_req_params(&parse_json(r#"{"reasoning":{"effort":"max"}}"#).unwrap(), 3).unwrap();
+        assert_eq!((p_rsn.thinking_mode, p_rsn.reasoning_effort), (1, 100));
+        let p_oc = parse_chat_req_params(&parse_json(r#"{"output_config":{"effort":"low"}}"#).unwrap(), 4).unwrap();
+        assert_eq!((p_oc.thinking_mode, p_oc.reasoning_effort), (1, 50));
+
+        // 5. prompt_cache_key alias & cache_prompt:false (bypass_cache=1)
+        let opt_key = parse_submit_opts(&parse_json(r#"{"prompt_cache_key":"team-alpha","cache_prompt":false}"#).unwrap()).unwrap();
+        let opt_salt = parse_submit_opts(&parse_json(r#"{"cache_salt":"team-alpha"}"#).unwrap()).unwrap();
+        assert_eq!(opt_key.cache_salt_hash, opt_salt.cache_salt_hash);
+        assert_eq!(opt_key.bypass_cache, 1);
+        assert_eq!(opt_salt.bypass_cache, 0);
+
+        // 6. Trailing assistant prefill (OpenAI prefix:true & Anthropic assistant prefill) MUST NOT append EOS + Assistant!
+        let prefill_root = parse_json(
+            r#"{"messages":[{"role":"user","content":"Output JSON"},{"role":"assistant","content":"{\"ok\":","prefix":true}]}"#,
+        ).unwrap();
+        let (_, enc_pf, _, out_think) = prepare_chat_with_vision(&prefill_root, false).unwrap();
+        assert!(!out_think, "text assistant prefill closes </think> so output continues directly in content");
+        assert!(enc_pf.text.ends_with("<｜Assistant｜></think>{\"ok\":"), "got: {}", enc_pf.text);
+        assert!(!enc_pf.text.ends_with("<｜end▁of▁sentence｜><｜Assistant｜>"), "must not close prefill: {}", enc_pf.text);
+
+        // 7. POST /anthropic/v1/messages & /anthropic/v1/messages/count_tokens + cache_control usage fields
+        let anth_body = r#"{"model":"DeepSeek-V4.1-Flash-1214","system":[{"type":"text","text":"Be concise.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}],"max_tokens":16,"temperature":0.7,"top_p":0.9,"top_k":40}"#;
+        let anth_req = format!("POST /anthropic/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{anth_body}");
+        let b_anth = make_backend(" world!");
+        let anth_resp = handle_http_with_backend(&b_anth, tok, false, &anth_req, &|| false);
+        assert!(anth_resp.starts_with("HTTP/1.1 200 OK"), "{anth_resp}");
+        assert!(anth_resp.contains("\"cache_creation_input_tokens\":"), "{anth_resp}");
+        assert!(anth_resp.contains("\"cache_read_input_tokens\":"), "{anth_resp}");
+        assert!(anth_resp.contains("world"), "{anth_resp}");
+
+        let cnt_req = format!("POST /anthropic/v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{anth_body}");
+        let cnt_resp = handle_http_with_backend(&b0, tok, false, &cnt_req, &|| false);
+        assert!(cnt_resp.starts_with("HTTP/1.1 200 OK"), "{cnt_resp}");
+        assert!(cnt_resp.contains("\"input_tokens\":"), "{cnt_resp}");
+
+        // 8. POST /v1/responses (non-streaming + streaming + tools + reasoning + instructions)
+        let dsml_out = "Thinking about ls.</think>Checking.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"shell\">\n<｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let r_body = r#"{"model":"deepseek-v4.1-flash-1214","instructions":"You are Codex.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Run ls"}]},{"type":"function_call","call_id":"c1","name":"shell","arguments":"{\"cmd\":\"pwd\"}"},{"type":"function_call_output","call_id":"c1","output":"/tmp"}],"tools":[{"type":"function","name":"shell","description":"Run shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],"reasoning":{"effort":"low"},"max_output_tokens":64,"temperature":0.7,"top_p":0.9}"#;
+        let r_req = format!("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{r_body}");
+        let b_resp = make_backend(dsml_out);
+        let r_resp = handle_http_with_backend(&b_resp, tok, false, &r_req, &|| false);
+        assert!(r_resp.starts_with("HTTP/1.1 200 OK"), "{r_resp}");
+        assert!(r_resp.contains(r#""object":"response""#), "{r_resp}");
+        assert!(r_resp.contains(r#""type":"reasoning""#), "{r_resp}");
+        assert!(r_resp.contains(r#""type":"function_call""#), "{r_resp}");
+        assert!(r_resp.contains(r#""name":"shell""#), "{r_resp}");
+
+        let r_sse_body = r#"{"model":"deepseek-v4.1-flash-1214","input":"Run ls","tools":[{"type":"function","name":"shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],"stream":true,"max_output_tokens":64,"temperature":0.0}"#;
+        let r_sse_req = format!("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{r_sse_body}");
+        let b_resp_sse = make_backend(dsml_out);
+        let r_sse_resp = handle_http_with_backend(&b_resp_sse, tok, false, &r_sse_req, &|| false);
+        assert!(r_sse_resp.starts_with("HTTP/1.1 200 OK"), "{r_sse_resp}");
+        assert!(r_sse_resp.contains("event: response.created"), "{r_sse_resp}");
+        assert!(r_sse_resp.contains("event: response.reasoning_summary_text.delta"), "{r_sse_resp}");
+        assert!(r_sse_resp.contains("event: response.output_text.delta"), "{r_sse_resp}");
+        assert!(r_sse_resp.contains("event: response.function_call_arguments.delta"), "{r_sse_resp}");
+        assert!(r_sse_resp.contains("event: response.completed"), "{r_sse_resp}");
     }
 }

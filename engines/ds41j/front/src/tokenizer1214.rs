@@ -1183,6 +1183,10 @@ impl BpeTokenizer1214 {
             .unwrap_or(0)
     }
 
+    pub fn special_token_id(&self, tok: &str) -> Option<i32> {
+        self.special_vocab.get(tok).copied()
+    }
+
     #[allow(dead_code)]
     pub fn vocab_size(&self) -> usize {
         self.vocab.len() + self.special_vocab.len()
