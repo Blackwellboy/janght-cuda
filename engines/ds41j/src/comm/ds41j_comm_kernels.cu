@@ -21,7 +21,6 @@ __global__ void __launch_bounds__(256, 4) k_reduce_bf16_pair_ordered(
     if (idx + 4ULL <= count) {
         uint2 a = *reinterpret_cast<const uint2*>(d_buf + idx);
         uint2 b = *reinterpret_cast<const uint2*>(h_peer + idx);
-        // Ensure exact rank0 + rank1 order on BOTH ranks!
         const uint2 r0 = (rank == 0) ? a : b;
         const uint2 r1 = (rank == 0) ? b : a;
         auto add2 = [](uint32_t u0, uint32_t u1) -> uint32_t {
@@ -70,10 +69,23 @@ __global__ void __launch_bounds__(256, 4) k_reduce_f32_to_bf16_ordered(
     d_out[idx] = __float2bfloat16((rank == 0) ? (a + b) : (b + a));
 }
 
+__global__ void __launch_bounds__(256, 4) k_cast_f32_bf16(
+    const float* __restrict__ d_in, __nv_bfloat16* __restrict__ d_out, size_t count
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < count) d_out[idx] = __float2bfloat16(d_in[idx]);
+}
+
 } // namespace
 
 void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream) {
     if (world_size_ <= 1 || count == 0) return;
+    if (is_pcie_p2p()) {
+        pcie_detail::allreduce_bf16_inplace(*pcie_group_, rank_, d_buf, count, stream);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += count * sizeof(__nv_bfloat16);
+        return;
+    }
     const size_t max_elems = buf_bytes_ / sizeof(__nv_bfloat16);
     for (size_t off = 0; off < count; off += max_elems) {
         const size_t cur = std::min(max_elems, count - off);
@@ -96,6 +108,12 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
 
 void DirectComm::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream) {
     if (world_size_ <= 1 || count == 0) return;
+    if (is_pcie_p2p()) {
+        pcie_detail::allreduce_f32_inplace(*pcie_group_, rank_, d_buf, count, stream);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += count * sizeof(float);
+        return;
+    }
     const size_t max_elems = buf_bytes_ / sizeof(float);
     for (size_t off = 0; off < count; off += max_elems) {
         const size_t cur = std::min(max_elems, count - off);
@@ -117,10 +135,16 @@ void DirectComm::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t 
 }
 
 void DirectComm::allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, size_t count, cudaStream_t stream) {
-    if (world_size_ <= 1 || count == 0) {
-        // Simple F32 -> BF16 cast on TP=1
+    if (count == 0) return;
+    if (world_size_ <= 1) {
         const int grid = static_cast<int>((count + 255ULL) / 256ULL);
-        k_reduce_f32_to_bf16_ordered<<<grid, 256, 0, stream>>>(d_in, d_in, d_out, 0, 0);
+        k_cast_f32_bf16<<<grid, 256, 0, stream>>>(d_in, d_out, count);
+        return;
+    }
+    if (is_pcie_p2p()) {
+        pcie_detail::allreduce_f32_to_bf16(*pcie_group_, rank_, d_in, d_out, count, stream);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += count * sizeof(float);
         return;
     }
     const size_t max_elems = buf_bytes_ / sizeof(float);
@@ -150,6 +174,12 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
         if (d_in != d_out) CUDA_CHECK(cudaMemcpyAsync(d_out, d_in, nbytes, cudaMemcpyDeviceToDevice, stream));
         return;
     }
+    if (is_pcie_p2p()) {
+        pcie_detail::allgather_bf16(*pcie_group_, rank_, d_in, d_out, count_per_rank, stream);
+        stats_.allgather_calls++;
+        stats_.allgather_bytes += nbytes;
+        return;
+    }
     const int slot = next_slot_;
     next_slot_ ^= 1;
     CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in, nbytes, cudaMemcpyDeviceToHost, stream));
@@ -166,8 +196,41 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
     stats_.allgather_bytes += nbytes;
 }
 
+void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream) {
+    if (nbytes_per_rank == 0) return;
+    if (world_size_ <= 1) {
+        if (d_in != d_out_all) CUDA_CHECK(cudaMemcpyAsync(d_out_all, d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    if (is_pcie_p2p()) {
+        pcie_detail::allgather_bytes_gpu(*pcie_group_, rank_, d_in, d_out_all, nbytes_per_rank, stream);
+        stats_.allgather_calls++;
+        stats_.allgather_bytes += nbytes_per_rank;
+        return;
+    }
+    const int slot = next_slot_;
+    next_slot_ ^= 1;
+    uint8_t* out_b = static_cast<uint8_t*>(d_out_all);
+    CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in, nbytes_per_rank, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(out_b + static_cast<size_t>(rank_) * nbytes_per_rank, d_in, nbytes_per_rank,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!rdma_exchange_pinned(slot, nbytes_per_rank)) {
+        die("DirectComm::allgather_bytes_gpu RDMA exchange failed");
+    }
+    const int peer = rank_ ^ 1;
+    CUDA_CHECK(cudaMemcpyAsync(out_b + static_cast<size_t>(peer) * nbytes_per_rank, h_recv_[slot], nbytes_per_rank,
+                               cudaMemcpyHostToDevice, stream));
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += nbytes_per_rank;
+}
+
 void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream) {
     if (world_size_ <= 1 || count == 0) return;
+    if (is_pcie_p2p()) {
+        pcie_detail::bcast_bf16_from_r0(*pcie_group_, rank_, d_buf, count, stream);
+        return;
+    }
     const size_t max_elems = buf_bytes_ / sizeof(__nv_bfloat16);
     for (size_t off = 0; off < count; off += max_elems) {
         const size_t cur = std::min(max_elems, count - off);
@@ -184,6 +247,13 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
         if (rank_ == 1) {
             CUDA_CHECK(cudaMemcpyAsync(d_buf + off, h_recv_[slot], nbytes, cudaMemcpyHostToDevice, stream));
         }
+    }
+}
+
+void DirectComm::gpu_barrier(cudaStream_t stream) {
+    if (world_size_ <= 1) return;
+    if (is_pcie_p2p()) {
+        pcie_detail::gpu_barrier(*pcie_group_, rank_, stream);
     }
 }
 

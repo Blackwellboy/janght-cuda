@@ -38,7 +38,8 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    ds41_status_t init(const ds41_init_cfg_t& cfg);
+    ds41_status_t init(const ds41_init_cfg_t& cfg, int device_id = 0,
+                       comm::PcieCommGroup* pcie_group = nullptr);
     void destroy();
 
     ds41_status_t info(ds41_engine_info_t* out_info) const;
@@ -131,6 +132,21 @@ private:
         AllRows = 2,
     };
 
+    struct BatchSegment {
+        int slot_idx = 0;
+        int start_pos = 0;
+        int row_off = 0;
+        int row_len = 0;
+        int32_t prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
+    };
+
+    static constexpr int kNumGraphSegs = 11;
+    struct GraphPlan {
+        int  hits = 0;
+        bool captured = false;
+        cudaGraphExec_t execs[kNumGraphSegs]{};
+    };
+
     // Internal rank-lockstep implementations
     ds41_status_t submit_impl(
         const ds41_req_params_t& params,
@@ -151,7 +167,7 @@ private:
         float* out_next_logprob
     );
 
-    // Core 40-layer forward pass for `M` contiguous tokens at `start_pos` on `slot_idx`.
+    // Core 40-layer forward pass for `M` contiguous tokens at `start_pos` on `slot_idx` (prefill & VL).
     void forward_chunk(
         int slot_idx,
         const int32_t* h_tokens,
@@ -160,10 +176,25 @@ private:
         int M,
         const std::vector<VlSpanMeta>* vl_spans,
         bool capture_taps,
-        LogitsMode logits_mode
+        LogitsMode logits_mode,
+        const int32_t* next_tokens = nullptr,
+        const int32_t* next_prev3 = nullptr,
+        int next_start_pos = 0,
+        int next_M = 0
     );
 
-    // Sample `n_rows` rows from `d_logits_` using exact FP64 Philox4x32 Gumbel-Max (+ TP=2 16B merge)
+    // 11-segment CUDA-Graph-accelerated 40-layer forward pass for decode, speculative verify,
+    // and multi-slot continuous batching (1 <= M <= kMaxVerifyRows, zero VL spans).
+    void forward_batch_meta(
+        const BatchSegment* segs,
+        int n_segs,
+        int M,
+        const int32_t* h_tokens,
+        bool engram_l1_prefetched = false,
+        bool capture_taps = true
+    );
+
+    // Sample `n_rows` rows from `d_logits_` using exact FP64 Philox4x32 Gumbel-Max (+ TP merge)
     void sample_rows(
         int n_rows,
         uint64_t seed,
@@ -174,14 +205,27 @@ private:
         int32_t* h_out_tokens
     );
 
+    void sample_rows_batch(
+        int n_rows,
+        const uint64_t* seeds,
+        const uint64_t* steps,
+        const float* temps,
+        const float* top_ps,
+        const int32_t* top_ks,
+        int32_t* h_out_tokens
+    );
+
     // Slot management & 0-ULP Prefix Cache
     int allocate_slot();
+    bool ensure_kv_capacity(int slot_idx, int target_seq_len);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
 
     ds41_init_cfg_t cfg_{};
+    int device_id_ = 0;
     bool initialized_ = false;
     bool disable_spec_ = false;
+    bool disable_graphs_ = false;
     int max_prefill_chunk_ = 2048;
     int heads_local_ = 64;
     int o_groups_local_ = 8;
@@ -189,11 +233,20 @@ private:
     int v_local_ = kVocabSize;
     int vocab_offset_ = 0;
     int engram_mode_ = 0; // 0=none, 1=local_nvme, 2=r0_bcast
+    // Cross-chunk Layer-1 Engram prefetch pipeline state (0.000 ms wait on chunks 1..N!)
+    bool next_l1_prefetched_ = false;
+    int  next_l1_slot_       = -1;
+    int  next_l1_pos_        = -1;
+    int  next_l1_len_        = 0;
     uint64_t tick_counter_ = 0;
     uint64_t startup_digest_ = 0;
     int next_decode_rr_ = 0;
 
     cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_aux_ = nullptr;
+    cudaEvent_t  ev_mhc_go_   = nullptr;
+    cudaEvent_t  ev_mhc_done_ = nullptr;
+    cudaEvent_t  ev_shr_done_ = nullptr;
     LoadedRankWeights weights_;
     comm::DirectComm comm_;
     engram::EngramStore engram_;
@@ -216,11 +269,9 @@ private:
     std::atomic<uint64_t> emitted_tokens_total_{0};
     std::atomic<uint64_t> spec_slot_steps_total_{0};
 
-    // RoPE tables [max_model_len + 64, 32]
-    float* d_ord_cos_  = nullptr;
-    float* d_ord_sin_  = nullptr;
-    float* d_yarn_cos_ = nullptr;
-    float* d_yarn_sin_ = nullptr;
+    // Compact 512-byte RoPE inv_freq arrays [32] F64 (saves 537 MiB/GPU vs lookup tables!)
+    double* d_ord_inv_freq_  = nullptr;
+    double* d_yarn_inv_freq_ = nullptr;
 
     // Main 40-layer forward activation buffers (sized for max_prefill_chunk_ = 2048!)
     int32_t*       d_tokens_     = nullptr; // [max_M]
@@ -248,6 +299,8 @@ private:
     // Pinned host staging for Engram async prefetch & sampling
     uint16_t* h_engram_l1_  = nullptr;      // [max_M, 6144]
     uint16_t* h_engram_l14_ = nullptr;      // [max_M, 6144]
+    cudaEvent_t ev_engram_h2d_[2] = {nullptr, nullptr};
+    bool engram_h2d_pending_[2]   = {false, false};
     std::vector<int64_t> h_rows_l1_;
     std::vector<int64_t> h_rows_l14_;
     uint64_t* d_seeds_ = nullptr;
@@ -256,6 +309,12 @@ private:
     float*    d_topps_ = nullptr;
     int32_t*  d_topks_ = nullptr;
     kernels::ShardSampleCand* d_cands_ = nullptr;
+
+    // 11-segment CUDA Graph cache + fixed-address batch metadata ([capture_taps][M = 1..kMaxVerifyRows])
+    attn::BatchRowMeta* d_row_meta_   = nullptr;
+    attn::BatchRowMeta* h_row_meta_   = nullptr;
+    int32_t*            h_tokens_pin_ = nullptr;
+    GraphPlan           graph_plans_[2][kMaxVerifyRows + 1]{};
 };
 
 } // namespace ds41j

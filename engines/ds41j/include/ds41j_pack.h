@@ -8,7 +8,7 @@
 namespace ds41j {
 
 // ============================================================================
-// .ds41j 4 KiB O_DIRECT-aligned binary rank pack format (TP in {1, 2})
+// .ds41j 4 KiB O_DIRECT-aligned binary rank pack format (TP in {1, 2, 4})
 // ============================================================================
 
 inline constexpr char     kPackMagic[8]   = {'D','S','4','1','J','H','T','1'};
@@ -118,6 +118,7 @@ struct ExpertProjWeights {
     int jh_bits = 0;                        // 2, 3, 4
     const uint32_t* tq2_packed = nullptr;   // [E, N, K*bits/32]
     const void*     tq2_scales = nullptr;   // F16 [E, N]
+    bool is_host_mapped = false;            // true if packed weights live in pinned zero-copy HostMapped RAM
 };
 
 struct HcWeights {
@@ -234,10 +235,16 @@ struct EngramHashMeta {
 struct LoadedRankWeights {
     int rank = 0;
     int world_size = 1;
-    uint8_t* d_slab = nullptr;              // Single cudaMalloc weight slab (fast L2-cached GB10 UMA)
+    int device_id = 0;
+    int i_start = 0;                        // Rank's intermediate dim offset (0 / 1152 / {0,640,1280,1792})
+    int i_rank = 2304;                      // Rank's intermediate dim length (2304 / 1152 / {640,640,512,512})
+    uint8_t* d_slab = nullptr;              // Primary GPU weight slab (GDDR7 on RTX PRO / L2-cached UMA on Spark)
     size_t   d_slab_bytes = 0;
+    uint8_t* h_slab = nullptr;              // Optional zero-copy pinned HostMapped overflow slab (PCIe Gen5 ~54 GB/s)
+    size_t   h_slab_bytes = 0;
     uint8_t* d_swz_scales = nullptr;        // Pre-swizzled 128x4 Blackwell MXFP8 scales slab
     size_t   d_swz_bytes = 0;
+    int      offloaded_moe_layers = 0;
 
     AffineLinear embed;                     // [V/TP, 5120]
     AffineLinear head;                      // [V/TP, 5120]
@@ -256,7 +263,8 @@ struct LoadedRankWeights {
     LoadedRankWeights(const LoadedRankWeights&) = delete;
     LoadedRankWeights& operator=(const LoadedRankWeights&) = delete;
 
-    bool load_from_pack(const std::string& pack_path, bool load_vision, std::string* err = nullptr);
+    bool load_from_pack(const std::string& pack_path, bool load_vision, std::string* err = nullptr,
+                        int dev_id = 0, size_t vram_reserve_bytes = 0);
     void destroy();
 };
 

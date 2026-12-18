@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# ============================================================================
+# janght-rtxpro — Unified Frontier Runtime CLI for 1x / 2x / 4x RTX PRO 6000
+#                 Blackwell (sm_120a) DeepSeek-V4.1-Flash-1214 JANGHT1.4 / 3.0
+#
+# Supports all 4 RTX PRO 6000 profiles out of the box (zero hardcoded thermal/
+# power throttle assumptions — adapts automatically to workstation 250W Max-Q,
+# 300W-600W Server/Max-P, or multi-GPU PCIe Gen5 topologies):
+#   4x-3.0 : 4x RTX PRO 6000 (TP=4, DCP=4) + JANGHT3.0 (44.8-55.5 GiB/GPU, 0 HostMapped)
+#   2x-3.0 : 2x RTX PRO 6000 (TP=2, DCP=2) + JANGHT3.0 (91.1 GiB/GPU + 7.0-7.3 GiB HostMapped)
+#   2x-1.4 : 2x RTX PRO 6000 (TP=2, DCP=2) + JANGHT1.4 (48.3-48.6 GiB/GPU, 0 HostMapped)
+#   1x-1.4 : 1x RTX PRO 6000 (TP=1)        + JANGHT1.4 (90.9 GiB GPU + 3.6 GiB HostMapped)
+#
+# Subcommands:
+#   build  [--cuda-arch 120a] [--build-dir DIR] [--no-rust]
+#   pack   --model HF_DIR --out PACK_DIR --tp <1|2|4> [--rank <0..tp-1|all>]
+#   start  --profile <4x-3.0|2x-3.0|2x-1.4|1x-1.4> [options]
+#   stop   [--pid-file FILE]
+#   status [--port PORT]
+#   bench  --profile <4x-3.0|2x-3.0|2x-1.4|1x-1.4> [--mode all|parity|perf|prefix|batch|ctx|vision] [--vision] [--probes 3] [--test-1m]
+# ============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Default directories (override via env or flags)
+BUILD_DIR="${DS41J_BUILD_DIR:-${ROOT_DIR}/build-rtxpro}"
+MODELS_ROOT="${DS41J_MODELS_ROOT:-/srv/models}"
+PACKS_ROOT="${DS41J_PACKS_ROOT:-${MODELS_ROOT}/janght-packs}"
+PID_FILE="${DS41J_PID_FILE:-${BUILD_DIR}/ds41-serve.pid}"
+LOG_FILE="${DS41J_LOG_FILE:-${BUILD_DIR}/ds41-serve.log}"
+
+usage() {
+    cat <<'EOF'
+Usage: janght-rtxpro <command> [options]
+
+Commands:
+  build   Build C++/CUDA sm_120a runtime (libds41j.so, ds41j_pack, ds41j_bench) and Rust ds41-serve
+  pack    Pack HuggingFace JANGHT1.4 or JANGHT3.0 weights into rank{0..tp-1}.ds41j
+  start   Start ds41-serve HTTP server (OpenAI /v1/chat/completions + Anthropic /v1/messages + VL)
+  stop    Gracefully stop running ds41-serve instance
+  status  Show live GPU telemetry (clocks, watts, temps, VRAM) and /health + /metrics
+  bench   Run ds41j_bench (0-ULP parity, Pure AR, DSpark+SAM, Prefix Cache, Long Context, Batching, VL)
+
+Profiles (--profile):
+  4x-3.0  TP=4 PCIe P2P (GPUs 0,1,2,3) | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0
+  2x-3.0  TP=2 PCIe P2P (GPUs 0,1)     | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0
+  2x-1.4  TP=2 PCIe P2P (GPUs 0,1)     | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4
+  1x-1.4  TP=1 Single GPU (GPU 0)      | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4
+
+Common Options:
+  --profile NAME        One of: 4x-3.0, 2x-3.0, 2x-1.4, 1x-1.4
+  --pack PATH           Override rank0.ds41j path
+  --tokenizer PATH      Override tokenizer.json path
+  --tp N                Override tensor-parallel degree (1, 2, or 4)
+  --gpus CSV            Override GPU IDs (e.g. 0,1,2,3 or 0,1 or 0)
+  --engram DIR          Override shared 1214 Engram NVMe directory
+  --bind ADDR           HTTP bind address for start (default: 0.0.0.0:8080)
+  --max-slots N         Concurrent request slots (default: 16 on 4x/2x-1.4, 8 on 2x-3.0/1x-1.4)
+  --kv-tokens N         KV pool tokens (default: 1048576 => ~901 MiB cluster-wide 1M KV!)
+  --vision              Enable opt-in native 1214 Vision encoder (0 overhead when off)
+  --foreground          Run start in foreground instead of daemonizing
+  --build-dir DIR       Build directory (default: <repo>/build-rtxpro)
+  --cuda-arch ARCH      CUDA arch for build (default: 120a for RTX PRO; use 121a for DGX Spark)
+EOF
+}
+
+print_gpu_telemetry() {
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        echo "--- Live GPU Telemetry (unthrottled readout) ---"
+        nvidia-smi --query-gpu=index,name,power.draw,power.limit,clocks.sm,clocks.mem,temperature.gpu,memory.used,memory.total \
+            --format=csv
+    fi
+}
+
+resolve_profile() {
+    local prof="$1"
+    case "$prof" in
+        4x-3.0)
+            PROF_TP=4
+            PROF_GPUS="0,1,2,3"
+            PROF_PACK="${PACKS_ROOT}/janght30-tp4/rank0.ds41j"
+            PROF_MODEL="${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
+            PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
+            PROF_SLOTS=16
+            PROF_KV=1048576
+            ;;
+        2x-3.0)
+            PROF_TP=2
+            PROF_GPUS="0,1"
+            PROF_PACK="${PACKS_ROOT}/janght30-tp2/rank0.ds41j"
+            PROF_MODEL="${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
+            PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
+            PROF_SLOTS=8
+            PROF_KV=1048576
+            ;;
+        2x-1.4)
+            PROF_TP=2
+            PROF_GPUS="0,1"
+            PROF_PACK="${PACKS_ROOT}/janght14-tp2/rank0.ds41j"
+            PROF_MODEL="${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
+            PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
+            PROF_SLOTS=16
+            PROF_KV=1048576
+            ;;
+        1x-1.4)
+            PROF_TP=1
+            PROF_GPUS="0"
+            PROF_PACK="${PACKS_ROOT}/janght14-tp1/rank0.ds41j"
+            PROF_MODEL="${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
+            PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
+            PROF_SLOTS=8
+            PROF_KV=1048576
+            ;;
+        *)
+            echo "ERROR: Unknown --profile '${prof}'. Expected one of: 4x-3.0, 2x-3.0, 2x-1.4, 1x-1.4" >&2
+            exit 2
+            ;;
+    esac
+}
+
+cmd_build() {
+    local cuda_arch="120a"
+    local build_rust=1
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cuda-arch) cuda_arch="$2"; shift 2 ;;
+            --build-dir) BUILD_DIR="$2"; shift 2 ;;
+            --no-rust)   build_rust=0; shift ;;
+            -h|--help)   usage; exit 0 ;;
+            *) echo "Unknown build option: $1" >&2; exit 2 ;;
+        esac
+    done
+    echo "[janght-rtxpro] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR}..."
+    cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DDS41J_CUDA_ARCH="${cuda_arch}"
+    cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 16)"
+
+    if [[ "${build_rust}" -eq 1 && -f "${ROOT_DIR}/front/Cargo.toml" ]]; then
+        if ! command -v cargo >/dev/null 2>&1; then
+            if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+                export PATH="${HOME}/.cargo/bin:${PATH}"
+            elif [[ -x "${MODELS_ROOT}/cache/cargo/bin/cargo" ]]; then
+                export CARGO_HOME="${CARGO_HOME:-${MODELS_ROOT}/cache/cargo}"
+                export RUSTUP_HOME="${RUSTUP_HOME:-${MODELS_ROOT}/cache/rustup}"
+                export PATH="${CARGO_HOME}/bin:${PATH}"
+            fi
+        fi
+        if command -v cargo >/dev/null 2>&1; then
+            echo "[janght-rtxpro] Building Rust ds41-serve frontend..."
+            CARGO_TARGET_DIR="${BUILD_DIR}/cargo-target" \
+                cargo build --release --manifest-path "${ROOT_DIR}/front/Cargo.toml"
+        else
+            echo "[janght-rtxpro] Warning: cargo not found; skipping Rust ds41-serve build."
+        fi
+    fi
+    echo "[janght-rtxpro] Build complete!"
+}
+
+cmd_pack() {
+    local model="" out="" tp=""
+    local extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model)     model="$2"; shift 2 ;;
+            --out)       out="$2"; shift 2 ;;
+            --tp)        tp="$2"; shift 2 ;;
+            --build-dir) BUILD_DIR="$2"; shift 2 ;;
+            -h|--help)   usage; exit 0 ;;
+            *)           extra+=("$1"); shift ;;
+        esac
+    done
+    if [[ -z "${model}" || -z "${out}" || -z "${tp}" ]]; then
+        echo "ERROR: pack requires --model <hf_dir> --out <pack_dir> --tp <1|2|4>" >&2
+        exit 2
+    fi
+    "${BUILD_DIR}/ds41j_pack" --model "${model}" --out "${out}" --tp "${tp}" "${extra[@]}"
+}
+
+cmd_start() {
+    local profile="4x-3.0"
+    local pack="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
+    local bind="0.0.0.0:8080" max_slots="" kv_tokens="" vision=0 fg=0 model_name=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --profile)    profile="$2"; shift 2 ;;
+            --pack)       pack="$2"; shift 2 ;;
+            --tokenizer)  tokenizer="$2"; shift 2 ;;
+            --tp)         tp="$2"; shift 2 ;;
+            --gpus)       gpus="$2"; shift 2 ;;
+            --engram)     engram="$2"; shift 2 ;;
+            --bind)       bind="$2"; shift 2 ;;
+            --max-slots)  max_slots="$2"; shift 2 ;;
+            --kv-tokens)  kv_tokens="$2"; shift 2 ;;
+            --model-name) model_name="$2"; shift 2 ;;
+            --vision)     vision=1; shift ;;
+            --foreground) fg=1; shift ;;
+            --build-dir)  BUILD_DIR="$2"; shift 2 ;;
+            --pid-file)   PID_FILE="$2"; shift 2 ;;
+            --log-file)   LOG_FILE="$2"; shift 2 ;;
+            -h|--help)    usage; exit 0 ;;
+            *) echo "Unknown start option: $1" >&2; exit 2 ;;
+        esac
+    done
+
+    resolve_profile "${profile}"
+    tp="${tp:-${PROF_TP}}"
+    gpus="${gpus:-${PROF_GPUS}}"
+    pack="${pack:-${PROF_PACK}}"
+    tokenizer="${tokenizer:-${PROF_MODEL}/tokenizer.json}"
+    max_slots="${max_slots:-${PROF_SLOTS}}"
+    kv_tokens="${kv_tokens:-${PROF_KV}}"
+    model_name="${model_name:-${PROF_MODEL_NAME}}"
+
+    local lib_path="${BUILD_DIR}/libds41j.so"
+    local serve_bin="${BUILD_DIR}/cargo-target/release/ds41-serve"
+    [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/front/target/release/ds41-serve"
+    if [[ ! -f "${lib_path}" ]]; then
+        echo "ERROR: ${lib_path} not found. Run: janght-rtxpro build" >&2
+        exit 1
+    fi
+    if [[ ! -x "${serve_bin}" ]]; then
+        echo "ERROR: ds41-serve binary not found at ${serve_bin}. Run: janght-rtxpro build" >&2
+        exit 1
+    fi
+    if [[ ! -f "${pack}" ]]; then
+        echo "ERROR: pack not found at ${pack}. Run: janght-rtxpro pack ..." >&2
+        exit 1
+    fi
+
+    local args=(
+        --lib "${lib_path}"
+        --bind "${bind}"
+        --rank 0
+        --world-size "${tp}"
+        --pack "${pack}"
+        --tokenizer "${tokenizer}"
+        --max-slots "${max_slots}"
+    )
+    if [[ "${bind}" != 127.0.0.1:* && "${bind}" != localhost:* ]]; then
+        args+=(--allow-remote-bind)
+    fi
+    if [[ "${tp}" -gt 1 ]]; then
+        args+=(--peers "pcie:${gpus}")
+    fi
+    if [[ "${vision}" -eq 1 ]]; then
+        args+=(--vision)
+    fi
+
+    export DS41J_ENGRAM_DIR="${engram}"
+    export DS41_MAX_MODEL_LEN="1048576"
+    export DS41_KV_TOKENS="${kv_tokens}"
+    export DS41_MIN_FREE_MIB="1024"
+    export DS41_SERVED_MODEL_NAME="${model_name}"
+    if [[ "${tp}" -eq 1 ]]; then
+        export CUDA_VISIBLE_DEVICES="${gpus}"
+    fi
+
+    print_gpu_telemetry
+    echo "[janght-rtxpro] Starting ds41-serve (${profile}, tp=${tp}, gpus=${gpus}, bind=${bind}, kv_tokens=${kv_tokens}, vision=${vision})"
+    if [[ "${fg}" -eq 1 ]]; then
+        exec "${serve_bin}" "${args[@]}"
+    else
+        mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")"
+        nohup "${serve_bin}" "${args[@]}" >"${LOG_FILE}" 2>&1 </dev/null &
+        local pid=$!
+        echo "${pid}" > "${PID_FILE}"
+        echo "[janght-rtxpro] Launched PID ${pid} | log: ${LOG_FILE}"
+    fi
+}
+
+cmd_stop() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --pid-file) PID_FILE="$2"; shift 2 ;;
+            -h|--help)  usage; exit 0 ;;
+            *) echo "Unknown stop option: $1" >&2; exit 2 ;;
+        esac
+    done
+    if [[ -f "${PID_FILE}" ]]; then
+        local pid
+        pid="$(cat "${PID_FILE}")"
+        if kill -0 "${pid}" 2>/dev/null; then
+            echo "[janght-rtxpro] Stopping ds41-serve PID ${pid}..."
+            kill -TERM "${pid}"
+            for _ in $(seq 1 30); do
+                kill -0 "${pid}" 2>/dev/null || break
+                sleep 0.5
+            done
+            kill -0 "${pid}" 2>/dev/null && kill -KILL "${pid}" || true
+        fi
+        rm -f "${PID_FILE}"
+        echo "[janght-rtxpro] Stopped."
+    else
+        echo "[janght-rtxpro] No PID file at ${PID_FILE}."
+    fi
+}
+
+cmd_status() {
+    local port="8080"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --port)    port="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown status option: $1" >&2; exit 2 ;;
+        esac
+    done
+    print_gpu_telemetry
+    if [[ -f "${PID_FILE}" ]]; then
+        local pid
+        pid="$(cat "${PID_FILE}")"
+        if kill -0 "${pid}" 2>/dev/null; then
+            echo "[janght-rtxpro] Server RUNNING (PID ${pid})"
+        else
+            echo "[janght-rtxpro] Stale PID file (${pid} not running)"
+        fi
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        echo "--- /health ---"
+        curl -sS "http://127.0.0.1:${port}/health" || true
+        echo ""
+        echo "--- /metrics ---"
+        curl -sS "http://127.0.0.1:${port}/metrics" | head -n 30 || true
+        echo ""
+    fi
+}
+
+cmd_bench() {
+    local profile="4x-3.0"
+    local pack="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
+    local extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --profile)   profile="$2"; shift 2 ;;
+            --pack)      pack="$2"; shift 2 ;;
+            --tp)        tp="$2"; shift 2 ;;
+            --gpus)      gpus="$2"; shift 2 ;;
+            --engram)    engram="$2"; shift 2 ;;
+            --build-dir) BUILD_DIR="$2"; shift 2 ;;
+            -h|--help)   usage; exit 0 ;;
+            *)           extra+=("$1"); shift ;;
+        esac
+    done
+    resolve_profile "${profile}"
+    tp="${tp:-${PROF_TP}}"
+    gpus="${gpus:-${PROF_GPUS}}"
+    pack="${pack:-${PROF_PACK}}"
+
+    local args=(--pack "${pack}" --tp "${tp}")
+    if [[ "${tp}" -gt 1 ]]; then
+        args+=(--peers "pcie:${gpus}")
+    else
+        export CUDA_VISIBLE_DEVICES="${gpus}"
+    fi
+    export DS41J_ENGRAM_DIR="${engram}"
+    print_gpu_telemetry
+    "${BUILD_DIR}/ds41j_bench" "${args[@]}" "${extra[@]}"
+    print_gpu_telemetry
+}
+
+if [[ $# -lt 1 ]]; then
+    usage
+    exit 1
+fi
+
+SUBCMD="$1"
+shift
+case "${SUBCMD}" in
+    build)     cmd_build "$@" ;;
+    pack)      cmd_pack "$@" ;;
+    start)     cmd_start "$@" ;;
+    stop)      cmd_stop "$@" ;;
+    status)    cmd_status "$@" ;;
+    bench)     cmd_bench "$@" ;;
+    -h|--help) usage ;;
+    *)         echo "Unknown command: ${SUBCMD}" >&2; usage; exit 2 ;;
+esac

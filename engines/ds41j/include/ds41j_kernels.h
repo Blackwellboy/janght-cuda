@@ -11,6 +11,17 @@
 
 namespace ds41j::kernels {
 
+// Thread-local exact-batch flag: when active (forward_batch_meta / DSpark draft_block_batch),
+// M in [1..kMaxVerifyRows] uses 16-row-tiled exact 0-ULP kernels (100% B=1 == B=2..16 bit-exact!)
+// while prefill (forward_chunk) retains its fast M > 16 cuBLASLt/FP8 TC path!
+bool exact_batch_mode() noexcept;
+void set_exact_batch_mode(bool on) noexcept;
+struct ExactBatchGuard {
+    bool prev;
+    explicit ExactBatchGuard(bool on) noexcept : prev(exact_batch_mode()) { set_exact_batch_mode(on); }
+    ~ExactBatchGuard() noexcept { set_exact_batch_mode(prev); }
+};
+
 // ============================================================================
 // 1. Blackwell MXFP8 Dense Linear (cuBLASLt VEC32_UE8M0 prefill + LDG.256 verify)
 // ============================================================================
@@ -20,10 +31,15 @@ struct MxFp8Workspace {
     size_t   cublas_ws_bytes = 64ULL * 1024ULL * 1024ULL;
     uint8_t* d_x_fp8 = nullptr;             // [max_M, max_K] FP8 E4M3
     uint8_t* d_x_sc_swz = nullptr;          // [max_M_pad, max_K/32_pad] 128x4 swizzled UE8M0
+    uint8_t* d_x_sc_lin = nullptr;          // [max_lin_M, max_K/32] linear UE8M0 for M<=max_lin_M MMA TC!
+    float*   d_splitk = nullptr;            // [16 * max_lin_M * 8192] F32 deterministic Split-K scratch
+    float*   d_splitk_b = nullptr;          // [16 * max_lin_M * 4096] F32 second Split-K scratch for fused dual_swiglu
+    size_t   splitk_cap_elems = 0;
     size_t   max_M = 0;
     size_t   max_K = 0;
+    int      max_lin_M = 16;                // 48 on 2x/4x (single-weight-read BM=32/48!), 16 on tight 1x
 
-    bool init(size_t max_m, size_t max_k);
+    bool init(size_t max_m, size_t max_k, int max_lin_m = 16);
     void destroy();
 };
 
@@ -37,8 +53,9 @@ void mxfp8_quantize_act(const __nv_bfloat16* x, uint8_t* out_fp8, uint8_t* out_s
 
 // Unified MXFP8 linear: Y [M, N] BF16 = X [M, K] BF16 * W^T (W in MxFp8Linear).
 // Automatically selects:
-//  - M <= 16: Blackwell LDG.256 + L2::evict_first + BN=8, KS=4 streaming GEMV (~240-285 GB/s!)
-//  - M >  16: Blackwell cuBLASLt VEC32_UE8M0 Tensor Core GEMM (~155-172 TFLOPS!)
+//  - M <= 16: Blackwell sm_120a/121a cvt.rn.f16x2.e4m3x2 + LDG.128.L1::no_allocate streaming GEMV
+//             with dynamic 188-SM occupancy scaling (BN=2/4/8)
+//  - M >  16: Blackwell cuBLASLt VEC32_UE8M0 Tensor Core GEMM
 void mxfp8_linear(
     MxFp8Workspace& ws,
     const __nv_bfloat16* x,
@@ -49,15 +66,71 @@ void mxfp8_linear(
     bool x_already_quantized = false
 );
 
+// Fused dual MXFP8 linear sharing the SAME input X [M, K] (e.g. wq_a [1280,5120] + wkv [512,5120]!)
+// Eliminates small-N SM underutilization (448-896 CTAs across 188 SMs!) & cuts 40 launches/step!
+void mxfp8_dual_linear(
+    MxFp8Workspace& ws,
+    const __nv_bfloat16* x,
+    const MxFp8Linear& w0, __nv_bfloat16* y0,
+    const MxFp8Linear& w1, __nv_bfloat16* y1,
+    int M,
+    cudaStream_t s,
+    bool x_already_quantized = false
+);
+
+// Fused M<=16 QKV Blackwell Megakernel Pipeline (3 launches replacing 11!):
+//  1. Single dual Split-K MMA for wq_a + wkv (reads pre-quantized X from mHC epilogue!)
+//  2. Single k_qkv_post_norm_rope_quant (reduces wq_a+wkv, RMSNorms both, quantizes d_qr_ -> FP8,
+//     applies RoPE + FP8-QDQ to d_kv_win_!)
+//  3. Direct ks=1 NW=2 wq_b MMA with fused trailing-64 RoPE epilogue -> d_q_!
+void mxfp8_qkv_fused_decode(
+    MxFp8Workspace& ws,
+    const __nv_bfloat16* x_norm,
+    const MxFp8Linear& wq_a,
+    const __nv_bfloat16* q_norm_w,
+    const MxFp8Linear& wq_b,
+    const MxFp8Linear& wkv,
+    const __nv_bfloat16* kv_norm_w,
+    const double* d_inv_freq,
+    const int32_t* d_pos,                   // nullable: if null, uses start_pos + m
+    int start_pos,
+    __nv_bfloat16* d_qr_out,
+    __nv_bfloat16* d_q_out,
+    __nv_bfloat16* d_kv_win_out,
+    int M,
+    cudaStream_t s,
+    bool x_already_quantized = false,
+    bool skip_kv_qdq = false
+);
+
+// Fused Shared Expert MXFP8 Gate + Up + SwiGLU(limit=10.0) megakernel!
+// Reads X [M, K] ONCE, computes silu(min(x@w1^T, limit)) * clamp(x@w3^T, -limit, limit) in registers!
+// When `quant_out_for_next` is true (M<=16), emits (ws.d_x_fp8, ws.d_x_sc_lin) directly for shared_w2!
+void mxfp8_dual_swiglu(
+    MxFp8Workspace& ws,
+    const __nv_bfloat16* x,
+    const MxFp8Linear& w_gate,
+    const MxFp8Linear& w_up,
+    __nv_bfloat16* y_out,
+    __nv_bfloat16* scratch_u,               // used only on M > 16 cuBLASLt prefill path
+    int M, float limit,
+    cudaStream_t s,
+    bool x_already_quantized = false,
+    bool quant_out_for_next = false
+);
+
 // Grouped MXFP8 linear for wo_a: [G, M, 4096] -> [G, M, 1024] (G = 8/TP)
-// Input attn_out is [M, G*4096] BF16, output is [M, G*1024] BF16.
+// When `x_already_quantized` is true (M<=16), skips re-quantizing attn_out (emitted by Split-KV merge!).
+// When `quant_out_for_next` is true (M<=16), emits (ws.d_x_fp8, ws.d_x_sc_lin) directly for wo_b!
 void mxfp8_grouped_woa(
     MxFp8Workspace& ws,
     const __nv_bfloat16* attn_out,          // [M, G * 4096]
     const MxFp8Linear& wo_a,                // [G * 1024, 4096]
     __nv_bfloat16* o_mid,                   // [M, G * 1024]
     int M, int G,
-    cudaStream_t s
+    cudaStream_t s,
+    bool x_already_quantized = false,
+    bool quant_out_for_next = false
 );
 
 // ============================================================================
@@ -98,6 +171,7 @@ struct MoeWorkspace {
     int32_t* d_exp_counts = nullptr;        // [384]
     int32_t* d_exp_offs   = nullptr;        // [385]
     int32_t* d_sorted_slots = nullptr;      // [max_M * 6] (token * topk + k)
+    int32_t* d_inv_sorted_pos = nullptr;    // [max_M * 6] (route -> sorted_pos, for contiguous sorted epilogue!)
     int32_t* d_tile_meta  = nullptr;        // [max_tiles * 4] (e, start, count, n_block)
     int32_t* d_num_tiles  = nullptr;        // [1]
     int32_t* d_tile_ctr   = nullptr;        // [1]
@@ -107,8 +181,15 @@ struct MoeWorkspace {
     __nv_bfloat16* d_sh_u = nullptr;        // [max_M, I_rank]
     __nv_bfloat16* d_sh_out = nullptr;      // [max_M, 5120]
 
+    // Lazy GDDR7 coalesced uint4 staging buffers for is_host_mapped MoE projections (0 B on 4x!)
+    uint32_t* d_stage_a = nullptr;
+    uint32_t* d_stage_b = nullptr;
+    size_t    stage_cap_bytes = 0;          // per-buffer capacity in bytes
+    bool      stage_probed = false;
+
     bool init(int max_m, int i_rank);
     void destroy();
+    void ensure_host_stage(size_t bytes_per_buf);
 };
 
 // Exact DeepSeek-V4.1-Flash-1214 router: BF16 gate GEMV/GEMM + sqrtsoftplus + bias/bias_vl + canonical ascending-index top-k + norm * 1.5
@@ -121,7 +202,8 @@ void moe_router_1214(
     int32_t* out_ids,                       // [M, topk]
     float*   out_wts,                       // [M, topk]
     int M, int E, int topk, float routed_scale,
-    cudaStream_t s
+    cudaStream_t s,
+    cublasLtHandle_t lt = nullptr
 );
 
 // Full routed JANGHT MoE forward (auto-dispatches M=1 lean megakernel, M=2..16 grouped TC megakernel,
@@ -138,7 +220,8 @@ void janght_moe_routed_forward(
     __nv_bfloat16* y_out,                   // [M, 5120]
     int M, int topk, float swiglu_limit,
     bool add_to_y,
-    cudaStream_t s
+    cudaStream_t s,
+    cudaEvent_t wait_before_combine = nullptr
 );
 
 // Standalone fused SwiGLU (limit=10.0) for shared expert: out = silu(min(g, lim)) * clamp(u, -lim, lim)
@@ -162,7 +245,12 @@ void mhc_pre_and_norm(
     float* out_comb,                        // [M, 16]
     __nv_bfloat16* out_x,                   // [M, 5120]
     int M,
-    cudaStream_t s
+    cudaStream_t s,
+    uint8_t* out_x_fp8 = nullptr,           // optional fused MXFP8 quant for M<=16!
+    uint8_t* out_x_sc_lin = nullptr,
+    cudaStream_t aux_stream = nullptr,      // optional concurrent stream for hc_fn+Sinkhorn overlap!
+    cudaEvent_t ev_go = nullptr,
+    cudaEvent_t ev_done = nullptr
 );
 
 // Update 4-stream residual: h4_out[s] = post[s] * branch + sum_j comb[s, j] * h4_in[j]
@@ -174,6 +262,31 @@ void mhc_post_combine(
     __nv_bfloat16* h4_out,
     int M,
     cudaStream_t s
+);
+
+// Fused Blackwell megakernel: mhc_post_combine + next mhc_pre_and_norm in ONE DRAM pass!
+// Computes h4_out = post*branch + comb@h4_in AND simultaneously collapses + norms h4_out
+// into out_x & out_rsqrt_h (and optional linear MXFP8) without re-reading h4_out from DRAM!
+void mhc_post_and_next_pre(
+    const __nv_bfloat16* h4_in,
+    const __nv_bfloat16* branch,
+    const float* prev_post,
+    const float* prev_comb,
+    __nv_bfloat16* h4_out,
+    const float* next_prev_pre,
+    const HcWeights& next_hc,
+    const __nv_bfloat16* next_norm_w,
+    float* out_pre,
+    float* out_post,
+    float* out_comb,
+    __nv_bfloat16* out_x,
+    int M,
+    cudaStream_t s,
+    uint8_t* out_x_fp8 = nullptr,           // optional fused MXFP8 quant for M<=16!
+    uint8_t* out_x_sc_lin = nullptr,
+    cudaStream_t aux_stream = nullptr,      // optional concurrent stream for hc_fn+Sinkhorn overlap!
+    cudaEvent_t ev_go = nullptr,
+    cudaEvent_t ev_done = nullptr
 );
 
 void mhc_collapse_norm(
@@ -189,11 +302,20 @@ void mhc_collapse_norm(
 void rms_norm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out,
                    int M, int D, float eps, cudaStream_t s);
 
-// Precompute ordinary (theta=10000) and YaRN compressed (theta=160000, factor=16) cos/sin tables [max_pos, 32]
+// Precompute compact 32-double ordinary (theta=10000) & YaRN (theta=160000, factor=16) inv_freq arrays (512 bytes total! Saves 537 MiB/GPU!)
+void rope_build_inv_freqs(double* d_ord_inv_freq, double* d_yarn_inv_freq, cudaStream_t s);
+
+// Legacy full-table builder (retained for any standalone callers)
 void rope_build_tables(float* d_ord_cos, float* d_ord_sin, float* d_yarn_cos, float* d_yarn_sin,
                        int max_pos, cudaStream_t s);
 
-// In-place trailing-64 RoPE on [M, n_heads, head_dim] BF16 at positions `d_pos[M]`
+// Zero-VRAM-table on-the-fly trailing-64 RoPE on [M, n_heads, head_dim] BF16 at positions `start_pos..start_pos+M-1`
+// (or per-row positions `d_pos[M]` when non-null -> 100% CUDA-Graph & multi-slot batch safe!)
+void rope_apply_pos(__nv_bfloat16* x, int start_pos, const double* d_inv_freq,
+                    int M, int n_heads, int head_dim, cudaStream_t s,
+                    bool inverse = false, const int32_t* d_pos = nullptr);
+
+// In-place trailing-64 RoPE using precomputed tables (retained for standalone callers)
 void rope_apply_inplace(__nv_bfloat16* x, const int32_t* d_pos,
                         const float* cos_tab, const float* sin_tab,
                         int M, int n_heads, int head_dim, cudaStream_t s,
@@ -262,6 +384,16 @@ void bf16_linear(
     int M, int N, int K,
     cudaStream_t s,
     const __nv_bfloat16* bias = nullptr
+);
+
+// Cached-heuristic cuBLASLt BF16 -> FP32 Tensor Core GEMM (for M > 16 MoE router!)
+void bf16_linear_f32(
+    cublasLtHandle_t lt,
+    const __nv_bfloat16* x,                 // [M, K]
+    const __nv_bfloat16* w,                 // [N, K]
+    float* y,                               // [M, N] FP32
+    int M, int N, int K,
+    cudaStream_t s
 );
 
 // Generic affine6/8 dequantize to BF16 (used for vision blocks / aligner on demand)

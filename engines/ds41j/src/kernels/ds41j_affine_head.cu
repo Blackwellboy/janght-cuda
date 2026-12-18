@@ -110,15 +110,14 @@ __device__ __forceinline__ uint32_t aff_ld_stream_u32(const void* p) {
 }
 
 // ============================================================================
-// Wave-2 Blackwell Roofline Coalesced Multi-Row Affine6 & Affine8 LM Head
+// Wave-2 / Pack C8 Blackwell Roofline Coalesced Multi-Row Affine6 & Affine8 LM Head
 // - 8 warps/CTA = 8 vocab rows/CTA; processes K in K_TILE=512 (8 groups of 64)
 // - Stages x[0..BM-1, k0..k0+511] in SMEM ONCE per tile (shared by all 8 warps!)
-// - Affine8: 100% coalesced 512B/warp uint4 streaming loads (16 weights/lane)
-// - Affine6: 100% coalesced 384B/warp streaming loads into 3KiB SMEM -> 16 weights/lane
-// - Unpacks each weight ONCE and reuses across all BM rows -> 230-250 GB/s for M=1..16!
+// - BM=1..16 uses 16 KiB SMEM; BM=17..32 processes 2x16 row passes over the
+//   EXACT same already-unpacked weights in registers -> reads 165 MB lm_head ONCE!
 // ============================================================================
-template <int BITS, int MAX_M>
-__global__ void __launch_bounds__(256, 4) k_affine_lm_head_mr(
+template <int BITS, int MAX_M, int PASSES = 1>
+__global__ void __launch_bounds__(256, (PASSES == 1) ? 4 : 2) k_affine_lm_head_mr(
     const uint32_t* __restrict__ w,         // [N, K*BITS/32]
     const __nv_bfloat16* __restrict__ sc,   // [N, K/64]
     const __nv_bfloat16* __restrict__ bi,   // [N, K/64]
@@ -127,6 +126,7 @@ __global__ void __launch_bounds__(256, 4) k_affine_lm_head_mr(
     int M, int N, int K
 ) {
     constexpr int K_TILE = 512;             // 8 groups of 64 weights
+    constexpr int TOT_M  = MAX_M * PASSES;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -138,12 +138,12 @@ __global__ void __launch_bounds__(256, 4) k_affine_lm_head_mr(
     const __nv_bfloat16* scr = sc + static_cast<size_t>(min(row, N - 1)) * groups;
     const __nv_bfloat16* bir = bi + static_cast<size_t>(min(row, N - 1)) * groups;
 
-    __shared__ alignas(16) __nv_bfloat16 s_x[MAX_M][K_TILE]; // MAX_M * 1 KiB (<= 16 KiB)
+    __shared__ alignas(16) __nv_bfloat16 s_x[TOT_M][K_TILE]; // 16 KiB (PASSES=1) or 32 KiB (PASSES=2)
     __shared__ alignas(16) uint32_t s_w6[8][96];             // 3 KiB (only used for BITS==6)
 
-    float acc[MAX_M];
+    float acc[TOT_M];
 #pragma unroll
-    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < TOT_M; ++m) acc[m] = 0.0f;
 
     const int g_in_tile = lane >> 2;        // 0..7 (which group of 64)
     const int k_lane    = lane << 4;        // 0, 16, ..., 496
@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(256, 4) k_affine_lm_head_mr(
             for (int i = 0; i < 16; ++i) qv[i] = fmaf(qv[i], s, b);
 
 #pragma unroll
-            for (int m = 0; m < MAX_M; ++m) {
+            for (int m = 0; m < TOT_M; ++m) {
                 if (m < M) {
                     const uint4 xa = *reinterpret_cast<const uint4*>(&s_x[m][k_lane + 0]);
                     const uint4 xb = *reinterpret_cast<const uint4*>(&s_x[m][k_lane + 8]);
@@ -240,7 +240,7 @@ __global__ void __launch_bounds__(256, 4) k_affine_lm_head_mr(
 
     if (row < N) {
 #pragma unroll
-        for (int m = 0; m < MAX_M; ++m) {
+        for (int m = 0; m < TOT_M; ++m) {
             if (m < M) {
                 float v = acc[m];
 #pragma unroll
@@ -405,22 +405,24 @@ void affine_lm_head(
     const int grid = (head.N + 7) / 8;
     const auto* sc = static_cast<const __nv_bfloat16*>(head.scales);
     const auto* bi = static_cast<const __nv_bfloat16*>(head.biases);
-    for (int off = 0; off < M; off += 16) {
-        const int cur = std::min(16, M - off);
+    for (int off = 0; off < M; off += 32) {
+        const int cur = std::min(32, M - off);
         const __nv_bfloat16* xm = x + static_cast<size_t>(off) * head.K;
         float* ym = out_logits + static_cast<size_t>(off) * head.N;
         if (head.bits == 6) {
-            if (cur == 1)      k_affine_lm_head_mr<6, 1> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 2) k_affine_lm_head_mr<6, 2> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 4) k_affine_lm_head_mr<6, 4> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 8) k_affine_lm_head_mr<6, 8> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else               k_affine_lm_head_mr<6, 16><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            if (cur == 1)       k_affine_lm_head_mr<6, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 2)  k_affine_lm_head_mr<6, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 4)  k_affine_lm_head_mr<6, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 8)  k_affine_lm_head_mr<6, 8,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 16) k_affine_lm_head_mr<6, 16, 1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else                k_affine_lm_head_mr<6, 16, 2><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
         } else if (head.bits == 8) {
-            if (cur == 1)      k_affine_lm_head_mr<8, 1> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 2) k_affine_lm_head_mr<8, 2> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 4) k_affine_lm_head_mr<8, 4> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 8) k_affine_lm_head_mr<8, 8> <<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else               k_affine_lm_head_mr<8, 16><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            if (cur == 1)       k_affine_lm_head_mr<8, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 2)  k_affine_lm_head_mr<8, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 4)  k_affine_lm_head_mr<8, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 8)  k_affine_lm_head_mr<8, 8,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 16) k_affine_lm_head_mr<8, 16, 1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else                k_affine_lm_head_mr<8, 16, 2><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
         } else {
             die("Unsupported affine lm_head bits=%d", head.bits);
         }

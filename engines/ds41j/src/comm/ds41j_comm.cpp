@@ -1,26 +1,24 @@
 // ============================================================================
-// ds41j_comm.cpp — Direct 2x DGX Spark 200GbE / 400GbE ConnectX-7 RoCEv2
-//                  Transport (and zero-overhead TP=1 no-op)
-//
-// - Auto-discovers up to 2 active ConnectX-7 RoCE HCAs facing the peer Spark!
-// - Uses libibverbs RC QPs with pinned host-visible UMA staging buffers
-//   (cudaHostAlloc -> directly readable/writable by GB10 GPU with zero copy!).
-// - Host-side RDMA WRITE_WITH_IMM + CQ spin-poll -> ~10.9 us @ 10 KiB,
-//   zero GPU-polling hard-reset hazard, 100% deterministic rank-ordered FP32 reduce!
-// - Dual-rail 50/50 striping across both 200GbE cables when num_rails == 2
-//   and payload >= 64 KiB -> ~40+ GB/s bidirectional prefill AllReduce!
+// ds41j_comm.cpp — Unified Multi-GPU Transport
+//   - TP=1: zero-overhead no-op
+//   - TP=2 / TP=4 RTX PRO 6000: Single-process staged PCIe P2P (`PcieCommGroup`)
+//   - TP=2 DGX Spark: Direct ConnectX-7 200GbE / 400GbE RoCEv2 (`DS41J_HAS_IBVERBS`)
 // ============================================================================
 
+#define DS41J_WITH_CUDA 1
 #include "ds41j_comm.h"
 #include "ds41j_config.h"
 
 #include <arpa/inet.h>
 #include <cuda_runtime.h>
-#include <infiniband/verbs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#ifdef DS41J_HAS_IBVERBS
+#include <infiniband/verbs.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -31,55 +29,350 @@
 #include <vector>
 
 namespace ds41j::comm {
+
 namespace {
 
-struct QpWireInfo {
-    uint32_t qpn;
-    uint32_t psn;
-    uint16_t lid;
-    uint16_t mtu_code;
-    uint32_t rkey_recv[kCommSlots];
-    uint64_t raddr_recv[kCommSlots];
-    uint8_t  gid[16];
-};
-
-static int select_rocev2_gid(struct ibv_context* ctx, int port, int requested) {
-    if (requested >= 0) return requested;
-    struct ibv_port_attr pattr{};
-    if (ibv_query_port(ctx, port, &pattr) != 0) return 0;
-
-    // Prefer RoCEv2 IPv4-mapped GID (::ffff:a.b.c.d) with non-zero IP
-    int best_v2_ipv4 = -1;
-    int best_v2_any  = -1;
-    for (int i = 0; i < pattr.gid_tbl_len && i < 64; ++i) {
-        union ibv_gid gid{};
-        if (ibv_query_gid(ctx, port, i, &gid) != 0) continue;
-        bool all_zero = true;
-        for (int b = 0; b < 16; ++b) if (gid.raw[b] != 0) { all_zero = false; break; }
-        if (all_zero) continue;
-
-        // Check sysfs gid_type for RoCE v2
-        char path[256];
-        std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d",
-                      ibv_get_device_name(ctx->device), port, i);
-        bool is_v2 = false;
-        if (FILE* f = std::fopen(path, "r")) {
-            char line[64]{};
-            if (std::fgets(line, sizeof(line), f)) {
-                is_v2 = (std::strstr(line, "RoCE v2") != nullptr || std::strstr(line, "v2") != nullptr);
-            }
-            std::fclose(f);
-        }
-        bool is_ipv4 = true;
-        for (int b = 0; b < 10; ++b) if (gid.raw[b] != 0) is_ipv4 = false;
-        if (gid.raw[10] != 0xFF || gid.raw[11] != 0xFF) is_ipv4 = false;
-        if (is_v2 && is_ipv4) { best_v2_ipv4 = i; break; }
-        if (is_v2 && best_v2_any < 0) best_v2_any = i;
-    }
-    if (best_v2_ipv4 >= 0) return best_v2_ipv4;
-    if (best_v2_any >= 0) return best_v2_any;
-    return 3; // standard Linux RoCEv2 IPv4 GID index fallback
+static inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
 }
+
+} // namespace
+
+// ============================================================================
+// 1. PcieCommGroup (Single-Process Multi-GPU RTX PRO 6000 PCIe P2P, TP=2 & 4)
+// ============================================================================
+
+bool PcieCommGroup::init(int ws, const int* dev_ids, std::string* err) {
+    destroy();
+    if (ws != 2 && ws != 4) {
+        if (err) *err = "PcieCommGroup supports world_size in {2, 4}";
+        return false;
+    }
+
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < ws) {
+        if (err) *err = "Not enough CUDA devices (" + std::to_string(dev_count) + " < " + std::to_string(ws) + ")";
+        return false;
+    }
+
+    world_size = ws;
+    for (int r = 0; r < ws; ++r) {
+        device_ids[r] = dev_ids ? dev_ids[r] : r;
+        if (device_ids[r] < 0 || device_ids[r] >= dev_count) {
+            if (err) *err = "Invalid CUDA device_id " + std::to_string(device_ids[r]);
+            destroy();
+            return false;
+        }
+    }
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+
+    // 1. Enable all-to-all P2P access across all participating GPUs
+    for (int i = 0; i < ws; ++i) {
+        CUDA_CHECK(cudaSetDevice(device_ids[i]));
+        for (int j = 0; j < ws; ++j) {
+            if (i == j) continue;
+            int can = 0;
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&can, device_ids[i], device_ids[j]));
+            if (!can) {
+                if (err) {
+                    *err = "PCIe P2P unavailable between GPU " + std::to_string(device_ids[i]) +
+                           " and GPU " + std::to_string(device_ids[j]);
+                }
+                cudaSetDevice(prev_dev);
+                destroy();
+                return false;
+            }
+            cudaError_t pe = cudaDeviceEnablePeerAccess(device_ids[j], 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                if (err) {
+                    *err = std::string("cudaDeviceEnablePeerAccess failed: ") + cudaGetErrorString(pe);
+                }
+                cudaSetDevice(prev_dev);
+                destroy();
+                return false;
+            }
+            cudaGetLastError(); // clear cudaErrorPeerAccessAlreadyEnabled
+        }
+    }
+
+    // 2. Allocate per-rank small P2P buffers, 128B-strided sync flags, seq counters & bulk DMA staging
+    const size_t flags_elems = static_cast<size_t>(kCommSlots) * kMaxWorld * kMaxP2pCtas * kP2pFlagStrideU32;
+    const size_t seq_elems   = static_cast<size_t>(kMaxP2pCtas) * kP2pFlagStrideU32;
+    const size_t bar_elems   = static_cast<size_t>(kMaxWorld) * kP2pFlagStrideU32;
+
+    for (int r = 0; r < ws; ++r) {
+        CUDA_CHECK(cudaSetDevice(device_ids[r]));
+        for (int s = 0; s < kCommSlots; ++s) {
+            for (int p = 0; p < ws; ++p) {
+                if (p == r) continue;
+                if (cudaMalloc(&d_small_recv[r][s][p], kP2pSmallMaxBytes) != cudaSuccess) {
+                    if (err) *err = "cudaMalloc failed for P2P small recv buffer";
+                    cudaSetDevice(prev_dev);
+                    destroy();
+                    return false;
+                }
+                CUDA_CHECK(cudaMemset(d_small_recv[r][s][p], 0, kP2pSmallMaxBytes));
+            }
+        }
+        if (cudaMalloc(&d_small_flags[r], flags_elems * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_cta_seq[r],     seq_elems * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_bcast_flags[r], flags_elems * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_bcast_seq[r],   seq_elems * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_bar_flags[r],   bar_elems * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_bar_seq[r],     kP2pFlagStrideU32 * sizeof(uint32_t)) != cudaSuccess) {
+            if (err) *err = "cudaMalloc failed for P2P flags/seq";
+            cudaSetDevice(prev_dev);
+            destroy();
+            return false;
+        }
+        CUDA_CHECK(cudaMemset(d_small_flags[r], 0, flags_elems * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_cta_seq[r],     0, seq_elems * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_bcast_flags[r], 0, flags_elems * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_bcast_seq[r],   0, seq_elems * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_bar_flags[r],   0, bar_elems * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_bar_seq[r],     0, kP2pFlagStrideU32 * sizeof(uint32_t)));
+        if (r > 0) {
+            for (int s = 0; s < kCommSlots; ++s) {
+                if (cudaMalloc(&d_bcast_recv[r][s], kP2pSmallMaxBytes) != cudaSuccess) {
+                    if (err) *err = "cudaMalloc failed for P2P bcast recv buffer";
+                    cudaSetDevice(prev_dev);
+                    destroy();
+                    return false;
+                }
+                CUDA_CHECK(cudaMemset(d_bcast_recv[r][s], 0, kP2pSmallMaxBytes));
+            }
+        }
+
+        for (int sl = 0; sl < kCommSlots; ++sl) {
+            bulk_user_ptrs[sl][r] = nullptr;
+            bulk_slot_used[sl][r] = false;
+            if (cudaEventCreateWithFlags(&bulk_done_ev[sl][r], cudaEventDisableTiming) != cudaSuccess) {
+                if (err) *err = "cudaEventCreateWithFlags(bulk_done_ev) failed";
+                cudaSetDevice(prev_dev);
+                destroy();
+                return false;
+            }
+            for (int p = 0; p < ws; ++p) {
+                if (cudaEventCreateWithFlags(&bulk_ev[sl][r][p], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&bulk_ev2[sl][r][p], cudaEventDisableTiming) != cudaSuccess) {
+                    if (err) *err = "cudaEventCreateWithFlags failed";
+                    cudaSetDevice(prev_dev);
+                    destroy();
+                    return false;
+                }
+                if (p == r) continue;
+                if (cudaMalloc(&d_bulk_recv[sl][r][p], kP2pBulkSliceBytes) != cudaSuccess) {
+                    if (err) *err = "cudaMalloc failed for P2P bulk DMA buffer";
+                    cudaSetDevice(prev_dev);
+                    destroy();
+                    return false;
+                }
+            }
+        }
+        bulk_slot_seq[r] = 0;
+        kv_comp_ptrs[r] = nullptr;
+        kv_idx_ptrs[r]  = nullptr;
+        worker_gen[r]   = 0;
+    }
+
+    kv_world_size = 1;
+    bar_arrival.store(0, std::memory_order_relaxed);
+    bar_epoch.store(0, std::memory_order_relaxed);
+    ctrl_pub_gen.store(0, std::memory_order_relaxed);
+    ctrl_sleepers.store(0, std::memory_order_relaxed);
+    ctrl_done_cnt.store(0, std::memory_order_relaxed);
+    ctrl_aborted.store(false, std::memory_order_relaxed);
+    initialized = true;
+
+    cudaSetDevice(prev_dev);
+    std::printf("[ds41j_comm] PcieCommGroup READY: world_size=%d GPUs=[", ws);
+    for (int r = 0; r < ws; ++r) std::printf("%s%d", r ? "," : "", device_ids[r]);
+    std::printf("] (staged GPU-only P2P <= %zu KiB, bulk DMA RS+AG > %zu KiB)\n",
+                kP2pSmallMaxBytes >> 10, kP2pSmallMaxBytes >> 10);
+    std::fflush(stdout);
+    return true;
+}
+
+void PcieCommGroup::destroy() {
+    {
+        std::lock_guard<std::mutex> lk(ctrl_mu);
+        ctrl_aborted.store(true, std::memory_order_seq_cst);
+        ctrl_cv.notify_all();
+    }
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    for (int r = 0; r < kMaxWorld; ++r) {
+        if (!initialized && d_small_flags[r] == nullptr && d_cta_seq[r] == nullptr) continue;
+        cudaSetDevice(device_ids[r]);
+        for (int s = 0; s < kCommSlots; ++s) {
+            for (int p = 0; p < kMaxWorld; ++p) {
+                if (d_small_recv[r][s][p]) { cudaFree(d_small_recv[r][s][p]); d_small_recv[r][s][p] = nullptr; }
+            }
+        }
+        if (d_small_flags[r]) { cudaFree(d_small_flags[r]); d_small_flags[r] = nullptr; }
+        if (d_cta_seq[r])     { cudaFree(d_cta_seq[r]);     d_cta_seq[r] = nullptr; }
+        for (int s = 0; s < kCommSlots; ++s) {
+            if (d_bcast_recv[r][s]) { cudaFree(d_bcast_recv[r][s]); d_bcast_recv[r][s] = nullptr; }
+        }
+        if (d_bcast_flags[r]) { cudaFree(d_bcast_flags[r]); d_bcast_flags[r] = nullptr; }
+        if (d_bcast_seq[r])   { cudaFree(d_bcast_seq[r]);   d_bcast_seq[r] = nullptr; }
+        if (d_bar_flags[r])   { cudaFree(d_bar_flags[r]);   d_bar_flags[r] = nullptr; }
+        if (d_bar_seq[r])     { cudaFree(d_bar_seq[r]);     d_bar_seq[r] = nullptr; }
+        for (int sl = 0; sl < kCommSlots; ++sl) {
+            if (bulk_done_ev[sl][r]) { cudaEventDestroy(bulk_done_ev[sl][r]); bulk_done_ev[sl][r] = nullptr; }
+            bulk_slot_used[sl][r] = false;
+            bulk_user_ptrs[sl][r] = nullptr;
+            for (int p = 0; p < kMaxWorld; ++p) {
+                if (d_bulk_recv[sl][r][p]) { cudaFree(d_bulk_recv[sl][r][p]); d_bulk_recv[sl][r][p] = nullptr; }
+                if (bulk_ev[sl][r][p])     { cudaEventDestroy(bulk_ev[sl][r][p]); bulk_ev[sl][r][p] = nullptr; }
+                if (bulk_ev2[sl][r][p])    { cudaEventDestroy(bulk_ev2[sl][r][p]); bulk_ev2[sl][r][p] = nullptr; }
+            }
+        }
+        bulk_slot_seq[r] = 0;
+        kv_comp_ptrs[r] = nullptr;
+        kv_idx_ptrs[r]  = nullptr;
+        dspark_me_ptrs[r] = nullptr;
+    }
+    cudaSetDevice(prev_dev);
+    kv_world_size = 1;
+    dspark_me_ready = false;
+    world_size = 1;
+    initialized = false;
+}
+
+void PcieCommGroup::abort() {
+    std::lock_guard<std::mutex> lk(ctrl_mu);
+    ctrl_aborted.store(true, std::memory_order_seq_cst);
+    ctrl_cv.notify_all();
+}
+
+bool PcieCommGroup::host_barrier() {
+    if (world_size <= 1) return true;
+    if (ctrl_aborted.load(std::memory_order_acquire)) return false;
+    const uint64_t my_epoch = bar_epoch.load(std::memory_order_relaxed);
+    if (bar_arrival.fetch_add(1, std::memory_order_acq_rel) + 1 == static_cast<uint64_t>(world_size)) {
+        bar_arrival.store(0, std::memory_order_relaxed);
+        bar_epoch.store(my_epoch + 1, std::memory_order_release);
+        return true;
+    } else {
+        while (bar_epoch.load(std::memory_order_acquire) == my_epoch) {
+            if (ctrl_aborted.load(std::memory_order_acquire)) return false;
+            cpu_relax();
+        }
+        return !ctrl_aborted.load(std::memory_order_acquire);
+    }
+}
+
+void PcieCommGroup::register_kv_pool(int rank, uint8_t* d_comp_kv, uint8_t* d_idx_k) {
+    if (rank >= 0 && rank < world_size) {
+        kv_comp_ptrs[rank] = d_comp_kv;
+        kv_idx_ptrs[rank]  = d_idx_k;
+    }
+    host_barrier();
+    if (rank == 0) {
+        bool all_ok = true;
+        for (int r = 0; r < world_size; ++r) {
+            if (!kv_comp_ptrs[r] || !kv_idx_ptrs[r]) all_ok = false;
+        }
+        kv_world_size = all_ok ? world_size : 1;
+    }
+    host_barrier();
+}
+
+void PcieCommGroup::register_dspark_me(int rank, const void* d_me) {
+    if (rank >= 0 && rank < world_size) {
+        dspark_me_ptrs[rank] = d_me;
+    }
+    host_barrier();
+    if (rank == 0) {
+        bool all_ok = true;
+        for (int r = 0; r < world_size; ++r) {
+            if (!dspark_me_ptrs[r]) all_ok = false;
+        }
+        dspark_me_ready = all_ok;
+    }
+    host_barrier();
+}
+
+bool PcieCommGroup::host_bcast_ctrl(int rank, void* buf, size_t nbytes) {
+    if (world_size <= 1) return true;
+    const uint64_t next_gen = ++worker_gen[rank];
+
+    if (rank == 0) {
+        ctrl_src_ptr = buf;
+        ctrl_nbytes  = nbytes;
+        ctrl_done_cnt.store(0, std::memory_order_relaxed);
+        // Dekker seq_cst publish paired with worker seq_cst sleeper increment
+        ctrl_pub_gen.store(next_gen, std::memory_order_seq_cst);
+        if (ctrl_sleepers.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(ctrl_mu);
+            ctrl_cv.notify_all();
+        }
+        while (ctrl_done_cnt.load(std::memory_order_acquire) < world_size - 1) {
+            if (ctrl_aborted.load(std::memory_order_acquire)) return false;
+            cpu_relax();
+        }
+        return true;
+    } else {
+        // Active-step fast spin (~40 us) for ~150 ns dispatch latency
+        bool ready = false;
+        for (int it = 0; it < 4096; ++it) {
+            if (ctrl_pub_gen.load(std::memory_order_acquire) >= next_gen) {
+                ready = true;
+                break;
+            }
+            if (ctrl_aborted.load(std::memory_order_acquire)) return false;
+            cpu_relax();
+        }
+        if (!ready) {
+            // Idle server fallback -> zero CPU burn!
+            std::unique_lock<std::mutex> lk(ctrl_mu);
+            ctrl_sleepers.fetch_add(1, std::memory_order_seq_cst);
+            ctrl_cv.wait(lk, [&]() {
+                return ctrl_pub_gen.load(std::memory_order_seq_cst) >= next_gen ||
+                       ctrl_aborted.load(std::memory_order_seq_cst);
+            });
+            ctrl_sleepers.fetch_sub(1, std::memory_order_relaxed);
+            if (ctrl_aborted.load(std::memory_order_acquire) &&
+                ctrl_pub_gen.load(std::memory_order_acquire) < next_gen) {
+                return false;
+            }
+        }
+        if (nbytes > 0 && buf && ctrl_src_ptr) {
+            std::memcpy(buf, ctrl_src_ptr, std::min(nbytes, ctrl_nbytes));
+        }
+        ctrl_done_cnt.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+}
+
+bool PcieCommGroup::host_allgather_small(int rank, const void* send_buf, void* recv_all_buf, size_t nbytes) {
+    if (world_size <= 1) {
+        if (send_buf != recv_all_buf && nbytes > 0) std::memcpy(recv_all_buf, send_buf, nbytes);
+        return true;
+    }
+    ag_send_ptrs[rank] = send_buf;
+    host_barrier();
+    uint8_t* dst = static_cast<uint8_t*>(recv_all_buf);
+    for (int r = 0; r < world_size; ++r) {
+        if (nbytes > 0 && ag_send_ptrs[r]) {
+            std::memcpy(dst + static_cast<size_t>(r) * nbytes, ag_send_ptrs[r], nbytes);
+        }
+    }
+    host_barrier();
+    return true;
+}
+
+// ============================================================================
+// 2. ConnectX-7 RoCEv2 Transport (2x DGX Spark TP=2, preserved 100% intact)
+// ============================================================================
+namespace {
 
 static bool send_exact(int fd, const void* buf, size_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
@@ -150,7 +443,7 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
                 break;
             }
             ::close(cfd);
-            ::usleep(100000); // 100 ms retry (up to 20s)
+            ::usleep(100000);
         }
         if (sock < 0) {
             if (err) *err = "connect() to " + peer_ip + ":" + std::to_string(port) + " timed out";
@@ -160,6 +453,53 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
     int one = 1;
     ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     return sock;
+}
+
+#ifdef DS41J_HAS_IBVERBS
+struct QpWireInfo {
+    uint32_t qpn;
+    uint32_t psn;
+    uint16_t lid;
+    uint16_t mtu_code;
+    uint32_t rkey_recv[kCommSlots];
+    uint64_t raddr_recv[kCommSlots];
+    uint8_t  gid[16];
+};
+
+static int select_rocev2_gid(struct ibv_context* ctx, int port, int requested) {
+    if (requested >= 0) return requested;
+    struct ibv_port_attr pattr{};
+    if (ibv_query_port(ctx, port, &pattr) != 0) return 0;
+
+    int best_v2_ipv4 = -1;
+    int best_v2_any  = -1;
+    for (int i = 0; i < pattr.gid_tbl_len && i < 64; ++i) {
+        union ibv_gid gid{};
+        if (ibv_query_gid(ctx, port, i, &gid) != 0) continue;
+        bool all_zero = true;
+        for (int b = 0; b < 16; ++b) if (gid.raw[b] != 0) { all_zero = false; break; }
+        if (all_zero) continue;
+
+        char path[256];
+        std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d",
+                      ibv_get_device_name(ctx->device), port, i);
+        bool is_v2 = false;
+        if (FILE* f = std::fopen(path, "r")) {
+            char line[64]{};
+            if (std::fgets(line, sizeof(line), f)) {
+                is_v2 = (std::strstr(line, "RoCE v2") != nullptr || std::strstr(line, "v2") != nullptr);
+            }
+            std::fclose(f);
+        }
+        bool is_ipv4 = true;
+        for (int b = 0; b < 10; ++b) if (gid.raw[b] != 0) is_ipv4 = false;
+        if (gid.raw[10] != 0xFF || gid.raw[11] != 0xFF) is_ipv4 = false;
+        if (is_v2 && is_ipv4) { best_v2_ipv4 = i; break; }
+        if (is_v2 && best_v2_any < 0) best_v2_any = i;
+    }
+    if (best_v2_ipv4 >= 0) return best_v2_ipv4;
+    if (best_v2_any >= 0) return best_v2_any;
+    return 3;
 }
 
 struct Rail {
@@ -220,7 +560,6 @@ struct Rail {
         union ibv_gid gid{};
         if (ibv_query_gid(ctx, 1, gid_idx, &gid) != 0) return false;
 
-        // INIT state
         struct ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_INIT;
         attr.pkey_index = 0;
@@ -274,7 +613,6 @@ struct Rail {
                        IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
         if (ibv_modify_qp(qp, &attr, rts_mask) != 0) return false;
 
-        // Pre-post 16 dummy receives for RDMA_WRITE_WITH_IMM notifications!
         for (int i = 0; i < 16; ++i) {
             if (!post_imm_recv()) return false;
         }
@@ -340,17 +678,21 @@ struct Rail {
         if (ctx) { ibv_close_device(ctx); ctx = nullptr; }
     }
 };
+#endif // DS41J_HAS_IBVERBS
 
 } // namespace
 
 struct DirectComm::Impl {
     int tcp_fd = -1;
+#ifdef DS41J_HAS_IBVERBS
     Rail rails[kMaxRails];
+#endif
     uint32_t seq = 1;
 };
 
 std::vector<std::string> detect_local_roce_devs() {
     std::vector<std::string> out;
+#ifdef DS41J_HAS_IBVERBS
     int ndevs = 0;
     struct ibv_device** list = ibv_get_device_list(&ndevs);
     if (!list) return out;
@@ -366,6 +708,7 @@ std::vector<std::string> detect_local_roce_devs() {
     }
     ibv_free_device_list(list);
     std::sort(out.begin(), out.end());
+#endif
     return out;
 }
 
@@ -379,12 +722,34 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         world_size_ = 1;
         rank_ = 0;
         num_rails_ = 0;
+        transport_ = TransportKind::None;
         return true;
     }
+
+    // Mode A: Single-process multi-GPU PCIe P2P (2x / 4x RTX PRO 6000)
+    if (cfg.transport == TransportKind::PcieP2p || cfg.pcie_group != nullptr) {
+        if (!cfg.pcie_group || !cfg.pcie_group->initialized) {
+            if (err) *err = "DirectComm PcieP2p requires an initialized PcieCommGroup";
+            return false;
+        }
+        if (world_size_ != cfg.pcie_group->world_size || rank_ < 0 || rank_ >= world_size_) {
+            if (err) *err = "DirectComm PcieP2p rank/world_size mismatch";
+            return false;
+        }
+        transport_ = TransportKind::PcieP2p;
+        pcie_group_ = cfg.pcie_group;
+        stats_.pcie_p2p_active = true;
+        stats_.roce_active = false;
+        stats_.active_rails = 0;
+        return true;
+    }
+
+    // Mode B: Multi-process 2x DGX Spark ConnectX-7 RoCEv2 (or TCP fallback)
     if (world_size_ != 2 || (rank_ != 0 && rank_ != 1)) {
-        if (err) *err = "DirectComm supports world_size in {1, 2}";
+        if (err) *err = "RoCEv2 DirectComm supports world_size in {1, 2}; use PcieCommGroup for TP=4";
         return false;
     }
+    transport_ = TransportKind::RoceTp2;
 
     buf_bytes_ = std::max<size_t>(cfg.max_buf_bytes, 4ULL << 20);
     for (int s = 0; s < kCommSlots; ++s) {
@@ -405,12 +770,11 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         return false;
     }
 
-    // Select RoCE devices (caller-specified or auto-detected)
+#ifdef DS41J_HAS_IBVERBS
     std::vector<std::string> devs = cfg.ib_devs;
     if (devs.empty()) devs = detect_local_roce_devs();
     if (static_cast<int>(devs.size()) > kMaxRails) devs.resize(kMaxRails);
 
-    // Exchange rail counts over TCP and initialize matching pairs!
     uint32_t local_n = static_cast<uint32_t>(devs.size());
     uint32_t remote_n = 0;
     if (!exchange_small(&local_n, &remote_n, sizeof(uint32_t))) {
@@ -443,7 +807,12 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     stats_.active_rails = num_rails_;
     stats_.roce_active = (num_rails_ > 0);
 
-    // Smoke-test each active rail with a 64B ping-pong RDMA write!
+    if (!tcp_barrier()) {
+        if (err) *err = "Pre-RDMA TCP barrier failed";
+        destroy();
+        return false;
+    }
+
     if (num_rails_ > 0) {
         if (!rdma_exchange_pinned(0, 64)) {
             if (err) *err = "Initial RoCEv2 RDMA ping-pong test failed";
@@ -458,13 +827,22 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             }
         }
     }
+#else
+    num_rails_ = 0;
+    stats_.active_rails = 0;
+    stats_.roce_active = false;
+#endif
     tcp_barrier();
+    std::printf("[ds41j_comm] Rank %d/2 RoCEv2 READY (%d rails active)\n", rank_, num_rails_);
+    std::fflush(stdout);
     return true;
 }
 
 void DirectComm::destroy() {
     if (impl_) {
+#ifdef DS41J_HAS_IBVERBS
         for (int r = 0; r < kMaxRails; ++r) impl_->rails[r].destroy();
+#endif
         if (impl_->tcp_fd >= 0) { ::close(impl_->tcp_fd); impl_->tcp_fd = -1; }
         delete impl_;
         impl_ = nullptr;
@@ -473,6 +851,8 @@ void DirectComm::destroy() {
         if (h_send_[s]) { cudaFreeHost(h_send_[s]); h_send_[s] = nullptr; }
         if (h_recv_[s]) { cudaFreeHost(h_recv_[s]); h_recv_[s] = nullptr; }
     }
+    pcie_group_ = nullptr;
+    transport_ = TransportKind::None;
     num_rails_ = 0;
     world_size_ = 1;
 }
@@ -490,6 +870,13 @@ bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nby
         if (send_buf != recv_buf) std::memcpy(recv_buf, send_buf, nbytes);
         return true;
     }
+    if (is_pcie_p2p()) {
+        std::vector<uint8_t> all(static_cast<size_t>(world_size_) * nbytes);
+        if (!pcie_group_->host_allgather_small(rank_, send_buf, all.data(), nbytes)) return false;
+        const int peer = (rank_ + 1) % world_size_;
+        std::memcpy(recv_buf, all.data() + static_cast<size_t>(peer) * nbytes, nbytes);
+        return true;
+    }
     if (rank_ == 0) {
         return tcp_send_all(send_buf, nbytes) && tcp_recv_all(recv_buf, nbytes);
     } else {
@@ -497,13 +884,34 @@ bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nby
     }
 }
 
+bool DirectComm::allgather_small(const void* send_buf, void* recv_all_buf, size_t nbytes) {
+    if (world_size_ <= 1) {
+        if (send_buf != recv_all_buf && nbytes > 0) std::memcpy(recv_all_buf, send_buf, nbytes);
+        return true;
+    }
+    if (is_pcie_p2p()) {
+        return pcie_group_->host_allgather_small(rank_, send_buf, recv_all_buf, nbytes);
+    }
+    // RoCEv2 TP=2 fallback
+    uint8_t* dst = static_cast<uint8_t*>(recv_all_buf);
+    std::memcpy(dst + static_cast<size_t>(rank_) * nbytes, send_buf, nbytes);
+    return exchange_small(send_buf, dst + static_cast<size_t>(rank_ ^ 1) * nbytes, nbytes);
+}
+
 bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     if (world_size_ <= 1) return true;
+    if (is_pcie_p2p()) {
+        return pcie_group_->host_bcast_ctrl(rank_, buf, nbytes);
+    }
     return (rank_ == 0) ? tcp_send_all(buf, nbytes) : tcp_recv_all(buf, nbytes);
 }
 
 bool DirectComm::tcp_barrier() {
     if (world_size_ <= 1) return true;
+    if (is_pcie_p2p()) {
+        pcie_group_->host_barrier();
+        return true;
+    }
     uint32_t s = 0x5A5A1214u, r = 0;
     return exchange_small(&s, &r, sizeof(uint32_t)) && r == s;
 }
@@ -511,13 +919,12 @@ bool DirectComm::tcp_barrier() {
 bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes) {
     if (world_size_ <= 1) return true;
     if (!impl_) return false;
+#ifdef DS41J_HAS_IBVERBS
     if (num_rails_ == 0) {
-        // TCP fallback if no RoCE links are up
         return exchange_small(h_send_[slot], h_recv_[slot], nbytes);
     }
     const uint32_t seq = impl_->seq++;
     if (num_rails_ == 2 && nbytes >= 65536) {
-        // Dual-rail 400GbE 50/50 striped P2P RDMA!
         const size_t half = (nbytes / 2) & ~63ULL;
         const size_t rem = nbytes - half;
         if (!impl_->rails[0].post_write_imm(slot, 0, half, seq) ||
@@ -526,10 +933,12 @@ bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes) {
         }
         return impl_->rails[0].wait_send_and_recv() && impl_->rails[1].wait_send_and_recv();
     } else {
-        // Single-rail one-shot low-latency RDMA (~10.9 us @ 10 KiB!)
         if (!impl_->rails[0].post_write_imm(slot, 0, nbytes, seq)) return false;
         return impl_->rails[0].wait_send_and_recv();
     }
+#else
+    return exchange_small(h_send_[slot], h_recv_[slot], nbytes);
+#endif
 }
 
 } // namespace ds41j::comm

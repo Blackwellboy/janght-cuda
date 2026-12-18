@@ -2,17 +2,18 @@
 // ds41j_pack.cpp — Multi-Threaded Streaming DeepSeek-V4.1-Flash-1214 JANGHT Packer
 //
 // Converts HF DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4 (TP=1) or
-// JANGHT3.0 (TP=2) into 4 KiB O_DIRECT-aligned `rank{r}.ds41j` binary shards:
+// JANGHT3.0 (TP=2 or TP=4) into 4 KiB O_DIRECT-aligned `rank{r}.ds41j` shards:
 //  - Auto-detects per-layer JANGT (jt1..jt3) & JANGH (jh2..jh4) & affine6/8
 //    strictly from tensor shapes (never trusts stale JSON hints!).
-//  - Exact TP=2 sharding including +1 trailing lookahead halo u32 word on
-//    Rank 0's JANGT down_proj so 12-bit trellis state at k=1150..1151 is 0-ULP!
+//  - Exact TP=2 (1152/1152) and TP=4 (640/640/512/512 H128-aligned) sharding
+//    including +1 trailing lookahead halo u32 word on JANGT down_proj so 12-bit
+//    trellis state at every slice boundary is 0-ULP bit-exact!
 //  - Packs DSpark (dspark/dspark.safetensors), Vision (affine6 -> Rank 0),
 //    and Engram hash metadata (engram/engram_aux.safetensors).
 //  - Keeps the 203 GB Engram embedding tables untouched on disk!
 //
 // Usage:
-//   ds41j_pack --model <hf_dir> --out <pack_dir> --tp <1|2> [--rank <0|1|all>]
+//   ds41j_pack --model <hf_dir> --out <pack_dir> --tp <1|2|4> [--rank <0..tp-1|all>]
 // ============================================================================
 
 #include "ds41j_config.h"
@@ -227,27 +228,42 @@ static void shard_tensor(
         return;
     }
 
-    // Helpers for 2D row/col slicing and 3D dim1/dim2 slicing
+    int i_start = 0, i_len = kMoeInterSize;
+    moe_inter_slice(rank, tp, i_start, i_len);
+
+    // Helpers for 1D/2D/3D range slicing
+    auto slice_dim0_range = [&](uint64_t total_d0, uint64_t d0_start, uint64_t d0_len, size_t stride_bytes) {
+        if (d0_start + d0_len > total_d0) die("Cannot dim0-slice %s [%llu..%llu) of %llu",
+            name.c_str(), (unsigned long long)d0_start, (unsigned long long)(d0_start + d0_len), (unsigned long long)total_d0);
+        out_shape[0] = d0_len;
+        size_t nb = static_cast<size_t>(d0_len) * stride_bytes;
+        out_bytes.resize(nb);
+        std::memcpy(out_bytes.data(), raw.data() + static_cast<size_t>(d0_start) * stride_bytes, nb);
+    };
+
     auto slice_dim0 = [&](uint64_t total_d0, size_t stride_bytes) {
         if (total_d0 % tp != 0) die("Cannot dim0-shard %s (d0=%llu, tp=%d)", name.c_str(), (unsigned long long)total_d0, tp);
         uint64_t per = total_d0 / tp;
-        out_shape[0] = per;
-        size_t nb = per * stride_bytes;
-        out_bytes.resize(nb);
-        std::memcpy(out_bytes.data(), raw.data() + static_cast<size_t>(rank) * nb, nb);
+        slice_dim0_range(total_d0, static_cast<uint64_t>(rank) * per, per, stride_bytes);
+    };
+
+    auto slice_2d_col_range = [&](uint64_t rows, uint64_t cols, uint64_t c_start, uint64_t c_len, size_t eb) {
+        if (c_start + c_len > cols) die("Cannot col-slice %s [%llu..%llu) of %llu",
+            name.c_str(), (unsigned long long)c_start, (unsigned long long)(c_start + c_len), (unsigned long long)cols);
+        out_shape[1] = c_len;
+        out_bytes.resize(rows * c_len * eb);
+        const size_t src_rs = cols * eb;
+        const size_t dst_rs = c_len * eb;
+        const size_t col_off = c_start * eb;
+        for (uint64_t r = 0; r < rows; ++r) {
+            std::memcpy(out_bytes.data() + r * dst_rs, raw.data() + r * src_rs + col_off, dst_rs);
+        }
     };
 
     auto slice_2d_col = [&](uint64_t rows, uint64_t cols, size_t eb) {
         if (cols % tp != 0) die("Cannot col-shard %s (cols=%llu, tp=%d)", name.c_str(), (unsigned long long)cols, tp);
         uint64_t c_per = cols / tp;
-        out_shape[1] = c_per;
-        out_bytes.resize(rows * c_per * eb);
-        const size_t src_rs = cols * eb;
-        const size_t dst_rs = c_per * eb;
-        const size_t col_off = rank * dst_rs;
-        for (uint64_t r = 0; r < rows; ++r) {
-            std::memcpy(out_bytes.data() + r * dst_rs, raw.data() + r * src_rs + col_off, dst_rs);
-        }
+        slice_2d_col_range(rows, cols, static_cast<uint64_t>(rank) * c_per, c_per, eb);
     };
 
     // 1. Vocab-sharded embed, head, and DSpark markov_head.{embed,head}
@@ -258,7 +274,7 @@ static void shard_tensor(
         return;
     }
 
-    // 2. Attention TP=2 sharding: wq_b (row), wo_a (row/group), wo_b (col), attn_sink (dim0)
+    // 2. Attention TP sharding: wq_b (row), wo_a (row/group), wo_b (col), attn_sink (dim0)
     if (has_substr(name, ".attn.wq_b.") || has_substr(name, ".attn.wo_a.") || has_substr(name, ".attn.attn_sink")) {
         size_t stride = tm.nbytes / tm.shape[0];
         slice_dim0(tm.shape[0], stride);
@@ -269,61 +285,77 @@ static void shard_tensor(
         return;
     }
 
-    // 3. Shared experts: w1, w3 (row), w2 (col)
+    // 3. Shared experts: w1, w3 (row -> [i_start, i_len)), w2 (col -> proportional [i_start, i_len))
     if (has_substr(name, ".shared_experts.w1.") || has_substr(name, ".shared_experts.w3.")) {
         size_t stride = tm.nbytes / tm.shape[0];
-        slice_dim0(tm.shape[0], stride);
+        if (tm.shape[0] != static_cast<uint64_t>(kMoeInterSize)) {
+            die("Unexpected shared_experts row count %llu on %s", (unsigned long long)tm.shape[0], name.c_str());
+        }
+        slice_dim0_range(tm.shape[0], static_cast<uint64_t>(i_start), static_cast<uint64_t>(i_len), stride);
         return;
     }
     if (has_substr(name, ".shared_experts.w2.")) {
-        slice_2d_col(tm.shape[0], tm.shape[1], tm.elem_bytes);
+        const uint64_t cols = tm.shape[1];
+        if ((cols * static_cast<uint64_t>(i_start)) % kMoeInterSize != 0 ||
+            (cols * static_cast<uint64_t>(i_len)) % kMoeInterSize != 0) {
+            die("Non-divisible shared_experts.w2 col slice on %s (cols=%llu, i=%d..%d)",
+                name.c_str(), (unsigned long long)cols, i_start, i_start + i_len);
+        }
+        const uint64_t c_start = (cols * static_cast<uint64_t>(i_start)) / kMoeInterSize;
+        const uint64_t c_len   = (cols * static_cast<uint64_t>(i_len))   / kMoeInterSize;
+        slice_2d_col_range(tm.shape[0], cols, c_start, c_len, tm.elem_bytes);
         return;
     }
 
-    // 4. Routed experts gate_proj & up_proj: row-sharded on dim 1 [E, N -> N/2, ...]
+    // 4. Routed experts gate_proj & up_proj: row-sharded on dim 1 [E, 2304 -> i_len, ...]
     if (has_substr(name, ".experts.gate_proj.") || has_substr(name, ".experts.up_proj.")) {
         if (has_substr(name, ".jt_su") || has_substr(name, ".jt_ocol")) {
             out_bytes = raw; // replicated [K] or [E, O]
             return;
         }
-        // [E, N, ...] -> [E, N/2, ...]
         uint64_t E = tm.shape[0], N = tm.shape[1];
-        if (N % tp != 0) die("Cannot dim1-shard %s (N=%llu)", name.c_str(), (unsigned long long)N);
-        uint64_t n_per = N / tp;
+        if (N != static_cast<uint64_t>(kMoeInterSize)) {
+            die("Unexpected gate/up expert N=%llu on %s", (unsigned long long)N, name.c_str());
+        }
         size_t tail_bytes = tm.nbytes / (E * N);
-        out_shape[1] = n_per;
-        out_bytes.resize(E * n_per * tail_bytes);
+        out_shape[1] = static_cast<uint64_t>(i_len);
+        out_bytes.resize(E * static_cast<uint64_t>(i_len) * tail_bytes);
         for (uint64_t e = 0; e < E; ++e) {
-            std::memcpy(out_bytes.data() + e * n_per * tail_bytes,
-                        raw.data() + (e * N + rank * n_per) * tail_bytes,
-                        n_per * tail_bytes);
+            std::memcpy(out_bytes.data() + e * static_cast<size_t>(i_len) * tail_bytes,
+                        raw.data() + (e * N + static_cast<uint64_t>(i_start)) * tail_bytes,
+                        static_cast<size_t>(i_len) * tail_bytes);
         }
         return;
     }
 
-    // 5. Routed experts down_proj: EXACT col-sharded K = 2304 -> 1152!
+    // 5. Routed experts down_proj: EXACT H128/H32 col-sharded K = 2304 -> [i_start, i_start + i_len)!
     if (has_substr(name, ".experts.down_proj.")) {
         if (has_substr(name, ".tq2_scales") || has_substr(name, ".jt_scale")) {
-            out_bytes = raw; // [E, 5120] replicated (both ranks scale their partial before AllReduce)
+            out_bytes = raw; // [E, 5120] replicated (each rank scales its partial before AllReduce)
             return;
         }
         if (has_substr(name, ".tq2_packed")) {
-            // JANGH [E, 5120, W_full]: K=2304 -> 1152 = 36*H32 -> exact W_full/2 u32 words!
+            // JANGH [E, 5120, W_full]: i_start & i_len are exact multiples of H32 & 32 -> exact u32 boundary!
             uint64_t E = tm.shape[0], N = tm.shape[1], W = tm.shape[2];
-            if (W % tp != 0) die("Cannot shard JANGH down_proj %s W=%llu", name.c_str(), (unsigned long long)W);
-            uint64_t w_per = W / tp;
-            out_shape[2] = w_per;
-            out_bytes.resize(E * N * w_per * 4ULL);
+            if ((W * static_cast<uint64_t>(i_start)) % kMoeInterSize != 0 ||
+                (W * static_cast<uint64_t>(i_len)) % kMoeInterSize != 0) {
+                die("Cannot shard JANGH down_proj %s W=%llu i=%d+%d",
+                    name.c_str(), (unsigned long long)W, i_start, i_len);
+            }
+            const uint64_t w_start = (W * static_cast<uint64_t>(i_start)) / kMoeInterSize;
+            const uint64_t w_len   = (W * static_cast<uint64_t>(i_len))   / kMoeInterSize;
+            out_shape[2] = w_len;
+            out_bytes.resize(E * N * w_len * 4ULL);
             const uint32_t* src = reinterpret_cast<const uint32_t*>(raw.data());
             uint32_t* dst = reinterpret_cast<uint32_t*>(out_bytes.data());
             for (uint64_t row = 0; row < E * N; ++row) {
-                std::memcpy(dst + row * w_per, src + row * W + rank * w_per, w_per * 4ULL);
+                std::memcpy(dst + row * w_len, src + row * W + w_start, w_len * 4ULL);
             }
             return;
         }
         if (has_substr(name, ".jt_packed")) {
-            // JANGT [E, 5120, W_full]: K=2304 -> 1152 = 9*H128 = 576 states!
-            // Identify bits_x2 strictly from W_full vs K=2304:
+            // JANGT [E, 5120, W_full]: i_start & i_len are exact multiples of H128 (128),
+            // so t_start = i_start/2 is an exact multiple of 32 -> exact bit-0 u32 boundary for ALL rates!
             uint64_t E = tm.shape[0], N = tm.shape[1], W_full = tm.shape[2];
             int bits_x2 = -1;
             for (int b2 = 2; b2 <= 6; ++b2) {
@@ -333,39 +365,39 @@ static void shard_tensor(
                 }
             }
             if (bits_x2 < 0) die("Cannot resolve JANGT down_proj rate from W=%llu on %s", (unsigned long long)W_full, name.c_str());
-            const uint64_t w_half_start = static_cast<uint64_t>((576 * bits_x2) / 32); // exact u32 boundary!
-            const uint64_t w_rank = static_cast<uint64_t>(jangt_words_for_k(kMoeInterSize / 2, static_cast<uint32_t>(bits_x2)));
-            // Rank 0 copies words [0 .. w_half_start + 1) (preserving the +1 overlapping lookahead halo word!)
-            // Rank 1 copies words [w_half_start .. W_full) (exact zero-shift start at bit 0!)
-            // Pad both to w_rank words (zeroing spare word beyond source).
+            const uint64_t t_start = static_cast<uint64_t>(i_start / 2);
+            if ((t_start * static_cast<uint64_t>(bits_x2)) % 32ULL != 0ULL) {
+                die("Unaligned JANGT down_proj bit boundary on %s (i_start=%d, bits_x2=%d)", name.c_str(), i_start, bits_x2);
+            }
+            const uint64_t src_off = (t_start * static_cast<uint64_t>(bits_x2)) / 32ULL;
+            const uint64_t w_rank  = static_cast<uint64_t>(jangt_words_for_k(static_cast<uint32_t>(i_len), static_cast<uint32_t>(bits_x2)));
             out_shape[2] = w_rank;
-            out_flags |= (1u << 1); // JANGT TP2 exact halo flag
+            out_flags |= (1u << 1); // JANGT TP exact lookahead halo flag
             out_bytes.assign(E * N * w_rank * 4ULL, 0u);
             const uint32_t* src = reinterpret_cast<const uint32_t*>(raw.data());
             uint32_t* dst = reinterpret_cast<uint32_t*>(out_bytes.data());
-            const uint64_t src_off = (rank == 0) ? 0ULL : w_half_start;
-            const uint64_t copy_w  = std::min<uint64_t>(w_rank, W_full - src_off);
+            const uint64_t copy_w = std::min<uint64_t>(w_rank, W_full - src_off);
             for (uint64_t row = 0; row < E * N; ++row) {
                 std::memcpy(dst + row * w_rank, src + row * W_full + src_off, copy_w * 4ULL);
             }
             return;
         }
         if (has_substr(name, ".jt_su")) {
-            // [2304] -> [1152]
-            slice_dim0(tm.shape[0], 4ULL);
+            // [2304] -> [i_len]
+            slice_dim0_range(tm.shape[0], static_cast<uint64_t>(i_start), static_cast<uint64_t>(i_len), 4ULL);
             return;
         }
         if (has_substr(name, ".jt_cs")) {
-            // [E, 2304] -> [E, 1152]
-            slice_2d_col(tm.shape[0], tm.shape[1], 4ULL);
+            // [E, 2304] -> [E, i_len]
+            slice_2d_col_range(tm.shape[0], tm.shape[1], static_cast<uint64_t>(i_start), static_cast<uint64_t>(i_len), 4ULL);
             return;
         }
         if (has_substr(name, ".jt_ocol")) {
-            // [E, O] I32: keep only outliers belonging to this rank's K half ([0..1152) or [1152..2304)), shifted!
+            // [E, O] I32: keep only outliers belonging to [i_start, i_start + i_len), shifted to local!
             out_bytes = raw;
             int32_t* oc = reinterpret_cast<int32_t*>(out_bytes.data());
-            const int k_lo = rank * (kMoeInterSize / 2);
-            const int k_hi = k_lo + (kMoeInterSize / 2);
+            const int k_lo = i_start;
+            const int k_hi = i_start + i_len;
             for (size_t i = 0; i < out_bytes.size() / 4; ++i) {
                 if (oc[i] >= k_lo && oc[i] < k_hi) oc[i] -= k_lo;
                 else oc[i] = -1;
@@ -410,8 +442,9 @@ int main(int argc, char** argv) {
             only_rank = (rv == "all") ? -1 : std::atoi(rv.c_str());
         }
     }
-    if (model_dir.empty() || out_dir.empty() || (tp != 1 && tp != 2)) {
-        std::fprintf(stderr, "Usage: %s --model <hf_dir> --out <pack_dir> --tp <1|2> [--rank <0|1|all>]\n", argv[0]);
+    if (model_dir.empty() || out_dir.empty() || (tp != 1 && tp != 2 && tp != 4) ||
+        (only_rank >= tp)) {
+        std::fprintf(stderr, "Usage: %s --model <hf_dir> --out <pack_dir> --tp <1|2|4> [--rank <0..tp-1|all>]\n", argv[0]);
         return 1;
     }
 

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -13,29 +16,136 @@
 namespace ds41j::comm {
 
 // ============================================================================
-// Direct 2x DGX Spark ConnectX-7 200GbE / 400GbE RoCEv2 Transport (and TP=1 no-op)
+// Unified Blackwell Multi-GPU Transport (TP in {1, 2, 4})
 //
-// - TP=1: zero overhead, zero threads, zero RDMA, zero copies.
-// - TP=2: direct 1-hop P2P RDMA over 1 cable (200GbE) or 2 cables (400GbE),
-//         auto-discovered from ibverbs/RDMA devices.
-//         * One-shot low-latency path (<= 1 MiB): ~10.9 us @ 10 KiB, ~17 us @ 60 KiB.
-//         * Dual-rail striped bulk path (> 1 MiB): 50/50 split across 2 cables when
-//           available (~40+ GB/s bidirectional on prefill chunks).
-//         * Fixed rank-0 + rank-1 FP32 reduction order -> 0-ULP rank invariance!
-//         * Host-proxy RDMA doorbell (NO GPU-polling RoCE inside CUDA graphs -> zero
-//           GB10 hard-reset risk).
+// Automatically supports all three deployment modes in one cohesive runtime:
+//  1. TP=1 (1x RTX PRO 6000 / 1x DGX Spark): zero overhead, zero threads/copies.
+//  2. Single-Process Multi-GPU PCIe P2P (2x / 4x RTX PRO 6000 Blackwell sm_120a):
+//     - Root-complex-staged GPU-only P2P AllReduce / AllGather / Bcast (1 outbound
+//       + 1 inbound peer per stage -> zero Threadripper PCIe switchless collapse!)
+//     - 128B sector-strided P2P flags + st.release.sys / ld.acquire.sys + Blackwell
+//       PDL + per-CTA device-resident monotonic sequence -> 100% CUDA-Graph safe!
+//     - Fixed FP32 rank order (r0 + r1 [+ r2 + r3]) -> 0-ULP bit-identical!
+//     - Bulk (>256 KiB) staged Reduce-Scatter + AllGather over DMA Copy Engines
+//       (cudaMemcpyPeerAsync @ ~57 GB/s -> 2x less PCIe traffic on TP=4 prefill!).
+//     - Zero-duplication DCP=TP peer KV pool pointer registry (~900 MiB @ 1M total).
+//  3. Multi-Process ConnectX-7 RoCEv2 (2x DGX Spark GB10 sm_121a):
+//     - Preserved 100% intact for Spark 200GbE/400GbE dual-rail RDMA!
 // ============================================================================
 
-inline constexpr int    kMaxRails        = 2;
-inline constexpr int    kCommSlots       = 2;    // double-buffered ping-pong slots
-inline constexpr size_t kDefaultBufBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB per slot
+inline constexpr int    kMaxWorld          = 4;
+inline constexpr int    kMaxRails          = 2;
+inline constexpr int    kCommSlots         = 2;    // double-buffered ping-pong slots
+inline constexpr int    kMaxP2pCtas        = 32;   // fixed CTA count for lockstep GPU-only P2P
+inline constexpr int    kP2pFlagStrideU32  = 32;   // 128 bytes per flag (full GPU L2/PCIe sector)
+inline constexpr size_t kP2pSmallMaxBytes  = 640ULL * 1024ULL;          // 640 KiB GPU-only staged path (covers M<=48 CUDA Graphs!)
+inline constexpr size_t kP2pBulkSliceBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB per peer slice
+inline constexpr size_t kDefaultBufBytes   = 64ULL * 1024ULL * 1024ULL; // 64 MiB RoCE staging
+
+enum class TransportKind : uint8_t {
+    None    = 0,  // TP=1
+    RoceTp2 = 1,  // 2x DGX Spark ConnectX-7 RoCEv2 (multi-process)
+    PcieP2p = 2,  // 2x / 4x RTX PRO 6000 single-process PCIe P2P
+};
+
+// Shared coordinator owned by single-process multi-GPU host (`TP in {2, 4}`)
+struct PcieCommGroup {
+    int world_size = 1;
+    int device_ids[kMaxWorld] = {0, 1, 2, 3};
+    bool initialized = false;
+
+    // Small GPU-only P2P staging buffers (100% CUDA-Graph safe, double-buffered):
+    //   d_small_recv[dst_rank][slot][src_rank] -> kP2pSmallMaxBytes on dst_rank's GPU
+    void* d_small_recv[kMaxWorld][kCommSlots][kMaxWorld]{};
+
+    // 128B-sector-strided GPU P2P synchronization flags on each rank's GPU:
+    //   layout: [kCommSlots][kMaxWorld peer][kMaxP2pCtas][kP2pFlagStrideU32]
+    uint32_t* d_small_flags[kMaxWorld]{};
+    // Device-resident per-CTA monotonic seq counter on each rank: [kMaxP2pCtas][kP2pFlagStrideU32]
+    uint32_t* d_cta_seq[kMaxWorld]{};
+
+    // Dedicated GPU-only P2P broadcast buffers/flags/seq (Rank 0 -> Ranks 1..W-1, <= 256 KiB)
+    void*     d_bcast_recv[kMaxWorld][kCommSlots]{};
+    uint32_t* d_bcast_flags[kMaxWorld]{};
+    uint32_t* d_bcast_seq[kMaxWorld]{};
+
+    // Dedicated GPU-only barrier flags & monotonic seq (for DCP=TP KV store visibility):
+    //   d_bar_flags[dst_rank][src_rank * kP2pFlagStrideU32], d_bar_seq[rank][0]
+    uint32_t* d_bar_flags[kMaxWorld]{};
+    uint32_t* d_bar_seq[kMaxWorld]{};
+
+    // Double-buffered Bulk DMA P2P buffers (> 256 KiB prefill Reduce-Scatter/AllGather/Bcast):
+    //   d_bulk_recv[slot][dst_rank][src_rank] -> kP2pBulkSliceBytes on dst_rank's GPU
+    //   bulk_done_ev[slot][rank] guards reuse of slot `slot` so consecutive async bulk calls never race!
+    void*    d_bulk_recv[kCommSlots][kMaxWorld][kMaxWorld]{};
+    void*    bulk_user_ptrs[kCommSlots][kMaxWorld]{};
+    bool     bulk_slot_used[kCommSlots][kMaxWorld]{};
+    uint32_t bulk_slot_seq[kMaxWorld]{};
+#if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
+    cudaEvent_t bulk_ev[kCommSlots][kMaxWorld][kMaxWorld]{};
+    cudaEvent_t bulk_ev2[kCommSlots][kMaxWorld][kMaxWorld]{};
+    cudaEvent_t bulk_done_ev[kCommSlots][kMaxWorld]{};
+#else
+    void* bulk_ev[kCommSlots][kMaxWorld][kMaxWorld]{};
+    void* bulk_ev2[kCommSlots][kMaxWorld][kMaxWorld]{};
+    void* bulk_done_ev[kCommSlots][kMaxWorld]{};
+#endif
+
+    // Zero-duplication DCP=TP peer KV pool pointers registered during Engine::init()
+    uint8_t* kv_comp_ptrs[kMaxWorld]{};
+    uint8_t* kv_idx_ptrs[kMaxWorld]{};
+    int      kv_world_size = 1;
+
+    // Peer DSpark markov_embed pointers for zero-round-trip GPU P2P lookup in draft_block()!
+    const void* dspark_me_ptrs[kMaxWorld]{};
+    bool        dspark_me_ready = false;
+
+    // Ultra-fast host-side lock-free sense-reversing barrier & control-plane exchange
+    std::atomic<uint64_t> bar_arrival{0};
+    std::atomic<uint64_t> bar_epoch{0};
+
+    // Control-plane bcast (Dekker-safe adaptive spin-then-sleep so idle server burns 0% CPU!)
+    std::mutex ctrl_mu;
+    std::condition_variable ctrl_cv;
+    std::atomic<uint64_t> ctrl_pub_gen{0};
+    std::atomic<int>      ctrl_sleepers{0};
+    std::atomic<int>      ctrl_done_cnt{0};
+    std::atomic<bool>     ctrl_aborted{false};
+    uint64_t              worker_gen[kMaxWorld]{};
+    const void*           ctrl_src_ptr = nullptr;
+    size_t                ctrl_nbytes = 0;
+
+    // Host small allgather staging pointers
+    const void* ag_send_ptrs[kMaxWorld]{};
+
+    bool init(int ws, const int* dev_ids, std::string* err = nullptr);
+    void destroy();
+
+    // Fast spin barrier across all `world_size` rank threads (~150 ns); returns false if aborted
+    bool host_barrier();
+    void abort();
+
+    // Register local KV pool pointers for zero-duplication DCP=TP
+    void register_kv_pool(int rank, uint8_t* d_comp_kv, uint8_t* d_idx_k);
+
+    // Register local DSpark markov_embed pointer for zero-round-trip GPU P2P Markov lookup!
+    void register_dspark_me(int rank, const void* d_me);
+
+    // Control broadcast Rank 0 -> Ranks 1..W-1 (adaptive spin + idle sleep)
+    bool host_bcast_ctrl(int rank, void* buf, size_t nbytes);
+
+    // Host small allgather across all W ranks (~200 ns)
+    bool host_allgather_small(int rank, const void* send_buf, void* recv_all_buf, size_t nbytes);
+};
 
 struct CommConfig {
     int rank = 0;
-    int world_size = 1;                  // 1 or 2
-    std::string peer_ip;                 // Peer IP for TCP bootstrap (e.g. 10.10.4.2 or 10.10.100.4)
+    int world_size = 1;                  // 1, 2, or 4
+    TransportKind transport = TransportKind::None;
+    PcieCommGroup* pcie_group = nullptr; // Required when transport == PcieP2p
+    std::string peer_ip;                 // Peer IP for RoCEv2 TCP bootstrap (Spark TP=2)
     int tcp_port = 29620;
-    std::vector<std::string> ib_devs;    // Up to 2 RoCE HCAs (e.g. {"rocep1s0f0", "roceP2p1s0f0"})
+    std::vector<std::string> ib_devs;    // Up to 2 RoCE HCAs (Spark TP=2)
     int gid_index = -1;                  // -1 = auto-select RoCEv2 IPv4 GID
     int traffic_class = 0;
     size_t max_buf_bytes = kDefaultBufBytes;
@@ -48,6 +158,7 @@ struct CommStats {
     uint64_t allgather_bytes = 0;
     int      active_rails    = 0;
     bool     roce_active     = false;
+    bool     pcie_p2p_active = false;
 };
 
 class DirectComm {
@@ -64,21 +175,23 @@ public:
     int world_size() const noexcept { return world_size_; }
     int active_rails() const noexcept { return num_rails_; }
     bool is_distributed() const noexcept { return world_size_ > 1; }
+    bool is_pcie_p2p() const noexcept { return transport_ == TransportKind::PcieP2p && pcie_group_ != nullptr; }
+    TransportKind transport() const noexcept { return transport_; }
+    PcieCommGroup* pcie_group() const noexcept { return pcie_group_; }
 
-    // Synchronous TCP control-plane exchange (rank-invariant batch plan broadcast, small metadata)
+    // Control-plane primitives (works identically on RoCEv2 TP=2 and PCIe P2P TP=2/4!)
     bool tcp_send_all(const void* buf, size_t nbytes);
     bool tcp_recv_all(void* buf, size_t nbytes);
     bool tcp_barrier();
-    // Broadcast from rank 0 to rank 1 over TCP control plane
     bool bcast_ctrl(void* buf, size_t nbytes);
-    // Exchange equal-sized small buffers between rank 0 and rank 1
+    // TP=2 peer exchange (legacy Spark helper; prefer allgather_small for TP=1/2/4!)
     bool exchange_small(const void* send_buf, void* recv_buf, size_t nbytes);
+    // Generalized small host AllGather across all `world_size` ranks -> `recv_all_buf[r * nbytes]`
+    bool allgather_small(const void* send_buf, void* recv_all_buf, size_t nbytes);
 
-    // Raw RDMA P2P exchange of `nbytes` from pinned staging slot `s` -> peer recv slot `s`
-    // Splits across 2 rails automatically when num_rails_ == 2 && nbytes >= 65536!
+    // Raw RDMA P2P exchange (RoCEv2 mode only)
     bool rdma_exchange_pinned(int slot, size_t nbytes);
 
-    // Pinned host-visible unified memory staging pointers (accessible directly by GB10 GPU!)
     void* send_buf(int slot) const noexcept { return h_send_[slot]; }
     void* recv_buf(int slot) const noexcept { return h_recv_[slot]; }
     size_t slot_capacity() const noexcept { return buf_bytes_; }
@@ -86,26 +199,34 @@ public:
     CommStats stats() const noexcept { return stats_; }
 
 #if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
-    // Exact rank-ordered (rank0 + rank1 in FP32) BF16 AllReduce in-place on GPU buffer.
-    // On TP=1, returns immediately with zero work.
+    // Exact rank-ordered (r0 + r1 [+ r2 + r3] in FP32) BF16 AllReduce in-place on GPU buffer.
     void allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
 
     // Exact rank-ordered FP32 AllReduce in-place on GPU buffer.
     void allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream);
 
-    // Exact BF16 AllGather: each rank supplies `count_per_rank` BF16 elems -> `d_out [2 * count_per_rank]`.
+    // Exact BF16 AllGather: each rank supplies `count_per_rank` BF16 elems -> `d_out [world_size * count_per_rank]`.
     void allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream);
 
-    // Fused AllReduce (BF16 partial) + FP32 scale/residual add if needed
+    // Exact GPU-only small byte AllGather (<= kP2pSmallMaxBytes, 100% CUDA-Graph safe!).
+    // Used by DCP=TP distributed 1M CSA2 indexer to merge top-512 / top-2048 candidates across GPUs!
+    void allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
+
+    // Fused AllReduce (FP32 partial) -> BF16
     void allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, size_t count, cudaStream_t stream);
 
-    // Fast P2P broadcast of GPU BF16 buffer from rank 0 -> rank 1 (e.g. Engram or Vision embeddings)
+    // Fast P2P broadcast of GPU BF16 buffer from rank 0 -> all ranks (Engram or Vision embeddings)
     void bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+
+    // GPU-only P2P visibility barrier (100% CUDA-Graph safe; ensures peer writes are visible across GPUs)
+    void gpu_barrier(cudaStream_t stream);
 #endif
 
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+    TransportKind transport_ = TransportKind::None;
+    PcieCommGroup* pcie_group_ = nullptr;
     int rank_ = 0;
     int world_size_ = 1;
     int num_rails_ = 0;
@@ -116,7 +237,20 @@ private:
     CommStats stats_{};
 };
 
-// Auto-detect active ConnectX-7 RoCE devices on this DGX Spark (up to 2 rails facing peer)
+// Auto-detect active ConnectX-7 RoCE devices on this machine (returns empty if none / no ibverbs)
 std::vector<std::string> detect_local_roce_devs();
+
+// PCIe P2P CUDA kernel entry points (implemented in ds41j_comm_pcie.cu)
+#if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
+namespace pcie_detail {
+void allreduce_bf16_inplace(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+void allreduce_f32_inplace(PcieCommGroup& g, int rank, float* d_buf, size_t count, cudaStream_t stream);
+void allreduce_f32_to_bf16(PcieCommGroup& g, int rank, const float* d_in, __nv_bfloat16* d_out, size_t count, cudaStream_t stream);
+void allgather_bf16(PcieCommGroup& g, int rank, const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream);
+void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
+void bcast_bf16_from_r0(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+void gpu_barrier(PcieCommGroup& g, int rank, cudaStream_t stream);
+} // namespace pcie_detail
+#endif
 
 } // namespace ds41j::comm

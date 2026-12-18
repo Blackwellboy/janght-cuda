@@ -13,7 +13,7 @@
 namespace ds41j {
 
 // ============================================================================
-// Exact DeepSeek-V4.1-Flash-1214 JANGHT constants (TP in {1, 2})
+// Exact DeepSeek-V4.1-Flash-1214 JANGHT constants (TP in {1, 2, 4})
 // ============================================================================
 
 inline constexpr int kNumLayers            = 40;
@@ -77,6 +77,46 @@ inline constexpr int   kTopK               = 6;
 inline constexpr int   kMoeInterSize       = 2304;
 inline constexpr float kRoutedScale        = 1.5f;
 
+// Exact H128 + H32 + MXFP8(128x4) + u32-word aligned intermediate dimension sharding
+// for TP in {1, 2, 4}:
+//   TP=1: [0, 2304)
+//   TP=2: [0, 1152), [1152, 2304)
+//   TP=4: [0, 640), [640, 1280), [1280, 1792), [1792, 2304)  (5+5+4+4 = 18 * H128!)
+inline constexpr void moe_inter_slice(int rank, int world_size, int& k_start, int& k_len) noexcept {
+    if (world_size == 1) {
+        k_start = 0;
+        k_len   = kMoeInterSize;
+    } else if (world_size == 2) {
+        k_len   = kMoeInterSize / 2;
+        k_start = rank * k_len;
+    } else if (world_size == 4) {
+        constexpr int kStarts[4] = {0, 640, 1280, 1792};
+        constexpr int kLens[4]   = {640, 640, 512, 512};
+        k_start = (rank >= 0 && rank < 4) ? kStarts[rank] : 0;
+        k_len   = (rank >= 0 && rank < 4) ? kLens[rank]   : 0;
+    } else {
+        k_start = 0;
+        k_len   = 0;
+    }
+}
+
+#if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
+inline int current_device_sm_count() noexcept {
+    static int cached[16] = {0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 48;
+    if (cached[dev] <= 0) {
+        int sms = 48;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            cached[dev] = sms;
+        } else {
+            cached[dev] = 48;
+        }
+    }
+    return cached[dev];
+}
+#endif
+
 // Engram SSD-resident conditional memory
 inline constexpr int kNumEngramLayers      = 2;
 inline constexpr int kEngramLayers[2]      = {1, 14};
@@ -97,7 +137,8 @@ inline constexpr int kDsparkBlock          = 5;
 inline constexpr int kDsparkTapLayers[3]   = {37, 38, 39};
 inline constexpr int kDsparkNoiseTokenId   = 128805; // checked against config.json at load
 inline constexpr int kDsparkMarkovRank     = 256;
-inline constexpr int kMaxVerifyRows        = 16;
+inline constexpr int kMaxVerifyRows        = 48; // Supports B=1..16 0-ULP Batched DSpark (up to 48 rows!)
+inline constexpr int kMaxBatchSlots        = 16;
 
 // Vision (1214 native 32-layer ViT + 3x3 aligner)
 inline constexpr int   kVisionLayers       = 32;

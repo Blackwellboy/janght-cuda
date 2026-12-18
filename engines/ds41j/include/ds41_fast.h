@@ -224,6 +224,17 @@ ds41_status_t ds41_engine_submit_vl(
     const ds41_image_input_t* images,
     size_t num_images
 );
+// Extended Multimodal VL submission with cache-salt / ignore-eos opts and cached-token output.
+ds41_status_t ds41_engine_submit_vl_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_image_input_t* images,
+    size_t num_images,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+);
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id);
 // Terminal abort cleanup: quiesces CUDA work, clears pending vision injection descriptors,
 // and immediately frees all active request slabs without requiring another distributed forward.

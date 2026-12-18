@@ -204,6 +204,16 @@ type FnSubmitVl = unsafe extern "C" fn(
     *const Ds41ImageInput,
     usize,
 ) -> i32;
+type FnSubmitVlEx = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *const Ds41ImageInput,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut u32,
+) -> i32;
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
@@ -264,6 +274,7 @@ pub struct LoadedEngine {
     fn_submit_ex: Option<FnSubmitEx>,
     fn_prompt_logprobs: Option<FnPromptLogprobs>,
     fn_submit_vl: FnSubmitVl,
+    fn_submit_vl_ex: Option<FnSubmitVlEx>,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
     fn_step: FnStep,
@@ -371,6 +382,8 @@ impl LoadedEngine {
             let fn_prompt_logprobs: Option<FnPromptLogprobs> =
                 opt_sym("ds41_engine_prompt_logprobs").map(|p| std::mem::transmute(p));
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
+            let fn_submit_vl_ex: Option<FnSubmitVlEx> =
+                opt_sym("ds41_engine_submit_vl_ex").map(|p| std::mem::transmute(p));
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
@@ -445,6 +458,7 @@ impl LoadedEngine {
                 fn_submit_ex,
                 fn_prompt_logprobs,
                 fn_submit_vl,
+                fn_submit_vl_ex,
                 fn_cancel,
                 fn_abort_all,
                 fn_step,
@@ -545,6 +559,37 @@ impl LoadedEngine {
                 images.as_ptr(),
                 images.len(),
             )
+        }
+    }
+
+    pub fn submit_vl_ex(
+        &self,
+        params: &Ds41ReqParams,
+        prompt: &[i32],
+        images: &[Ds41ImageInput],
+        opts: &Ds41SubmitOpts,
+    ) -> Result<u32, i32> {
+        if images.is_empty() {
+            return self.submit_ex(params, prompt, opts);
+        }
+        if let Some(f) = self.fn_submit_vl_ex {
+            let mut cached: u32 = 0;
+            let rc = unsafe {
+                f(
+                    self.eng,
+                    params,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    images.as_ptr(),
+                    images.len(),
+                    opts,
+                    &mut cached,
+                )
+            };
+            if rc == DS41_OK { Ok(cached) } else { Err(rc) }
+        } else {
+            let rc = self.submit_vl(params, prompt, images);
+            if rc == DS41_OK { Ok(0u32) } else { Err(rc) }
         }
     }
 

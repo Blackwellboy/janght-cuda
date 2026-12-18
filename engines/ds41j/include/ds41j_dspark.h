@@ -42,33 +42,81 @@ private:
 };
 
 // ============================================================================
-// Adaptive Speculative Depth Controller (NEVER hard-capped!)
-// Dynamically adapts draft depth K in [0, max_depth] per slot using:
-//  - Calibrated acceptance EMA + instantaneous DSpark confidence head
-//  - Measured target verify step slope vs AR step latency
-//  - Automatically backs off to K=0 on genuinely high-entropy steps and scales
-//    up freely (e.g. K=8..15) on structured code/JSON/reasoning chains!
+// Dinkelbach Online-EMA Adaptive-K Speculative Depth Controller (NEVER hard-capped!)
+// Solves exact fractional-programming throughput maximization at every step:
+//   K* = argmax_{K in 0..max_k} E[emit(K)] / (T_draft(K) + T_ver(K))
+// using:
+//  - Per-position conditional acceptance EMAs q_j = P(acc j | acc 1..j-1) (j=1..15)
+//  - Live measured draft latency model T_draft(K) = a0 + a1 * K
+//  - Live measured verify latency model T_ver(K)  = b0 + b1 * K
+//  - Automatic K=0 backoff on pure high-entropy text (with periodic probe) and
+//    unbounded K=8..15 expansion on structured code, JSON, reasoning, and SAM!
 // ============================================================================
 struct AdaptiveDepthController {
-    float ema_accept_rate = 0.65f;
-    float ema_accept_len  = 3.0f;
-    int   cur_k           = 5;
-    int   low_streak      = 0;
-    int   skip_remaining  = 0;
+    static constexpr int kMaxDepth       = 15; // Per-slot max SAM draft depth (0 ms draft cost -> up to 15!)
+    static constexpr int kMaxDsparkDepth = 5;  // Native DSpark trained block_size = 5 (prevents wasteful j>5!)
+    float q_ema[kMaxDepth + 1]{};       // conditional acceptance prob at pos 1..15
+    float draft_base_ms    = 0.80f;
+    float draft_per_tok_ms = 0.08f;
+    float ver_base_ms      = 12.0f;
+    float ver_per_tok_ms   = 0.60f;
+    float ema_accept_rate  = 0.65f;
+    int   cur_k            = 5;
+    int   steps_since_spec = 0;
 
-    void reset() {
-        ema_accept_rate = 0.65f;
-        ema_accept_len  = 3.0f;
-        cur_k           = 5;
-        low_streak      = 0;
-        skip_remaining  = 0;
+    AdaptiveDepthController() { reset(1); }
+
+    void reset(int world_size = 1) {
+        q_ema[0] = 1.0f;
+        // Smooth geometric prior across positions 1..15
+        float p = 0.78f;
+        for (int j = 1; j <= kMaxDepth; ++j) {
+            q_ema[j] = p;
+            p = std::max(0.25f, p * 0.92f);
+        }
+        if (world_size >= 4) {
+            draft_base_ms    = 0.65f;
+            draft_per_tok_ms = 0.03f;
+            ver_base_ms      = 6.90f;
+            ver_per_tok_ms   = 0.55f;
+        } else if (world_size >= 2) {
+            draft_base_ms    = 0.85f;
+            draft_per_tok_ms = 0.05f;
+            ver_base_ms      = 12.0f;
+            ver_per_tok_ms   = 0.85f;
+        } else {
+            draft_base_ms    = 1.20f;
+            draft_per_tok_ms = 0.08f;
+            ver_base_ms      = 22.0f;
+            ver_per_tok_ms   = 1.40f;
+        }
+        ema_accept_rate  = 0.65f;
+        cur_k            = 5;
+        steps_since_spec = 0;
     }
 
-    // Choose next draft depth K (up to max_k, e.g. 15; 0 = skip speculation this step)
-    int choose_k(int max_k, bool sam_hit, int sam_len) noexcept;
+    // Choose optimal Dinkelbach K* in [0, max_k] (batch-aware across B=1..16!)
+    int choose_k(int max_k, bool sam_hit, int sam_len, int batch_size = 1) noexcept;
 
-    // Update EMA from observed verification result (drafted `k_sent`, accepted `n_acc` of them)
-    void observe(int k_sent, int n_acc, float mean_conf) noexcept;
+    // Update per-position conditional EMAs & live timing model from verified step
+    void observe(int k_sent, int n_acc, float mean_conf,
+                 float draft_ms = 0.0f, float ver_ms = 0.0f, bool was_sam = false,
+                 int total_rows = 0, int total_draft_rows = 0) noexcept;
+};
+
+// Fixed-address per-row device metadata for CUDA-Graph-captured 3-layer DSpark drafting (B=1..16!)
+struct DsparkMeta {
+    int32_t slot[kMaxVerifyRows];
+    int32_t start_pos[kMaxVerifyRows];
+    int32_t win_v[kMaxVerifyRows];
+    int32_t seg_base[kMaxVerifyRows];
+    int32_t seg_len[kMaxVerifyRows];
+};
+
+// Fixed-address per-step Markov argmax descriptors for batched B=1..16 DSpark (3 launches instead of 48!)
+struct DsparkMarkovStep {
+    int32_t row_idx[kMaxBatchSlots];
+    const __nv_bfloat16* me_ptr[kMaxBatchSlots];
 };
 
 // ============================================================================
@@ -82,7 +130,7 @@ public:
     DsparkDrafter& operator=(const DsparkDrafter&) = delete;
 
     bool init(const LoadedRankWeights& weights, int max_slots, int max_draft_k,
-              const float* d_ord_cos, const float* d_ord_sin);
+              const double* d_ord_inv_freq);
     void destroy();
 
     bool available() const noexcept { return available_; }
@@ -106,6 +154,19 @@ public:
         cudaStream_t stream
     );
 
+    // Batched seed for B=2..4 slots in ONE main_proj + 3 wkv launch (4x faster than serial!)
+    void seed_from_taps_batch(
+        int B,
+        const int* slots,
+        const int* row_offs,
+        const int* start_pos,
+        const int* n_commits,
+        int total_M,
+        const __nv_bfloat16* d_taps,
+        kernels::MxFp8Workspace& mws,
+        cudaStream_t stream
+    );
+
     // Run 3-layer DSpark block draft for `slot` at `start_pos` given just-emitted `anchor_token`.
     // Produces `K` drafted tokens in `h_out_tokens[0..K-1]` and per-token confidence in `h_out_conf[0..K-1]`.
     // Returns actual number of drafted tokens `<= K` (may stop early if confidence drops sharply!).
@@ -122,10 +183,25 @@ public:
         cudaStream_t stream
     );
 
+    // Batched 3-layer DSpark block draft for B=2..4 slots in ONE single CUDA-Graph forward pass!
+    void draft_block_batch(
+        int B,
+        const int* slots,
+        const int32_t* anchors,
+        const int* start_pos,
+        const int* K_req,
+        kernels::MxFp8Workspace& mws,
+        kernels::MoeWorkspace& moe_ws,
+        comm::DirectComm& comm,
+        int32_t h_out_tokens[kMaxVerifyRows][kMaxVerifyRows],
+        float   h_out_conf[kMaxVerifyRows][kMaxVerifyRows],
+        int*    h_out_emitted,
+        cudaStream_t stream
+    );
+
 private:
     const LoadedRankWeights* weights_ = nullptr;
-    const float* d_ord_cos_ = nullptr;
-    const float* d_ord_sin_ = nullptr;
+    const double* d_ord_inv_freq_ = nullptr;
     bool available_ = false;
     int max_slots_ = 0;
     int max_k_ = 16;
@@ -164,9 +240,33 @@ private:
     float*         d_best_sc_  = nullptr;   // [1]
     int32_t*       d_best_id_  = nullptr;   // [1]
     float*         d_conf_out_ = nullptr;   // [1]
-    // Block reduction scratch for markov argmax (256 blocks)
-    float*         d_blk_sc_   = nullptr;   // [256]
-    int32_t*       d_blk_id_   = nullptr;   // [256]
+    // Block reduction scratch for markov argmax (up to 512 blocks for 188-SM RTX PRO!)
+    float*         d_blk_sc_   = nullptr;   // [512]
+    int32_t*       d_blk_id_   = nullptr;   // [512]
+
+    // DSpark Diet: Row-wise Symmetric INT8 Markov-256 (2x faster __dp4a Markov chain!)
+    int8_t*        d_mh_i8_    = nullptr;   // [V_local, 256]
+    float*         d_mh_sc_    = nullptr;   // [V_local]
+    int32_t*       d_me_i8x4_  = nullptr;   // [kMaxBatchSlots, 64]
+    float*         d_me_sc_    = nullptr;   // [kMaxBatchSlots]
+
+    // 3-Layer DSpark CUDA Graph state + pinned metadata/result buffers
+    DsparkMeta*    d_meta_     = nullptr;
+    DsparkMeta*    h_meta_pin_ = nullptr;
+    DsparkMarkovStep* d_mk_step_     = nullptr;
+    DsparkMarkovStep* h_mk_step_pin_ = nullptr;
+    int32_t*       d_pos_      = nullptr;   // [max_k]
+    int32_t*       h_pos_pin_  = nullptr;   // [max_k]
+    int32_t*       h_ids_pin_  = nullptr;   // [max_k]
+    struct PinnedCand { float sc; int32_t id; float conf; };
+    PinnedCand*    h_cand_pin_ = nullptr;
+    bool           disable_graphs_ = false;
+    struct DraftGraphPlan {
+        int  hits = 0;
+        bool captured = false;
+        cudaGraphExec_t exec = nullptr;
+    };
+    DraftGraphPlan draft_graphs_[kMaxVerifyRows + 1]{};
 };
 
 } // namespace ds41j::dspark

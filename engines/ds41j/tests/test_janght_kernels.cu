@@ -224,11 +224,9 @@ static void test_moe_combo(int I_rank, int gu_b2, ExpertScheme dn_scheme, int dn
     MoeWorkspace ws;
     ws.init(2048, I_rank);
 
-    // 1. Exact CPU FP64 parity check on M=1, M=6 (grouped verify), and M=32 (FP8 TC prefill!)
-    const int test_ms[3] = {1, 6, 32};
+    // 1. Exact CPU FP64 parity check on M=1, M=6 (grouped verify), M=32 and M=64 (FP8 TC prefill, incl. outliers!)
+    const int test_ms[4] = {1, 6, 32, 64};
     for (int M : test_ms) {
-        // Note: Prefill fast path skips per-expert gate/up outliers if n_out>0 when ocol varies across experts
-        if (M > 16 && with_outliers) continue;
         std::vector<__nv_bfloat16> h_x(M * K_gu);
         std::vector<float> h_xf(M * K_gu);
         for (int i = 0; i < M * K_gu; ++i) {
@@ -416,6 +414,65 @@ static void test_mxfp8_and_affine() {
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(d_x); cudaFree(d_y);
     }
+    // Test fused mxfp8_dual_linear & mxfp8_dual_swiglu exact 0-ULP parity vs standalone!
+    {
+        const int N0 = 1280, N1 = 512, K2 = 5120;
+        std::vector<uint8_t> hw0(static_cast<size_t>(N0) * K2), hs0(static_cast<size_t>(N0) * (K2 / 32), 126u);
+        std::vector<uint8_t> hw1(static_cast<size_t>(N1) * K2), hs1(static_cast<size_t>(N1) * (K2 / 32), 127u);
+        for (auto& v : hw0) v = static_cast<uint8_t>((rng() & 0x3F) | 0x20);
+        for (auto& v : hw1) v = static_cast<uint8_t>((rng() & 0x3F) | 0x28);
+        uint8_t *dw0 = nullptr, *ds0 = nullptr, *dw1 = nullptr, *ds1 = nullptr;
+        CUDA_CHECK(cudaMalloc(&dw0, hw0.size())); CUDA_CHECK(cudaMalloc(&ds0, hs0.size()));
+        CUDA_CHECK(cudaMalloc(&dw1, hw1.size())); CUDA_CHECK(cudaMalloc(&ds1, hs1.size()));
+        CUDA_CHECK(cudaMemcpy(dw0, hw0.data(), hw0.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds0, hs0.data(), hs0.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dw1, hw1.data(), hw1.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ds1, hs1.data(), hs1.size(), cudaMemcpyHostToDevice));
+        MxFp8Linear l0{dw0, ds0, nullptr, N0, K2}, l1{dw1, ds1, nullptr, N1, K2};
+        MxFp8Linear l0b{dw1, ds1, nullptr, N1, K2};
+        __nv_bfloat16 *dx = nullptr, *ya = nullptr, *yb = nullptr, *ya2 = nullptr, *yb2 = nullptr;
+        CUDA_CHECK(cudaMalloc(&dx, 6ULL * K2 * 2));
+        CUDA_CHECK(cudaMalloc(&ya, 6ULL * N0 * 2)); CUDA_CHECK(cudaMalloc(&yb, 6ULL * N1 * 2));
+        CUDA_CHECK(cudaMalloc(&ya2, 6ULL * N0 * 2)); CUDA_CHECK(cudaMalloc(&yb2, 6ULL * N1 * 2));
+        CUDA_CHECK(cudaMemset(dx, 0x3e, 6ULL * K2 * 2));
+        mxfp8_linear(mws, dx, l0, ya, 6, 0);
+        mxfp8_linear(mws, dx, l1, yb, 6, 0);
+        mxfp8_dual_linear(mws, dx, l0, ya2, l1, yb2, 6, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hya(6 * N0), hya2(6 * N0), hyb(6 * N1), hyb2(6 * N1);
+        CUDA_CHECK(cudaMemcpy(hya.data(), ya, hya.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hya2.data(), ya2, hya2.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hyb.data(), yb, hyb.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hyb2.data(), yb2, hyb2.size() * 2, cudaMemcpyDeviceToHost));
+        if (hya != hya2 || hyb != hyb2) die("mxfp8_dual_linear 0-ULP mismatch!");
+
+        // Check M=1 vs M=6 row-0 0-ULP bit-exactness (guarantees 0-ULP DSpark verify!)
+        __nv_bfloat16* y1_chk = nullptr;
+        CUDA_CHECK(cudaMalloc(&y1_chk, static_cast<size_t>(N0) * 2));
+        mxfp8_linear(mws, dx, l0, y1_chk, 1, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hy1(N0);
+        CUDA_CHECK(cudaMemcpy(hy1.data(), y1_chk, N0 * 2, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < N0; ++i) {
+            if (hy1[i] != hya[i]) die("mxfp8_linear M=1 vs M=6 row-0 0-ULP mismatch at %d!", i);
+        }
+        cudaFree(y1_chk);
+
+        // Dual SwiGLU parity (N=512, K=5120 -> exact TP=4 shared expert shape!)
+        mxfp8_linear(mws, dx, l1, ya, 6, 0);
+        mxfp8_linear(mws, dx, l0b, yb, 6, 0);
+        swiglu_limit_bf16(ya, yb, ya, 6, N1, 10.0f, 0);
+        mxfp8_dual_swiglu(mws, dx, l1, l0b, yb2, ya2, 6, 10.0f, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hs_ref(6 * N1), hs_fus(6 * N1);
+        CUDA_CHECK(cudaMemcpy(hs_ref.data(), ya, hs_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hs_fus.data(), yb2, hs_fus.size() * 2, cudaMemcpyDeviceToHost));
+        if (hs_ref != hs_fus) die("mxfp8_dual_swiglu 0-ULP mismatch!");
+        printf("  [MXFP8 ] MMA TC M=1==M=6 row0, dual_linear, dual_swiglu -> 0-ULP EXACT PASS!\n");
+        cudaFree(dw0); cudaFree(ds0); cudaFree(dw1); cudaFree(ds1);
+        cudaFree(dx); cudaFree(ya); cudaFree(yb); cudaFree(ya2); cudaFree(yb2);
+    }
+
     cudaFree(d_w); cudaFree(d_sc); cudaFree(d_swz);
     mws.destroy();
 
@@ -455,7 +512,7 @@ static void test_mxfp8_and_affine() {
 } // namespace
 
 int main() {
-    printf("=== ds41j Blackwell sm_121a JANGHT Kernel Parity & Roofline Suite ===\n");
+    printf("=== ds41j Blackwell sm_120a/sm_121a JANGHT Kernel Parity & Roofline Suite ===\n");
     // JANGHT1.4 (TP=1, I=2304): jt1 + jt1.5 (with cs/outliers), jt1.5 + jh2, jt1.5 + jt2.5
     test_moe_combo(2304, 2, ExpertScheme::Jangt, 3, false, true);
     test_moe_combo(2304, 2, ExpertScheme::Jangt, 3, true,  true);
@@ -466,6 +523,11 @@ int main() {
     test_moe_combo(1152, 6, ExpertScheme::Jangh, 4, false, false);
     test_moe_combo(1152, 5, ExpertScheme::Jangt, 6, false, true);
     test_moe_combo(1152, 4, ExpertScheme::Jangh, 3, false, false);
+    // JANGHT3.0 (TP=4, I=640 & I=512 -> 5+5+4+4 H128 blocks!): exact H128 + H32 + MXFP8 parity!
+    test_moe_combo(640,  5, ExpertScheme::Jangh, 4, false, false);
+    test_moe_combo(640,  6, ExpertScheme::Jangt, 6, true,  true);
+    test_moe_combo(512,  5, ExpertScheme::Jangh, 4, false, false);
+    test_moe_combo(512,  6, ExpertScheme::Jangt, 6, true,  true);
 
     test_mxfp8_and_affine();
     printf("\nALL KERNEL PARITY TESTS PASSED!\n");

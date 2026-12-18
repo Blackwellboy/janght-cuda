@@ -1822,6 +1822,16 @@ impl EngineDriver {
             .map(|(rx, _)| rx)
     }
 
+    fn submit_vl_ex(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+    ) -> Result<(Receiver<StepResult>, u32), i32> {
+        self.submit_inner(params, prompt_ids, images, opts)
+    }
+
     fn submit_inner(
         &self,
         params: &ffi::Ds41ReqParams,
@@ -2104,8 +2114,7 @@ fn driver_loop(
                         span_len: img.span_tokens,
                     })
                     .collect();
-                let rc = engine.submit_vl(&job.params, &job.prompt_ids, &c_imgs);
-                if rc == ffi::DS41_OK { Ok(0u32) } else { Err(rc) }
+                engine.submit_vl_ex(&job.params, &job.prompt_ids, &c_imgs, &job.opts)
             };
             if res.is_ok() {
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
@@ -2367,6 +2376,15 @@ trait EngineBackend {
         }
         Err(ffi::DS41_ERR_INVALID_ARG)
     }
+    fn submit_request_vl_ex<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        _opts: ffi::Ds41SubmitOpts,
+    ) -> Result<(StepRecv<'a>, u32), i32> {
+        self.submit_request_vl(params, prompt_ids, images).map(|rx| (rx, 0u32))
+    }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
     fn queue_depth(&self) -> u64 {
         0
@@ -2434,6 +2452,25 @@ impl EngineBackend for EngineDriver {
             rx,
             finished: false,
         })
+    }
+
+    fn submit_request_vl_ex<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+    ) -> Result<(StepRecv<'a>, u32), i32> {
+        let (rx, cached) = self.submit_vl_ex(params, prompt_ids, images, opts)?;
+        Ok((
+            StepRecv::Driver {
+                driver: self,
+                req_id: params.request_id,
+                rx,
+                finished: false,
+            },
+            cached,
+        ))
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
@@ -2529,6 +2566,40 @@ impl EngineBackend for ffi::LoadedEngine {
         } else {
             Err(rc)
         }
+    }
+
+    fn submit_request_vl_ex<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+        opts: ffi::Ds41SubmitOpts,
+    ) -> Result<(StepRecv<'a>, u32), i32> {
+        let cached = if images.is_empty() {
+            self.submit_ex(params, &prompt_ids, &opts)?
+        } else {
+            let c_imgs: Vec<ffi::Ds41ImageInput> = images
+                .iter()
+                .map(|img| ffi::Ds41ImageInput {
+                    patches_f32: img.patches_f32.as_ptr(),
+                    n_vit_h: img.n_vit_h,
+                    n_vit_w: img.n_vit_w,
+                    n_llm_h: img.n_llm_h,
+                    n_llm_w: img.n_llm_w,
+                    span_start: img.span_start,
+                    span_len: img.span_tokens,
+                })
+                .collect();
+            self.submit_vl_ex(params, &prompt_ids, &c_imgs, &opts)?
+        };
+        Ok((
+            StepRecv::Direct {
+                engine: self,
+                req_id: params.request_id,
+                finished: false,
+            },
+            cached,
+        ))
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
@@ -3371,7 +3442,7 @@ fn submit_chat<'a, B: EngineBackend>(
     let res = if images.is_empty() {
         backend.submit_request_ex(params, prompt_ids, opts)
     } else {
-        backend.submit_request_vl(params, prompt_ids, images).map(|rx| (rx, 0u32))
+        backend.submit_request_vl_ex(params, prompt_ids, images, opts)
     };
     res.map_err(|rc| submit_error_openai(rc, params, prompt_len))
 }
@@ -3597,7 +3668,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     let submit_res = if images.is_empty() {
         backend.submit_request_ex(&params, prompt_ids, submit_opts)
     } else {
-        backend.submit_request_vl(&params, prompt_ids, images).map(|rx| (rx, 0u32))
+        backend.submit_request_vl_ex(&params, prompt_ids, images, submit_opts)
     };
     let (stream_rx, cached_tokens) = match submit_res {
         Ok(s) => s,
@@ -4187,7 +4258,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let submit_res = if images.is_empty() {
         backend.submit_request_ex(&params, prompt_ids, submit_opts)
     } else {
-        backend.submit_request_vl(&params, prompt_ids, images).map(|rx| (rx, 0u32))
+        backend.submit_request_vl_ex(&params, prompt_ids, images, submit_opts)
     };
     let (mut stream, cached_tokens) = match submit_res {
         Ok(s) => s,
