@@ -35,11 +35,13 @@ namespace ds41j::comm {
 
 inline constexpr int    kMaxWorld          = 4;
 inline constexpr int    kMaxRails          = 2;
-inline constexpr int    kCommSlots         = 2;    // double-buffered ping-pong slots
+inline constexpr int    kCommSlots         = 2;    // double-buffered ping-pong slots (GPU-only small P2P)
+inline constexpr int    kMaxBulkSlots      = 8;    // up to 8-deep ring for bulk DMA Reduce-Scatter / AllReduce (4 on TP=2, 8 on TP=4)
+inline constexpr int    kBulkDirectSlots   = 32;   // 32-deep event-only ring for bulk DMA AllGather / Bcast / Scatter (0 B VRAM!)
 inline constexpr int    kMaxP2pCtas        = 32;   // fixed CTA count for lockstep GPU-only P2P
 inline constexpr int    kP2pFlagStrideU32  = 32;   // 128 bytes per flag (full GPU L2/PCIe sector)
 inline constexpr size_t kP2pSmallMaxBytes  = 640ULL * 1024ULL;          // 640 KiB GPU-only staged path (covers M<=48 CUDA Graphs!)
-inline constexpr size_t kP2pBulkSliceBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB per peer slice
+inline constexpr size_t kP2pBulkSliceBytes = 11ULL * 1024ULL * 1024ULL; // 11 MiB per peer slice (fits 10 MiB 1024x5120 half in 1 strip!)
 inline constexpr size_t kDefaultBufBytes   = 64ULL * 1024ULL * 1024ULL; // 64 MiB RoCE staging
 
 enum class TransportKind : uint8_t {
@@ -84,21 +86,30 @@ struct PcieCommGroup {
     uint32_t* d_mhc_arr[kMaxWorld]{};
     uint32_t* d_mhc_done[kMaxWorld]{};
 
-    // Double-buffered Bulk DMA P2P buffers (> 256 KiB prefill Reduce-Scatter/AllGather/Bcast):
+    // Multi-deep Bulk DMA P2P buffers (Reduce-Scatter / AllReduce: 4 slots on TP=2, 8 on TP=4):
     //   d_bulk_recv[slot][dst_rank][src_rank] -> kP2pBulkSliceBytes on dst_rank's GPU
     //   bulk_done_ev[slot][rank] guards reuse of slot `slot` so consecutive async bulk calls never race!
-    void*    d_bulk_recv[kCommSlots][kMaxWorld][kMaxWorld]{};
-    void*    bulk_user_ptrs[kCommSlots][kMaxWorld]{};
-    bool     bulk_slot_used[kCommSlots][kMaxWorld]{};
+    int      bulk_slots = 4;
+    void*    d_bulk_recv[kMaxBulkSlots][kMaxWorld][kMaxWorld]{};
+    void*    bulk_user_ptrs[kMaxBulkSlots][kMaxWorld]{};
+    bool     bulk_slot_used[kMaxBulkSlots][kMaxWorld]{};
     uint32_t bulk_slot_seq[kMaxWorld]{};
+    // 32-deep event-only ring for Direct DMA AllGather / Bcast / Scatter (0 B VRAM, zero contention with RS!)
+    void*    direct_user_ptrs[kBulkDirectSlots][kMaxWorld]{};
+    bool     direct_slot_used[kBulkDirectSlots][kMaxWorld]{};
+    uint32_t direct_slot_seq[kMaxWorld]{};
 #if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
-    cudaEvent_t bulk_ev[kCommSlots][kMaxWorld][kMaxWorld]{};
-    cudaEvent_t bulk_ev2[kCommSlots][kMaxWorld][kMaxWorld]{};
-    cudaEvent_t bulk_done_ev[kCommSlots][kMaxWorld]{};
+    cudaEvent_t bulk_ev[kMaxBulkSlots][kMaxWorld][kMaxWorld]{};
+    cudaEvent_t bulk_ev2[kMaxBulkSlots][kMaxWorld][kMaxWorld]{};
+    cudaEvent_t bulk_done_ev[kMaxBulkSlots][kMaxWorld]{};
+    cudaEvent_t direct_ev[kBulkDirectSlots][kMaxWorld][kMaxWorld]{};
+    cudaEvent_t direct_done_ev[kBulkDirectSlots][kMaxWorld]{};
 #else
-    void* bulk_ev[kCommSlots][kMaxWorld][kMaxWorld]{};
-    void* bulk_ev2[kCommSlots][kMaxWorld][kMaxWorld]{};
-    void* bulk_done_ev[kCommSlots][kMaxWorld]{};
+    void* bulk_ev[kMaxBulkSlots][kMaxWorld][kMaxWorld]{};
+    void* bulk_ev2[kMaxBulkSlots][kMaxWorld][kMaxWorld]{};
+    void* bulk_done_ev[kMaxBulkSlots][kMaxWorld]{};
+    void* direct_ev[kBulkDirectSlots][kMaxWorld][kMaxWorld]{};
+    void* direct_done_ev[kBulkDirectSlots][kMaxWorld]{};
 #endif
 
     // Zero-duplication DCP=TP peer KV pool pointers registered during Engine::init()
@@ -219,14 +230,23 @@ public:
     void allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream);
 
     // Exact GPU-only small byte AllGather (<= kP2pSmallMaxBytes, 100% CUDA-Graph safe!).
-    // Used by DCP=TP distributed 1M CSA2 indexer to merge top-512 / top-2048 candidates across GPUs!
-    void allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
+    // Set `force_dma=true` when executing on async Copy-Engine `stream_comm_` to avoid SM spin contention!
+    void allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream, bool force_dma = false);
 
     // Fused AllReduce (FP32 partial) -> BF16
     void allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, size_t count, cudaStream_t stream);
 
     // Fast P2P broadcast of GPU BF16 buffer from rank 0 -> all ranks (Engram or Vision embeddings)
     void bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+
+    // Exact rank-ordered BF16 Reduce-Scatter (PCIe P2P Row-Shard Prefill -> 2x less DMA than AllReduce!)
+    // Input `d_in` has `world_size * elems_per_rank` BF16 elems; rank `r` receives reduced slice `r` in `d_out_shard`
+    // (`d_out_shard` may safely alias `d_in + rank * elems_per_rank`!).
+    void reduce_scatter_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream);
+
+    // Fast P2P Scatter from Rank 0 (`d_src_all_r0 [W * nbytes_per_rank]`) -> rank `r`'s `d_dst_local [nbytes_per_rank]`
+    // (4x less PCIe traffic than bcast for row-sharded Engram!).
+    void scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream);
 
     // GPU-only P2P visibility barrier (100% CUDA-Graph safe; ensures peer writes are visible across GPUs)
     void gpu_barrier(cudaStream_t stream);
@@ -274,8 +294,10 @@ void allreduce_bf16_inplace(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, si
 void allreduce_f32_inplace(PcieCommGroup& g, int rank, float* d_buf, size_t count, cudaStream_t stream);
 void allreduce_f32_to_bf16(PcieCommGroup& g, int rank, const float* d_in, __nv_bfloat16* d_out, size_t count, cudaStream_t stream);
 void allgather_bf16(PcieCommGroup& g, int rank, const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream);
-void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
+void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream, bool force_dma = false);
 void bcast_bf16_from_r0(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+void reduce_scatter_bf16(PcieCommGroup& g, int rank, const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream);
+void scatter_bytes_from_r0(PcieCommGroup& g, int rank, const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream);
 void gpu_barrier(PcieCommGroup& g, int rank, cudaStream_t stream);
 void allreduce_bf16_mhc_post_collapse(
     PcieCommGroup& g, int rank,

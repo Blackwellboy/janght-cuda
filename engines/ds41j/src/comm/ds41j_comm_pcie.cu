@@ -600,8 +600,8 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
     const uint4* in_u4 = static_cast<const uint4*>(d_in_v);
     uint8_t* out_b = static_cast<uint8_t*>(d_out_v);
 
-    // Copy own slice into d_out_all[r * nbytes]
-    {
+    // Copy own slice into d_out_all[r * nbytes] (skip when in-place!)
+    if (out_b + static_cast<size_t>(r) * nbytes != static_cast<const uint8_t*>(d_in_v)) {
         uint4* own_dst = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(r) * nbytes);
         if ((nbytes & 15ULL) == 0) {
             for (size_t i = lo + tid; i < hi; i += blockDim.x) own_dst[i] = in_u4[i];
@@ -850,8 +850,8 @@ static void bulk_allreduce_staged_dma(
             s_len[p] = end_p - s_off[p];
         }
 
-        // Acquire double-buffered bulk slot `bs` and ensure ALL peers finished previous GPU use of `bs`!
-        const int bs = static_cast<int>(g.bulk_slot_seq[rank]++ & 1u);
+        // Acquire 4-deep bulk slot `bs` and ensure ALL peers finished previous GPU use of `bs`!
+        const int bs = static_cast<int>(g.bulk_slot_seq[rank]++ & static_cast<uint32_t>(g.bulk_slots - 1));
         if (g.bulk_slot_used[bs][rank]) {
             CUDA_CHECK(cudaEventSynchronize(g.bulk_done_ev[bs][rank]));
             g.bulk_slot_used[bs][rank] = false;
@@ -973,13 +973,13 @@ void allreduce_f32_to_bf16(PcieCommGroup& g, int rank, const float* d_in, __nv_b
     cudaFree(tmp);
 }
 
-void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream) {
+void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream, bool force_dma) {
     if (nbytes_per_rank == 0) return;
     if (g.world_size <= 1) {
         if (d_in != d_out_all) CUDA_CHECK(cudaMemcpyAsync(d_out_all, d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
         return;
     }
-    if (nbytes_per_rank <= kP2pSmallMaxBytes) {
+    if (!force_dma && nbytes_per_rank <= kP2pSmallMaxBytes) {
         P2pSmallArgs a = make_small_args(g, rank);
         if (g.world_size == 2) {
             k_p2p_small_allgather<2><<<kMaxP2pCtas, 128, 0, stream>>>(d_in, d_out_all, nbytes_per_rank, a);
@@ -989,34 +989,36 @@ void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_o
         return;
     }
 
-    // Bulk DMA staged AllGather (> 256 KiB, double-buffered slot-guarded!)
+    // Bulk DMA staged AllGather (8-deep event-only direct ring -> zero contention with RS!)
     const int W = g.world_size;
-    const int bs = static_cast<int>(g.bulk_slot_seq[rank]++ & 1u);
-    if (g.bulk_slot_used[bs][rank]) {
-        CUDA_CHECK(cudaEventSynchronize(g.bulk_done_ev[bs][rank]));
-        g.bulk_slot_used[bs][rank] = false;
+    const int bs = static_cast<int>(g.direct_slot_seq[rank]++ & (kBulkDirectSlots - 1u));
+    if (g.direct_slot_used[bs][rank]) {
+        CUDA_CHECK(cudaEventSynchronize(g.direct_done_ev[bs][rank]));
+        g.direct_slot_used[bs][rank] = false;
     }
     g.host_barrier();
 
     uint8_t* out_b = static_cast<uint8_t*>(d_out_all);
-    CUDA_CHECK(cudaMemcpyAsync(out_b + static_cast<size_t>(rank) * nbytes_per_rank,
-                               d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
-    g.bulk_user_ptrs[bs][rank] = out_b;
-    CUDA_CHECK(cudaEventRecord(g.bulk_ev[bs][rank][0], stream));
+    if (out_b + static_cast<size_t>(rank) * nbytes_per_rank != static_cast<const uint8_t*>(d_in)) {
+        CUDA_CHECK(cudaMemcpyAsync(out_b + static_cast<size_t>(rank) * nbytes_per_rank,
+                                   d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+    }
+    g.direct_user_ptrs[bs][rank] = out_b;
+    CUDA_CHECK(cudaEventRecord(g.direct_ev[bs][rank][0], stream));
     g.host_barrier();
 
     for (int stage = 1; stage < W; ++stage) {
         const int dst = (rank + stage) & (W - 1);
         const int src = (rank - stage + W) & (W - 1);
-        CUDA_CHECK(cudaStreamWaitEvent(stream, g.bulk_ev[bs][dst][0], 0));
-        uint8_t* peer_dst = static_cast<uint8_t*>(g.bulk_user_ptrs[bs][dst]) + static_cast<size_t>(rank) * nbytes_per_rank;
+        CUDA_CHECK(cudaStreamWaitEvent(stream, g.direct_ev[bs][dst][0], 0));
+        uint8_t* peer_dst = static_cast<uint8_t*>(g.direct_user_ptrs[bs][dst]) + static_cast<size_t>(rank) * nbytes_per_rank;
         CUDA_CHECK(cudaMemcpyPeerAsync(peer_dst, g.device_ids[dst], d_in, g.device_ids[rank], nbytes_per_rank, stream));
-        CUDA_CHECK(cudaEventRecord(g.bulk_ev[bs][rank][stage], stream));
+        CUDA_CHECK(cudaEventRecord(g.direct_ev[bs][rank][stage], stream));
         g.host_barrier();
-        CUDA_CHECK(cudaStreamWaitEvent(stream, g.bulk_ev[bs][src][stage], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, g.direct_ev[bs][src][stage], 0));
     }
-    CUDA_CHECK(cudaEventRecord(g.bulk_done_ev[bs][rank], stream));
-    g.bulk_slot_used[bs][rank] = true;
+    CUDA_CHECK(cudaEventRecord(g.direct_done_ev[bs][rank], stream));
+    g.direct_slot_used[bs][rank] = true;
 }
 
 void allgather_bf16(PcieCommGroup& g, int rank, const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream) {
@@ -1051,33 +1053,142 @@ void bcast_bf16_from_r0(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, size_t
         return;
     }
 
-    // Bulk DMA broadcast from Rank 0 -> Ranks 1..W-1 (> 256 KiB, double-buffered slot-guarded!)
+    // Bulk DMA broadcast from Rank 0 -> Ranks 1..W-1 (8-deep direct ring!)
     const int W = g.world_size;
-    const int bs = static_cast<int>(g.bulk_slot_seq[rank]++ & 1u);
-    if (g.bulk_slot_used[bs][rank]) {
-        CUDA_CHECK(cudaEventSynchronize(g.bulk_done_ev[bs][rank]));
-        g.bulk_slot_used[bs][rank] = false;
+    const int bs = static_cast<int>(g.direct_slot_seq[rank]++ & (kBulkDirectSlots - 1u));
+    if (g.direct_slot_used[bs][rank]) {
+        CUDA_CHECK(cudaEventSynchronize(g.direct_done_ev[bs][rank]));
+        g.direct_slot_used[bs][rank] = false;
     }
     g.host_barrier();
 
-    g.bulk_user_ptrs[bs][rank] = d_buf;
-    CUDA_CHECK(cudaEventRecord(g.bulk_ev[bs][rank][0], stream));
+    g.direct_user_ptrs[bs][rank] = d_buf;
+    CUDA_CHECK(cudaEventRecord(g.direct_ev[bs][rank][0], stream));
     g.host_barrier();
 
     if (rank == 0) {
         for (int dst = 1; dst < W; ++dst) {
-            CUDA_CHECK(cudaStreamWaitEvent(stream, g.bulk_ev[bs][dst][0], 0));
-            CUDA_CHECK(cudaMemcpyPeerAsync(g.bulk_user_ptrs[bs][dst], g.device_ids[dst],
+            CUDA_CHECK(cudaStreamWaitEvent(stream, g.direct_ev[bs][dst][0], 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(g.direct_user_ptrs[bs][dst], g.device_ids[dst],
                                            d_buf, g.device_ids[0], nbytes, stream));
-            CUDA_CHECK(cudaEventRecord(g.bulk_ev[bs][0][dst], stream));
+            CUDA_CHECK(cudaEventRecord(g.direct_ev[bs][0][dst], stream));
         }
         g.host_barrier();
     } else {
         g.host_barrier();
-        CUDA_CHECK(cudaStreamWaitEvent(stream, g.bulk_ev[bs][0][rank], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, g.direct_ev[bs][0][rank], 0));
     }
-    CUDA_CHECK(cudaEventRecord(g.bulk_done_ev[bs][rank], stream));
-    g.bulk_slot_used[bs][rank] = true;
+    CUDA_CHECK(cudaEventRecord(g.direct_done_ev[bs][rank], stream));
+    g.direct_slot_used[bs][rank] = true;
+}
+
+void reduce_scatter_bf16(
+    PcieCommGroup& g, int rank,
+    const __nv_bfloat16* d_in,
+    __nv_bfloat16* d_out_shard,
+    size_t elems_per_rank,
+    cudaStream_t stream
+) {
+    if (elems_per_rank == 0) return;
+    const int W = g.world_size;
+    if (W <= 1) {
+        if (d_in != d_out_shard) {
+            CUDA_CHECK(cudaMemcpyAsync(d_out_shard, d_in, elems_per_rank * sizeof(__nv_bfloat16),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+
+    const size_t max_slice_elems = kP2pBulkSliceBytes / sizeof(__nv_bfloat16);
+    for (size_t off = 0; off < elems_per_rank; off += max_slice_elems) {
+        const size_t cur = std::min(max_slice_elems, elems_per_rank - off);
+        const int bs = static_cast<int>(g.bulk_slot_seq[rank]++ & static_cast<uint32_t>(g.bulk_slots - 1));
+        if (g.bulk_slot_used[bs][rank]) {
+            CUDA_CHECK(cudaEventSynchronize(g.bulk_done_ev[bs][rank]));
+            g.bulk_slot_used[bs][rank] = false;
+        }
+        g.host_barrier();
+
+        CUDA_CHECK(cudaEventRecord(g.bulk_ev[bs][rank][0], stream));
+        g.host_barrier();
+
+        // Staged 1-to-1 Reduce-Scatter over DMA Copy Engines (~57 GB/s, 2x less traffic than AllReduce!)
+        for (int stage = 1; stage < W; ++stage) {
+            const int dst = (rank + stage) & (W - 1);
+            const int src = (rank - stage + W) & (W - 1);
+            CUDA_CHECK(cudaStreamWaitEvent(stream, g.bulk_ev[bs][dst][0], 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(
+                g.d_bulk_recv[bs][dst][rank], g.device_ids[dst],
+                d_in + static_cast<size_t>(dst) * elems_per_rank + off, g.device_ids[rank],
+                cur * sizeof(__nv_bfloat16), stream));
+            CUDA_CHECK(cudaEventRecord(g.bulk_ev[bs][rank][stage], stream));
+            g.host_barrier();
+            CUDA_CHECK(cudaStreamWaitEvent(stream, g.bulk_ev[bs][src][stage], 0));
+        }
+
+        const __nv_bfloat16* local_in = d_in + static_cast<size_t>(rank) * elems_per_rank + off;
+        const void* p0 = (rank == 0) ? static_cast<const void*>(local_in) : g.d_bulk_recv[bs][rank][0];
+        const void* p1 = (rank == 1) ? static_cast<const void*>(local_in) : g.d_bulk_recv[bs][rank][1];
+        const void* p2 = (W == 4) ? ((rank == 2) ? static_cast<const void*>(local_in) : g.d_bulk_recv[bs][rank][2]) : nullptr;
+        const void* p3 = (W == 4) ? ((rank == 3) ? static_cast<const void*>(local_in) : g.d_bulk_recv[bs][rank][3]) : nullptr;
+        const size_t n_u4 = (cur + 7ULL) >> 3;
+        const int grid = static_cast<int>(std::max<size_t>(1, (n_u4 + 255ULL) / 256ULL));
+        if (W == 2) {
+            k_bulk_reduce_ordered<2, false><<<grid, 256, 0, stream>>>(d_out_shard + off, p0, p1, nullptr, nullptr, cur);
+        } else {
+            k_bulk_reduce_ordered<4, false><<<grid, 256, 0, stream>>>(d_out_shard + off, p0, p1, p2, p3, cur);
+        }
+        CUDA_CHECK(cudaEventRecord(g.bulk_done_ev[bs][rank], stream));
+        g.bulk_slot_used[bs][rank] = true;
+    }
+}
+
+void scatter_bytes_from_r0(
+    PcieCommGroup& g, int rank,
+    const void* d_src_all_r0,
+    void* d_dst_local,
+    size_t nbytes_per_rank,
+    cudaStream_t stream
+) {
+    if (nbytes_per_rank == 0) return;
+    const int W = g.world_size;
+    if (W <= 1) {
+        if (d_src_all_r0 != d_dst_local) {
+            CUDA_CHECK(cudaMemcpyAsync(d_dst_local, d_src_all_r0, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+
+    const int bs = static_cast<int>(g.direct_slot_seq[rank]++ & (kBulkDirectSlots - 1u));
+    if (g.direct_slot_used[bs][rank]) {
+        CUDA_CHECK(cudaEventSynchronize(g.direct_done_ev[bs][rank]));
+        g.direct_slot_used[bs][rank] = false;
+    }
+    g.host_barrier();
+
+    g.direct_user_ptrs[bs][rank] = d_dst_local;
+    CUDA_CHECK(cudaEventRecord(g.direct_ev[bs][rank][0], stream));
+    g.host_barrier();
+
+    if (rank == 0) {
+        const uint8_t* src_b = static_cast<const uint8_t*>(d_src_all_r0);
+        if (src_b != static_cast<const uint8_t*>(d_dst_local)) {
+            CUDA_CHECK(cudaMemcpyAsync(d_dst_local, src_b, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+        }
+        for (int dst = 1; dst < W; ++dst) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, g.direct_ev[bs][dst][0], 0));
+            CUDA_CHECK(cudaMemcpyPeerAsync(g.direct_user_ptrs[bs][dst], g.device_ids[dst],
+                                           src_b + static_cast<size_t>(dst) * nbytes_per_rank, g.device_ids[0],
+                                           nbytes_per_rank, stream));
+            CUDA_CHECK(cudaEventRecord(g.direct_ev[bs][0][dst], stream));
+        }
+        g.host_barrier();
+    } else {
+        g.host_barrier();
+        CUDA_CHECK(cudaStreamWaitEvent(stream, g.direct_ev[bs][0][rank], 0));
+    }
+    CUDA_CHECK(cudaEventRecord(g.direct_done_ev[bs][rank], stream));
+    g.direct_slot_used[bs][rank] = true;
 }
 
 void gpu_barrier(PcieCommGroup& g, int rank, cudaStream_t stream) {

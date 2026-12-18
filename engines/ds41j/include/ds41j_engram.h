@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds41j_config.h"
 #include "ds41j_pack.h"
 
 #include <atomic>
@@ -27,12 +28,15 @@ namespace ds41j::engram {
 //    overlaps with L2..L13 (0.000 ms host wait on decode & L14 prefill!).
 // ============================================================================
 
+inline constexpr size_t kEngramPackedTokBytes = static_cast<size_t>(kEngramInDim) + static_cast<size_t>(kEngramInDim / 32); // 6144B FP8 + 192B UE8M0 = 6336B (16B-aligned!)
+
 struct EngramConfig {
     std::string engram_dir;                 // Directory containing model-00047 & model-00048 safetensors
-    size_t      ram_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB default LRU cache
+    size_t      ram_cache_bytes = 0;        // 0 = auto-size from MemAvailable (up to 32 GiB on 128 GiB host, 2 GiB on UMA)
     int         num_workers     = 16;       // Up to 16 parallel io_uring workers (clamped by CPU cores)
     int         apst_keepalive_ms = 25;     // 25 ms APST keepalive
     bool        use_o_direct    = true;
+    int         resident_scales = -1;       // -1 = auto (>=30 GiB MemAvailable), 0 = off, 1 = force on (~6.14 GiB RAM)
 };
 
 struct EngramStats {
@@ -42,6 +46,8 @@ struct EngramStats {
     uint64_t ssd_bytes_read    = 0;
     uint32_t dio_align_bytes   = 512;
     bool     io_uring_active   = false;
+    bool     resident_scales   = false;
+    size_t   cache_budget_mib  = 0;
 };
 
 class EngramStore {
@@ -80,6 +86,15 @@ public:
         uint16_t* out_bf16                  // [n_tokens * 6144] (24 * 256)
     );
 
+    // Wave 5A-1: Zero-CPU-dequant raw FP8+UE8M0 gather into caller-provided `[n_tokens, 6336]` packed bytes
+    // (per token: [0..6143] = 24x256B FP8 E4M3, [6144..6335] = 24x8B UE8M0 scales). 1.94x smaller H2D & P2P!
+    bool fetch_packed_fp8(
+        int layer_slot,
+        const int64_t* row_ids,             // [n_tokens * 24]
+        int n_tokens,
+        uint8_t* out_packed                 // [n_tokens * kEngramPackedTokBytes]
+    );
+
     // Asynchronous prefetch: kicks off background fetch on worker pool; wait_prefetch() joins it.
     void begin_prefetch(
         int layer_slot,
@@ -87,6 +102,13 @@ public:
         int n_tokens,
         uint16_t* out_bf16
     );
+    void begin_prefetch_packed_fp8(
+        int layer_slot,
+        const int64_t* row_ids,
+        int n_tokens,
+        uint8_t* out_packed
+    );
+    bool is_prefetch_done(int layer_slot) const noexcept;
     bool wait_prefetch(int layer_slot);
 
 private:

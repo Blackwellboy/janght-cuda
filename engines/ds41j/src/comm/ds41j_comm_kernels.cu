@@ -196,14 +196,14 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
     stats_.allgather_bytes += nbytes;
 }
 
-void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream) {
+void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream, bool force_dma) {
     if (nbytes_per_rank == 0) return;
     if (world_size_ <= 1) {
         if (d_in != d_out_all) CUDA_CHECK(cudaMemcpyAsync(d_out_all, d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
         return;
     }
     if (is_pcie_p2p()) {
-        pcie_detail::allgather_bytes_gpu(*pcie_group_, rank_, d_in, d_out_all, nbytes_per_rank, stream);
+        pcie_detail::allgather_bytes_gpu(*pcie_group_, rank_, d_in, d_out_all, nbytes_per_rank, stream, force_dma);
         stats_.allgather_calls++;
         stats_.allgather_bytes += nbytes_per_rank;
         return;
@@ -248,6 +248,39 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
             CUDA_CHECK(cudaMemcpyAsync(d_buf + off, h_recv_[slot], nbytes, cudaMemcpyHostToDevice, stream));
         }
     }
+}
+
+void DirectComm::reduce_scatter_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream) {
+    if (elems_per_rank == 0) return;
+    if (world_size_ <= 1) {
+        if (d_in != d_out_shard) {
+            CUDA_CHECK(cudaMemcpyAsync(d_out_shard, d_in, elems_per_rank * sizeof(__nv_bfloat16),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+    if (is_pcie_p2p()) {
+        pcie_detail::reduce_scatter_bf16(*pcie_group_, rank_, d_in, d_out_shard, elems_per_rank, stream);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += elems_per_rank * sizeof(__nv_bfloat16);
+        return;
+    }
+    die("DirectComm::reduce_scatter_bf16 is PCIe P2P only");
+}
+
+void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream) {
+    if (nbytes_per_rank == 0) return;
+    if (world_size_ <= 1) {
+        if (d_src_all_r0 != d_dst_local) {
+            CUDA_CHECK(cudaMemcpyAsync(d_dst_local, d_src_all_r0, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+    if (is_pcie_p2p()) {
+        pcie_detail::scatter_bytes_from_r0(*pcie_group_, rank_, d_src_all_r0, d_dst_local, nbytes_per_rank, stream);
+        return;
+    }
+    die("DirectComm::scatter_bytes_from_r0 is PCIe P2P only");
 }
 
 void DirectComm::gpu_barrier(cudaStream_t stream) {

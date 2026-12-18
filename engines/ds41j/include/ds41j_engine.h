@@ -180,7 +180,8 @@ private:
         const int32_t* next_tokens = nullptr,
         const int32_t* next_prev3 = nullptr,
         int next_start_pos = 0,
-        int next_M = 0
+        int next_M = 0,
+        int prompt_total_len = 0
     );
 
     // 11-segment CUDA-Graph-accelerated 40-layer forward pass for decode, speculative verify,
@@ -244,9 +245,19 @@ private:
 
     cudaStream_t stream_ = nullptr;
     cudaStream_t stream_aux_ = nullptr;
+    cudaStream_t stream_comm_ = nullptr;
     cudaEvent_t  ev_mhc_go_   = nullptr;
     cudaEvent_t  ev_mhc_done_ = nullptr;
     cudaEvent_t  ev_shr_done_ = nullptr;
+    // Wave 5A-4 Phase 2: 2-Half Copy-Engine overlap events (zero timing overhead)
+    cudaEvent_t  ev_qkv_[2]      = {nullptr, nullptr};
+    cudaEvent_t  ev_ag_att_[2]   = {nullptr, nullptr};
+    cudaEvent_t  ev_att_[2]      = {nullptr, nullptr};
+    cudaEvent_t  ev_att_rs_[2]   = {nullptr, nullptr};
+    cudaEvent_t  ev_ffn_prep_[2] = {nullptr, nullptr};
+    cudaEvent_t  ev_ffn_ag_[2]   = {nullptr, nullptr};
+    cudaEvent_t  ev_moe_comb_[2] = {nullptr, nullptr};
+    cudaEvent_t  ev_ffn_rs_[2]   = {nullptr, nullptr};
     LoadedRankWeights weights_;
     comm::DirectComm comm_;
     engram::EngramStore engram_;
@@ -296,9 +307,9 @@ private:
     float*         d_logits_     = nullptr; // [max_logits_rows, V_local]
     int            max_logits_rows_ = 64;
 
-    // Pinned host staging for Engram async prefetch & sampling
-    uint16_t* h_engram_l1_  = nullptr;      // [max_M, 6144]
-    uint16_t* h_engram_l14_ = nullptr;      // [max_M, 6144]
+    // Pinned host staging for Engram async prefetch (Wave 5A-1: raw packed FP8+UE8M0, 6336 B/tok!) & sampling
+    uint8_t* h_engram_l1_  = nullptr;       // [max_M * kEngramPackedTokBytes]
+    uint8_t* h_engram_l14_ = nullptr;       // [max_M * kEngramPackedTokBytes]
     cudaEvent_t ev_engram_h2d_[2] = {nullptr, nullptr};
     bool engram_h2d_pending_[2]   = {false, false};
     std::vector<int64_t> h_rows_l1_;

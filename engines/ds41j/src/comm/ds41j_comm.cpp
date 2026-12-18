@@ -161,7 +161,8 @@ bool PcieCommGroup::init(int ws, const int* dev_ids, std::string* err) {
             }
         }
 
-        for (int sl = 0; sl < kCommSlots; ++sl) {
+        bulk_slots = (ws >= 4) ? kMaxBulkSlots : 4;
+        for (int sl = 0; sl < bulk_slots; ++sl) {
             bulk_user_ptrs[sl][r] = nullptr;
             bulk_slot_used[sl][r] = false;
             if (cudaEventCreateWithFlags(&bulk_done_ev[sl][r], cudaEventDisableTiming) != cudaSuccess) {
@@ -187,7 +188,26 @@ bool PcieCommGroup::init(int ws, const int* dev_ids, std::string* err) {
                 }
             }
         }
+        for (int sl = 0; sl < kBulkDirectSlots; ++sl) {
+            direct_user_ptrs[sl][r] = nullptr;
+            direct_slot_used[sl][r] = false;
+            if (cudaEventCreateWithFlags(&direct_done_ev[sl][r], cudaEventDisableTiming) != cudaSuccess) {
+                if (err) *err = "cudaEventCreateWithFlags(direct_done_ev) failed";
+                cudaSetDevice(prev_dev);
+                destroy();
+                return false;
+            }
+            for (int p = 0; p < ws; ++p) {
+                if (cudaEventCreateWithFlags(&direct_ev[sl][r][p], cudaEventDisableTiming) != cudaSuccess) {
+                    if (err) *err = "cudaEventCreateWithFlags(direct_ev) failed";
+                    cudaSetDevice(prev_dev);
+                    destroy();
+                    return false;
+                }
+            }
+        }
         bulk_slot_seq[r] = 0;
+        direct_slot_seq[r] = 0;
         kv_comp_ptrs[r] = nullptr;
         kv_idx_ptrs[r]  = nullptr;
         worker_gen[r]   = 0;
@@ -240,7 +260,7 @@ void PcieCommGroup::destroy() {
         if (d_mhc_rsqrt_x[r]) { cudaFree(d_mhc_rsqrt_x[r]); d_mhc_rsqrt_x[r] = nullptr; }
         if (d_mhc_arr[r])     { cudaFree(d_mhc_arr[r]);     d_mhc_arr[r] = nullptr; }
         if (d_mhc_done[r])    { cudaFree(d_mhc_done[r]);    d_mhc_done[r] = nullptr; }
-        for (int sl = 0; sl < kCommSlots; ++sl) {
+        for (int sl = 0; sl < kMaxBulkSlots; ++sl) {
             if (bulk_done_ev[sl][r]) { cudaEventDestroy(bulk_done_ev[sl][r]); bulk_done_ev[sl][r] = nullptr; }
             bulk_slot_used[sl][r] = false;
             bulk_user_ptrs[sl][r] = nullptr;
@@ -250,7 +270,16 @@ void PcieCommGroup::destroy() {
                 if (bulk_ev2[sl][r][p])    { cudaEventDestroy(bulk_ev2[sl][r][p]); bulk_ev2[sl][r][p] = nullptr; }
             }
         }
+        for (int sl = 0; sl < kBulkDirectSlots; ++sl) {
+            if (direct_done_ev[sl][r]) { cudaEventDestroy(direct_done_ev[sl][r]); direct_done_ev[sl][r] = nullptr; }
+            direct_slot_used[sl][r] = false;
+            direct_user_ptrs[sl][r] = nullptr;
+            for (int p = 0; p < kMaxWorld; ++p) {
+                if (direct_ev[sl][r][p]) { cudaEventDestroy(direct_ev[sl][r][p]); direct_ev[sl][r][p] = nullptr; }
+            }
+        }
         bulk_slot_seq[r] = 0;
+        direct_slot_seq[r] = 0;
         kv_comp_ptrs[r] = nullptr;
         kv_idx_ptrs[r]  = nullptr;
         dspark_me_ptrs[r] = nullptr;

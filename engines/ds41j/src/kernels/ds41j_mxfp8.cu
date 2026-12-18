@@ -1549,6 +1549,119 @@ void mxfp8_linear(
     }
 }
 
+__device__ __forceinline__ float engram_e4m3_f32(uint8_t b) {
+    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
+    __nv_fp8_e4m3 q;
+    *reinterpret_cast<uint8_t*>(&q) = b;
+    return static_cast<float>(q);
+}
+
+__device__ __forceinline__ float engram_ue8m0_f32(uint8_t b) {
+    if (b == 255u) return 0.0f;
+    if (b == 0u) return __uint_as_float(0x00400000u);
+    return __uint_as_float(static_cast<uint32_t>(b) << 23);
+}
+
+// Wave 5A-1: Exact 0-ULP GPU unpack of packed Engram [M, 6336] (6144B FP8 + 192B UE8M0)
+// directly into MXFP8 activation (linear for M<=16/exact, 128x4 swizzled for cuBLASLt prefill!)
+template <bool SWIZZLED>
+__global__ void __launch_bounds__(256, 4) k_engram_packed_to_mxfp8(
+    const uint8_t* __restrict__ x_packed,  // [M, 6336]
+    uint8_t* __restrict__ out_fp8,         // [M, 6144]
+    uint8_t* __restrict__ out_sc,          // [M, 192] linear or 128x4 swizzled
+    int M, int M_pad, int K_blk, int K_blk_pad
+) {
+    constexpr int K = kEngramInDim;        // 6144
+    constexpr int STRIDE = kEngramInDim + (kEngramInDim >> 5); // 6336
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tot_blocks = SWIZZLED ? (M_pad * K_blk_pad) : (M * K_blk);
+    if (warp_id >= tot_blocks) return;
+
+    const int stride_kb = SWIZZLED ? K_blk_pad : K_blk;
+    const int r  = warp_id / stride_kb;
+    const int kb = warp_id - r * stride_kb;
+    if constexpr (SWIZZLED) {
+        if (r >= M || kb >= K_blk) {
+            if (lane == 0) out_sc[swz128x4_offset(r, kb, K_blk_pad)] = 127u;
+            return;
+        }
+    }
+
+    const uint8_t* tok_p = x_packed + static_cast<size_t>(r) * STRIDE;
+    const uint8_t w_u8 = tok_p[static_cast<size_t>(kb) * 32 + lane];
+    const uint8_t s_u8 = tok_p[K + kb];
+    const __nv_bfloat16 bf = __float2bfloat16_rn(engram_e4m3_f32(w_u8) * engram_ue8m0_f32(s_u8));
+    const float v = __bfloat162float(bf);
+
+    float amax = fabsf(v);
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
+    const uint8_t sc_u8 = ceil_pow2_ue8m0(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+    const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
+    __nv_fp8_e4m3 q8(fminf(fmaxf(v * inv_sc, -448.0f), 448.0f));
+    out_fp8[static_cast<size_t>(r) * K + static_cast<size_t>(kb) * 32 + lane] = *reinterpret_cast<const uint8_t*>(&q8);
+    if (lane == 0) {
+        if constexpr (SWIZZLED) out_sc[swz128x4_offset(r, kb, K_blk_pad)] = sc_u8;
+        else                    out_sc[static_cast<size_t>(r) * K_blk + kb] = sc_u8;
+    }
+}
+
+void mxfp8_engram_linear(
+    MxFp8Workspace& ws,
+    const uint8_t* x_packed_fp8,
+    const MxFp8Linear& w,
+    __nv_bfloat16* y,
+    int M,
+    cudaStream_t s
+) {
+    if (M <= 0 || !w.valid() || !x_packed_fp8) return;
+    constexpr int K = kEngramInDim;
+    constexpr int K_blk = K >> 5; // 192 (already divisible by 4!)
+    constexpr size_t STRIDE = static_cast<size_t>(K) + static_cast<size_t>(K_blk);
+
+    if (M <= 16 || (exact_batch_mode() && M <= ws.max_lin_M)) {
+        const int tot_warps = M * K_blk;
+        k_engram_packed_to_mxfp8<false><<<(tot_warps + 7) / 8, 256, 0, s>>>(
+            x_packed_fp8, ws.d_x_fp8, ws.d_x_sc_lin, M, M, K_blk, K_blk);
+        launch_mxfp8_mma_quantized(ws, w, y, M, s);
+        return;
+    }
+    if (exact_batch_mode()) {
+        for (int off = 0; off < M; off += ws.max_lin_M) {
+            const int cur = std::min(ws.max_lin_M, M - off);
+            const int tot_warps = cur * K_blk;
+            k_engram_packed_to_mxfp8<false><<<(tot_warps + 7) / 8, 256, 0, s>>>(
+                x_packed_fp8 + static_cast<size_t>(off) * STRIDE,
+                ws.d_x_fp8, ws.d_x_sc_lin, cur, cur, K_blk, K_blk);
+            launch_mxfp8_mma_quantized(ws, w, y + static_cast<size_t>(off) * w.N, cur, s);
+        }
+        return;
+    }
+
+    if (w.scales_swz != nullptr && static_cast<size_t>(M) <= ws.max_M && static_cast<size_t>(K) <= ws.max_K) {
+        const int m_pad = (M + 127) & ~127;
+        const int kb_pad = (K_blk + 3) & ~3;
+        const int tot_warps = m_pad * kb_pad;
+        k_engram_packed_to_mxfp8<true><<<(tot_warps + 7) / 8, 256, 0, s>>>(
+            x_packed_fp8, ws.d_x_fp8, ws.d_x_sc_swz, M, m_pad, K_blk, kb_pad);
+        if (run_cublaslt_mxfp8(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
+                               ws.d_x_fp8, ws.d_x_sc_swz, w.weight, w.scales_swz,
+                               y, M, w.N, K, K, w.N, s)) {
+            return;
+        }
+    }
+
+    for (int off = 0; off < M; off += 16) {
+        const int cur = std::min(16, M - off);
+        const int tot_warps = cur * K_blk;
+        k_engram_packed_to_mxfp8<false><<<(tot_warps + 7) / 8, 256, 0, s>>>(
+            x_packed_fp8 + static_cast<size_t>(off) * STRIDE,
+            ws.d_x_fp8, ws.d_x_sc_lin, cur, cur, K_blk, K_blk);
+        launch_mxfp8_mma_quantized(ws, w, y + static_cast<size_t>(off) * w.N, cur, s);
+    }
+}
+
 void mxfp8_dual_linear(
     MxFp8Workspace& ws,
     const __nv_bfloat16* x,
@@ -1775,18 +1888,31 @@ void mxfp8_grouped_woa(
     const int kb_pad = (k_blk + 3) & ~3;
     const int q_grid = (m_pad * kb_pad + 7) / 8;
 
+    // Fast path: k_csa2_sparse_flash_attn fused epilogue already wrote G x [M, 4096] FP8
+    // + G x [m_pad, 128] 128x4 swizzled UE8M0 scales directly into `attn_out`!
+    const uint8_t* pre_fp8_base = reinterpret_cast<const uint8_t*>(attn_out);
+    const uint8_t* pre_sc_base  = pre_fp8_base + static_cast<size_t>(G) * M * 4096ULL;
+
     for (int g = 0; g < G; ++g) {
         const uint8_t* wg_fp8 = wo_a.weight + g * w_g_bytes;
         const uint8_t* wg_swz = wo_a.scales_swz ? (wo_a.scales_swz + g * sc_g_bytes) : nullptr;
         __nv_bfloat16* dst_g = o_mid + g * 1024;
         bool ok = false;
         if (wg_swz && static_cast<size_t>(M) <= ws.max_M && 4096ULL <= ws.max_K) {
-            k_quant_bf16_strided_to_mxfp8_128x4<<<q_grid, 256, 0, s>>>(
-                attn_out, G * 4096, g * 4096, ws.d_x_fp8, ws.d_x_sc_swz,
-                M, 4096, m_pad, k_blk, kb_pad);
-            ok = run_cublaslt_mxfp8(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
-                                    ws.d_x_fp8, ws.d_x_sc_swz, wg_fp8, wg_swz,
-                                    dst_g, M, 1024, 4096, 4096, G * 1024, s);
+            if (x_already_quantized) {
+                const uint8_t* xg_fp8 = pre_fp8_base + static_cast<size_t>(g) * M * 4096ULL;
+                const uint8_t* xg_swz = pre_sc_base  + static_cast<size_t>(g) * m_pad * kb_pad;
+                ok = run_cublaslt_mxfp8(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
+                                        xg_fp8, xg_swz, wg_fp8, wg_swz,
+                                        dst_g, M, 1024, 4096, 4096, G * 1024, s);
+            } else {
+                k_quant_bf16_strided_to_mxfp8_128x4<<<q_grid, 256, 0, s>>>(
+                    attn_out, G * 4096, g * 4096, ws.d_x_fp8, ws.d_x_sc_swz,
+                    M, 4096, m_pad, k_blk, kb_pad);
+                ok = run_cublaslt_mxfp8(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
+                                        ws.d_x_fp8, ws.d_x_sc_swz, wg_fp8, wg_swz,
+                                        dst_g, M, 1024, 4096, 4096, G * 1024, s);
+            }
         }
         if (!ok) {
             // Fast 16-row batched MMA fallback (16x faster than row-by-row!)

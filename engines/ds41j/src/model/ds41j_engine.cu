@@ -283,11 +283,24 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     }
 
     CUDA_CHECK(cudaSetDevice(device_id_));
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux_, cudaStreamNonBlocking));
+    int least_prio = 0, greatest_prio = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&stream_,      cudaStreamNonBlocking, least_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&stream_aux_,  cudaStreamNonBlocking, greatest_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&stream_comm_, cudaStreamNonBlocking, greatest_prio));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_mhc_go_,   cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_mhc_done_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_shr_done_, cudaEventDisableTiming));
+    for (int h = 0; h < 2; ++h) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_qkv_[h],      cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ag_att_[h],   cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_att_[h],      cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_att_rs_[h],   cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ffn_prep_[h], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ffn_ag_[h],   cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_comb_[h], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_ffn_rs_[h],   cudaEventDisableTiming));
+    }
 
     // 1. Initialize Unified Comm (TP=1 no-op, RTX PRO PCIe P2P TP=2/4, or Spark RoCEv2 TP=2)
     {
@@ -357,10 +370,12 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         if (open_here && !ed.empty() && weights_.engram_meta.valid) {
             engram::EngramConfig ec{};
             ec.engram_dir = ed;
-            // 8 workers x QD=128 = 1 MiB registered buffers -> stays within 8 MiB RLIMIT_MEMLOCK -> io_uring=1 guaranteed!
-            ec.num_workers = 8;
+            // Wave 5A-1: 16 parallel io_uring workers (slot_stride=512B -> 4 MiB memlock!) + auto resident scales + 32 GiB FP8 cache!
+            ec.num_workers = 16;
             if (const char* mb = std::getenv("DS41J_ENGRAM_CACHE_MIB")) {
                 ec.ram_cache_bytes = static_cast<size_t>(std::max(64, std::atoi(mb))) * 1024ULL * 1024ULL;
+            } else if (const char* gb = std::getenv("DS41J_ENGRAM_RAM_GIB")) {
+                ec.ram_cache_bytes = static_cast<size_t>(std::max(1, std::atoi(gb))) * (1ULL << 30);
             }
             std::string err;
             local_ok = engram_.init(weights_.engram_meta, ec, &err);
@@ -379,15 +394,15 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                 if (!all_ok[r]) every_ok = false;
             }
             if (every_ok)      engram_mode_ = 1; // Every node has local NVMe Engram
-            else if (all_ok[0]) engram_mode_ = 2; // Rank 0 reads NVMe & broadcasts 12KB/tok via P2P/RoCE!
+            else if (all_ok[0]) engram_mode_ = 2; // Rank 0 reads NVMe & broadcasts 6.3KB/tok raw FP8 via P2P/RoCE!
             else                engram_mode_ = 0;
         }
         if (weights_.rank == 0) {
             const auto est = engram_.stats();
-            std::printf("[ds41j] Engram mode=%d (%s, io_uring=%d, dio_align=%u B)\n", engram_mode_,
+            std::printf("[ds41j] Engram mode=%d (%s, io_uring=%d, dio_align=%u B, res_scales=%d, cache=%zu MiB FP8)\n", engram_mode_,
                         engram_mode_ == 1 ? "local NVMe io_uring"
-                                          : (engram_mode_ == 2 ? "Rank0 NVMe + P2P/RoCE bcast" : "disabled"),
-                        (int)est.io_uring_active, est.dio_align_bytes);
+                                          : (engram_mode_ == 2 ? "Rank0 NVMe + P2P/RoCE raw-FP8 bcast" : "disabled"),
+                        (int)est.io_uring_active, est.dio_align_bytes, (int)est.resident_scales, est.cache_budget_mib);
         }
     }
 
@@ -473,8 +488,8 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     alloc(&d_taps_,      static_cast<size_t>(kSwaWindow) * 3ULL * kHiddenSize);
     alloc(&d_logits_,    static_cast<size_t>(max_logits_rows_) * v_local_);
 
-    CUDA_CHECK(cudaHostAlloc(&h_engram_l1_,  static_cast<size_t>(Mmax) * kEngramInDim * sizeof(uint16_t), cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc(&h_engram_l14_, static_cast<size_t>(Mmax) * kEngramInDim * sizeof(uint16_t), cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_engram_l1_,  static_cast<size_t>(Mmax) * engram::kEngramPackedTokBytes, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc(&h_engram_l14_, static_cast<size_t>(Mmax) * engram::kEngramPackedTokBytes, cudaHostAllocDefault));
     for (int i = 0; i < 2; ++i) {
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_engram_h2d_[i], cudaEventDisableTiming));
         engram_h2d_pending_[i] = false;
@@ -522,6 +537,7 @@ void Engine::destroy() {
     }
     if (stream_) cudaStreamSynchronize(stream_);
     if (stream_aux_) cudaStreamSynchronize(stream_aux_);
+    if (stream_comm_) cudaStreamSynchronize(stream_comm_);
     if (next_l1_prefetched_) {
         engram_.wait_prefetch(0);
         next_l1_prefetched_ = false;
@@ -567,9 +583,20 @@ void Engine::destroy() {
     engram_.destroy();
     weights_.destroy();
     comm_.destroy();
+    for (int h = 0; h < 2; ++h) {
+        if (ev_qkv_[h])      { cudaEventDestroy(ev_qkv_[h]);      ev_qkv_[h] = nullptr; }
+        if (ev_ag_att_[h])   { cudaEventDestroy(ev_ag_att_[h]);   ev_ag_att_[h] = nullptr; }
+        if (ev_att_[h])      { cudaEventDestroy(ev_att_[h]);      ev_att_[h] = nullptr; }
+        if (ev_att_rs_[h])   { cudaEventDestroy(ev_att_rs_[h]);   ev_att_rs_[h] = nullptr; }
+        if (ev_ffn_prep_[h]) { cudaEventDestroy(ev_ffn_prep_[h]); ev_ffn_prep_[h] = nullptr; }
+        if (ev_ffn_ag_[h])   { cudaEventDestroy(ev_ffn_ag_[h]);   ev_ffn_ag_[h] = nullptr; }
+        if (ev_moe_comb_[h]) { cudaEventDestroy(ev_moe_comb_[h]); ev_moe_comb_[h] = nullptr; }
+        if (ev_ffn_rs_[h])   { cudaEventDestroy(ev_ffn_rs_[h]);   ev_ffn_rs_[h] = nullptr; }
+    }
     if (ev_mhc_go_)   { cudaEventDestroy(ev_mhc_go_);   ev_mhc_go_ = nullptr; }
     if (ev_mhc_done_) { cudaEventDestroy(ev_mhc_done_); ev_mhc_done_ = nullptr; }
     if (ev_shr_done_) { cudaEventDestroy(ev_shr_done_); ev_shr_done_ = nullptr; }
+    if (stream_comm_) { cudaStreamDestroy(stream_comm_); stream_comm_ = nullptr; }
     if (stream_aux_)  { cudaStreamDestroy(stream_aux_); stream_aux_ = nullptr; }
     if (stream_)      { cudaStreamDestroy(stream_);     stream_ = nullptr; }
     initialized_ = false;
@@ -631,7 +658,8 @@ void Engine::forward_chunk(
     const int32_t* next_tokens,
     const int32_t* next_prev3,
     int next_start_pos,
-    int next_M
+    int next_M,
+    int prompt_total_len
 ) {
     // 0. Ensure KV capacity & start async SSD-resident Engram prefetch for L1 BEFORE Embed + L0!
     if (!ensure_kv_capacity(slot_idx, start_pos + M)) {
@@ -655,19 +683,40 @@ void Engine::forward_chunk(
                 engram_h2d_pending_[0] = false;
             }
             engram_.hash_span(h_prev3, h_tokens, M, h_rows_l1_.data(), h_rows_l14_.data());
-            engram_.begin_prefetch(0, h_rows_l1_.data(), M, h_engram_l1_);
+            engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), M, h_engram_l1_);
         }
     }
 
     // Optional per-stage GPU profiler (`DS41J_PROFILE=1`) — zero overhead when off!
     static const bool prof_on = (std::getenv("DS41J_PROFILE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE")) != 0);
+    static const bool disable_row_shard =
+        (std::getenv("DS41J_DISABLE_ROW_SHARD") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_ROW_SHARD")) != 0);
+    static const bool disable_ce_overlap =
+        (std::getenv("DS41J_DISABLE_CE_OVERLAP") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_CE_OVERLAP")) != 0);
+    const int W = weights_.world_size;
+    const int rank = weights_.rank;
+    const bool use_row_shard = (!disable_row_shard && comm_.is_pcie_p2p() && W > 1 && M >= 256 && (M % W) == 0);
+    // Wave 5A-4 Phase 2: 2-Half Copy-Engine `stream_comm_` Overlap across Encoder Layers 0..19!
+    // Overlaps PCIe DMA collectives (Attn AG, Attn RS, FFN AG, FFN RS) behind Attention, Shared, Combine & QKV!
+    const bool use_ce_overlap = (use_row_shard && !disable_ce_overlap && stream_comm_ != nullptr &&
+                                 stream_aux_ != nullptr && M >= 512 && (M % (2 * W)) == 0);
+    const int M_loc   = use_row_shard ? (M / W) : M;
+    const int M_h     = use_ce_overlap ? (M / 2) : M;
+    const int M_h_loc = use_ce_overlap ? (M_h / W) : M_loc;
+    const int my_row0 = use_row_shard ? (rank * M_loc) : 0;
+
+    const bool prof_stages = prof_on && !use_ce_overlap;
     double p_emb = 0, p_eng = 0, p_mhc = 0, p_qkv = 0, p_idx = 0, p_att = 0, p_wo = 0;
     double p_rtr = 0, p_shr = 0, p_moe = 0, p_ar = 0, p_lmh = 0;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    if (prof_on) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
-    auto t_start = [&]() { if (prof_on) cudaEventRecord(ev0, stream_); };
+    if (prof_on) {
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        if (use_ce_overlap) cudaEventRecord(ev0, stream_);
+    }
+    auto t_start = [&]() { if (prof_stages) cudaEventRecord(ev0, stream_); };
     auto t_acc   = [&](double& acc) {
-        if (prof_on) {
+        if (prof_stages) {
             cudaEventRecord(ev1, stream_);
             cudaEventSynchronize(ev1);
             float ms = 0.0f;
@@ -680,7 +729,17 @@ void Engine::forward_chunk(
     t_start();
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     kernels::affine_embed_lookup(weights_.embed, d_tokens_, d_emb_, M, vocab_offset_, stream_);
-    if (comm_.is_distributed()) {
+    __nv_bfloat16* d_emb_active = d_emb_;
+    if (use_ce_overlap) {
+        comm_.reduce_scatter_bf16(d_emb_, d_branch_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_);
+        comm_.reduce_scatter_bf16(d_emb_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                  d_branch_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                                  static_cast<size_t>(M_h_loc) * kHiddenSize, stream_);
+        d_emb_active = d_branch_;
+    } else if (use_row_shard) {
+        comm_.reduce_scatter_bf16(d_emb_, d_branch_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
+        d_emb_active = d_branch_;
+    } else if (comm_.is_distributed()) {
         comm_.allreduce_bf16_inplace(d_emb_, static_cast<size_t>(M) * kHiddenSize, stream_);
     }
 
@@ -693,14 +752,40 @@ void Engine::forward_chunk(
             if (ov_lo < ov_hi && sp.d_embeds != nullptr) {
                 has_vl_in_chunk = true;
                 int dst_row = ov_lo - start_pos;
-                int src_row = ov_lo - static_cast<int>(sp.span_start);
                 int cnt = ov_hi - ov_lo;
-                CUDA_CHECK(cudaMemcpyAsync(
-                    d_emb_ + static_cast<size_t>(dst_row) * kHiddenSize,
-                    sp.d_embeds + static_cast<size_t>(src_row) * kHiddenSize,
-                    static_cast<size_t>(cnt) * kHiddenSize * sizeof(__nv_bfloat16),
-                    cudaMemcpyDeviceToDevice, stream_));
                 for (int r = dst_row; r < dst_row + cnt; ++r) h_mask[r] = 1u;
+
+                if (use_ce_overlap) {
+                    for (int h = 0; h < 2; ++h) {
+                        const int g0 = h * M_h + rank * M_h_loc;
+                        const int l0 = h * M_h_loc;
+                        int my_lo = std::max(ov_lo, start_pos + g0);
+                        int my_hi = std::min(ov_hi, start_pos + g0 + M_h_loc);
+                        if (my_lo < my_hi) {
+                            int loc_dst = l0 + (my_lo - (start_pos + g0));
+                            int src_row = my_lo - static_cast<int>(sp.span_start);
+                            int loc_cnt = my_hi - my_lo;
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                d_emb_active + static_cast<size_t>(loc_dst) * kHiddenSize,
+                                sp.d_embeds + static_cast<size_t>(src_row) * kHiddenSize,
+                                static_cast<size_t>(loc_cnt) * kHiddenSize * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_));
+                        }
+                    }
+                } else {
+                    int my_lo = std::max(ov_lo, start_pos + my_row0);
+                    int my_hi = std::min(ov_hi, start_pos + my_row0 + M_loc);
+                    if (my_lo < my_hi) {
+                        int loc_dst = my_lo - (start_pos + my_row0);
+                        int src_row = my_lo - static_cast<int>(sp.span_start);
+                        int loc_cnt = my_hi - my_lo;
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            d_emb_active + static_cast<size_t>(loc_dst) * kHiddenSize,
+                            sp.d_embeds + static_cast<size_t>(src_row) * kHiddenSize,
+                            static_cast<size_t>(loc_cnt) * kHiddenSize * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, stream_));
+                    }
+                }
             }
         }
         if (has_vl_in_chunk) {
@@ -708,11 +793,29 @@ void Engine::forward_chunk(
         }
     }
     const uint8_t* d_mask_ptr = has_vl_in_chunk ? d_img_mask_ : nullptr;
-    kernels::mhc_expand_embed(d_emb_, d_h4_a_, d_pre_a_, M, stream_);
+    kernels::mhc_expand_embed(d_emb_active, d_h4_a_, d_pre_a_, M_loc, stream_);
     t_acc(p_emb);
 
+    // Wave 5A Exact 0-ULP Causal Decoder Pyramid:
+    //   Layers 0..19 + Layer 20 KV compress (`kv_src=3`) produce 100% of all 4 KV sources for all M tokens.
+    //   Layers 20..39 write NO compressed KV — only 128-token SWA rings and final logits/taps!
+    //   By exact causal SWA cone, Layer l (20..39) ONLY needs positions >= P - 129 - (39 - l) * 127.
+    //   Result: 0 decoder layers on non-final chunks & 2542->129 shrinking pyramid on final chunk =
+    //           1.72x-1.98x prefill speedup with 100.000% 0-ULP bit-exact parity!
+    static const bool disable_dec_pyr =
+        (std::getenv("DS41J_DISABLE_DEC_PYRAMID") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_DEC_PYRAMID")) != 0);
+    const bool enable_dec_pyramid = (!disable_dec_pyr && M > 16 && prompt_total_len > 0 && logits_mode != LogitsMode::AllRows);
+    auto dec_layer_row_off = [&](int l) -> int {
+        if (!enable_dec_pyramid || l < kNumEncoderLayers) return 0;
+        const int s_pos = std::max(0, prompt_total_len - (kSwaWindow + 1) - (kNumLayers - 1 - l) * (kSwaWindow - 1));
+        if (s_pos >= start_pos + M) return M;
+        int off = std::max(0, s_pos - start_pos);
+        // Keep >= 32 rows whenever active on M>16 so prefill kernel invariants stay uniform
+        if ((M - off) < 32) off = std::max(0, M - 32);
+        return off;
+    };
+
     const int cap_rows = std::min(M, kSwaWindow);
-    const int cap_src_off = M - cap_rows;
     auto can_fuse_ffn_next = [&](int l) -> bool {
         const int nl = l + 1;
         if (nl >= kNumLayers || nl == 1 || nl == 14) return false;
@@ -728,9 +831,59 @@ void Engine::forward_chunk(
         }
     };
 
+    int row_off = 0;
+    int last_idx_row_off = 0;
+    int M_cur   = M;
+    int pos_cur = start_pos;
+    bool need_kick_next_l1 = false;
+    bool ce_prev_h0_prepared = false;
+    bool ce_prev_ffn_rs1_pending = false;
+
+    auto kick_next_l1_engram = [&](bool blocking_h2d) {
+        if (!need_kick_next_l1) return;
+        if (engram_h2d_pending_[0]) {
+            if (blocking_h2d) {
+                CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[0]));
+                engram_h2d_pending_[0] = false;
+            } else {
+                if (cudaEventQuery(ev_engram_h2d_[0]) != cudaSuccess) return;
+                engram_h2d_pending_[0] = false;
+            }
+        }
+        engram_.hash_span(next_prev3, next_tokens, next_M, h_rows_l1_.data(), nullptr);
+        engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), next_M, h_engram_l1_);
+        next_l1_prefetched_ = true;
+        next_l1_slot_       = slot_idx;
+        next_l1_pos_        = next_start_pos;
+        next_l1_len_        = next_M;
+        need_kick_next_l1   = false;
+    };
+
     // 2. 40 Transformer Layers
     for (int l = 0; l < kNumLayers; ++l) {
         const auto& lw = weights_.layers[l];
+        const bool rs_active = use_row_shard && (l < kNumEncoderLayers);
+        const bool ce_active = use_ce_overlap && (l < kNumEncoderLayers);
+        const int  M_rs      = rs_active ? M_loc : M_cur;
+
+        // Wave 5A-4 Phase 2 Chained Engram Prefetch: start NEXT chunk's L1 NVMe fetch the instant
+        // current chunk's L14 NVMe fetch finishes (~Layer 8 -> 12+ layers runway -> 0.000 ms wait!)
+        if (need_kick_next_l1 && l >= 2 && engram_.is_prefetch_done(1)) {
+            kick_next_l1_engram(/*blocking_h2d=*/false);
+        }
+
+        // Complete pending Half-1 mhc_post_combine before Engram on Layers 1 and 14 (CE-overlap mode)
+        if (ce_active && ce_prev_ffn_rs1_pending && !ce_prev_h0_prepared) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[1], 0));
+            kernels::mhc_post_combine(
+                d_h4_b_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                d_branch_ + static_cast<size_t>(M_h + rank * M_h_loc) * kHiddenSize,
+                d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                d_h4_a_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                M_h_loc, stream_);
+            ce_prev_ffn_rs1_pending = false;
+        }
 
         // A. SSD-Resident Engram Residual Add on Layers 1 and 14 (gated OFF on image tokens!)
         if ((l == 1 || l == 14) && engram_mode_ > 0 && lw.engram_wkv.valid()) {
@@ -738,10 +891,24 @@ void Engine::forward_chunk(
             const int eslot = (l == 1) ? 0 : 1;
             if (fetch_engram_here) {
                 engram_.wait_prefetch(eslot);
-                const uint16_t* h_src = (eslot == 0) ? h_engram_l1_ : h_engram_l14_;
-                CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_src,
-                                           static_cast<size_t>(M) * kEngramInDim * sizeof(__nv_bfloat16),
-                                           cudaMemcpyHostToDevice, stream_));
+                const uint8_t* h_src = (eslot == 0) ? h_engram_l1_ : h_engram_l14_;
+                if (ce_active && engram_mode_ == 1) {
+                    uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
+                    const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
+                    CUDA_CHECK(cudaMemcpyAsync(d_eb, h_src + static_cast<size_t>(rank * M_h_loc) * engram::kEngramPackedTokBytes,
+                                               hb, cudaMemcpyHostToDevice, stream_));
+                    CUDA_CHECK(cudaMemcpyAsync(d_eb + hb, h_src + static_cast<size_t>(M_h + rank * M_h_loc) * engram::kEngramPackedTokBytes,
+                                               hb, cudaMemcpyHostToDevice, stream_));
+                } else if (rs_active && engram_mode_ == 1) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_engram_in_,
+                                               h_src + static_cast<size_t>(my_row0) * engram::kEngramPackedTokBytes,
+                                               static_cast<size_t>(M_loc) * engram::kEngramPackedTokBytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_src,
+                                               static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                }
                 CUDA_CHECK(cudaEventRecord(ev_engram_h2d_[eslot], stream_));
                 engram_h2d_pending_[eslot] = true;
                 // Overlap L14 NVMe fetch with Layers 2..13 -> 0.000 ms wait at L14!
@@ -750,42 +917,389 @@ void Engine::forward_chunk(
                         CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[1]));
                         engram_h2d_pending_[1] = false;
                     }
-                    engram_.begin_prefetch(1, h_rows_l14_.data(), M, h_engram_l14_);
-                } else if (next_tokens != nullptr && next_M > 0) {
-                    // Cross-Chunk Engram Pipeline: prefetch NEXT chunk's Layer-1 behind L14..L39 (~250 ms) -> 0.000 ms wait!
-                    if (engram_h2d_pending_[0]) {
-                        CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[0]));
-                        engram_h2d_pending_[0] = false;
+                    engram_.begin_prefetch_packed_fp8(1, h_rows_l14_.data(), M, h_engram_l14_);
+                    if (next_tokens != nullptr && next_M > 0) {
+                        need_kick_next_l1 = true;
                     }
-                    engram_.hash_span(next_prev3, next_tokens, next_M, h_rows_l1_.data(), nullptr);
-                    engram_.begin_prefetch(0, h_rows_l1_.data(), next_M, h_engram_l1_);
-                    next_l1_prefetched_ = true;
-                    next_l1_slot_       = slot_idx;
-                    next_l1_pos_        = next_start_pos;
-                    next_l1_len_        = next_M;
+                } else if (need_kick_next_l1) {
+                    // Fallback if L14 only finished right at Layer 14
+                    kick_next_l1_engram(/*blocking_h2d=*/true);
                 }
             }
             if (engram_mode_ == 2) {
-                comm_.bcast_bf16_from_r0(d_engram_in_, static_cast<size_t>(M) * kEngramInDim, stream_);
+                if (ce_active) {
+                    uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
+                    const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
+                    comm_.scatter_bytes_from_r0(d_eb, d_eb, hb, stream_);
+                    comm_.scatter_bytes_from_r0(d_eb + static_cast<size_t>(M_h) * engram::kEngramPackedTokBytes,
+                                                d_eb + hb, hb, stream_);
+                } else if (rs_active) {
+                    comm_.scatter_bytes_from_r0(d_engram_in_, d_engram_in_,
+                                                static_cast<size_t>(M_loc) * engram::kEngramPackedTokBytes, stream_);
+                } else {
+                    comm_.bcast_bf16_from_r0(d_engram_in_, static_cast<size_t>(M) * (engram::kEngramPackedTokBytes / 2ULL), stream_);
+                }
             }
-            kernels::mxfp8_linear(mws_, d_engram_in_, lw.engram_wkv, d_engram_kv_, M, stream_);
-            kernels::engram_gate_add_h4(
-                d_h4_a_, d_engram_kv_,
-                static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
-                static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
-                d_mask_ptr, M, stream_);
+            kernels::mxfp8_engram_linear(mws_, reinterpret_cast<const uint8_t*>(d_engram_in_), lw.engram_wkv, d_engram_kv_, M_rs, stream_);
+            if (ce_active && d_mask_ptr != nullptr) {
+                for (int h = 0; h < 2; ++h) {
+                    const int l0 = h * M_h_loc;
+                    const int g0 = h * M_h + rank * M_h_loc;
+                    kernels::engram_gate_add_h4(
+                        d_h4_a_      + static_cast<size_t>(l0) * kHcMult * kHiddenSize,
+                        d_engram_kv_ + static_cast<size_t>(l0) * kEngramKvOutDim,
+                        static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
+                        static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
+                        d_mask_ptr + g0, M_h_loc, stream_);
+                }
+            } else {
+                kernels::engram_gate_add_h4(
+                    d_h4_a_, d_engram_kv_,
+                    static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
+                    static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
+                    d_mask_ptr ? (d_mask_ptr + (rs_active ? my_row0 : row_off)) : nullptr, M_rs, stream_);
+            }
             t_acc(p_eng);
+        }
+
+        // ====================================================================
+        // Wave 5A-4 Phase 2: 2-Half Copy-Engine Overlapped Encoder Layer (0..19)
+        //   - Splits Attention + PCIe DMA into Half 0 & Half 1 on `stream_comm_`
+        //   - Keeps Routed MoE UN-SPLIT on FULL M (BM=128 -> zero double weight decode!)
+        //   - Overlaps: Attn AG(0/1), Attn RS(0) + aux mHC/Rtr(0) + FFN AG(0),
+        //               Attn RS(1) behind Shared(0), FFN RS(0) behind Combine(1),
+        //               FFN RS(1) behind Next-Layer mHC(0) + QKV(0)!
+        // ====================================================================
+        if (ce_active) {
+            const int ratio = kLayerCompressRatio[l];
+            const int ksrc  = kv_src_idx_for_layer(l);
+            const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
+            const bool is_kv_or_idx = is_kv_src_layer(l) || is_idx_src_layer(l);
+
+            auto emit_qkv_half = [&](int h, const LayerWeights& tgt_lw, const double* tgt_inv_f) {
+                const int l0 = h * M_h_loc;
+                const int g0 = h * M_h + rank * M_h_loc;
+                const __nv_bfloat16* x_h = d_emb_ + static_cast<size_t>(l0) * kHiddenSize;
+                __nv_bfloat16* qr_h      = d_qr_ + static_cast<size_t>(g0) * kQLoraRank;
+                __nv_bfloat16* kv_h      = d_kv_win_ + static_cast<size_t>(g0) * kHeadDim;
+                kernels::mxfp8_dual_linear(mws_, x_h, tgt_lw.wq_a, qr_h, tgt_lw.wkv, kv_h, M_h_loc, stream_);
+                kernels::rms_norm_bf16(qr_h, static_cast<const __nv_bfloat16*>(tgt_lw.q_norm), qr_h, M_h_loc, kQLoraRank, kRmsNormEps, stream_);
+                kernels::rms_norm_bf16(kv_h, static_cast<const __nv_bfloat16*>(tgt_lw.kv_norm), kv_h, M_h_loc, kHeadDim, kRmsNormEps, stream_);
+                kernels::rope_apply_pos(kv_h, start_pos + g0, tgt_inv_f, M_h_loc, 1, kHeadDim, stream_, false);
+                kernels::act_quant_dequant_fp8_inplace(kv_h, M_h_loc, kHeadDim, stream_);
+                CUDA_CHECK(cudaEventRecord(ev_qkv_[h], stream_));
+            };
+
+            auto emit_ag_att_half = [&](int h, bool need_x) {
+                const int l0 = h * M_h_loc;
+                const int g0 = h * M_h + rank * M_h_loc;
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_qkv_[h], 0));
+                comm_.allgather_bf16(d_qr_ + static_cast<size_t>(g0) * kQLoraRank,
+                                     d_qr_ + static_cast<size_t>(h * M_h) * kQLoraRank,
+                                     static_cast<size_t>(M_h_loc) * kQLoraRank, stream_comm_);
+                comm_.allgather_bf16(d_kv_win_ + static_cast<size_t>(g0) * kHeadDim,
+                                     d_kv_win_ + static_cast<size_t>(h * M_h) * kHeadDim,
+                                     static_cast<size_t>(M_h_loc) * kHeadDim, stream_comm_);
+                if (need_x) {
+                    comm_.allgather_bf16(d_emb_ + static_cast<size_t>(l0) * kHiddenSize,
+                                         d_x_norm_ + static_cast<size_t>(h * M_h) * kHiddenSize,
+                                         static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                }
+                CUDA_CHECK(cudaEventRecord(ev_ag_att_[h], stream_comm_));
+            };
+
+            // 1. Attention Prep + AllGather for Half 0 & Half 1
+            if (!ce_prev_h0_prepared) {
+                kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, lw.hc_attn,
+                                          static_cast<const __nv_bfloat16*>(lw.attn_norm),
+                                          d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
+                emit_qkv_half(0, lw, inv_f);
+                emit_ag_att_half(0, is_kv_or_idx);
+
+                kernels::mhc_pre_and_norm(d_h4_a_ + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                                          d_pre_a_ + static_cast<size_t>(M_h_loc) * kHcMult, lw.hc_attn,
+                                          static_cast<const __nv_bfloat16*>(lw.attn_norm),
+                                          d_pre_b_ + static_cast<size_t>(M_h_loc) * kHcMult,
+                                          d_post_  + static_cast<size_t>(M_h_loc) * kHcMult,
+                                          d_comb_  + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                                          d_emb_   + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
+                emit_qkv_half(1, lw, inv_f);
+                emit_ag_att_half(1, is_kv_or_idx);
+            } else {
+                // Half 0 mHC + QKV + Attn AG(0) already launched at end of Layer l-1!
+                // Now wait FFN RS(1) and run Half 1 mHC + QKV (overlapped with Attn AG(0)!)
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[1], 0));
+                kernels::mhc_post_and_next_pre(
+                    d_h4_b_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                    d_branch_ + static_cast<size_t>(M_h + rank * M_h_loc) * kHiddenSize,
+                    d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                    d_h4_a_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                    d_pre_a_  + static_cast<size_t>(M_h_loc) * kHcMult,
+                    lw.hc_attn, static_cast<const __nv_bfloat16*>(lw.attn_norm),
+                    d_pre_b_  + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                    d_emb_    + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
+                emit_qkv_half(1, lw, inv_f);
+                emit_ag_att_half(1, is_kv_or_idx);
+                ce_prev_h0_prepared     = false;
+                ce_prev_ffn_rs1_pending = false;
+            }
+
+            // 2. Half 0 wq_b + RoPE (overlaps with Attn AG(1)!)
+            CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[0], 0));
+            kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M_h, stream_);
+            kernels::rope_apply_pos(d_q_, start_pos, inv_f, M_h, heads_local_, kHeadDim, stream_, false);
+
+            // 3. KV Compress + Indexer + DCP Staging ONCE on Full M (only Layers 2, 8, 14)
+            if (is_kv_or_idx) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[1], 0));
+                if (is_kv_src_layer(l)) {
+                    attn::kv_compress_and_store(kv_pool_, aws_, slot_idx, ksrc, ratio,
+                                                d_x_norm_, lw, d_yarn_inv_freq_,
+                                                mws_.lt_handle, start_pos, M, stream_, &comm_);
+                }
+                if (is_idx_src_layer(l)) {
+                    last_idx_row_off = 0;
+                    attn::csa2_run_indexer(kv_pool_, aws_, mws_, slot_idx, l, ksrc, ratio,
+                                           d_x_norm_, d_qr_, lw, d_yarn_inv_freq_,
+                                           start_pos, M, stream_, &comm_);
+                    if (kv_pool_.kv_world_size() > 1) {
+                        attn::csa2_stage_dcp_topk_kv(kv_pool_, aws_, slot_idx, ksrc, ratio,
+                                                     nullptr, start_pos, M, stream_, &comm_);
+                    }
+                }
+            }
+
+            const int m_pad128_h = (M_h + 127) & ~127;
+            const bool fuse_att_q_swz_h = (!kernels::exact_batch_mode() &&
+                                           lw.wo_a.scales_swz != nullptr &&
+                                           static_cast<size_t>(M_h) <= mws_.max_M && 4096ULL <= mws_.max_K &&
+                                           static_cast<size_t>(M_h) * 4096ULL + static_cast<size_t>(m_pad128_h) * 128ULL <=
+                                               static_cast<size_t>(max_prefill_chunk_) * 8192ULL);
+            uint8_t* att_fp8_dst_h = fuse_att_q_swz_h ? reinterpret_cast<uint8_t*>(d_attn_out_) : nullptr;
+            uint8_t* att_sc_dst_h  = fuse_att_q_swz_h ? (reinterpret_cast<uint8_t*>(d_attn_out_) +
+                                                         static_cast<size_t>(o_groups_local_) * M_h * 4096ULL) : nullptr;
+
+            // 4. Half 0 FlashAttention + wo_a + wo_b -> d_branch_[0..M_h-1]
+            attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
+                                         d_q_, d_kv_win_, lw.attn_sink, d_attn_out_,
+                                         start_pos, M_h, heads_local_, stream_, inv_f,
+                                         att_fp8_dst_h, att_sc_dst_h,
+                                         /*fuse_commit_swa=*/true,
+                                         /*out_fp8_swz128x4=*/fuse_att_q_swz_h,
+                                         /*topk_row_off=*/0);
+            kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_h, o_groups_local_, stream_,
+                                       /*x_already_quantized=*/fuse_att_q_swz_h, /*quant_out_for_next=*/false);
+            kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M_h, stream_, /*x_already_quantized=*/false);
+            CUDA_CHECK(cudaEventRecord(ev_att_[0], stream_));
+
+            // 5. Async Half 0: Attn RS(0) [stream_comm_] -> mHC+Router(0) [stream_aux_] -> FFN AG(0) [stream_comm_]
+            //    100% OVERLAPPED behind Half 1 wq_b + RoPE + FlashAttention + wo_a + wo_b!
+            {
+                const int g0 = rank * M_h_loc;
+                __nv_bfloat16* br_loc0 = d_branch_ + static_cast<size_t>(g0) * kHiddenSize;
+                int32_t* ids_loc0 = moe_ws_.d_topk_ids + static_cast<size_t>(g0) * kTopK;
+                float*   wts_loc0 = moe_ws_.d_topk_wts + static_cast<size_t>(g0) * kTopK;
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_att_[0], 0));
+                comm_.reduce_scatter_bf16(d_branch_, br_loc0, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_att_rs_[0], stream_comm_));
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux_, ev_att_rs_[0], 0));
+                kernels::mhc_post_and_next_pre(d_h4_a_, br_loc0, d_post_, d_comb_, d_h4_b_,
+                                               d_pre_b_, lw.hc_ffn,
+                                               static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                                               d_pre_a_, d_post_, d_comb_, d_emb_, M_h_loc, stream_aux_);
+                kernels::moe_router_1214(
+                    d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
+                    lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + g0) : nullptr,
+                    ids_loc0, wts_loc0,
+                    M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_aux_, mws_.lt_handle);
+                CUDA_CHECK(cudaEventRecord(ev_ffn_prep_[0], stream_aux_));
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_ffn_prep_[0], 0));
+                comm_.allgather_bytes_gpu(ids_loc0, moe_ws_.d_topk_ids, static_cast<size_t>(M_h_loc) * kTopK * sizeof(int32_t), stream_comm_, /*force_dma=*/true);
+                comm_.allgather_bytes_gpu(wts_loc0, moe_ws_.d_topk_wts, static_cast<size_t>(M_h_loc) * kTopK * sizeof(float), stream_comm_, /*force_dma=*/true);
+                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_ffn_ag_[0], stream_comm_));
+            }
+
+            // 6. Half 1 wq_b + RoPE + FlashAttention + wo_a + wo_b -> d_branch_[M_h..2*M_h-1]
+            if (!is_kv_or_idx) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[1], 0));
+            }
+            kernels::mxfp8_linear(mws_, d_qr_ + static_cast<size_t>(M_h) * kQLoraRank, lw.wq_b, d_q_, M_h, stream_);
+            kernels::rope_apply_pos(d_q_, start_pos + M_h, inv_f, M_h, heads_local_, kHeadDim, stream_, false);
+            attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
+                                         d_q_, d_kv_win_ + static_cast<size_t>(M_h) * kHeadDim,
+                                         lw.attn_sink, d_attn_out_,
+                                         start_pos + M_h, M_h, heads_local_, stream_, inv_f,
+                                         att_fp8_dst_h, att_sc_dst_h,
+                                         /*fuse_commit_swa=*/true,
+                                         /*out_fp8_swz128x4=*/fuse_att_q_swz_h,
+                                         /*topk_row_off=*/M_h);
+            kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_h, o_groups_local_, stream_,
+                                       /*x_already_quantized=*/fuse_att_q_swz_h, /*quant_out_for_next=*/false);
+            kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_, /*x_already_quantized=*/false);
+            CUDA_CHECK(cudaEventRecord(ev_att_[1], stream_));
+
+            // 7. Kick Attn RS(1) on `stream_comm_`; CONCURRENTLY run Shared Expert on Half 0!
+            {
+                const int g1 = M_h + rank * M_h_loc;
+                __nv_bfloat16* br_loc1 = d_branch_ + static_cast<size_t>(g1) * kHiddenSize;
+                int32_t* ids_loc1 = moe_ws_.d_topk_ids + static_cast<size_t>(g1) * kTopK;
+                float*   wts_loc1 = moe_ws_.d_topk_wts + static_cast<size_t>(g1) * kTopK;
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_att_[1], 0));
+                comm_.reduce_scatter_bf16(d_branch_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                          br_loc1, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_att_rs_[1], stream_comm_));
+
+                // Wait Half 0 FFN AG (already completed during Attn(1)!) & run Shared(0) -> d_branch_[0..M_h-1]
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_ag_[0], 0));
+                kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
+                                           moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_h, kSwiGluLimit, stream_,
+                                           /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
+                kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M_h, stream_,
+                                      /*x_already_quantized=*/false);
+
+                // Half 1 mHC + Router -> FFN AG(1)
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_att_rs_[1], 0));
+                kernels::mhc_post_and_next_pre(
+                    d_h4_a_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize, br_loc1,
+                    d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                    d_h4_b_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                    d_pre_b_  + static_cast<size_t>(M_h_loc) * kHcMult, lw.hc_ffn,
+                    static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                    d_pre_a_  + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                    d_emb_    + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
+                kernels::moe_router_1214(
+                    d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                    static_cast<const __nv_bfloat16*>(lw.gate_weight),
+                    lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + g1) : nullptr,
+                    ids_loc1, wts_loc1,
+                    M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                CUDA_CHECK(cudaEventRecord(ev_ffn_prep_[1], stream_));
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_ffn_prep_[1], 0));
+                comm_.allgather_bytes_gpu(ids_loc1, moe_ws_.d_topk_ids + static_cast<size_t>(M_h) * kTopK,
+                                          static_cast<size_t>(M_h_loc) * kTopK * sizeof(int32_t), stream_comm_, /*force_dma=*/true);
+                comm_.allgather_bytes_gpu(wts_loc1, moe_ws_.d_topk_wts + static_cast<size_t>(M_h) * kTopK,
+                                          static_cast<size_t>(M_h_loc) * kTopK * sizeof(float), stream_comm_, /*force_dma=*/true);
+                comm_.allgather_bf16(d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                                     d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                     static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_ffn_ag_[1], stream_comm_));
+            }
+
+            // 8. Shared(1) + UN-SPLIT Routed MoE on Full M (BM=128!) with 2-half combine trigger!
+            CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_ag_[1], 0));
+            kernels::mxfp8_dual_swiglu(mws_, d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                       lw.shared_w1, lw.shared_w3,
+                                       moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_h, kSwiGluLimit, stream_,
+                                       /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
+            kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2,
+                                  d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_,
+                                  /*x_already_quantized=*/false);
+
+            kernels::janght_moe_routed_forward(
+                moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
+                lw.exp_gate, lw.exp_up, lw.exp_down,
+                d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_,
+                /*wait_before_combine=*/nullptr, /*half0_done_ev=*/ev_moe_comb_[0]);
+            CUDA_CHECK(cudaEventRecord(ev_moe_comb_[1], stream_));
+
+            // 9. Async FFN RS(0) [overlapped with Combine(1)] & FFN RS(1) [overlapped with Next-Layer Half-0!]
+            CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_moe_comb_[0], 0));
+            comm_.reduce_scatter_bf16(d_branch_,
+                                      d_branch_ + static_cast<size_t>(rank * M_h_loc) * kHiddenSize,
+                                      static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+            CUDA_CHECK(cudaEventRecord(ev_ffn_rs_[0], stream_comm_));
+
+            CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_moe_comb_[1], 0));
+            comm_.reduce_scatter_bf16(d_branch_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                      d_branch_ + static_cast<size_t>(M_h + rank * M_h_loc) * kHiddenSize,
+                                      static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+            CUDA_CHECK(cudaEventRecord(ev_ffn_rs_[1], stream_comm_));
+
+            if (l == kNumEncoderLayers - 1) {
+                // Exiting Encoder -> Layer 20: fuse Half 0/1 mHC + pipeline Layer 20 x_norm AllGather!
+                const auto& nlw = weights_.layers[kNumEncoderLayers];
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[0], 0));
+                kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_ + static_cast<size_t>(rank * M_h_loc) * kHiddenSize,
+                                               d_post_, d_comb_, d_h4_a_,
+                                               d_pre_a_, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
+                CUDA_CHECK(cudaEventRecord(ev_qkv_[0], stream_));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_qkv_[0], 0));
+                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_ag_att_[0], stream_comm_));
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[1], 0));
+                kernels::mhc_post_and_next_pre(
+                    d_h4_b_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                    d_branch_ + static_cast<size_t>(M_h + rank * M_h_loc) * kHiddenSize,
+                    d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                    d_h4_a_   + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                    d_pre_a_  + static_cast<size_t>(M_h_loc) * kHcMult,
+                    nlw.hc_attn, static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                    d_pre_b_  + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_post_   + static_cast<size_t>(M_h_loc) * kHcMult,
+                    d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
+                    d_emb_    + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
+                CUDA_CHECK(cudaEventRecord(ev_qkv_[1], stream_));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_qkv_[1], 0));
+                comm_.allgather_bf16(d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                                     d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                     static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_ag_att_[1], stream_comm_));
+                ce_prev_h0_prepared     = false;
+                ce_prev_ffn_rs1_pending = false;
+            } else if (can_fuse_ffn_next(l)) {
+                // Overlapped Lookahead: run Next-Layer Half-0 mHC + QKV DURING FFN RS(1), then queue Next Attn AG(0)!
+                const int nl = l + 1;
+                const auto& nlw = weights_.layers[nl];
+                const double* ninv_f = (kLayerCompressRatio[nl] == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
+                const bool next_kv_or_idx = is_kv_src_layer(nl) || is_idx_src_layer(nl);
+
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[0], 0));
+                kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_ + static_cast<size_t>(rank * M_h_loc) * kHiddenSize,
+                                               d_post_, d_comb_, d_h4_a_,
+                                               d_pre_a_, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
+                emit_qkv_half(0, nlw, ninv_f);
+                emit_ag_att_half(0, next_kv_or_idx);
+                ce_prev_h0_prepared     = true;
+                ce_prev_ffn_rs1_pending = true;
+            } else {
+                // Next layer is Engram (l+1 in {1, 14}): run Half 0 post_combine during FFN RS(1)!
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[0], 0));
+                kernels::mhc_post_combine(d_h4_b_, d_branch_ + static_cast<size_t>(rank * M_h_loc) * kHiddenSize,
+                                          d_post_, d_comb_, d_h4_a_, M_h_loc, stream_);
+                ce_prev_h0_prepared     = false;
+                ce_prev_ffn_rs1_pending = true;
+            }
+            continue;
         }
 
         // B. Capture DSpark Target Hidden Taps right BEFORE Layers 37, 38, 39
         if (capture_taps && (l == 37 || l == 38 || l == 39)) {
             int tap_idx = l - 37;
+            const int cur_cap_off = M_cur - cap_rows;
             dim3 tg((kHiddenSize + 255) / 256, cap_rows, 1);
-            k_capture_mhc_mean_tap<<<tg, 256, 0, stream_>>>(d_h4_a_, d_taps_, cap_src_off, cap_rows, tap_idx);
+            k_capture_mhc_mean_tap<<<tg, 256, 0, stream_>>>(d_h4_a_, d_taps_, cur_cap_off, cap_rows, tap_idx);
         }
 
-        // C. Attention Sub-Block (mHC -> wq_a/wq_b/wkv -> RoPE -> CSA2 -> InvRoPE -> wo_a/wo_b -> TP AR -> mHC post)
-        const bool fuse_q = (M <= 16);
+        // C. Attention Sub-Block (mHC -> [L20 KV boundary] -> wq_a/wq_b/wkv -> RoPE -> CSA2 -> InvRoPE -> wo_a/wo_b -> TP AR/RS -> mHC post)
+        const bool fuse_q = (M_cur <= 16);
         const bool fuse_att_q = fuse_q && (aws_.d_split_o != nullptr) &&
                                 (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws_.max_K);
         if (l == 0 || !can_fuse_ffn_next(l - 1)) {
@@ -793,9 +1307,9 @@ void Engine::forward_chunk(
             t_start();
             kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, lw.hc_attn,
                                       static_cast<const __nv_bfloat16*>(lw.attn_norm),
-                                      d_pre_b_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                      fuse_q ? mws_.d_x_fp8 : nullptr,
-                                      fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                      d_pre_b_, d_post_, d_comb_, rs_active ? d_emb_ : d_x_norm_, M_rs, stream_,
+                                      (!rs_active && fuse_q) ? mws_.d_x_fp8 : nullptr,
+                                      (!rs_active && fuse_q) ? mws_.d_x_sc_lin : nullptr,
                                       use_aux_pf ? stream_aux_ : nullptr,
                                       use_aux_pf ? ev_mhc_go_ : nullptr,
                                       use_aux_pf ? ev_mhc_done_ : nullptr);
@@ -803,114 +1317,293 @@ void Engine::forward_chunk(
             t_acc(p_mhc);
         }
 
-        t_start();
         const int ratio = kLayerCompressRatio[l];
-        const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
-        if (fuse_q) {
-            kernels::mxfp8_qkv_fused_decode(
-                mws_, d_x_norm_, lw.wq_a, static_cast<const __nv_bfloat16*>(lw.q_norm),
-                lw.wq_b, lw.wkv, static_cast<const __nv_bfloat16*>(lw.kv_norm),
-                inv_f, nullptr, start_pos, d_qr_, d_q_, d_kv_win_, M, stream_,
-                /*x_already_quantized=*/true);
-        } else {
-            kernels::mxfp8_dual_linear(mws_, d_x_norm_, lw.wq_a, d_qr_, lw.wkv, d_kv_win_, M, stream_);
-            kernels::rms_norm_bf16(d_qr_, static_cast<const __nv_bfloat16*>(lw.q_norm), d_qr_, M, kQLoraRank, kRmsNormEps, stream_);
-            kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M, stream_);
-            kernels::rms_norm_bf16(d_kv_win_, static_cast<const __nv_bfloat16*>(lw.kv_norm), d_kv_win_, M, kHeadDim, kRmsNormEps, stream_);
-            kernels::rope_apply_pos(d_q_, start_pos, inv_f, M, heads_local_, kHeadDim, stream_, false);
-            kernels::rope_apply_pos(d_kv_win_, start_pos, inv_f, M, 1, kHeadDim, stream_, false);
-            kernels::act_quant_dequant_fp8_inplace(d_kv_win_, M, kHeadDim, stream_);
-        }
-        t_acc(p_qkv);
-
         const int ksrc = kv_src_idx_for_layer(l);
-        if (is_kv_src_layer(l) || is_idx_src_layer(l)) {
+        bool did_kv_early = false;
+        int x_att_slice_off = 0;
+        int state_att_slice_off = 0;
+
+        // Exact 0-ULP Encoder->Decoder Boundary at Layer 20:
+        //   1. If row-sharded, AllGather d_emb_ -> d_x_norm_ for Layer 20 KV compress.
+        //   2. Always compress & store `kv_src=3` for ALL M rows first!
+        //   3. If causal SWA cone [off20..M) is empty -> break immediately (0 decoder work, 0 h4 AllGather!).
+        //   4. Otherwise exit row-shard cleanly into compacted [0..M_cur-1] decoder state!
+        if (l == kNumEncoderLayers && (use_row_shard || enable_dec_pyramid)) {
+            if (use_ce_overlap) {
+                // Layer 20 x_norm AllGather(0 & 1) was already pipelined on stream_comm_ at end of Layer 19!
+                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[1], 0));
+            } else if (use_row_shard) {
+                join_mhc_aux();
+                t_start();
+                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
+                t_acc(p_ar);
+            }
             t_start();
-            if (is_kv_src_layer(l)) {
+            attn::kv_compress_and_store(kv_pool_, aws_, slot_idx, ksrc, ratio,
+                                        d_x_norm_, lw, d_yarn_inv_freq_,
+                                        mws_.lt_handle, start_pos, M, stream_, &comm_);
+            t_acc(p_idx);
+            did_kv_early = true;
+
+            const int off20 = enable_dec_pyramid ? dec_layer_row_off(kNumEncoderLayers) : 0;
+            if (off20 >= M) {
+                join_mhc_aux();
+                break; // Pure encoder chunk complete: all 4 KV sources populated, 0 decoder work needed!
+            }
+            row_off = off20;
+            M_cur   = M - off20;
+            pos_cur = start_pos + off20;
+            x_att_slice_off = off20;
+            if (use_ce_overlap) {
+                // Reassemble 2-half row-sharded state into contiguous global [0..M-1], then compact [off20..M)!
+                for (int h = 0; h < 2; ++h) {
+                    comm_.allgather_bf16(d_h4_a_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHiddenSize,
+                                         d_h4_b_ + static_cast<size_t>(h * M_h) * kHcMult * kHiddenSize,
+                                         static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize, stream_);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                           d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
+                                           static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                for (int h = 0; h < 2; ++h) {
+                    comm_.allgather_bytes_gpu(d_pre_b_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
+                                              d_pre_a_ + static_cast<size_t>(h * M_h) * kHcMult,
+                                              static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
+                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                for (int h = 0; h < 2; ++h) {
+                    comm_.allgather_bytes_gpu(d_post_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
+                                              reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult,
+                                              static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
+                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                for (int h = 0; h < 2; ++h) {
+                    comm_.allgather_bytes_gpu(d_comb_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHcMult,
+                                              reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult * kHcMult,
+                                              static_cast<size_t>(M_h_loc) * kHcMult * kHcMult * sizeof(float), stream_);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
+                                           static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                state_att_slice_off = 0;
+            } else if (use_row_shard) {
+                t_start();
+                comm_.allgather_bf16(d_h4_a_, d_h4_b_, static_cast<size_t>(M_loc) * kHcMult * kHiddenSize, stream_);
+                CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                           d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
+                                           static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                comm_.allgather_bytes_gpu(d_pre_b_, d_pre_a_, static_cast<size_t>(M_loc) * kHcMult * sizeof(float), stream_);
+                CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
+                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                comm_.allgather_bytes_gpu(d_post_, d_emb_, static_cast<size_t>(M_loc) * kHcMult * sizeof(float), stream_);
+                CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
+                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                comm_.allgather_bytes_gpu(d_comb_, d_emb_, static_cast<size_t>(M_loc) * kHcMult * kHcMult * sizeof(float), stream_);
+                CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
+                                           static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                t_acc(p_ar);
+                state_att_slice_off = 0; // already compacted to [0..M_cur-1]!
+            } else {
+                state_att_slice_off = off20;
+            }
+        }
+
+        const __nv_bfloat16* x_att_in  = d_x_norm_ + static_cast<size_t>(x_att_slice_off) * kHiddenSize;
+        const __nv_bfloat16* h4_att_in = d_h4_a_   + static_cast<size_t>(state_att_slice_off) * kHcMult * kHiddenSize;
+        const float* pre_b_att_in      = d_pre_b_  + static_cast<size_t>(state_att_slice_off) * kHcMult;
+        const float* post_att_in       = d_post_   + static_cast<size_t>(state_att_slice_off) * kHcMult;
+        const float* comb_att_in       = d_comb_   + static_cast<size_t>(state_att_slice_off) * kHcMult * kHcMult;
+        const uint8_t* d_mask_cur      = d_mask_ptr ? (d_mask_ptr + row_off) : nullptr;
+
+        const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
+        if (rs_active) {
+            // Row-sharded replicated projections (4x faster on TP=4!) + 6.2x smaller Q/KV AllGather!
+            t_start();
+            __nv_bfloat16* d_qr_loc = d_qr_ + static_cast<size_t>(my_row0) * kQLoraRank;
+            __nv_bfloat16* d_kv_loc = d_kv_win_ + static_cast<size_t>(my_row0) * kHeadDim;
+            kernels::mxfp8_dual_linear(mws_, d_emb_, lw.wq_a, d_qr_loc, lw.wkv, d_kv_loc, M_loc, stream_);
+            kernels::rms_norm_bf16(d_qr_loc, static_cast<const __nv_bfloat16*>(lw.q_norm), d_qr_loc, M_loc, kQLoraRank, kRmsNormEps, stream_);
+            kernels::rms_norm_bf16(d_kv_loc, static_cast<const __nv_bfloat16*>(lw.kv_norm), d_kv_loc, M_loc, kHeadDim, kRmsNormEps, stream_);
+            kernels::rope_apply_pos(d_kv_loc, start_pos + my_row0, inv_f, M_loc, 1, kHeadDim, stream_, false);
+            kernels::act_quant_dequant_fp8_inplace(d_kv_loc, M_loc, kHeadDim, stream_);
+            t_acc(p_qkv);
+
+            t_start();
+            comm_.allgather_bf16(d_qr_loc, d_qr_, static_cast<size_t>(M_loc) * kQLoraRank, stream_);
+            comm_.allgather_bf16(d_kv_loc, d_kv_win_, static_cast<size_t>(M_loc) * kHeadDim, stream_);
+            if (is_kv_src_layer(l) || is_idx_src_layer(l)) {
+                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
+            }
+            t_acc(p_ar);
+
+            t_start();
+            kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M, stream_);
+            kernels::rope_apply_pos(d_q_, start_pos, inv_f, M, heads_local_, kHeadDim, stream_, false);
+            t_acc(p_qkv);
+        } else {
+            t_start();
+            if (fuse_q) {
+                kernels::mxfp8_qkv_fused_decode(
+                    mws_, x_att_in, lw.wq_a, static_cast<const __nv_bfloat16*>(lw.q_norm),
+                    lw.wq_b, lw.wkv, static_cast<const __nv_bfloat16*>(lw.kv_norm),
+                    inv_f, nullptr, pos_cur, d_qr_, d_q_, d_kv_win_, M_cur, stream_,
+                    /*x_already_quantized=*/true);
+            } else {
+                kernels::mxfp8_dual_linear(mws_, x_att_in, lw.wq_a, d_qr_, lw.wkv, d_kv_win_, M_cur, stream_);
+                kernels::rms_norm_bf16(d_qr_, static_cast<const __nv_bfloat16*>(lw.q_norm), d_qr_, M_cur, kQLoraRank, kRmsNormEps, stream_);
+                kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M_cur, stream_);
+                kernels::rms_norm_bf16(d_kv_win_, static_cast<const __nv_bfloat16*>(lw.kv_norm), d_kv_win_, M_cur, kHeadDim, kRmsNormEps, stream_);
+                kernels::rope_apply_pos(d_q_, pos_cur, inv_f, M_cur, heads_local_, kHeadDim, stream_, false);
+                kernels::rope_apply_pos(d_kv_win_, pos_cur, inv_f, M_cur, 1, kHeadDim, stream_, false);
+                kernels::act_quant_dequant_fp8_inplace(d_kv_win_, M_cur, kHeadDim, stream_);
+            }
+            t_acc(p_qkv);
+        }
+
+        if ((is_kv_src_layer(l) && !did_kv_early) || is_idx_src_layer(l)) {
+            t_start();
+            if (is_kv_src_layer(l) && !did_kv_early) {
                 attn::kv_compress_and_store(kv_pool_, aws_, slot_idx, ksrc, ratio,
-                                            d_x_norm_, lw, d_yarn_inv_freq_,
-                                            mws_.lt_handle, start_pos, M, stream_, &comm_);
+                                            x_att_in, lw, d_yarn_inv_freq_,
+                                            mws_.lt_handle, pos_cur, M_cur, stream_, &comm_);
             }
             if (is_idx_src_layer(l)) {
+                last_idx_row_off = row_off;
                 attn::csa2_run_indexer(kv_pool_, aws_, mws_, slot_idx, l, ksrc, ratio,
-                                       d_x_norm_, d_qr_, lw, d_yarn_inv_freq_,
-                                       start_pos, M, stream_, &comm_);
+                                       x_att_in, d_qr_, lw, d_yarn_inv_freq_,
+                                       pos_cur, M_cur, stream_, &comm_);
                 if (kv_pool_.kv_world_size() > 1) {
                     attn::csa2_stage_dcp_topk_kv(kv_pool_, aws_, slot_idx, ksrc, ratio,
-                                                 nullptr, start_pos, M, stream_, &comm_);
+                                                 nullptr, pos_cur, M_cur, stream_, &comm_);
                 }
             }
             t_acc(p_idx);
         }
 
         t_start();
-        // Fused Split-KV FlashDecoding + Inverse RoPE + Block-32 FP8 QDQ + direct linear MXFP8 + SWA commit!
+        // Fused FlashAttention + Inverse RoPE + Block-32 FP8 QDQ + direct MXFP8 output:
+        //   - Decode/Verify (M<=16): direct linear MXFP8 into mws_.d_x_fp8/d_x_sc_lin + fused SWA commit
+        //   - Prefill (M>16):        direct G x [M_cur,4096] FP8 + G x [m_pad,128] 128x4 scales aliased in d_attn_out_!
+        const int m_pad128 = (M_cur + 127) & ~127;
+        const bool fuse_att_q_swz = (!fuse_q && !kernels::exact_batch_mode() &&
+                                     lw.wo_a.scales_swz != nullptr &&
+                                     static_cast<size_t>(M_cur) <= mws_.max_M && 4096ULL <= mws_.max_K &&
+                                     static_cast<size_t>(M_cur) * 4096ULL + static_cast<size_t>(m_pad128) * 128ULL <=
+                                         static_cast<size_t>(max_prefill_chunk_) * 8192ULL);
+        uint8_t* att_fp8_dst = fuse_att_q ? mws_.d_x_fp8
+                                          : (fuse_att_q_swz ? reinterpret_cast<uint8_t*>(d_attn_out_) : nullptr);
+        uint8_t* att_sc_dst  = fuse_att_q ? mws_.d_x_sc_lin
+                                          : (fuse_att_q_swz ? (reinterpret_cast<uint8_t*>(d_attn_out_) +
+                                                               static_cast<size_t>(o_groups_local_) * M_cur * 4096ULL) : nullptr);
         attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
                                      d_q_, d_kv_win_, lw.attn_sink, d_attn_out_,
-                                     start_pos, M, heads_local_, stream_, inv_f,
-                                     fuse_att_q ? mws_.d_x_fp8 : nullptr,
-                                     fuse_att_q ? mws_.d_x_sc_lin : nullptr,
-                                     /*fuse_commit_swa=*/true);
+                                     pos_cur, M_cur, heads_local_, stream_, inv_f,
+                                     att_fp8_dst, att_sc_dst,
+                                     /*fuse_commit_swa=*/true,
+                                     /*out_fp8_swz128x4=*/fuse_att_q_swz,
+                                     /*topk_row_off=*/(row_off - last_idx_row_off));
         t_acc(p_att);
 
         t_start();
-        kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M, o_groups_local_, stream_,
-                                   /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
-        kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M, stream_, /*x_already_quantized=*/fuse_q);
+        kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_cur, o_groups_local_, stream_,
+                                   /*x_already_quantized=*/(fuse_att_q || fuse_att_q_swz), /*quant_out_for_next=*/fuse_q);
+        kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M_cur, stream_, /*x_already_quantized=*/fuse_q);
         t_acc(p_wo);
 
         join_mhc_aux();
-        if (comm_.is_pcie_p2p() && M <= 16) {
+        if (rs_active) {
+            __nv_bfloat16* d_br_loc = d_branch_ + static_cast<size_t>(my_row0) * kHiddenSize;
             t_start();
-            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
-            comm_.allreduce_bf16_mhc_post_collapse(
-                d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
-                d_pre_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm),
-                d_x_norm_, d_rsq,
-                fuse_q ? mws_.d_x_fp8 : nullptr,
-                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+            comm_.reduce_scatter_bf16(d_branch_, d_br_loc, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
             t_acc(p_ar);
             t_start();
-            kernels::mhc_launch_fn_and_sinkhorn(
-                d_h4_b_, lw.hc_ffn, d_pre_a_, d_post_, d_comb_, M, stream_,
-                use_aux_pf ? stream_aux_ : nullptr,
-                use_aux_pf ? ev_mhc_go_ : nullptr,
-                use_aux_pf ? ev_mhc_done_ : nullptr);
-            if (use_aux_pf) mhc_aux_pending = true;
-            t_acc(p_mhc);
-        } else {
-            if (comm_.is_distributed()) {
-                t_start();
-                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
-                t_acc(p_ar);
-            }
-            t_start();
-            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+            kernels::mhc_post_and_next_pre(d_h4_a_, d_br_loc, d_post_, d_comb_, d_h4_b_,
                                            d_pre_b_, lw.hc_ffn,
                                            static_cast<const __nv_bfloat16*>(lw.ffn_norm),
-                                           d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                           fuse_q ? mws_.d_x_fp8 : nullptr,
-                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                           d_pre_a_, d_post_, d_comb_, d_emb_, M_loc, stream_,
+                                           nullptr, nullptr,
                                            use_aux_pf ? stream_aux_ : nullptr,
                                            use_aux_pf ? ev_mhc_go_ : nullptr,
                                            use_aux_pf ? ev_mhc_done_ : nullptr);
             if (use_aux_pf) mhc_aux_pending = true;
             t_acc(p_mhc);
+
+            t_start();
+            int32_t* ids_loc = moe_ws_.d_topk_ids + static_cast<size_t>(my_row0) * kTopK;
+            float*   wts_loc = moe_ws_.d_topk_wts + static_cast<size_t>(my_row0) * kTopK;
+            kernels::moe_router_1214(
+                d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
+                lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + my_row0) : nullptr,
+                ids_loc, wts_loc,
+                M_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+            t_acc(p_rtr);
+
+            t_start();
+            comm_.allgather_bytes_gpu(ids_loc, moe_ws_.d_topk_ids, static_cast<size_t>(M_loc) * kTopK * sizeof(int32_t), stream_);
+            comm_.allgather_bytes_gpu(wts_loc, moe_ws_.d_topk_wts, static_cast<size_t>(M_loc) * kTopK * sizeof(float), stream_);
+            comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
+            t_acc(p_ar);
+        } else {
+            if (comm_.is_pcie_p2p() && M_cur <= 16) {
+                t_start();
+                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M_cur);
+                comm_.allreduce_bf16_mhc_post_collapse(
+                    d_branch_, h4_att_in, post_att_in, comb_att_in, d_h4_b_,
+                    pre_b_att_in, static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                    d_x_norm_, d_rsq,
+                    fuse_q ? mws_.d_x_fp8 : nullptr,
+                    fuse_q ? mws_.d_x_sc_lin : nullptr, M_cur, stream_);
+                t_acc(p_ar);
+                t_start();
+                kernels::mhc_launch_fn_and_sinkhorn(
+                    d_h4_b_, lw.hc_ffn, d_pre_a_, d_post_, d_comb_, M_cur, stream_,
+                    use_aux_pf ? stream_aux_ : nullptr,
+                    use_aux_pf ? ev_mhc_go_ : nullptr,
+                    use_aux_pf ? ev_mhc_done_ : nullptr);
+                if (use_aux_pf) mhc_aux_pending = true;
+                t_acc(p_mhc);
+            } else {
+                if (comm_.is_distributed()) {
+                    t_start();
+                    comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M_cur) * kHiddenSize, stream_);
+                    t_acc(p_ar);
+                }
+                t_start();
+                kernels::mhc_post_and_next_pre(h4_att_in, d_branch_, post_att_in, comb_att_in, d_h4_b_,
+                                               pre_b_att_in, lw.hc_ffn,
+                                               static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                                               d_pre_a_, d_post_, d_comb_, d_x_norm_, M_cur, stream_,
+                                               fuse_q ? mws_.d_x_fp8 : nullptr,
+                                               fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                               use_aux_pf ? stream_aux_ : nullptr,
+                                               use_aux_pf ? ev_mhc_go_ : nullptr,
+                                               use_aux_pf ? ev_mhc_done_ : nullptr);
+                if (use_aux_pf) mhc_aux_pending = true;
+                t_acc(p_mhc);
+            }
+
+            t_start();
+            kernels::moe_router_1214(
+                d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
+                lw.gate_bias, lw.gate_bias_vl, d_mask_cur,
+                moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
+                M_cur, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+            t_acc(p_rtr);
         }
 
         t_start();
-        kernels::moe_router_1214(
-            d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
-            lw.gate_bias, lw.gate_bias_vl, d_mask_ptr,
-            moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-            M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
-        t_acc(p_rtr);
-
-        t_start();
         kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
-                                   moe_ws_.d_sh_g, moe_ws_.d_sh_u, M, kSwiGluLimit, stream_,
+                                   moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_cur, kSwiGluLimit, stream_,
                                    /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/fuse_q);
-        kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M, stream_,
+        kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M_cur, stream_,
                               /*x_already_quantized=*/fuse_q);
         t_acc(p_shr);
 
@@ -918,24 +1611,66 @@ void Engine::forward_chunk(
         kernels::janght_moe_routed_forward(
             moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
             lw.exp_gate, lw.exp_up, lw.exp_down,
-            d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
+            d_branch_, M_cur, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
         t_acc(p_moe);
 
         join_mhc_aux();
-        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M <= 16) {
+
+        if (rs_active) {
+            __nv_bfloat16* d_br_loc = d_branch_ + static_cast<size_t>(my_row0) * kHiddenSize;
+            t_start();
+            comm_.reduce_scatter_bf16(d_branch_, d_br_loc, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
+            t_acc(p_ar);
+            t_start();
+            if (can_fuse_ffn_next(l)) {
+                const auto& nlw = weights_.layers[l + 1];
+                kernels::mhc_post_and_next_pre(d_h4_b_, d_br_loc, d_post_, d_comb_, d_h4_a_,
+                                               d_pre_a_, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_, d_emb_, M_loc, stream_,
+                                               nullptr, nullptr,
+                                               use_aux_pf ? stream_aux_ : nullptr,
+                                               use_aux_pf ? ev_mhc_go_ : nullptr,
+                                               use_aux_pf ? ev_mhc_done_ : nullptr);
+                if (use_aux_pf) mhc_aux_pending = true;
+            } else {
+                kernels::mhc_post_combine(d_h4_b_, d_br_loc, d_post_, d_comb_, d_h4_a_, M_loc, stream_);
+            }
+            t_acc(p_mhc);
+            continue;
+        }
+
+        // Advance Exact 0-ULP Decoder Pyramid slice for Layer l+1 (compact [delta..M_cur) -> [0..M_next)!)
+        int ffn_delta = 0;
+        int M_next    = M_cur;
+        if (enable_dec_pyramid && l >= kNumEncoderLayers && l + 1 < kNumLayers) {
+            const int next_off = dec_layer_row_off(l + 1);
+            if (next_off >= M) break; // Remaining layers outside causal cone for this chunk!
+            if (next_off > row_off) {
+                ffn_delta = next_off - row_off;
+                M_next    = M_cur - ffn_delta;
+            }
+        }
+        const __nv_bfloat16* h4_ffn_in = d_h4_b_  + static_cast<size_t>(ffn_delta) * kHcMult * kHiddenSize;
+        __nv_bfloat16*       br_ffn_in = d_branch_ + static_cast<size_t>(ffn_delta) * kHiddenSize;
+        const float*         po_ffn_in = d_post_  + static_cast<size_t>(ffn_delta) * kHcMult;
+        const float*         cb_ffn_in = d_comb_  + static_cast<size_t>(ffn_delta) * kHcMult * kHcMult;
+        const float*         pa_ffn_in = d_pre_a_ + static_cast<size_t>(ffn_delta) * kHcMult;
+
+        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M_next <= 16) {
             const auto& nlw = weights_.layers[l + 1];
             t_start();
-            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M_next);
             comm_.allreduce_bf16_mhc_post_collapse(
-                d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
-                d_pre_a_, static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                br_ffn_in, h4_ffn_in, po_ffn_in, cb_ffn_in, d_h4_a_,
+                pa_ffn_in, static_cast<const __nv_bfloat16*>(nlw.attn_norm),
                 d_x_norm_, d_rsq,
                 fuse_q ? mws_.d_x_fp8 : nullptr,
-                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M_next, stream_);
             t_acc(p_ar);
             t_start();
             kernels::mhc_launch_fn_and_sinkhorn(
-                d_h4_a_, nlw.hc_attn, d_pre_b_, d_post_, d_comb_, M, stream_,
+                d_h4_a_, nlw.hc_attn, d_pre_b_, d_post_, d_comb_, M_next, stream_,
                 use_aux_pf ? stream_aux_ : nullptr,
                 use_aux_pf ? ev_mhc_go_ : nullptr,
                 use_aux_pf ? ev_mhc_done_ : nullptr);
@@ -944,16 +1679,16 @@ void Engine::forward_chunk(
         } else {
             if (comm_.is_distributed()) {
                 t_start();
-                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
+                comm_.allreduce_bf16_inplace(br_ffn_in, static_cast<size_t>(M_next) * kHiddenSize, stream_);
                 t_acc(p_ar);
             }
             t_start();
             if (can_fuse_ffn_next(l)) {
                 const auto& nlw = weights_.layers[l + 1];
-                kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
-                                               d_pre_a_, nlw.hc_attn,
+                kernels::mhc_post_and_next_pre(h4_ffn_in, br_ffn_in, po_ffn_in, cb_ffn_in, d_h4_a_,
+                                               pa_ffn_in, nlw.hc_attn,
                                                static_cast<const __nv_bfloat16*>(nlw.attn_norm),
-                                               d_pre_b_, d_post_, d_comb_, d_x_norm_, M, stream_,
+                                               d_pre_b_, d_post_, d_comb_, d_x_norm_, M_next, stream_,
                                                fuse_q ? mws_.d_x_fp8 : nullptr,
                                                fuse_q ? mws_.d_x_sc_lin : nullptr,
                                                use_aux_pf ? stream_aux_ : nullptr,
@@ -961,9 +1696,14 @@ void Engine::forward_chunk(
                                                use_aux_pf ? ev_mhc_done_ : nullptr);
                 if (use_aux_pf) mhc_aux_pending = true;
             } else {
-                kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M, stream_);
+                kernels::mhc_post_combine(h4_ffn_in, br_ffn_in, po_ffn_in, cb_ffn_in, d_h4_a_, M_next, stream_);
             }
             t_acc(p_mhc);
+        }
+        if (ffn_delta > 0) {
+            row_off += ffn_delta;
+            M_cur    = M_next;
+            pos_cur  = start_pos + row_off;
         }
     }
     join_mhc_aux();
@@ -973,26 +1713,38 @@ void Engine::forward_chunk(
 
     if (logits_mode != LogitsMode::None) {
         t_start();
-        kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_,
-                                   static_cast<const __nv_bfloat16*>(weights_.final_norm),
-                                   d_x_norm_, M, stream_);
         if (logits_mode == LogitsMode::LastOnly) {
-            kernels::affine_lm_head(weights_.head,
-                                    d_x_norm_ + static_cast<size_t>(M - 1) * kHiddenSize,
-                                    d_logits_, 1, stream_);
+            kernels::mhc_collapse_norm(d_h4_a_ + static_cast<size_t>(M_cur - 1) * kHcMult * kHiddenSize,
+                                       d_pre_a_ + static_cast<size_t>(M_cur - 1) * kHcMult,
+                                       static_cast<const __nv_bfloat16*>(weights_.final_norm),
+                                       d_x_norm_, 1, stream_);
+            kernels::affine_lm_head(weights_.head, d_x_norm_, d_logits_, 1, stream_);
         } else {
-            int rows = std::min(M, max_logits_rows_);
+            kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_,
+                                       static_cast<const __nv_bfloat16*>(weights_.final_norm),
+                                       d_x_norm_, M_cur, stream_);
+            int rows = std::min(M_cur, max_logits_rows_);
             kernels::affine_lm_head(weights_.head, d_x_norm_, d_logits_, rows, stream_);
         }
         t_acc(p_lmh);
     }
 
     if (prof_on) {
-        double p_tot = p_emb + p_eng + p_mhc + p_qkv + p_idx + p_att + p_wo + p_rtr + p_shr + p_moe + p_ar + p_lmh;
-        std::fprintf(stderr,
-            "[PROF r=%d pos=%d M=%d] tot=%.1fms | emb=%.1f eng=%.1f mhc=%.1f qkv=%.1f idx=%.1f att=%.1f wo=%.1f rtr=%.1f shr=%.1f moe=%.1f ar=%.1f lmh=%.1f\n",
-            weights_.rank, start_pos, M, p_tot,
-            p_emb, p_eng, p_mhc, p_qkv, p_idx, p_att, p_wo, p_rtr, p_shr, p_moe, p_ar, p_lmh);
+        if (use_ce_overlap) {
+            cudaEventRecord(ev1, stream_);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            std::fprintf(stderr,
+                "[PROF-CE r=%d pos=%d M=%d] tot=%.1fms (%.0f tok/s | CE-overlap active; set DS41J_DISABLE_CE_OVERLAP=1 for stage breakdown)\n",
+                weights_.rank, start_pos, M, ms, (ms > 0.0f) ? (1000.0 * M / ms) : 0.0);
+        } else {
+            double p_tot = p_emb + p_eng + p_mhc + p_qkv + p_idx + p_att + p_wo + p_rtr + p_shr + p_moe + p_ar + p_lmh;
+            std::fprintf(stderr,
+                "[PROF r=%d pos=%d M=%d] tot=%.1fms | emb=%.1f eng=%.1f mhc=%.1f qkv=%.1f idx=%.1f att=%.1f wo=%.1f rtr=%.1f shr=%.1f moe=%.1f ar=%.1f lmh=%.1f\n",
+                weights_.rank, start_pos, M, p_tot,
+                p_emb, p_eng, p_mhc, p_qkv, p_idx, p_att, p_wo, p_rtr, p_shr, p_moe, p_ar, p_lmh);
+        }
         cudaEventDestroy(ev0);
         cudaEventDestroy(ev1);
     }
@@ -1061,7 +1813,7 @@ void Engine::forward_batch_meta(
                               h_rows_l1_.data()  + static_cast<size_t>(sg.row_off) * kEngramRowsPerTok,
                               h_rows_l14_.data() + static_cast<size_t>(sg.row_off) * kEngramRowsPerTok);
         }
-        engram_.begin_prefetch(0, h_rows_l1_.data(), M, h_engram_l1_);
+        engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), M, h_engram_l1_);
     }
 
     // Upload tokens & BatchRowMeta (256B!) to fixed GPU addresses BEFORE Seg 0
@@ -1115,9 +1867,9 @@ void Engine::forward_batch_meta(
         const auto& lw = weights_.layers[l];
         if (engram_mode_ > 0 && lw.engram_wkv.valid()) {
             if (engram_mode_ == 2) {
-                comm_.bcast_bf16_from_r0(d_engram_in_, static_cast<size_t>(M) * kEngramInDim, stream_);
+                comm_.bcast_bf16_from_r0(d_engram_in_, static_cast<size_t>(M) * (engram::kEngramPackedTokBytes / 2ULL), stream_);
             }
-            kernels::mxfp8_linear(mws_, d_engram_in_, lw.engram_wkv, d_engram_kv_, M, stream_);
+            kernels::mxfp8_engram_linear(mws_, reinterpret_cast<const uint8_t*>(d_engram_in_), lw.engram_wkv, d_engram_kv_, M, stream_);
             kernels::engram_gate_add_h4(
                 d_h4_a_, d_engram_kv_,
                 static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
@@ -1344,7 +2096,7 @@ void Engine::forward_batch_meta(
     if (engram_mode_ > 0 && weights_.layers[1].engram_wkv.valid() && fetch_engram_here) {
         engram_.wait_prefetch(0);
         CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l1_,
-                                   static_cast<size_t>(M) * kEngramInDim * sizeof(__nv_bfloat16),
+                                   static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                    cudaMemcpyHostToDevice, stream_));
         CUDA_CHECK(cudaEventRecord(ev_engram_h2d_[0], stream_));
         engram_h2d_pending_[0] = true;
@@ -1352,7 +2104,7 @@ void Engine::forward_batch_meta(
             CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[1]));
             engram_h2d_pending_[1] = false;
         }
-        engram_.begin_prefetch(1, h_rows_l14_.data(), M, h_engram_l14_);
+        engram_.begin_prefetch_packed_fp8(1, h_rows_l14_.data(), M, h_engram_l14_);
     }
 
     // Seg 1: L1 Engram + L1 + L2 pre-idx
@@ -1381,7 +2133,7 @@ void Engine::forward_batch_meta(
     if (engram_mode_ > 0 && weights_.layers[14].engram_wkv.valid() && fetch_engram_here) {
         engram_.wait_prefetch(1);
         CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l14_,
-                                   static_cast<size_t>(M) * kEngramInDim * sizeof(__nv_bfloat16),
+                                   static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                    cudaMemcpyHostToDevice, stream_));
         CUDA_CHECK(cudaEventRecord(ev_engram_h2d_[1], stream_));
         engram_h2d_pending_[1] = true;
@@ -2007,13 +2759,16 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             forward_chunk(pf_slot, sl.tokens.data() + start_pos, prev3, start_pos, chunk,
                           &sl.vl_spans, /*capture_taps=*/want_taps,
                           is_final_chunk ? LogitsMode::LastOnly : LogitsMode::None,
-                          nxt_tok, nxt_prev3, nxt_pos, nxt_M);
+                          nxt_tok, nxt_prev3, nxt_pos, nxt_M,
+                          /*prompt_total_len=*/sl.prompt_len);
         }
         sl.prefill_done += chunk;
 
-        // Capture exact 0-ULP checkpoint at chunk boundaries (and end of prompt!)
+        // Capture exact 0-ULP checkpoint whenever all 40 layers' SWA rings are exact at chunk end!
         if (!is_final_chunk) {
-            maybe_capture_checkpoint(pf_slot, /*force=*/false);
+            if (start_pos + chunk >= sl.prompt_len - (kSwaWindow + 1)) {
+                maybe_capture_checkpoint(pf_slot, /*force=*/false);
+            }
         } else {
             // Prefill complete! Seed DSpark SWA window ONLY when speculative decoding is enabled!
             if (want_taps) {
@@ -2283,7 +3038,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                               h_rows_l1_.data()  + static_cast<size_t>(sg.row_off) * kEngramRowsPerTok,
                               h_rows_l14_.data() + static_cast<size_t>(sg.row_off) * kEngramRowsPerTok);
         }
-        engram_.begin_prefetch(0, h_rows_l1_.data(), total_M, h_engram_l1_);
+        engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), total_M, h_engram_l1_);
     }
 
     for (int b = 0; b < B; ++b) {

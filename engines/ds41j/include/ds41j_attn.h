@@ -372,9 +372,11 @@ void csa2_sparse_flash_attn(
     int start_pos, int M, int heads_local,
     cudaStream_t s,
     const double* post_inv_freq = nullptr,  // non-null => fuse inverse RoPE + FP8 QDQ into epilogue!
-    uint8_t* out_fp8 = nullptr,             // optional fused linear MXFP8 output for wo_a (M<=16)!
+    uint8_t* out_fp8 = nullptr,             // optional fused MXFP8 output for wo_a (linear M<=16 or swz128x4 M>16)
     uint8_t* out_sc_lin = nullptr,
-    bool fuse_commit_swa = false            // true (M<=16) => fuse kv_commit_swa_ring into splitkv_merge!
+    bool fuse_commit_swa = false,           // true (M<=16) => fuse kv_commit_swa_ring into splitkv_merge!
+    bool out_fp8_swz128x4 = false,          // true (M>16 prefill) => write G x [M,4096] FP8 + G x [m_pad,128] 128x4 scales
+    int topk_row_off = 0                    // row offset into aws.d_topk_comp / d_topk_staged (for Decoder Pyramid!)
 );
 
 // CUDA-Graph-safe & multi-slot batched CSA2 FlashAttention using device `BatchRowMeta` (M <= 16)

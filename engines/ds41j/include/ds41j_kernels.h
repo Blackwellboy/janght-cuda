@@ -78,6 +78,16 @@ void mxfp8_dual_linear(
     bool x_already_quantized = false
 );
 
+// Wave 5A-1: Zero-BF16-roundtrip exact 0-ULP Engram raw packed [M, 6336] (6144B FP8 + 192B UE8M0) -> MXFP8 linear!
+void mxfp8_engram_linear(
+    MxFp8Workspace& ws,
+    const uint8_t* x_packed_fp8,
+    const MxFp8Linear& w,
+    __nv_bfloat16* y,
+    int M,
+    cudaStream_t s
+);
+
 // Fused M<=16 QKV Blackwell Megakernel Pipeline (3 launches replacing 11!):
 //  1. Single dual Split-K MMA for wq_a + wkv (reads pre-quantized X from mHC epilogue!)
 //  2. Single k_qkv_post_norm_rope_quant (reduces wq_a+wkv, RMSNorms both, quantizes d_qr_ -> FP8,
@@ -223,7 +233,8 @@ void janght_moe_routed_forward(
     int M, int topk, float swiglu_limit,
     bool add_to_y,
     cudaStream_t s,
-    cudaEvent_t wait_before_combine = nullptr
+    cudaEvent_t wait_before_combine = nullptr,
+    cudaEvent_t half0_done_ev = nullptr
 );
 
 // Standalone fused SwiGLU (limit=10.0) for shared expert: out = silu(min(g, lim)) * clamp(u, -lim, lim)
