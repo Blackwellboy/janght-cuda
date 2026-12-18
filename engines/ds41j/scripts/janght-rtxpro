@@ -3,21 +3,23 @@
 # janght-rtxpro — Unified Frontier Runtime CLI for 1x / 2x / 4x RTX PRO 6000
 #                 Blackwell (sm_120a) DeepSeek-V4.1-Flash-1214 JANGHT1.4 / 3.0
 #
-# Supports all 4 RTX PRO 6000 profiles out of the box (zero hardcoded thermal/
-# power throttle assumptions — adapts automatically to workstation 250W Max-Q,
-# 300W-600W Server/Max-P, or multi-GPU PCIe Gen5 topologies):
+# Standardized to match DGX Spark's `ergospark` / `k3spark` operator UX:
+#   discover | doctor   Probe RTX PRO GPUs, PCIe topology, packs & Engram, recommend profile
+#   install  | build    Build CUDA sm_120a/121a runtime + Rust ds41-serve frontend
+#   pack                Pack HF JANGHT1.4 / JANGHT3.0 weights into rank{0..tp-1}.ds41j
+#   start    | up       Start ds41-serve (OpenAI + Anthropic + VL), save args & wait /health
+#   restart  | reload   Cleanly stop and restart with previous (or new) start options
+#   stop     | down     Gracefully stop running ds41-serve instance
+#   status   | ps       Live unthrottled GPU telemetry + PID + /health + /metrics
+#   logs     | log      Tail recent server logs (optional line count or -f)
+#   bench               Run ds41j_bench (0-ULP parity, AR, DSpark+SAM, Prefix, 1M, Batch, VL)
+#
+# Profiles (--profile):
+#   auto   : Auto-select best profile from detected GPU count & local packs
 #   4x-3.0 : 4x RTX PRO 6000 (TP=4, DCP=4) + JANGHT3.0 (44.8-55.5 GiB/GPU, 0 HostMapped)
 #   2x-3.0 : 2x RTX PRO 6000 (TP=2, DCP=2) + JANGHT3.0 (91.1 GiB/GPU + 7.0-7.3 GiB HostMapped)
 #   2x-1.4 : 2x RTX PRO 6000 (TP=2, DCP=2) + JANGHT1.4 (48.3-48.6 GiB/GPU, 0 HostMapped)
 #   1x-1.4 : 1x RTX PRO 6000 (TP=1)        + JANGHT1.4 (90.9 GiB GPU + 3.6 GiB HostMapped)
-#
-# Subcommands:
-#   build  [--cuda-arch 120a] [--build-dir DIR] [--no-rust]
-#   pack   --model HF_DIR --out PACK_DIR --tp <1|2|4> [--rank <0..tp-1|all>]
-#   start  --profile <4x-3.0|2x-3.0|2x-1.4|1x-1.4> [options]
-#   stop   [--pid-file FILE]
-#   status [--port PORT]
-#   bench  --profile <4x-3.0|2x-3.0|2x-1.4|1x-1.4> [--mode all|parity|perf|prefix|batch|ctx|vision] [--vision] [--probes 3] [--test-1m]
 # ============================================================================
 set -euo pipefail
 
@@ -30,39 +32,49 @@ MODELS_ROOT="${DS41J_MODELS_ROOT:-/srv/models}"
 PACKS_ROOT="${DS41J_PACKS_ROOT:-${MODELS_ROOT}/janght-packs}"
 PID_FILE="${DS41J_PID_FILE:-${BUILD_DIR}/ds41-serve.pid}"
 LOG_FILE="${DS41J_LOG_FILE:-${BUILD_DIR}/ds41-serve.log}"
+STATE_ARGS_FILE="${DS41J_STATE_ARGS_FILE:-${BUILD_DIR}/.last_start_args}"
+STATE_PORT_FILE="${DS41J_STATE_PORT_FILE:-${BUILD_DIR}/.last_port}"
 
 usage() {
     cat <<'EOF'
-Usage: janght-rtxpro <command> [options]
+janght-rtxpro — Unified RTX PRO 6000 Blackwell (sm_120a) Runtime CLI
+                DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0 / JANGHT1.4
 
-Commands:
-  build   Build C++/CUDA sm_120a runtime (libds41j.so, ds41j_pack, ds41j_bench) and Rust ds41-serve
-  pack    Pack HuggingFace JANGHT1.4 or JANGHT3.0 weights into rank{0..tp-1}.ds41j
-  start   Start ds41-serve HTTP server (OpenAI /v1/chat/completions + Anthropic /v1/messages + VL)
-  stop    Gracefully stop running ds41-serve instance
-  status  Show live GPU telemetry (clocks, watts, temps, VRAM) and /health + /metrics
-  bench   Run ds41j_bench (0-ULP parity, Pure AR, DSpark+SAM, Prefix Cache, Long Context, Batching, VL)
+Usage:
+  ./janght-rtxpro discover
+      Probe RTX PRO GPUs, PCIe P2P topology, NVMe packs & 1214 Engram, and recommend a profile.
 
-Profiles (--profile):
-  4x-3.0  TP=4 PCIe P2P (GPUs 0,1,2,3) | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0
-  2x-3.0  TP=2 PCIe P2P (GPUs 0,1)     | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0
-  2x-1.4  TP=2 PCIe P2P (GPUs 0,1)     | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4
-  1x-1.4  TP=1 Single GPU (GPU 0)      | DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4
+  ./janght-rtxpro install [--cuda-arch 120a|121a] [--build-dir DIR] [--no-rust]
+      Build C++/CUDA runtime (libds41j.so, ds41j_pack, ds41j_bench) and Rust ds41-serve.
 
-Common Options:
-  --profile NAME        One of: 4x-3.0, 2x-3.0, 2x-1.4, 1x-1.4
-  --pack PATH           Override rank0.ds41j path
-  --tokenizer PATH      Override tokenizer.json path
-  --tp N                Override tensor-parallel degree (1, 2, or 4)
-  --gpus CSV            Override GPU IDs (e.g. 0,1,2,3 or 0,1 or 0)
-  --engram DIR          Override shared 1214 Engram NVMe directory
-  --bind ADDR           HTTP bind address for start (default: 0.0.0.0:8080)
-  --max-slots N         Concurrent request slots (default: 16 on 4x/2x-1.4, 8 on 2x-3.0/1x-1.4)
-  --kv-tokens N         KV pool tokens (default: 1048576 => ~901 MiB cluster-wide 1M KV!)
-  --vision              Enable opt-in native 1214 Vision encoder (0 overhead when off)
-  --foreground          Run start in foreground instead of daemonizing
-  --build-dir DIR       Build directory (default: <repo>/build-rtxpro)
-  --cuda-arch ARCH      CUDA arch for build (default: 120a for RTX PRO; use 121a for DGX Spark)
+  ./janght-rtxpro pack --model <hf_dir> --out <pack_dir> --tp <1|2|4>
+  ./janght-rtxpro pack --profile <4x-3.0|2x-3.0|2x-1.4|1x-1.4>
+      Pack HuggingFace JANGHT1.4 / JANGHT3.0 safetensors into rank{0..tp-1}.ds41j.
+
+  ./janght-rtxpro start [--profile auto|4x-3.0|2x-3.0|2x-1.4|1x-1.4] [--port 8080]
+                        [--listen 0.0.0.0] [--model <hf_or_pack>] [--model-name <id>]
+                        [--api-key <key>] [--max-conc 16] [--kv-tokens 1048576]
+                        [--vision] [--no-dspark] [--no-wait] [--foreground]
+      Start ds41-serve (OpenAI /v1/chat/completions, Anthropic /v1/messages, Native 1214 VL)
+      and wait until /health reports ready.
+
+  ./janght-rtxpro restart [same flags as start; omit to reuse last start flags]
+      Cleanly stop and restart ds41-serve.
+
+  ./janght-rtxpro stop
+      Gracefully stop ds41-serve.
+
+  ./janght-rtxpro status [--port PORT]
+      Show live GPU telemetry (watts, limits, clocks, temps, VRAM), PID, /health & /metrics.
+
+  ./janght-rtxpro logs [N|-f]
+      Show recent ds41-serve log lines (default: 60; pass -f to follow).
+
+  ./janght-rtxpro bench [--profile auto|4x-3.0|2x-3.0|2x-1.4|1x-1.4] [--mode all] [--probes 3] [--vision] [--test-1m]
+      Run full 0-ULP parity & frontier throughput benchmark suite.
+
+Command Aliases (matching DGX Spark ergospark / k3spark):
+  discover|doctor  install|build  start|up  restart|reload  stop|down  status|ps  logs|log
 EOF
 }
 
@@ -74,9 +86,42 @@ print_gpu_telemetry() {
     fi
 }
 
+detect_gpu_count() {
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | wc -l | tr -d ' '
+    else
+        echo "0"
+    fi
+}
+
+auto_select_profile() {
+    local ngpu
+    ngpu="$(detect_gpu_count)"
+    if [[ "${ngpu}" -ge 4 && -f "${PACKS_ROOT}/janght30-tp4/rank0.ds41j" ]]; then
+        echo "4x-3.0"
+    elif [[ "${ngpu}" -ge 2 && -f "${PACKS_ROOT}/janght30-tp2/rank0.ds41j" ]]; then
+        echo "2x-3.0"
+    elif [[ "${ngpu}" -ge 2 && -f "${PACKS_ROOT}/janght14-tp2/rank0.ds41j" ]]; then
+        echo "2x-1.4"
+    elif [[ "${ngpu}" -ge 1 && -f "${PACKS_ROOT}/janght14-tp1/rank0.ds41j" ]]; then
+        echo "1x-1.4"
+    elif [[ "${ngpu}" -ge 4 ]]; then
+        echo "4x-3.0"
+    elif [[ "${ngpu}" -ge 2 ]]; then
+        echo "2x-1.4"
+    else
+        echo "1x-1.4"
+    fi
+}
+
 resolve_profile() {
     local prof="$1"
-    case "$prof" in
+    if [[ "${prof}" == "auto" ]]; then
+        prof="$(auto_select_profile)"
+        echo "[janght-rtxpro] Auto-selected profile: ${prof}"
+    fi
+    RESOLVED_PROFILE="${prof}"
+    case "${prof}" in
         4x-3.0)
             PROF_TP=4
             PROF_GPUS="0,1,2,3"
@@ -114,10 +159,55 @@ resolve_profile() {
             PROF_KV=1048576
             ;;
         *)
-            echo "ERROR: Unknown --profile '${prof}'. Expected one of: 4x-3.0, 2x-3.0, 2x-1.4, 1x-1.4" >&2
+            echo "ERROR: Unknown --profile '${prof}'. Expected: auto, 4x-3.0, 2x-3.0, 2x-1.4, 1x-1.4" >&2
             exit 2
             ;;
     esac
+}
+
+cmd_discover() {
+    echo "================================================================"
+    echo "  janght-rtxpro Hardware & Pack Discovery"
+    echo "================================================================"
+    local ngpu
+    ngpu="$(detect_gpu_count)"
+    echo "Detected GPUs : ${ngpu}"
+    print_gpu_telemetry
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        echo "--- Compute Capability & PCIe Link ---"
+        nvidia-smi --query-gpu=index,compute_cap,pcie.link.gen.current,pcie.link.width.current --format=csv
+        if [[ "${ngpu}" -gt 1 ]]; then
+            echo "--- PCIe P2P Topology ---"
+            nvidia-smi topo -m 2>/dev/null | head -n 12 || true
+        fi
+    fi
+    echo "--- Staged Packs & Shared 1214 Engram (${PACKS_ROOT}) ---"
+    for p in janght30-tp4 janght30-tp2 janght14-tp2 janght14-tp1; do
+        if [[ -f "${PACKS_ROOT}/${p}/rank0.ds41j" ]]; then
+            local sz
+            sz="$(du -sh "${PACKS_ROOT}/${p}" 2>/dev/null | awk '{print $1}')"
+            echo "  [OK]   ${p}: ${PACKS_ROOT}/${p}/rank0.ds41j (${sz})"
+        else
+            echo "  [MISS] ${p}: ${PACKS_ROOT}/${p}/rank0.ds41j"
+        fi
+    done
+    if [[ -d "${PACKS_ROOT}/engram" ]]; then
+        echo "  [OK]   engram: ${PACKS_ROOT}/engram"
+    else
+        echo "  [MISS] engram: ${PACKS_ROOT}/engram"
+    fi
+    echo "--- Build Artifacts (${BUILD_DIR}) ---"
+    [[ -f "${BUILD_DIR}/libds41j.so" ]] && echo "  [OK]   libds41j.so" || echo "  [MISS] libds41j.so (run: janght-rtxpro install)"
+    [[ -x "${BUILD_DIR}/ds41j_bench" ]] && echo "  [OK]   ds41j_bench" || echo "  [MISS] ds41j_bench"
+    local serve_bin="${BUILD_DIR}/cargo-target/release/ds41-serve"
+    [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/front/target/release/ds41-serve"
+    [[ -x "${serve_bin}" ]] && echo "  [OK]   ds41-serve (${serve_bin})" || echo "  [MISS] ds41-serve"
+    local rec
+    rec="$(auto_select_profile)"
+    echo "================================================================"
+    echo "Recommended profile: ${rec}"
+    echo "Quick start:         ./janght-rtxpro start --profile ${rec}"
+    echo "================================================================"
 }
 
 cmd_build() {
@@ -129,12 +219,16 @@ cmd_build() {
             --build-dir) BUILD_DIR="$2"; shift 2 ;;
             --no-rust)   build_rust=0; shift ;;
             -h|--help)   usage; exit 0 ;;
-            *) echo "Unknown build option: $1" >&2; exit 2 ;;
+            *) echo "Unknown install/build option: $1" >&2; exit 2 ;;
         esac
     done
+    if ! command -v nvcc >/dev/null 2>&1 && [[ -x /usr/local/cuda/bin/nvcc ]]; then
+        export PATH="/usr/local/cuda/bin:${PATH}"
+    fi
     echo "[janght-rtxpro] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR}..."
     cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_ARCHITECTURES="${cuda_arch}" \
         -DDS41J_CUDA_ARCH="${cuda_arch}"
     cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 16)"
 
@@ -156,14 +250,15 @@ cmd_build() {
             echo "[janght-rtxpro] Warning: cargo not found; skipping Rust ds41-serve build."
         fi
     fi
-    echo "[janght-rtxpro] Build complete!"
+    echo "[janght-rtxpro] Install/build complete!"
 }
 
 cmd_pack() {
-    local model="" out="" tp=""
+    local profile="" model="" out="" tp=""
     local extra=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --profile)   profile="$2"; shift 2 ;;
             --model)     model="$2"; shift 2 ;;
             --out)       out="$2"; shift 2 ;;
             --tp)        tp="$2"; shift 2 ;;
@@ -172,38 +267,71 @@ cmd_pack() {
             *)           extra+=("$1"); shift ;;
         esac
     done
+    if [[ -n "${profile}" ]]; then
+        resolve_profile "${profile}"
+        model="${model:-${PROF_MODEL}}"
+        out="${out:-$(dirname "${PROF_PACK}")}"
+        tp="${tp:-${PROF_TP}}"
+    fi
     if [[ -z "${model}" || -z "${out}" || -z "${tp}" ]]; then
-        echo "ERROR: pack requires --model <hf_dir> --out <pack_dir> --tp <1|2|4>" >&2
+        echo "ERROR: pack requires --profile <name> OR --model <hf_dir> --out <pack_dir> --tp <1|2|4>" >&2
         exit 2
     fi
     "${BUILD_DIR}/ds41j_pack" --model "${model}" --out "${out}" --tp "${tp}" "${extra[@]}"
 }
 
 cmd_start() {
-    local profile="4x-3.0"
-    local pack="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
-    local bind="0.0.0.0:8080" max_slots="" kv_tokens="" vision=0 fg=0 model_name=""
+    local orig_args=("$@")
+    local profile="auto"
+    local pack="" model_arg="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
+    local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" model_name="" api_key=""
+    local vision=0 no_dspark=0 no_wait=0 fg=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --profile)    profile="$2"; shift 2 ;;
-            --pack)       pack="$2"; shift 2 ;;
-            --tokenizer)  tokenizer="$2"; shift 2 ;;
-            --tp)         tp="$2"; shift 2 ;;
-            --gpus)       gpus="$2"; shift 2 ;;
-            --engram)     engram="$2"; shift 2 ;;
-            --bind)       bind="$2"; shift 2 ;;
-            --max-slots)  max_slots="$2"; shift 2 ;;
-            --kv-tokens)  kv_tokens="$2"; shift 2 ;;
-            --model-name) model_name="$2"; shift 2 ;;
-            --vision)     vision=1; shift ;;
-            --foreground) fg=1; shift ;;
-            --build-dir)  BUILD_DIR="$2"; shift 2 ;;
-            --pid-file)   PID_FILE="$2"; shift 2 ;;
-            --log-file)   LOG_FILE="$2"; shift 2 ;;
-            -h|--help)    usage; exit 0 ;;
+            --profile)               profile="$2"; shift 2 ;;
+            --pack)                  pack="$2"; shift 2 ;;
+            --model)                 model_arg="$2"; shift 2 ;;
+            --tokenizer)             tokenizer="$2"; shift 2 ;;
+            --tp)                    tp="$2"; shift 2 ;;
+            --gpus)                  gpus="$2"; shift 2 ;;
+            --engram)                engram="$2"; shift 2 ;;
+            --bind)                  bind="$2"; shift 2 ;;
+            --listen)                listen="$2"; shift 2 ;;
+            --port)                  port="$2"; shift 2 ;;
+            --max-slots|--max-conc)  max_slots="$2"; shift 2 ;;
+            --kv-tokens)             kv_tokens="$2"; shift 2 ;;
+            --model-name)            model_name="$2"; shift 2 ;;
+            --api-key)               api_key="$2"; shift 2 ;;
+            --vision)                vision=1; shift ;;
+            --no-dspark)             no_dspark=1; shift ;;
+            --no-wait)               no_wait=1; shift ;;
+            --foreground)            fg=1; shift ;;
+            --build-dir)             BUILD_DIR="$2"; shift 2 ;;
+            --pid-file)              PID_FILE="$2"; shift 2 ;;
+            --log-file)              LOG_FILE="$2"; shift 2 ;;
+            -h|--help)               usage; exit 0 ;;
             *) echo "Unknown start option: $1" >&2; exit 2 ;;
         esac
     done
+
+    # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
+    if [[ -n "${model_arg}" ]]; then
+        if [[ -f "${model_arg}" && "${model_arg}" == *.ds41j ]]; then
+            pack="${pack:-${model_arg}}"
+        elif [[ -d "${model_arg}" ]]; then
+            [[ -f "${model_arg}/tokenizer.json" ]] && tokenizer="${tokenizer:-${model_arg}/tokenizer.json}"
+            [[ -z "${model_name}" ]] && model_name="$(basename "${model_arg}")"
+            if [[ "${profile}" == "auto" ]]; then
+                local ngpu
+                ngpu="$(detect_gpu_count)"
+                if [[ "${model_arg}" == *1.4* ]]; then
+                    profile="$([[ "${ngpu}" -ge 2 ]] && echo "2x-1.4" || echo "1x-1.4")"
+                else
+                    profile="$([[ "${ngpu}" -ge 4 ]] && echo "4x-3.0" || echo "2x-3.0")"
+                fi
+            fi
+        fi
+    fi
 
     resolve_profile "${profile}"
     tp="${tp:-${PROF_TP}}"
@@ -213,22 +341,36 @@ cmd_start() {
     max_slots="${max_slots:-${PROF_SLOTS}}"
     kv_tokens="${kv_tokens:-${PROF_KV}}"
     model_name="${model_name:-${PROF_MODEL_NAME}}"
+    if [[ -z "${bind}" ]]; then
+        bind="${listen}:${port}"
+    else
+        port="${bind##*:}"
+    fi
 
     local lib_path="${BUILD_DIR}/libds41j.so"
     local serve_bin="${BUILD_DIR}/cargo-target/release/ds41-serve"
     [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/front/target/release/ds41-serve"
     if [[ ! -f "${lib_path}" ]]; then
-        echo "ERROR: ${lib_path} not found. Run: janght-rtxpro build" >&2
+        echo "ERROR: ${lib_path} not found. Run: ./janght-rtxpro install" >&2
         exit 1
     fi
     if [[ ! -x "${serve_bin}" ]]; then
-        echo "ERROR: ds41-serve binary not found at ${serve_bin}. Run: janght-rtxpro build" >&2
+        echo "ERROR: ds41-serve binary not found at ${serve_bin}. Run: ./janght-rtxpro install" >&2
         exit 1
     fi
     if [[ ! -f "${pack}" ]]; then
-        echo "ERROR: pack not found at ${pack}. Run: janght-rtxpro pack ..." >&2
+        echo "ERROR: pack not found at ${pack}. Run: ./janght-rtxpro pack --profile ${RESOLVED_PROFILE}" >&2
         exit 1
     fi
+
+    # Persist start arguments & port for `restart` and `status`
+    mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${STATE_ARGS_FILE}")"
+    if [[ "${#orig_args[@]}" -gt 0 ]]; then
+        printf '%q ' "${orig_args[@]}" > "${STATE_ARGS_FILE}"
+    else
+        printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
+    fi
+    echo "${port}" > "${STATE_PORT_FILE}"
 
     local args=(
         --lib "${lib_path}"
@@ -238,6 +380,7 @@ cmd_start() {
         --pack "${pack}"
         --tokenizer "${tokenizer}"
         --max-slots "${max_slots}"
+        --model-name "${model_name}"
     )
     if [[ "${bind}" != 127.0.0.1:* && "${bind}" != localhost:* ]]; then
         args+=(--allow-remote-bind)
@@ -248,26 +391,58 @@ cmd_start() {
     if [[ "${vision}" -eq 1 ]]; then
         args+=(--vision)
     fi
+    if [[ -n "${api_key}" ]]; then
+        args+=(--api-key "${api_key}")
+    fi
 
     export DS41J_ENGRAM_DIR="${engram}"
     export DS41_MAX_MODEL_LEN="1048576"
     export DS41_KV_TOKENS="${kv_tokens}"
     export DS41_MIN_FREE_MIB="1024"
     export DS41_SERVED_MODEL_NAME="${model_name}"
+    if [[ "${no_dspark}" -eq 1 ]]; then
+        export DS41J_DISABLE_SPEC="1"
+    fi
     if [[ "${tp}" -eq 1 ]]; then
         export CUDA_VISIBLE_DEVICES="${gpus}"
     fi
 
     print_gpu_telemetry
-    echo "[janght-rtxpro] Starting ds41-serve (${profile}, tp=${tp}, gpus=${gpus}, bind=${bind}, kv_tokens=${kv_tokens}, vision=${vision})"
+    echo "[janght-rtxpro] Starting ds41-serve (profile=${RESOLVED_PROFILE}, tp=${tp}, gpus=${gpus}, bind=${bind}, kv_tokens=${kv_tokens}, vision=${vision}, auth=$([[ -n "${api_key}" ]] && echo ON || echo OFF))"
     if [[ "${fg}" -eq 1 ]]; then
         exec "${serve_bin}" "${args[@]}"
-    else
-        mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")"
-        nohup "${serve_bin}" "${args[@]}" >"${LOG_FILE}" 2>&1 </dev/null &
-        local pid=$!
-        echo "${pid}" > "${PID_FILE}"
-        echo "[janght-rtxpro] Launched PID ${pid} | log: ${LOG_FILE}"
+    fi
+
+    nohup "${serve_bin}" "${args[@]}" >"${LOG_FILE}" 2>&1 </dev/null &
+    local pid=$!
+    echo "${pid}" > "${PID_FILE}"
+    echo "[janght-rtxpro] Launched PID ${pid} | log: ${LOG_FILE}"
+
+    if [[ "${no_wait}" -eq 0 ]] && command -v curl >/dev/null 2>&1; then
+        echo -n "[janght-rtxpro] Waiting for http://127.0.0.1:${port}/health "
+        local ready=0
+        for _ in $(seq 1 180); do
+            if ! kill -0 "${pid}" 2>/dev/null; then
+                echo " FAILED (process exited)"
+                tail -n 40 "${LOG_FILE}" >&2 || true
+                exit 1
+            fi
+            if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+                ready=1
+                break
+            fi
+            echo -n "."
+            sleep 1
+        done
+        if [[ "${ready}" -eq 1 ]]; then
+            echo " READY!"
+            echo "[janght-rtxpro] OpenAI API    : http://${bind}/v1/chat/completions"
+            echo "[janght-rtxpro] Anthropic API : http://${bind}/v1/messages"
+            echo "[janght-rtxpro] Model ID      : ${model_name}"
+        else
+            echo " TIMEOUT (still loading; check: ./janght-rtxpro logs -f)"
+            exit 1
+        fi
     fi
 }
 
@@ -298,8 +473,22 @@ cmd_stop() {
     fi
 }
 
+cmd_restart() {
+    cmd_stop || true
+    if [[ $# -gt 0 ]]; then
+        cmd_start "$@"
+    elif [[ -f "${STATE_ARGS_FILE}" ]]; then
+        local saved
+        saved="$(cat "${STATE_ARGS_FILE}")"
+        eval "set -- ${saved}"
+        cmd_start "$@"
+    else
+        cmd_start --profile auto
+    fi
+}
+
 cmd_status() {
-    local port="8080"
+    local port=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --port)    port="$2"; shift 2 ;;
@@ -307,15 +496,21 @@ cmd_status() {
             *) echo "Unknown status option: $1" >&2; exit 2 ;;
         esac
     done
+    if [[ -z "${port}" && -f "${STATE_PORT_FILE}" ]]; then
+        port="$(cat "${STATE_PORT_FILE}")"
+    fi
+    port="${port:-8080}"
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]]; then
         local pid
         pid="$(cat "${PID_FILE}")"
         if kill -0 "${pid}" 2>/dev/null; then
-            echo "[janght-rtxpro] Server RUNNING (PID ${pid})"
+            echo "[janght-rtxpro] Server RUNNING (PID ${pid}, port ${port})"
         else
             echo "[janght-rtxpro] Stale PID file (${pid} not running)"
         fi
+    else
+        echo "[janght-rtxpro] Server STOPPED"
     fi
     if command -v curl >/dev/null 2>&1; then
         echo "--- /health ---"
@@ -327,8 +522,20 @@ cmd_status() {
     fi
 }
 
+cmd_logs() {
+    if [[ ! -f "${LOG_FILE}" ]]; then
+        echo "[janght-rtxpro] No log file at ${LOG_FILE}" >&2
+        exit 1
+    fi
+    if [[ "${1:-}" == "-f" || "${1:-}" == "--follow" ]]; then
+        exec tail -f -n 60 "${LOG_FILE}"
+    fi
+    local n="${1:-60}"
+    tail -n "${n}" "${LOG_FILE}"
+}
+
 cmd_bench() {
-    local profile="4x-3.0"
+    local profile="auto"
     local pack="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
     local extra=()
     while [[ $# -gt 0 ]]; do
@@ -368,12 +575,15 @@ fi
 SUBCMD="$1"
 shift
 case "${SUBCMD}" in
-    build)     cmd_build "$@" ;;
-    pack)      cmd_pack "$@" ;;
-    start)     cmd_start "$@" ;;
-    stop)      cmd_stop "$@" ;;
-    status)    cmd_status "$@" ;;
-    bench)     cmd_bench "$@" ;;
-    -h|--help) usage ;;
-    *)         echo "Unknown command: ${SUBCMD}" >&2; usage; exit 2 ;;
+    discover|doctor) cmd_discover "$@" ;;
+    install|build)   cmd_build "$@" ;;
+    pack)            cmd_pack "$@" ;;
+    start|up)        cmd_start "$@" ;;
+    restart|reload)  cmd_restart "$@" ;;
+    stop|down)       cmd_stop "$@" ;;
+    status|ps)       cmd_status "$@" ;;
+    logs|log)        cmd_logs "$@" ;;
+    bench)           cmd_bench "$@" ;;
+    -h|--help|help)  usage ;;
+    *)               echo "Unknown command: ${SUBCMD}" >&2; usage; exit 2 ;;
 esac

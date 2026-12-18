@@ -21,9 +21,11 @@ static NEXT_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAX_TOKENS: i32 = 8192;
 
+static MODEL_NAME_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static API_KEY_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
 fn served_model_name(default: &'static str) -> &'static str {
-    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    match OVERRIDE.get_or_init(|| {
+    match MODEL_NAME_OVERRIDE.get_or_init(|| {
         std::env::var("DS41_SERVED_MODEL_NAME")
             .ok()
             .map(|v| v.trim().to_string())
@@ -33,6 +35,28 @@ fn served_model_name(default: &'static str) -> &'static str {
         Some(v) => v.as_str(),
         None => default,
     }
+}
+
+fn configured_api_key() -> Option<&'static str> {
+    API_KEY_OVERRIDE
+        .get_or_init(|| {
+            std::env::var("DS41_API_KEY")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .as_deref()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn format_anthropic_usage_fields(
@@ -139,6 +163,8 @@ struct CliConfig {
     allow_remote_bind: bool,
     vision: bool,
     vision_pack: Option<String>,
+    api_key: Option<String>,
+    model_name: Option<String>,
 }
 
 impl CliConfig {
@@ -192,6 +218,8 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
         allow_remote_bind: false,
         vision: false,
         vision_pack: None,
+        api_key: None,
+        model_name: None,
     };
 
     let mut i = 1usize;
@@ -266,6 +294,20 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
                 cfg.vision = true;
             }
             "--max-slots" => cli_slots = Some(take_val()?),
+            "--api-key" => {
+                let v = take_val()?;
+                let t = v.trim().to_string();
+                if !t.is_empty() {
+                    cfg.api_key = Some(t);
+                }
+            }
+            "--model-name" => {
+                let v = take_val()?;
+                let t = v.trim().to_string();
+                if !t.is_empty() {
+                    cfg.model_name = Some(t);
+                }
+            }
             "--glp" => {
                 let v = take_val()?;
                 if v.is_empty() || v.starts_with("--") {
@@ -3843,22 +3885,48 @@ fn request_target(req: &str, allow_remote_bind: bool) -> Result<(&str, &str), St
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let path = raw_path.split_once('?').map(|(p, _)| p).unwrap_or(raw_path);
-    if method == "POST" {
-        let mut seen_host = false;
-        for line in lines.take_while(|line| !line.is_empty()) {
-            if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("host") {
-                    let host = value.trim();
-                    if seen_host || host.is_empty() || (!allow_remote_bind && !loopback_host(host)) {
-                        return Err(http_json_error("403 Forbidden", r#"{"error":"expected a loopback Host"}"#));
+    let mut seen_host = false;
+    let mut auth_ok = false;
+    let expected_key = configured_api_key();
+    let auth_exempt = matches!((method, path), ("GET", "/health") | ("GET", "/metrics"))
+        || method.eq_ignore_ascii_case("OPTIONS");
+
+    for line in lines.take_while(|line| !line.is_empty()) {
+        if let Some((name, value)) = line.split_once(':') {
+            let hname = name.trim();
+            let hval = value.trim();
+            if method == "POST" && hname.eq_ignore_ascii_case("host") {
+                if seen_host || hval.is_empty() || (!allow_remote_bind && !loopback_host(hval)) {
+                    return Err(http_json_error("403 Forbidden", r#"{"error":"expected a loopback Host"}"#));
+                }
+                seen_host = true;
+            }
+            if let Some(key) = expected_key {
+                if hname.eq_ignore_ascii_case("authorization") {
+                    let token = hval
+                        .strip_prefix("Bearer ")
+                        .or_else(|| hval.strip_prefix("bearer "))
+                        .unwrap_or(hval)
+                        .trim();
+                    if constant_time_eq(token.as_bytes(), key.as_bytes()) {
+                        auth_ok = true;
                     }
-                    seen_host = true;
+                } else if hname.eq_ignore_ascii_case("x-api-key") {
+                    if constant_time_eq(hval.as_bytes(), key.as_bytes()) {
+                        auth_ok = true;
+                    }
                 }
             }
         }
-        if !seen_host {
-            return Err(http_json_error("400 Bad Request", r#"{"error":"missing Host header"}"#));
-        }
+    }
+    if method == "POST" && !seen_host {
+        return Err(http_json_error("400 Bad Request", r#"{"error":"missing Host header"}"#));
+    }
+    if expected_key.is_some() && !auth_exempt && !auth_ok {
+        return Err(http_json_error(
+            "401 Unauthorized",
+            r#"{"error":{"message":"invalid or missing API key","type":"authentication_error"}}"#,
+        ));
     }
     Ok((method, path))
 }
@@ -5837,6 +5905,13 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if let Some(ref key) = cli.api_key {
+        let _ = API_KEY_OVERRIDE.set(Some(key.clone()));
+    }
+    if let Some(ref mname) = cli.model_name {
+        let _ = MODEL_NAME_OVERRIDE.set(Some(json_escape(mname)));
+    }
 
     if !cli.is_worker_mode() {
         if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {

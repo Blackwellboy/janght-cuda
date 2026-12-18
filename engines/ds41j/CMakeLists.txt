@@ -1,4 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
+
+# Target Blackwell architecture (must be set before project(LANGUAGES CUDA) for CMake 3.28+ / CUDA 13!):
+#   - sm_120a: RTX PRO 6000 Blackwell Workstation / Max-Q (188 SMs, PCIe P2P)
+#   - sm_121a: NVIDIA DGX Spark GB10 (48 SMs, ConnectX-7 RoCEv2)
+# Override via -DDS41J_CUDA_ARCH=120a (RTX PRO), 121a (Spark), or "120a;121a" (fatbin).
+set(DS41J_CUDA_ARCH "120a;121a" CACHE STRING "CUDA SM architecture(s) (120a=RTX PRO, 121a=DGX Spark)")
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+  set(CMAKE_CUDA_ARCHITECTURES "${DS41J_CUDA_ARCH}")
+endif()
+
 project(ds41j LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -8,12 +18,6 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
-
-# Target Blackwell architecture:
-#   - sm_120a: RTX PRO 6000 Blackwell Workstation / Max-Q (188 SMs, PCIe P2P)
-#   - sm_121a: NVIDIA DGX Spark GB10 (48 SMs, ConnectX-7 RoCEv2)
-# Override via -DDS41J_CUDA_ARCH=120a (RTX PRO), 121a (Spark), or "120a;121a" (fatbin).
-set(DS41J_CUDA_ARCH "120a;121a" CACHE STRING "CUDA SM architecture(s) (120a=RTX PRO, 121a=DGX Spark)")
 
 find_library(IBVERBS_LIB ibverbs)
 find_path(IBVERBS_INCLUDE_DIR infiniband/verbs.h)
