@@ -859,24 +859,44 @@ void Engine::forward_chunk(
         kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M, stream_, /*x_already_quantized=*/fuse_q);
         t_acc(p_wo);
 
-        if (comm_.is_distributed()) {
-            t_start();
-            comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
-            t_acc(p_ar);
-        }
         join_mhc_aux();
-        t_start();
-        kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
-                                       d_pre_b_, lw.hc_ffn,
-                                       static_cast<const __nv_bfloat16*>(lw.ffn_norm),
-                                       d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                       fuse_q ? mws_.d_x_fp8 : nullptr,
-                                       fuse_q ? mws_.d_x_sc_lin : nullptr,
-                                       use_aux_pf ? stream_aux_ : nullptr,
-                                       use_aux_pf ? ev_mhc_go_ : nullptr,
-                                       use_aux_pf ? ev_mhc_done_ : nullptr);
-        if (use_aux_pf) mhc_aux_pending = true;
-        t_acc(p_mhc);
+        if (comm_.is_pcie_p2p() && M <= 16) {
+            t_start();
+            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            comm_.allreduce_bf16_mhc_post_collapse(
+                d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
+                d_pre_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                d_x_norm_, d_rsq,
+                fuse_q ? mws_.d_x_fp8 : nullptr,
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+            t_acc(p_ar);
+            t_start();
+            kernels::mhc_launch_fn_and_sinkhorn(
+                d_h4_b_, lw.hc_ffn, d_pre_a_, d_post_, d_comb_, M, stream_,
+                use_aux_pf ? stream_aux_ : nullptr,
+                use_aux_pf ? ev_mhc_go_ : nullptr,
+                use_aux_pf ? ev_mhc_done_ : nullptr);
+            if (use_aux_pf) mhc_aux_pending = true;
+            t_acc(p_mhc);
+        } else {
+            if (comm_.is_distributed()) {
+                t_start();
+                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
+                t_acc(p_ar);
+            }
+            t_start();
+            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                                           d_pre_b_, lw.hc_ffn,
+                                           static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                                           d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
+                                           fuse_q ? mws_.d_x_fp8 : nullptr,
+                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                           use_aux_pf ? stream_aux_ : nullptr,
+                                           use_aux_pf ? ev_mhc_go_ : nullptr,
+                                           use_aux_pf ? ev_mhc_done_ : nullptr);
+            if (use_aux_pf) mhc_aux_pending = true;
+            t_acc(p_mhc);
+        }
 
         t_start();
         kernels::moe_router_1214(
@@ -901,29 +921,50 @@ void Engine::forward_chunk(
             d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
         t_acc(p_moe);
 
-        if (comm_.is_distributed()) {
-            t_start();
-            comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
-            t_acc(p_ar);
-        }
         join_mhc_aux();
-        t_start();
-        if (can_fuse_ffn_next(l)) {
+        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M <= 16) {
             const auto& nlw = weights_.layers[l + 1];
-            kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
-                                           d_pre_a_, nlw.hc_attn,
-                                           static_cast<const __nv_bfloat16*>(nlw.attn_norm),
-                                           d_pre_b_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                           fuse_q ? mws_.d_x_fp8 : nullptr,
-                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
-                                           use_aux_pf ? stream_aux_ : nullptr,
-                                           use_aux_pf ? ev_mhc_go_ : nullptr,
-                                           use_aux_pf ? ev_mhc_done_ : nullptr);
+            t_start();
+            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            comm_.allreduce_bf16_mhc_post_collapse(
+                d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
+                d_pre_a_, static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                d_x_norm_, d_rsq,
+                fuse_q ? mws_.d_x_fp8 : nullptr,
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+            t_acc(p_ar);
+            t_start();
+            kernels::mhc_launch_fn_and_sinkhorn(
+                d_h4_a_, nlw.hc_attn, d_pre_b_, d_post_, d_comb_, M, stream_,
+                use_aux_pf ? stream_aux_ : nullptr,
+                use_aux_pf ? ev_mhc_go_ : nullptr,
+                use_aux_pf ? ev_mhc_done_ : nullptr);
             if (use_aux_pf) mhc_aux_pending = true;
+            t_acc(p_mhc);
         } else {
-            kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M, stream_);
+            if (comm_.is_distributed()) {
+                t_start();
+                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
+                t_acc(p_ar);
+            }
+            t_start();
+            if (can_fuse_ffn_next(l)) {
+                const auto& nlw = weights_.layers[l + 1];
+                kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
+                                               d_pre_a_, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_, d_x_norm_, M, stream_,
+                                               fuse_q ? mws_.d_x_fp8 : nullptr,
+                                               fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                               use_aux_pf ? stream_aux_ : nullptr,
+                                               use_aux_pf ? ev_mhc_go_ : nullptr,
+                                               use_aux_pf ? ev_mhc_done_ : nullptr);
+                if (use_aux_pf) mhc_aux_pending = true;
+            } else {
+                kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M, stream_);
+            }
+            t_acc(p_mhc);
         }
-        t_acc(p_mhc);
     }
     join_mhc_aux();
 
@@ -1138,20 +1179,35 @@ void Engine::forward_batch_meta(
         kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M, o_groups_local_, stream_,
                                    /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
         kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M, stream_, /*x_already_quantized=*/fuse_q);
-        if (comm_.is_distributed()) {
-            comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
-        }
         // Wait for concurrent Attention hc_fn+Sinkhorn before post-combining Attention branch!
         join_mhc_aux();
-        kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
-                                       d_pre_b_, lw.hc_ffn,
-                                       static_cast<const __nv_bfloat16*>(lw.ffn_norm),
-                                       d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                       fuse_q ? mws_.d_x_fp8 : nullptr,
-                                       fuse_q ? mws_.d_x_sc_lin : nullptr,
-                                       use_aux_overlap ? stream_aux_ : nullptr,
-                                       use_aux_overlap ? ev_mhc_go_ : nullptr,
-                                       use_aux_overlap ? ev_mhc_done_ : nullptr);
+        if (comm_.is_pcie_p2p() && M <= 16) {
+            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            comm_.allreduce_bf16_mhc_post_collapse(
+                d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
+                d_pre_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                d_x_norm_, d_rsq,
+                fuse_q ? mws_.d_x_fp8 : nullptr,
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+            kernels::mhc_launch_fn_and_sinkhorn(
+                d_h4_b_, lw.hc_ffn, d_pre_a_, d_post_, d_comb_, M, stream_,
+                use_aux_overlap ? stream_aux_ : nullptr,
+                use_aux_overlap ? ev_mhc_go_ : nullptr,
+                use_aux_overlap ? ev_mhc_done_ : nullptr);
+        } else {
+            if (comm_.is_distributed()) {
+                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
+            }
+            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                                           d_pre_b_, lw.hc_ffn,
+                                           static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                                           d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
+                                           fuse_q ? mws_.d_x_fp8 : nullptr,
+                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                           use_aux_overlap ? stream_aux_ : nullptr,
+                                           use_aux_overlap ? ev_mhc_go_ : nullptr,
+                                           use_aux_overlap ? ev_mhc_done_ : nullptr);
+        }
         if (use_aux_overlap) {
             // Concurrent FFN CUDA-Graph DAG:
             //   stream_aux_: [hc_ffn GEMV+Sinkhorn] -> [shared_w1+w3] -> [shared_w2 -> d_branch_] -> ev_shr_done_
@@ -1192,23 +1248,40 @@ void Engine::forward_batch_meta(
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
         }
-        if (comm_.is_distributed()) {
-            comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
-        }
-        if (can_fuse_ffn_next(l)) {
+        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M <= 16) {
             const auto& nlw = weights_.layers[l + 1];
-            kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
-                                           d_pre_a_, nlw.hc_attn,
-                                           static_cast<const __nv_bfloat16*>(nlw.attn_norm),
-                                           d_pre_b_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                           fuse_q ? mws_.d_x_fp8 : nullptr,
-                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
-                                           use_aux_overlap ? stream_aux_ : nullptr,
-                                           use_aux_overlap ? ev_mhc_go_ : nullptr,
-                                           use_aux_overlap ? ev_mhc_done_ : nullptr);
+            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            comm_.allreduce_bf16_mhc_post_collapse(
+                d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
+                d_pre_a_, static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                d_x_norm_, d_rsq,
+                fuse_q ? mws_.d_x_fp8 : nullptr,
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+            kernels::mhc_launch_fn_and_sinkhorn(
+                d_h4_a_, nlw.hc_attn, d_pre_b_, d_post_, d_comb_, M, stream_,
+                use_aux_overlap ? stream_aux_ : nullptr,
+                use_aux_overlap ? ev_mhc_go_ : nullptr,
+                use_aux_overlap ? ev_mhc_done_ : nullptr);
             if (use_aux_overlap) mhc_aux_pending = true;
         } else {
-            kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M, stream_);
+            if (comm_.is_distributed()) {
+                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
+            }
+            if (can_fuse_ffn_next(l)) {
+                const auto& nlw = weights_.layers[l + 1];
+                kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
+                                               d_pre_a_, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_, d_x_norm_, M, stream_,
+                                               fuse_q ? mws_.d_x_fp8 : nullptr,
+                                               fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                               use_aux_overlap ? stream_aux_ : nullptr,
+                                               use_aux_overlap ? ev_mhc_go_ : nullptr,
+                                               use_aux_overlap ? ev_mhc_done_ : nullptr);
+                if (use_aux_overlap) mhc_aux_pending = true;
+            } else {
+                kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M, stream_);
+            }
         }
     };
 

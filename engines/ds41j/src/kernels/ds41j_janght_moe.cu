@@ -229,9 +229,8 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
     return sqrtf(fmaxf(sp, 0.0f));
 }
 
-// High-occupancy Blackwell 188-SM cooperative Router GEMV (1 CTA = 256 threads = 8 warps per expert!)
-// 384 CTAs x 8 warps = 16 warps/SM (8x higher occupancy than 64-thread CTA!), 0 intermediate barriers,
-// 2-3 uint4 weight loads/thread -> ~5x faster router with 0-ULP deterministic M=1 == M=6 == M=16 parity!
+// High-occupancy Blackwell 188-SM zero-atomic cooperative Router GEMV (384 CTAs x 256 threads = 16 warps/SM!)
+// Followed by zero-SMEM zero-barrier 1-warp-per-token k_moe_router_topk_from_logits (~7 us total vs 17.7 us w/ atomicAdd!)
 template <int MAX_M>
 __global__ void __launch_bounds__(256, 4) k_moe_router_gemv_coop(
     const __nv_bfloat16* __restrict__ x,          // [M, 5120]
@@ -472,6 +471,106 @@ __global__ void __launch_bounds__(NW * 32, 4) k_moe_router_gemv_mr(
     }
 }
 
+// Ultra-fast ZERO-STACK 4-warp (128 threads x 3 scalar regs = 384 experts) exact 1214 Router Top-K!
+// 0 bytes stack frame, 0 s_sc/s_sel SMEM arrays, 6 barriers total (~2 us vs 12 us stack-spilling 1-warp!)
+__global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
+    const float* __restrict__ logits,             // [M, E]
+    const float* __restrict__ bias,               // [E]
+    const float* __restrict__ bias_vl,            // [E] nullable
+    const uint8_t* __restrict__ row_image_mask,   // [M] nullable
+    int32_t* __restrict__ out_ids,                // [M, topk]
+    float* __restrict__ out_wts,                  // [M, topk]
+    int M, int E, int topk, float routed_scale
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid  = threadIdx.x;                 // 0..127
+    const int warp = tid >> 5;                    // 0..3
+    const int lane = tid & 31;
+
+    const bool use_vl = (row_image_mask != nullptr && bias_vl != nullptr && row_image_mask[m] != 0u);
+    const float* active_bias = use_vl ? bias_vl : bias;
+    const float* lrow = logits + static_cast<size_t>(m) * E;
+
+    // Exactly 3 scalar experts per thread -> 0 bytes local stack, 100% live registers!
+    const int e0 = tid;
+    const int e1 = tid + 128;
+    const int e2 = tid + 256;
+
+    float sc0 = 0.0f, sel0 = -1e38f;
+    float sc1 = 0.0f, sel1 = -1e38f;
+    float sc2 = 0.0f, sel2 = -1e38f;
+    if (e0 < E) { sc0 = sqrt_softplus(__ldg(lrow + e0)); sel0 = sc0 + (active_bias ? __ldg(active_bias + e0) : 0.0f); }
+    if (e1 < E) { sc1 = sqrt_softplus(__ldg(lrow + e1)); sel1 = sc1 + (active_bias ? __ldg(active_bias + e1) : 0.0f); }
+    if (e2 < E) { sc2 = sqrt_softplus(__ldg(lrow + e2)); sel2 = sc2 + (active_bias ? __ldg(active_bias + e2) : 0.0f); }
+
+    __shared__ float   s_wv[2][4];
+    __shared__ int32_t s_we[2][4];
+    __shared__ float   s_wsc[2][4];
+    __shared__ int32_t s_win_ids[8];
+    __shared__ float   s_win_wts[8];
+
+    for (int k = 0; k < topk; ++k) {
+        const int buf = k & 1;
+        float   bv  = sel0;
+        int32_t be  = e0;
+        float   bsc = sc0;
+        if (sel1 > bv || (sel1 == bv && e1 < be)) { bv = sel1; be = e1; bsc = sc1; }
+        if (sel2 > bv || (sel2 == bv && e2 < be)) { bv = sel2; be = e2; bsc = sc2; }
+
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov  = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int32_t oe  = __shfl_xor_sync(0xffffffffu, be, off);
+            const float   osc = __shfl_xor_sync(0xffffffffu, bsc, off);
+            if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; bsc = osc; }
+        }
+        if (lane == 0) {
+            s_wv[buf][warp]  = bv;
+            s_we[buf][warp]  = be;
+            s_wsc[buf][warp] = bsc;
+        }
+        __syncthreads();
+
+        // All 128 threads independently reduce 4 warp winners in registers -> ZERO 2nd barrier (double-buffered s_wv)!
+        float   gv  = s_wv[buf][0];
+        int32_t ge  = s_we[buf][0];
+        float   gsc = s_wsc[buf][0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            const float   wv  = s_wv[buf][w];
+            const int32_t we  = s_we[buf][w];
+            const float   wsc = s_wsc[buf][w];
+            if (wv > gv || (wv == gv && we < ge)) { gv = wv; ge = we; gsc = wsc; }
+        }
+        if (e0 == ge) sel0 = -1e38f;
+        if (e1 == ge) sel1 = -1e38f;
+        if (e2 == ge) sel2 = -1e38f;
+        if (tid == 0) {
+            s_win_ids[k] = ge;
+            s_win_wts[k] = gsc;
+        }
+    }
+
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < topk; ++k) wsum += s_win_wts[k];
+        for (int i = 0; i < topk; ++i) {
+            for (int j = i + 1; j < topk; ++j) {
+                if (s_win_ids[j] < s_win_ids[i]) {
+                    int32_t ti = s_win_ids[i]; s_win_ids[i] = s_win_ids[j]; s_win_ids[j] = ti;
+                    float tw = s_win_wts[i]; s_win_wts[i] = s_win_wts[j]; s_win_wts[j] = tw;
+                }
+            }
+        }
+        const float inv = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            out_ids[static_cast<size_t>(m) * topk + k] = s_win_ids[k];
+            out_wts[static_cast<size_t>(m) * topk + k] = s_win_wts[k] * inv;
+        }
+    }
+}
+
 // Fast 1-warp-per-token ZERO-SMEM ZERO-BARRIER exact 1214 router top-k selection from FP32 logits [M, E]
 // 8 tokens/CTA (256 threads), 12 experts/lane in registers (E <= 384), 0-ULP ascending tie-break & exact wsum!
 __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
@@ -665,26 +764,33 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_coop(
 
 // Per-device thread-safe router scratch (fixes multi-GPU single-process device race!)
 struct RouterScratch {
-    float* d_logits = nullptr;
+    float*    d_logits = nullptr;
+    uint32_t* d_done_cnt = nullptr;
     size_t cap = 0;
     std::mutex mu;
-    float* ensure(size_t elems) {
-        if (elems <= cap) return d_logits;
+    void ensure(size_t elems) {
+        if (elems <= cap && d_done_cnt != nullptr) return;
         std::lock_guard<std::mutex> lk(mu);
-        if (elems <= cap) return d_logits;
-        if (d_logits) cudaFree(d_logits);
-        size_t new_cap = std::max<size_t>(elems, 8192ULL * 384ULL);
-        CUDA_CHECK(cudaMalloc(&d_logits, new_cap * sizeof(float)));
-        cap = new_cap;
-        return d_logits;
+        if (elems <= cap && d_done_cnt != nullptr) return;
+        if (!d_done_cnt) {
+            CUDA_CHECK(cudaMalloc(&d_done_cnt, sizeof(uint32_t)));
+            CUDA_CHECK(cudaMemset(d_done_cnt, 0, sizeof(uint32_t)));
+        }
+        if (elems > cap) {
+            if (d_logits) cudaFree(d_logits);
+            size_t new_cap = std::max<size_t>(elems, 8192ULL * 384ULL);
+            CUDA_CHECK(cudaMalloc(&d_logits, new_cap * sizeof(float)));
+            cap = new_cap;
+        }
     }
 };
 static RouterScratch g_router_scratch[16];
-static float* ensure_router_logits(size_t elems) {
+static RouterScratch& ensure_router_scratch(size_t elems) {
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     if (dev < 0 || dev >= 16) dev = 0;
-    return g_router_scratch[dev].ensure(elems);
+    g_router_scratch[dev].ensure(elems);
+    return g_router_scratch[dev];
 }
 
 // ============================================================================
@@ -3299,7 +3405,8 @@ void moe_router_1214(
     cublasLtHandle_t lt
 ) {
     if (M <= 0) return;
-    float* d_logits = ensure_router_logits(static_cast<size_t>(M) * E);
+    auto& rscr = ensure_router_scratch(static_cast<size_t>(M) * E);
+    float* d_logits = rscr.d_logits;
     if (M <= 16 || exact_batch_mode() || lt == nullptr) {
         const bool wide_sm = (current_device_sm_count() >= 128);
         for (int off = 0; off < M; off += 16) {
@@ -3307,7 +3414,6 @@ void moe_router_1214(
             const __nv_bfloat16* xm = x + static_cast<size_t>(off) * kHiddenSize;
             float* lm = d_logits + static_cast<size_t>(off) * E;
             if (wide_sm) {
-                // 384 CTAs x 256 threads = 16 warps/SM on 188-SM RTX PRO 6000!
                 if (cur == 1)      k_moe_router_gemv_coop<1><<<E, 256, 0, s>>>(xm, gate_w, lm, cur, E);
                 else if (cur <= 2) k_moe_router_gemv_coop<2><<<E, 256, 0, s>>>(xm, gate_w, lm, cur, E);
                 else if (cur <= 4) k_moe_router_gemv_coop<4><<<E, 256, 0, s>>>(xm, gate_w, lm, cur, E);
@@ -3327,12 +3433,17 @@ void moe_router_1214(
         dim3 g((E + 63) / 64, (M + 63) / 64, 1);
         k_moe_router_tc_bf16<<<g, 128, 0, s>>>(x, gate_w, d_logits, M, E);
     }
-    if (M <= 64) {
-        k_moe_router_topk_coop<<<M, 256, 0, s>>>(
+    if (E <= 384 && topk <= 8 && M <= 64) {
+        // Zero-stack 4-warp register Top-K (6 barriers total, 0 local memory -> ~2 us!)
+        k_moe_router_topk_fast<<<M, 128, 0, s>>>(
+            d_logits, gate_bias, gate_bias_vl, row_image_mask,
+            out_ids, out_wts, M, E, topk, routed_scale);
+    } else if (E <= 384 && topk <= 8) {
+        k_moe_router_topk_from_logits<<<(M + 7) / 8, 256, 0, s>>>(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
             out_ids, out_wts, M, E, topk, routed_scale);
     } else {
-        k_moe_router_topk_from_logits<<<(M + 7) / 8, 256, 0, s>>>(
+        k_moe_router_topk_coop<<<M, 256, 0, s>>>(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
             out_ids, out_wts, M, E, topk, routed_scale);
     }

@@ -350,7 +350,8 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float s_wsum[2][16];
+    __shared__ float s_chunk[2][32];
+    __shared__ float s_rsqrt_x;
     __shared__ alignas(16) __nv_bfloat16 s_xcol[kHiddenSize];
 
     const float pm0 = post[m * 4 + 0], pm1 = post[m * 4 + 1], pm2 = post[m * 4 + 2], pm3 = post[m * 4 + 3];
@@ -375,80 +376,86 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     uint4* ho3 = reinterpret_cast<uint4*>(ho + 3 * kHiddenSize);
     uint4* s_dst = reinterpret_cast<uint4*>(s_xcol);
 
-    float sq_h = 0.0f;
-    float sq_x = 0.0f;
+    // Exact 32-chunk x 20-uint4 reduction tree (16 warps x 2 chunks) -> 0-ULP bit-identical to fused k_p2p_ar_mhc_fused!
     constexpr int D8 = kHiddenSize / 8;
-
-    for (int i = tid; i < D8; i += 512) {
-        const uint4 v0 = __ldg(hi0 + i);
-        const uint4 v1 = __ldg(hi1 + i);
-        const uint4 v2 = __ldg(hi2 + i);
-        const uint4 v3 = __ldg(hi3 + i);
-        const uint4 vb = __ldg(br4 + i);
-        const uint32_t u0[4] = {v0.x, v0.y, v0.z, v0.w};
-        const uint32_t u1[4] = {v1.x, v1.y, v1.z, v1.w};
-        const uint32_t u2[4] = {v2.x, v2.y, v2.z, v2.w};
-        const uint32_t u3[4] = {v3.x, v3.y, v3.z, v3.w};
-        const uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
-        uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
+    constexpr int CHUNK_U4 = D8 / 32; // 20 uint4s = 160 BF16 elems
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+        const int c = warp + pass * 16; // 0..31
+        float sq_h = 0.0f;
+        float sq_x = 0.0f;
+        if (lane < CHUNK_U4) {
+            const int i = c * CHUNK_U4 + lane;
+            const uint4 v0 = __ldg(hi0 + i);
+            const uint4 v1 = __ldg(hi1 + i);
+            const uint4 v2 = __ldg(hi2 + i);
+            const uint4 v3 = __ldg(hi3 + i);
+            const uint4 vb = __ldg(br4 + i);
+            const uint32_t u0[4] = {v0.x, v0.y, v0.z, v0.w};
+            const uint32_t u1[4] = {v1.x, v1.y, v1.z, v1.w};
+            const uint32_t u2[4] = {v2.x, v2.y, v2.z, v2.w};
+            const uint32_t u3[4] = {v3.x, v3.y, v3.z, v3.w};
+            const uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
+            uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            float a0 = __uint_as_float(u0[q] << 16), a1 = __uint_as_float(u0[q] & 0xffff0000u);
-            float b0 = __uint_as_float(u1[q] << 16), b1 = __uint_as_float(u1[q] & 0xffff0000u);
-            float c0 = __uint_as_float(u2[q] << 16), c1 = __uint_as_float(u2[q] & 0xffff0000u);
-            float d0 = __uint_as_float(u3[q] << 16), d1 = __uint_as_float(u3[q] & 0xffff0000u);
-            float r0 = __uint_as_float(ub[q] << 16), r1 = __uint_as_float(ub[q] & 0xffff0000u);
+            for (int q = 0; q < 4; ++q) {
+                float a0 = __uint_as_float(u0[q] << 16), a1 = __uint_as_float(u0[q] & 0xffff0000u);
+                float b0 = __uint_as_float(u1[q] << 16), b1 = __uint_as_float(u1[q] & 0xffff0000u);
+                float c0 = __uint_as_float(u2[q] << 16), c1 = __uint_as_float(u2[q] & 0xffff0000u);
+                float d0 = __uint_as_float(u3[q] << 16), d1 = __uint_as_float(u3[q] & 0xffff0000u);
+                float r0 = __uint_as_float(ub[q] << 16), r1 = __uint_as_float(ub[q] & 0xffff0000u);
 
-            __nv_bfloat16 n0_0 = __float2bfloat16(pm0 * r0 + c00 * a0 + c10 * b0 + c20 * c0 + c30 * d0);
-            __nv_bfloat16 n0_1 = __float2bfloat16(pm0 * r1 + c00 * a1 + c10 * b1 + c20 * c1 + c30 * d1);
-            __nv_bfloat16 n1_0 = __float2bfloat16(pm1 * r0 + c01 * a0 + c11 * b0 + c21 * c0 + c31 * d0);
-            __nv_bfloat16 n1_1 = __float2bfloat16(pm1 * r1 + c01 * a1 + c11 * b1 + c21 * c1 + c31 * d1);
-            __nv_bfloat16 n2_0 = __float2bfloat16(pm2 * r0 + c02 * a0 + c12 * b0 + c22 * c0 + c32 * d0);
-            __nv_bfloat16 n2_1 = __float2bfloat16(pm2 * r1 + c02 * a1 + c12 * b1 + c22 * c1 + c32 * d1);
-            __nv_bfloat16 n3_0 = __float2bfloat16(pm3 * r0 + c03 * a0 + c13 * b0 + c23 * c0 + c33 * d0);
-            __nv_bfloat16 n3_1 = __float2bfloat16(pm3 * r1 + c03 * a1 + c13 * b1 + c23 * c1 + c33 * d1);
+                __nv_bfloat16 n0_0 = __float2bfloat16(pm0 * r0 + c00 * a0 + c10 * b0 + c20 * c0 + c30 * d0);
+                __nv_bfloat16 n0_1 = __float2bfloat16(pm0 * r1 + c00 * a1 + c10 * b1 + c20 * c1 + c30 * d1);
+                __nv_bfloat16 n1_0 = __float2bfloat16(pm1 * r0 + c01 * a0 + c11 * b0 + c21 * c0 + c31 * d0);
+                __nv_bfloat16 n1_1 = __float2bfloat16(pm1 * r1 + c01 * a1 + c11 * b1 + c21 * c1 + c31 * d1);
+                __nv_bfloat16 n2_0 = __float2bfloat16(pm2 * r0 + c02 * a0 + c12 * b0 + c22 * c0 + c32 * d0);
+                __nv_bfloat16 n2_1 = __float2bfloat16(pm2 * r1 + c02 * a1 + c12 * b1 + c22 * c1 + c32 * d1);
+                __nv_bfloat16 n3_0 = __float2bfloat16(pm3 * r0 + c03 * a0 + c13 * b0 + c23 * c0 + c33 * d0);
+                __nv_bfloat16 n3_1 = __float2bfloat16(pm3 * r1 + c03 * a1 + c13 * b1 + c23 * c1 + c33 * d1);
 
-            o0[q] = pack_bf16x2(n0_0, n0_1);
-            o1[q] = pack_bf16x2(n1_0, n1_1);
-            o2[q] = pack_bf16x2(n2_0, n2_1);
-            o3[q] = pack_bf16x2(n3_0, n3_1);
+                o0[q] = pack_bf16x2(n0_0, n0_1);
+                o1[q] = pack_bf16x2(n1_0, n1_1);
+                o2[q] = pack_bf16x2(n2_0, n2_1);
+                o3[q] = pack_bf16x2(n3_0, n3_1);
 
-            float f00 = __bfloat162float(n0_0), f01 = __bfloat162float(n0_1);
-            float f10 = __bfloat162float(n1_0), f11 = __bfloat162float(n1_1);
-            float f20 = __bfloat162float(n2_0), f21 = __bfloat162float(n2_1);
-            float f30 = __bfloat162float(n3_0), f31 = __bfloat162float(n3_1);
+                float f00 = __bfloat162float(n0_0), f01 = __bfloat162float(n0_1);
+                float f10 = __bfloat162float(n1_0), f11 = __bfloat162float(n1_1);
+                float f20 = __bfloat162float(n2_0), f21 = __bfloat162float(n2_1);
+                float f30 = __bfloat162float(n3_0), f31 = __bfloat162float(n3_1);
 
-            sq_h += f00 * f00 + f10 * f10 + f20 * f20 + f30 * f30 +
-                    f01 * f01 + f11 * f11 + f21 * f21 + f31 * f31;
-            __nv_bfloat16 cb0 = __float2bfloat16(p0 * f00 + p1 * f10 + p2 * f20 + p3 * f30);
-            __nv_bfloat16 cb1 = __float2bfloat16(p0 * f01 + p1 * f11 + p2 * f21 + p3 * f31);
-            float x0 = __bfloat162float(cb0), x1 = __bfloat162float(cb1);
-            sq_x += x0 * x0 + x1 * x1;
-            ox[q] = pack_bf16x2(cb0, cb1);
+                sq_h += f00 * f00 + f10 * f10 + f20 * f20 + f30 * f30 +
+                        f01 * f01 + f11 * f11 + f21 * f21 + f31 * f31;
+                __nv_bfloat16 cb0 = __float2bfloat16(p0 * f00 + p1 * f10 + p2 * f20 + p3 * f30);
+                __nv_bfloat16 cb1 = __float2bfloat16(p0 * f01 + p1 * f11 + p2 * f21 + p3 * f31);
+                float x0 = __bfloat162float(cb0), x1 = __bfloat162float(cb1);
+                sq_x += x0 * x0 + x1 * x1;
+                ox[q] = pack_bf16x2(cb0, cb1);
+            }
+            ho0[i] = make_uint4(o0[0], o0[1], o0[2], o0[3]);
+            ho1[i] = make_uint4(o1[0], o1[1], o1[2], o1[3]);
+            ho2[i] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
+            ho3[i] = make_uint4(o3[0], o3[1], o3[2], o3[3]);
+            s_dst[i] = make_uint4(ox[0], ox[1], ox[2], ox[3]);
         }
-        ho0[i] = make_uint4(o0[0], o0[1], o0[2], o0[3]);
-        ho1[i] = make_uint4(o1[0], o1[1], o1[2], o1[3]);
-        ho2[i] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
-        ho3[i] = make_uint4(o3[0], o3[1], o3[2], o3[3]);
-        s_dst[i] = make_uint4(ox[0], ox[1], ox[2], ox[3]);
-    }
-    sq_h = warp_sum_f32(sq_h);
-    sq_x = warp_sum_f32(sq_x);
-    if (lane == 0) {
-        s_wsum[0][warp] = sq_h;
-        s_wsum[1][warp] = sq_x;
+        sq_h = warp_sum_f32(sq_h);
+        sq_x = warp_sum_f32(sq_x);
+        if (lane == 0) {
+            s_chunk[0][c] = sq_h;
+            s_chunk[1][c] = sq_x;
+        }
     }
     __syncthreads();
     if (warp == 0) {
-        float tot_h = warp_sum_f32((lane < 16) ? s_wsum[0][lane] : 0.0f);
-        float tot_x = warp_sum_f32((lane < 16) ? s_wsum[1][lane] : 0.0f);
+        float tot_h = warp_sum_f32(s_chunk[0][lane]);
+        float tot_x = warp_sum_f32(s_chunk[1][lane]);
         if (lane == 0) {
             out_rsqrt_h[m] = rsqrtf(tot_h / static_cast<float>(kHcMult * kHiddenSize) + kRmsNormEps);
-            s_wsum[1][0]   = rsqrtf(tot_x / static_cast<float>(kHiddenSize) + kRmsNormEps);
+            s_rsqrt_x      = rsqrtf(tot_x / static_cast<float>(kHiddenSize) + kRmsNormEps);
         }
     }
     __syncthreads();
-    const float rsqrt_x = s_wsum[1][0];
+    const float rsqrt_x = s_rsqrt_x;
 
     if (out_x_fp8 != nullptr && out_x_sc_lin != nullptr) {
         __nv_bfloat16* xm = out_x + static_cast<size_t>(m) * kHiddenSize;
@@ -3681,6 +3688,32 @@ void mhc_post_and_next_pre(
         CUDA_CHECK(cudaEventRecord(ev_done, aux_stream));
     } else {
         launch_mhc_fn_and_sinkhorn(scr, h4_out, next_hc, out_pre, out_post, out_comb, M, s);
+    }
+}
+
+float* mhc_ensure_rsqrt_ptr(int M) {
+    auto& scr = current_mhc_scratch();
+    scr.ensure(M);
+    return scr.d_rsqrt;
+}
+
+void mhc_launch_fn_and_sinkhorn(
+    const __nv_bfloat16* h4,
+    const HcWeights& hc,
+    float* out_pre, float* out_post, float* out_comb,
+    int M, cudaStream_t s,
+    cudaStream_t aux_stream, cudaEvent_t ev_go, cudaEvent_t ev_done
+) {
+    if (M <= 0) return;
+    auto& scr = current_mhc_scratch();
+    scr.ensure(M);
+    if (aux_stream && ev_go && ev_done) {
+        CUDA_CHECK(cudaEventRecord(ev_go, s));
+        CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_go, 0));
+        launch_mhc_fn_and_sinkhorn(scr, h4, hc, out_pre, out_post, out_comb, M, aux_stream);
+        CUDA_CHECK(cudaEventRecord(ev_done, aux_stream));
+    } else {
+        launch_mhc_fn_and_sinkhorn(scr, h4, hc, out_pre, out_post, out_comb, M, s);
     }
 }
 

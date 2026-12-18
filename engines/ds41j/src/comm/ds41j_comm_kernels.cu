@@ -257,4 +257,27 @@ void DirectComm::gpu_barrier(cudaStream_t stream) {
     }
 }
 
+void DirectComm::allreduce_bf16_mhc_post_collapse(
+    const __nv_bfloat16* d_branch,
+    const __nv_bfloat16* d_h4_in,
+    const float* d_post,
+    const float* d_comb,
+    __nv_bfloat16* d_h4_out,
+    const float* d_next_pre,
+    const __nv_bfloat16* d_norm_w,
+    __nv_bfloat16* d_out_x,
+    float* d_out_rsqrt_h,
+    uint8_t* d_out_x_fp8,
+    uint8_t* d_out_x_sc_lin,
+    int M,
+    cudaStream_t stream
+) {
+    if (!is_pcie_p2p() || M <= 0) return;
+    pcie_detail::allreduce_bf16_mhc_post_collapse(
+        *pcie_group_, rank_, d_branch, d_h4_in, d_post, d_comb, d_h4_out,
+        d_next_pre, d_norm_w, d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, stream);
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16);
+}
+
 } // namespace ds41j::comm

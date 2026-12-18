@@ -120,12 +120,20 @@ bool PcieCommGroup::init(int ws, const int* dev_ids, std::string* err) {
                 CUDA_CHECK(cudaMemset(d_small_recv[r][s][p], 0, kP2pSmallMaxBytes));
             }
         }
+        const size_t mhc_part_bytes = static_cast<size_t>(kCommSlots) * 16ULL * kMaxP2pCtas * (2ULL * sizeof(float));
+        const size_t mhc_rsx_bytes  = static_cast<size_t>(kCommSlots) * 16ULL * sizeof(float);
+        const size_t mhc_arr_bytes  = static_cast<size_t>(kCommSlots) * kMaxP2pCtas * kP2pFlagStrideU32 * sizeof(uint32_t);
+        const size_t mhc_done_bytes = static_cast<size_t>(kCommSlots) * kP2pFlagStrideU32 * sizeof(uint32_t);
         if (cudaMalloc(&d_small_flags[r], flags_elems * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&d_cta_seq[r],     seq_elems * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&d_bcast_flags[r], flags_elems * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&d_bcast_seq[r],   seq_elems * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc(&d_bar_flags[r],   bar_elems * sizeof(uint32_t)) != cudaSuccess ||
-            cudaMalloc(&d_bar_seq[r],     kP2pFlagStrideU32 * sizeof(uint32_t)) != cudaSuccess) {
+            cudaMalloc(&d_bar_seq[r],     kP2pFlagStrideU32 * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_mhc_part[r],    mhc_part_bytes) != cudaSuccess ||
+            cudaMalloc(&d_mhc_rsqrt_x[r], mhc_rsx_bytes) != cudaSuccess ||
+            cudaMalloc(&d_mhc_arr[r],     mhc_arr_bytes) != cudaSuccess ||
+            cudaMalloc(&d_mhc_done[r],    mhc_done_bytes) != cudaSuccess) {
             if (err) *err = "cudaMalloc failed for P2P flags/seq";
             cudaSetDevice(prev_dev);
             destroy();
@@ -137,6 +145,10 @@ bool PcieCommGroup::init(int ws, const int* dev_ids, std::string* err) {
         CUDA_CHECK(cudaMemset(d_bcast_seq[r],   0, seq_elems * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_bar_flags[r],   0, bar_elems * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_bar_seq[r],     0, kP2pFlagStrideU32 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_mhc_part[r],    0, mhc_part_bytes));
+        CUDA_CHECK(cudaMemset(d_mhc_rsqrt_x[r], 0, mhc_rsx_bytes));
+        CUDA_CHECK(cudaMemset(d_mhc_arr[r],     0, mhc_arr_bytes));
+        CUDA_CHECK(cudaMemset(d_mhc_done[r],    0, mhc_done_bytes));
         if (r > 0) {
             for (int s = 0; s < kCommSlots; ++s) {
                 if (cudaMalloc(&d_bcast_recv[r][s], kP2pSmallMaxBytes) != cudaSuccess) {
@@ -224,6 +236,10 @@ void PcieCommGroup::destroy() {
         if (d_bcast_seq[r])   { cudaFree(d_bcast_seq[r]);   d_bcast_seq[r] = nullptr; }
         if (d_bar_flags[r])   { cudaFree(d_bar_flags[r]);   d_bar_flags[r] = nullptr; }
         if (d_bar_seq[r])     { cudaFree(d_bar_seq[r]);     d_bar_seq[r] = nullptr; }
+        if (d_mhc_part[r])    { cudaFree(d_mhc_part[r]);    d_mhc_part[r] = nullptr; }
+        if (d_mhc_rsqrt_x[r]) { cudaFree(d_mhc_rsqrt_x[r]); d_mhc_rsqrt_x[r] = nullptr; }
+        if (d_mhc_arr[r])     { cudaFree(d_mhc_arr[r]);     d_mhc_arr[r] = nullptr; }
+        if (d_mhc_done[r])    { cudaFree(d_mhc_done[r]);    d_mhc_done[r] = nullptr; }
         for (int sl = 0; sl < kCommSlots; ++sl) {
             if (bulk_done_ev[sl][r]) { cudaEventDestroy(bulk_done_ev[sl][r]); bulk_done_ev[sl][r] = nullptr; }
             bulk_slot_used[sl][r] = false;

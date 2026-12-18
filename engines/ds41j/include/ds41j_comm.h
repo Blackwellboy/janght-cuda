@@ -74,6 +74,16 @@ struct PcieCommGroup {
     uint32_t* d_bar_flags[kMaxWorld]{};
     uint32_t* d_bar_seq[kMaxWorld]{};
 
+    // Per-rank GPU-local L2 scratch for fused P2P AllReduce + mHC Post-Combine + Collapse + Norm + MXFP8 Quant (M <= 16):
+    //   d_mhc_part[rank]:    [kCommSlots][16][kMaxP2pCtas] float2 (sq_h, sq_x)
+    //   d_mhc_rsqrt_x[rank]: [kCommSlots][16] float
+    //   d_mhc_arr[rank]:     [kCommSlots][kMaxP2pCtas][kP2pFlagStrideU32] uint32_t
+    //   d_mhc_done[rank]:    [kCommSlots][kP2pFlagStrideU32] uint32_t
+    void*     d_mhc_part[kMaxWorld]{};
+    float*    d_mhc_rsqrt_x[kMaxWorld]{};
+    uint32_t* d_mhc_arr[kMaxWorld]{};
+    uint32_t* d_mhc_done[kMaxWorld]{};
+
     // Double-buffered Bulk DMA P2P buffers (> 256 KiB prefill Reduce-Scatter/AllGather/Bcast):
     //   d_bulk_recv[slot][dst_rank][src_rank] -> kP2pBulkSliceBytes on dst_rank's GPU
     //   bulk_done_ev[slot][rank] guards reuse of slot `slot` so consecutive async bulk calls never race!
@@ -220,6 +230,23 @@ public:
 
     // GPU-only P2P visibility barrier (100% CUDA-Graph safe; ensures peer writes are visible across GPUs)
     void gpu_barrier(cudaStream_t stream);
+
+    // Fused PCIe P2P AllReduce + mHC Post-Combine + Next Collapse + RMSNorm + Optional Linear MXFP8 Quant (M <= 16)!
+    // Eliminates 77 kernel launches + 77 global d_branch round-trips per decode step; 0-ULP bit-exact!
+    void allreduce_bf16_mhc_post_collapse(
+        const __nv_bfloat16* d_branch,
+        const __nv_bfloat16* d_h4_in,
+        const float* d_post,
+        const float* d_comb,
+        __nv_bfloat16* d_h4_out,
+        const float* d_next_pre,
+        const __nv_bfloat16* d_norm_w,
+        __nv_bfloat16* d_out_x,
+        float* d_out_rsqrt_h,
+        uint8_t* d_out_x_fp8,
+        uint8_t* d_out_x_sc_lin,
+        int M,
+        cudaStream_t stream);
 #endif
 
 private:
@@ -250,6 +277,21 @@ void allgather_bf16(PcieCommGroup& g, int rank, const __nv_bfloat16* d_in, __nv_
 void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
 void bcast_bf16_from_r0(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
 void gpu_barrier(PcieCommGroup& g, int rank, cudaStream_t stream);
+void allreduce_bf16_mhc_post_collapse(
+    PcieCommGroup& g, int rank,
+    const __nv_bfloat16* d_branch,
+    const __nv_bfloat16* d_h4_in,
+    const float* d_post,
+    const float* d_comb,
+    __nv_bfloat16* d_h4_out,
+    const float* d_next_pre,
+    const __nv_bfloat16* d_norm_w,
+    __nv_bfloat16* d_out_x,
+    float* d_out_rsqrt_h,
+    uint8_t* d_out_x_fp8,
+    uint8_t* d_out_x_sc_lin,
+    int M,
+    cudaStream_t stream);
 } // namespace pcie_detail
 #endif
 

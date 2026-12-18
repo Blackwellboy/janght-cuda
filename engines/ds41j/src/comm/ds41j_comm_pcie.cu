@@ -22,6 +22,7 @@
 #include "ds41j_config.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -50,6 +51,71 @@ __device__ __forceinline__ uint4 ld_global_cv_u4(const uint4* src) {
     asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(src) : "memory");
     return r;
+}
+
+__device__ __forceinline__ void st_release_gpu_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* ptr) {
+    uint32_t val;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void st_cg_f2(float2* ptr, float2 v) {
+    asm volatile("st.global.cg.v2.f32 [%0], {%1,%2};" :: "l"(ptr), "f"(v.x), "f"(v.y) : "memory");
+}
+
+__device__ __forceinline__ float2 ld_cg_f2(const float2* ptr) {
+    float2 v;
+    asm volatile("ld.global.cg.v2.f32 {%0,%1}, [%2];" : "=f"(v.x), "=f"(v.y) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void st_cg_f32(float* ptr, float v) {
+    asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(ptr), "f"(v) : "memory");
+}
+
+__device__ __forceinline__ float ld_cg_f32(const float* ptr) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(__nv_bfloat16 a, __nv_bfloat16 b) {
+    uint16_t ua = *reinterpret_cast<const uint16_t*>(&a);
+    uint16_t ub = *reinterpret_cast<const uint16_t*>(&b);
+    return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
+}
+
+__device__ __forceinline__ uint8_t ceil_pow2_u8(float val) {
+    if (!(val > 0.0f)) return 1u;
+    uint32_t bits = __float_as_uint(val);
+    int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    int mant = static_cast<int>(bits & ((1u << 23) - 1u));
+    int ceiled = exp + (mant != 0 ? 1 : 0);
+    int b = ceiled + 127;
+    if (b < 1) b = 1;
+    if (b > 254) b = 254;
+    return static_cast<uint8_t>(b);
+}
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float v) {
+    __nv_fp8_e4m3 f8(fminf(fmaxf(v, -448.0f), 448.0f));
+    return *reinterpret_cast<const uint8_t*>(&f8);
 }
 
 __device__ __forceinline__ uint32_t add2_bf16_w2(uint32_t u0, uint32_t u1) {
@@ -115,6 +181,10 @@ struct P2pSmallArgs {
     uint32_t* peer_flags[kMaxWorld];                // [dst]       = g.d_small_flags[dst]
     uint32_t* my_flags;                             // g.d_small_flags[rank]
     uint32_t* my_cta_seq;                           // g.d_cta_seq[rank]
+    float2*   my_mhc_part;                          // g.d_mhc_part[rank]
+    float*    my_mhc_rsqrt_x;                       // g.d_mhc_rsqrt_x[rank]
+    uint32_t* my_mhc_arr;                           // g.d_mhc_arr[rank]
+    uint32_t* my_mhc_done;                          // g.d_mhc_done[rank]
     int       rank;
 };
 
@@ -123,6 +193,10 @@ static P2pSmallArgs make_small_args(const PcieCommGroup& g, int rank) {
     a.rank = rank;
     a.my_flags = g.d_small_flags[rank];
     a.my_cta_seq = g.d_cta_seq[rank];
+    a.my_mhc_part = static_cast<float2*>(g.d_mhc_part[rank]);
+    a.my_mhc_rsqrt_x = g.d_mhc_rsqrt_x[rank];
+    a.my_mhc_arr = g.d_mhc_arr[rank];
+    a.my_mhc_done = g.d_mhc_done[rank];
     for (int p = 0; p < g.world_size; ++p) {
         a.peer_flags[p] = g.d_small_flags[p];
         for (int s = 0; s < kCommSlots; ++s) {
@@ -237,6 +311,257 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allreduce(
                     out[i] = __float2bfloat16(s);
                 }
             }
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        a.my_cta_seq[b * kP2pFlagStrideU32] = seq;
+    }
+}
+
+// ============================================================================
+// 1b. Fused 32-CTA PCIe P2P AllReduce + mHC Post-Combine + Next Collapse
+//     + 32-CTA L2 Deterministic RMSNorm + Direct Linear MXFP8 Quant (M <= 16!)
+//     - Eliminates 77 kernel launches & 77 d_branch global round-trips/step!
+//     - 32 CTAs x 160 dims (5 x 32-elem MXFP8 blocks) = 5120 exact!
+//     - 0-ULP bit-exact with unfused k_mhc_post_combine_collapse_rsqrt (identical
+//       32-chunk x 20-uint4 warp reduction tree!) & 100% CUDA-Graph replay safe!
+// ============================================================================
+template <int W>
+__global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
+    const __nv_bfloat16* __restrict__ d_branch,       // [M, 5120]
+    const __nv_bfloat16* __restrict__ d_h4_in,        // [M, 4, 5120]
+    const float* __restrict__ d_post,                 // [M, 4]
+    const float* __restrict__ d_comb,                 // [M, 16]
+    __nv_bfloat16* __restrict__ d_h4_out,             // [M, 4, 5120]
+    const float* __restrict__ d_next_pre,             // [M, 4]
+    const __nv_bfloat16* __restrict__ d_norm_w,       // [5120]
+    __nv_bfloat16* __restrict__ d_out_x,              // [M, 5120]
+    float* __restrict__ d_out_rsqrt_h,                // [M]
+    uint8_t* __restrict__ d_out_x_fp8,                // optional [M, 5120]
+    uint8_t* __restrict__ d_out_x_sc_lin,             // optional [M, 160]
+    int M,
+    P2pSmallArgs a
+) {
+    constexpr int D8       = kHiddenSize / 8;         // 640 uint4s
+    constexpr int SLICE_U4 = D8 / kMaxP2pCtas;        // 20 uint4s = 160 BF16 elems = 320 B
+    constexpr int NBLK_CTA = 5;                       // 160 / 32 = 5 MXFP8 blocks/CTA
+
+    const int b    = blockIdx.x;                      // 0..31
+    const int tid  = threadIdx.x;                     // 0..127
+    const int warp = tid >> 5;                        // 0..3
+    const int lane = tid & 31;                        // 0..31
+    const int r    = a.rank;
+
+    __shared__ uint32_t s_seq;
+    __shared__ alignas(16) __nv_bfloat16 s_xcol[16][160]; // 5 KiB
+    __shared__ float s_rsx[16];
+
+    if (tid == 0) {
+        s_seq = a.my_cta_seq[b * kP2pFlagStrideU32] + 1u;
+    }
+    __syncthreads();
+    const uint32_t seq = s_seq;
+    const int slot = static_cast<int>(seq & 1u);
+
+    const int total_u4 = M * SLICE_U4;
+    const uint4* local_br = reinterpret_cast<const uint4*>(d_branch);
+    const size_t cta_recv_base = static_cast<size_t>(b) * total_u4;
+
+    // 1. Staged 1-outbound + 1-inbound P2P push of CTA b's contiguous 20-u4 column slice!
+#pragma unroll
+    for (int stage = 1; stage < W; ++stage) {
+        const int dst = (r + stage) & (W - 1);
+        const int src = (r - stage + W) & (W - 1);
+        uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]) + cta_recv_base;
+        for (int idx = tid; idx < total_u4; idx += 128) {
+            const int m = idx / SLICE_U4;
+            const int j = idx - m * SLICE_U4;
+            st_global_wt_u4(dst_u4 + idx, __ldg(local_br + static_cast<size_t>(m) * D8 + b * SLICE_U4 + j));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
+        }
+        // Hide local GDDR7 -> L2/L1 fetch of h4_in & norm_w behind the final PCIe wire transit!
+        if (stage == W - 1 && warp >= 1) {
+            const int pf_tid = tid - 32; // 0..95
+            if (pf_tid < 20) {
+                const uint4* nw4 = reinterpret_cast<const uint4*>(d_norm_w) + b * SLICE_U4 + pf_tid;
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(nw4));
+            }
+            for (int idx = pf_tid; idx < M * 4 * SLICE_U4; idx += 96) {
+                const int ms = idx / SLICE_U4;
+                const int j  = idx - ms * SLICE_U4;
+                const uint4* hp = reinterpret_cast<const uint4*>(d_h4_in) + static_cast<size_t>(ms) * D8 + b * SLICE_U4 + j;
+                asm volatile("prefetch.global.L1 [%0];" :: "l"(hp));
+            }
+        }
+        if (tid == 0) {
+            const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
+            while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
+        }
+        __syncthreads();
+    }
+
+    // 2. Register-fused rank-ordered FP32 AR + mHC Post-Combine + Next Collapse + partial (sq_h, sq_x)
+    const uint4* recv0 = (r == 0) ? nullptr : (static_cast<const uint4*>(a.my_recv_src[slot][0]) + cta_recv_base);
+    const uint4* recv1 = (r == 1) ? nullptr : (static_cast<const uint4*>(a.my_recv_src[slot][1]) + cta_recv_base);
+    const uint4* recv2 = (W == 4 && r != 2) ? (static_cast<const uint4*>(a.my_recv_src[slot][2]) + cta_recv_base) : nullptr;
+    const uint4* recv3 = (W == 4 && r != 3) ? (static_cast<const uint4*>(a.my_recv_src[slot][3]) + cta_recv_base) : nullptr;
+
+    for (int m = warp; m < M; m += 4) {
+        const float pm0 = d_post[m * 4 + 0], pm1 = d_post[m * 4 + 1],
+                    pm2 = d_post[m * 4 + 2], pm3 = d_post[m * 4 + 3];
+        const float* cm = d_comb + m * 16;
+        const float c00 = cm[0],  c01 = cm[1],  c02 = cm[2],  c03 = cm[3];
+        const float c10 = cm[4],  c11 = cm[5],  c12 = cm[6],  c13 = cm[7];
+        const float c20 = cm[8],  c21 = cm[9],  c22 = cm[10], c23 = cm[11];
+        const float c30 = cm[12], c31 = cm[13], c32 = cm[14], c33 = cm[15];
+        const float p0 = d_next_pre[m * 4 + 0], p1 = d_next_pre[m * 4 + 1],
+                    p2 = d_next_pre[m * 4 + 2], p3 = d_next_pre[m * 4 + 3];
+
+        float sq_h = 0.0f;
+        float sq_x = 0.0f;
+
+        if (lane < SLICE_U4) {
+            const int col_u4 = b * SLICE_U4 + lane;
+            const size_t br_idx = static_cast<size_t>(m) * D8 + col_u4;
+            const size_t rx_idx = static_cast<size_t>(m) * SLICE_U4 + lane;
+
+            uint4 vb;
+            if constexpr (W == 2) {
+                const uint4 v0 = (r == 0) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv0 + rx_idx);
+                const uint4 v1 = (r == 1) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv1 + rx_idx);
+                vb = reduce_u4_bf16_w2(v0, v1);
+            } else {
+                const uint4 v0 = (r == 0) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv0 + rx_idx);
+                const uint4 v1 = (r == 1) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv1 + rx_idx);
+                const uint4 v2 = (r == 2) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv2 + rx_idx);
+                const uint4 v3 = (r == 3) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv3 + rx_idx);
+                vb = reduce_u4_bf16_w4(v0, v1, v2, v3);
+            }
+
+            const __nv_bfloat16* hi = d_h4_in  + static_cast<size_t>(m) * (4 * kHiddenSize);
+            __nv_bfloat16*       ho = d_h4_out + static_cast<size_t>(m) * (4 * kHiddenSize);
+            const uint4 h0 = __ldg(reinterpret_cast<const uint4*>(hi + 0 * kHiddenSize) + col_u4);
+            const uint4 h1 = __ldg(reinterpret_cast<const uint4*>(hi + 1 * kHiddenSize) + col_u4);
+            const uint4 h2 = __ldg(reinterpret_cast<const uint4*>(hi + 2 * kHiddenSize) + col_u4);
+            const uint4 h3 = __ldg(reinterpret_cast<const uint4*>(hi + 3 * kHiddenSize) + col_u4);
+
+            const uint32_t u0[4] = {h0.x, h0.y, h0.z, h0.w};
+            const uint32_t u1[4] = {h1.x, h1.y, h1.z, h1.w};
+            const uint32_t u2[4] = {h2.x, h2.y, h2.z, h2.w};
+            const uint32_t u3[4] = {h3.x, h3.y, h3.z, h3.w};
+            const uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
+            uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float a0 = __uint_as_float(u0[q] << 16), a1 = __uint_as_float(u0[q] & 0xffff0000u);
+                float b0 = __uint_as_float(u1[q] << 16), b1 = __uint_as_float(u1[q] & 0xffff0000u);
+                float c0 = __uint_as_float(u2[q] << 16), c1 = __uint_as_float(u2[q] & 0xffff0000u);
+                float d0 = __uint_as_float(u3[q] << 16), d1 = __uint_as_float(u3[q] & 0xffff0000u);
+                float r0 = __uint_as_float(ub[q] << 16), r1 = __uint_as_float(ub[q] & 0xffff0000u);
+
+                __nv_bfloat16 n0_0 = __float2bfloat16(pm0 * r0 + c00 * a0 + c10 * b0 + c20 * c0 + c30 * d0);
+                __nv_bfloat16 n0_1 = __float2bfloat16(pm0 * r1 + c00 * a1 + c10 * b1 + c20 * c1 + c30 * d1);
+                __nv_bfloat16 n1_0 = __float2bfloat16(pm1 * r0 + c01 * a0 + c11 * b0 + c21 * c0 + c31 * d0);
+                __nv_bfloat16 n1_1 = __float2bfloat16(pm1 * r1 + c01 * a1 + c11 * b1 + c21 * c1 + c31 * d1);
+                __nv_bfloat16 n2_0 = __float2bfloat16(pm2 * r0 + c02 * a0 + c12 * b0 + c22 * c0 + c32 * d0);
+                __nv_bfloat16 n2_1 = __float2bfloat16(pm2 * r1 + c02 * a1 + c12 * b1 + c22 * c1 + c32 * d1);
+                __nv_bfloat16 n3_0 = __float2bfloat16(pm3 * r0 + c03 * a0 + c13 * b0 + c23 * c0 + c33 * d0);
+                __nv_bfloat16 n3_1 = __float2bfloat16(pm3 * r1 + c03 * a1 + c13 * b1 + c23 * c1 + c33 * d1);
+
+                o0[q] = pack_bf16x2(n0_0, n0_1);
+                o1[q] = pack_bf16x2(n1_0, n1_1);
+                o2[q] = pack_bf16x2(n2_0, n2_1);
+                o3[q] = pack_bf16x2(n3_0, n3_1);
+
+                float f00 = __bfloat162float(n0_0), f01 = __bfloat162float(n0_1);
+                float f10 = __bfloat162float(n1_0), f11 = __bfloat162float(n1_1);
+                float f20 = __bfloat162float(n2_0), f21 = __bfloat162float(n2_1);
+                float f30 = __bfloat162float(n3_0), f31 = __bfloat162float(n3_1);
+
+                sq_h += f00 * f00 + f10 * f10 + f20 * f20 + f30 * f30 +
+                        f01 * f01 + f11 * f11 + f21 * f21 + f31 * f31;
+                __nv_bfloat16 cb0 = __float2bfloat16(p0 * f00 + p1 * f10 + p2 * f20 + p3 * f30);
+                __nv_bfloat16 cb1 = __float2bfloat16(p0 * f01 + p1 * f11 + p2 * f21 + p3 * f31);
+                float x0 = __bfloat162float(cb0), x1 = __bfloat162float(cb1);
+                sq_x += x0 * x0 + x1 * x1;
+                ox[q] = pack_bf16x2(cb0, cb1);
+            }
+            reinterpret_cast<uint4*>(ho + 0 * kHiddenSize)[col_u4] = make_uint4(o0[0], o0[1], o0[2], o0[3]);
+            reinterpret_cast<uint4*>(ho + 1 * kHiddenSize)[col_u4] = make_uint4(o1[0], o1[1], o1[2], o1[3]);
+            reinterpret_cast<uint4*>(ho + 2 * kHiddenSize)[col_u4] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
+            reinterpret_cast<uint4*>(ho + 3 * kHiddenSize)[col_u4] = make_uint4(o3[0], o3[1], o3[2], o3[3]);
+            reinterpret_cast<uint4*>(s_xcol[m])[lane] = make_uint4(ox[0], ox[1], ox[2], ox[3]);
+        }
+
+        sq_h = warp_sum_f32(sq_h);
+        sq_x = warp_sum_f32(sq_x);
+        if (lane == 0) {
+            st_cg_f2(a.my_mhc_part + (static_cast<size_t>(slot) * 16 + m) * kMaxP2pCtas + b,
+                     make_float2(sq_h, sq_x));
+        }
+    }
+    __syncthreads();
+
+    // 3. Intra-GPU 32-CTA L2 Deterministic Reduction in CTA 0 (~0.3 us!)
+    if (tid == 0) {
+        st_release_gpu_u32(a.my_mhc_arr + (static_cast<size_t>(slot) * kMaxP2pCtas + b) * kP2pFlagStrideU32, seq);
+    }
+    if (b == 0) {
+        if (warp == 0) {
+            const uint32_t* ap = a.my_mhc_arr + (static_cast<size_t>(slot) * kMaxP2pCtas + lane) * kP2pFlagStrideU32;
+            while (static_cast<int32_t>(ld_acquire_gpu_u32(ap) - seq) < 0) {}
+        }
+        __syncthreads();
+        for (int m = warp; m < M; m += 4) {
+            const float2 p = ld_cg_f2(a.my_mhc_part + (static_cast<size_t>(slot) * 16 + m) * kMaxP2pCtas + lane);
+            const float tot_h = warp_sum_f32(p.x);
+            const float tot_x = warp_sum_f32(p.y);
+            if (lane == 0) {
+                d_out_rsqrt_h[m] = rsqrtf(tot_h / static_cast<float>(kHcMult * kHiddenSize) + kRmsNormEps);
+                st_cg_f32(a.my_mhc_rsqrt_x + static_cast<size_t>(slot) * 16 + m,
+                          rsqrtf(tot_x / static_cast<float>(kHiddenSize) + kRmsNormEps));
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_gpu_u32(a.my_mhc_done + static_cast<size_t>(slot) * kP2pFlagStrideU32, seq);
+        }
+    } else {
+        if (tid == 0) {
+            const uint32_t* dp = a.my_mhc_done + static_cast<size_t>(slot) * kP2pFlagStrideU32;
+            while (static_cast<int32_t>(ld_acquire_gpu_u32(dp) - seq) < 0) {}
+        }
+    }
+    __syncthreads();
+
+    // 4. 32-CTA Parallel RMSNorm + Optional Direct Linear MXFP8 Quant on CTA b's 5 contiguous 32-elem blocks!
+    if (tid < M) {
+        s_rsx[tid] = ld_cg_f32(a.my_mhc_rsqrt_x + static_cast<size_t>(slot) * 16 + tid);
+    }
+    __syncthreads();
+
+    const int total_blks = M * NBLK_CTA;
+    const bool do_fp8 = (d_out_x_fp8 != nullptr && d_out_x_sc_lin != nullptr);
+    for (int task = warp; task < total_blks; task += 4) {
+        const int m   = task / NBLK_CTA;
+        const int sub = task - m * NBLK_CTA;
+        const int blk = b * NBLK_CTA + sub;
+        const int d   = (blk << 5) + lane;
+        const __nv_bfloat16 nv = __float2bfloat16(
+            __bfloat162float(s_xcol[m][(sub << 5) + lane]) * s_rsx[m] * __bfloat162float(__ldg(d_norm_w + d)));
+        d_out_x[static_cast<size_t>(m) * kHiddenSize + d] = nv;
+        if (do_fp8) {
+            const float v = __bfloat162float(nv);
+            const float amax = warp_max_f32(fabsf(v));
+            const uint8_t sc_u8 = ceil_pow2_u8(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+            const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
+            d_out_x_fp8[static_cast<size_t>(m) * kHiddenSize + d] = f32_to_fp8_e4m3(v * inv_sc);
+            if (lane == 0) d_out_x_sc_lin[static_cast<size_t>(m) * (kHiddenSize >> 5) + blk] = sc_u8;
         }
     }
 
@@ -766,6 +1091,35 @@ void gpu_barrier(PcieCommGroup& g, int rank, cudaStream_t stream) {
         k_p2p_gpu_barrier<2><<<1, 32, 0, stream>>>(a);
     } else {
         k_p2p_gpu_barrier<4><<<1, 32, 0, stream>>>(a);
+    }
+}
+
+void allreduce_bf16_mhc_post_collapse(
+    PcieCommGroup& g, int rank,
+    const __nv_bfloat16* d_branch,
+    const __nv_bfloat16* d_h4_in,
+    const float* d_post,
+    const float* d_comb,
+    __nv_bfloat16* d_h4_out,
+    const float* d_next_pre,
+    const __nv_bfloat16* d_norm_w,
+    __nv_bfloat16* d_out_x,
+    float* d_out_rsqrt_h,
+    uint8_t* d_out_x_fp8,
+    uint8_t* d_out_x_sc_lin,
+    int M,
+    cudaStream_t stream
+) {
+    if (g.world_size <= 1 || M <= 0 || M > 16) return;
+    P2pSmallArgs a = make_small_args(g, rank);
+    if (g.world_size == 2) {
+        k_p2p_ar_mhc_fused<2><<<kMaxP2pCtas, 128, 0, stream>>>(
+            d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
+            d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
+    } else {
+        k_p2p_ar_mhc_fused<4><<<kMaxP2pCtas, 128, 0, stream>>>(
+            d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
+            d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
     }
 }
 

@@ -289,6 +289,21 @@ void mhc_post_and_next_pre(
     cudaEvent_t ev_done = nullptr
 );
 
+// Helpers paired with fused comm::allreduce_bf16_mhc_post_collapse (writes d_rsqrt, then launches hc_fn+Sinkhorn!)
+float* mhc_ensure_rsqrt_ptr(int M);
+void mhc_launch_fn_and_sinkhorn(
+    const __nv_bfloat16* h4,
+    const HcWeights& hc,
+    float* out_pre,
+    float* out_post,
+    float* out_comb,
+    int M,
+    cudaStream_t s,
+    cudaStream_t aux_stream = nullptr,
+    cudaEvent_t ev_go = nullptr,
+    cudaEvent_t ev_done = nullptr
+);
+
 void mhc_collapse_norm(
     const __nv_bfloat16* h4,
     const float* pre_mix,
