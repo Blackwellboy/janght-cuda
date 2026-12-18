@@ -61,6 +61,7 @@ void LoadedRankWeights::destroy() {
     if (device_id >= 0) {
         cudaSetDevice(device_id);
     }
+    if (d_int4_slab)  { cudaFree(d_int4_slab);  d_int4_slab = nullptr;  d_int4_bytes = 0; }
     if (d_swz_scales) { cudaFree(d_swz_scales); d_swz_scales = nullptr; d_swz_bytes = 0; }
     if (d_slab)       { cudaFree(d_slab);       d_slab = nullptr;       d_slab_bytes = 0; }
     if (h_slab)       { cudaFreeHost(h_slab);   h_slab = nullptr;       h_slab_bytes = 0; }
@@ -139,6 +140,10 @@ bool LoadedRankWeights::load_from_pack(
     ::close(fd_hdr);
 
     // Determine GPU VRAM budget and whether Smart Tiered HostMapped placement is needed
+    cudaDeviceProp dev_prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&dev_prop, device_id));
+    is_uma = (dev_prop.integrated != 0);
+
     size_t vram_free = 0, vram_total = 0;
     CUDA_CHECK(cudaMemGetInfo(&vram_free, &vram_total));
 
@@ -178,7 +183,9 @@ bool LoadedRankWeights::load_from_pack(
     }
 
     const size_t vram_budget = (vram_free > reserve) ? (vram_free - reserve) : 0ULL;
-    const bool use_tiered = (hdr.data_bytes > vram_budget) || (force_host_moe > 0);
+    // On unified-memory GPUs (e.g., DGX Spark GB10 UMA), HostMapped pinned RAM shares the exact
+    // same physical LPDDR5X pool as cudaMalloc, so keep weights in a single contiguous GPU slab!
+    const bool use_tiered = (!is_uma && hdr.data_bytes > vram_budget) || (force_host_moe > 0);
 
     // Per-entry placement: 0 = GPU d_slab, 1 = HostMapped h_slab, 2 = skip (not loaded)
     std::vector<uint8_t> place(entries.size(), 0u);
@@ -615,7 +622,9 @@ bool LoadedRankWeights::load_from_pack(
 
     // Bind DSpark (mtp.0/1/2)
     if (hdr.has_dspark) {
-        dspark.noise_token_id = static_cast<int>(hdr.dspark_noise_id);
+        dspark.noise_token_id = (hdr.dspark_noise_id == 0u || hdr.dspark_noise_id == 128805u)
+            ? kDsparkNoiseTokenId
+            : static_cast<int>(hdr.dspark_noise_id);
         bind_mxfp8(dspark.main_proj, "mtp.0.main_proj");
         dspark.main_norm    = ptr_of("mtp.0.main_norm.weight");
         dspark.final_norm   = ptr_of("mtp.2.norm.weight");
@@ -698,14 +707,144 @@ bool LoadedRankWeights::load_from_pack(
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
+    // Optional DGX Spark UMA (273 GB/s LPDDR5X) INT4-g32 + INT8 decode shadow slab (~0.05s on GPU):
+    // Auto-enabled ONLY on unified-memory GPUs (prop.integrated != 0) unless DS41J_DENSE_DECODE_INT4=0.
+    // On discrete GDDR7 GPUs (RTX PRO 6000), disabled by default (0 B VRAM, 0 overhead) unless =1.
+    const char* i4_env = std::getenv("DS41J_DENSE_DECODE_INT4");
+    const bool build_int4_shadow = (i4_env != nullptr) ? (std::atoi(i4_env) != 0) : is_uma;
+    if (build_int4_shadow) {
+        std::vector<MxFp8Linear*> dec_int4;
+        std::vector<HcWeights*>   dec_hc8;
+        struct RtrShadow { const void* w; const int8_t** out_w; const float** out_s; int E; };
+        std::vector<RtrShadow>    dec_rtr;
+        dec_int4.reserve(43 * 10);
+        dec_hc8.reserve(43 * 2);
+        dec_rtr.reserve(43);
+
+        for (int l = 0; l < kNumLayers; ++l) {
+            auto& lw = layers[l];
+            for (MxFp8Linear* p : {&lw.wq_a, &lw.wq_b, &lw.wkv, &lw.wo_a, &lw.wo_b,
+                                   &lw.idx_wq_b, &lw.engram_wkv, &lw.shared_w1, &lw.shared_w3, &lw.shared_w2}) {
+                if (p->valid() && (p->K & 31) == 0) dec_int4.push_back(p);
+            }
+            if (lw.hc_attn.fn) dec_hc8.push_back(&lw.hc_attn);
+            if (lw.hc_ffn.fn)  dec_hc8.push_back(&lw.hc_ffn);
+            if (lw.gate_weight) dec_rtr.push_back(RtrShadow{lw.gate_weight, &lw.gate_w_i8, &lw.gate_s_i8, kNumRoutedExperts});
+        }
+        if (dspark.valid) {
+            const char* dsp_fp8_env = std::getenv("DS41J_DSPARK_MXFP8");
+            const bool dspark_keep_mxfp8 = (dsp_fp8_env != nullptr) && (std::atoi(dsp_fp8_env) != 0);
+            if (!dspark_keep_mxfp8 && dspark.main_proj.valid() && (dspark.main_proj.K & 31) == 0) dec_int4.push_back(&dspark.main_proj);
+            for (int m = 0; m < kDsparkLayers; ++m) {
+                auto& dl = dspark.layers[m];
+                if (!dspark_keep_mxfp8) {
+                    for (MxFp8Linear* p : {&dl.wq_a, &dl.wq_b, &dl.wkv, &dl.wo_a, &dl.wo_b,
+                                           &dl.shared_w1, &dl.shared_w3, &dl.shared_w2}) {
+                        if (p->valid() && (p->K & 31) == 0) dec_int4.push_back(p);
+                    }
+                }
+                if (dl.hc_attn.fn) dec_hc8.push_back(&dl.hc_attn);
+                if (dl.hc_ffn.fn)  dec_hc8.push_back(&dl.hc_ffn);
+                if (dl.gate_weight) dec_rtr.push_back(RtrShadow{dl.gate_weight, &dl.gate_w_i8, &dl.gate_s_i8, kDsparkExperts});
+            }
+        }
+        const bool build_head_i4 = head.valid() && ((head.K & 31) == 0);
+        constexpr size_t kHcI8Bytes = 24ULL * kHcMult * kHiddenSize;
+        constexpr size_t kHcScBytes = 24ULL * sizeof(float);
+
+        size_t i4_tot = 0;
+        for (auto* p : dec_int4) {
+            i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_w_bytes(p->N, p->K);
+            i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_s_bytes(p->N, p->K);
+        }
+        for (size_t i = 0; i < dec_hc8.size(); ++i) {
+            i4_tot = align256(i4_tot) + kHcI8Bytes;
+            i4_tot = align256(i4_tot) + kHcScBytes;
+        }
+        for (const auto& r : dec_rtr) {
+            i4_tot = align256(i4_tot) + static_cast<size_t>(r.E) * kHiddenSize;
+            i4_tot = align256(i4_tot) + static_cast<size_t>(r.E) * sizeof(float);
+        }
+        if (build_head_i4) {
+            i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_w_bytes(head.N, head.K);
+            i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_s_bytes(head.N, head.K);
+            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * sizeof(float);
+            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * sizeof(float);
+        }
+
+        if (i4_tot > 0 && cudaMalloc(&d_int4_slab, i4_tot) == cudaSuccess) {
+            d_int4_bytes = i4_tot;
+            size_t cur = 0;
+            for (auto* p : dec_int4) {
+                cur = align256(cur);
+                auto* dw = reinterpret_cast<uint32_t*>(d_int4_slab + cur);
+                cur += kernels::mxfp8_int4_shadow_w_bytes(p->N, p->K);
+                cur = align256(cur);
+                void* ds = d_int4_slab + cur;
+                cur += kernels::mxfp8_int4_shadow_s_bytes(p->N, p->K);
+                kernels::mxfp8_build_int4_shadow_gpu(p->weight, p->scales_raw, dw, ds, p->N, p->K, 0);
+                p->w_i4 = dw;
+                p->s_i4 = ds;
+            }
+            for (auto* hc : dec_hc8) {
+                cur = align256(cur);
+                auto* di8 = reinterpret_cast<int8_t*>(d_int4_slab + cur);
+                cur += kHcI8Bytes;
+                cur = align256(cur);
+                auto* dsc = reinterpret_cast<float*>(d_int4_slab + cur);
+                cur += kHcScBytes;
+                kernels::hc_build_i8_shadow_gpu(hc->fn, di8, dsc, 0);
+                hc->fn_i8    = di8;
+                hc->fn_i8_sc = dsc;
+            }
+            for (const auto& r : dec_rtr) {
+                cur = align256(cur);
+                auto* dw = reinterpret_cast<int8_t*>(d_int4_slab + cur);
+                cur += static_cast<size_t>(r.E) * kHiddenSize;
+                cur = align256(cur);
+                auto* ds = reinterpret_cast<float*>(d_int4_slab + cur);
+                cur += static_cast<size_t>(r.E) * sizeof(float);
+                kernels::router_build_i8_shadow_gpu(r.w, dw, ds, r.E, kHiddenSize, 0);
+                *r.out_w = dw;
+                *r.out_s = ds;
+            }
+            if (build_head_i4) {
+                cur = align256(cur);
+                auto* dw = reinterpret_cast<uint32_t*>(d_int4_slab + cur);
+                cur += kernels::mxfp8_int4_shadow_w_bytes(head.N, head.K);
+                cur = align256(cur);
+                void* ds = d_int4_slab + cur;
+                cur += kernels::mxfp8_int4_shadow_s_bytes(head.N, head.K);
+                cur = align256(cur);
+                auto* derr = reinterpret_cast<float*>(d_int4_slab + cur);
+                cur += static_cast<size_t>(head.N) * sizeof(float);
+                cur = align256(cur);
+                auto* dwl2 = reinterpret_cast<float*>(d_int4_slab + cur);
+                cur += static_cast<size_t>(head.N) * sizeof(float);
+                kernels::affine_head_build_i4_shadow_gpu(head, dw, ds, 0, derr, dwl2);
+                head.w_i4       = dw;
+                head.s_i4       = ds;
+                head.row_err_l2 = derr;
+                head.row_w_l2   = dwl2;
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+        } else {
+            (void)cudaGetLastError();
+            d_int4_slab = nullptr;
+            d_int4_bytes = 0;
+        }
+    }
+
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     size_t vram_free_after = 0, vram_tot_after = 0;
     cudaMemGetInfo(&vram_free_after, &vram_tot_after);
-    std::printf("[ds41j_loader] Rank %d/%d (GPU %d, I=%d) loaded %.2f GiB GPU + %.2f GiB HostMapped (+ %.1f MiB swz) in %.2f s (%.2f GB/s) | vram_free=%.2f GiB | offloaded_moe=%d | dspark=%d vision=%d engram_meta=%d\n",
+    std::printf("[ds41j_loader] Rank %d/%d (GPU %d, I=%d) loaded %.2f GiB GPU + %.2f GiB HostMapped (+ %.1f MiB swz + %.2f GiB i4-dec) in %.2f s (%.2f GB/s) | vram_free=%.2f GiB | offloaded_moe=%d | dspark=%d vision=%d engram_meta=%d\n",
                 rank, world_size, device_id, i_rank,
                 d_slab_bytes / (1024.0 * 1024.0 * 1024.0),
                 h_slab_bytes / (1024.0 * 1024.0 * 1024.0),
-                d_swz_bytes / (1024.0 * 1024.0), load_seconds,
+                d_swz_bytes / (1024.0 * 1024.0),
+                d_int4_bytes / (1024.0 * 1024.0 * 1024.0),
+                load_seconds,
                 ((d_slab_bytes + h_slab_bytes) / 1e9) / std::max(load_seconds, 1e-3),
                 vram_free_after / (1024.0 * 1024.0 * 1024.0),
                 offloaded_moe_layers,

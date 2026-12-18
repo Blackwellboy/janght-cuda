@@ -73,13 +73,14 @@ __global__ void __launch_bounds__(256, 4) k_affine_dequant_bf16(
     const __nv_bfloat16* __restrict__ sc,
     const __nv_bfloat16* __restrict__ bi,
     __nv_bfloat16* __restrict__ out,
-    int N, int K
+    int N, int K, int row_off
 ) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t tot = static_cast<size_t>(N) * K;
     if (idx >= tot) return;
-    const int n = static_cast<int>(idx / K);
-    const int k = static_cast<int>(idx - static_cast<size_t>(n) * K);
+    const int n_loc = static_cast<int>(idx / K);
+    const int n = row_off + n_loc;
+    const int k = static_cast<int>(idx - static_cast<size_t>(n_loc) * K);
     const int row_words = (K * BITS) >> 5;
     const int groups = K >> 6;
     const int g = k >> 6;
@@ -193,11 +194,12 @@ __global__ void __launch_bounds__(256, (MAX_M <= 8 && PASSES == 1) ? 4 : 2) k_af
                     qv[i * 4 + 3] = static_cast<float>((uu[i] >> 24) & 0xFFu);
                 }
             } else if constexpr (BITS == 6) {
-                // 96 u32 words = 3 x 32-lane coalesced 128-byte streaming loads into s_w6[warp]!
+                // 96 u32 words = 24 x 128-bit streaming uint4 loads (384B, 16B-aligned!) into s_w6[warp]!
                 const uint32_t* wtile = wr + (k0 >> 6) * 12;
-                s_w6[warp][lane +  0] = aff_ld_stream_u32(wtile + lane +  0);
-                s_w6[warp][lane + 32] = aff_ld_stream_u32(wtile + lane + 32);
-                s_w6[warp][lane + 64] = aff_ld_stream_u32(wtile + lane + 64);
+                if (lane < 24) {
+                    reinterpret_cast<uint4*>(s_w6[warp])[lane] =
+                        aff_ld_stream_u4(reinterpret_cast<const uint4*>(wtile) + lane);
+                }
                 __syncwarp();
                 const uint32_t w0 = s_w6[warp][lane * 3 + 0];
                 const uint32_t w1 = s_w6[warp][lane * 3 + 1];
@@ -732,21 +734,25 @@ void affine_embed_lookup(
     }
 }
 
-void affine_dequant_to_bf16(const AffineLinear& w, __nv_bfloat16* out_bf16, cudaStream_t s) {
-    if (!w.valid()) return;
-    const size_t tot = static_cast<size_t>(w.N) * w.K;
+void affine_dequant_rows_to_bf16(const AffineLinear& w, int row_off, int n_rows, __nv_bfloat16* out_bf16, cudaStream_t s) {
+    if (!w.valid() || n_rows <= 0 || row_off < 0 || row_off + n_rows > w.N) return;
+    const size_t tot = static_cast<size_t>(n_rows) * w.K;
     const int grid = static_cast<int>((tot + 255) / 256);
     if (w.bits == 6) {
         k_affine_dequant_bf16<6><<<grid, 256, 0, s>>>(
             w.weight, static_cast<const __nv_bfloat16*>(w.scales),
-            static_cast<const __nv_bfloat16*>(w.biases), out_bf16, w.N, w.K);
+            static_cast<const __nv_bfloat16*>(w.biases), out_bf16, n_rows, w.K, row_off);
     } else if (w.bits == 8) {
         k_affine_dequant_bf16<8><<<grid, 256, 0, s>>>(
             w.weight, static_cast<const __nv_bfloat16*>(w.scales),
-            static_cast<const __nv_bfloat16*>(w.biases), out_bf16, w.N, w.K);
+            static_cast<const __nv_bfloat16*>(w.biases), out_bf16, n_rows, w.K, row_off);
     } else {
         die("Unsupported affine dequant bits=%d", w.bits);
     }
+}
+
+void affine_dequant_to_bf16(const AffineLinear& w, __nv_bfloat16* out_bf16, cudaStream_t s) {
+    affine_dequant_rows_to_bf16(w, 0, w.N, out_bf16, s);
 }
 
 void affine_lm_head(

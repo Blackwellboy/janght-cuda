@@ -269,6 +269,10 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     if (cfg_.max_model_len == 0) cfg_.max_model_len = kMaxCtx;
     if (cfg_.max_model_len > static_cast<uint32_t>(kMaxCtx)) cfg_.max_model_len = kMaxCtx;
     if (cfg_.kv_pool_tokens == 0) cfg_.kv_pool_tokens = cfg_.max_model_len;
+    if (const char* env_kv = std::getenv("DS41J_KV_POOL_TOKENS")) {
+        long kv = std::atol(env_kv);
+        if (kv >= 16384 && kv <= static_cast<long>(kMaxCtx * 8)) cfg_.kv_pool_tokens = static_cast<uint32_t>(kv);
+    }
     if (cfg_.max_slots == 0 || cfg_.max_slots > 64) cfg_.max_slots = 16;
 
     if (const char* env = std::getenv("DS41J_DISABLE_SPEC")) {
@@ -315,7 +319,8 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                 cc.transport = comm::TransportKind::RoceTp2;
                 parse_peer_endpoint(cfg_.peers, cc.rank, cc.peer_ip, cc.tcp_port);
                 cc.ib_devs = split_csv(cfg_.verbs);
-                if (cc.ib_devs.empty()) cc.ib_devs = comm::detect_local_roce_devs();
+                // Leave cc.ib_devs empty when --verbs is omitted so DirectComm::init() runs
+                // automatic IPv4 /24 cross-rank RoCEv2 subnet pairing (handles crossed f0<->f1 cabling!).
             }
         }
         std::string err;
@@ -386,9 +391,19 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         if (!comm_.is_distributed()) {
             engram_mode_ = local_ok ? 1 : 0;
         } else {
+            // Barrier over TCP before RDMA allgather so Rank 1 waits cleanly while Rank 0 opens NVMe Engram
+            if (!comm_.tcp_barrier()) {
+                std::fprintf(stderr, "[ds41j] Startup barrier failed on rank %d\n", weights_.rank);
+                destroy();
+                return DS41_ERR_INTERNAL;
+            }
             int32_t my_ok = local_ok ? 1 : 0;
             int32_t all_ok[comm::kMaxWorld]{};
-            comm_.allgather_small(&my_ok, all_ok, sizeof(int32_t));
+            if (!comm_.allgather_small(&my_ok, all_ok, sizeof(int32_t))) {
+                std::fprintf(stderr, "[ds41j] Engram allgather failed on rank %d\n", weights_.rank);
+                destroy();
+                return DS41_ERR_INTERNAL;
+            }
             bool every_ok = true;
             for (int r = 0; r < weights_.world_size; ++r) {
                 if (!all_ok[r]) every_ok = false;
@@ -406,23 +421,58 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         }
     }
 
-    // 4. Auto-size prefill chunk based on minimum free VRAM across all ranks:
-    //      - >= 30 GiB/GPU (4x JANGHT3.0, 2x JANGHT1.4): 8192 -> fills 100% of BM=128 MoE warps (128 routes/expert)!
-    //      - >= 20 GiB/GPU:                              4096 -> 2x MoE weight amortization
-    //      - <  20 GiB/GPU (1x JANGHT1.4, 2x JANGHT3.0): 2048 -> zero OOM risk!
-    //    Always overridable via DS41J_PREFILL_CHUNK.
-    if (std::getenv("DS41J_PREFILL_CHUNK") == nullptr) {
+    // 4. Sync KV pool / slot config from Rank 0 & auto-size prefill chunk based on minimum free VRAM across ranks:
+    //      - DGX Spark UMA (121 GiB): default 1M KV (~902 MiB) when <20 GiB free (unless user overrides),
+    //        and chunk=4096 on 2x Spark (>= 8 GiB free) / chunk=2048 on 1x Spark.
+    //      - RTX PRO 6000 (96 GiB/GPU): >=30 GiB -> 8192, >=20 GiB -> 4096, <20 GiB -> 2048.
+    {
         size_t vfree = 0, vtot = 0;
         cudaMemGetInfo(&vfree, &vtot);
-        int32_t tier = (vfree >= (30ULL << 30)) ? 8192 : ((vfree >= (20ULL << 30)) ? 4096 : 2048);
+        if (weights_.is_uma &&
+            std::getenv("DS41J_KV_POOL_TOKENS") == nullptr &&
+            std::getenv("DS41_KV_TOKENS") == nullptr &&
+            vfree < (20ULL << 30) &&
+            cfg_.kv_pool_tokens > static_cast<uint32_t>(kMaxCtx)) {
+            cfg_.kv_pool_tokens = static_cast<uint32_t>(kMaxCtx);
+        }
+        bool chunk_explicit = (std::getenv("DS41J_PREFILL_CHUNK") != nullptr);
         if (comm_.is_distributed()) {
-            int32_t all_tiers[comm::kMaxWorld]{};
-            comm_.allgather_small(&tier, all_tiers, sizeof(int32_t));
-            for (int r = 0; r < weights_.world_size; ++r) {
-                if (all_tiers[r] < tier) tier = all_tiers[r];
+            uint32_t sync_cfg[4] = {
+                cfg_.max_model_len,
+                cfg_.kv_pool_tokens,
+                cfg_.max_slots,
+                chunk_explicit ? static_cast<uint32_t>(max_prefill_chunk_) : 0u
+            };
+            if (!comm_.bcast_ctrl(sync_cfg, sizeof(sync_cfg))) {
+                std::fprintf(stderr, "[ds41j] Startup config broadcast failed on rank %d\n", weights_.rank);
+                destroy();
+                return DS41_ERR_INTERNAL;
+            }
+            cfg_.max_model_len  = sync_cfg[0];
+            cfg_.kv_pool_tokens = sync_cfg[1];
+            cfg_.max_slots      = sync_cfg[2];
+            chunk_explicit = (sync_cfg[3] >= 64u && sync_cfg[3] <= 8192u);
+            if (chunk_explicit) {
+                max_prefill_chunk_ = static_cast<int>(sync_cfg[3]);
             }
         }
-        max_prefill_chunk_ = tier;
+        if (!chunk_explicit) {
+            int32_t tier = weights_.is_uma
+                ? ((vfree >= (8ULL << 30) && weights_.world_size >= 2) ? 4096 : 2048)
+                : ((vfree >= (30ULL << 30)) ? 8192 : ((vfree >= (20ULL << 30)) ? 4096 : 2048));
+            if (comm_.is_distributed()) {
+                int32_t all_tiers[comm::kMaxWorld]{};
+                if (!comm_.allgather_small(&tier, all_tiers, sizeof(int32_t))) {
+                    std::fprintf(stderr, "[ds41j] Prefill tier allgather failed on rank %d\n", weights_.rank);
+                    destroy();
+                    return DS41_ERR_INTERNAL;
+                }
+                for (int r = 0; r < weights_.world_size; ++r) {
+                    if (all_tiers[r] > 0 && all_tiers[r] < tier) tier = all_tiers[r];
+                }
+            }
+            max_prefill_chunk_ = tier;
+        }
     }
 
     // 4b. Allocate Workspaces, Zero-Duplication DCP=TP 890 B/tok Paged FP4 KV Pool,
@@ -430,7 +480,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     const int Mmax = max_prefill_chunk_;
     const int kv_ws   = comm_.is_pcie_p2p() ? weights_.world_size : 1;
     const int kv_rank = comm_.is_pcie_p2p() ? weights_.rank : 0;
-    const int max_lin_m = (heads_local_ <= 16) ? 64 : ((heads_local_ <= 32) ? 48 : 16);
+    const int max_lin_m = (heads_local_ <= 16) ? 64 : ((heads_local_ <= 32) ? 48 : (weights_.is_uma ? 32 : 16));
     if (!mws_.init(Mmax, 32768, max_lin_m) ||
         !moe_ws_.init(Mmax, i_rank_) ||
         !kv_pool_.init(static_cast<int>(cfg_.max_slots),
@@ -457,9 +507,62 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     CUDA_CHECK(cudaMalloc(&d_yarn_inv_freq_, 32ULL * sizeof(double)));
     kernels::rope_build_inv_freqs(d_ord_inv_freq_, d_yarn_inv_freq_, stream_);
 
-    if (!dspark_.init(weights_, static_cast<int>(cfg_.max_slots), aws_.split_kv_cap, d_ord_inv_freq_)) {
+    // Startup-replicate full embed [129280, 5120] on 2x Spark RoCEv2 (~269 MiB/rank) ->
+    // eliminates embed AllReduce at the start of EVERY target & DSpark step! (0 B on 1x / RTX PRO!)
+    embed_active_    = weights_.embed;
+    embed_vocab_off_ = vocab_offset_;
+    if (weights_.is_uma && comm_.is_distributed() && !comm_.is_pcie_p2p() && weights_.embed.valid()) {
+        const auto& em = weights_.embed;
+        const size_t w_rank_b  = static_cast<size_t>(em.N) * ((static_cast<size_t>(em.K) * em.bits) >> 5) * sizeof(uint32_t);
+        const size_t sb_rank_b = static_cast<size_t>(em.N) * (static_cast<size_t>(em.K) >> 6) * sizeof(uint16_t);
+        const size_t off_sc = (2ULL * w_rank_b + 255ULL) & ~255ULL;
+        const size_t off_bi = (off_sc + 2ULL * sb_rank_b + 255ULL) & ~255ULL;
+        const size_t tot_b  = off_bi + 2ULL * sb_rank_b;
+        if (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) {
+            auto allgather_bytes = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
+                const int my_r   = weights_.rank;
+                const int peer_r = my_r ^ 1;
+                CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(my_r) * rank_b,
+                                           d_src, rank_b, cudaMemcpyDeviceToDevice, stream_));
+                const size_t cap = comm_.slot_capacity();
+                for (size_t off = 0; off < rank_b; off += cap) {
+                    const size_t cur = std::min(cap, rank_b - off);
+                    CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(0),
+                                               static_cast<const uint8_t*>(d_src) + off,
+                                               cur, cudaMemcpyDeviceToDevice, stream_));
+                    CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    if (!comm_.rdma_exchange_pinned(0, cur)) die("Startup embed replication RDMA failed");
+                    CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(peer_r) * rank_b + off,
+                                               comm_.d_recv_bf16(0), cur, cudaMemcpyDeviceToDevice, stream_));
+                }
+            };
+            allgather_bytes(em.weight, d_embed_full_slab_,          w_rank_b);
+            allgather_bytes(em.scales, d_embed_full_slab_ + off_sc, sb_rank_b);
+            allgather_bytes(em.biases, d_embed_full_slab_ + off_bi, sb_rank_b);
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+            embed_active_.weight = reinterpret_cast<const uint32_t*>(d_embed_full_slab_);
+            embed_active_.scales = d_embed_full_slab_ + off_sc;
+            embed_active_.biases = d_embed_full_slab_ + off_bi;
+            embed_active_.N      = em.N * weights_.world_size;
+            embed_active_.K      = em.K;
+            embed_active_.bits   = em.bits;
+            embed_active_.w_i4   = nullptr;
+            embed_active_.s_i4   = nullptr;
+            embed_vocab_off_     = 0;
+            std::printf("[ds41j] Rank %d: Replicated full embed [V=%d, %.1f MiB] (0 embed AllReduce!)\n",
+                        weights_.rank, embed_active_.N, tot_b / (1024.0 * 1024.0));
+        }
+    }
+
+    if (!dspark_.init(weights_, static_cast<int>(cfg_.max_slots), aws_.split_kv_cap, d_ord_inv_freq_, &comm_, stream_,
+                      (d_embed_full_slab_ != nullptr) ? &embed_active_ : nullptr,
+                      mws_.lt_handle)) {
         std::fprintf(stderr, "[ds41j] Warning: DSpark init failed, continuing without DSpark\n");
     }
+    step_tm_.init_priors(weights_.world_size);
+    // Pre-size mHC rsqrt scratch to kMaxVerifyRows so its pointer never reallocates during CUDA Graph capture!
+    (void)kernels::mhc_ensure_rsqrt_ptr(kMaxVerifyRows);
     if (comm_.is_pcie_p2p()) {
         comm_.pcie_group()->register_dspark_me(weights_.rank, weights_.dspark.markov_embed);
     }
@@ -504,6 +607,10 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     }
     h_rows_l1_.resize(static_cast<size_t>(Mmax) * kEngramRowsPerTok);
     h_rows_l14_.resize(static_cast<size_t>(Mmax) * kEngramRowsPerTok);
+    if (engram_mode_ > 0) {
+        h_engram_warm_l1_.resize(static_cast<size_t>(kMaxVerifyRows) * engram::kEngramPackedTokBytes);
+        h_engram_warm_l14_.resize(static_cast<size_t>(kMaxVerifyRows) * engram::kEngramPackedTokBytes);
+    }
 
     alloc(&d_seeds_, kMaxVerifyRows);
     alloc(&d_steps_, kMaxVerifyRows);
@@ -515,7 +622,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     alloc(&d_row_meta_, 1);
     CUDA_CHECK(cudaHostAlloc(&h_row_meta_,   sizeof(attn::BatchRowMeta), cudaHostAllocDefault));
     CUDA_CHECK(cudaHostAlloc(&h_tokens_pin_, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t), cudaHostAllocDefault));
-    for (int t = 0; t < 2; ++t) {
+    for (int t = 0; t < 4; ++t) {
         for (int m = 0; m <= kMaxVerifyRows; ++m) graph_plans_[t][m] = GraphPlan{};
     }
 
@@ -534,7 +641,8 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     if (comm_.is_distributed()) comm_.tcp_barrier();
 
     initialized_ = true;
-    const bool graphs_en = !disable_graphs_ && (!comm_.is_distributed() || comm_.is_pcie_p2p());
+    const bool graphs_en = !disable_graphs_ && (!comm_.is_distributed() || comm_.is_pcie_p2p() || comm_.ring_active());
+    const bool roce_graphs_en = !disable_graphs_ && comm_.is_distributed() && !comm_.is_pcie_p2p() && !comm_.ring_active();
     std::printf("[ds41j] Engine READY! rank=%d/%d dev=%d i_rank=%d chunk=%d max_ver=%d | max_ctx=%u | kv_local=%.1f MiB (paged=%.1f MiB/GPU, %.1f MiB cluster, ram_l2=%.1f GiB) | dspark=%d | vision=%d | spec=%s | graphs=%s\n",
                 weights_.rank, weights_.world_size, device_id_, i_rank_, max_prefill_chunk_, aws_.split_kv_cap, cfg_.max_model_len,
                 kv_pool_.allocated_bytes() / (1024.0 * 1024.0),
@@ -543,7 +651,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                 ram_prefix_budget_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 (int)dspark_.available(), (int)weights_.vision.valid,
                 disable_spec_ ? "OFF" : "ADAPTIVE",
-                graphs_en ? "11-SEG-CUDA-GRAPH" : "OFF");
+                graphs_en ? "11-SEG-CUDA-GRAPH" : (roce_graphs_en ? "ROCE-PER-LAYER-GRAPH" : "OFF"));
     std::fflush(stdout);
     return DS41_OK;
 }
@@ -561,7 +669,11 @@ void Engine::destroy() {
         engram_.wait_prefetch(0);
         next_l1_prefetched_ = false;
     }
-    for (int t = 0; t < 2; ++t) {
+    if (engram_mode_ > 0) {
+        engram_.wait_prefetch(0);
+        engram_.wait_prefetch(1);
+    }
+    for (int t = 0; t < 4; ++t) {
         for (int m = 0; m <= kMaxVerifyRows; ++m) {
             for (int s = 0; s < kNumGraphSegs; ++s) {
                 if (graph_plans_[t][m].execs[s]) {
@@ -571,6 +683,15 @@ void Engine::destroy() {
             }
             graph_plans_[t][m].hits = 0;
             graph_plans_[t][m].captured = false;
+            auto& rp = roce_plans_[t][m];
+            for (int l = 0; l < kNumLayers; ++l) {
+                if (rp.pre_idx[l])  { cudaGraphExecDestroy(rp.pre_idx[l]);  rp.pre_idx[l] = nullptr; }
+                if (rp.post_idx[l]) { cudaGraphExecDestroy(rp.post_idx[l]); rp.post_idx[l] = nullptr; }
+                if (rp.ffn[l])      { cudaGraphExecDestroy(rp.ffn[l]);      rp.ffn[l] = nullptr; }
+            }
+            if (rp.tail) { cudaGraphExecDestroy(rp.tail); rp.tail = nullptr; }
+            rp.hits = 0;
+            rp.captured = false;
         }
     }
     for (auto& e : parked_pool_) {
@@ -584,6 +705,7 @@ void Engine::destroy() {
 
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_ord_inv_freq_); freep(d_yarn_inv_freq_);
+    freep(d_embed_full_slab_);
     freep(d_tokens_); freep(d_img_mask_); freep(d_emb_); freep(d_h4_a_); freep(d_h4_b_);
     freep(d_pre_a_); freep(d_pre_b_); freep(d_post_); freep(d_comb_);
     freep(d_x_norm_); freep(d_qr_); freep(d_q_); freep(d_kv_win_);
@@ -760,7 +882,7 @@ void Engine::forward_chunk(
     // 1. Upload token IDs & Vision image mask, embed, inject VL spans, expand mHC 4-stream
     t_start();
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-    kernels::affine_embed_lookup(weights_.embed, d_tokens_, d_emb_, M, vocab_offset_, stream_);
+    kernels::affine_embed_lookup(embed_active_, d_tokens_, d_emb_, M, embed_vocab_off_, stream_);
     __nv_bfloat16* d_emb_active = d_emb_;
     if (use_ce_overlap) {
         comm_.reduce_scatter_bf16(d_emb_, d_branch_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_);
@@ -771,7 +893,7 @@ void Engine::forward_chunk(
     } else if (use_row_shard) {
         comm_.reduce_scatter_bf16(d_emb_, d_branch_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
         d_emb_active = d_branch_;
-    } else if (comm_.is_distributed()) {
+    } else if (comm_.is_distributed() && d_embed_full_slab_ == nullptr) {
         comm_.allreduce_bf16_inplace(d_emb_, static_cast<size_t>(M) * kHiddenSize, stream_);
     }
 
@@ -1332,7 +1454,9 @@ void Engine::forward_chunk(
         }
 
         // C. Attention Sub-Block (mHC -> [L20 KV boundary] -> wq_a/wq_b/wkv -> RoPE -> CSA2 -> InvRoPE -> wo_a/wo_b -> TP AR/RS -> mHC post)
-        const bool fuse_q = (M_cur <= 16);
+        // forward_chunk runs canonical 0-ULP batch-invariant prefill kernels across ALL M (exact_batch_mode() == false),
+        // guaranteeing bit-exact 0-ULP prefix cache parity even when a cached-prefix suffix has M <= 16 tokens!
+        const bool fuse_q = kernels::exact_batch_mode() && (M_cur <= 16);
         const bool fuse_att_q = fuse_q && (aws_.d_split_o != nullptr) &&
                                 (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws_.max_K);
         if (l == 0 || !can_fuse_ffn_next(l - 1)) {
@@ -1588,7 +1712,7 @@ void Engine::forward_chunk(
             comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
             t_acc(p_ar);
         } else {
-            if (comm_.is_pcie_p2p() && M_cur <= 16) {
+            if (kernels::exact_batch_mode() && comm_.is_pcie_p2p() && M_cur <= 16) {
                 t_start();
                 float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M_cur);
                 comm_.allreduce_bf16_mhc_post_collapse(
@@ -1693,7 +1817,7 @@ void Engine::forward_chunk(
         const float*         cb_ffn_in = d_comb_  + static_cast<size_t>(ffn_delta) * kHcMult * kHcMult;
         const float*         pa_ffn_in = d_pre_a_ + static_cast<size_t>(ffn_delta) * kHcMult;
 
-        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M_next <= 16) {
+        if (kernels::exact_batch_mode() && can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M_next <= 16) {
             const auto& nlw = weights_.layers[l + 1];
             t_start();
             float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M_next);
@@ -1800,11 +1924,13 @@ void Engine::forward_batch_meta(
     int M,
     const int32_t* h_tokens,
     bool engram_l1_prefetched,
-    bool capture_taps_req
+    bool capture_taps_req,
+    bool greedy_exact_head
 ) {
     static const bool prof_on = (std::getenv("DS41J_PROFILE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE")) != 0);
+    static const bool prof_meta = (std::getenv("DS41J_PROFILE_META") != nullptr && std::atoi(std::getenv("DS41J_PROFILE_META")) != 0);
     const bool capture_taps = capture_taps_req && dspark_.available();
-    if (prof_on && n_segs == 1) {
+    if (prof_on && !prof_meta && n_segs == 1) {
         if (engram_l1_prefetched && ((engram_mode_ == 1) || (engram_mode_ == 2 && weights_.rank == 0))) {
             engram_.wait_prefetch(0);
         }
@@ -1823,10 +1949,22 @@ void Engine::forward_batch_meta(
     kernels::ExactBatchGuard exact_guard(true);
 
     // 0. Ensure KV pool capacity for every segment & populate pinned BatchRowMeta + tokens
+    h_row_meta_->num_forks = 0;
+    h_row_meta_->fork_p0   = 0;
+    for (int f = 0; f < attn::kMaxYTreeForks; ++f) {
+        h_row_meta_->fork_slot[f] = -1;
+        h_row_meta_->fork_plen[f] = 0;
+    }
     for (int si = 0; si < n_segs; ++si) {
         const auto& sg = segs[si];
         if (!ensure_kv_capacity(sg.slot_idx, sg.start_pos + sg.row_len)) {
             die("KvPool exhausted on slot %d at seq_len=%d", sg.slot_idx, sg.start_pos + sg.row_len);
+        }
+        if (si >= 1 && sg.fork_prefix_len > 0 && h_row_meta_->num_forks < attn::kMaxYTreeForks) {
+            const int nf = h_row_meta_->num_forks++;
+            h_row_meta_->fork_p0       = segs[0].start_pos;
+            h_row_meta_->fork_slot[nf] = sg.slot_idx;
+            h_row_meta_->fork_plen[nf] = sg.fork_prefix_len;
         }
         for (int j = 0; j < sg.row_len; ++j) {
             const int m = sg.row_off + j;
@@ -1864,19 +2002,74 @@ void Engine::forward_batch_meta(
     CUDA_CHECK(cudaMemcpyAsync(d_row_meta_, h_row_meta_, sizeof(attn::BatchRowMeta),
                                cudaMemcpyHostToDevice, stream_));
 
-    const bool use_graphs = !disable_graphs_ && !prof_on &&
-                            (!comm_.is_distributed() || comm_.is_pcie_p2p());
-    GraphPlan& plan = graph_plans_[capture_taps ? 1 : 0][M];
-    const int cap_thresh = (M <= 8 || (M <= kMaxVerifyRows && (M & 3) == 0)) ? 1 : 3;
+    const bool use_graphs = !disable_graphs_ && !prof_on && !prof_meta &&
+                            (!comm_.is_distributed() || comm_.is_pcie_p2p() || comm_.ring_active());
+    const bool use_roce_graphs = !disable_graphs_ && !prof_on && !prof_meta &&
+                                 comm_.is_distributed() && !comm_.is_pcie_p2p() && !comm_.ring_active() && M <= kMaxVerifyRows;
+    const bool use_cert_head = greedy_exact_head && weights_.is_uma && M <= 32 &&
+                               weights_.head.w_i4 != nullptr && weights_.head.row_err_l2 != nullptr;
+    const int plan_idx = (capture_taps ? 1 : 0) | (use_cert_head ? 2 : 0);
+    GraphPlan& plan = graph_plans_[plan_idx][M];
+    RoceGraphPlan& rplan = roce_plans_[plan_idx][M];
+    const int cap_thresh = (weights_.is_uma ? (M <= 24) : (M <= 16 || (M <= kMaxVerifyRows && (M & 3) == 0))) ? 1 : 3;
     const bool capture_now = use_graphs && (plan.hits >= cap_thresh) && !plan.captured;
-    const bool use_aux_overlap = (stream_aux_ != nullptr && ev_mhc_go_ != nullptr &&
+    const bool capture_roce = use_roce_graphs && (rplan.hits >= 1) && !rplan.captured;
+    if (capture_now || capture_roce) captured_graph_in_step_ = true;
+    static const bool aux_overlap_env = []() {
+        const char* e = std::getenv("DS41J_AUX_OVERLAP");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    const bool use_aux_overlap = aux_overlap_env && !prof_meta &&
+                                 (stream_aux_ != nullptr && ev_mhc_go_ != nullptr &&
                                   ev_mhc_done_ != nullptr && ev_shr_done_ != nullptr);
     bool mhc_aux_pending = false;
+
+    cudaEvent_t pm_e0 = nullptr, pm_e1 = nullptr;
+    double pm_qkv = 0, pm_att = 0, pm_wo = 0, pm_ar1 = 0, pm_rtr = 0, pm_shr = 0, pm_moe = 0, pm_ar2 = 0, pm_mhc = 0, pm_lmh = 0;
+    if (prof_meta) {
+        CUDA_CHECK(cudaEventCreate(&pm_e0));
+        CUDA_CHECK(cudaEventCreate(&pm_e1));
+    }
+    auto pm0 = [&]() { if (prof_meta) CUDA_CHECK(cudaEventRecord(pm_e0, stream_)); };
+    auto pm1 = [&](double& acc) {
+        if (prof_meta) {
+            CUDA_CHECK(cudaEventRecord(pm_e1, stream_));
+            CUDA_CHECK(cudaEventSynchronize(pm_e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, pm_e0, pm_e1));
+            acc += ms;
+        }
+    };
 
     auto join_mhc_aux = [&]() {
         if (mhc_aux_pending) {
             CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_mhc_done_, 0));
             mhc_aux_pending = false;
+        }
+    };
+
+    auto roce_run = [&](cudaGraphExec_t& exec, auto&& emit_body) {
+        mhc_aux_pending = false;
+        auto run_and_join = [&]() {
+            emit_body();
+            join_mhc_aux();
+        };
+        if (!use_roce_graphs) {
+            run_and_join();
+            return;
+        }
+        if (rplan.captured && exec != nullptr) {
+            CUDA_CHECK(cudaGraphLaunch(exec, stream_));
+        } else if (capture_roce) {
+            CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+            run_and_join();
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+            CUDA_CHECK(cudaGraphLaunch(exec, stream_));
+        } else {
+            run_and_join();
         }
     };
 
@@ -1891,14 +2084,18 @@ void Engine::forward_batch_meta(
             return;
         }
         if (plan.captured) {
+            if (plan.ring_ops[si] > 0) comm_.ring_note_submitted(plan.ring_ops[si]);
             CUDA_CHECK(cudaGraphLaunch(plan.execs[si], stream_));
         } else if (capture_now) {
+            comm_.reset_capture_ring_ops();
             CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
             run_and_join();
             cudaGraph_t g = nullptr;
             CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+            plan.ring_ops[si] = comm_.take_capture_ring_ops();
             CUDA_CHECK(cudaGraphInstantiate(&plan.execs[si], g, nullptr, nullptr, 0));
             CUDA_CHECK(cudaGraphDestroy(g));
+            if (plan.ring_ops[si] > 0) comm_.ring_note_submitted(plan.ring_ops[si]);
             CUDA_CHECK(cudaGraphLaunch(plan.execs[si], stream_));
         } else {
             run_and_join();
@@ -1911,12 +2108,44 @@ void Engine::forward_batch_meta(
             if (engram_mode_ == 2) {
                 comm_.bcast_bf16_from_r0(d_engram_in_, static_cast<size_t>(M) * (engram::kEngramPackedTokBytes / 2ULL), stream_);
             }
-            kernels::mxfp8_engram_linear(mws_, reinterpret_cast<const uint8_t*>(d_engram_in_), lw.engram_wkv, d_engram_kv_, M, stream_);
-            kernels::engram_gate_add_h4(
-                d_h4_a_, d_engram_kv_,
-                static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
-                static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
-                nullptr, M, stream_);
+            constexpr int kHalfOut = kEngramKvOutDim / 2; // 12800
+            const size_t half_elems = static_cast<size_t>(M) * kHalfOut;
+            const size_t half_bytes = half_elems * sizeof(__nv_bfloat16);
+            static const bool tp2_engram_split = []() {
+                const char* e = std::getenv("DS41J_TP2_ENGRAM_SPLIT");
+                return (e == nullptr) || (std::atoi(e) != 0);
+            }();
+            const bool use_tp2_split = tp2_engram_split &&
+                weights_.world_size == 2 && weights_.is_uma && comm_.ring_active() &&
+                lw.engram_wkv.w_i4 != nullptr && lw.engram_wkv.N == kEngramKvOutDim &&
+                M <= 32 && kernels::spark_i4_decode_active(M) &&
+                half_bytes <= comm_.slot_capacity();
+            if (use_tp2_split) {
+                MxFp8Linear w_half = lw.engram_wkv;
+                w_half.N = kHalfOut;
+                if (weights_.rank == 1) {
+                    w_half.w_i4 = lw.engram_wkv.w_i4 + static_cast<size_t>(kHalfOut) * (static_cast<size_t>(lw.engram_wkv.K) >> 3);
+                    w_half.s_i4 = static_cast<const __half*>(lw.engram_wkv.s_i4) + static_cast<size_t>(kHalfOut) * (static_cast<size_t>(lw.engram_wkv.K) >> 5);
+                }
+                __nv_bfloat16* kv_loc  = d_engram_kv_;
+                __nv_bfloat16* kv_peer = d_engram_kv_ + half_elems;
+                kernels::mxfp8_engram_linear(mws_, reinterpret_cast<const uint8_t*>(d_engram_in_), w_half, kv_loc, M, stream_);
+                comm_.ring_exchange_raw(kv_loc, kv_peer, half_bytes, stream_);
+                const __nv_bfloat16* kv_lo = (weights_.rank == 0) ? kv_loc : kv_peer;
+                const __nv_bfloat16* kv_hi = (weights_.rank == 0) ? kv_peer : kv_loc;
+                kernels::engram_gate_add_h4(
+                    d_h4_a_, kv_lo,
+                    static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
+                    static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
+                    nullptr, M, stream_, kv_hi);
+            } else {
+                kernels::mxfp8_engram_linear(mws_, reinterpret_cast<const uint8_t*>(d_engram_in_), lw.engram_wkv, d_engram_kv_, M, stream_);
+                kernels::engram_gate_add_h4(
+                    d_h4_a_, d_engram_kv_,
+                    static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
+                    static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
+                    nullptr, M, stream_);
+            }
         }
     };
 
@@ -1926,7 +2155,9 @@ void Engine::forward_batch_meta(
         return true;
     };
 
-    const bool fuse_q = (M <= mws_.max_lin_M);
+    const bool use_spark_i4 = (weights_.layers[0].wo_a.w_i4 != nullptr && kernels::spark_i4_decode_active(M));
+    const bool fuse_q = !use_spark_i4 && (M <= mws_.max_lin_M);
+    const bool fuse_i8 = use_spark_i4 && (M <= 32) && (mws_.d_x_i8 != nullptr);
     const bool fuse_att_q = fuse_q && (aws_.d_split_o != nullptr) &&
                             (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws_.max_K);
 
@@ -1945,71 +2176,78 @@ void Engine::forward_batch_meta(
                                       fuse_q ? mws_.d_x_sc_lin : nullptr,
                                       use_aux_overlap ? stream_aux_ : nullptr,
                                       use_aux_overlap ? ev_mhc_go_ : nullptr,
-                                      use_aux_overlap ? ev_mhc_done_ : nullptr);
+                                      use_aux_overlap ? ev_mhc_done_ : nullptr,
+                                      fuse_i8 ? mws_.d_x_i8 : nullptr,
+                                      fuse_i8 ? mws_.d_x_i8_sc : nullptr,
+                                      fuse_i8 ? mws_.d_x_i8_sum8 : nullptr);
+            if (fuse_i8) mws_.last_x_is_i8 = true;
+            if (use_aux_overlap) mhc_aux_pending = true;
+        } else if (use_roce_graphs) {
+            // In per-layer RoCE graph mode, hc_attn+Sinkhorn launches inside pre_idx[l] so every graph is 100% self-contained!
+            kernels::mhc_launch_fn_and_sinkhorn(
+                d_h4_a_, lw.hc_attn, d_pre_b_, d_post_, d_comb_, M, stream_,
+                use_aux_overlap ? stream_aux_ : nullptr,
+                use_aux_overlap ? ev_mhc_go_ : nullptr,
+                use_aux_overlap ? ev_mhc_done_ : nullptr);
             if (use_aux_overlap) mhc_aux_pending = true;
         }
         const int ratio = kLayerCompressRatio[l];
         const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
+        pm0();
         kernels::mxfp8_qkv_fused_decode(
             mws_, d_x_norm_, lw.wq_a, static_cast<const __nv_bfloat16*>(lw.q_norm),
             lw.wq_b, lw.wkv, static_cast<const __nv_bfloat16*>(lw.kv_norm),
             inv_f, d_row_meta_->pos, 0, d_qr_, d_q_, d_kv_win_, M, stream_,
-            /*x_already_quantized=*/fuse_q);
+            /*x_already_quantized=*/(fuse_q || fuse_i8));
+        pm1(pm_qkv);
     };
 
-    auto emit_layer_post_idx = [&](int l) {
+    auto emit_layer_attn_body = [&](int l) {
         const auto& lw = weights_.layers[l];
         const int ratio = kLayerCompressRatio[l];
         const int ksrc  = kv_src_idx_for_layer(l);
         const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
 
+        pm0();
+        if (weights_.is_uma) {
+            attn::kv_commit_swa_fork_meta(kv_pool_, l, d_kv_win_, d_row_meta_, stream_);
+        }
+        const bool fuse_att_i8 = fuse_i8 && (ratio > 0) && (ksrc >= 0) && (M <= aws_.split_kv_cap) && (aws_.d_split_o != nullptr);
         attn::csa2_sparse_flash_attn_meta(kv_pool_, aws_, l, ksrc, ratio,
                                           d_q_, d_kv_win_, lw.attn_sink, d_attn_out_,
                                           d_row_meta_, M, heads_local_, stream_, inv_f,
                                           fuse_att_q ? mws_.d_x_fp8 : nullptr,
                                           fuse_att_q ? mws_.d_x_sc_lin : nullptr,
-                                          /*fuse_commit_swa=*/true);
+                                          /*fuse_commit_swa=*/true,
+                                          fuse_att_i8 ? mws_.d_x_i8 : nullptr,
+                                          fuse_att_i8 ? mws_.d_x_i8_sc : nullptr,
+                                          fuse_att_i8 ? mws_.d_x_i8_sum8 : nullptr);
+        if (fuse_att_i8) mws_.last_x_is_i8 = true;
+        pm1(pm_att);
 
+        pm0();
         kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M, o_groups_local_, stream_,
-                                   /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
+                                   /*x_already_quantized=*/(fuse_att_q || fuse_att_i8), /*quant_out_for_next=*/fuse_q);
         kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M, stream_, /*x_already_quantized=*/fuse_q);
-        // Wait for concurrent Attention hc_fn+Sinkhorn before post-combining Attention branch!
+        pm1(pm_wo);
         join_mhc_aux();
-        if (comm_.is_pcie_p2p() && M <= kMaxVerifyRows) {
-            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
-            comm_.allreduce_bf16_mhc_post_collapse(
-                d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
-                d_pre_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm),
-                d_x_norm_, d_rsq,
-                fuse_q ? mws_.d_x_fp8 : nullptr,
-                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
+    };
+
+    auto emit_layer_ffn_body = [&](int l, bool launch_hc_ffn) {
+        const auto& lw = weights_.layers[l];
+        if (launch_hc_ffn) {
+            pm0();
             kernels::mhc_launch_fn_and_sinkhorn(
                 d_h4_b_, lw.hc_ffn, d_pre_a_, d_post_, d_comb_, M, stream_,
                 use_aux_overlap ? stream_aux_ : nullptr,
                 use_aux_overlap ? ev_mhc_go_ : nullptr,
                 use_aux_overlap ? ev_mhc_done_ : nullptr);
-        } else {
-            if (comm_.is_distributed()) {
-                comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
-            }
-            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
-                                           d_pre_b_, lw.hc_ffn,
-                                           static_cast<const __nv_bfloat16*>(lw.ffn_norm),
-                                           d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
-                                           fuse_q ? mws_.d_x_fp8 : nullptr,
-                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
-                                           use_aux_overlap ? stream_aux_ : nullptr,
-                                           use_aux_overlap ? ev_mhc_go_ : nullptr,
-                                           use_aux_overlap ? ev_mhc_done_ : nullptr);
+            pm1(pm_mhc);
         }
         if (use_aux_overlap) {
-            // Concurrent FFN CUDA-Graph DAG:
-            //   stream_aux_: [hc_ffn GEMV+Sinkhorn] -> [shared_w1+w3] -> [shared_w2 -> d_branch_] -> ev_shr_done_
-            //   stream_:     [moe_router] -> [routed MoE -> d_down_slot] -> wait(ev_shr_done_) -> [combine into d_branch_]
-            // Zero shared buffers before combine -> 100% 0-ULP bit-exact & hides mhc_fn + shared_expert!
             kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
                                        moe_ws_.d_sh_g, moe_ws_.d_sh_u, M, kSwiGluLimit, stream_aux_,
-                                       /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/fuse_q);
+                                       /*x_already_quantized=*/(fuse_q || fuse_i8), /*quant_out_for_next=*/fuse_q);
             kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M, stream_aux_,
                                   /*x_already_quantized=*/fuse_q);
             CUDA_CHECK(cudaEventRecord(ev_shr_done_, stream_aux_));
@@ -2018,45 +2256,108 @@ void Engine::forward_batch_meta(
                 d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-                M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                lw.gate_w_i8, lw.gate_s_i8);
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_,
                 /*wait_before_combine=*/ev_shr_done_);
-            // FIFO stream_aux_ guarantee: waiting ev_shr_done_ also guarantees hc_ffn Sinkhorn finished!
             mhc_aux_pending = false;
         } else {
+            pm0();
             kernels::moe_router_1214(
                 d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-                M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                lw.gate_w_i8, lw.gate_s_i8);
+            pm1(pm_rtr);
+            pm0();
             kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
                                        moe_ws_.d_sh_g, moe_ws_.d_sh_u, M, kSwiGluLimit, stream_,
-                                       /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/fuse_q);
+                                       /*x_already_quantized=*/(fuse_q || fuse_i8), /*quant_out_for_next=*/fuse_q);
             kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M, stream_,
                                   /*x_already_quantized=*/fuse_q);
+            pm1(pm_shr);
+            pm0();
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
+            pm1(pm_moe);
         }
-        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M <= kMaxVerifyRows) {
+    };
+
+    auto emit_layer_post_idx_core = [&](int l, bool skip_attn_body) {
+        const auto& lw = weights_.layers[l];
+        if (!skip_attn_body) {
+            if (use_roce_graphs) {
+                roce_run(rplan.post_idx[l], [&]() { emit_layer_attn_body(l); });
+            } else {
+                emit_layer_attn_body(l);
+            }
+        }
+        if (comm_.is_distributed() && M <= kMaxVerifyRows) {
+            float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            pm0();
+            comm_.allreduce_bf16_mhc_post_collapse(
+                d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
+                d_pre_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                d_x_norm_, d_rsq,
+                fuse_q ? mws_.d_x_fp8 : nullptr,
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_,
+                fuse_i8 ? mws_.d_x_i8 : nullptr,
+                fuse_i8 ? mws_.d_x_i8_sc : nullptr,
+                fuse_i8 ? mws_.d_x_i8_sum8 : nullptr);
+            pm1(pm_ar1);
+            if (fuse_i8) mws_.last_x_is_i8 = true;
+            if (use_roce_graphs) {
+                roce_run(rplan.ffn[l], [&]() { emit_layer_ffn_body(l, /*launch_hc_ffn=*/true); });
+            } else {
+                emit_layer_ffn_body(l, /*launch_hc_ffn=*/true);
+            }
+        } else {
+            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                                           d_pre_b_, lw.hc_ffn,
+                                           static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                                           d_pre_a_, d_post_, d_comb_, d_x_norm_, M, stream_,
+                                           fuse_q ? mws_.d_x_fp8 : nullptr,
+                                           fuse_q ? mws_.d_x_sc_lin : nullptr,
+                                           use_aux_overlap ? stream_aux_ : nullptr,
+                                           use_aux_overlap ? ev_mhc_go_ : nullptr,
+                                           use_aux_overlap ? ev_mhc_done_ : nullptr,
+                                           fuse_i8 ? mws_.d_x_i8 : nullptr,
+                                           fuse_i8 ? mws_.d_x_i8_sc : nullptr,
+                                           fuse_i8 ? mws_.d_x_i8_sum8 : nullptr);
+            if (fuse_i8) mws_.last_x_is_i8 = true;
+            emit_layer_ffn_body(l, /*launch_hc_ffn=*/false);
+        }
+        if (can_fuse_ffn_next(l) && comm_.is_distributed() && M <= kMaxVerifyRows) {
             const auto& nlw = weights_.layers[l + 1];
             float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
+            pm0();
             comm_.allreduce_bf16_mhc_post_collapse(
                 d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
                 d_pre_a_, static_cast<const __nv_bfloat16*>(nlw.attn_norm),
                 d_x_norm_, d_rsq,
                 fuse_q ? mws_.d_x_fp8 : nullptr,
-                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_);
-            kernels::mhc_launch_fn_and_sinkhorn(
-                d_h4_a_, nlw.hc_attn, d_pre_b_, d_post_, d_comb_, M, stream_,
-                use_aux_overlap ? stream_aux_ : nullptr,
-                use_aux_overlap ? ev_mhc_go_ : nullptr,
-                use_aux_overlap ? ev_mhc_done_ : nullptr);
-            if (use_aux_overlap) mhc_aux_pending = true;
+                fuse_q ? mws_.d_x_sc_lin : nullptr, M, stream_,
+                fuse_i8 ? mws_.d_x_i8 : nullptr,
+                fuse_i8 ? mws_.d_x_i8_sc : nullptr,
+                fuse_i8 ? mws_.d_x_i8_sum8 : nullptr);
+            pm1(pm_ar2);
+            if (fuse_i8) mws_.last_x_is_i8 = true;
+            if (!use_roce_graphs) {
+                pm0();
+                kernels::mhc_launch_fn_and_sinkhorn(
+                    d_h4_a_, nlw.hc_attn, d_pre_b_, d_post_, d_comb_, M, stream_,
+                    use_aux_overlap ? stream_aux_ : nullptr,
+                    use_aux_overlap ? ev_mhc_go_ : nullptr,
+                    use_aux_overlap ? ev_mhc_done_ : nullptr);
+                pm1(pm_mhc);
+                if (use_aux_overlap) mhc_aux_pending = true;
+            }
         } else {
             if (comm_.is_distributed()) {
                 comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
@@ -2071,7 +2372,11 @@ void Engine::forward_batch_meta(
                                                fuse_q ? mws_.d_x_sc_lin : nullptr,
                                                use_aux_overlap ? stream_aux_ : nullptr,
                                                use_aux_overlap ? ev_mhc_go_ : nullptr,
-                                               use_aux_overlap ? ev_mhc_done_ : nullptr);
+                                               use_aux_overlap ? ev_mhc_done_ : nullptr,
+                                               fuse_i8 ? mws_.d_x_i8 : nullptr,
+                                               fuse_i8 ? mws_.d_x_i8_sc : nullptr,
+                                               fuse_i8 ? mws_.d_x_i8_sum8 : nullptr);
+                if (fuse_i8) mws_.last_x_is_i8 = true;
                 if (use_aux_overlap) mhc_aux_pending = true;
             } else {
                 kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M, stream_);
@@ -2079,9 +2384,28 @@ void Engine::forward_batch_meta(
         }
     };
 
+    auto emit_layer_post_idx = [&](int l) { emit_layer_post_idx_core(l, /*skip_attn_body=*/false); };
+
+    auto emit_layer_pre_idx_roce = [&](int l) {
+        if (use_roce_graphs) {
+            roce_run(rplan.pre_idx[l], [&]() { emit_layer_pre_idx(l); });
+        } else {
+            emit_layer_pre_idx(l);
+        }
+    };
+
     auto emit_layer_full = [&](int l) {
-        emit_layer_pre_idx(l);
-        emit_layer_post_idx(l);
+        if (use_roce_graphs) {
+            // Non-indexed layer: capture entire Attention block (pre_idx + SWA attn + wo_a + wo_b) in ONE graph!
+            roce_run(rplan.pre_idx[l], [&]() {
+                emit_layer_pre_idx(l);
+                emit_layer_attn_body(l);
+            });
+            emit_layer_post_idx_core(l, /*skip_attn_body=*/true);
+        } else {
+            emit_layer_pre_idx(l);
+            emit_layer_post_idx_core(l, /*skip_attn_body=*/false);
+        }
     };
 
     auto run_kv_idx_gap = [&](int l) {
@@ -2109,10 +2433,38 @@ void Engine::forward_batch_meta(
                 b_offs[si]   = segs[si].row_off;
                 b_lens[si]   = segs[si].row_len;
             }
+            bool has_fork = false;
+            for (int si = 1; si < n_segs; ++si) {
+                if (segs[si].fork_prefix_len > 0) { has_fork = true; break; }
+            }
             if (do_kv) {
-                attn::kv_compress_and_store_batch(
-                    kv_pool_, aws_, n_segs, b_slots, b_starts, b_offs, b_lens, M, ksrc, ratio,
-                    d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle, stream_, &comm_);
+                if (has_fork) {
+                    const auto& s0 = segs[0];
+                    attn::kv_compress_and_store(
+                        kv_pool_, aws_, s0.slot_idx, ksrc, ratio,
+                        d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle,
+                        s0.start_pos, s0.row_len, stream_, &comm_, /*ver_row_off=*/0);
+                    int v_off = s0.row_len;
+                    for (int si = 1; si < n_segs; ++si) {
+                        const auto& sf = segs[si];
+                        const int fplen = sf.fork_prefix_len;
+                        attn::kv_compress_and_store(
+                            kv_pool_, aws_, sf.slot_idx, ksrc, ratio,
+                            d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle,
+                            s0.start_pos, fplen, stream_, &comm_, /*ver_row_off=*/v_off);
+                        v_off += fplen;
+                        attn::kv_compress_and_store(
+                            kv_pool_, aws_, sf.slot_idx, ksrc, ratio,
+                            d_x_norm_ + static_cast<size_t>(sf.row_off) * kHiddenSize,
+                            lw, d_yarn_inv_freq_, mws_.lt_handle,
+                            sf.start_pos, sf.row_len, stream_, &comm_, /*ver_row_off=*/v_off);
+                        v_off += sf.row_len;
+                    }
+                } else {
+                    attn::kv_compress_and_store_batch(
+                        kv_pool_, aws_, n_segs, b_slots, b_starts, b_offs, b_lens, M, ksrc, ratio,
+                        d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle, stream_, &comm_);
+                }
             }
             attn::csa2_run_indexer_batch(
                 kv_pool_, aws_, mws_, n_segs, b_slots, b_starts, b_offs, b_lens, M, d_row_meta_->pos,
@@ -2126,8 +2478,8 @@ void Engine::forward_batch_meta(
 
     // Seg 0: Embed + L0
     run_seg(0, [&]() {
-        kernels::affine_embed_lookup(weights_.embed, d_tokens_, d_emb_, M, vocab_offset_, stream_);
-        if (comm_.is_distributed()) {
+        kernels::affine_embed_lookup(embed_active_, d_tokens_, d_emb_, M, embed_vocab_off_, stream_);
+        if (comm_.is_distributed() && d_embed_full_slab_ == nullptr) {
             comm_.allreduce_bf16_inplace(d_emb_, static_cast<size_t>(M) * kHiddenSize, stream_);
         }
         kernels::mhc_expand_embed(d_emb_, d_h4_a_, d_pre_a_, M, stream_);
@@ -2153,7 +2505,7 @@ void Engine::forward_batch_meta(
     run_seg(1, [&]() {
         emit_engram_gpu(1);
         emit_layer_full(1);
-        emit_layer_pre_idx(2);
+        emit_layer_pre_idx_roce(2);
     });
     run_kv_idx_gap(2);
 
@@ -2161,7 +2513,7 @@ void Engine::forward_batch_meta(
     run_seg(2, [&]() {
         emit_layer_post_idx(2);
         for (int l = 3; l <= 7; ++l) emit_layer_full(l);
-        emit_layer_pre_idx(8);
+        emit_layer_pre_idx_roce(8);
     });
     run_kv_idx_gap(8);
 
@@ -2184,7 +2536,7 @@ void Engine::forward_batch_meta(
     // Seg 4: L14 Engram + L14 pre-idx
     run_seg(4, [&]() {
         emit_engram_gpu(14);
-        emit_layer_pre_idx(14);
+        emit_layer_pre_idx_roce(14);
     });
     run_kv_idx_gap(14);
 
@@ -2192,7 +2544,7 @@ void Engine::forward_batch_meta(
     run_seg(5, [&]() {
         emit_layer_post_idx(14);
         for (int l = 15; l <= 19; ++l) emit_layer_full(l);
-        emit_layer_pre_idx(20);
+        emit_layer_pre_idx_roce(20);
     });
     run_kv_idx_gap(20);
 
@@ -2200,7 +2552,7 @@ void Engine::forward_batch_meta(
     run_seg(6, [&]() {
         emit_layer_post_idx(20);
         for (int l = 21; l <= 23; ++l) emit_layer_full(l);
-        emit_layer_pre_idx(24);
+        emit_layer_pre_idx_roce(24);
     });
     run_kv_idx_gap(24);
 
@@ -2208,7 +2560,7 @@ void Engine::forward_batch_meta(
     run_seg(7, [&]() {
         emit_layer_post_idx(24);
         for (int l = 25; l <= 27; ++l) emit_layer_full(l);
-        emit_layer_pre_idx(28);
+        emit_layer_pre_idx_roce(28);
     });
     run_kv_idx_gap(28);
 
@@ -2216,7 +2568,7 @@ void Engine::forward_batch_meta(
     run_seg(8, [&]() {
         emit_layer_post_idx(28);
         for (int l = 29; l <= 31; ++l) emit_layer_full(l);
-        emit_layer_pre_idx(32);
+        emit_layer_pre_idx_roce(32);
     });
     run_kv_idx_gap(32);
 
@@ -2224,7 +2576,7 @@ void Engine::forward_batch_meta(
     run_seg(9, [&]() {
         emit_layer_post_idx(32);
         for (int l = 33; l <= 35; ++l) emit_layer_full(l);
-        emit_layer_pre_idx(36);
+        emit_layer_pre_idx_roce(36);
     });
     run_kv_idx_gap(36);
 
@@ -2233,25 +2585,51 @@ void Engine::forward_batch_meta(
     run_seg(10, [&]() {
         emit_layer_post_idx(36);
         for (int l = 37; l <= 39; ++l) emit_layer_full(l);
-        kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_,
-                                   static_cast<const __nv_bfloat16*>(weights_.final_norm),
-                                   d_x_norm_, M, stream_);
-        if (capture_taps && use_aux_overlap) {
-            CUDA_CHECK(cudaEventRecord(ev_mhc_go_, stream_));
-            CUDA_CHECK(cudaStreamWaitEvent(stream_aux_, ev_mhc_go_, 0));
-            dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_aux_);
-            CUDA_CHECK(cudaEventRecord(ev_mhc_done_, stream_aux_));
-            mhc_aux_pending = true;
-        }
-        kernels::affine_lm_head(weights_.head, d_x_norm_, d_logits_, M, stream_);
-        if (capture_taps && !use_aux_overlap) {
-            dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_);
+        auto emit_tail = [&]() {
+            kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_,
+                                       static_cast<const __nv_bfloat16*>(weights_.final_norm),
+                                       d_x_norm_, M, stream_);
+            if (capture_taps && use_aux_overlap) {
+                CUDA_CHECK(cudaEventRecord(ev_mhc_go_, stream_));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux_, ev_mhc_go_, 0));
+                dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_aux_);
+                CUDA_CHECK(cudaEventRecord(ev_mhc_done_, stream_aux_));
+                mhc_aux_pending = true;
+            }
+            pm0();
+            if (!use_cert_head || !kernels::affine_lm_head_certified_i4(mws_, weights_.head, d_x_norm_, d_logits_, M, stream_, &comm_)) {
+                kernels::affine_lm_head(weights_.head, d_x_norm_, d_logits_, M, stream_);
+            }
+            pm1(pm_lmh);
+            if (capture_taps && !use_aux_overlap) {
+                dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_);
+            }
+        };
+        if (use_roce_graphs) {
+            roce_run(rplan.tail, emit_tail);
+        } else {
+            emit_tail();
         }
     });
+
+    if (prof_meta) {
+        if (weights_.rank == 0) {
+            double pt = pm_qkv + pm_att + pm_wo + pm_ar1 + pm_rtr + pm_shr + pm_moe + pm_ar2 + pm_mhc + pm_lmh;
+            std::fprintf(stderr,
+                "[PROF-META r=0 M=%d] sum=%.2fms | qkv=%.2f att=%.2f wo=%.2f ar1=%.2f rtr=%.2f shr=%.2f moe=%.2f ar2=%.2f mhc=%.2f lmh=%.2f\n",
+                M, pt, pm_qkv, pm_att, pm_wo, pm_ar1, pm_rtr, pm_shr, pm_moe, pm_ar2, pm_mhc, pm_lmh);
+        }
+        CUDA_CHECK(cudaEventDestroy(pm_e0));
+        CUDA_CHECK(cudaEventDestroy(pm_e1));
+    }
 
     if (use_graphs) {
         if (capture_now) plan.captured = true;
         else if (!plan.captured) plan.hits++;
+    }
+    if (use_roce_graphs) {
+        if (capture_roce) rplan.captured = true;
+        else if (!rplan.captured) rplan.hits++;
     }
 
     for (int si = 0; si < n_segs; ++si) {
@@ -2319,6 +2697,25 @@ void Engine::sample_rows_batch(
 
     // Fast path (0 overhead when greedy or unfiltered T>0!)
     if (!any_filter) {
+        if (comm_.is_distributed() && !comm_.is_pcie_p2p() &&
+            static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand) <= comm_.slot_capacity()) {
+            auto* d_send_c = reinterpret_cast<kernels::ShardSampleCand*>(comm_.d_send_bf16(0));
+            kernels::sample_local_shard(d_logits_, n_rows, v_local_, vocab_offset_,
+                                        d_seeds_, d_steps_, d_temps_, d_topps_, d_topks_,
+                                        d_send_c, stream_);
+            CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
+            CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
+            const size_t cbytes = static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand);
+            if (!comm_.rdma_exchange_pinned(0, cbytes)) die("sample_rows_batch RDMA inline failed");
+            const auto* loc_c  = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
+            const auto* peer_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.recv_buf(0));
+            for (int i = 0; i < n_rows; ++i) {
+                const bool pw = (peer_c[i].score > loc_c[i].score) ||
+                                (peer_c[i].score == loc_c[i].score && peer_c[i].token_id < loc_c[i].token_id);
+                h_out_tokens[i] = pw ? peer_c[i].token_id : loc_c[i].token_id;
+            }
+            return;
+        }
         kernels::sample_local_shard(d_logits_, n_rows, v_local_, vocab_offset_,
                                     d_seeds_, d_steps_, d_temps_, d_topps_, d_topks_,
                                     d_cands_, stream_);
@@ -3137,7 +3534,7 @@ ds41_status_t Engine::submit_impl(
     if (!can_adopt) sl.checkpoints.clear();
     sl.sam.reset();
     if (cfg_.enable_skeleton_sam) sl.sam.feed(prompt_tokens, static_cast<int>(prompt_len));
-    sl.adapt.reset(weights_.world_size);
+    sl.adapt.reset(weights_.world_size, weights_.is_uma);
 
     int cached = 0;
     if (can_adopt) {
@@ -3195,6 +3592,19 @@ ds41_status_t Engine::submit_impl(
         kv_pool_.free_slot(dst, stream_);
         dspark_.reset_slot(dst);
         prefix_cache_misses_.fetch_add(1);
+    }
+    if (weights_.is_uma && dspark_.hfd_active()) {
+        if (!can_adopt) {
+            dspark_.reset_hfd_slot(dst, stream_);
+            if (cached > 0) {
+                const int p_len = std::min(cached, std::min(max_prefill_chunk_, 4096));
+                const int p_off = cached - p_len;
+                CUDA_CHECK(cudaMemcpyAsync(d_tokens_, prompt_tokens + p_off,
+                                           static_cast<size_t>(p_len) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, stream_));
+                dspark_.prime_hfd_prompt(dst, d_tokens_, p_len, stream_);
+            }
+        }
     }
     if (sl.cache_breakpoint > 0 && sl.cache_breakpoint <= cached + 16) {
         sl.cache_breakpoint = 0; // Already covered by prefix cache hit (avoid tiny 1-token EOS split!)
@@ -3355,6 +3765,10 @@ ds41_status_t Engine::abort_all_impl() {
         engram_.wait_prefetch(0);
         next_l1_prefetched_ = false;
     }
+    if (engram_mode_ > 0) {
+        engram_.wait_prefetch(0);
+        engram_.wait_prefetch(1);
+    }
     for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
         if (slots_[i].state == SlotState::Prefill || slots_[i].state == SlotState::Decode) {
             park_or_free_slot(i, /*allow_park=*/false);
@@ -3421,7 +3835,11 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             sg.row_off = 0;
             sg.row_len = 1;
             std::memcpy(sg.prev3, prev3, sizeof(prev3));
-            forward_batch_meta(&sg, 1, 1, sl.tokens.data() + start_pos, false, want_taps);
+            const bool greedy_pf1 = (sl.params.temperature <= 1e-6f &&
+                                     sl.samp_ext.repetition_penalty == 1.0f &&
+                                     sl.samp_ext.presence_penalty == 0.0f &&
+                                     sl.samp_ext.frequency_penalty == 0.0f);
+            forward_batch_meta(&sg, 1, 1, sl.tokens.data() + start_pos, false, want_taps, greedy_pf1);
         } else {
             const int32_t* nxt_tok = nullptr;
             int32_t nxt_prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
@@ -3443,6 +3861,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                           /*prompt_total_len=*/target_end);
         }
         sl.prefill_done += chunk;
+        if (weights_.is_uma && dspark_.hfd_active()) {
+            dspark_.prime_hfd_prompt(pf_slot, d_tokens_, chunk, stream_);
+        }
 
         // Capture exact 0-ULP checkpoint ONLY when all 40 layers' SWA rings are 100% populated
         // (i.e. `is_bp_chunk` where `target_end == cache_breakpoint`, or `is_final_chunk` where `target_end == prompt_len`).
@@ -3490,6 +3911,21 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 park_or_free_slot(pf_slot, /*allow_park=*/true);
             } else {
                 sl.state = SlotState::Decode;
+                // End-of-prefill Next-Anchor Engram LRU Warm-up (L1 + L14) on Spark UMA!
+                const bool warm_engram = weights_.is_uma && ((engram_mode_ == 1) || (engram_mode_ == 2 && weights_.rank == 0));
+                if (warm_engram && !h_engram_warm_l1_.empty()) {
+                    const int next_pos = kv_pool_.slot(pf_slot).seq_len;
+                    int32_t np3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
+                    for (int k = 1; k <= 3; ++k) {
+                        if (next_pos - k >= 0 && next_pos - k < static_cast<int>(sl.tokens.size())) {
+                            np3[3 - k] = sl.tokens[next_pos - k];
+                        }
+                    }
+                    int64_t wl1[kEngramRowsPerTok], wl14[kEngramRowsPerTok];
+                    engram_.hash_span(np3, &sl.pending_tok, 1, wl1, wl14);
+                    engram_.begin_prefetch_packed_fp8(0, wl1,  1, h_engram_warm_l1_.data());
+                    engram_.begin_prefetch_packed_fp8(1, wl14, 1, h_engram_warm_l14_.data());
+                }
             }
         }
         steps_total_.fetch_add(1);
@@ -3523,6 +3959,962 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         return DS41_OK;
     }
     next_decode_rr_ = (active_slots[B - 1] + 1) % n_slots;
+
+    // ========================================================================
+    // DGX Spark GB10 UMA Frontier Speculative & Continuous-Batching Pipeline
+    //   - Platt-Calibrated mtp_2_confidence_head Renewal Planner (B==1 + B=2..8 Knapsack!)
+    //   - Multi-Depth Zero-Duplicate Y-Tree Fork inside full 11-SEG-CUDA-GRAPH!
+    //   - Sandwich SAM + Iterative Multi-Block DSpark + Baker Renaming + HFD-1214 Lite
+    //   - End-of-Step Next-Anchor Engram LRU Warm-up (L1 + L14)
+    //   (Strictly guarded by `weights_.is_uma` -> 0 lines executed on RTX PRO!)
+    // ========================================================================
+    if (weights_.is_uma) {
+        using Clock = std::chrono::steady_clock;
+        static const bool conf_plan_on = []() {
+            const char* e = std::getenv("DS41J_CONF_PLAN");
+            return (e == nullptr) || (std::atoi(e) != 0);
+        }();
+        static const int force_k_env = []() {
+            const char* e = std::getenv("DS41J_FORCE_K");
+            return e ? std::atoi(e) : -1;
+        }();
+        static const bool iter_blocks_on = []() {
+            const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
+            return (e == nullptr) || (std::atoi(e) != 0);
+        }();
+
+        static const int kUmaBatchRowCap = []() {
+            const char* e = std::getenv("DS41J_UMA_BATCH_CAP");
+            if (!e || !*e) return 24;
+            int v = std::atoi(e);
+            return (v >= 16 && v <= 32) ? v : 24;
+        }();
+        const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
+        const int uma_b = std::min(B, kUmaBatchRowCap);
+        const int uma_row_cap = std::min({aws_.split_kv_cap, uma_max_out, (uma_b == 1) ? 32 : kUmaBatchRowCap});
+        const int per_slot_budget = std::max(0, (uma_row_cap / uma_b) - 1);
+        int rem_extra_rows = std::max(0, uma_row_cap - uma_b * (1 + per_slot_budget));
+
+        int b_slots[kMaxBatchSlots]{};
+        int b_pos[kMaxBatchSlots]{};
+        int b_max_k[kMaxBatchSlots]{};
+        int b_k[kMaxBatchSlots]{};
+        int b_neural_k[kMaxBatchSlots]{};
+        bool b_used_sam[kMaxBatchSlots]{};
+        bool b_chain_diff_ver[kMaxBatchSlots]{};
+        int32_t b_draft_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
+        float   b_draft_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
+        uint8_t b_draft_is_sam[kMaxBatchSlots][kMaxDraftPerSlot]{};
+
+        bool any_temp_or_filter = false;
+        for (int b = 0; b < uma_b; ++b) {
+            b_slots[b] = active_slots[b];
+            const auto& sl = slots_[b_slots[b]];
+            if (sl.params.temperature > 1e-6f) any_temp_or_filter = true;
+        }
+        const bool batch_conf_plan_ok = (uma_b > 1) && !any_temp_or_filter && conf_plan_on &&
+                                        (force_k_env < 0) && dspark_.available() && (uma_b <= 8);
+        const int batch_draft_cap = batch_conf_plan_ok ? std::min(kDsparkBlock, kUmaBatchRowCap / uma_b) : per_slot_budget;
+
+        struct CtrlUmaPlan {
+            int32_t desired_k[kMaxBatchSlots]{};
+            float   iter_hurdle = 0.34f;
+        } ctrl_plan{};
+        int32_t h_sam_k[kMaxBatchSlots]{};
+        bool    b0_sam_dv_saved = false;
+        int32_t b0_sam_alt_toks[8]{};
+        int     b0_sam_alt_len = 0;
+
+        for (int b = 0; b < uma_b; ++b) {
+            const int sid = b_slots[b];
+            auto& sl = slots_[sid];
+            const int cur_seq = kv_pool_.slot(sid).seq_len;
+            b_pos[b] = cur_seq;
+            const int rem_ctx = static_cast<int>(cfg_.max_model_len) - cur_seq - 1;
+            const int rem_gen = (sl.params.max_tokens > 0) ? (sl.params.max_tokens - sl.generated) : 1000000;
+            int slot_cap = per_slot_budget + ((rem_extra_rows > 0 && uma_b > 1) ? 1 : 0);
+            if (rem_extra_rows > 0 && uma_b > 1) --rem_extra_rows;
+            const int max_k_allowed = std::min({slot_cap, std::max(0, rem_ctx), std::max(0, rem_gen)});
+            b_max_k[b] = max_k_allowed;
+
+            const bool is_greedy_clean = (sl.params.temperature <= 1e-6f);
+            const bool is_filtered_t   = (sl.params.temperature > 1e-6f) &&
+                ((sl.params.top_p > 0.0f && sl.params.top_p < 1.0f) ||
+                 (sl.params.top_k > 0 && sl.params.top_k < kVocabSize) ||
+                 (sl.samp_ext.min_p > 0.0f));
+
+            if (!disable_spec_ && max_k_allowed >= 1 && !is_filtered_t) {
+                int sam_k = 0, sam_mlen = 0;
+                bool sam_dv = false;
+                if (cfg_.enable_skeleton_sam && is_greedy_clean) {
+                    sam_k = sl.sam.draft(max_k_allowed, b_draft_toks[b], /*min_match_len=*/3, &sam_mlen, &sam_dv);
+                    if (uma_b == 1 && sam_k > 23) {
+                        if ((sam_mlen >= 16 || (sam_dv && sam_mlen >= 8)) && sam_k >= 31 && max_k_allowed >= 31) sam_k = 31;
+                        else sam_k = std::min(sam_k, 23);
+                    }
+                    if (b == 0 && sam_k >= 2) {
+                        b0_sam_dv_saved = sam_dv;
+                        b0_sam_alt_len = std::min(sam_k, 6);
+                        for (int j = 0; j < b0_sam_alt_len; ++j) b0_sam_alt_toks[j] = b_draft_toks[0][j];
+                    }
+                }
+                h_sam_k[b] = sam_k;
+                if (weights_.rank == 0) {
+                    const int neural_max_k = std::min(max_k_allowed, 23);
+                    bool use_sam_ch = false;
+                    int ck = sl.adapt.choose_k_uma(max_k_allowed, sam_k >= 2, sam_k, sam_mlen, sam_dv,
+                                                   step_tm_, uma_b, &use_sam_ch);
+                    if (use_sam_ch && ck > 0) {
+                        if (uma_b == 1 && iter_blocks_on && conf_plan_on && force_k_env < 0 && dspark_.available() &&
+                            is_greedy_clean && sl.adapt.cooldown_steps == 0 &&
+                            sam_dv && ck >= 1 && ck <= 12 && (ck + kDsparkBlock <= neural_max_k)) {
+                            ctrl_plan.desired_k[b] = ck * 1000 + neural_max_k;
+                        } else {
+                            ctrl_plan.desired_k[b] = -ck;
+                        }
+                    } else if (is_greedy_clean) {
+                        if (uma_b == 1 && conf_plan_on && force_k_env < 0 && dspark_.available() &&
+                            sl.adapt.cooldown_steps == 0) {
+                            if (iter_blocks_on && sam_dv && sam_k >= 1 && sam_k <= 12 &&
+                                (sam_k + kDsparkBlock <= neural_max_k)) {
+                                ctrl_plan.desired_k[b] = sam_k * 1000 + neural_max_k;
+                            } else {
+                                ck = iter_blocks_on ? neural_max_k : std::max(ck, std::min(neural_max_k, kDsparkBlock));
+                                ctrl_plan.desired_k[b] = ck;
+                            }
+                        } else if (batch_conf_plan_ok && sl.adapt.cooldown_steps == 0) {
+                            const int b_dcap = std::min({batch_draft_cap, std::max(0, rem_ctx), std::max(0, rem_gen)});
+                            ctrl_plan.desired_k[b] = std::max(std::min(ck, neural_max_k), b_dcap);
+                        } else {
+                            ctrl_plan.desired_k[b] = std::min(ck, neural_max_k);
+                        }
+                    } else {
+                        ctrl_plan.desired_k[b] = 0; // Unfiltered T>0 pure AR 1-row (0-ULP exact!)
+                    }
+                    if (b == 0 && uma_b == 1) {
+                        static const double ih_scale = []() {
+                            const char* e = std::getenv("DS41J_ITER_HURDLE_SCALE");
+                            if (!e || !*e) return 1.00;
+                            double v = std::strtod(e, nullptr);
+                            return (v >= 0.3 && v <= 2.0) ? v : 1.00;
+                        }();
+                        const double t_r2   = std::max(1.2, step_tm_.draft_ms(kDsparkBlock, 1));
+                        const double dv_r2  = std::max(3.0, step_tm_.verify_ms(8) - step_tm_.verify_ms(6));
+                        const double r5_est = (1.0 + std::max(1.5, static_cast<double>(sl.adapt.ema_accept_len))) /
+                                              std::max(10.0, t_r2 + step_tm_.verify_ms(6));
+                        ctrl_plan.iter_hurdle = static_cast<float>(std::max(0.32, std::min(0.62, ih_scale * ((t_r2 + dv_r2) * r5_est) / 1.85)));
+                    }
+                }
+            }
+        }
+        if (comm_.is_distributed()) {
+            comm_.bcast_ctrl(&ctrl_plan, sizeof(ctrl_plan));
+        }
+        const int32_t* h_desired_k = ctrl_plan.desired_k;
+
+        // Collect neural vs SAM slots
+        int nb_idx[kMaxBatchSlots]{};
+        int nb_slots[kMaxBatchSlots]{};
+        int32_t nb_anchors[kMaxBatchSlots]{};
+        int nb_pos[kMaxBatchSlots]{};
+        int nb_req_k[kMaxBatchSlots]{};
+        int n_neural = 0;
+        int b0_sam_prefix_len = 0;
+        for (int b = 0; b < uma_b; ++b) {
+            const int sid = b_slots[b];
+            auto& sl = slots_[sid];
+            const int raw_plan = h_desired_k[b];
+            if (!disable_spec_ && raw_plan < 0 && h_sam_k[b] >= 2 && sl.params.temperature <= 1e-6f) {
+                b_k[b] = std::min(h_sam_k[b], -raw_plan);
+                b_used_sam[b] = true;
+                for (int j = 0; j < b_k[b]; ++j) b_draft_is_sam[b][j] = 1u;
+            } else if (!disable_spec_ && raw_plan > 0 && dspark_.available()) {
+                const int sam_pre   = (raw_plan >= 1000) ? (raw_plan / 1000) : 0;
+                const int desired_k = (raw_plan >= 1000) ? (raw_plan % 1000) : raw_plan;
+                if (b == 0 && sam_pre > 0 && sam_pre <= h_sam_k[0]) b0_sam_prefix_len = sam_pre;
+                nb_idx[n_neural]     = b;
+                nb_slots[n_neural]   = sid;
+                nb_anchors[n_neural] = sl.pending_tok;
+                nb_pos[n_neural]     = b_pos[b];
+                nb_req_k[n_neural]   = desired_k;
+                ++n_neural;
+            }
+        }
+
+        double draft_ms_total = 0.0;
+        int total_neural_k = 0;
+        dspark::YTreeForkOut ytree_fork{};
+        if (n_neural > 0) {
+            auto td0 = Clock::now();
+            if (uma_b == 1 && n_neural == 1) {
+                const auto& sl0 = slots_[b_slots[0]];
+                const bool allow_ytree = (sl0.params.temperature <= 1e-6f) &&
+                    (sl0.samp_ext.repetition_penalty == 1.0f &&
+                     sl0.samp_ext.presence_penalty == 0.0f &&
+                     sl0.samp_ext.frequency_penalty == 0.0f);
+                int32_t sam_pre_buf[16]{};
+                for (int i = 0; i < b0_sam_prefix_len && i < 16; ++i) sam_pre_buf[i] = b_draft_toks[0][i];
+                const float iter_hurdle_val = ctrl_plan.iter_hurdle;
+                const int ke = dspark_.draft_block_uma_v2(
+                    nb_slots[0], nb_anchors[0], nb_pos[0], nb_req_k[0],
+                    mws_, moe_ws_, comm_, b_draft_toks[0], b_draft_conf[0], stream_,
+                    allow_ytree ? &ytree_fork : nullptr,
+                    cfg_.enable_skeleton_sam ? &sl0.sam : nullptr,
+                    (b0_sam_prefix_len > 0) ? sam_pre_buf : nullptr, b0_sam_prefix_len,
+                    b_draft_is_sam[0], sl0.adapt.conf_bias,
+                    stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_, iter_hurdle_val);
+                b_k[0] = ke;
+                b_neural_k[0] = ke;
+                total_neural_k = ke;
+                // Zero-GPU-Cost SAM 2nd-Branch Fork (inject disagreeing SAM match at jd=0 into Y-Tree planner!)
+                if (allow_ytree && b0_sam_prefix_len == 0 && ke >= 1 && b0_sam_alt_len >= 2 &&
+                    b0_sam_alt_toks[0] != b_draft_toks[0][0] && b0_sam_alt_toks[0] != kEosTokenId &&
+                    ytree_fork.num_forks < dspark::YTreeForkOut::kMaxForks) {
+                    bool dup_alt = false;
+                    for (int f = 0; f < ytree_fork.num_forks; ++f) {
+                        if (ytree_fork.forks[f].fork_depth == 0 && ytree_fork.forks[f].fork_toks[0] == b0_sam_alt_toks[0]) {
+                            dup_alt = true; break;
+                        }
+                    }
+                    if (!dup_alt) {
+                        auto& fb = ytree_fork.forks[ytree_fork.num_forks++];
+                        fb.fork_depth = 0;
+                        fb.fork_len   = b0_sam_alt_len;
+                        fb.gap        = b0_sam_dv_saved ? 0.65f : 1.15f;
+                        const float cval = b0_sam_dv_saved ? 0.94f : 0.78f;
+                        for (int j = 0; j < b0_sam_alt_len; ++j) {
+                            fb.fork_toks[j]   = b0_sam_alt_toks[j];
+                            fb.fork_is_sam[j] = 1u;
+                            if (j > 0) fb.fork_cont_conf[j - 1] = cval;
+                        }
+                    }
+                }
+            } else {
+                int32_t nb_out_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
+                float   nb_out_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
+                int     nb_emitted[kMaxBatchSlots]{};
+                dspark_.draft_block_batch_uma_v2(
+                    n_neural, nb_slots, nb_anchors, nb_pos, nb_req_k,
+                    mws_, moe_ws_, comm_, nb_out_toks, nb_out_conf, nb_emitted, stream_,
+                    stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_);
+                for (int i = 0; i < n_neural; ++i) {
+                    const int b   = nb_idx[i];
+                    const int sid = b_slots[b];
+                    auto& sl = slots_[sid];
+                    const int ke = nb_emitted[i];
+                    b_k[b] = ke;
+                    b_neural_k[b] = ke;
+                    b_used_sam[b] = false;
+                    for (int j = 0; j < ke; ++j) {
+                        b_draft_toks[b][j]   = nb_out_toks[i][j];
+                        b_draft_conf[b][j]   = nb_out_conf[i][j];
+                        b_draft_is_sam[b][j] = 0u;
+                    }
+                    if (cfg_.enable_skeleton_sam && ke > 0 && ke < b_max_k[b] &&
+                        b_draft_toks[b][ke - 1] != kEosTokenId) {
+                        int chain_mlen = 0;
+                        bool chain_dv = false;
+                        const int chain_cap = std::min(b_max_k[b] - ke, 16);
+                        int chain_k = sl.sam.draft_with_suffix(
+                            b_draft_toks[b], ke, chain_cap, b_draft_toks[b] + ke,
+                            /*min_match_len=*/3, &chain_mlen, &chain_dv);
+                        if (chain_k > 0) {
+                            b_chain_diff_ver[b] = chain_dv;
+                            for (int c = 0; c < chain_k; ++c) {
+                                b_draft_conf[b][ke + c]   = chain_dv ? 0.95f : 0.82f;
+                                b_draft_is_sam[b][ke + c] = 1u;
+                            }
+                            b_k[b] = ke + chain_k;
+                        }
+                    }
+                    total_neural_k += ke;
+                }
+            }
+            draft_ms_total = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+        }
+
+        // Per-Token Platt-Calibrated mtp_2_confidence_head Renewal Planner (BOTH B == 1 + Y-Tree AND Batched B >= 2!)
+        int orig_neural_k[kMaxBatchSlots]{};
+        for (int b = 0; b < uma_b; ++b) orig_neural_k[b] = b_neural_k[b];
+
+        if (uma_b > 1 && n_neural > 0 && conf_plan_on && force_k_env < 0) {
+            int32_t best_km[kMaxBatchSlots]{};
+            for (int b = 0; b < uma_b; ++b) best_km[b] = b_k[b];
+            if (weights_.rank == 0) {
+                double p_slot[kMaxBatchSlots][kMaxDraftPerSlot]{};
+                double reach_slot[kMaxBatchSlots][kMaxDraftPerSlot + 1]{};
+                int cur_km[kMaxBatchSlots]{};
+                int cap_km[kMaxBatchSlots]{};
+                int M_cur = 0;
+                double E_cur = 0.0;
+                for (int b = 0; b < uma_b; ++b) {
+                    const auto& slb = slots_[b_slots[b]];
+                    if (!b_used_sam[b] && b_neural_k[b] > 0) {
+                        const int ke = b_neural_k[b];
+                        const int kt = b_k[b];
+                        reach_slot[b][0] = 1.0;
+                        for (int j = 0; j < ke; ++j) {
+                            const double pc = static_cast<double>(slb.adapt.calibrate_conf(b_draft_conf[b][j]));
+                            const double pe = std::max(0.02, std::min(0.98, static_cast<double>(slb.adapt.ema_pos_acc[std::min(j, dspark::AdaptiveDepthController::kUmaTrackMax - 1)])));
+                            p_slot[b][j] = (j < kDsparkBlock) ? (0.85 * pc + 0.15 * pe)
+                                                              : (0.95 * pc + 0.05 * std::max(pc, pe));
+                            reach_slot[b][j + 1] = reach_slot[b][j] * p_slot[b][j];
+                        }
+                        for (int j = ke; j < kt; ++j) {
+                            p_slot[b][j] = b_chain_diff_ver[b] ? 0.95 : 0.80;
+                            reach_slot[b][j + 1] = reach_slot[b][j] * p_slot[b][j];
+                        }
+                        cur_km[b] = 0;
+                        cap_km[b] = (p_slot[b][0] < 0.25) ? std::min(kt, 1) : kt;
+                        M_cur += 1;
+                        E_cur += 1.0;
+                    } else {
+                        cur_km[b] = b_k[b];
+                        cap_km[b] = b_k[b];
+                        M_cur += 1 + b_k[b];
+                        double r = 1.0;
+                        E_cur += 1.0;
+                        const double ps = b_used_sam[b] ? 0.92 : 0.65;
+                        for (int j = 0; j < b_k[b]; ++j) { r *= ps; E_cur += r; }
+                    }
+                }
+                const double t_draft_paid = std::max(1.2, draft_ms_total);
+                double best_rate = E_cur / (t_draft_paid + step_tm_.verify_ms(M_cur, uma_b));
+                for (int b = 0; b < uma_b; ++b) best_km[b] = cur_km[b];
+                while (M_cur < uma_row_cap) {
+                    int best_b = -1;
+                    double best_gain = 0.0;
+                    for (int b = 0; b < uma_b; ++b) {
+                        if (cur_km[b] < cap_km[b]) {
+                            const double gain = reach_slot[b][cur_km[b] + 1];
+                            if (gain > best_gain) { best_gain = gain; best_b = b; }
+                        }
+                    }
+                    if (best_b < 0 || best_gain < 0.04) break;
+                    cur_km[best_b]++;
+                    M_cur++;
+                    E_cur += best_gain;
+                    const double rate = E_cur / (t_draft_paid + step_tm_.verify_ms(M_cur, uma_b));
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        for (int b = 0; b < uma_b; ++b) best_km[b] = cur_km[b];
+                    }
+                }
+            }
+            if (comm_.is_distributed()) {
+                comm_.bcast_ctrl(best_km, static_cast<size_t>(uma_b) * sizeof(int32_t));
+            }
+            for (int b = 0; b < uma_b; ++b) {
+                if (!b_used_sam[b] && b_neural_k[b] > 0) {
+                    b_k[b] = best_km[b];
+                    b_neural_k[b] = std::min(b_neural_k[b], best_km[b]);
+                }
+            }
+        }
+
+        if (uma_b == 1 && !b_used_sam[0] && b_neural_k[0] > 0 && conf_plan_on && force_k_env < 0) {
+            constexpr int kMaxF = dspark::YTreeForkOut::kMaxForks;
+            int32_t plan_f[1 + kMaxF]{};
+            plan_f[0] = b_k[0];
+            for (int f = 0; f < ytree_fork.num_forks && f < kMaxF; ++f) plan_f[1 + f] = ytree_fork.forks[f].fork_len;
+            if (weights_.rank == 0) {
+                const auto& sl0 = slots_[b_slots[0]];
+                const int ke    = b_neural_k[0];
+                const int k_tot = b_k[0];
+                const int nf    = std::min(ytree_fork.num_forks, kMaxF);
+                const int rem_ctx0 = static_cast<int>(cfg_.max_model_len) - b_pos[0] - 1;
+                const int rem_gen0 = (sl0.params.max_tokens > 0) ? (sl0.params.max_tokens - sl0.generated) : 1000000;
+                int n_free_slots = 0;
+                for (int i = n_slots - 1; i >= 0; --i) {
+                    if (slots_[i].state == SlotState::Free) ++n_free_slots;
+                }
+                const int max_active_forks = std::min(nf, n_free_slots);
+
+                double p[32]{};
+                int nj = 0;
+                for (int j = 0; j < ke; ++j) {
+                    if (b_draft_is_sam[0][j]) {
+                        p[j] = static_cast<double>(b_draft_conf[0][j]);
+                    } else {
+                        const double pc = static_cast<double>(sl0.adapt.calibrate_conf(b_draft_conf[0][j]));
+                        const double pe = std::max(0.02, std::min(0.98, static_cast<double>(sl0.adapt.ema_pos_acc[std::min(nj, dspark::AdaptiveDepthController::kUmaTrackMax - 1)])));
+                        p[j] = (nj < kDsparkBlock) ? (0.85 * pc + 0.15 * pe)
+                                                   : (0.95 * pc + 0.05 * std::max(pc, pe));
+                        ++nj;
+                    }
+                }
+                for (int j = ke; j < k_tot; ++j) p[j] = b_chain_diff_ver[0] ? 0.95 : 0.80;
+
+                double E_main[33]{}, reach[33]{};
+                E_main[0] = 1.0; reach[0] = 1.0;
+                for (int j = 0; j < k_tot; ++j) {
+                    reach[j + 1]  = reach[j] * p[j];
+                    E_main[j + 1] = E_main[j] + reach[j + 1];
+                }
+
+                // Precompute exact concave marginal gains for each distinct candidate fork f = 0..nf-1
+                double fork_gain[kMaxF][17]{};
+                int    fork_flim[kMaxF]{};
+                bool   fork_ok[kMaxF]{};
+                for (int f = 0; f < nf; ++f) {
+                    const auto& fb = ytree_fork.forks[f];
+                    const int jd = fb.fork_depth;
+                    if (fb.fork_len > 0 && jd < ke && jd <= 7 && p[jd] >= 0.18) {
+                        const double r2 = std::exp(-0.85 * static_cast<double>(fb.gap));
+                        const double tie_scale = std::min(1.0, p[jd] / 0.35);
+                        const double p_alt_cond = std::max(0.02, std::min(0.58, 0.62 * r2 * tie_scale));
+                        const double p_fork_hit = reach[jd] * (1.0 - p[jd]) * p_alt_cond;
+                        double q_cum = 1.0;
+                        fork_gain[f][0] = 0.0;
+                        fork_gain[f][1] = p_fork_hit;
+                        const int f_lim = std::min(fb.fork_len, 12);
+                        for (int fl = 2; fl <= f_lim; ++fl) {
+                            double pf_step;
+                            if (fb.fork_is_sam[fl - 1]) {
+                                pf_step = static_cast<double>(fb.fork_cont_conf[fl - 2]);
+                            } else {
+                                const double qc = static_cast<double>(sl0.adapt.calibrate_conf(fb.fork_cont_conf[fl - 2]));
+                                const int pos_idx = std::min(dspark::AdaptiveDepthController::kUmaTrackMax - 1, jd + fl - 1);
+                                const double qe = std::max(0.02, std::min(0.98, static_cast<double>(sl0.adapt.ema_pos_acc[pos_idx])));
+                                pf_step = 0.85 * qc + 0.15 * qe;
+                            }
+                            q_cum *= pf_step;
+                            fork_gain[f][fl] = fork_gain[f][fl - 1] + p_fork_hit * q_cum;
+                        }
+                        fork_flim[f] = f_lim;
+                        fork_ok[f]   = true;
+                    }
+                }
+
+                const double t_draft_paid = std::max(1.2, draft_ms_total);
+                int best_km = 0;
+                int best_fl[kMaxF]{};
+                double best_rate = E_main[0] / (t_draft_paid + step_tm_.verify_ms(1));
+                const int max_km_cand = (p[0] < 0.25) ? std::min(k_tot, 1) : k_tot;
+                for (int km = 1; km <= max_km_cand; ++km) {
+                    const double rate = E_main[km] / (t_draft_paid + step_tm_.verify_ms(1 + km));
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_km = km;
+                        for (int f = 0; f < kMaxF; ++f) best_fl[f] = 0;
+                    }
+                    if (max_active_forks <= 0) continue;
+                    // Exact greedy concave marginal-gain tree optimizer across up to 3 mutually exclusive forks!
+                    constexpr int fork_m_cap = 24;
+                    int cur_fl[kMaxF]{};
+                    int cap_fl[kMaxF]{};
+                    for (int f = 0; f < nf; ++f) {
+                        const int jd = ytree_fork.forks[f].fork_depth;
+                        cap_fl[f] = (fork_ok[f] && km > jd)
+                            ? std::min({fork_flim[f], std::max(0, rem_ctx0 - jd), std::max(0, rem_gen0 - jd)}) : 0;
+                    }
+                    int phys_m = 1 + km;
+                    int active_f = 0;
+                    double E_tot = E_main[km];
+                    double eff_m = static_cast<double>(1 + km);
+                    while (phys_m < fork_m_cap) {
+                        int pick_f = -1;
+                        double pick_ratio = 0.0;
+                        double pick_dg = 0.0;
+                        double pick_dm = 0.0;
+                        for (int f = 0; f < nf; ++f) {
+                            if (cur_fl[f] >= cap_fl[f]) continue;
+                            if (cur_fl[f] == 0 && active_f >= max_active_forks) continue;
+                            const double dg = fork_gain[f][cur_fl[f] + 1] - fork_gain[f][cur_fl[f]];
+                            const double dm = (cur_fl[f] == 0) ? 0.72 : 0.85;
+                            const double ratio = dg / dm;
+                            if (ratio > pick_ratio) {
+                                pick_ratio = ratio;
+                                pick_f = f;
+                                pick_dg = dg;
+                                pick_dm = dm;
+                            }
+                        }
+                        if (pick_f < 0 || pick_dg < 0.02) break;
+                        if (cur_fl[pick_f] == 0) ++active_f;
+                        cur_fl[pick_f]++;
+                        phys_m++;
+                        E_tot += pick_dg;
+                        eff_m += pick_dm;
+                        const double f_rate = E_tot / (t_draft_paid + step_tm_.verify_ms_f(eff_m));
+                        if (f_rate > best_rate) {
+                            best_rate = f_rate;
+                            best_km = km;
+                            for (int f = 0; f < kMaxF; ++f) best_fl[f] = cur_fl[f];
+                        }
+                    }
+                }
+                plan_f[0] = best_km;
+                for (int f = 0; f < kMaxF; ++f) plan_f[1 + f] = best_fl[f];
+            }
+            if (comm_.is_distributed()) comm_.bcast_ctrl(plan_f, sizeof(plan_f));
+            b_k[0] = plan_f[0];
+            b_neural_k[0] = std::min(b_neural_k[0], plan_f[0]);
+            for (int f = 0; f < ytree_fork.num_forks && f < kMaxF; ++f) {
+                ytree_fork.forks[f].fork_len = (plan_f[0] > ytree_fork.forks[f].fork_depth) ? plan_f[1 + f] : 0;
+            }
+        }
+
+        // Build verification segments + optional Zero-Duplicate Y-Tree Fork segment!
+        BatchSegment segs_u[kMaxBatchSlots]{};
+        int32_t batch_toks_u[kMaxVerifyRows]{};
+        uint64_t row_seeds_u[kMaxVerifyRows]{};
+        uint64_t row_steps_u[kMaxVerifyRows]{};
+        float    row_temps_u[kMaxVerifyRows]{};
+        float    row_topps_u[kMaxVerifyRows]{};
+        int32_t  row_topks_u[kMaxVerifyRows]{};
+        float    row_minps_u[kMaxVerifyRows]{};
+        int total_M = 0;
+
+        for (int b = 0; b < uma_b; ++b) {
+            const int sid = b_slots[b];
+            auto& sl = slots_[sid];
+            const int cur_seq = b_pos[b];
+            const int K_b = b_k[b];
+            const int row_off = total_M;
+            const int row_len = 1 + K_b;
+            segs_u[b].slot_idx        = sid;
+            segs_u[b].start_pos       = cur_seq;
+            segs_u[b].row_off         = row_off;
+            segs_u[b].row_len         = row_len;
+            segs_u[b].fork_prefix_len = 0;
+            for (int k = 1; k <= 3; ++k) {
+                segs_u[b].prev3[3 - k] = (cur_seq - k >= 0 && cur_seq - k < static_cast<int>(sl.tokens.size()))
+                    ? sl.tokens[cur_seq - k] : kEngramPadTokenId;
+            }
+            batch_toks_u[row_off] = sl.pending_tok;
+            for (int j = 0; j < K_b; ++j) batch_toks_u[row_off + 1 + j] = b_draft_toks[b][j];
+            for (int j = 0; j < row_len; ++j) {
+                const int m = row_off + j;
+                row_seeds_u[m] = sl.params.seed;
+                row_steps_u[m] = static_cast<uint64_t>(cur_seq + 1 + j);
+                row_temps_u[m] = sl.params.temperature;
+                row_topps_u[m] = sl.params.top_p;
+                row_topks_u[m] = sl.params.top_k;
+                row_minps_u[m] = sl.samp_ext.min_p;
+            }
+            total_M += row_len;
+        }
+
+        constexpr int kMaxF = dspark::YTreeForkOut::kMaxForks;
+        int B_exec = uma_b;
+        int num_forks_exec = 0;
+        int fork_src_idx[kMaxF]{};
+        int fork_sids[kMaxF] = {-1, -1, -1};
+        int fork_row_offs[kMaxF] = {-1, -1, -1};
+        int fork_len_effs[kMaxF]{};
+        int fork_jds[kMaxF]{};
+        int fork_snap_offs[kMaxF]{};
+        int total_fork_rows = 0;
+        if (uma_b == 1 && !b_used_sam[0] && ytree_fork.num_forks > 0) {
+            const auto& sl0 = slots_[b_slots[0]];
+            const int rem_ctx0 = static_cast<int>(cfg_.max_model_len) - b_pos[0] - 1;
+            const int rem_gen0 = (sl0.params.max_tokens > 0) ? (sl0.params.max_tokens - sl0.generated) : 1000000;
+            bool used_free[kMaxBatchSlots * 8]{};
+            for (int f = 0; f < ytree_fork.num_forks && f < kMaxF && num_forks_exec < attn::kMaxYTreeForks; ++f) {
+                const auto& fb = ytree_fork.forks[f];
+                const int fjd = fb.fork_depth;
+                if (fb.fork_len <= 0 || b_k[0] <= fjd || fjd > 7) continue;
+                const int max_flen = std::min({fb.fork_len, 24 - total_M,
+                                               std::max(0, rem_ctx0 - fjd), std::max(0, rem_gen0 - fjd)});
+                if (max_flen < 1) continue;
+                int fsid = -1;
+                for (int i = n_slots - 1; i >= 0; --i) {
+                    if (slots_[i].state == SlotState::Free && (i >= kMaxBatchSlots * 8 || !used_free[i])) {
+                        fsid = i;
+                        break;
+                    }
+                }
+                if (fsid < 0) break;
+                if (!kv_pool_.fork_prefix(b_slots[0], fsid, b_pos[0], stream_)) continue;
+                if (fsid < kMaxBatchSlots * 8) used_free[fsid] = true;
+
+                const int fi = num_forks_exec++;
+                fork_src_idx[fi]  = f;
+                fork_sids[fi]     = fsid;
+                fork_row_offs[fi] = total_M;
+                fork_len_effs[fi] = max_flen;
+                fork_jds[fi]      = fjd;
+                const int fplen   = 1 + fjd;
+                auto& sg = segs_u[1 + fi];
+                sg.slot_idx        = fsid;
+                sg.start_pos       = b_pos[0] + fplen;
+                sg.row_off         = total_M;
+                sg.row_len         = max_flen;
+                sg.fork_prefix_len = fplen;
+                for (int fj = 0; fj < max_flen; ++fj) batch_toks_u[total_M + fj] = fb.fork_toks[fj];
+                int32_t hchain[16]{};
+                hchain[0] = segs_u[0].prev3[0];
+                hchain[1] = segs_u[0].prev3[1];
+                hchain[2] = segs_u[0].prev3[2];
+                hchain[3] = sl0.pending_tok;
+                for (int j = 0; j < fjd; ++j) hchain[4 + j] = b_draft_toks[0][j];
+                const int hlen = 4 + fjd;
+                sg.prev3[0] = hchain[hlen - 3];
+                sg.prev3[1] = hchain[hlen - 2];
+                sg.prev3[2] = hchain[hlen - 1];
+                for (int fj = 0; fj < max_flen; ++fj) {
+                    const int m = total_M + fj;
+                    row_seeds_u[m] = sl0.params.seed;
+                    row_steps_u[m] = static_cast<uint64_t>(b_pos[0] + fplen + 1 + fj);
+                    row_temps_u[m] = sl0.params.temperature;
+                    row_topps_u[m] = sl0.params.top_p;
+                    row_topks_u[m] = sl0.params.top_k;
+                    row_minps_u[m] = sl0.samp_ext.min_p;
+                }
+                total_M += max_flen;
+                total_fork_rows += max_flen;
+                B_exec = 1 + num_forks_exec;
+            }
+        }
+
+        // Start async SSD-resident Engram L1 prefetch immediately before KV snapshots!
+        const bool fetch_engram_early = (engram_mode_ == 1) || (engram_mode_ == 2 && weights_.rank == 0);
+        if (fetch_engram_early) {
+            if (next_l1_prefetched_) {
+                engram_.wait_prefetch(0);
+                next_l1_prefetched_ = false;
+            }
+            if (engram_h2d_pending_[0]) {
+                CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[0]));
+                engram_h2d_pending_[0] = false;
+            }
+            for (int b = 0; b < B_exec; ++b) {
+                const auto& sg = segs_u[b];
+                engram_.hash_span(sg.prev3, batch_toks_u + sg.row_off, sg.row_len,
+                                  h_rows_l1_.data()  + static_cast<size_t>(sg.row_off) * kEngramRowsPerTok,
+                                  h_rows_l14_.data() + static_cast<size_t>(sg.row_off) * kEngramRowsPerTok);
+            }
+            engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), total_M, h_engram_l1_);
+        }
+
+        // Non-overlapping snapshots for main segments & all Multi-Fork Y-Tree segments!
+        for (int b = 0; b < uma_b; ++b) {
+            if (b_k[b] > 0) {
+                kv_pool_.snapshot_verify_rows(segs_u[b].slot_idx, segs_u[b].start_pos, segs_u[b].row_off, segs_u[b].row_len, stream_);
+            }
+        }
+        {
+            int snap_off = segs_u[0].row_len;
+            for (int fi = 0; fi < num_forks_exec; ++fi) {
+                fork_snap_offs[fi] = snap_off;
+                const int f_tot = segs_u[1 + fi].fork_prefix_len + fork_len_effs[fi];
+                kv_pool_.snapshot_verify_rows(fork_sids[fi], b_pos[0], snap_off, f_tot, stream_);
+                snap_off += f_tot;
+            }
+        }
+
+        bool all_greedy_exact = true;
+        for (int b = 0; b < uma_b; ++b) {
+            const auto& sl = slots_[segs_u[b].slot_idx];
+            if (sl.params.temperature > 1e-6f ||
+                sl.samp_ext.repetition_penalty != 1.0f ||
+                sl.samp_ext.presence_penalty != 0.0f ||
+                sl.samp_ext.frequency_penalty != 0.0f) {
+                all_greedy_exact = false;
+                break;
+            }
+        }
+        const bool need_dspark_taps = (!disable_spec_ && dspark_.available());
+        captured_graph_in_step_ = false;
+        auto tv0 = Clock::now();
+        forward_batch_meta(segs_u, B_exec, total_M, batch_toks_u, /*engram_l1_prefetched=*/fetch_engram_early,
+                           need_dspark_taps, all_greedy_exact);
+
+        // Build exact per-row penalties if any slot requested repetition/presence/frequency penalty
+        std::vector<kernels::PenaltyEntry> batch_pen_u;
+        for (int b = 0; b < uma_b; ++b) {
+            const auto& sl = slots_[segs_u[b].slot_idx];
+            const bool has_rep = (sl.samp_ext.repetition_penalty != 1.0f && sl.samp_ext.repetition_penalty > 0.0f);
+            const bool has_pf  = (sl.samp_ext.presence_penalty != 0.0f || sl.samp_ext.frequency_penalty != 0.0f);
+            if (!has_rep && !has_pf) continue;
+            const int ro = segs_u[b].row_off, rl = segs_u[b].row_len;
+            for (int j = 0; j < rl; ++j) {
+                const int m = ro + j;
+                std::unordered_map<int32_t, std::pair<int32_t, int32_t>> row_cnt;
+                if (has_rep) {
+                    for (const auto& kv : sl.all_tok_cnt) {
+                        int lid = kv.first - vocab_offset_;
+                        if (lid >= 0 && lid < v_local_) row_cnt[lid].first += kv.second;
+                    }
+                }
+                if (has_pf) {
+                    for (const auto& kv : sl.gen_tok_cnt) {
+                        int lid = kv.first - vocab_offset_;
+                        if (lid >= 0 && lid < v_local_) row_cnt[lid].second += kv.second;
+                    }
+                }
+                for (int d = 0; d < j; ++d) {
+                    int lid = b_draft_toks[b][d] - vocab_offset_;
+                    if (lid >= 0 && lid < v_local_) {
+                        if (has_rep) row_cnt[lid].first += 1;
+                        if (has_pf)  row_cnt[lid].second += 1;
+                    }
+                }
+                for (const auto& kv : row_cnt) {
+                    float rp = (has_rep && kv.second.first > 0) ? sl.samp_ext.repetition_penalty : 1.0f;
+                    float ap = (has_pf && kv.second.second > 0)
+                                   ? (sl.samp_ext.presence_penalty + sl.samp_ext.frequency_penalty * static_cast<float>(kv.second.second))
+                                   : 0.0f;
+                    if (rp != 1.0f || ap != 0.0f) batch_pen_u.push_back(kernels::PenaltyEntry{m, kv.first, rp, ap});
+                }
+            }
+        }
+
+        int32_t all_target_toks[kMaxVerifyRows]{};
+        sample_rows_batch(total_M, row_seeds_u, row_steps_u, row_temps_u, row_topps_u, row_topks_u,
+                          all_target_toks, row_minps_u, batch_pen_u.empty() ? nullptr : &batch_pen_u);
+        const double verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
+
+        if (weights_.rank == 0) {
+            if (num_forks_exec == 0 && !captured_graph_in_step_) {
+                step_tm_.observe_verify(total_M, verify_ms, uma_b);
+            }
+            if (n_neural > 0 && total_neural_k > 0 && b0_sam_prefix_len == 0 && !captured_graph_in_step_) {
+                step_tm_.observe_draft(std::max(1, total_neural_k / n_neural), draft_ms_total, n_neural);
+            }
+        }
+
+        // Verify, commit partial KV / adopt winning Multi-Fork Y-Tree branch, update HFD & Platt EMA, seed DSpark, emit tokens!
+        int  win_fi = -1;
+        int  dbg_n_acc0 = 0;
+        int32_t merged_fork_drafts[32]{};
+        uint8_t merged_fork_is_sam[32]{};
+        int seed_slots[kMaxVerifyRows]{}, seed_offs[kMaxVerifyRows]{}, seed_starts[kMaxVerifyRows]{}, seed_commits[kMaxVerifyRows]{};
+        int fin_slots[kMaxBatchSlots]{};
+        int n_seed = 0, n_fin = 0;
+
+        for (int b = 0; b < uma_b; ++b) {
+            const int sid     = segs_u[b].slot_idx;
+            auto& sl          = slots_[sid];
+            const int cur_seq = segs_u[b].start_pos;
+            const int ro      = segs_u[b].row_off;
+            const int M_b     = segs_u[b].row_len;
+            const int K_b     = b_k[b];
+            const bool u_sam  = b_used_sam[b];
+
+            int n_acc = 0;
+            for (int j = 0; j < K_b; ++j) {
+                if (all_target_toks[ro + j] == b_draft_toks[b][j]) ++n_acc;
+                else break;
+            }
+            int32_t bonus_or_fix_tok = all_target_toks[ro + n_acc];
+            const int32_t* active_drafts = b_draft_toks[b];
+            const uint8_t* active_is_sam = b_draft_is_sam[b];
+
+            if (b == 0 && num_forks_exec > 0) {
+                for (int fi = 0; fi < num_forks_exec; ++fi) {
+                    const int fjd = fork_jds[fi];
+                    const auto& fb = ytree_fork.forks[fork_src_idx[fi]];
+                    if (n_acc == fjd && fork_sids[fi] >= 0 && fork_len_effs[fi] > 0 &&
+                        all_target_toks[ro + fjd] == fb.fork_toks[0]) {
+                        win_fi = fi;
+                        int fork_acc = 1;
+                        for (int fj = 1; fj < fork_len_effs[fi]; ++fj) {
+                            if (all_target_toks[fork_row_offs[fi] + fj - 1] == fb.fork_toks[fj]) ++fork_acc;
+                            else break;
+                        }
+                        for (int j = 0; j < fjd; ++j) {
+                            merged_fork_drafts[j] = b_draft_toks[0][j];
+                            merged_fork_is_sam[j] = b_draft_is_sam[0][j];
+                        }
+                        for (int fj = 0; fj < fork_acc; ++fj) {
+                            merged_fork_drafts[fjd + fj] = fb.fork_toks[fj];
+                            merged_fork_is_sam[fjd + fj] = fb.fork_is_sam[fj];
+                        }
+                        n_acc            = fjd + fork_acc;
+                        bonus_or_fix_tok = all_target_toks[fork_row_offs[fi] + fork_acc - 1];
+                        active_drafts    = merged_fork_drafts;
+                        active_is_sam    = merged_fork_is_sam;
+                        break;
+                    }
+                }
+            }
+            const bool ytree_hit = (b == 0 && win_fi >= 0);
+            if (b == 0) dbg_n_acc0 = n_acc;
+
+            // HFD-1214 Lite sparse PA update on greedy misses (ZERO RoCE, 100% 0-ULP lossless!)
+            if (!disable_spec_ && sl.params.temperature <= 1e-6f && dspark_.hfd_active()) {
+                if (ytree_hit) {
+                    const int fjd = fork_jds[win_fi];
+                    const auto& fb = ytree_fork.forks[fork_src_idx[win_fi]];
+                    const int32_t ptok = (fjd == 0) ? sl.pending_tok : b_draft_toks[0][fjd - 1];
+                    dspark_.update_hfd_greedy_miss(sid, ptok, fb.fork_toks[0], b_draft_toks[0][fjd], stream_);
+                } else if (K_b > 0 && n_acc < K_b) {
+                    const int32_t ptok = (n_acc == 0) ? sl.pending_tok : b_draft_toks[b][n_acc - 1];
+                    dspark_.update_hfd_greedy_miss(sid, ptok, bonus_or_fix_tok, b_draft_toks[b][n_acc], stream_);
+                } else if (K_b == 0 && orig_neural_k[b] > 0 && bonus_or_fix_tok != b_draft_toks[b][0]) {
+                    dspark_.update_hfd_greedy_miss(sid, sl.pending_tok, bonus_or_fix_tok, b_draft_toks[b][0], stream_);
+                }
+            }
+
+            const int n_commit = 1 + n_acc;
+            if (K_b > 0) {
+                if (ytree_hit && fork_sids[win_fi] >= 0) {
+                    kv_pool_.commit_verify_partial_ex(fork_sids[win_fi], cur_seq, fork_snap_offs[win_fi],
+                                                      segs_u[1 + win_fi].fork_prefix_len + fork_len_effs[win_fi], n_commit, stream_);
+                    kv_pool_.adopt_slot_move(fork_sids[win_fi], sid, stream_);
+                    for (int fi = 0; fi < num_forks_exec; ++fi) {
+                        if (fi != win_fi && fork_sids[fi] >= 0) kv_pool_.free_slot(fork_sids[fi], stream_);
+                    }
+                    draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b + total_fork_rows));
+                } else {
+                    kv_pool_.commit_verify_partial_ex(sid, cur_seq, ro, M_b, n_commit, stream_);
+                    if (b == 0 && num_forks_exec > 0) {
+                        for (int fi = 0; fi < num_forks_exec; ++fi) {
+                            if (fork_sids[fi] >= 0) kv_pool_.free_slot(fork_sids[fi], stream_);
+                        }
+                        draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b + total_fork_rows));
+                    } else {
+                        draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b));
+                    }
+                }
+                accepted_tokens_total_.fetch_add(static_cast<uint64_t>(n_acc));
+                int sam_acc_b = 0;
+                for (int j = 0; j < n_acc; ++j) {
+                    if (u_sam || active_is_sam[j]) ++sam_acc_b;
+                }
+                if (sam_acc_b > 0) sam_accepted_total_.fetch_add(static_cast<uint64_t>(sam_acc_b));
+                spec_slot_steps_total_.fetch_add(1);
+
+                const int nk = b_neural_k[b];
+                if (!u_sam && nk > 0) {
+                    float neural_confs[32]{};
+                    int n_sent_n = 0, n_acc_n = 0;
+                    const int lim_obs = ytree_hit ? fork_jds[win_fi] : K_b;
+                    for (int j = 0; j < lim_obs; ++j) {
+                        if (b_draft_is_sam[b][j]) {
+                            if (j >= n_acc) break;
+                            continue;
+                        }
+                        neural_confs[n_sent_n++] = b_draft_conf[b][j];
+                        if (j < n_acc) ++n_acc_n;
+                        else break;
+                    }
+                    if (n_sent_n > 0) {
+                        float sc = 0.0f;
+                        for (int j = 0; j < n_sent_n; ++j) sc += neural_confs[j];
+                        sl.adapt.observe_conf(n_sent_n, n_acc_n, neural_confs);
+                        sl.adapt.observe_uma(n_sent_n, n_acc_n, sc / static_cast<float>(n_sent_n), false);
+                    } else {
+                        sl.adapt.observe_uma(K_b, n_acc, 0.95f, true);
+                    }
+                } else {
+                    sl.adapt.observe_uma(K_b, n_acc, u_sam ? 0.9f : 0.5f, u_sam);
+                }
+            } else if (!disable_spec_ && dspark_.available()) {
+                if (orig_neural_k[b] > 0) {
+                    const int y0 = (all_target_toks[ro] == b_draft_toks[b][0]) ? 1 : 0;
+                    sl.adapt.observe_conf(1, y0, b_draft_conf[b]);
+                    sl.adapt.observe_uma(1, y0, b_draft_conf[b][0], false);
+                } else {
+                    sl.adapt.observe_skip();
+                }
+            }
+
+            if (need_dspark_taps) {
+                if (ytree_hit && fork_sids[win_fi] >= 0) {
+                    const int pref_c = 1 + fork_jds[win_fi];
+                    const int fork_c = n_commit - pref_c;
+                    seed_slots[n_seed] = sid; seed_offs[n_seed] = 0; seed_starts[n_seed] = cur_seq; seed_commits[n_seed] = pref_c; ++n_seed;
+                    if (fork_c > 0) {
+                        seed_slots[n_seed] = sid; seed_offs[n_seed] = fork_row_offs[win_fi]; seed_starts[n_seed] = cur_seq + pref_c; seed_commits[n_seed] = fork_c; ++n_seed;
+                    }
+                } else {
+                    seed_slots[n_seed] = sid; seed_offs[n_seed] = ro; seed_starts[n_seed] = cur_seq; seed_commits[n_seed] = n_commit; ++n_seed;
+                }
+            }
+
+            bool finished = false;
+            const bool sl_has_rep = (sl.samp_ext.repetition_penalty != 1.0f && sl.samp_ext.repetition_penalty > 0.0f);
+            const bool sl_has_pf  = (sl.samp_ext.presence_penalty != 0.0f || sl.samp_ext.frequency_penalty != 0.0f);
+            for (int j = 0; j < n_acc && !finished; ++j) {
+                int32_t tok = active_drafts[j];
+                sl.generated++;
+                sl.tokens.push_back(tok);
+                if (sl_has_rep) sl.all_tok_cnt[tok]++;
+                if (sl_has_pf)  sl.gen_tok_cnt[tok]++;
+                if (cfg_.enable_skeleton_sam) sl.sam.feed_one(tok);
+                bool eos = (!sl.ignore_eos && tok == kEosTokenId);
+                bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
+                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_model_len));
+                finished = eos || hit_max;
+                push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), u_sam || (active_is_sam[j] != 0u));
+            }
+            if (!finished) {
+                int32_t next_tok = bonus_or_fix_tok;
+                sl.generated++;
+                sl.pending_tok = next_tok;
+                sl.tokens.push_back(next_tok);
+                if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
+                if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
+                if (cfg_.enable_skeleton_sam) sl.sam.feed_one(next_tok);
+                bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
+                bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
+                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_model_len));
+                finished = eos || hit_max;
+                push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
+            }
+            if (finished) {
+                fin_slots[n_fin++] = sid;
+            } else if (cfg_.reuse_exact && !sl.bypass_cache && (sl.generated - sl.last_ckpt_gen >= 512)) {
+                maybe_capture_checkpoint(sid, /*force=*/false);
+                sl.last_ckpt_gen = sl.generated;
+            }
+        }
+
+        if (n_seed > 0) {
+            dspark_.commit_precomputed_seed_batch(n_seed, seed_slots, seed_offs, seed_starts, seed_commits, total_M, stream_);
+        }
+        for (int f = 0; f < n_fin; ++f) {
+            park_or_free_slot(fin_slots[f], /*allow_park=*/true);
+        }
+
+        // End-of-Step Next-Anchor Engram LRU Warm-up (L1 + L14)!
+        if (fetch_engram_early && !h_engram_warm_l1_.empty()) {
+            int64_t warm_l1[kMaxVerifyRows * kEngramRowsPerTok];
+            int64_t warm_l14[kMaxVerifyRows * kEngramRowsPerTok];
+            int n_warm = 0;
+            for (int b = 0; b < uma_b && n_warm < kMaxVerifyRows; ++b) {
+                const int sid = b_slots[b];
+                const auto& sl = slots_[sid];
+                if (sl.state != SlotState::Decode || sl.pending_tok < 0) continue;
+                const int next_pos = kv_pool_.slot(sid).seq_len;
+                int32_t np3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
+                for (int k = 1; k <= 3; ++k) {
+                    if (next_pos - k >= 0 && next_pos - k < static_cast<int>(sl.tokens.size())) {
+                        np3[3 - k] = sl.tokens[next_pos - k];
+                    }
+                }
+                engram_.hash_span(np3, &sl.pending_tok, 1,
+                                  warm_l1  + static_cast<size_t>(n_warm) * kEngramRowsPerTok,
+                                  warm_l14 + static_cast<size_t>(n_warm) * kEngramRowsPerTok);
+                ++n_warm;
+            }
+            if (n_warm > 0) {
+                engram_.begin_prefetch_packed_fp8(0, warm_l1,  n_warm, h_engram_warm_l1_.data());
+                engram_.begin_prefetch_packed_fp8(1, warm_l14, n_warm, h_engram_warm_l14_.data());
+            }
+        }
+
+        if (weights_.rank == 0) {
+            static const bool dbg_spec = (std::getenv("DS41J_DEBUG_SPEC") != nullptr && std::atoi(std::getenv("DS41J_DEBUG_SPEC")) != 0);
+            if (dbg_spec) {
+                const auto& sl0 = slots_[b_slots[0]];
+                std::fprintf(stderr, "[SPEC B=%d M=%d K0=%d sam=%d acc=%d nf=%d frows=%d win=%d@%d c0=%.2f cb=%.2f] d_ms=%.2f v_ms=%.2f | tm=(vb=%.1f vs=%.1f db=%.1f dk=%.2f bs=%.2f)\n",
+                             uma_b, total_M, b_k[0], (int)b_used_sam[0], dbg_n_acc0, num_forks_exec, total_fork_rows,
+                             win_fi, (win_fi >= 0) ? fork_jds[win_fi] : -1,
+                             (orig_neural_k[0] > 0) ? b_draft_conf[0][0] : -1.0f, sl0.adapt.conf_bias,
+                             draft_ms_total, verify_ms,
+                             step_tm_.verify_base_ms, step_tm_.verify_slope_ms, step_tm_.draft_base_ms,
+                             step_tm_.draft_per_k_ms, step_tm_.draft_b_slope);
+            }
+        }
+
+        steps_total_.fetch_add(1);
+        if (out_count) *out_count = n_out;
+        return DS41_OK;
+    }
     const int max_out_cap = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
     const int batch_spec_cap = (B == 1) ? 32 : ((B <= 4) ? 24 : ((B <= 8) ? 48 : 64));
     const int spec_row_cap   = std::min({max_ver, batch_spec_cap, max_out_cap});
@@ -3556,7 +4948,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     int uniform_batch_k = -1;
     if (!disable_spec_ && B >= 4 && B <= max_spec_b && dspark_.available() && per_slot_budget >= 2) {
         dspark::AdaptiveDepthController agg{};
-        agg.reset(weights_.world_size);
+        agg.reset(weights_.world_size, weights_.is_uma);
         for (int j = 1; j <= dspark::AdaptiveDepthController::kMaxDsparkDepth; ++j) agg.q_ema[j] = 0.0f;
         float sum_vb = 0.0f, sum_vp = 0.0f, sum_db = 0.0f, sum_dp = 0.0f;
         int min_steps_since = 1000000;
@@ -3592,6 +4984,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     }
     int budget_used = 0;
     int max_k_allowed_slot[kMaxBatchSlots]{};
+    bool uma_b1_ext = false;
+    int  uma_b1_sam_len = 0;
+    int  uma_b1_max_k = 0;
     for (int b = 0; b < B; ++b) {
         const int sidx = active_slots[b];
         auto& sl = slots_[sidx];
@@ -3611,8 +5006,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         if (!disable_spec_ && B <= max_spec_b && max_k_allowed >= 1) {
             int sam_k = 0;
             int sam_mlen = 0;
+            bool sam_dv = false;
             if (cfg_.enable_skeleton_sam) {
-                sam_k = sl.sam.draft(max_k_allowed, draft_toks[b], /*min_match_len=*/4, &sam_mlen);
+                sam_k = sl.sam.draft(max_k_allowed, draft_toks[b], /*min_match_len=*/4, &sam_mlen, &sam_dv);
                 // Wave 3C: Gate COPY=24/32 strictly on true verbatim suffix match length (mlen >= 12/16)!
                 // Short 4..11-token n-gram matches stay <= 15 (single-tile M<=16 + fused P2P AR+mHC)!
                 if (B == 1 && sam_k > 15) {
@@ -3621,31 +5017,63 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     else                                                            sam_k = 15;
                 }
             }
-            int desired_k = 0;
-            if (sam_k >= 4) {
-                desired_k = std::min(max_k_allowed, sam_k);
-                if (comm_.is_distributed() && uniform_batch_k < 0) {
-                    comm_.bcast_ctrl(&desired_k, sizeof(desired_k));
+            if (B == 1 && weights_.is_uma) {
+                // DGX Spark UMA single-stream planner: Pure Verbatim SAM vs Sandwich SAM vs Iterative Multi-Round DSpark!
+                struct UmaPlan { int32_t mode; int32_t sam_len; int32_t k_lim; } up{0, 0, 0};
+                if (sam_dv && sam_k >= 2 && sam_k <= 10 && dspark_.available() && max_k_allowed >= sam_k + 2) {
+                    up.mode = 2; // Sandwich SAM (diff-verified schema prefix -> 5-tok DSpark bridge -> SAM suffix!)
+                    up.sam_len = sam_k;
+                    up.k_lim = std::min(max_k_allowed, 15);
+                } else if (sam_k >= 4) {
+                    up.mode = 1; // Pure verbatim / long SAM hit (0.0 ms GPU draft, up to COPY=32!)
+                    up.sam_len = std::min(max_k_allowed, sam_k);
+                    up.k_lim = up.sam_len;
+                } else if (dspark_.available()) {
+                    const int dk = sl.adapt.choose_k(max_k_allowed, false, 0, 1);
+                    if (dk > 0) {
+                        up.mode = 3; // Iterative Multi-Round DSpark (5 -> 10 -> 15 + inter-round Gap-Skeleton SAM!)
+                        up.k_lim = std::min(max_k_allowed, std::max(dk, 15));
+                    }
                 }
-            } else if (uniform_batch_k >= 0) {
-                desired_k = std::min(max_k_allowed, uniform_batch_k);
-            } else {
-                desired_k = sl.adapt.choose_k(max_k_allowed, false, 0, B);
                 if (comm_.is_distributed()) {
-                    comm_.bcast_ctrl(&desired_k, sizeof(desired_k));
+                    comm_.bcast_ctrl(&up, sizeof(up));
                 }
-            }
-            if (sam_k >= 4 && desired_k > 0) {
-                K_b = std::min(sam_k, desired_k);
-                sam_b = true;
-            } else if (dspark_.available() && desired_k > 0) {
-                dsp_b_idx[n_dsp]     = b;
-                dsp_slots[n_dsp]     = sidx;
-                dsp_anchors[n_dsp]   = sl.pending_tok;
-                dsp_start_pos[n_dsp] = cur_seq;
-                dsp_k_req[n_dsp]     = desired_k;
-                ++n_dsp;
-                K_b = desired_k; // reserve row budget
+                if (up.mode == 1 && up.sam_len > 0) {
+                    K_b = up.sam_len;
+                    sam_b = true;
+                } else if (up.mode == 2 || up.mode == 3) {
+                    uma_b1_ext = true;
+                    uma_b1_sam_len = (up.mode == 2) ? up.sam_len : 0;
+                    uma_b1_max_k = up.k_lim;
+                    K_b = up.k_lim;
+                }
+            } else {
+                int desired_k = 0;
+                if (sam_k >= 4) {
+                    desired_k = std::min(max_k_allowed, sam_k);
+                    if (comm_.is_distributed() && uniform_batch_k < 0) {
+                        comm_.bcast_ctrl(&desired_k, sizeof(desired_k));
+                    }
+                } else if (uniform_batch_k >= 0) {
+                    desired_k = std::min(max_k_allowed, uniform_batch_k);
+                } else {
+                    desired_k = sl.adapt.choose_k(max_k_allowed, false, 0, B);
+                    if (comm_.is_distributed()) {
+                        comm_.bcast_ctrl(&desired_k, sizeof(desired_k));
+                    }
+                }
+                if (sam_k >= 4 && desired_k > 0) {
+                    K_b = std::min(sam_k, desired_k);
+                    sam_b = true;
+                } else if (dspark_.available() && desired_k > 0) {
+                    dsp_b_idx[n_dsp]     = b;
+                    dsp_slots[n_dsp]     = sidx;
+                    dsp_anchors[n_dsp]   = sl.pending_tok;
+                    dsp_start_pos[n_dsp] = cur_seq;
+                    dsp_k_req[n_dsp]     = desired_k;
+                    ++n_dsp;
+                    K_b = desired_k; // reserve row budget
+                }
             }
         }
         k_drafts[b] = K_b;
@@ -3653,9 +5081,26 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         budget_used += 1 + K_b;
     }
 
-    // Pass 2: Execute ONE single batched 3-layer DSpark CUDA-Graph forward across all DSpark slots (B=1..16!)
+    // Pass 2: Execute DSpark drafting (Spark UMA B==1 Sandwich/Iterative ext OR Batched B=1..16 CUDA-Graph pass!)
     int tot_dsp_k = 0;
-    if (n_dsp > 0) {
+    if (uma_b1_ext) {
+        const int sidx = active_slots[0];
+        auto& sl = slots_[sidx];
+        const int cur_seq = kv_pool_.slot(sidx).seq_len;
+        int32_t sam_pre[16]{};
+        for (int j = 0; j < uma_b1_sam_len && j < 16; ++j) sam_pre[j] = draft_toks[0][j];
+        auto td0 = std::chrono::steady_clock::now();
+        const int em = dspark_.draft_block_uma_ext(
+            sidx, sl.pending_tok, cur_seq, uma_b1_max_k,
+            (uma_b1_sam_len > 0) ? sam_pre : nullptr, uma_b1_sam_len,
+            cfg_.enable_skeleton_sam ? &sl.sam : nullptr,
+            mws_, moe_ws_, comm_, draft_toks[0], draft_conf[0], stream_,
+            stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_);
+        auto td1 = std::chrono::steady_clock::now();
+        k_drafts[0] = em;
+        tot_dsp_k = em;
+        draft_ms_b[0] = std::chrono::duration<float, std::milli>(td1 - td0).count();
+    } else if (n_dsp > 0) {
         int32_t dsp_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
         float   dsp_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
         int     dsp_emit[kMaxBatchSlots]{};
@@ -3674,14 +5119,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 draft_toks[b][j] = dsp_toks[i][j];
                 draft_conf[b][j] = dsp_conf[i][j];
             }
-            // Wave 5B: Zero-cost 8-gram SAM tail extension on top of DSpark's drafted block (true verbatim continuation!)
-            if (B == 1 && cfg_.enable_skeleton_sam && k_drafts[b] > 0 &&
+            // Zero-cost SAM tail extension on top of DSpark's drafted block (B==1 discrete + B<=4 UMA!)
+            if (((B == 1) || (weights_.is_uma && B <= 4)) && cfg_.enable_skeleton_sam && k_drafts[b] > 0 &&
                 draft_toks[b][k_drafts[b] - 1] != kEosTokenId) {
-                const int ext_cap = std::min(15, max_k_allowed_slot[b]);
+                const int ext_cap = std::min((B == 1) ? 15 : max_k_allowed_slot[b], max_k_allowed_slot[b]);
                 if (k_drafts[b] < ext_cap) {
                     const int old_k = k_drafts[b];
                     const int new_k = slots_[active_slots[b]].sam.extend_tail(
-                        draft_toks[b], old_k, ext_cap, /*min_match_len=*/8);
+                        draft_toks[b], old_k, ext_cap, /*min_match_len=*/(weights_.is_uma ? 6 : 8));
                     if (new_k > old_k) {
                         for (int j = old_k; j < new_k; ++j) draft_conf[b][j] = 0.90f;
                         k_drafts[b] = new_k;

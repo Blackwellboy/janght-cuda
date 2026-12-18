@@ -36,13 +36,27 @@ namespace ds41j::comm {
 inline constexpr int    kMaxWorld          = 4;
 inline constexpr int    kMaxRails          = 2;
 inline constexpr int    kCommSlots         = 2;    // double-buffered ping-pong slots (GPU-only small P2P)
+inline constexpr int    kRoceSlots         = 4;    // 4-slot RoCEv2 staging ring (pipelined prefill + zero-race ping-pong)
 inline constexpr int    kMaxBulkSlots      = 8;    // up to 8-deep ring for bulk DMA Reduce-Scatter / AllReduce (4 on TP=2, 8 on TP=4)
 inline constexpr int    kBulkDirectSlots   = 32;   // 32-deep event-only ring for bulk DMA AllGather / Bcast / Scatter (0 B VRAM!)
 inline constexpr int    kMaxP2pCtas        = 32;   // fixed CTA count for lockstep GPU-only P2P
 inline constexpr int    kP2pFlagStrideU32  = 32;   // 128 bytes per flag (full GPU L2/PCIe sector)
 inline constexpr size_t kP2pSmallMaxBytes  = 1024ULL * 1024ULL;         // 1 MiB GPU-only staged path (covers M<=96 CUDA Graphs!)
 inline constexpr size_t kP2pBulkSliceBytes = 11ULL * 1024ULL * 1024ULL; // 11 MiB per peer slice (fits 10 MiB 1024x5120 half in 1 strip!)
-inline constexpr size_t kDefaultBufBytes   = 64ULL * 1024ULL * 1024ULL; // 64 MiB RoCE staging
+inline constexpr size_t kDefaultBufBytes   = 44ULL * 1024ULL * 1024ULL; // 44 MiB/slot RoCE staging (fits M=4096x5120 BF16 = 41.94 MiB!)
+
+// Shared coherent control block for GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 only; 2 disjoint 128B cache lines!)
+struct alignas(128) CommRingCtrl {
+    uint64_t dev_seq;             // GPU-only monotonic counter (makes CUDA Graph replay 100% exact!)
+    volatile uint64_t gpu_ready_seq;
+    volatile uint32_t gpu_slot;
+    volatile uint32_t gpu_nbytes;
+    uint8_t  pad0[104];
+    volatile uint64_t cpu_done_seq;
+    volatile uint32_t fault;
+    uint8_t  pad1[116];
+};
+static_assert(sizeof(CommRingCtrl) == 256, "CommRingCtrl must occupy 2 disjoint 128B cache lines");
 
 enum class TransportKind : uint8_t {
     None    = 0,  // TP=1
@@ -212,6 +226,15 @@ public:
 
     // Raw RDMA P2P exchange (RoCEv2 mode only)
     bool rdma_exchange_pinned(int slot, size_t nbytes);
+    bool rdma_post_pinned(int slot, size_t nbytes);
+    bool rdma_wait_pinned(int slot, size_t nbytes);
+
+    // GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 only -> unlocks full 11-segment CUDA Graphs!)
+    bool ring_active() const noexcept { return ring_active_; }
+    void ring_note_submitted(uint64_t n_ops) noexcept { ring_expected_seq_ += n_ops; }
+    void reset_capture_ring_ops() noexcept { capture_ring_ops_ = 0; }
+    uint64_t take_capture_ring_ops() noexcept { uint64_t v = capture_ring_ops_; capture_ring_ops_ = 0; return v; }
+    bool ring_wait_idle();
 
     void* send_buf(int slot) const noexcept { return h_send_[slot]; }
     void* recv_buf(int slot) const noexcept { return h_recv_[slot]; }
@@ -220,6 +243,14 @@ public:
     CommStats stats() const noexcept { return stats_; }
 
 #if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
+    __nv_bfloat16* d_send_bf16(int slot) const noexcept { return static_cast<__nv_bfloat16*>(d_send_[slot]); }
+    __nv_bfloat16* d_recv_bf16(int slot) const noexcept { return static_cast<__nv_bfloat16*>(d_recv_[slot]); }
+    cudaEvent_t pipe_event(int idx) const noexcept { return static_cast<cudaEvent_t>(pipe_ev_[idx]); }
+    void ring_signal_gpu(int slot, size_t nbytes, cudaStream_t stream);
+    void ring_wait_gpu(cudaStream_t stream);
+    // CUDA-Graph-safe raw byte exchange via GPU-Direct Host-Proxy RoCE Ring (nbytes % 16 == 0, <= 256 KiB).
+    // Copies `d_local` -> `d_send[slot]`, exchanges over RoCEv2, and copies `d_recv[slot]` -> `d_peer` with 0 host sync!
+    void ring_exchange_raw(const void* d_local, void* d_peer, size_t nbytes, cudaStream_t stream);
     // Exact rank-ordered (r0 + r1 [+ r2 + r3] in FP32) BF16 AllReduce in-place on GPU buffer.
     void allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
 
@@ -266,7 +297,10 @@ public:
         uint8_t* d_out_x_fp8,
         uint8_t* d_out_x_sc_lin,
         int M,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        int8_t*  d_out_x_i8 = nullptr,
+        float*   d_out_x_i8_sc = nullptr,
+        int32_t* d_out_x_i8_sum8 = nullptr);
 #endif
 
 private:
@@ -278,9 +312,20 @@ private:
     int world_size_ = 1;
     int num_rails_ = 0;
     int next_slot_ = 0;
+    int small_slot_ = 0;
     size_t buf_bytes_ = 0;
-    void* h_send_[kCommSlots]{};
-    void* h_recv_[kCommSlots]{};
+    void* h_send_[kRoceSlots]{};
+    void* h_recv_[kRoceSlots]{};
+    void* d_send_[kRoceSlots]{};
+    void* d_recv_[kRoceSlots]{};
+    void* pipe_ev_[kRoceSlots]{};
+    void* h_small_send_[kCommSlots]{};
+    void* h_small_recv_[kCommSlots]{};
+    void* h_ring_ctrl_ = nullptr;
+    void* d_ring_ctrl_ = nullptr;
+    bool  ring_active_ = false;
+    uint64_t ring_expected_seq_ = 0;
+    uint64_t capture_ring_ops_  = 0;
     CommStats stats_{};
 };
 

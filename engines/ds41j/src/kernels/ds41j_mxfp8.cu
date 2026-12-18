@@ -1842,6 +1842,12 @@ bool MxFp8Workspace::init(size_t max_m, size_t max_k, int max_lin_m) {
     const size_t sc_bytes = mxfp8_swizzled_scale_bytes(static_cast<int>(max_M), static_cast<int>(max_K));
     CUDA_CHECK(cudaMalloc(&d_x_sc_swz, sc_bytes));
     CUDA_CHECK(cudaMalloc(&d_x_sc_lin, static_cast<size_t>(max_lin_M) * ((max_K + 31ULL) / 32ULL)));
+    constexpr size_t kSparkI4MaxM = 32ULL;
+    const size_t i8_kblk = (max_K + 31ULL) / 32ULL;
+    CUDA_CHECK(cudaMalloc(&d_x_i8,      kSparkI4MaxM * max_K));
+    CUDA_CHECK(cudaMalloc(&d_x_i8_sc,   kSparkI4MaxM * i8_kblk * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_x_i8_sum8, kSparkI4MaxM * i8_kblk * sizeof(int32_t)));
+    last_x_is_i8 = false;
     splitk_cap_elems = 16ULL * static_cast<size_t>(max_lin_M) * 8192ULL;
     CUDA_CHECK(cudaMalloc(&d_splitk,   splitk_cap_elems * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_splitk_b, 16ULL * static_cast<size_t>(max_lin_M) * 4096ULL * sizeof(float)));
@@ -1852,6 +1858,10 @@ void MxFp8Workspace::destroy() {
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_splitk_b);
     freep(d_splitk);
+    freep(d_x_i8_sum8);
+    freep(d_x_i8_sc);
+    freep(d_x_i8);
+    last_x_is_i8 = false;
     freep(d_x_sc_lin);
     freep(d_x_sc_swz);
     freep(d_x_fp8);
@@ -1902,9 +1912,13 @@ void mxfp8_linear(
     bool x_already_quantized
 ) {
     if (M <= 0 || !w.valid()) return;
+    if (exact_batch_mode() && w.w_i4 != nullptr && M <= 32 && spark_i4_linear(ws, x, w, y, M, s, x_already_quantized)) {
+        return;
+    }
 
     // Blackwell mma.m16n8k32.e4m3 + LDG.128.NA + single-weight-read BM=16/32/48 for decode & exact batch!
-    if (M <= 16 || (exact_batch_mode() && M <= ws.max_lin_M)) {
+    // Prefill (!exact_batch_mode()) ALWAYS uses canonical REDUCTION_SCHEME_NONE cuBLASLt for 0-ULP prefix parity across ALL M!
+    if (exact_batch_mode() && M <= ws.max_lin_M) {
         if (!x_already_quantized) quantize_linear_act(x, ws, M, w.K, s);
         launch_mxfp8_mma_quantized(ws, w, y, M, s);
         return;
@@ -1995,6 +2009,63 @@ __global__ void __launch_bounds__(256, 4) k_engram_packed_to_mxfp8(
     }
 }
 
+// Wave-10C-2: Direct packed Engram FP8+UE8M0 [M, 6336] -> even/odd INT8-g32 for Spark INT4 TC engram_wkv!
+__global__ void __launch_bounds__(256, 4) k_engram_packed_to_i8_g32_eo(
+    const uint8_t* __restrict__ x_packed,  // [M, 6336]
+    int8_t* __restrict__ out_i8,           // [M, 6144] (even/odd per 32-blk)
+    float* __restrict__ out_sc,            // [M, 192]
+    int32_t* __restrict__ out_sum8,        // [M, 192]
+    int M
+) {
+    constexpr int K = kEngramInDim;                            // 6144
+    constexpr int K_blk = K >> 5;                              // 192
+    constexpr int STRIDE = kEngramInDim + (kEngramInDim >> 5); // 6336
+    const int warp_g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane   = threadIdx.x & 31;
+    if (warp_g >= M * K_blk) return;
+
+    const int r  = warp_g / K_blk;
+    const int kb = warp_g - r * K_blk;
+    const uint8_t* tok_p = x_packed + static_cast<size_t>(r) * STRIDE;
+    const uint8_t w_u8 = tok_p[static_cast<size_t>(kb) * 32 + lane];
+    const uint8_t s_u8 = tok_p[K + kb];
+    const float v = __bfloat162float(__float2bfloat16_rn(engram_e4m3_f32(w_u8) * engram_ue8m0_f32(s_u8)));
+
+    float am = fabsf(v);
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, m));
+
+    const float sc = (am > 1e-8f) ? (am * (1.0f / 127.0f)) : 0.0f;
+    const float inv_sc = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+    const int q = (am > 1e-8f) ? max(-127, min(127, __float2int_rn(v * inv_sc))) : 0;
+
+    int sq = q;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
+
+    const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    const int bshift = ((lane & 7) >> 1) * 8;
+    uint32_t pe = ((lane & 1) == 0) ? (qb << bshift) : 0u;
+    uint32_t po = ((lane & 1) == 1) ? (qb << bshift) : 0u;
+    pe |= __shfl_xor_sync(0xffffffffu, pe, 1);
+    pe |= __shfl_xor_sync(0xffffffffu, pe, 2);
+    pe |= __shfl_xor_sync(0xffffffffu, pe, 4);
+    po |= __shfl_xor_sync(0xffffffffu, po, 1);
+    po |= __shfl_xor_sync(0xffffffffu, po, 2);
+    po |= __shfl_xor_sync(0xffffffffu, po, 4);
+
+    if ((lane & 7) == 0) {
+        const int w = lane >> 3;
+        uint32_t* dst = reinterpret_cast<uint32_t*>(out_i8 + (static_cast<size_t>(r) * K_blk + kb) * 32);
+        dst[w]     = pe;
+        dst[4 + w] = po;
+    }
+    if (lane == 0) {
+        out_sc[static_cast<size_t>(r) * K_blk + kb]   = sc;
+        out_sum8[static_cast<size_t>(r) * K_blk + kb] = sq * 8;
+    }
+}
+
 void mxfp8_engram_linear(
     MxFp8Workspace& ws,
     const uint8_t* x_packed_fp8,
@@ -2008,7 +2079,18 @@ void mxfp8_engram_linear(
     constexpr int K_blk = K >> 5; // 192 (already divisible by 4!)
     constexpr size_t STRIDE = static_cast<size_t>(K) + static_cast<size_t>(K_blk);
 
-    if (M <= 16 || (exact_batch_mode() && M <= ws.max_lin_M)) {
+    if (exact_batch_mode() && w.w_i4 != nullptr && M <= 32 && spark_i4_decode_active(M) &&
+        ws.d_x_i8 != nullptr && static_cast<size_t>(K) <= ws.max_K) {
+        const int tot_warps = M * K_blk;
+        k_engram_packed_to_i8_g32_eo<<<(tot_warps + 7) / 8, 256, 0, s>>>(
+            x_packed_fp8, ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, M);
+        ws.last_x_is_i8 = true;
+        if (spark_i4_linear(ws, nullptr, w, y, M, s, /*x_already_quantized=*/true)) {
+            return;
+        }
+    }
+
+    if (exact_batch_mode() && M <= ws.max_lin_M) {
         const int tot_warps = M * K_blk;
         k_engram_packed_to_mxfp8<false><<<(tot_warps + 7) / 8, 256, 0, s>>>(
             x_packed_fp8, ws.d_x_fp8, ws.d_x_sc_lin, M, M, K_blk, K_blk);
@@ -2060,7 +2142,11 @@ void mxfp8_dual_linear(
     bool x_already_quantized
 ) {
     if (M <= 0 || !w0.valid() || !w1.valid()) return;
-    if ((M <= 16 || exact_batch_mode()) && w0.K == w1.K) {
+    if (exact_batch_mode() && w0.w_i4 != nullptr && w1.w_i4 != nullptr && M <= 32 &&
+        spark_i4_dual_linear(ws, x, w0, y0, w1, y1, M, s, x_already_quantized)) {
+        return;
+    }
+    if (exact_batch_mode() && w0.K == w1.K) {
         for (int off = 0; off < M; off += ws.max_lin_M) {
             const int cur = std::min(ws.max_lin_M, M - off);
             const bool use_q = (off == 0 && M <= ws.max_lin_M && x_already_quantized);
@@ -2094,7 +2180,13 @@ void mxfp8_qkv_fused_decode(
     bool skip_kv_qdq
 ) {
     if (M <= 0 || !wq_a.valid() || !wq_b.valid() || !wkv.valid()) return;
-    if ((M <= 16 || exact_batch_mode()) && wq_a.K == wkv.K && wq_a.N == kQLoraRank && wkv.N == kHeadDim &&
+    if (exact_batch_mode() && wq_a.w_i4 != nullptr && wq_b.w_i4 != nullptr && wkv.w_i4 != nullptr && M <= 32 &&
+        spark_i4_qkv_fused_decode(ws, x_norm, wq_a, q_norm_w, wq_b, wkv, kv_norm_w,
+                                  d_inv_freq, d_pos, start_pos, d_qr_out, d_q_out, d_kv_win_out,
+                                  M, s, x_already_quantized, skip_kv_qdq)) {
+        return;
+    }
+    if (exact_batch_mode() && wq_a.K == wkv.K && wq_a.N == kQLoraRank && wkv.N == kHeadDim &&
         ws.d_splitk != nullptr && ws.d_splitk_b != nullptr) {
         // Wave 5B: 1-warp zero-barrier 4x-MLP pipelined dual wq_a+wkv (224 CTAs x ks=4 = 896 CTAs -> ~1.6 TB/s!)
         const int ctas0 = (wq_a.N + 7) / 8;
@@ -2186,7 +2278,11 @@ void mxfp8_dual_swiglu(
     bool quant_out_for_next
 ) {
     if (M <= 0 || !w_gate.valid() || !w_up.valid()) return;
-    if ((M <= 16 || exact_batch_mode()) && w_gate.N == w_up.N && w_gate.K == w_up.K) {
+    if (exact_batch_mode() && w_gate.w_i4 != nullptr && w_up.w_i4 != nullptr && M <= 32 &&
+        spark_i4_dual_swiglu(ws, x, w_gate, w_up, y_out, M, limit, s, x_already_quantized)) {
+        return;
+    }
+    if (exact_batch_mode() && w_gate.N == w_up.N && w_gate.K == w_up.K) {
         const bool do_q_next = (M <= ws.max_lin_M && quant_out_for_next);
         for (int off = 0; off < M; off += ws.max_lin_M) {
             const int cur = std::min(ws.max_lin_M, M - off);
@@ -2238,7 +2334,10 @@ void mxfp8_grouped_woa(
     bool quant_out_for_next
 ) {
     if (M <= 0 || G <= 0) return;
-    if (M <= 16 || exact_batch_mode()) {
+    if (exact_batch_mode() && wo_a.w_i4 != nullptr && M <= 32 && spark_i4_grouped_woa(ws, attn_out, wo_a, o_mid, M, G, s, x_already_quantized)) {
+        return;
+    }
+    if (exact_batch_mode()) {
         const int tot_K = G * 4096;
         if (static_cast<size_t>(tot_K) <= ws.max_K) {
             const int N_tot = G * 1024;
@@ -2475,7 +2574,7 @@ void bf16_linear(
     const __nv_bfloat16* bias
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if ((M <= 16 || exact_batch_mode()) && (K & 7) == 0) {
+    if ((exact_batch_mode() || lt == nullptr) && (K & 7) == 0) {
         const bool use_coop = (N <= 512 && K >= 2048);
         const int grid = (N + 3) / 4;
         for (int off = 0; off < M; off += 16) {

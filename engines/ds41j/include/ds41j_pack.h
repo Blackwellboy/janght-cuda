@@ -84,6 +84,9 @@ struct MxFp8Linear {
     const uint8_t* scales_swz = nullptr;    // [N_pad, K/32_pad] 128x4 swizzled UE8M0 (for cuBLASLt MXFP8 prefill)
     int N = 0;
     int K = 0;
+    // Optional DGX Spark UMA (273 GB/s LPDDR5X) INT4-g32 decode shadow (nullptr / 0 B on RTX PRO!)
+    const uint32_t* w_i4 = nullptr;         // [N, K/8] biased-unsigned 4-bit nibbles
+    const void*     s_i4 = nullptr;         // [N, K/32] FP16 scales
     bool valid() const noexcept { return weight != nullptr && scales_raw != nullptr && N > 0 && K > 0; }
 };
 
@@ -96,6 +99,11 @@ struct AffineLinear {
     int K = 0;
     int bits = 0;                           // 6 or 8
     int group_size = 64;
+    // Optional DGX Spark UMA INT4-g32 DSpark proposal LM head shadow (nullptr on RTX PRO!)
+    const uint32_t* w_i4 = nullptr;         // [N, K/8]
+    const void*     s_i4 = nullptr;         // [N, K/32] FP16
+    const float*    row_err_l2 = nullptr;   // optional [N]
+    const float*    row_w_l2   = nullptr;   // optional [N]
     bool valid() const noexcept { return weight != nullptr && scales != nullptr && biases != nullptr; }
 };
 
@@ -122,9 +130,11 @@ struct ExpertProjWeights {
 };
 
 struct HcWeights {
-    const float* fn    = nullptr;           // [24, 20480] F32
-    const float* scale = nullptr;           // [3] F32
-    const float* base  = nullptr;           // [24] F32
+    const float*  fn       = nullptr;       // [24, 20480] F32
+    const int8_t* fn_i8    = nullptr;       // Optional Spark UMA per-row INT8 [24, 20480] decode shadow
+    const float*  fn_i8_sc = nullptr;       // [24] F32 per-row scales
+    const float*  scale    = nullptr;       // [3] F32
+    const float*  base     = nullptr;       // [24] F32
 };
 
 struct LayerWeights {
@@ -161,8 +171,10 @@ struct LayerWeights {
     const void* engram_k_weight = nullptr;  // BF16 [4, 5120]
 
     // Router & Shared Expert
-    const void*  gate_weight  = nullptr;    // BF16 [384, 5120]
-    const float* gate_bias    = nullptr;    // F32 [384]
+    const void*   gate_weight  = nullptr;   // BF16 [384, 5120]
+    const int8_t* gate_w_i8    = nullptr;   // Optional Spark UMA INT8 [384, 5120] TC shadow
+    const float*  gate_s_i8    = nullptr;   // [384] F32 per-row scales
+    const float*  gate_bias    = nullptr;   // F32 [384]
     const float* gate_bias_vl = nullptr;    // F32 [384]
     MxFp8Linear shared_w1;                  // [2304/TP, 5120]
     MxFp8Linear shared_w3;                  // [2304/TP, 5120]
@@ -182,8 +194,10 @@ struct DsparkLayerWeights {
     const void*  attn_norm = nullptr;
     const void*  ffn_norm = nullptr;
     HcWeights hc_attn, hc_ffn;
-    const void*  gate_weight = nullptr;     // BF16 [128, 5120]
-    const float* gate_bias   = nullptr;     // F32 [128]
+    const void*   gate_weight = nullptr;    // BF16 [128, 5120]
+    const int8_t* gate_w_i8   = nullptr;    // Optional Spark UMA INT8 [128, 5120] TC shadow
+    const float*  gate_s_i8   = nullptr;    // [128] F32 per-row scales
+    const float*  gate_bias   = nullptr;    // F32 [128]
     const float* gate_bias_vl = nullptr;    // F32 [128]
     MxFp8Linear shared_w1, shared_w3, shared_w2;
     ExpertProjWeights exp_gate, exp_up, exp_down;
@@ -244,6 +258,9 @@ struct LoadedRankWeights {
     size_t   h_slab_bytes = 0;
     uint8_t* d_swz_scales = nullptr;        // Pre-swizzled 128x4 Blackwell MXFP8 scales slab
     size_t   d_swz_bytes = 0;
+    uint8_t* d_int4_slab = nullptr;         // Optional Spark UMA INT4/INT8 decode shadow slab (nullptr on RTX PRO)
+    size_t   d_int4_bytes = 0;
+    bool     is_uma = false;                // true on unified-memory GPUs (DGX Spark GB10)
     int      offloaded_moe_layers = 0;
 
     AffineLinear embed;                     // [V/TP, 5120]

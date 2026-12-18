@@ -1,18 +1,43 @@
 # janght-cuda
 
-Unified, frontier-speed CUDA & Blackwell inference runtime for **JANGHT** (`JANGT` Hadamard-Trellis + `JANGH` OddCubicV2 + `MXFP8`) quantized models on **NVIDIA RTX PRO 6000 Blackwell (`sm_120a`)** and **NVIDIA DGX Spark (`GB10`, `sm_121a`)**.
+Unified, frontier-speed CUDA & Blackwell inference runtime for **JANGHT** (`JANGT` Hadamard-Trellis + `JANGH` OddCubicV2 + `MXFP8`) quantized models on **NVIDIA DGX Spark (`GB10`, `sm_121a`)** and **NVIDIA RTX PRO 6000 Blackwell (`sm_120a`)**.
 
 ## Supported Hardware & Models
 
 | Topology | Model | Engine | Transport / Speculative / Context |
 |---|---|---|---|
+| **1× DGX Spark** (`TP=1`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4` | `engines/ds41j` | Single GB10 UMA (`12.0 s` load, `13.1 GiB` free), Certified INT4+FP8/FP16 Hybrid Decode, Adaptive Iterative DSpark + Baker-Renaming SAM + HFD-1214 Lite, Native 1214 VL, **1M Context (`905.8 MiB` paged FP4 KV)**, NVMe `io_uring` Engram |
+| **2× DGX Spark** (`TP=2`, RoCEv2) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Auto-detected & auto-paired dual-rail ConnectX-7 200GbE/400GbE RoCEv2 (`12.3 s` load, `10.5 GiB` free/rank), Adaptive Iterative DSpark + Y-Tree + SAM + HFD-1214 Lite, Native 1214 VL, **1M Context (`905.8 MiB` paged FP4 KV)**, Rank-0 NVMe `io_uring` + RoCE Engram |
+| **4× DGX Spark** (`TP=4`, RoCEv2) | `dealignai/Ergo-UNCENSORED-JANGHT3.0` / `Kimi-K3.1-Pro-CYBER-JANGT` | `engines/ergo`, `engines/kimi` | Adaptive DSpark (`ergospark`) / Adaptive DFlash2 (`k3spark`) |
 | **4× RTX PRO 6000** (`TP=4, DCP=4`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Staged PCIe Gen5 P2P + 1-shot AR+mHC + CE-overlapped prefill, Blackwell TC DSpark + `COPY=32` SAM, Native 1214 VL, **1M Context (`903.0 MiB` cluster / `225.7 MiB/GPU`)**, 0 HostMapped |
 | **2× RTX PRO 6000** (`TP=2, DCP=2`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Staged PCIe Gen5 P2P + cold-first tiered HostMapped (`5/40` MoE layers), 1M Context (`450.4 MiB/GPU`), VL + DSpark |
 | **2× RTX PRO 6000** (`TP=2, DCP=2`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4` | `engines/ds41j` | Staged PCIe Gen5 P2P (**100% VRAM fit**, `45.6 GiB` free/GPU), 1M Context (`451.5 MiB/GPU`), VL + DSpark |
 | **1× RTX PRO 6000** (`TP=1`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4` | `engines/ds41j` | Single GPU + cold-first tiered HostMapped (`2/40` MoE layers), 1M Context (`900.9 MiB`), VL + DSpark |
-| **1× DGX Spark** (`TP=1`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4` | `engines/ds41j` | Adaptive DSpark + SAM, Native 1214 VL, 1M Context (~900 MB KV), SSD `io_uring` Engram |
-| **2× DGX Spark** (`TP=2`, RoCEv2) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Auto-detected dual-rail ConnectX-7 200GbE/400GbE RoCEv2, Adaptive DSpark + SAM, Native 1214 VL, 1M Context |
-| **4× DGX Spark** (`TP=4`, RoCEv2) | `dealignai/Ergo-UNCENSORED-JANGHT3.0` / `Kimi-K3.1-Pro-CYBER-JANGT` | `engines/ergo`, `engines/kimi` | Adaptive DSpark (Ergo) / Adaptive DFlash2 (Kimi) |
+
+## Verified DGX Spark (`GB10`, `sm_121a`) Performance
+
+Measured end-to-end via live `ds41-serve` HTTP streaming (`DS41J_PROFILE=0`, 3-run medians after warmup) on **NVIDIA DGX Spark (`GB10`, 48 SMs, 273 GB/s LPDDR5X UMA, 121 GiB)** with full 1M KV pool (`905.8 MiB` paged FP4 = `906 B/tok`), SSD-resident NVMe `io_uring` Engram (`O_DIRECT` 512 B aligned), and **100% 0-ULP greedy exact parity** (`AR full == AR certified == Speculative == Batch4`). On `2×` Spark, dual-rail ConnectX-7 200GbE RoCEv2 links are auto-paired at startup with `--verbs` omitted.
+
+### Decode, Cold Prefill & Concurrent Batching (`1×` & `2×` DGX Spark)
+
+| Profile | Load / Free RAM | Pure AR (`B=1`) | DSpark+SAM Decode (`Prose / Code Py / Code REST / JSON API / JSON Structured`) | Cold Prefill (`16K / 32K / 64K`) | Concurrent Batching (`×2 / ×3 / ×4` Agg) |
+|---|---|---:|---|---:|---:|
+| **`2x-3.0`** (`2×` Spark, RoCEv2) | `12.34 s` / `10.51 GiB` | **`45.03 tok/s`** | **`61.32 / 102.43 / 108.75 / 100.93 / 155.26`** tok/s *(peak `160.4`)* | **`3,683 / 3,979 / 4,081`** pp/s | **`93.45 / 108.94 / 120.38`** tok/s *(cold wall `90.5 / 106.5 / 117.4`)* |
+| **`1x-1.4`** (`1×` Spark, UMA) | `12.00 s` / `13.10 GiB` | **`32.20 tok/s`** | **`43.30 / 78.56 / 74.64 / 82.46 / 122.69`** tok/s | **`2,487 / 2,667 / 2,747`** pp/s | **`65.37 / 80.03 / 96.24`** tok/s *(cold wall)* |
+
+### Long-Context Scaling to `1,000,000+` Tokens, NIAH & 0-ULP Prefix Caching (`1×` & `2×` DGX Spark)
+
+All odd/unaligned prefix boundaries (`~137`, `~317`, `~1025`, `~4097` tokens), `cache_prompt: false`, `prompt_cache_key` isolation, and 10-turn agentic zero-duplication (`99.3–99.4%` cached across turns 2–10) verified **0-ULP bit-exact** (`cold_md5 == hit_md5`) on both `1×` and `2×` DGX Spark. Full `1,048,576`-token paged FP4 KV pool uses **`905.8 MiB`** (`906 B/tok`).
+
+| Context Length (Tokens) | `2×` Spark Cold Prefill | `2×` Spark Warm Turn-2 TTFT | `1×` Spark Cold Prefill | `1×` Spark Warm Turn-2 TTFT | NIAH Needle |
+|---:|---:|---:|---:|---:|:---:|
+| **`14,800`** (~16K) | **`3,682.8 pp/s`** (`4.02 s`) | **`179.3 ms`** (`22.4×`) | **`2,487.3 pp/s`** (`5.95 s`) | **`213.3 ms`** (`27.9×`) | **PASS** |
+| **`29,546`** (~32K) | **`3,979.1 pp/s`** (`7.43 s`) | **`185.0 ms`** (`40.1×`) | **`2,666.6 pp/s`** (`11.08 s`) | **`219.6 ms`** (`50.5×`) | **PASS** |
+| **`59,037`** (~64K) | **`4,081.1 pp/s`** (`14.47 s`) | **`205.3 ms`** (`70.5×`) | **`2,747.2 pp/s`** (`21.49 s`) | **`229.4 ms`** (`93.7×`) | **PASS** |
+| **`235,984`** (~256K) | **`3,797.4 pp/s`** (`62.14 s`) | **`270.1 ms`** (`230.1×`) | **`2,591.9 pp/s`** (`91.05 s`) | **`298.3 ms`** (`305.3×`) | **PASS** |
+| **`471,914`** (~512K) | **`3,371.5 pp/s`** (`139.97 s`) | **`384.3 ms`** (`364.2×`) | **`2,375.0 pp/s`** (`198.70 s`) | **`335.7 ms`** (`591.8×`) | **PASS** |
+| **`900,057`** (~900K) | **`2,790.5 pp/s`** (`322.54 s`) | **`561.1 ms`** (`574.8×`) | **`2,058.4 pp/s`** (`437.26 s`) | **`523.8 ms`** (`834.7×`) | **PASS** |
+| **`1,026,057`** (>1M) | **`2,662.5 pp/s`** (`385.38 s`) | **`602.5 ms`** (`639.7×`) | — | — | **PASS** |
 
 ## Verified RTX PRO 6000 Blackwell (`sm_120a`) Performance (Waves 1–5 + Unified API)
 
@@ -35,27 +60,48 @@ Measured on **RTX PRO 6000 Blackwell Max-Q Workstation Edition (`250 W` TDP cap,
 | **Cold Prefill `~4K / ~8K / ~16K / ~32K` (HTTP+BPE+SSE)** | **`13,275 / 17,934 / 21,719 / 24,109 tok/s`** (`321.7 / 475.4 / 784.5 / 1,412.9 ms`) |
 | **Warm Prefix Hit `~32K` (Turn 2, auto shared-prefix breakpoint)** | **`34,050 / 34,063` cached (`99.96%`), `TTFT = 23.1 ms` (`61.2×` faster!)** |
 
-## Quickstart (`1× / 2× / 4×` RTX PRO 6000 — Standardized CLI)
+## Quickstart
 
-The top-level `./janght-rtxpro` CLI matches DGX Spark's `./ergospark` / `./k3spark` operator workflow (`discover`, `install`, `pack`, `start`, `restart`, `stop`, `status`, `logs`, `bench`):
+### `1× / 2× / 4×` DGX Spark (`GB10 sm_121a`)
+
+Prebuilt `aarch64` DGX Spark binaries are included in `bin/dgx-spark/` (or rebuild from source via `./janght-spark install`). ConnectX-7 200GbE/400GbE RoCEv2 peer rails are auto-detected and auto-paired at startup:
+
+```bash
+# 1. Probe GB10 GPU, UMA RAM, ConnectX-7 RoCEv2 peer pairing, packs & bundled engines
+./janght-spark discover
+
+# 2. (Optional) Build from source for sm_121a (or pass --cuda-arch "120a;121a" for dual-arch)
+./janght-spark install
+
+# 3. Pack HuggingFace weights once (--tp 1 for JANGHT1.4 on 1x Spark, --tp 2 for JANGHT3.0 on 2x Spark)
+./janght-spark pack --model /path/to/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0 --out ~/models/janght-packs/1214-janght30-tp2 --tp 2
+
+# 4. Start unified server (auto-selects 2x-3.0 when a CX7 peer is paired, or 1x-1.4 standalone;
+#    also supports --profile 4x-ergo and --profile 4x-kimi)
+./janght-spark start --profile auto --port 8080 --engram-dir ~/models/engram
+./janght-spark status
+./janght-spark logs 50
+./janght-spark restart
+./janght-spark stop
+```
+
+### `1× / 2× / 4×` RTX PRO 6000 Blackwell (`sm_120a`)
 
 ```bash
 # 1. Probe RTX PRO 6000 GPUs, PCIe P2P topology, packs & 1214 Engram (auto-recommends profile)
 ./janght-rtxpro discover
 
 # 2. Build CUDA sm_120a runtime (libds41j.so, ds41j_pack, ds41j_bench) + Rust ds41-serve
-#    (Pass --cuda-arch 121a for DGX Spark)
 ./janght-rtxpro install
 
 # 3. Pack HuggingFace weights (one-time setup; --profile or explicit --model/--out/--tp)
 ./janght-rtxpro pack --profile 4x-3.0
 
 # 4. Start OpenAI (/v1/chat/completions, /v1/responses) + Anthropic (/v1/messages, /anthropic/v1/messages) + Native 1214 VL server
-#    Supports --profile auto|4x-3.0|2x-3.0|2x-1.4|1x-1.4, --port, --api-key, --model-name, --vision
 ./janght-rtxpro start --profile auto --port 8080 --vision --api-key my-secret-key
 ./janght-rtxpro status
 ./janght-rtxpro logs 50
-./janght-rtxpro restart   # replays saved start flags cleanly
+./janght-rtxpro restart
 ./janght-rtxpro stop
 
 # 5. Run full 0-ULP parity, DSpark+SAM, Sampling, Prefix Cache, Long-Context, Batching & VL suite
@@ -64,34 +110,38 @@ The top-level `./janght-rtxpro` CLI matches DGX Spark's `./ergospark` / `./k3spa
 
 ## Architecture Highlights (`engines/ds41j`)
 
-- **Wave 5A Cold Prefill Turbo (`2.0×–2.7×` speedup -> `24.9K pp/s` on `4×`, `15.5K` on `2×-1.4`, `10.8K` on `2×-3.0`, `6.5K` on `1×`)**:
-  - 2-half Copy-Engine overlapped Encoder (`Layers 0..19`, un-split `BM=128` Routed MoE), exact 0-ULP Causal Decoder Pyramid (`Layers 20..39`), `8K` chunks with fused FP8-QDQ `128×4` swizzled FlashAttention epilogue (`BN=32`), FP8 `mma.m16n8k32` `k_jangt_pf_e4m3_tc` (`271 TF/s`), and chained cross-chunk `io_uring` Engram prefetching (`8 GiB` FP8 LRU cache).
-- **Wave 5B Single-Stream Decode (`165.5 AR`, `587.6 DSpark`, `460.4 @ 32K`, `358.0 @ 1M`, `1,194 SAM`)**:
-  - 1-round simultaneous PCIe P2P (`<= 80 KiB`), 1-warp zero-barrier `4×`-MLP `QMMA.SF` dual `wq_a+wkv` (`2,524 GB/s`), Blackwell FP16 TC JANGT/JANGH MoE (`mma.m16n8k16`), coalesced Affine8 LM head (`1,703 GB/s`), L2-pinned Split-KV Sparse FlashAttention (`ldmatrix` + `ldmatrix.trans` + FP4x2), and Dinkelbach Online-EMA Adaptive-K + zero-sync L2 Markov-256 + `COPY=32` SAM.
-- **Wave 5C Continuous Batching `B=1..32` & Batched Spec Decode (`1,319.6 tok/s` @ `B=32` on `4×`, `936.3 tok/s` on `2×-1.4`, 0-ULP `64/64`)**:
-  - Multi-tile `k_p2p_ar_mhc_fused` (`M <= 96`, 0 spills), batched `csa2_run_indexer_batch` with single coalesced P2P AllGather, batched adaptive DSpark verify (`B=1..8`), and 100% 0-ULP batch invariance (`B=2/4/8/16/32 slot-0 == B=1`).
-- **Wave 5D Production Branching Prefix Cache (`ParkedPrefixPool`, `0-ULP`)**:
-  - Zero-duplication `DCP=TP` `900.9–903.0 MiB` 1M KV pool (`225.7 MiB/GPU` on `4×`), in-place `adopt_slot` + in-flight `SlotState::Decode` COW sharing, decoupled 128-entry `ParkedPrefixPool` retention beyond `max_slots`, explicit `cache_breakpoint` + O(N) zero-double-BPE automatic shared-prefix breakpoints (`23.1 ms` 32K warm TTFT, `61.2×`), `bypass_cache` (`cache_prompt: false`), optional Host RAM L2 spill/restore (`DS41J_RAM_PREFIX_GIB`), and VL image content-hash isolation.
+- **DGX Spark GB10 UMA Frontier Stack (`sm_121a`, strictly guarded by `is_uma` / `sms <= 64`)**:
+  - **Auto-Paired Dual-Rail ConnectX-7 RoCEv2**: Automatic `/24` subnet HCA pairing (`DirectComm` + `scripts/discover_sparks.sh`), GPU-driven ring AllReduce (`<= 16 KiB` single-rail low-latency / `>= 16 KiB` dual-rail striped), startup full-embed replication (0 embed AllReduce), TP=2 row-sharded `engram_wkv`, and 11-segment CUDA-Graph capture over RoCEv2.
+  - **Bandwidth-Optimal UMA Decode**: INT4-g32 dense decode shadow (`ds41j_spark_i4.cu`), Certified INT4 LM Head with exact Cauchy-Schwarz fallback (`100%` 0-ULP greedy parity), register-shaved 128-reg 0-spill 4-CTA/SM grouped Blackwell JANGT/JANGH MoE (`k_jangh_down_grouped`, `M <= 48`), and `8.5 GB/s` single-slab UMA weight load (`12.0–12.3 s`).
+  - **Frontier Adaptive Speculative Decoding**: Iterative multi-block DSpark with Platt-calibrated `mtp_2_confidence_head` renewal planner (`B=1` + `B=2..8` knapsack), Zero-Duplicate Y-Tree fork inside CUDA Graphs, Baker-renaming & diff-verified Skeleton SAM with in-kernel contradiction-gated 2/3/4-gram soft prior, and exact quantized Cauchy-Schwarz HFD-1214 Lite — zero hard draft-depth caps.
+- **Cold Prefill Turbo (`4.08K pp/s` on `2×` Spark, `2.75K` on `1×` Spark; `24.9K` on `4×` RTX PRO, `15.5K` on `2×-1.4`, `10.8K` on `2×-3.0`, `6.5K` on `1×`)**:
+  - Exact 0-ULP Causal Decoder Pyramid (`Layers 20..39`), fused FP8-QDQ `128×4` swizzled FlashAttention epilogue, FP8 `mma.m16n8k32` `k_jangt_pf_e4m3_tc` (`BM=64/128`), 2-half Copy-Engine overlapped Encoder on PCIe P2P, and chained cross-chunk NVMe `io_uring` Engram prefetching (`O_DIRECT` 512 B aligned, flat FP8 LRU cache).
+- **Production Branching Prefix Cache (`ParkedPrefixPool`, `0-ULP` across ALL `M >= 2`)**:
+  - Canonical `REDUCTION_SCHEME_NONE` prefill path across all `M` (`!exact_batch_mode()`) guarantees 0-ULP bit-exact parity even on short (`M <= 16`) follow-up suffixes at arbitrary odd/unaligned boundaries.
+  - Zero-duplication `900.9–905.8 MiB` 1M paged FP4 KV pool (`906 B/tok`), in-place `adopt_slot` + in-flight `SlotState::Decode` COW sharing, decoupled 128-entry `ParkedPrefixPool`, explicit `cache_breakpoint` + O(N) zero-double-BPE automatic shared-prefix breakpoints (`602.5 ms` warm TTFT @ `1,026,057` tokens on `2×` Spark = `639.7×` faster; `23.1 ms` @ `32K` on `4×` RTX PRO = `61.2×` faster), `bypass_cache` (`cache_prompt: false`), optional Host RAM L2 spill/restore (`DS41J_RAM_PREFIX_GIB`), and VL image content-hash isolation.
 - **Unified OpenAI / Anthropic / Codex API & Exact Distributed GPU Sampling (`ds41-serve` + `ds41j_affine_head.cu`)**:
-  - Endpoints: `POST /v1/chat/completions`, `POST /v1/responses` (Codex / Agents SDK, full streaming + non-streaming + tools + reasoning), `POST /v1/messages` & `/anthropic/v1/messages` (+ `/count_tokens`), `GET /v1/models` & `/v1/models/{id}`, `GET /health`, `OPTIONS` CORS preflight, and `--api-key` constant-time auth.
+  - Endpoints: `POST /v1/chat/completions`, `POST /v1/responses` (Codex / Agents SDK, streaming + non-streaming + tools + reasoning), `POST /v1/messages` & `/anthropic/v1/messages` (+ `/count_tokens`), `POST /v1/completions`, `GET /v1/models` & `/v1/models/{id}`, `GET /health`, `OPTIONS` CORS preflight, and `--api-key` constant-time auth.
   - Exact distributed GPU `top_k -> top_p -> min_p` (4-pass 256-bin IEEE-754 float radix across `TP=1/2/4`, 0 spills, rank-invariant tie-break) + exact HF `repetition_penalty` + OpenAI `presence_penalty` / `frequency_penalty` with **zero decode slowdown**.
-  - Full `thinking: {type: disabled|enabled|adaptive}`, `reasoning.effort` / `output_config.effort` / `chat_template_kwargs.reasoning_effort`, dynamic `max_model_len - prompt_len` token cap, `prompt_cache_key`, `cache_prompt: false`, Anthropic `cache_control` + `cache_creation/read_input_tokens`, and trailing assistant prefill (`prefix: true`).
+  - Full `thinking: {type: disabled|enabled|adaptive}`, `reasoning.effort` / `output_config.effort` / `chat_template_kwargs.reasoning_effort`, dynamic `max_model_len - prompt_len` token cap, `prompt_cache_key`, `cache_prompt: false`, Anthropic `cache_control` + `cache_creation/read_input_tokens`, DSML tool-call parsing, and trailing assistant prefill (`prefix: true`).
 
 ## Directory Layout
 
 ```text
 janght-cuda/
+├── janght-spark             # Top-level unified 1x/2x/4x DGX Spark (GB10 sm_121a) CLI
 ├── janght-rtxpro            # Top-level unified 1x/2x/4x RTX PRO 6000 Blackwell CLI
+├── bin/
+│   └── dgx-spark/           # Prebuilt aarch64 sm_121a binaries (libds41j.so, ds41-serve, ds41j_worker, ds41j_pack)
 ├── docs/
 │   └── RTX_PRO_HANDOFF.md   # Architecture notes for RTX PRO Blackwell sm_120a port
 ├── engines/
-│   ├── ds41j/               # Unified DeepSeek-V4.1-Flash-1214 JANGHT CUDA/C++/Rust engine (RTX PRO + Spark)
+│   ├── ds41j/               # Unified DeepSeek-V4.1-Flash-1214 JANGHT CUDA/C++/Rust engine (Spark + RTX PRO)
 │   │   ├── front/           # Rust ds41-serve (OpenAI /v1/chat/completions + /v1/responses, Anthropic, VL, auth)
-│   │   └── scripts/janght-rtxpro
+│   │   └── scripts/         # janght-spark & janght-rtxpro launchers
 │   ├── ergo/                # Ergo-UNCENSORED-JANGHT3.0 4x DGX Spark runtime (DSpark)
 │   └── kimi/                # Kimi-K3.1-Pro-CYBER-JANGT 4x DGX Spark runtime (DFlash2)
-├── bin/                     # Prebuilt platform binaries (populated on release build)
-└── scripts/                 # Cluster discovery & unified launcher scripts
+└── scripts/
+    └── discover_sparks.sh   # ConnectX-7 200GbE/400GbE RoCEv2 peer & HCA auto-pairing probe
 ```
 
 ## License

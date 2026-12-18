@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# ============================================================================
+# janght-spark — Unified All-in-One 1x / 2x / 4x DGX Spark (GB10 sm_121a) CLI
+#
+# Supports:
+#   - 1x DGX Spark: DeepSeek-V4.1-Flash-1214 JANGHT1.4 (1M ctx, ~906 MiB KV)
+#   - 2x DGX Spark: DeepSeek-V4.1-Flash-1214 JANGHT3.0 over auto-detected
+#                   ConnectX-7 200GbE/400GbE RoCEv2 (1M ctx, ~906 MiB KV)
+#   - 4x DGX Spark: Ergo (DSpark) & Kimi (DFlash2) via bundled engines/
+#
+# Subcommands:
+#   discover | doctor   Probe GB10 GPU, UMA RAM, ConnectX-7 RoCEv2 peer & packs
+#   install  | build    Build CUDA sm_121a runtime + Rust ds41-serve frontend
+#   pack                Pack HF JANGHT1.4 (tp=1) or JANGHT3.0 (tp=2) weights
+#   start    | up       Start 1x/2x DeepSeek (or 4x Ergo/Kimi) and wait /health
+#   restart  | reload   Cleanly stop and restart with previous or new flags
+#   stop     | down     Gracefully stop local ds41-serve & remote ds41j_worker
+#   status   | ps       Live GPU/UMA RAM telemetry + PID + /health + /metrics
+#   logs     | log      Tail recent server logs (N lines or -f)
+# ============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DS41J_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${DS41J_DIR}/../.." && pwd)"
+
+BUILD_DIR="${DS41J_BUILD_DIR:-${DS41J_DIR}/build-spark}"
+PREBUILT_DIR="${REPO_ROOT}/bin/dgx-spark"
+MODELS_ROOT="${DS41J_MODELS_ROOT:-${HOME}/models}"
+PACKS_ROOT="${DS41J_PACKS_ROOT:-${MODELS_ROOT}/janght-packs}"
+ENGRAM_DIR_DEFAULT="${DS41J_ENGRAM_DIR:-${MODELS_ROOT}/engram}"
+STATE_DIR="${DS41J_STATE_DIR:-${HOME}/.cache/janght-spark}"
+mkdir -p "${STATE_DIR}"
+
+PID_FILE="${STATE_DIR}/ds41-serve.pid"
+LOG_FILE="${STATE_DIR}/ds41-serve.log"
+PEER_FILE="${STATE_DIR}/.last_peer"
+PORT_FILE="${STATE_DIR}/.last_port"
+ARGS_FILE="${STATE_DIR}/.last_start_args"
+
+usage() {
+    cat <<'EOF'
+janght-spark — Unified 1x / 2x / 4x DGX Spark (GB10 sm_121a) Runtime CLI
+
+Usage:
+  ./janght-spark discover [--peer <ssh_host>]
+      Probe GB10 GPU, UMA RAM, ConnectX-7 200GbE/400GbE RoCEv2 peers, and local packs.
+
+  ./janght-spark install [--cuda-arch 121a] [--build-dir DIR] [--no-rust]
+      Build CUDA sm_121a runtime (libds41j.so, ds41j_worker, ds41j_pack) and ds41-serve.
+
+  ./janght-spark pack --model <hf_dir> --out <pack_dir> --tp <1|2>
+      Pack HuggingFace DeepSeek-V4.1-Flash-1214 JANGHT1.4 (--tp 1) or JANGHT3.0 (--tp 2).
+
+  ./janght-spark start [--profile auto|1x-1.4|2x-3.0|4x-ergo|4x-kimi]
+                       [--peer <ssh_host>] [--pack <rank0.ds41j>] [--peer-pack <rank1.ds41j>]
+                       [--tokenizer <tokenizer.json>] [--engram-dir <dir>]
+                       [--verbs <local_hcas>] [--peer-verbs <peer_hcas>] [--peers <ip0:p,ip1:p>]
+                       [--port 8080] [--listen 0.0.0.0] [--model-name <id>] [--api-key <key>]
+                       [--kv-tokens 1048576] [--vision] [--no-dspark] [--no-wait] [--foreground]
+      Start unified inference server (OpenAI /v1/chat/completions, /v1/responses,
+      Anthropic /v1/messages & /anthropic/v1/messages, Native 1214 VL).
+
+  ./janght-spark restart [same flags as start; omit to reuse last flags]
+  ./janght-spark stop
+  ./janght-spark status [--port PORT]
+  ./janght-spark logs [N|-f]
+
+Aliases:
+  discover|doctor  install|build  start|up  restart|reload  stop|down  status|ps  logs|log
+EOF
+}
+
+resolve_bin_dir() {
+    if [[ -f "${BUILD_DIR}/libds41j.so" && -x "${BUILD_DIR}/ds41-serve" ]]; then
+        echo "${BUILD_DIR}"
+    elif [[ -f "${BUILD_DIR}/libds41j.so" && -x "${DS41J_DIR}/front/target/release/ds41-serve" ]]; then
+        echo "${BUILD_DIR}"
+    elif [[ -f "${PREBUILT_DIR}/libds41j.so" && -x "${PREBUILT_DIR}/ds41-serve" ]]; then
+        echo "${PREBUILT_DIR}"
+    else
+        echo "${BUILD_DIR}"
+    fi
+}
+
+resolve_serve_bin() {
+    local bdir="$1"
+    if [[ -x "${bdir}/ds41-serve" ]]; then
+        echo "${bdir}/ds41-serve"
+    elif [[ -x "${DS41J_DIR}/front/target/release/ds41-serve" ]]; then
+        echo "${DS41J_DIR}/front/target/release/ds41-serve"
+    elif [[ -x "${PREBUILT_DIR}/ds41-serve" ]]; then
+        echo "${PREBUILT_DIR}/ds41-serve"
+    else
+        echo ""
+    fi
+}
+
+cmd_discover() {
+    bash "${REPO_ROOT}/scripts/discover_sparks.sh" "$@"
+    echo "--- Staged Packs & Engines ---"
+    for p in 1214-janght14-tp1 janght14-tp1 1214-janght30-tp2 janght30-tp2; do
+        if [[ -f "${PACKS_ROOT}/${p}/rank0.ds41j" ]]; then
+            echo "  [OK]   ${PACKS_ROOT}/${p}/rank0.ds41j"
+        fi
+    done
+    local bdir
+    bdir="$(resolve_bin_dir)"
+    [[ -f "${bdir}/libds41j.so" ]] && echo "  [OK]   libds41j.so (${bdir})" || echo "  [MISS] libds41j.so (run: ./janght-spark install)"
+    [[ -x "${REPO_ROOT}/engines/ergo/ergospark" ]] && echo "  [OK]   4x-ergo (${REPO_ROOT}/engines/ergo/ergospark)" || true
+    [[ -x "${REPO_ROOT}/engines/kimi/k3spark" ]]   && echo "  [OK]   4x-kimi (${REPO_ROOT}/engines/kimi/k3spark)" || true
+}
+
+cmd_build() {
+    local cuda_arch="121a"
+    local build_rust=1
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cuda-arch) cuda_arch="$2"; shift 2 ;;
+            --build-dir) BUILD_DIR="$2"; shift 2 ;;
+            --no-rust)   build_rust=0; shift ;;
+            -h|--help)   usage; exit 0 ;;
+            *) echo "Unknown build option: $1" >&2; exit 2 ;;
+        esac
+    done
+    [[ -x /usr/local/cuda/bin/nvcc ]] && export PATH="/usr/local/cuda/bin:${PATH}"
+    echo "[janght-spark] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR}..."
+    cmake -S "${DS41J_DIR}" -B "${BUILD_DIR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" \
+        -DCMAKE_CUDA_ARCHITECTURES="${cuda_arch}" \
+        -DDS41J_CUDA_ARCH="${cuda_arch}"
+    cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 16)" --target ds41j ds41j_worker ds41j_pack ds41j_bench
+
+    if [[ "${build_rust}" -eq 1 && -f "${DS41J_DIR}/front/Cargo.toml" ]]; then
+        [[ -x "${HOME}/.cargo/bin/cargo" ]] && export PATH="${HOME}/.cargo/bin:${PATH}"
+        if command -v cargo >/dev/null 2>&1; then
+            echo "[janght-spark] Building Rust ds41-serve frontend..."
+            (cd "${DS41J_DIR}/front" && cargo build --release)
+            cp -f "${DS41J_DIR}/front/target/release/ds41-serve" "${BUILD_DIR}/ds41-serve"
+        else
+            echo "[janght-spark] Warning: cargo not found; skipping Rust ds41-serve build."
+        fi
+    fi
+    echo "[janght-spark] Build complete: ${BUILD_DIR}"
+}
+
+cmd_pack() {
+    local model="" out="" tp="1"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model) model="$2"; shift 2 ;;
+            --out)   out="$2"; shift 2 ;;
+            --tp)    tp="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown pack option: $1" >&2; exit 2 ;;
+        esac
+    done
+    if [[ -z "$model" || -z "$out" ]]; then
+        echo "Usage: ./janght-spark pack --model <hf_dir> --out <pack_dir> --tp <1|2>" >&2
+        exit 2
+    fi
+    local bdir
+    bdir="$(resolve_bin_dir)"
+    local packer="${bdir}/ds41j_pack"
+    if [[ ! -x "$packer" ]]; then
+        echo "ERROR: ds41j_pack not found at ${packer}; run './janght-spark install' first." >&2
+        exit 1
+    fi
+    mkdir -p "$out"
+    LD_LIBRARY_PATH="${bdir}:${LD_LIBRARY_PATH:-}" "$packer" --model "$model" --out "$out" --tp "$tp"
+}
+
+cmd_stop() {
+    if [[ -f "${PID_FILE}" ]]; then
+        local pid
+        pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            echo "[janght-spark] Stopping local ds41-serve (PID ${pid})..."
+            kill -TERM "$pid" 2>/dev/null || true
+            for _ in $(seq 1 15); do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.5
+            done
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    pkill -9 -x ds41-serve 2>/dev/null || true
+    pkill -9 -x ds41j_worker 2>/dev/null || true
+    if [[ -f "${PEER_FILE}" ]]; then
+        local peer
+        peer="$(cat "${PEER_FILE}" 2>/dev/null || true)"
+        if [[ -n "$peer" ]]; then
+            echo "[janght-spark] Stopping remote ds41j_worker on ${peer}..."
+            ssh -o BatchMode=yes -o ConnectTimeout=3 "$peer" "pkill -9 -x ds41j_worker 2>/dev/null || true" || true
+        fi
+        rm -f "${PEER_FILE}"
+    fi
+    echo "[janght-spark] Stopped."
+}
+
+cmd_start() {
+    local orig_args=("$@")
+    local profile="auto" peer="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
+    local local_verbs="" peer_verbs="" peers_arg=""
+    local port="8080" listen="0.0.0.0" model_name="" api_key="" kv_tokens="1048576"
+    local vision=0 no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --profile)    profile="$2"; shift 2 ;;
+            --peer)       peer="$2"; shift 2 ;;
+            --pack)       pack="$2"; shift 2 ;;
+            --peer-pack)  peer_pack="$2"; shift 2 ;;
+            --tokenizer)  tokenizer="$2"; shift 2 ;;
+            --engram-dir) engram_dir="$2"; shift 2 ;;
+            --verbs)      local_verbs="$2"; shift 2 ;;
+            --peer-verbs) peer_verbs="$2"; shift 2 ;;
+            --peers)      peers_arg="$2"; shift 2 ;;
+            --tcp-port)   tcp_port="$2"; shift 2 ;;
+            --port)       port="$2"; shift 2 ;;
+            --listen)     listen="$2"; shift 2 ;;
+            --model-name) model_name="$2"; shift 2 ;;
+            --api-key)    api_key="$2"; shift 2 ;;
+            --kv-tokens)  kv_tokens="$2"; shift 2 ;;
+            --vision)     vision=1; shift ;;
+            --no-dspark)  no_dspark=1; shift ;;
+            --no-wait)    no_wait=1; shift ;;
+            --foreground) fg=1; shift ;;
+            -h|--help)    usage; exit 0 ;;
+            *) echo "Unknown start option: $1" >&2; exit 2 ;;
+        esac
+    done
+
+    # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines
+    if [[ "$profile" == "4x-ergo" ]]; then
+        exec "${REPO_ROOT}/engines/ergo/ergospark" up
+    elif [[ "$profile" == "4x-kimi" ]]; then
+        exec "${REPO_ROOT}/engines/kimi/k3spark" up
+    fi
+
+    # Auto-detect peer & RoCEv2 link topology if profile=auto or 2x-3.0
+    local SPARK_PEER_HOST="" SPARK_LOCAL_VERBS="" SPARK_PEER_VERBS="" SPARK_PEERS_ARG="" SPARK_MATCHED_RAILS="0"
+    if [[ "$profile" == "auto" || "$profile" == "2x-3.0" ]]; then
+        if [[ -n "$peer" ]]; then
+            eval "$(bash "${REPO_ROOT}/scripts/discover_sparks.sh" --peer "$peer" --port "$tcp_port" --eval)"
+        else
+            eval "$(bash "${REPO_ROOT}/scripts/discover_sparks.sh" --port "$tcp_port" --eval)"
+        fi
+        if [[ "$profile" == "auto" ]]; then
+            if [[ "${SPARK_MATCHED_RAILS:-0}" -ge 1 && -n "${SPARK_PEER_HOST}" ]]; then
+                profile="2x-3.0"
+            else
+                profile="1x-1.4"
+            fi
+            echo "[janght-spark] Auto-selected profile: ${profile}"
+        fi
+    fi
+
+    local world_size=1
+    if [[ "$profile" == "2x-3.0" ]]; then
+        world_size=2
+        [[ -z "$peer" ]] && peer="${SPARK_PEER_HOST}"
+        [[ -z "$local_verbs" ]] && local_verbs="${SPARK_LOCAL_VERBS}"
+        [[ -z "$peer_verbs" ]]  && peer_verbs="${SPARK_PEER_VERBS}"
+        [[ -z "$peers_arg" ]]   && peers_arg="${SPARK_PEERS_ARG}"
+        if [[ -z "$peer" || -z "$peers_arg" ]]; then
+            echo "ERROR: 2x-3.0 requires a reachable ConnectX-7 peer Spark (--peer <ssh_host>)." >&2
+            exit 1
+        fi
+    fi
+
+    local bdir serve_bin
+    bdir="$(resolve_bin_dir)"
+    serve_bin="$(resolve_serve_bin "$bdir")"
+    if [[ ! -f "${bdir}/libds41j.so" || -z "$serve_bin" ]]; then
+        echo "ERROR: Runtime binaries not found in ${bdir} or ${PREBUILT_DIR}; run './janght-spark install'." >&2
+        exit 1
+    fi
+
+    if [[ -z "$pack" ]]; then
+        if [[ "$world_size" -eq 2 ]]; then
+            for cand in "${PACKS_ROOT}/janght30-tp2/rank0.ds41j" "${PACKS_ROOT}/1214-janght30-tp2/rank0.ds41j"; do
+                [[ -f "$cand" ]] && pack="$cand" && break
+            done
+        else
+            for cand in "${PACKS_ROOT}/janght14-tp1/rank0.ds41j" "${PACKS_ROOT}/1214-janght14-tp1/rank0.ds41j"; do
+                [[ -f "$cand" ]] && pack="$cand" && break
+            done
+        fi
+    fi
+    if [[ -z "$pack" || ! -f "$pack" ]]; then
+        echo "ERROR: Pack file not found (pass --pack /path/to/rank0.ds41j)." >&2
+        exit 1
+    fi
+    if [[ -z "$peer_pack" && "$world_size" -eq 2 ]]; then
+        peer_pack="${pack/rank0.ds41j/rank1.ds41j}"
+    fi
+    if [[ -z "$tokenizer" ]]; then
+        local pdir
+        pdir="$(dirname "$pack")"
+        for cand in "${pdir}/tokenizer.json" "${MODELS_ROOT}/tokenizer.json" "${ENGRAM_DIR_DEFAULT}/../tokenizer.json"; do
+            [[ -f "$cand" ]] && tokenizer="$cand" && break
+        done
+    fi
+    if [[ -z "$model_name" ]]; then
+        model_name="$([[ "$world_size" -eq 2 ]] && echo "DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0" || echo "DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4")"
+    fi
+
+    cmd_stop >/dev/null 2>&1 || true
+    printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}"
+    echo "${port}" > "${PORT_FILE}"
+
+    local env_prefix=("LD_LIBRARY_PATH=${bdir}:${LD_LIBRARY_PATH:-}" "DS41J_PROFILE=0" "DS41J_KV_POOL_TOKENS=${kv_tokens}")
+    [[ -d "$engram_dir" ]] && env_prefix+=("DS41J_ENGRAM_DIR=${engram_dir}")
+    [[ "$no_dspark" -eq 1 ]] && env_prefix+=("DS41J_DISABLE_SPEC=1")
+
+    if [[ "$world_size" -eq 2 ]]; then
+        echo "${peer}" > "${PEER_FILE}"
+        local worker_bin="${bdir}/ds41j_worker"
+        echo "[janght-spark] Launching Rank 1 worker on ${peer} (verbs=${peer_verbs}, peers=${peers_arg})..."
+        local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41J_KV_POOL_TOKENS=${kv_tokens}"
+        [[ -d "$engram_dir" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=${engram_dir}"
+        [[ "$no_dspark" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
+        local verbs_flag=""
+        [[ -n "$peer_verbs" ]] && verbs_flag="--verbs ${peer_verbs}"
+        ssh -o BatchMode=yes "$peer" "nohup env ${w_env} ${worker_bin} --pack ${peer_pack} --rank 1 --world-size 2 --peers ${peers_arg} ${verbs_flag} >/tmp/ds41j_worker_r1.log 2>&1 < /dev/null &"
+    fi
+
+    local serve_args=(
+        --lib "${bdir}/libds41j.so"
+        --pack "${pack}"
+        --rank 0 --world-size "${world_size}"
+        --bind "${listen}:${port}"
+        --model-name "${model_name}"
+    )
+    [[ "${listen}" != "127.0.0.1" && "${listen}" != "localhost" ]] && serve_args+=(--allow-remote-bind)
+    [[ -n "$tokenizer" ]] && serve_args+=(--tokenizer "${tokenizer}")
+    [[ "$world_size" -eq 2 ]] && serve_args+=(--peers "${peers_arg}")
+    [[ "$world_size" -eq 2 && -n "$local_verbs" ]] && serve_args+=(--verbs "${local_verbs}")
+    [[ -n "$api_key" ]] && serve_args+=(--api-key "${api_key}")
+    [[ "$vision" -eq 1 ]] && serve_args+=(--vision)
+
+    echo "[janght-spark] Starting ${profile} on ${listen}:${port} (KV=${kv_tokens} tok)..."
+    if [[ "$fg" -eq 1 ]]; then
+        exec env "${env_prefix[@]}" "${serve_bin}" "${serve_args[@]}"
+    fi
+    nohup env "${env_prefix[@]}" "${serve_bin}" "${serve_args[@]}" >"${LOG_FILE}" 2>&1 < /dev/null &
+    local pid=$!
+    echo "${pid}" > "${PID_FILE}"
+
+    if [[ "$no_wait" -eq 0 ]]; then
+        for i in $(seq 1 120); do
+            if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+                echo "[janght-spark] READY in ${i}s (PID ${pid}) -> http://${listen}:${port}"
+                grep -E "RoCEv2|Engine READY|Engram mode|KvPool" "${LOG_FILE}" || true
+                return 0
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+                echo "ERROR: ds41-serve exited prematurely. Last log lines:" >&2
+                tail -n 30 "${LOG_FILE}" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        echo "ERROR: Timed out waiting for /health on port ${port}." >&2
+        exit 1
+    fi
+}
+
+cmd_status() {
+    local port
+    port="$(cat "${PORT_FILE}" 2>/dev/null || echo "8080")"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --port) port="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
+        echo "Status : RUNNING (PID $(cat "${PID_FILE}"))"
+        curl -sf "http://127.0.0.1:${port}/health" && echo "" || echo "Health : unreachable on :${port}"
+    else
+        echo "Status : STOPPED"
+    fi
+    free -h | head -2
+    command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,power.draw,temperature.gpu,utilization.gpu --format=csv
+}
+
+cmd_logs() {
+    if [[ "${1:-}" == "-f" ]]; then
+        tail -f "${LOG_FILE}"
+    else
+        tail -n "${1:-60}" "${LOG_FILE}" 2>/dev/null || echo "No log file at ${LOG_FILE}"
+    fi
+}
+
+cmd_restart() {
+    cmd_stop
+    if [[ $# -gt 0 ]]; then
+        cmd_start "$@"
+    elif [[ -f "${ARGS_FILE}" ]]; then
+        eval "cmd_start $(cat "${ARGS_FILE}")"
+    else
+        cmd_start
+    fi
+}
+
+CMD="${1:-help}"
+shift || true
+case "${CMD}" in
+    discover|doctor) cmd_discover "$@" ;;
+    install|build)   cmd_build "$@" ;;
+    pack)            cmd_pack "$@" ;;
+    start|up)        cmd_start "$@" ;;
+    restart|reload)  cmd_restart "$@" ;;
+    stop|down)       cmd_stop "$@" ;;
+    status|ps)       cmd_status "$@" ;;
+    logs|log)        cmd_logs "$@" ;;
+    -h|--help|help)  usage ;;
+    *) echo "Unknown command '${CMD}'"; usage; exit 2 ;;
+esac

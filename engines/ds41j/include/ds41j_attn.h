@@ -50,12 +50,18 @@ struct ScoreIdx {
     int32_t idx;
 };
 
-// Fixed-address device metadata for CUDA-Graph-safe decode/verify & multi-slot batching (M <= 16)
+// Fixed-address device metadata for CUDA-Graph-safe decode/verify & multi-slot batching (M <= kMaxVerifyRows)
+inline constexpr int kMaxYTreeForks = 3;
+
 struct BatchRowMeta {
     int32_t slot_id[kMaxVerifyRows];    // slot index for row m in [0..M-1]
     int32_t pos[kMaxVerifyRows];        // absolute sequence pos for row m in [0..M-1]
     int32_t win_base_m[kMaxVerifyRows]; // starting row of this slot's segment in kv_win_cur
     int32_t win_len[kMaxVerifyRows];    // number of rows in this slot's segment in kv_win_cur
+    int32_t num_forks;                  // 0..kMaxYTreeForks active Zero-Duplicate Y-Tree forks
+    int32_t fork_p0;                    // start_pos[0] for shared Y-Tree prefix
+    int32_t fork_slot[kMaxYTreeForks];  // fork slot id for branch f in [0..num_forks-1]
+    int32_t fork_plen[kMaxYTreeForks];  // shared prefix rows [0..fork_plen[f]-1] in kv_win_cur
 };
 
 struct SlotKvState {
@@ -142,6 +148,9 @@ public:
 
     // Zero-copy fork/copy prefix of length `prefix_len` from `src_slot` -> `dst_slot` (0-ULP Prefix Cache!)
     bool fork_prefix(int src_slot, int dst_slot, int prefix_len, cudaStream_t stream);
+
+    // Move ownership of all pages + SWA ring + carry state from `src_slot` -> `dst_slot` (Y-Tree fork win!)
+    void adopt_slot_move(int src_slot, int dst_slot, cudaStream_t stream);
 
     // Capture/restore exact SWA ring + odd-token carry checkpoint for 0-ULP partial/odd prefix reuse!
     void capture_checkpoint(int slot, KvCheckpoint& out, cudaStream_t stream);
@@ -298,11 +307,19 @@ void kv_commit_swa_ring(
     cudaStream_t s
 );
 
-// CUDA-Graph-safe & multi-slot batched SWA ring commit using device `BatchRowMeta` (M <= 16)
+// CUDA-Graph-safe & multi-slot batched SWA ring commit using device `BatchRowMeta` (M <= kMaxVerifyRows)
 void kv_commit_swa_ring_meta(
     KvPool& pool, int layer_id,
     const __nv_bfloat16* kv_win,
     const BatchRowMeta* d_meta, int M,
+    cudaStream_t s
+);
+
+// CUDA-Graph-safe Zero-Duplicate Y-Tree Fork prefix SWA ring commit (no-op when d_meta->fork_slot < 0)
+void kv_commit_swa_fork_meta(
+    KvPool& pool, int layer_id,
+    const __nv_bfloat16* kv_win,
+    const BatchRowMeta* d_meta,
     cudaStream_t s
 );
 
@@ -427,7 +444,10 @@ void csa2_sparse_flash_attn_meta(
     const double* post_inv_freq = nullptr,
     uint8_t* out_fp8 = nullptr,
     uint8_t* out_sc_lin = nullptr,
-    bool fuse_commit_swa = false
+    bool fuse_commit_swa = false,
+    int8_t*  out_i8 = nullptr,
+    float*   out_i8_sc = nullptr,
+    int32_t* out_i8_sum8 = nullptr
 );
 
 } // namespace ds41j::attn

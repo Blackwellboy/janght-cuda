@@ -42,6 +42,7 @@ set(DS41J_CORE_SRCS
   src/comm/ds41j_comm_pcie.cu
   src/engram/ds41j_engram.cpp
   src/kernels/ds41j_mxfp8.cu
+  src/kernels/ds41j_spark_i4.cu
   src/kernels/ds41j_janght_moe.cu
   src/kernels/ds41j_attn_csa2.cu
   src/kernels/ds41j_affine_head.cu
@@ -86,12 +87,9 @@ target_link_libraries(test_janght_kernels PRIVATE ds41j CUDA::cudart CUDA::cuda_
 # Standalone multi-GPU PCIe P2P collective parity, CUDA-Graph & bandwidth benchmark (TP=2 & TP=4)
 add_executable(test_comm_pcie
   tests/test_comm_pcie.cu
-  src/comm/ds41j_comm.cpp
-  src/comm/ds41j_comm_kernels.cu
-  src/comm/ds41j_comm_pcie.cu
 )
 set_target_properties(test_comm_pcie PROPERTIES CUDA_ARCHITECTURES "${DS41J_CUDA_ARCH}")
-target_link_libraries(test_comm_pcie PRIVATE CUDA::cudart CUDA::cuda_driver Threads::Threads)
+target_link_libraries(test_comm_pcie PRIVATE ds41j CUDA::cudart CUDA::cuda_driver Threads::Threads)
 if(DS41J_HAS_IBVERBS)
   target_compile_definitions(test_comm_pcie PRIVATE DS41J_HAS_IBVERBS=1)
   target_link_libraries(test_comm_pcie PRIVATE ${IBVERBS_LIB})
@@ -101,13 +99,10 @@ endif()
 if(DS41J_HAS_IBVERBS)
   add_executable(test_comm_tp2
     tests/test_comm_tp2.cu
-    src/comm/ds41j_comm.cpp
-    src/comm/ds41j_comm_kernels.cu
-    src/comm/ds41j_comm_pcie.cu
   )
   set_target_properties(test_comm_tp2 PROPERTIES CUDA_ARCHITECTURES "${DS41J_CUDA_ARCH}")
   target_compile_definitions(test_comm_tp2 PRIVATE DS41J_HAS_IBVERBS=1)
-  target_link_libraries(test_comm_tp2 PRIVATE CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIB} Threads::Threads)
+  target_link_libraries(test_comm_tp2 PRIVATE ds41j CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIB} Threads::Threads)
 endif()
 
 # Standalone io_uring 512B STATX_DIOALIGN Engram SSD benchmark & bit-exact test

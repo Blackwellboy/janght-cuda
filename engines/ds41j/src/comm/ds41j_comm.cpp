@@ -11,8 +11,12 @@
 
 #include <arpa/inet.h>
 #include <cuda_runtime.h>
+#include <dirent.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -21,11 +25,14 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ds41j::comm {
@@ -501,15 +508,97 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
 }
 
 #ifdef DS41J_HAS_IBVERBS
+inline constexpr size_t kRoceSmallBytes    = 65536ULL;
+inline constexpr size_t kDualRailMinBytes  = 16384ULL; // Stripe ALL M >= 2 across both 200GbE ConnectX-7 rails!
+
 struct QpWireInfo {
     uint32_t qpn;
     uint32_t psn;
     uint16_t lid;
     uint16_t mtu_code;
-    uint32_t rkey_recv[kCommSlots];
-    uint64_t raddr_recv[kCommSlots];
+    uint32_t rkey_recv[kRoceSlots];
+    uint64_t raddr_recv[kRoceSlots];
+    uint32_t rkey_small_recv[kCommSlots];
+    uint64_t raddr_small_recv[kCommSlots];
     uint8_t  gid[16];
 };
+
+struct RoceDevInfo {
+    char     dev_name[32];
+    uint32_t ipv4_net24;
+    uint32_t ipv4_addr;
+};
+
+static std::string netdev_for_ib_dev(const char* ib_name) {
+    char path[256];
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/gid_attrs/ndevs/0", ib_name);
+    if (FILE* f = std::fopen(path, "r")) {
+        char buf[64]{};
+        if (std::fgets(buf, sizeof(buf), f)) {
+            std::fclose(f);
+            size_t len = std::strlen(buf);
+            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) buf[--len] = '\0';
+            if (len > 0) return std::string(buf);
+        } else {
+            std::fclose(f);
+        }
+    }
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/device/net", ib_name);
+    if (DIR* d = ::opendir(path)) {
+        std::string res;
+        while (struct dirent* ent = ::readdir(d)) {
+            if (ent->d_name[0] != '.') { res = ent->d_name; break; }
+        }
+        ::closedir(d);
+        return res;
+    }
+    return "";
+}
+
+static uint32_t ipv4_for_netdev(const std::string& ndev) {
+    if (ndev.empty()) return 0u;
+    struct ifaddrs* ifa = nullptr;
+    if (::getifaddrs(&ifa) != 0 || !ifa) return 0u;
+    uint32_t best = 0u;
+    for (struct ifaddrs* p = ifa; p != nullptr; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (ndev != p->ifa_name) continue;
+        auto* sin = reinterpret_cast<struct sockaddr_in*>(p->ifa_addr);
+        best = ntohl(sin->sin_addr.s_addr);
+        if (best != 0u) break;
+    }
+    ::freeifaddrs(ifa);
+    return best;
+}
+
+static std::vector<RoceDevInfo> enumerate_active_roce_devs() {
+    std::vector<RoceDevInfo> out;
+    int ndevs = 0;
+    struct ibv_device** list = ibv_get_device_list(&ndevs);
+    if (!list) return out;
+    for (int i = 0; i < ndevs; ++i) {
+        const char* name = ibv_get_device_name(list[i]);
+        struct ibv_context* ctx = ibv_open_device(list[i]);
+        if (!ctx) continue;
+        struct ibv_port_attr pattr{};
+        if (ibv_query_port(ctx, 1, &pattr) == 0 && pattr.state == IBV_PORT_ACTIVE) {
+            RoceDevInfo info{};
+            std::snprintf(info.dev_name, sizeof(info.dev_name), "%s", name);
+            std::string ndev = netdev_for_ib_dev(name);
+            uint32_t ip = ipv4_for_netdev(ndev);
+            info.ipv4_addr  = ip;
+            info.ipv4_net24 = ip & 0xFFFFFF00u;
+            out.push_back(info);
+        }
+        ibv_close_device(ctx);
+    }
+    ibv_free_device_list(list);
+    std::sort(out.begin(), out.end(), [](const RoceDevInfo& a, const RoceDevInfo& b) {
+        if (a.ipv4_net24 != b.ipv4_net24) return a.ipv4_net24 < b.ipv4_net24;
+        return std::strcmp(a.dev_name, b.dev_name) < 0;
+    });
+    return out;
+}
 
 static int select_rocev2_gid(struct ibv_context* ctx, int port, int requested) {
     if (requested >= 0) return requested;
@@ -553,15 +642,23 @@ struct Rail {
     struct ibv_pd*      pd  = nullptr;
     struct ibv_cq*      cq  = nullptr;
     struct ibv_qp*      qp  = nullptr;
-    struct ibv_mr*      mr_send[kCommSlots]{};
-    struct ibv_mr*      mr_recv[kCommSlots]{};
+    struct ibv_mr*      mr_send[kRoceSlots]{};
+    struct ibv_mr*      mr_recv[kRoceSlots]{};
+    struct ibv_mr*      mr_small_send[kCommSlots]{};
+    struct ibv_mr*      mr_small_recv[kCommSlots]{};
     QpWireInfo          local_info{};
     QpWireInfo          remote_info{};
     int                 gid_idx = 0;
     uint32_t            seq = 1;
+    uint32_t            send_cnt = 0;
+    int                 pending_send_cqe = 0;
+    int                 avail_recv_cqe = 0;
+    int                 posted_recvs = 0;
 
-    bool init_local(const std::string& name, void* h_send[kCommSlots], void* h_recv[kCommSlots],
-                    size_t buf_bytes, int req_gid, int rank) {
+    bool init_local(const std::string& name,
+                    void* h_send[kRoceSlots], void* h_recv[kRoceSlots], size_t buf_bytes,
+                    void* h_small_send[kCommSlots], void* h_small_recv[kCommSlots],
+                    int req_gid, int rank) {
         dev_name = name;
         int ndevs = 0;
         struct ibv_device** list = ibv_get_device_list(&ndevs);
@@ -579,15 +676,15 @@ struct Rail {
         if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) return false;
 
         pd = ibv_alloc_pd(ctx);
-        cq = ibv_create_cq(ctx, 64, nullptr, nullptr, 0);
+        cq = ibv_create_cq(ctx, 256, nullptr, nullptr, 0);
         if (!pd || !cq) return false;
 
         struct ibv_qp_init_attr qinit{};
         qinit.send_cq = cq;
         qinit.recv_cq = cq;
         qinit.qp_type = IBV_QPT_RC;
-        qinit.cap.max_send_wr = 32;
-        qinit.cap.max_recv_wr = 32;
+        qinit.cap.max_send_wr = 128;
+        qinit.cap.max_recv_wr = 128;
         qinit.cap.max_send_sge = 1;
         qinit.cap.max_recv_sge = 1;
         qinit.cap.max_inline_data = 256;
@@ -595,10 +692,15 @@ struct Rail {
         if (!qp) return false;
 
         int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
-        for (int s = 0; s < kCommSlots; ++s) {
+        for (int s = 0; s < kRoceSlots; ++s) {
             mr_send[s] = ibv_reg_mr(pd, h_send[s], buf_bytes, access);
             mr_recv[s] = ibv_reg_mr(pd, h_recv[s], buf_bytes, access);
             if (!mr_send[s] || !mr_recv[s]) return false;
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            mr_small_send[s] = ibv_reg_mr(pd, h_small_send[s], kRoceSmallBytes, access);
+            mr_small_recv[s] = ibv_reg_mr(pd, h_small_recv[s], kRoceSmallBytes, access);
+            if (!mr_small_send[s] || !mr_small_recv[s]) return false;
         }
 
         gid_idx = select_rocev2_gid(ctx, 1, req_gid);
@@ -618,9 +720,13 @@ struct Rail {
         local_info.psn = 0x121400u + static_cast<uint32_t>(rank) * 17u;
         local_info.lid = pattr.lid;
         local_info.mtu_code = static_cast<uint16_t>(pattr.active_mtu);
-        for (int s = 0; s < kCommSlots; ++s) {
+        for (int s = 0; s < kRoceSlots; ++s) {
             local_info.rkey_recv[s] = mr_recv[s]->rkey;
             local_info.raddr_recv[s] = reinterpret_cast<uint64_t>(h_recv[s]);
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            local_info.rkey_small_recv[s] = mr_small_recv[s]->rkey;
+            local_info.raddr_small_recv[s] = reinterpret_cast<uint64_t>(h_small_recv[s]);
         }
         std::memcpy(local_info.gid, gid.raw, 16);
         return true;
@@ -658,20 +764,62 @@ struct Rail {
                        IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
         if (ibv_modify_qp(qp, &attr, rts_mask) != 0) return false;
 
-        for (int i = 0; i < 16; ++i) {
-            if (!post_imm_recv()) return false;
+        return post_imm_recv_batch(32);
+    }
+
+    bool post_imm_recv_batch(int count) {
+        if (count <= 0) return true;
+        struct ibv_recv_wr wrs[32];
+        struct ibv_recv_wr* bad = nullptr;
+        const int n = std::min(count, 32);
+        for (int i = 0; i < n; ++i) {
+            std::memset(&wrs[i], 0, sizeof(wrs[i]));
+            wrs[i].wr_id = 0x2000ULL;
+            wrs[i].num_sge = 0;
+            wrs[i].next = (i + 1 < n) ? &wrs[i + 1] : nullptr;
+        }
+        if (ibv_post_recv(qp, &wrs[0], &bad) != 0) {
+            std::fprintf(stderr, "[ds41j_comm] ibv_post_recv(%d) failed errno=%d on %s\n", n, errno, dev_name.c_str());
+            return false;
+        }
+        posted_recvs += n;
+        return true;
+    }
+
+    bool poll_once() {
+        struct ibv_wc wc[16];
+        int n = ibv_poll_cq(cq, 16, wc);
+        if (n < 0) return false;
+        for (int i = 0; i < n; ++i) {
+            if (wc[i].status != IBV_WC_SUCCESS) {
+                std::fprintf(stderr, "[ds41j_comm] RDMA WC error %d (wr_id=0x%llx) on %s\n",
+                             (int)wc[i].status, (unsigned long long)wc[i].wr_id, dev_name.c_str());
+                return false;
+            }
+            if (wc[i].wr_id == 0x1000ULL) {
+                if (pending_send_cqe > 0) --pending_send_cqe;
+            } else if (wc[i].wr_id == 0x2000ULL) {
+                ++avail_recv_cqe;
+                --posted_recvs;
+            }
         }
         return true;
     }
 
-    bool post_imm_recv() {
-        struct ibv_recv_wr wr{}, *bad = nullptr;
-        wr.wr_id = 0x2000ULL;
-        wr.num_sge = 0;
-        return ibv_post_recv(qp, &wr, &bad) == 0;
-    }
-
     bool post_write_imm(int slot, size_t off, size_t len, uint32_t imm) {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (pending_send_cqe >= 3) {
+            if (!poll_once()) return false;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm] TIMEOUT in post_write_imm on %s\n", dev_name.c_str());
+                    return false;
+                }
+            }
+        }
         struct ibv_sge sge{};
         sge.addr   = reinterpret_cast<uint64_t>(mr_send[slot]->addr) + off;
         sge.length = static_cast<uint32_t>(len);
@@ -682,41 +830,86 @@ struct Rail {
         wr.sg_list = &sge;
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        ++send_cnt;
         wr.send_flags = IBV_SEND_SIGNALED;
         if (len <= 256) wr.send_flags |= IBV_SEND_INLINE;
         wr.imm_data = htonl(imm);
         wr.wr.rdma.remote_addr = remote_info.raddr_recv[slot] + off;
         wr.wr.rdma.rkey        = remote_info.rkey_recv[slot];
-        return ibv_post_send(qp, &wr, &bad) == 0;
+        if (ibv_post_send(qp, &wr, &bad) != 0) return false;
+        ++pending_send_cqe;
+        return true;
     }
 
-    bool wait_send_and_recv() {
-        bool got_send = false, got_recv = false;
-        struct ibv_wc wc[8];
-        while (!got_send || !got_recv) {
-            int n = ibv_poll_cq(cq, 8, wc);
-            if (n < 0) return false;
-            for (int i = 0; i < n; ++i) {
-                if (wc[i].status != IBV_WC_SUCCESS) {
-                    std::fprintf(stderr, "[ds41j_comm] RDMA WC error %d on %s\n", (int)wc[i].status, dev_name.c_str());
+    bool post_write_imm_small(int slot, size_t len, uint32_t imm) {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (pending_send_cqe >= 3) {
+            if (!poll_once()) return false;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm] TIMEOUT in post_write_imm_small on %s\n", dev_name.c_str());
                     return false;
                 }
-                if (wc[i].opcode == IBV_WC_RDMA_WRITE) {
-                    got_send = true;
-                } else if (wc[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-                    got_recv = true;
-                    post_imm_recv();
+            }
+        }
+        struct ibv_sge sge{};
+        sge.addr   = reinterpret_cast<uint64_t>(mr_small_send[slot]->addr);
+        sge.length = static_cast<uint32_t>(len);
+        sge.lkey   = mr_small_send[slot]->lkey;
+
+        struct ibv_send_wr wr{}, *bad = nullptr;
+        wr.wr_id = 0x1000ULL;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        ++send_cnt;
+        wr.send_flags = IBV_SEND_SIGNALED;
+        if (len <= 256) wr.send_flags |= IBV_SEND_INLINE;
+        wr.imm_data = htonl(imm);
+        wr.wr.rdma.remote_addr = remote_info.raddr_small_recv[slot];
+        wr.wr.rdma.rkey        = remote_info.rkey_small_recv[slot];
+        if (ibv_post_send(qp, &wr, &bad) != 0) return false;
+        ++pending_send_cqe;
+        return true;
+    }
+
+    bool wait_recv() {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (avail_recv_cqe <= 0 || pending_send_cqe > 0) {
+            if (!poll_once()) return false;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm] TIMEOUT in wait_recv on %s\n", dev_name.c_str());
+                    return false;
                 }
             }
+        }
+        --avail_recv_cqe;
+        if (posted_recvs <= 16) {
+            if (!post_imm_recv_batch(16)) return false;
         }
         return true;
     }
 
     void destroy() {
+        send_cnt = 0;
+        pending_send_cqe = 0;
+        avail_recv_cqe = 0;
+        posted_recvs = 0;
         if (qp) { ibv_destroy_qp(qp); qp = nullptr; }
-        for (int s = 0; s < kCommSlots; ++s) {
+        for (int s = 0; s < kRoceSlots; ++s) {
             if (mr_send[s]) { ibv_dereg_mr(mr_send[s]); mr_send[s] = nullptr; }
             if (mr_recv[s]) { ibv_dereg_mr(mr_recv[s]); mr_recv[s] = nullptr; }
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            if (mr_small_send[s]) { ibv_dereg_mr(mr_small_send[s]); mr_small_send[s] = nullptr; }
+            if (mr_small_recv[s]) { ibv_dereg_mr(mr_small_recv[s]); mr_small_recv[s] = nullptr; }
         }
         if (cq) { ibv_destroy_cq(cq); cq = nullptr; }
         if (pd) { ibv_dealloc_pd(pd); pd = nullptr; }
@@ -731,6 +924,47 @@ struct DirectComm::Impl {
     int tcp_fd = -1;
 #ifdef DS41J_HAS_IBVERBS
     Rail rails[kMaxRails];
+    std::atomic<bool> proxy_stop{false};
+    std::thread       proxy_th;
+
+    bool raw_post(int num_rails, int slot, size_t nbytes) {
+        const uint32_t s = seq++;
+        if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
+            const size_t half = (nbytes / 2) & ~63ULL;
+            const size_t rem = nbytes - half;
+            return rails[0].post_write_imm(slot, 0, half, s) &&
+                   rails[1].post_write_imm(slot, half, rem, s);
+        } else {
+            return rails[0].post_write_imm(slot, 0, nbytes, s);
+        }
+    }
+
+    bool raw_wait(int num_rails, size_t nbytes) {
+        if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
+            uint64_t spins = 0;
+            auto t0 = std::chrono::steady_clock::time_point{};
+            while (rails[0].avail_recv_cqe <= 0 || rails[1].avail_recv_cqe <= 0 ||
+                   rails[0].pending_send_cqe > 0 || rails[1].pending_send_cqe > 0) {
+                if ((rails[0].avail_recv_cqe <= 0 || rails[0].pending_send_cqe > 0) && !rails[0].poll_once()) return false;
+                if ((rails[1].avail_recv_cqe <= 0 || rails[1].pending_send_cqe > 0) && !rails[1].poll_once()) return false;
+                if ((++spins & 65535ULL) == 0ULL) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (t0.time_since_epoch().count() == 0) t0 = now;
+                    else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                        std::fprintf(stderr, "[ds41j_comm] TIMEOUT in raw_wait (dual-rail)\n");
+                        return false;
+                    }
+                }
+            }
+            --rails[0].avail_recv_cqe;
+            --rails[1].avail_recv_cqe;
+            if (rails[0].posted_recvs <= 16 && !rails[0].post_imm_recv_batch(16)) return false;
+            if (rails[1].posted_recvs <= 16 && !rails[1].post_imm_recv_batch(16)) return false;
+            return true;
+        } else {
+            return rails[0].wait_recv();
+        }
+    }
 #endif
     uint32_t seq = 1;
 };
@@ -738,21 +972,9 @@ struct DirectComm::Impl {
 std::vector<std::string> detect_local_roce_devs() {
     std::vector<std::string> out;
 #ifdef DS41J_HAS_IBVERBS
-    int ndevs = 0;
-    struct ibv_device** list = ibv_get_device_list(&ndevs);
-    if (!list) return out;
-    for (int i = 0; i < ndevs; ++i) {
-        const char* name = ibv_get_device_name(list[i]);
-        struct ibv_context* ctx = ibv_open_device(list[i]);
-        if (!ctx) continue;
-        struct ibv_port_attr pattr{};
-        if (ibv_query_port(ctx, 1, &pattr) == 0 && pattr.state == IBV_PORT_ACTIVE) {
-            out.emplace_back(name);
-        }
-        ibv_close_device(ctx);
-    }
-    ibv_free_device_list(list);
-    std::sort(out.begin(), out.end());
+    auto infos = enumerate_active_roce_devs();
+    out.reserve(infos.size());
+    for (const auto& info : infos) out.emplace_back(info.dev_name);
 #endif
     return out;
 }
@@ -797,15 +1019,50 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     transport_ = TransportKind::RoceTp2;
 
     buf_bytes_ = std::max<size_t>(cfg.max_buf_bytes, 4ULL << 20);
-    for (int s = 0; s < kCommSlots; ++s) {
-        if (cudaHostAlloc(&h_send_[s], buf_bytes_, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostAlloc(&h_recv_[s], buf_bytes_, cudaHostAllocMapped) != cudaSuccess) {
-            if (err) *err = "cudaHostAlloc staging failed";
+    const size_t total_slab = buf_bytes_ * static_cast<size_t>(kRoceSlots);
+    void *h_send_slab = nullptr, *h_recv_slab = nullptr, *d_send_slab = nullptr, *d_recv_slab = nullptr;
+    if (cudaHostAlloc(&h_send_slab, total_slab, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc(&h_recv_slab, total_slab, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d_send_slab, h_send_slab, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d_recv_slab, h_recv_slab, 0) != cudaSuccess ||
+        cudaHostAlloc(&h_ring_ctrl_, sizeof(CommRingCtrl), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d_ring_ctrl_, h_ring_ctrl_, 0) != cudaSuccess) {
+        if (h_send_slab) cudaFreeHost(h_send_slab);
+        if (h_recv_slab) cudaFreeHost(h_recv_slab);
+        if (h_ring_ctrl_) { cudaFreeHost(h_ring_ctrl_); h_ring_ctrl_ = nullptr; d_ring_ctrl_ = nullptr; }
+        if (err) *err = "cudaHostAlloc RoCE staging slab failed";
+        destroy();
+        return false;
+    }
+    std::memset(h_ring_ctrl_, 0, sizeof(CommRingCtrl));
+    ring_expected_seq_ = 0;
+    capture_ring_ops_  = 0;
+    ring_active_ = false;
+    for (int s = 0; s < kRoceSlots; ++s) {
+        const size_t off = static_cast<size_t>(s) * buf_bytes_;
+        h_send_[s] = static_cast<uint8_t*>(h_send_slab) + off;
+        h_recv_[s] = static_cast<uint8_t*>(h_recv_slab) + off;
+        d_send_[s] = static_cast<uint8_t*>(d_send_slab) + off;
+        d_recv_[s] = static_cast<uint8_t*>(d_recv_slab) + off;
+        std::memset(h_send_[s], 0, 4096);
+        std::memset(h_recv_[s], 0, 4096);
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            if (err) *err = "cudaEventCreateWithFlags failed";
             destroy();
             return false;
         }
-        std::memset(h_send_[s], 0, 4096);
-        std::memset(h_recv_[s], 0, 4096);
+        pipe_ev_[s] = ev;
+    }
+    for (int s = 0; s < kCommSlots; ++s) {
+        if (cudaHostAlloc(&h_small_send_[s], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&h_small_recv_[s], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess) {
+            if (err) *err = "cudaHostAlloc small staging failed";
+            destroy();
+            return false;
+        }
+        std::memset(h_small_send_[s], 0, kRoceSmallBytes);
+        std::memset(h_small_recv_[s], 0, kRoceSmallBytes);
     }
 
     impl_ = new Impl();
@@ -817,7 +1074,48 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 
 #ifdef DS41J_HAS_IBVERBS
     std::vector<std::string> devs = cfg.ib_devs;
-    if (devs.empty()) devs = detect_local_roce_devs();
+    if (devs.empty()) {
+        // Automatic IPv4 /24 subnet pairing across ranks (handles crossed f0<->f1 ring cabling automatically!)
+        constexpr int kMaxWireDevs = 16;
+        struct RoceWireList {
+            uint32_t count;
+            RoceDevInfo items[kMaxWireDevs];
+        };
+        auto loc_infos = enumerate_active_roce_devs();
+        RoceWireList loc_w{}, rem_w{};
+        loc_w.count = static_cast<uint32_t>(std::min<size_t>(loc_infos.size(), kMaxWireDevs));
+        for (uint32_t i = 0; i < loc_w.count; ++i) loc_w.items[i] = loc_infos[i];
+        if (!exchange_small(&loc_w, &rem_w, sizeof(RoceWireList))) {
+            if (err) *err = "TCP RoCE subnet discovery exchange failed";
+            destroy();
+            return false;
+        }
+        struct MatchedPair { uint32_t net24; std::string local_dev; std::string remote_dev; };
+        std::vector<MatchedPair> matched;
+        for (uint32_t i = 0; i < loc_w.count; ++i) {
+            if (loc_w.items[i].ipv4_net24 == 0u) continue;
+            for (uint32_t j = 0; j < rem_w.count && j < kMaxWireDevs; ++j) {
+                if (rem_w.items[j].ipv4_net24 == loc_w.items[i].ipv4_net24 &&
+                    rem_w.items[j].ipv4_addr != loc_w.items[i].ipv4_addr) {
+                    matched.push_back({loc_w.items[i].ipv4_net24, loc_w.items[i].dev_name, rem_w.items[j].dev_name});
+                    break;
+                }
+            }
+        }
+        std::sort(matched.begin(), matched.end(), [](const MatchedPair& a, const MatchedPair& b) {
+            return a.net24 < b.net24;
+        });
+        for (const auto& m : matched) {
+            if (static_cast<int>(devs.size()) >= kMaxRails) break;
+            devs.push_back(m.local_dev);
+            std::fprintf(stderr, "[ds41j_comm r=%d] Auto-paired RoCE rail %zu: local=%s <-> remote=%s (%u.%u.%u.0/24)\n",
+                         rank_, devs.size() - 1, m.local_dev.c_str(), m.remote_dev.c_str(),
+                         (m.net24 >> 24) & 255u, (m.net24 >> 16) & 255u, (m.net24 >> 8) & 255u);
+        }
+        if (devs.empty()) {
+            for (const auto& info : loc_infos) devs.emplace_back(info.dev_name);
+        }
+    }
     if (static_cast<int>(devs.size()) > kMaxRails) devs.resize(kMaxRails);
 
     uint32_t local_n = static_cast<uint32_t>(devs.size());
@@ -830,7 +1128,8 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     int n_try = std::min<int>(static_cast<int>(local_n), static_cast<int>(remote_n));
     int active = 0;
     for (int r = 0; r < n_try; ++r) {
-        if (!impl_->rails[active].init_local(devs[r], h_send_, h_recv_, buf_bytes_, cfg.gid_index, rank_)) {
+        if (!impl_->rails[active].init_local(devs[r], h_send_, h_recv_, buf_bytes_,
+                                             h_small_send_, h_small_recv_, cfg.gid_index, rank_)) {
             impl_->rails[active].destroy();
             continue;
         }
@@ -848,7 +1147,13 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         }
         ++active;
     }
-    num_rails_ = active;
+    int peer_active = 0;
+    if (!exchange_small(&active, &peer_active, sizeof(int))) {
+        if (err) *err = "TCP active-rail consensus failed";
+        destroy();
+        return false;
+    }
+    num_rails_ = std::min(active, peer_active);
     stats_.active_rails = num_rails_;
     stats_.roce_active = (num_rails_ > 0);
 
@@ -865,20 +1170,85 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             return false;
         }
         if (num_rails_ == 2) {
-            if (!rdma_exchange_pinned(0, 131072)) {
+            if (!rdma_exchange_pinned(1, 131072)) {
                 if (err) *err = "Dual-rail RoCEv2 RDMA test failed";
                 destroy();
                 return false;
             }
         }
     }
+    tcp_barrier();
+
+    // Start pinned host-proxy RoCE ring thread (default ON on RoCE TP=2 -> unlocks 11-seg CUDA Graphs!)
+    const bool want_ring = []() {
+        const char* e = std::getenv("DS41J_ROCE_RING");
+        return (e == nullptr) || (std::atoi(e) != 0);
+    }();
+    if (num_rails_ > 0 && want_ring && h_ring_ctrl_ != nullptr) {
+        impl_->proxy_stop.store(false, std::memory_order_relaxed);
+        ring_expected_seq_ = 0;
+        capture_ring_ops_  = 0;
+        auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
+        const int nr = num_rails_;
+        impl_->proxy_th = std::thread([this, ctrl, nr]() {
+            cpu_set_t avail;
+            if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
+                for (int cpu : {6, 5, 16, 15, 4}) {
+                    if (CPU_ISSET(cpu, &avail)) {
+                        cpu_set_t pin;
+                        CPU_ZERO(&pin);
+                        CPU_SET(cpu, &pin);
+                        pthread_setaffinity_np(pthread_self(), sizeof(pin), &pin);
+                        break;
+                    }
+                }
+            }
+            uint64_t cur_seq = 0;
+            uint32_t idle_spins = 0;
+            auto last_active = std::chrono::steady_clock::now();
+            while (!impl_->proxy_stop.load(std::memory_order_relaxed)) {
+                uint64_t ready = __atomic_load_n(&ctrl->gpu_ready_seq, __ATOMIC_ACQUIRE);
+                if (ready > cur_seq) {
+                    const uint32_t slot   = ctrl->gpu_slot;
+                    const uint32_t nbytes = ctrl->gpu_nbytes;
+                    bool ok = impl_->raw_post(nr, static_cast<int>(slot), static_cast<size_t>(nbytes)) &&
+                              impl_->raw_wait(nr, static_cast<size_t>(nbytes));
+#if defined(__aarch64__)
+                    asm volatile("dsb sy" ::: "memory");
+#endif
+                    if (!ok) {
+                        __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE);
+                        break;
+                    }
+                    cur_seq = ready;
+                    __atomic_store_n(&ctrl->cpu_done_seq, cur_seq, __ATOMIC_RELEASE);
+                    idle_spins = 0;
+                } else {
+                    if (++idle_spins >= 4096u) {
+                        if (idle_spins == 4096u) {
+                            last_active = std::chrono::steady_clock::now();
+                        } else if ((idle_spins & 4095u) == 0u) {
+                            auto now = std::chrono::steady_clock::now();
+                            auto idle_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_active).count();
+                            if (idle_us > 50000) {
+                                ::usleep(50);
+                            }
+                        }
+                    }
+                    cpu_relax();
+                }
+            }
+        });
+        ring_active_ = true;
+    }
 #else
     num_rails_ = 0;
     stats_.active_rails = 0;
     stats_.roce_active = false;
-#endif
     tcp_barrier();
-    std::printf("[ds41j_comm] Rank %d/2 RoCEv2 READY (%d rails active)\n", rank_, num_rails_);
+#endif
+    std::printf("[ds41j_comm] Rank %d/2 RoCEv2 READY (%d rails, dual>=%zuKiB, ring=%d, %zu MiB x %d)\n",
+                rank_, num_rails_, static_cast<size_t>(16), (int)ring_active_, buf_bytes_ >> 20, kRoceSlots);
     std::fflush(stdout);
     return true;
 }
@@ -886,15 +1256,34 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 void DirectComm::destroy() {
     if (impl_) {
 #ifdef DS41J_HAS_IBVERBS
+        impl_->proxy_stop.store(true, std::memory_order_release);
+        if (impl_->proxy_th.joinable()) impl_->proxy_th.join();
+        ring_active_ = false;
+        ring_expected_seq_ = 0;
+        capture_ring_ops_  = 0;
         for (int r = 0; r < kMaxRails; ++r) impl_->rails[r].destroy();
 #endif
         if (impl_->tcp_fd >= 0) { ::close(impl_->tcp_fd); impl_->tcp_fd = -1; }
         delete impl_;
         impl_ = nullptr;
     }
+    if (h_ring_ctrl_) {
+        cudaFreeHost(h_ring_ctrl_);
+        h_ring_ctrl_ = nullptr;
+        d_ring_ctrl_ = nullptr;
+    }
+    for (int s = 0; s < kRoceSlots; ++s) {
+        if (pipe_ev_[s]) { cudaEventDestroy(static_cast<cudaEvent_t>(pipe_ev_[s])); pipe_ev_[s] = nullptr; }
+    }
+    if (h_send_[0]) cudaFreeHost(h_send_[0]);
+    if (h_recv_[0]) cudaFreeHost(h_recv_[0]);
+    for (int s = 0; s < kRoceSlots; ++s) {
+        h_send_[s] = nullptr; h_recv_[s] = nullptr;
+        d_send_[s] = nullptr; d_recv_[s] = nullptr;
+    }
     for (int s = 0; s < kCommSlots; ++s) {
-        if (h_send_[s]) { cudaFreeHost(h_send_[s]); h_send_[s] = nullptr; }
-        if (h_recv_[s]) { cudaFreeHost(h_recv_[s]); h_recv_[s] = nullptr; }
+        if (h_small_send_[s]) { cudaFreeHost(h_small_send_[s]); h_small_send_[s] = nullptr; }
+        if (h_small_recv_[s]) { cudaFreeHost(h_small_recv_[s]); h_small_recv_[s] = nullptr; }
     }
     pcie_group_ = nullptr;
     transport_ = TransportKind::None;
@@ -922,6 +1311,21 @@ bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nby
         std::memcpy(recv_buf, all.data() + static_cast<size_t>(peer) * nbytes, nbytes);
         return true;
     }
+#ifdef DS41J_HAS_IBVERBS
+    if (num_rails_ > 0 && nbytes > 0 && nbytes <= kRoceSmallBytes) {
+        if (ring_active_ && !ring_wait_idle()) return false;
+        const int sslot = small_slot_;
+        small_slot_ ^= 1;
+        std::memcpy(h_small_send_[sslot], send_buf, nbytes);
+        const uint32_t seq = impl_->seq++;
+        if (!impl_->rails[0].post_write_imm_small(sslot, nbytes, seq) ||
+            !impl_->rails[0].wait_recv()) {
+            return false;
+        }
+        std::memcpy(recv_buf, h_small_recv_[sslot], nbytes);
+        return true;
+    }
+#endif
     if (rank_ == 0) {
         return tcp_send_all(send_buf, nbytes) && tcp_recv_all(recv_buf, nbytes);
     } else {
@@ -958,32 +1362,59 @@ bool DirectComm::tcp_barrier() {
         return true;
     }
     uint32_t s = 0x5A5A1214u, r = 0;
-    return exchange_small(&s, &r, sizeof(uint32_t)) && r == s;
+    const bool ok = (rank_ == 0)
+        ? (tcp_send_all(&s, sizeof(s)) && tcp_recv_all(&r, sizeof(r)))
+        : (tcp_recv_all(&r, sizeof(r)) && tcp_send_all(&s, sizeof(s)));
+    return ok && r == s;
 }
 
-bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes) {
+bool DirectComm::ring_wait_idle() {
+    if (!ring_active_ || !h_ring_ctrl_) return true;
+    auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
+    const uint64_t target = ring_expected_seq_;
+    while (__atomic_load_n(&ctrl->cpu_done_seq, __ATOMIC_ACQUIRE) < target) {
+        uint32_t flt = __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE);
+        if (flt != 0u) {
+            std::fprintf(stderr, "[ds41j_comm r=%d] ring_wait_idle FAULT=%u target=%llu dev=%llu ready=%llu done=%llu\n",
+                         rank_, flt, (unsigned long long)target, (unsigned long long)ctrl->dev_seq,
+                         (unsigned long long)ctrl->gpu_ready_seq, (unsigned long long)ctrl->cpu_done_seq);
+            return false;
+        }
+        cpu_relax();
+    }
+    return __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE) == 0u;
+}
+
+bool DirectComm::rdma_post_pinned(int slot, size_t nbytes) {
     if (world_size_ <= 1) return true;
     if (!impl_) return false;
 #ifdef DS41J_HAS_IBVERBS
     if (num_rails_ == 0) {
-        return exchange_small(h_send_[slot], h_recv_[slot], nbytes);
+        return (rank_ == 0)
+            ? (tcp_send_all(h_send_[slot], nbytes) && tcp_recv_all(h_recv_[slot], nbytes))
+            : (tcp_recv_all(h_recv_[slot], nbytes) && tcp_send_all(h_send_[slot], nbytes));
     }
-    const uint32_t seq = impl_->seq++;
-    if (num_rails_ == 2 && nbytes >= 65536) {
-        const size_t half = (nbytes / 2) & ~63ULL;
-        const size_t rem = nbytes - half;
-        if (!impl_->rails[0].post_write_imm(slot, 0, half, seq) ||
-            !impl_->rails[1].post_write_imm(slot, half, rem, seq)) {
-            return false;
-        }
-        return impl_->rails[0].wait_send_and_recv() && impl_->rails[1].wait_send_and_recv();
-    } else {
-        if (!impl_->rails[0].post_write_imm(slot, 0, nbytes, seq)) return false;
-        return impl_->rails[0].wait_send_and_recv();
-    }
+    if (ring_active_ && !ring_wait_idle()) return false;
+    return impl_->raw_post(num_rails_, slot, nbytes);
 #else
     return exchange_small(h_send_[slot], h_recv_[slot], nbytes);
 #endif
+}
+
+bool DirectComm::rdma_wait_pinned(int slot, size_t nbytes) {
+    (void)slot;
+    if (world_size_ <= 1) return true;
+    if (!impl_) return false;
+#ifdef DS41J_HAS_IBVERBS
+    if (num_rails_ == 0) return true;
+    return impl_->raw_wait(num_rails_, nbytes);
+#else
+    return true;
+#endif
+}
+
+bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes) {
+    return rdma_post_pinned(slot, nbytes) && rdma_wait_pinned(slot, nbytes);
 }
 
 } // namespace ds41j::comm

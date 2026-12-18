@@ -163,6 +163,7 @@ private:
         int start_pos = 0;
         int row_off = 0;
         int row_len = 0;
+        int fork_prefix_len = 0; // >0 only on segment 1 of Zero-Duplicate Y-Tree Fork!
         int32_t prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
     };
 
@@ -170,7 +171,16 @@ private:
     struct GraphPlan {
         int  hits = 0;
         bool captured = false;
+        uint64_t ring_ops[kNumGraphSegs]{};
         cudaGraphExec_t execs[kNumGraphSegs]{};
+    };
+    struct RoceGraphPlan {
+        int  hits = 0;
+        bool captured = false;
+        cudaGraphExec_t pre_idx[kNumLayers]{};
+        cudaGraphExec_t post_idx[kNumLayers]{};
+        cudaGraphExec_t ffn[kNumLayers]{};
+        cudaGraphExec_t tail = nullptr;
     };
 
     // Internal rank-lockstep implementations
@@ -219,7 +229,8 @@ private:
         int M,
         const int32_t* h_tokens,
         bool engram_l1_prefetched = false,
-        bool capture_taps = true
+        bool capture_taps = true,
+        bool greedy_exact_head = false
     );
 
     // Sample `n_rows` rows from `d_logits_` using exact FP64 Philox4x32 Gumbel-Max (+ exact distributed top_k/top_p/min_p/penalties!)
@@ -295,6 +306,11 @@ private:
     cudaEvent_t  ev_moe_comb_[2] = {nullptr, nullptr};
     cudaEvent_t  ev_ffn_rs_[2]   = {nullptr, nullptr};
     LoadedRankWeights weights_;
+    uint8_t*     d_embed_full_slab_ = nullptr; // Startup-replicated full embed on 2x Spark RoCEv2 (0 B on 1x/RTX PRO)
+    AffineLinear embed_active_{};
+    int          embed_vocab_off_ = 0;
+    dspark::C1StepTimeModel step_tm_{};
+    bool         captured_graph_in_step_ = false;
     comm::DirectComm comm_;
     engram::EngramStore engram_;
     kernels::MxFp8Workspace mws_;
@@ -351,6 +367,8 @@ private:
     // Pinned host staging for Engram async prefetch (Wave 5A-1: raw packed FP8+UE8M0, 6336 B/tok!) & sampling
     uint8_t* h_engram_l1_  = nullptr;       // [max_M * kEngramPackedTokBytes]
     uint8_t* h_engram_l14_ = nullptr;       // [max_M * kEngramPackedTokBytes]
+    std::vector<uint8_t> h_engram_warm_l1_; // End-of-step async next-anchor Engram LRU warm-up buffer
+    std::vector<uint8_t> h_engram_warm_l14_;
     cudaEvent_t ev_engram_h2d_[2] = {nullptr, nullptr};
     bool engram_h2d_pending_[2]   = {false, false};
     std::vector<int64_t> h_rows_l1_;
@@ -378,7 +396,8 @@ private:
     attn::BatchRowMeta* d_row_meta_   = nullptr;
     attn::BatchRowMeta* h_row_meta_   = nullptr;
     int32_t*            h_tokens_pin_ = nullptr;
-    GraphPlan           graph_plans_[2][kMaxVerifyRows + 1]{};
+    GraphPlan           graph_plans_[4][kMaxVerifyRows + 1]{};
+    RoceGraphPlan       roce_plans_[4][kMaxVerifyRows + 1]{};
 };
 
 } // namespace ds41j

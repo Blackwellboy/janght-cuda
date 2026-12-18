@@ -217,6 +217,40 @@ __global__ void __launch_bounds__(256, 4) k_mhc_expand_embed(
     }
 }
 
+__device__ __forceinline__ void quant_warp32_to_i8_eo(
+    float v, int lane, int m, int kb, int K_blk,
+    int8_t* __restrict__ out_i8, float* __restrict__ out_sc, int32_t* __restrict__ out_sum8
+) {
+    float am = warp_max_f32(fabsf(v));
+    const float sc = (am > 1e-8f) ? (am * (1.0f / 127.0f)) : 0.0f;
+    const float inv_sc = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+    const int q = (am > 1e-8f) ? max(-127, min(127, __float2int_rn(v * inv_sc))) : 0;
+    int sq = q;
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, s);
+
+    const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    const int bshift = ((lane & 7) >> 1) * 8;
+    uint32_t pe = ((lane & 1) == 0) ? (qb << bshift) : 0u;
+    uint32_t po = ((lane & 1) == 1) ? (qb << bshift) : 0u;
+    pe |= __shfl_xor_sync(0xffffffffu, pe, 1);
+    pe |= __shfl_xor_sync(0xffffffffu, pe, 2);
+    pe |= __shfl_xor_sync(0xffffffffu, pe, 4);
+    po |= __shfl_xor_sync(0xffffffffu, po, 1);
+    po |= __shfl_xor_sync(0xffffffffu, po, 2);
+    po |= __shfl_xor_sync(0xffffffffu, po, 4);
+    if ((lane & 7) == 0) {
+        const int w = lane >> 3;
+        uint32_t* dst = reinterpret_cast<uint32_t*>(out_i8 + (static_cast<size_t>(m) * K_blk + kb) * 32);
+        dst[w]     = pe;
+        dst[4 + w] = po;
+    }
+    if (lane == 0) {
+        out_sc[static_cast<size_t>(m) * K_blk + kb]   = sc;
+        out_sum8[static_cast<size_t>(m) * K_blk + kb] = sq * 8;
+    }
+}
+
 __global__ void __launch_bounds__(512, 2) k_mhc_collapse_rsqrt(
     const __nv_bfloat16* __restrict__ h4,       // [M, 4, 5120]
     const float* __restrict__ prev_pre,         // [M, 4]
@@ -225,6 +259,9 @@ __global__ void __launch_bounds__(512, 2) k_mhc_collapse_rsqrt(
     float* __restrict__ out_rsqrt_h,            // [M]
     uint8_t* __restrict__ out_x_fp8,            // optional [M, 5120] linear FP8 E4M3 (M<=16)
     uint8_t* __restrict__ out_x_sc_lin,         // optional [M, 160]  linear UE8M0    (M<=16)
+    int8_t*  __restrict__ out_x_i8,             // optional [M, 5120] Spark UMA INT8-g32
+    float*   __restrict__ out_x_i8_sc,          // optional [M, 160]
+    int32_t* __restrict__ out_x_i8_sum8,        // optional [M, 160]
     int M
 ) {
     const int m = blockIdx.x;
@@ -310,6 +347,17 @@ __global__ void __launch_bounds__(512, 2) k_mhc_collapse_rsqrt(
         }
         return;
     }
+    if (out_x_i8 != nullptr && out_x_i8_sc != nullptr && out_x_i8_sum8 != nullptr) {
+        __nv_bfloat16* xm = out_x + static_cast<size_t>(m) * kHiddenSize;
+        constexpr int NBLK = kHiddenSize >> 5;
+        for (int b = warp; b < NBLK; b += 16) {
+            const int d = (b << 5) + lane;
+            const __nv_bfloat16 nv = __float2bfloat16(__bfloat162float(s_xcol[d]) * rsqrt_x * __bfloat162float(__ldg(norm_w + d)));
+            xm[d] = nv;
+            quant_warp32_to_i8_eo(__bfloat162float(nv), lane, m, b, NBLK, out_x_i8, out_x_i8_sc, out_x_i8_sum8);
+        }
+        return;
+    }
 
     uint4* xm4 = reinterpret_cast<uint4*>(out_x + static_cast<size_t>(m) * kHiddenSize);
     const uint4* nw4 = reinterpret_cast<const uint4*>(norm_w);
@@ -329,19 +377,24 @@ __global__ void __launch_bounds__(512, 2) k_mhc_collapse_rsqrt(
     }
 }
 
-// Fused Blackwell mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional MXFP8 Quant (512 threads!)
+// Fused Blackwell mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional MXFP8/INT8 + Optional RoCEv2 Peer Reduce!
 __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
-    const __nv_bfloat16* __restrict__ h4_in,    // [M, 4, 5120]
-    const __nv_bfloat16* __restrict__ branch,   // [M, 5120]
-    const float* __restrict__ post,             // [M, 4]
-    const float* __restrict__ comb,             // [M, 16]
-    __nv_bfloat16* __restrict__ h4_out,         // [M, 4, 5120]
-    const float* __restrict__ next_pre,         // [M, 4]
-    const __nv_bfloat16* __restrict__ norm_w,   // [5120]
-    __nv_bfloat16* __restrict__ out_x,          // [M, 5120]
-    float* __restrict__ out_rsqrt_h,            // [M]
-    uint8_t* __restrict__ out_x_fp8,            // optional [M, 5120] linear FP8 E4M3 (M<=16)
-    uint8_t* __restrict__ out_x_sc_lin,         // optional [M, 160]  linear UE8M0    (M<=16)
+    const __nv_bfloat16* __restrict__ h4_in,       // [M, 4, 5120]
+    const __nv_bfloat16* __restrict__ branch,      // [M, 5120]
+    const __nv_bfloat16* __restrict__ branch_peer, // optional RoCEv2 peer [M, 5120] in pinned UMA RAM!
+    int rank,
+    const float* __restrict__ post,                // [M, 4]
+    const float* __restrict__ comb,                // [M, 16]
+    __nv_bfloat16* __restrict__ h4_out,            // [M, 4, 5120]
+    const float* __restrict__ next_pre,            // [M, 4]
+    const __nv_bfloat16* __restrict__ norm_w,      // [5120]
+    __nv_bfloat16* __restrict__ out_x,             // [M, 5120]
+    float* __restrict__ out_rsqrt_h,               // [M]
+    uint8_t* __restrict__ out_x_fp8,               // optional [M, 5120] linear FP8 E4M3 (M<=16)
+    uint8_t* __restrict__ out_x_sc_lin,            // optional [M, 160]  linear UE8M0    (M<=16)
+    int8_t*  __restrict__ out_x_i8,                // optional [M, 5120] Spark UMA INT8-g32
+    float*   __restrict__ out_x_i8_sc,             // optional [M, 160]
+    int32_t* __restrict__ out_x_i8_sum8,           // optional [M, 160]
     int M
 ) {
     const int m = blockIdx.x;
@@ -370,6 +423,7 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     const uint4* hi2 = reinterpret_cast<const uint4*>(hi + 2 * kHiddenSize);
     const uint4* hi3 = reinterpret_cast<const uint4*>(hi + 3 * kHiddenSize);
     const uint4* br4 = reinterpret_cast<const uint4*>(branch + static_cast<size_t>(m) * kHiddenSize);
+    const uint4* bp4 = branch_peer ? reinterpret_cast<const uint4*>(branch_peer + static_cast<size_t>(m) * kHiddenSize) : nullptr;
     uint4* ho0 = reinterpret_cast<uint4*>(ho + 0 * kHiddenSize);
     uint4* ho1 = reinterpret_cast<uint4*>(ho + 1 * kHiddenSize);
     uint4* ho2 = reinterpret_cast<uint4*>(ho + 2 * kHiddenSize);
@@ -390,12 +444,25 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
             const uint4 v1 = __ldg(hi1 + i);
             const uint4 v2 = __ldg(hi2 + i);
             const uint4 v3 = __ldg(hi3 + i);
-            const uint4 vb = __ldg(br4 + i);
+            uint4 vb = __ldg(br4 + i);
+            uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
+            if (bp4 != nullptr) {
+                const uint4 vp = ld_cv_u4(bp4 + i);
+                const uint32_t up[4] = {vp.x, vp.y, vp.z, vp.w};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t r0u = (rank == 0) ? ub[q] : up[q];
+                    const uint32_t r1u = (rank == 0) ? up[q] : ub[q];
+                    float f0a = __uint_as_float(r0u << 16), f0b = __uint_as_float(r0u & 0xffff0000u);
+                    float f1a = __uint_as_float(r1u << 16), f1b = __uint_as_float(r1u & 0xffff0000u);
+                    __nv_bfloat162 s2 = __floats2bfloat162_rn(f0a + f1a, f0b + f1b);
+                    ub[q] = *reinterpret_cast<const uint32_t*>(&s2);
+                }
+            }
             const uint32_t u0[4] = {v0.x, v0.y, v0.z, v0.w};
             const uint32_t u1[4] = {v1.x, v1.y, v1.z, v1.w};
             const uint32_t u2[4] = {v2.x, v2.y, v2.z, v2.w};
             const uint32_t u3[4] = {v3.x, v3.y, v3.z, v3.w};
-            const uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
             uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
@@ -472,6 +539,17 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
             const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
             xf[d] = f32_to_fp8_e4m3(v * inv_sc);
             if (lane == 0) xs[b] = sc_u8;
+        }
+        return;
+    }
+    if (out_x_i8 != nullptr && out_x_i8_sc != nullptr && out_x_i8_sum8 != nullptr) {
+        __nv_bfloat16* xm = out_x + static_cast<size_t>(m) * kHiddenSize;
+        constexpr int NBLK = kHiddenSize >> 5;
+        for (int b = warp; b < NBLK; b += 16) {
+            const int d = (b << 5) + lane;
+            const __nv_bfloat16 nv = __float2bfloat16(__bfloat162float(s_xcol[d]) * rsqrt_x * __bfloat162float(__ldg(norm_w + d)));
+            xm[d] = nv;
+            quant_warp32_to_i8_eo(__bfloat162float(nv), lane, m, b, NBLK, out_x_i8, out_x_i8_sc, out_x_i8_sum8);
         }
         return;
     }
@@ -1076,7 +1154,8 @@ __global__ void __launch_bounds__(256, 4) k_engram_gate_add_h4(
     const __nv_bfloat16* __restrict__ q_weight,
     const __nv_bfloat16* __restrict__ k_weight,
     const uint8_t* __restrict__ row_image_mask,
-    int M
+    int M,
+    const __nv_bfloat16* __restrict__ kv_hi_12800 = nullptr
 ) {
     const int s = blockIdx.x;
     const int m = blockIdx.y;
@@ -1087,16 +1166,29 @@ __global__ void __launch_bounds__(256, 4) k_engram_gate_add_h4(
     const int lane = tid & 31;
 
     constexpr int D8 = kHiddenSize >> 3; // 640 uint4s
+    constexpr int kHalfOut = kEngramKvOutDim / 2; // 12800
+    const bool split_half = (kv_hi_12800 != nullptr);
     uint4* hs4 = reinterpret_cast<uint4*>(h4 + (static_cast<size_t>(m) * 4 + s) * kHiddenSize);
-    const uint4* ks4  = reinterpret_cast<const uint4*>(kv_25600 + static_cast<size_t>(m) * kEngramKvOutDim + static_cast<size_t>(s) * kHiddenSize);
-    const uint4* val4 = reinterpret_cast<const uint4*>(kv_25600 + static_cast<size_t>(m) * kEngramKvOutDim + 4ULL * kHiddenSize);
+    const uint4* ks4_lo = split_half
+        ? reinterpret_cast<const uint4*>(
+              (s <= 2) ? (kv_25600    + static_cast<size_t>(m) * kHalfOut + static_cast<size_t>(s) * kHiddenSize)
+                       : (kv_hi_12800 + static_cast<size_t>(m) * kHalfOut + 2560ULL))
+        : reinterpret_cast<const uint4*>(kv_25600 + static_cast<size_t>(m) * kEngramKvOutDim + static_cast<size_t>(s) * kHiddenSize);
+    const uint4* ks4_hi = (split_half && s == 2)
+        ? reinterpret_cast<const uint4*>(kv_hi_12800 + static_cast<size_t>(m) * kHalfOut)
+        : nullptr;
+    const uint4* val4 = split_half
+        ? reinterpret_cast<const uint4*>(kv_hi_12800 + static_cast<size_t>(m) * kHalfOut + 7680ULL)
+        : reinterpret_cast<const uint4*>(kv_25600 + static_cast<size_t>(m) * kEngramKvOutDim + 4ULL * kHiddenSize);
     const uint4* qw4  = reinterpret_cast<const uint4*>(q_weight + static_cast<size_t>(s) * kHiddenSize);
     const uint4* kw4  = reinterpret_cast<const uint4*>(k_weight + static_cast<size_t>(s) * kHiddenSize);
 
     float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
     for (int i = tid; i < D8; i += 256) {
         const uint4 hv = __ldg(hs4 + i);
-        const uint4 kv = __ldg(ks4 + i);
+        const uint4 kv = (ks4_hi != nullptr && i >= (D8 >> 1))
+            ? __ldg(ks4_hi + (i - (D8 >> 1)))
+            : __ldg(ks4_lo + i);
         const uint4 qv = __ldg(qw4 + i);
         const uint4 wv = __ldg(kw4 + i);
         const uint32_t hu[4] = {hv.x, hv.y, hv.z, hv.w};
@@ -1257,6 +1349,26 @@ __global__ void __launch_bounds__(256, 4) k_kv_commit_swa_meta(
     const int ring_slot = meta->pos[m] & (kSwaWindow - 1);
     const size_t dst = ((static_cast<size_t>(slot) * kNumLayers + layer_id) * kSwaWindow + ring_slot) * kHeadDim + d;
     win_ring[dst] = kv_win[static_cast<size_t>(m) * kHeadDim + d];
+}
+
+__global__ void __launch_bounds__(256, 4) k_kv_commit_swa_fork_meta(
+    const __nv_bfloat16* __restrict__ kv_win,
+    __nv_bfloat16* __restrict__ win_ring,
+    const attn::BatchRowMeta* __restrict__ meta,
+    int layer_id
+) {
+    const int f = blockIdx.y;
+    const int j = blockIdx.x;
+    if (f >= meta->num_forks) return;
+    const int fslot = meta->fork_slot[f];
+    const int fplen = meta->fork_plen[f];
+    if (fslot < 0 || j >= fplen) return;
+    const int ring_slot = (meta->fork_p0 + j) & (kSwaWindow - 1);
+    __nv_bfloat16* dst = win_ring + ((static_cast<size_t>(fslot) * kNumLayers + layer_id) * kSwaWindow + ring_slot) * kHeadDim;
+    const __nv_bfloat16* src = kv_win + static_cast<size_t>(j) * kHeadDim;
+    const int tid = threadIdx.x;
+    dst[tid]       = src[tid];
+    dst[tid + 256] = src[tid + 256];
 }
 
 // Save trailing odd carry token AFTER k_compress_ratio2_pool completes (zero inter-block race!)
@@ -3772,6 +3884,9 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
     __nv_bfloat16* __restrict__ out,
     uint8_t* __restrict__ out_fp8,
     uint8_t* __restrict__ out_sc_lin,
+    int8_t* __restrict__ out_i8,
+    float* __restrict__ out_i8_sc,
+    int32_t* __restrict__ out_i8_sum8,
     __nv_bfloat16* __restrict__ win_ring,       // nullable: fused kv_commit_swa_ring when non-null!
     const __nv_bfloat16* __restrict__ kv_win_cur,
     const int32_t* __restrict__ d_slot_ids,     // nullable: if null, uses slot_arg
@@ -3869,9 +3984,10 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
     }
     __syncthreads();
 
-    // Fused block-32 FP8 E4M3 quant-dequant -> direct linear MXFP8 (and optional BF16 write)!
+    // Fused block-32 FP8 E4M3 quant-dequant -> direct linear MXFP8 (or Spark INT8-g32 EO) and optional BF16 write!
     uint8_t* dst_fp8 = out_fp8 ? (out_fp8 + head_base * kHeadDim) : nullptr;
     uint8_t* dst_sc  = out_sc_lin ? (out_sc_lin + head_base * (kHeadDim >> 5)) : nullptr;
+    const bool emit_i8 = (out_i8 != nullptr && out_i8_sc != nullptr && out_i8_sum8 != nullptr);
     const int lane = tid & 31;
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
@@ -3885,9 +4001,41 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
             dst_fp8[d] = q8;
             if (lane == 0) dst_sc[d >> 5] = sc_u8;
         }
-        if (dst) {
+        if (dst || emit_i8) {
             float sc = ue8m0_f32(sc_u8);
-            dst[d] = __float2bfloat16(fp8_e4m3_f32(q8) * sc);
+            const __nv_bfloat16 bf = __float2bfloat16(fp8_e4m3_f32(q8) * sc);
+            if (dst) dst[d] = bf;
+            if (emit_i8) {
+                const float vf = __bfloat162float(bf);
+                const float am = warp_max_f32(fabsf(vf));
+                const float isc = (am > 1e-8f) ? (am * (1.0f / 127.0f)) : 0.0f;
+                const float inv_isc = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+                const int qi = (am > 1e-8f) ? max(-127, min(127, __float2int_rn(vf * inv_isc))) : 0;
+                int sq = qi;
+#pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, sh);
+                const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+                const int bshift = ((lane & 7) >> 1) * 8;
+                uint32_t pe = ((lane & 1) == 0) ? (qb << bshift) : 0u;
+                uint32_t po = ((lane & 1) == 1) ? (qb << bshift) : 0u;
+                pe |= __shfl_xor_sync(0xffffffffu, pe, 1);
+                pe |= __shfl_xor_sync(0xffffffffu, pe, 2);
+                pe |= __shfl_xor_sync(0xffffffffu, pe, 4);
+                po |= __shfl_xor_sync(0xffffffffu, po, 1);
+                po |= __shfl_xor_sync(0xffffffffu, po, 2);
+                po |= __shfl_xor_sync(0xffffffffu, po, 4);
+                const size_t blk_idx = head_base * (kHeadDim >> 5) + (d >> 5);
+                if ((lane & 7) == 0) {
+                    const int w = lane >> 3;
+                    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(out_i8 + blk_idx * 32);
+                    dst_u32[w]     = pe;
+                    dst_u32[4 + w] = po;
+                }
+                if (lane == 0) {
+                    out_i8_sc[blk_idx]   = isc;
+                    out_i8_sum8[blk_idx] = sq * 8;
+                }
+            }
         }
     }
 }
@@ -3912,14 +4060,17 @@ static void launch_mhc_fn_and_sinkhorn(
     float* out_pre, float* out_post, float* out_comb,
     int M, cudaStream_t s
 ) {
-    if (M <= 16 || exact_batch_mode()) {
-        const bool wide_sm = (current_device_sm_count() >= 128); // 188-SM RTX PRO -> 192 CTAs (KS=8, 0 atomics!)
+    if (exact_batch_mode()) {
+        const bool use_i8 = (hc.fn_i8 != nullptr && hc.fn_i8_sc != nullptr && M <= 32);
+        const bool wide_sm = !use_i8 && (current_device_sm_count() >= 128); // 188-SM RTX PRO -> 192 CTAs (KS=8, 0 atomics!)
         const int ks = wide_sm ? 8 : 4;
         const dim3 g(24, ks, 1);
         for (int off = 0; off < M; off += 16) {
             const int cur = std::min(16, M - off);
             const __nv_bfloat16* hm = h4 + static_cast<size_t>(off) * (kHcMult * kHiddenSize);
-            if (wide_sm) {
+            if (use_i8) {
+                spark_mhc_fn_gemv_i8(hm, hc.fn_i8, hc.fn_i8_sc, scr.d_part, cur, s);
+            } else if (wide_sm) {
                 if (cur == 1)      k_mhc_fn_gemv_mr<1,  8><<<g, 256, 0, s>>>(hm, hc.fn, scr.d_part, cur);
                 else if (cur <= 2) k_mhc_fn_gemv_mr<2,  8><<<g, 256, 0, s>>>(hm, hc.fn, scr.d_part, cur);
                 else if (cur <= 4) k_mhc_fn_gemv_mr<4,  8><<<g, 256, 0, s>>>(hm, hc.fn, scr.d_part, cur);
@@ -3952,14 +4103,18 @@ void mhc_pre_and_norm(
     const __nv_bfloat16* h4, const float* prev_pre, const HcWeights& hc, const __nv_bfloat16* norm_w,
     float* out_pre, float* out_post, float* out_comb, __nv_bfloat16* out_x, int M, cudaStream_t s,
     uint8_t* out_x_fp8, uint8_t* out_x_sc_lin,
-    cudaStream_t aux_stream, cudaEvent_t ev_go, cudaEvent_t ev_done
+    cudaStream_t aux_stream, cudaEvent_t ev_go, cudaEvent_t ev_done,
+    int8_t* out_x_i8, float* out_x_i8_sc, int32_t* out_x_i8_sum8
 ) {
     if (M <= 0) return;
     auto& scr = current_mhc_scratch();
     scr.ensure(M);
     k_mhc_collapse_rsqrt<<<M, 512, 0, s>>>(h4, prev_pre, norm_w, out_x, scr.d_rsqrt,
                                            (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
-                                           (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr, M);
+                                           (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+                                           (M <= 32) ? out_x_i8 : nullptr,
+                                           (M <= 32) ? out_x_i8_sc : nullptr,
+                                           (M <= 32) ? out_x_i8_sum8 : nullptr, M);
     if (aux_stream && ev_go && ev_done) {
         CUDA_CHECK(cudaEventRecord(ev_go, s));
         CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_go, 0));
@@ -3986,16 +4141,20 @@ void mhc_post_and_next_pre(
     const float* next_prev_pre, const HcWeights& next_hc, const __nv_bfloat16* next_norm_w,
     float* out_pre, float* out_post, float* out_comb, __nv_bfloat16* out_x, int M, cudaStream_t s,
     uint8_t* out_x_fp8, uint8_t* out_x_sc_lin,
-    cudaStream_t aux_stream, cudaEvent_t ev_go, cudaEvent_t ev_done
+    cudaStream_t aux_stream, cudaEvent_t ev_go, cudaEvent_t ev_done,
+    int8_t* out_x_i8, float* out_x_i8_sc, int32_t* out_x_i8_sum8
 ) {
     if (M <= 0) return;
     auto& scr = current_mhc_scratch();
     scr.ensure(M);
     k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
-        h4_in, branch, prev_post, prev_comb, h4_out,
+        h4_in, branch, nullptr, 0, prev_post, prev_comb, h4_out,
         next_prev_pre, next_norm_w, out_x, scr.d_rsqrt,
         (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
-        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr, M);
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M);
     if (aux_stream && ev_go && ev_done) {
         CUDA_CHECK(cudaEventRecord(ev_go, s));
         CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_go, 0));
@@ -4004,6 +4163,37 @@ void mhc_post_and_next_pre(
     } else {
         launch_mhc_fn_and_sinkhorn(scr, h4_out, next_hc, out_pre, out_post, out_comb, M, s);
     }
+}
+
+void mhc_post_collapse_roce(
+    const __nv_bfloat16* branch,
+    const __nv_bfloat16* branch_peer,
+    int rank,
+    const __nv_bfloat16* h4_in,
+    const float* prev_post,
+    const float* prev_comb,
+    __nv_bfloat16* h4_out,
+    const float* next_prev_pre,
+    const __nv_bfloat16* next_norm_w,
+    __nv_bfloat16* out_x,
+    float* out_rsqrt_h,
+    uint8_t* out_x_fp8,
+    uint8_t* out_x_sc_lin,
+    int8_t*  out_x_i8,
+    float*   out_x_i8_sc,
+    int32_t* out_x_i8_sum8,
+    int M,
+    cudaStream_t s
+) {
+    if (M <= 0) return;
+    k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
+        h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M);
 }
 
 float* mhc_ensure_rsqrt_ptr(int M) {
@@ -4077,11 +4267,12 @@ void act_quant_dequant_fp8_inplace(__nv_bfloat16* x, int M, int D, cudaStream_t 
 void engram_gate_add_h4(
     __nv_bfloat16* h4, const __nv_bfloat16* kv_25600,
     const __nv_bfloat16* q_weight, const __nv_bfloat16* k_weight,
-    const uint8_t* row_image_mask, int M, cudaStream_t s
+    const uint8_t* row_image_mask, int M, cudaStream_t s,
+    const __nv_bfloat16* kv_hi_12800
 ) {
     if (M <= 0) return;
     dim3 g(4, M, 1);
-    k_engram_gate_add_h4<<<g, 256, 0, s>>>(h4, kv_25600, q_weight, k_weight, row_image_mask, M);
+    k_engram_gate_add_h4<<<g, 256, 0, s>>>(h4, kv_25600, q_weight, k_weight, row_image_mask, M, kv_hi_12800);
 }
 
 } // namespace kernels
@@ -4416,6 +4607,48 @@ bool KvPool::fork_prefix(int src_slot, int dst_slot, int prefix_len, cudaStream_
     }
     sync_page_table(dst_slot, stream);
     return true;
+}
+
+void KvPool::adopt_slot_move(int src_slot, int dst_slot, cudaStream_t stream) {
+    if (src_slot == dst_slot) return;
+    auto& src = slots_[src_slot];
+    auto& dst = slots_[dst_slot];
+
+    // Release dst's old pages and take ownership of src's pages without touching refcounts!
+    for (int k = 0; k < 4; ++k) {
+        for (int pid : dst.pages[k]) release_page(pid);
+        dst.pages[k] = std::move(src.pages[k]);
+        src.pages[k].clear();
+        dst.comp_len[k] = src.comp_len[k];
+        src.comp_len[k] = 0;
+    }
+    dst.seq_len = src.seq_len;
+    dst.snap_seq_len = -1;
+    for (int i = 0; i < 3; ++i) {
+        dst.carry_valid[i] = src.carry_valid[i];
+        dst.carry_pos[i]   = src.carry_pos[i];
+        src.carry_valid[i] = 0;
+        src.carry_pos[i]   = -1;
+    }
+    src.seq_len = 0;
+    src.snap_seq_len = -1;
+
+    const size_t ring_bytes = static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16);
+    CUDA_CHECK(cudaMemcpyAsync(
+        d_win_ring_ + static_cast<size_t>(dst_slot) * (kNumLayers * kSwaWindow * kHeadDim),
+        d_win_ring_ + static_cast<size_t>(src_slot) * (kNumLayers * kSwaWindow * kHeadDim),
+        ring_bytes, cudaMemcpyDeviceToDevice, stream));
+    const size_t c_elems = 3ULL * kHeadDim;
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_ckv_ + static_cast<size_t>(dst_slot) * c_elems,
+                               d_carry_ckv_ + static_cast<size_t>(src_slot) * c_elems,
+                               c_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_cscore_ + static_cast<size_t>(dst_slot) * c_elems,
+                               d_carry_cscore_ + static_cast<size_t>(src_slot) * c_elems,
+                               c_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_pos_ + static_cast<size_t>(dst_slot) * 3,
+                               d_carry_pos_ + static_cast<size_t>(src_slot) * 3,
+                               3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+    sync_page_table(dst_slot, stream);
 }
 
 void KvPool::capture_checkpoint(int s, KvCheckpoint& out, cudaStream_t stream) {
@@ -4786,7 +5019,10 @@ bool AttnWorkspace::init(int max_m, int max_ctx_tokens, int heads_per_rank, int 
     max_M = max_m;
     max_ctx = max_ctx_tokens;
     heads_local = heads_per_rank;
-    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? 64 : 16); // 96 on 4x (37.7 MiB), 64 on 2x (50.3 MiB), 16 on tight 1x
+    int dev_id = 0, is_uma_dev = 0;
+    cudaGetDevice(&dev_id);
+    cudaDeviceGetAttribute(&is_uma_dev, cudaDevAttrIntegrated, dev_id);
+    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? 64 : (is_uma_dev ? 32 : 16)); // 96 on 4x, 64 on 2x, 32 on 1x Spark UMA, 16 on tight 1x discrete
     kv_world_size = std::max(1, kv_ws);
     local_pages_cap = std::max(1, local_pages);
     idx_score_batch = 16;
@@ -4857,6 +5093,13 @@ void kv_commit_swa_ring_meta(KvPool& pool, int layer_id,
     if (M <= 0) return;
     dim3 g(M, kHeadDim / 256, 1);
     k_kv_commit_swa_meta<<<g, 256, 0, s>>>(kv_win, pool.d_win_ring(), d_meta, layer_id, M);
+}
+
+void kv_commit_swa_fork_meta(KvPool& pool, int layer_id,
+                             const __nv_bfloat16* kv_win,
+                             const BatchRowMeta* d_meta, cudaStream_t s) {
+    dim3 g(8, kMaxYTreeForks, 1);
+    k_kv_commit_swa_fork_meta<<<g, 256, 0, s>>>(kv_win, pool.d_win_ring(), d_meta, layer_id);
 }
 
 void kv_compress_and_store(
@@ -5532,7 +5775,7 @@ void csa2_sparse_flash_attn(
     const int32_t* topk_stg = use_staged ? aws.d_topk_staged : nullptr;
     const uint8_t* kv_stg   = use_staged ? aws.d_kv_stage_all : nullptr;
 
-    if (M <= 16 && !out_fp8_swz128x4 && topk_row_off == 0 && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
+    if (kernels::exact_batch_mode() && M <= 16 && !out_fp8_swz128x4 && topk_row_off == 0 && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
         const int ns = kSplitKvNumSplits;
         const dim3 grid_p(M, (heads_local + 15) / 16, ns);
         k_csa2_splitkv_part<<<grid_p, 128, 0, s>>>(
@@ -5546,7 +5789,7 @@ void csa2_sparse_flash_attn(
         k_csa2_splitkv_merge<<<grid_m, 256, 0, s>>>(
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             post_inv_freq, nullptr, skip_bf16 ? nullptr : attn_out,
-            out_fp8, out_sc_lin,
+            out_fp8, out_sc_lin, nullptr, nullptr, nullptr,
             fuse_commit_swa ? pool.d_win_ring() : nullptr,
             fuse_commit_swa ? kv_win_cur : nullptr,
             nullptr, slot, layer_id,
@@ -5589,7 +5832,10 @@ void csa2_sparse_flash_attn_meta(
     const double* post_inv_freq,
     uint8_t* out_fp8,
     uint8_t* out_sc_lin,
-    bool fuse_commit_swa
+    bool fuse_commit_swa,
+    int8_t*  out_i8,
+    float*   out_i8_sc,
+    int32_t* out_i8_sum8
 ) {
     const bool use_staged = (ratio > 0 && pool.kv_world_size() > 1 &&
                              aws.d_topk_staged != nullptr && aws.d_kv_stage_all != nullptr);
@@ -5606,11 +5852,15 @@ void csa2_sparse_flash_attn_meta(
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             d_meta, 0, layer_id, 0, M, heads_local, ratio);
         const dim3 grid_m(M, heads_local, 1);
-        const bool skip_bf16 = (post_inv_freq != nullptr && out_fp8 != nullptr && out_sc_lin != nullptr);
+        const bool emit_i8 = (post_inv_freq != nullptr && out_i8 != nullptr && out_i8_sc != nullptr && out_i8_sum8 != nullptr);
+        const bool skip_bf16 = (post_inv_freq != nullptr && ((out_fp8 != nullptr && out_sc_lin != nullptr) || emit_i8));
         k_csa2_splitkv_merge<<<grid_m, 256, 0, s>>>(
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             post_inv_freq, d_meta->pos, skip_bf16 ? nullptr : attn_out,
             out_fp8, out_sc_lin,
+            emit_i8 ? out_i8 : nullptr,
+            emit_i8 ? out_i8_sc : nullptr,
+            emit_i8 ? out_i8_sum8 : nullptr,
             fuse_commit_swa ? pool.d_win_ring() : nullptr,
             fuse_commit_swa ? kv_win_cur : nullptr,
             d_meta->slot_id, 0, layer_id,

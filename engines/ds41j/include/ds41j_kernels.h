@@ -9,6 +9,8 @@
 #include <cublasLt.h>
 #include <cstdint>
 
+namespace ds41j::comm { class DirectComm; }
+
 namespace ds41j::kernels {
 
 // Thread-local exact-batch flag: when active (forward_batch_meta / DSpark draft_block_batch),
@@ -32,6 +34,10 @@ struct MxFp8Workspace {
     uint8_t* d_x_fp8 = nullptr;             // [max_M, max_K] FP8 E4M3
     uint8_t* d_x_sc_swz = nullptr;          // [max_M_pad, max_K/32_pad] 128x4 swizzled UE8M0
     uint8_t* d_x_sc_lin = nullptr;          // [max_lin_M, max_K/32] linear UE8M0 for M<=max_lin_M MMA TC!
+    int8_t*  d_x_i8 = nullptr;              // [32, max_K] Spark UMA INT8-g32 decode scratch (~1 MiB)
+    float*   d_x_i8_sc = nullptr;           // [32, max_K/32] F32 group scales
+    int32_t* d_x_i8_sum8 = nullptr;         // [32, max_K/32] 8*sum(x_i8) bias correction
+    bool     last_x_is_i8 = false;
     float*   d_splitk = nullptr;            // [16 * max_lin_M * 8192] F32 deterministic Split-K scratch
     float*   d_splitk_b = nullptr;          // [16 * max_lin_M * 4096] F32 second Split-K scratch for fused dual_swiglu
     size_t   splitk_cap_elems = 0;
@@ -46,6 +52,48 @@ struct MxFp8Workspace {
 // Swizzle row-major [N, K/32] UE8M0 scales into Blackwell cuBLASLt 128x4 block-scale layout
 size_t mxfp8_swizzled_scale_bytes(int N, int K);
 void   mxfp8_swizzle_scales_gpu(const uint8_t* d_raw, uint8_t* d_swz, int N, int K, cudaStream_t s);
+
+// Optional DGX Spark UMA (273 GB/s LPDDR5X) INT4/INT8 Decode Shadow API (0 B / untouched on RTX PRO)
+bool   spark_i4_decode_active(int M) noexcept;
+size_t mxfp8_int4_shadow_w_bytes(int N, int K);
+size_t mxfp8_int4_shadow_s_bytes(int N, int K);
+void   mxfp8_build_int4_shadow_gpu(const uint8_t* w_fp8, const uint8_t* sc_raw,
+                                   uint32_t* d_w_i4, void* d_s_i4, int N, int K, cudaStream_t s);
+void   affine_head_build_i4_shadow_gpu(const AffineLinear& head, uint32_t* d_w_i4, void* d_s_i4, cudaStream_t s,
+                                       float* d_row_err_l2 = nullptr, float* d_row_w_l2 = nullptr);
+void   hc_build_i8_shadow_gpu(const float* fn_f32, int8_t* d_fn_i8, float* d_fn_sc, cudaStream_t s);
+void   router_build_i8_shadow_gpu(const void* gate_bf16, int8_t* d_w_i8, float* d_s_i8, int E, int K, cudaStream_t s);
+void   spark_mhc_fn_gemv_i8(const __nv_bfloat16* h4, const int8_t* fn_i8, const float* fn_sc,
+                            float* out_part, int cur, cudaStream_t s);
+bool   spark_router_logits_i8(const __nv_bfloat16* x, const int8_t* gate_w_i8, const float* gate_s_i8,
+                              float* d_logits, int M, int E, cudaStream_t s, int* out_sk = nullptr,
+                              const float** out_xs = nullptr);
+void   affine_head_i4_dp4a(MxFp8Workspace& ws, const AffineLinear& head, const __nv_bfloat16* x,
+                           float* out_logits, int M, cudaStream_t s);
+bool   affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, const __nv_bfloat16* x,
+                                   float* out_logits, int M, cudaStream_t s,
+                                   ds41j::comm::DirectComm* comm = nullptr);
+bool   spark_i4_linear(MxFp8Workspace& ws, const __nv_bfloat16* x, const MxFp8Linear& w,
+                       __nv_bfloat16* y, int M, cudaStream_t s, bool x_already_quantized = false);
+bool   spark_i4_dual_linear(MxFp8Workspace& ws, const __nv_bfloat16* x,
+                            const MxFp8Linear& w0, __nv_bfloat16* y0,
+                            const MxFp8Linear& w1, __nv_bfloat16* y1,
+                            int M, cudaStream_t s, bool x_already_quantized = false);
+bool   spark_i4_qkv_fused_decode(MxFp8Workspace& ws, const __nv_bfloat16* x_norm,
+                                 const MxFp8Linear& wq_a, const __nv_bfloat16* q_norm_w,
+                                 const MxFp8Linear& wq_b, const MxFp8Linear& wkv,
+                                 const __nv_bfloat16* kv_norm_w, const double* d_inv_freq,
+                                 const int32_t* d_pos, int start_pos,
+                                 __nv_bfloat16* d_qr_out, __nv_bfloat16* d_q_out,
+                                 __nv_bfloat16* d_kv_win_out, int M, cudaStream_t s,
+                                 bool x_already_quantized, bool skip_kv_qdq);
+bool   spark_i4_dual_swiglu(MxFp8Workspace& ws, const __nv_bfloat16* x,
+                            const MxFp8Linear& w_gate, const MxFp8Linear& w_up,
+                            __nv_bfloat16* y_out, int M, float limit,
+                            cudaStream_t s, bool x_already_quantized = false);
+bool   spark_i4_grouped_woa(MxFp8Workspace& ws, const __nv_bfloat16* attn_out,
+                            const MxFp8Linear& wo_a, __nv_bfloat16* o_mid,
+                            int M, int G, cudaStream_t s, bool x_already_quantized = false);
 
 // Quantize BF16 [M, K] -> FP8 E4M3 + 128x4 swizzled UE8M0 (exact IEEE pow2 ceil(amax/448))
 void mxfp8_quantize_act(const __nv_bfloat16* x, uint8_t* out_fp8, uint8_t* out_sc_swz,
@@ -186,7 +234,10 @@ struct MoeWorkspace {
     int32_t* d_inv_sorted_pos = nullptr;    // [max_M * 6] (route -> sorted_pos, for contiguous sorted epilogue!)
     int32_t* d_tile_meta  = nullptr;        // [max_tiles * 4] (e, start, count, n_block)
     int32_t* d_num_tiles  = nullptr;        // [1]
-    int32_t* d_tile_ctr   = nullptr;        // [1]
+    int32_t* d_tile_ctr   = nullptr;        // [4]
+    float*   d_pf_xout_g  = nullptr;        // [dec_routes, 4] pre-gathered L2-hot Gate outliers (Spark decode)
+    float*   d_pf_xout_u  = nullptr;        // [dec_routes, 4] pre-gathered L2-hot Up outliers (Spark decode)
+    float*   d_pf_xout_dn = nullptr;        // [dec_routes, 4] pre-gathered L2-hot Down outliers (Spark decode)
 
     // Shared expert scratch
     __nv_bfloat16* d_sh_g = nullptr;        // [max_M, I_rank]
@@ -215,7 +266,9 @@ void moe_router_1214(
     float*   out_wts,                       // [M, topk]
     int M, int E, int topk, float routed_scale,
     cudaStream_t s,
-    cublasLtHandle_t lt = nullptr
+    cublasLtHandle_t lt = nullptr,
+    const int8_t* gate_w_i8 = nullptr,
+    const float*  gate_s_i8 = nullptr
 );
 
 // Full routed JANGHT MoE forward (auto-dispatches M=1 lean megakernel, M=2..16 grouped TC megakernel,
@@ -263,7 +316,10 @@ void mhc_pre_and_norm(
     uint8_t* out_x_sc_lin = nullptr,
     cudaStream_t aux_stream = nullptr,      // optional concurrent stream for hc_fn+Sinkhorn overlap!
     cudaEvent_t ev_go = nullptr,
-    cudaEvent_t ev_done = nullptr
+    cudaEvent_t ev_done = nullptr,
+    int8_t*  out_x_i8 = nullptr,            // optional fused Spark UMA INT8-g32 quant!
+    float*   out_x_i8_sc = nullptr,
+    int32_t* out_x_i8_sum8 = nullptr
 );
 
 // Update 4-stream residual: h4_out[s] = post[s] * branch + sum_j comb[s, j] * h4_in[j]
@@ -299,7 +355,32 @@ void mhc_post_and_next_pre(
     uint8_t* out_x_sc_lin = nullptr,
     cudaStream_t aux_stream = nullptr,      // optional concurrent stream for hc_fn+Sinkhorn overlap!
     cudaEvent_t ev_go = nullptr,
-    cudaEvent_t ev_done = nullptr
+    cudaEvent_t ev_done = nullptr,
+    int8_t*  out_x_i8 = nullptr,            // optional fused Spark UMA INT8-g32 quant!
+    float*   out_x_i8_sc = nullptr,
+    int32_t* out_x_i8_sum8 = nullptr
+);
+
+// Fused RoCEv2 Reduce(branch + peer) + mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional FP8/INT8!
+void mhc_post_collapse_roce(
+    const __nv_bfloat16* branch,
+    const __nv_bfloat16* branch_peer,
+    int rank,
+    const __nv_bfloat16* h4_in,
+    const float* prev_post,
+    const float* prev_comb,
+    __nv_bfloat16* h4_out,
+    const float* next_prev_pre,
+    const __nv_bfloat16* next_norm_w,
+    __nv_bfloat16* out_x,
+    float* out_rsqrt_h,
+    uint8_t* out_x_fp8,
+    uint8_t* out_x_sc_lin,
+    int8_t*  out_x_i8,
+    float*   out_x_i8_sc,
+    int32_t* out_x_i8_sum8,
+    int M,
+    cudaStream_t s
 );
 
 // Helpers paired with fused comm::allreduce_bf16_mhc_post_collapse (writes d_rsqrt, then launches hc_fn+Sinkhorn!)
@@ -360,7 +441,8 @@ void engram_gate_add_h4(
     const __nv_bfloat16* k_weight,
     const uint8_t* row_image_mask,          // nullable: 1 => skip Engram on image token
     int M,
-    cudaStream_t s
+    cudaStream_t s,
+    const __nv_bfloat16* kv_hi_12800 = nullptr
 );
 
 // ============================================================================
@@ -371,6 +453,13 @@ void affine_embed_lookup(
     const int32_t* d_token_ids,             // [M]
     __nv_bfloat16* d_out,                   // [M, 5120]
     int M, int vocab_offset,
+    cudaStream_t s
+);
+
+void affine_dequant_rows_to_bf16(
+    const AffineLinear& w,
+    int row_off, int n_rows,
+    __nv_bfloat16* out_bf16,
     cudaStream_t s
 );
 

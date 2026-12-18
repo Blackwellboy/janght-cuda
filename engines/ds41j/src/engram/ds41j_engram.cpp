@@ -562,7 +562,6 @@ struct EngramStore::Impl {
         const size_t n_workers = workers.size();
         const uint32_t align = using_dio ? dio_align : 1u;
         const uint32_t stride = slot_stride;
-        const uint32_t max_batch_rows = scales_resident ? RawIoUring::kQueueDepth : (RawIoUring::kQueueDepth / 2u);
 
         std::vector<RawIoUring::ReadReq> reqs(RawIoUring::kQueueDepth);
         std::vector<uint32_t> w_in_off(RawIoUring::kQueueDepth);
@@ -585,6 +584,7 @@ struct EngramStore::Impl {
             const auto& lf = files[cur_layer_slot];
             const int fd = using_dio ? lf.fd_dio : lf.fd_buf;
             const uint8_t* res_sc = lf.scale_ram;
+            const uint32_t max_batch_rows = res_sc ? RawIoUring::kQueueDepth : (RawIoUring::kQueueDepth / 2u);
             RawIoUring& ring = workers[wid].ring;
             uint64_t local_reads = 0;
             uint64_t local_bytes = 0;
@@ -1074,20 +1074,32 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
         ((impl->files[0].s_off & 7ULL)   == 0) && ((impl->files[1].s_off & 7ULL)   == 0);
     impl->slot_stride = aligned_ws ? std::max(impl->dio_align, 512u) : std::max(impl->dio_align * 2u, 1024u);
 
-    // Wave 5A-1: Auto-size resident scales (~6.14 GiB) & demand-paged flat 4-way FP8 cache from MemAvailable
-    // (100% UMA-safe on DGX Spark where MemAvailable < 24 GiB; full 32 GiB + resident scales on 128 GiB RTX PRO hosts!)
+    // Wave 5A-1 + Spark UMA: Auto-size resident UE8M0 scales (~2.86 GiB/layer, ~5.72 GiB total)
+    // and demand-paged flat 4-way FP8 cache from MemAvailable:
+    //   - Both L1 + L14 scales resident when MemAvailable >= total_scale_bytes + 4 GiB (RTX PRO + 1x Spark)
+    //   - Layer-1 scale resident when MemAvailable >= s0_bytes + 3 GiB (2x Spark UMA!)
     const size_t mem_avail = query_mem_available_bytes();
+    const size_t s0_bytes = static_cast<size_t>(impl->files[0].s_nbytes);
     const size_t total_scale_bytes = static_cast<size_t>(impl->files[0].s_nbytes + impl->files[1].s_nbytes);
     int res_sc_mode = cfg.resident_scales;
     if (const char* env_rs = std::getenv("DS41J_ENGRAM_RESIDENT_SCALES")) {
         res_sc_mode = (std::atoi(env_rs) != 0) ? 1 : 0;
     }
-    const bool want_resident_scales = (res_sc_mode == 1) ||
-        (res_sc_mode < 0 && mem_avail >= total_scale_bytes + (24ULL << 30));
+    int n_res_layers = 0;
+    if (res_sc_mode == 1) {
+        n_res_layers = 2;
+    } else if (res_sc_mode < 0) {
+        if (total_scale_bytes > 0 && mem_avail >= total_scale_bytes + (11ULL << 30)) {
+            n_res_layers = 2;
+        } else if (s0_bytes > 0 && mem_avail >= s0_bytes + (8ULL << 30)) {
+            n_res_layers = 1;
+        }
+    }
 
-    if (want_resident_scales && total_scale_bytes > 0) {
+    size_t used_scale_bytes = 0;
+    if (n_res_layers > 0 && total_scale_bytes > 0) {
         bool sc_ok = true;
-        for (int l = 0; l < 2 && sc_ok; ++l) {
+        for (int l = 0; l < n_res_layers && sc_ok; ++l) {
             const size_t nb = static_cast<size_t>(impl->files[l].s_nbytes);
             void* sp = ::mmap(nullptr, nb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (sp == MAP_FAILED) { sc_ok = false; break; }
@@ -1098,9 +1110,9 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
             impl->files[l].scale_ram_bytes = nb;
         }
         if (sc_ok) {
-            // Parallel 8-thread sequential read of both scale tables (~0.6-0.8s @ 8-10 GB/s NVMe!)
+            // Parallel 8-thread sequential read of resident scale table(s)
             std::atomic<bool> io_fail{false};
-            for (int l = 0; l < 2 && !io_fail.load(); ++l) {
+            for (int l = 0; l < n_res_layers && !io_fail.load(); ++l) {
                 const int fd = impl->files[l].fd_buf;
                 const uint64_t base_off = impl->files[l].s_off;
                 const size_t nb = impl->files[l].scale_ram_bytes;
@@ -1132,7 +1144,8 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
 #endif
             }
             if (!io_fail.load()) {
-                impl->scales_resident = true;
+                impl->scales_resident = (n_res_layers > 0);
+                for (int l = 0; l < n_res_layers; ++l) used_scale_bytes += impl->files[l].scale_ram_bytes;
             } else {
                 for (int l = 0; l < 2; ++l) {
                     if (impl->files[l].scale_ram) {
@@ -1150,20 +1163,22 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
         long mib = std::atol(env_cm);
         if (mib >= 0) cache_bytes = static_cast<size_t>(mib) << 20;
     } else if (cache_bytes == 0) {
-        const size_t avail_after = (mem_avail > total_scale_bytes && impl->scales_resident)
-            ? (mem_avail - total_scale_bytes) : mem_avail;
+        const size_t avail_after = (mem_avail > used_scale_bytes) ? (mem_avail - used_scale_bytes) : 0ULL;
         if (avail_after >= (40ULL << 30)) {
             cache_bytes = 8ULL << 30;       // 8 GiB pre-faulted flat 4-way FP8 (~31M rows, 0ms cold faults!)
         } else if (avail_after >= (24ULL << 30)) {
             cache_bytes = 4ULL << 30;
+        } else if (avail_after >= (14ULL << 30)) {
+            cache_bytes = 2ULL << 30;       // 2 GiB safe default for 1x DGX Spark UMA
         } else {
-            cache_bytes = 2ULL << 30;       // 2 GiB safe default for DGX Spark UMA / smaller hosts
+            cache_bytes = 1ULL << 30;       // 1 GiB tight-UMA safe fallback (leaves 6+ GiB free on 2x Spark!)
         }
     }
     impl->cache_budget_bytes = cache_bytes;
-    if (!impl->cache.init(cache_bytes, /*store_scale=*/!impl->scales_resident)) {
-        impl->cache.init(2ULL << 30, !impl->scales_resident);
-        impl->cache_budget_bytes = 2ULL << 30;
+    const bool all_scales_res = (impl->files[0].scale_ram != nullptr && impl->files[1].scale_ram != nullptr);
+    if (!impl->cache.init(cache_bytes, /*store_scale=*/!all_scales_res)) {
+        impl->cache.init(1ULL << 30, !all_scales_res);
+        impl->cache_budget_bytes = 1ULL << 30;
     }
 
     // Initialize parallel io_uring workers (up to 16, clamped to available CPU cores)
