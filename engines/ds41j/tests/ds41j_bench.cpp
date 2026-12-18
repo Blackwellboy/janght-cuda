@@ -585,13 +585,13 @@ int main(int argc, char** argv) {
 
     // 5. Continuous Batching (B = 1, 2, 4, 8, 16) + Batched Adaptive DSpark + 0-ULP Per-Slot Parity!
     if (run_batch) {
-        std::printf("\n[5/6] Continuous Batching + Batched Adaptive DSpark (B = 1, 2, 4, 8, 16)...\n");
+        std::printf("\n[5/6] Continuous Batching + Batched Adaptive DSpark (B = 1, 2, 4, 8, 16, 32)...\n");
         const std::vector<std::vector<int32_t>> real_bank = {
             real_prompt_prose(), real_prompt_code(), real_prompt_json(), real_prompt_reasoning()
         };
         auto run_batch_suite = [&](const char* suite_name, bool use_real_prompts, uint64_t salt_tag) {
             std::printf("  --- %s ---\n", suite_name);
-            std::vector<int> batches = {1, 2, 4, 8, 16};
+            std::vector<int> batches = {1, 2, 4, 8, 16, 32};
             for (int B : batches) {
                 if (static_cast<uint32_t>(B) > max_slots) continue;
                 std::vector<std::vector<int32_t>> prompts(B);
@@ -600,7 +600,7 @@ int main(int argc, char** argv) {
                     if (use_real_prompts) {
                         prompts[b] = real_bank[b % real_bank.size()];
                         if (b >= 4) {
-                            // Slightly vary prompt suffix so all B=16 slots are distinct requests (no shared prefix cache!)
+                            // Slightly vary prompt suffix so all B slots are distinct requests (no shared prefix cache!)
                             prompts[b].insert(prompts[b].end() - 1, 300 + b * 17);
                         }
                     } else {
@@ -610,7 +610,7 @@ int main(int argc, char** argv) {
                 }
                 // Reference single-request greedy output for slot 0 to verify 0-ULP Continuous Batching parity!
                 GenResult ref_b0{};
-                if (B == 2 || B == 4 || B == 16) {
+                if (B == 2 || B == 4 || B == 8 || B == 16 || B == 32) {
                     run_single_request(eng, next_req_id++, prompts[0], 64, 0.0f, 42, salt_tag + 99000 + B, true, ref_b0);
                 }
                 // Submit all B requests simultaneously

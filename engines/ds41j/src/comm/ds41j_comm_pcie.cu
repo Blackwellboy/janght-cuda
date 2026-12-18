@@ -360,13 +360,13 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allreduce(
 
 // ============================================================================
 // 1b. Fused 32-CTA PCIe P2P AllReduce + mHC Post-Combine + Next Collapse
-//     + 32-CTA L2 Deterministic RMSNorm + Direct Linear MXFP8 Quant (M <= 16!)
+//     + 32-CTA L2 Deterministic RMSNorm + Direct Linear MXFP8 Quant (M <= 96!)
 //     - Eliminates 77 kernel launches & 77 d_branch global round-trips/step!
 //     - 32 CTAs x 160 dims (5 x 32-elem MXFP8 blocks) = 5120 exact!
-//     - 0-ULP bit-exact with unfused k_mhc_post_combine_collapse_rsqrt (identical
-//       32-chunk x 20-uint4 warp reduction tree!) & 100% CUDA-Graph replay safe!
+//     - MultiTile loops m0 in 16-row tiles inside the SAME kernel -> 5 KiB SMEM,
+//       0 spills, 100% 0-ULP bit-exact M=1 == M=6 == M=64 == M=96!
 // ============================================================================
-template <int W, bool OneShot = false>
+template <int W, bool OneShot = false, bool MultiTile = false>
 __global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
     const __nv_bfloat16* __restrict__ d_branch,       // [M, 5120]
     const __nv_bfloat16* __restrict__ d_h4_in,        // [M, 4, 5120]
@@ -483,162 +483,175 @@ __global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
     }
 
     // 2. Register-fused rank-ordered FP32 AR + mHC Post-Combine + Next Collapse + partial (sq_h, sq_x)
+    //    Tiled in 16-row blocks when MultiTile == true (handles M=1..96 in 5 KiB SMEM, 0 spills!)
     const uint4* recv0 = (r == 0) ? nullptr : (static_cast<const uint4*>(a.my_recv_src[slot][0]) + cta_recv_base);
     const uint4* recv1 = (r == 1) ? nullptr : (static_cast<const uint4*>(a.my_recv_src[slot][1]) + cta_recv_base);
     const uint4* recv2 = (W == 4 && r != 2) ? (static_cast<const uint4*>(a.my_recv_src[slot][2]) + cta_recv_base) : nullptr;
     const uint4* recv3 = (W == 4 && r != 3) ? (static_cast<const uint4*>(a.my_recv_src[slot][3]) + cta_recv_base) : nullptr;
 
-    for (int m = warp; m < M; m += 4) {
-        const float pm0 = d_post[m * 4 + 0], pm1 = d_post[m * 4 + 1],
-                    pm2 = d_post[m * 4 + 2], pm3 = d_post[m * 4 + 3];
-        const float* cm = d_comb + m * 16;
-        const float c00 = cm[0],  c01 = cm[1],  c02 = cm[2],  c03 = cm[3];
-        const float c10 = cm[4],  c11 = cm[5],  c12 = cm[6],  c13 = cm[7];
-        const float c20 = cm[8],  c21 = cm[9],  c22 = cm[10], c23 = cm[11];
-        const float c30 = cm[12], c31 = cm[13], c32 = cm[14], c33 = cm[15];
-        const float p0 = d_next_pre[m * 4 + 0], p1 = d_next_pre[m * 4 + 1],
-                    p2 = d_next_pre[m * 4 + 2], p3 = d_next_pre[m * 4 + 3];
-
-        float sq_h = 0.0f;
-        float sq_x = 0.0f;
-
-        if (lane < SLICE_U4) {
-            const int col_u4 = b * SLICE_U4 + lane;
-            const size_t br_idx = static_cast<size_t>(m) * D8 + col_u4;
-            const size_t rx_idx = static_cast<size_t>(m) * SLICE_U4 + lane;
-
-            uint4 vb;
-            if constexpr (W == 2) {
-                const uint4 v0 = (r == 0) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv0 + rx_idx);
-                const uint4 v1 = (r == 1) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv1 + rx_idx);
-                vb = reduce_u4_bf16_w2(v0, v1);
-            } else {
-                const uint4 v0 = (r == 0) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv0 + rx_idx);
-                const uint4 v1 = (r == 1) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv1 + rx_idx);
-                const uint4 v2 = (r == 2) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv2 + rx_idx);
-                const uint4 v3 = (r == 3) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv3 + rx_idx);
-                vb = reduce_u4_bf16_w4(v0, v1, v2, v3);
-            }
-
-            const __nv_bfloat16* hi = d_h4_in  + static_cast<size_t>(m) * (4 * kHiddenSize);
-            __nv_bfloat16*       ho = d_h4_out + static_cast<size_t>(m) * (4 * kHiddenSize);
-            const uint4 h0 = __ldg(reinterpret_cast<const uint4*>(hi + 0 * kHiddenSize) + col_u4);
-            const uint4 h1 = __ldg(reinterpret_cast<const uint4*>(hi + 1 * kHiddenSize) + col_u4);
-            const uint4 h2 = __ldg(reinterpret_cast<const uint4*>(hi + 2 * kHiddenSize) + col_u4);
-            const uint4 h3 = __ldg(reinterpret_cast<const uint4*>(hi + 3 * kHiddenSize) + col_u4);
-
-            const uint32_t u0[4] = {h0.x, h0.y, h0.z, h0.w};
-            const uint32_t u1[4] = {h1.x, h1.y, h1.z, h1.w};
-            const uint32_t u2[4] = {h2.x, h2.y, h2.z, h2.w};
-            const uint32_t u3[4] = {h3.x, h3.y, h3.z, h3.w};
-            const uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
-            uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                float a0 = __uint_as_float(u0[q] << 16), a1 = __uint_as_float(u0[q] & 0xffff0000u);
-                float b0 = __uint_as_float(u1[q] << 16), b1 = __uint_as_float(u1[q] & 0xffff0000u);
-                float c0 = __uint_as_float(u2[q] << 16), c1 = __uint_as_float(u2[q] & 0xffff0000u);
-                float d0 = __uint_as_float(u3[q] << 16), d1 = __uint_as_float(u3[q] & 0xffff0000u);
-                float r0 = __uint_as_float(ub[q] << 16), r1 = __uint_as_float(ub[q] & 0xffff0000u);
-
-                __nv_bfloat16 n0_0 = __float2bfloat16(pm0 * r0 + c00 * a0 + c10 * b0 + c20 * c0 + c30 * d0);
-                __nv_bfloat16 n0_1 = __float2bfloat16(pm0 * r1 + c00 * a1 + c10 * b1 + c20 * c1 + c30 * d1);
-                __nv_bfloat16 n1_0 = __float2bfloat16(pm1 * r0 + c01 * a0 + c11 * b0 + c21 * c0 + c31 * d0);
-                __nv_bfloat16 n1_1 = __float2bfloat16(pm1 * r1 + c01 * a1 + c11 * b1 + c21 * c1 + c31 * d1);
-                __nv_bfloat16 n2_0 = __float2bfloat16(pm2 * r0 + c02 * a0 + c12 * b0 + c22 * c0 + c32 * d0);
-                __nv_bfloat16 n2_1 = __float2bfloat16(pm2 * r1 + c02 * a1 + c12 * b1 + c22 * c1 + c32 * d1);
-                __nv_bfloat16 n3_0 = __float2bfloat16(pm3 * r0 + c03 * a0 + c13 * b0 + c23 * c0 + c33 * d0);
-                __nv_bfloat16 n3_1 = __float2bfloat16(pm3 * r1 + c03 * a1 + c13 * b1 + c23 * c1 + c33 * d1);
-
-                o0[q] = pack_bf16x2(n0_0, n0_1);
-                o1[q] = pack_bf16x2(n1_0, n1_1);
-                o2[q] = pack_bf16x2(n2_0, n2_1);
-                o3[q] = pack_bf16x2(n3_0, n3_1);
-
-                float f00 = __bfloat162float(n0_0), f01 = __bfloat162float(n0_1);
-                float f10 = __bfloat162float(n1_0), f11 = __bfloat162float(n1_1);
-                float f20 = __bfloat162float(n2_0), f21 = __bfloat162float(n2_1);
-                float f30 = __bfloat162float(n3_0), f31 = __bfloat162float(n3_1);
-
-                sq_h += f00 * f00 + f10 * f10 + f20 * f20 + f30 * f30 +
-                        f01 * f01 + f11 * f11 + f21 * f21 + f31 * f31;
-                __nv_bfloat16 cb0 = __float2bfloat16(p0 * f00 + p1 * f10 + p2 * f20 + p3 * f30);
-                __nv_bfloat16 cb1 = __float2bfloat16(p0 * f01 + p1 * f11 + p2 * f21 + p3 * f31);
-                float x0 = __bfloat162float(cb0), x1 = __bfloat162float(cb1);
-                sq_x += x0 * x0 + x1 * x1;
-                ox[q] = pack_bf16x2(cb0, cb1);
-            }
-            reinterpret_cast<uint4*>(ho + 0 * kHiddenSize)[col_u4] = make_uint4(o0[0], o0[1], o0[2], o0[3]);
-            reinterpret_cast<uint4*>(ho + 1 * kHiddenSize)[col_u4] = make_uint4(o1[0], o1[1], o1[2], o1[3]);
-            reinterpret_cast<uint4*>(ho + 2 * kHiddenSize)[col_u4] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
-            reinterpret_cast<uint4*>(ho + 3 * kHiddenSize)[col_u4] = make_uint4(o3[0], o3[1], o3[2], o3[3]);
-            reinterpret_cast<uint4*>(s_xcol[m])[lane] = make_uint4(ox[0], ox[1], ox[2], ox[3]);
-        }
-
-        sq_h = warp_sum_f32(sq_h);
-        sq_x = warp_sum_f32(sq_x);
-        if (lane == 0) {
-            st_cg_f2(a.my_mhc_part + (static_cast<size_t>(slot) * 16 + m) * kMaxP2pCtas + b,
-                     make_float2(sq_h, sq_x));
-        }
-    }
-    __syncthreads();
-
-    // 3. Intra-GPU 32-CTA L2 Deterministic Reduction in CTA 0 (~0.3 us!)
-    if (tid == 0) {
-        st_release_gpu_u32(a.my_mhc_arr + (static_cast<size_t>(slot) * kMaxP2pCtas + b) * kP2pFlagStrideU32, seq);
-    }
-    if (b == 0) {
-        if (warp == 0) {
-            const uint32_t* ap = a.my_mhc_arr + (static_cast<size_t>(slot) * kMaxP2pCtas + lane) * kP2pFlagStrideU32;
-            while (static_cast<int32_t>(ld_acquire_gpu_u32(ap) - seq) < 0) {}
-        }
-        __syncthreads();
-        for (int m = warp; m < M; m += 4) {
-            const float2 p = ld_cg_f2(a.my_mhc_part + (static_cast<size_t>(slot) * 16 + m) * kMaxP2pCtas + lane);
-            const float tot_h = warp_sum_f32(p.x);
-            const float tot_x = warp_sum_f32(p.y);
-            if (lane == 0) {
-                d_out_rsqrt_h[m] = rsqrtf(tot_h / static_cast<float>(kHcMult * kHiddenSize) + kRmsNormEps);
-                st_cg_f32(a.my_mhc_rsqrt_x + static_cast<size_t>(slot) * 16 + m,
-                          rsqrtf(tot_x / static_cast<float>(kHiddenSize) + kRmsNormEps));
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_gpu_u32(a.my_mhc_done + static_cast<size_t>(slot) * kP2pFlagStrideU32, seq);
-        }
-    } else {
-        if (tid == 0) {
-            const uint32_t* dp = a.my_mhc_done + static_cast<size_t>(slot) * kP2pFlagStrideU32;
-            while (static_cast<int32_t>(ld_acquire_gpu_u32(dp) - seq) < 0) {}
-        }
-    }
-    __syncthreads();
-
-    // 4. 32-CTA Parallel RMSNorm + Optional Direct Linear MXFP8 Quant on CTA b's 5 contiguous 32-elem blocks!
-    if (tid < M) {
-        s_rsx[tid] = ld_cg_f32(a.my_mhc_rsqrt_x + static_cast<size_t>(slot) * 16 + tid);
-    }
-    __syncthreads();
-
-    const int total_blks = M * NBLK_CTA;
     const bool do_fp8 = (d_out_x_fp8 != nullptr && d_out_x_sc_lin != nullptr);
-    for (int task = warp; task < total_blks; task += 4) {
-        const int m   = task / NBLK_CTA;
-        const int sub = task - m * NBLK_CTA;
-        const int blk = b * NBLK_CTA + sub;
-        const int d   = (blk << 5) + lane;
-        const __nv_bfloat16 nv = __float2bfloat16(
-            __bfloat162float(s_xcol[m][(sub << 5) + lane]) * s_rsx[m] * __bfloat162float(__ldg(d_norm_w + d)));
-        d_out_x[static_cast<size_t>(m) * kHiddenSize + d] = nv;
-        if (do_fp8) {
-            const float v = __bfloat162float(nv);
-            const float amax = warp_max_f32(fabsf(v));
-            const uint8_t sc_u8 = ceil_pow2_u8(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
-            const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
-            d_out_x_fp8[static_cast<size_t>(m) * kHiddenSize + d] = f32_to_fp8_e4m3(v * inv_sc);
-            if (lane == 0) d_out_x_sc_lin[static_cast<size_t>(m) * (kHiddenSize >> 5) + blk] = sc_u8;
+    const int m_tile_end = MultiTile ? M : min(M, 16);
+    for (int m0 = 0; m0 < m_tile_end; m0 += 16) {
+        const int cur_m = min(16, M - m0);
+        const uint32_t tile_seq = (seq << 3) + static_cast<uint32_t>(m0 >> 4);
+
+        for (int ml = warp; ml < cur_m; ml += 4) {
+            const int m = m0 + ml;
+            const float pm0 = d_post[m * 4 + 0], pm1 = d_post[m * 4 + 1],
+                        pm2 = d_post[m * 4 + 2], pm3 = d_post[m * 4 + 3];
+            const float* cm = d_comb + m * 16;
+            const float c00 = cm[0],  c01 = cm[1],  c02 = cm[2],  c03 = cm[3];
+            const float c10 = cm[4],  c11 = cm[5],  c12 = cm[6],  c13 = cm[7];
+            const float c20 = cm[8],  c21 = cm[9],  c22 = cm[10], c23 = cm[11];
+            const float c30 = cm[12], c31 = cm[13], c32 = cm[14], c33 = cm[15];
+            const float p0 = d_next_pre[m * 4 + 0], p1 = d_next_pre[m * 4 + 1],
+                        p2 = d_next_pre[m * 4 + 2], p3 = d_next_pre[m * 4 + 3];
+
+            float sq_h = 0.0f;
+            float sq_x = 0.0f;
+
+            if (lane < SLICE_U4) {
+                const int col_u4 = b * SLICE_U4 + lane;
+                const size_t br_idx = static_cast<size_t>(m) * D8 + col_u4;
+                const size_t rx_idx = static_cast<size_t>(m) * SLICE_U4 + lane;
+
+                uint4 vb;
+                if constexpr (W == 2) {
+                    const uint4 v0 = (r == 0) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv0 + rx_idx);
+                    const uint4 v1 = (r == 1) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv1 + rx_idx);
+                    vb = reduce_u4_bf16_w2(v0, v1);
+                } else {
+                    const uint4 v0 = (r == 0) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv0 + rx_idx);
+                    const uint4 v1 = (r == 1) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv1 + rx_idx);
+                    const uint4 v2 = (r == 2) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv2 + rx_idx);
+                    const uint4 v3 = (r == 3) ? __ldg(local_br + br_idx) : ld_global_cv_u4(recv3 + rx_idx);
+                    vb = reduce_u4_bf16_w4(v0, v1, v2, v3);
+                }
+
+                const __nv_bfloat16* hi = d_h4_in  + static_cast<size_t>(m) * (4 * kHiddenSize);
+                __nv_bfloat16*       ho = d_h4_out + static_cast<size_t>(m) * (4 * kHiddenSize);
+                const uint4 h0 = __ldg(reinterpret_cast<const uint4*>(hi + 0 * kHiddenSize) + col_u4);
+                const uint4 h1 = __ldg(reinterpret_cast<const uint4*>(hi + 1 * kHiddenSize) + col_u4);
+                const uint4 h2 = __ldg(reinterpret_cast<const uint4*>(hi + 2 * kHiddenSize) + col_u4);
+                const uint4 h3 = __ldg(reinterpret_cast<const uint4*>(hi + 3 * kHiddenSize) + col_u4);
+
+                const uint32_t u0[4] = {h0.x, h0.y, h0.z, h0.w};
+                const uint32_t u1[4] = {h1.x, h1.y, h1.z, h1.w};
+                const uint32_t u2[4] = {h2.x, h2.y, h2.z, h2.w};
+                const uint32_t u3[4] = {h3.x, h3.y, h3.z, h3.w};
+                const uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
+                uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float a0 = __uint_as_float(u0[q] << 16), a1 = __uint_as_float(u0[q] & 0xffff0000u);
+                    float b0 = __uint_as_float(u1[q] << 16), b1 = __uint_as_float(u1[q] & 0xffff0000u);
+                    float c0 = __uint_as_float(u2[q] << 16), c1 = __uint_as_float(u2[q] & 0xffff0000u);
+                    float d0 = __uint_as_float(u3[q] << 16), d1 = __uint_as_float(u3[q] & 0xffff0000u);
+                    float r0 = __uint_as_float(ub[q] << 16), r1 = __uint_as_float(ub[q] & 0xffff0000u);
+
+                    __nv_bfloat16 n0_0 = __float2bfloat16(pm0 * r0 + c00 * a0 + c10 * b0 + c20 * c0 + c30 * d0);
+                    __nv_bfloat16 n0_1 = __float2bfloat16(pm0 * r1 + c00 * a1 + c10 * b1 + c20 * c1 + c30 * d1);
+                    __nv_bfloat16 n1_0 = __float2bfloat16(pm1 * r0 + c01 * a0 + c11 * b0 + c21 * c0 + c31 * d0);
+                    __nv_bfloat16 n1_1 = __float2bfloat16(pm1 * r1 + c01 * a1 + c11 * b1 + c21 * c1 + c31 * d1);
+                    __nv_bfloat16 n2_0 = __float2bfloat16(pm2 * r0 + c02 * a0 + c12 * b0 + c22 * c0 + c32 * d0);
+                    __nv_bfloat16 n2_1 = __float2bfloat16(pm2 * r1 + c02 * a1 + c12 * b1 + c22 * c1 + c32 * d1);
+                    __nv_bfloat16 n3_0 = __float2bfloat16(pm3 * r0 + c03 * a0 + c13 * b0 + c23 * c0 + c33 * d0);
+                    __nv_bfloat16 n3_1 = __float2bfloat16(pm3 * r1 + c03 * a1 + c13 * b1 + c23 * c1 + c33 * d1);
+
+                    o0[q] = pack_bf16x2(n0_0, n0_1);
+                    o1[q] = pack_bf16x2(n1_0, n1_1);
+                    o2[q] = pack_bf16x2(n2_0, n2_1);
+                    o3[q] = pack_bf16x2(n3_0, n3_1);
+
+                    float f00 = __bfloat162float(n0_0), f01 = __bfloat162float(n0_1);
+                    float f10 = __bfloat162float(n1_0), f11 = __bfloat162float(n1_1);
+                    float f20 = __bfloat162float(n2_0), f21 = __bfloat162float(n2_1);
+                    float f30 = __bfloat162float(n3_0), f31 = __bfloat162float(n3_1);
+
+                    sq_h += f00 * f00 + f10 * f10 + f20 * f20 + f30 * f30 +
+                            f01 * f01 + f11 * f11 + f21 * f21 + f31 * f31;
+                    __nv_bfloat16 cb0 = __float2bfloat16(p0 * f00 + p1 * f10 + p2 * f20 + p3 * f30);
+                    __nv_bfloat16 cb1 = __float2bfloat16(p0 * f01 + p1 * f11 + p2 * f21 + p3 * f31);
+                    float x0 = __bfloat162float(cb0), x1 = __bfloat162float(cb1);
+                    sq_x += x0 * x0 + x1 * x1;
+                    ox[q] = pack_bf16x2(cb0, cb1);
+                }
+                reinterpret_cast<uint4*>(ho + 0 * kHiddenSize)[col_u4] = make_uint4(o0[0], o0[1], o0[2], o0[3]);
+                reinterpret_cast<uint4*>(ho + 1 * kHiddenSize)[col_u4] = make_uint4(o1[0], o1[1], o1[2], o1[3]);
+                reinterpret_cast<uint4*>(ho + 2 * kHiddenSize)[col_u4] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
+                reinterpret_cast<uint4*>(ho + 3 * kHiddenSize)[col_u4] = make_uint4(o3[0], o3[1], o3[2], o3[3]);
+                reinterpret_cast<uint4*>(s_xcol[ml])[lane] = make_uint4(ox[0], ox[1], ox[2], ox[3]);
+            }
+
+            sq_h = warp_sum_f32(sq_h);
+            sq_x = warp_sum_f32(sq_x);
+            if (lane == 0) {
+                st_cg_f2(a.my_mhc_part + (static_cast<size_t>(slot) * kMaxVerifyRows + m) * kMaxP2pCtas + b,
+                         make_float2(sq_h, sq_x));
+            }
+        }
+        __syncthreads();
+
+        // 3. Intra-GPU 32-CTA L2 Deterministic Reduction in CTA 0 (~0.3 us!)
+        if (tid == 0) {
+            st_release_gpu_u32(a.my_mhc_arr + (static_cast<size_t>(slot) * kMaxP2pCtas + b) * kP2pFlagStrideU32, tile_seq);
+        }
+        if (b == 0) {
+            if (warp == 0) {
+                const uint32_t* ap = a.my_mhc_arr + (static_cast<size_t>(slot) * kMaxP2pCtas + lane) * kP2pFlagStrideU32;
+                while (static_cast<int32_t>(ld_acquire_gpu_u32(ap) - tile_seq) < 0) {}
+            }
+            __syncthreads();
+            for (int ml = warp; ml < cur_m; ml += 4) {
+                const int m = m0 + ml;
+                const float2 p = ld_cg_f2(a.my_mhc_part + (static_cast<size_t>(slot) * kMaxVerifyRows + m) * kMaxP2pCtas + lane);
+                const float tot_h = warp_sum_f32(p.x);
+                const float tot_x = warp_sum_f32(p.y);
+                if (lane == 0) {
+                    d_out_rsqrt_h[m] = rsqrtf(tot_h / static_cast<float>(kHcMult * kHiddenSize) + kRmsNormEps);
+                    st_cg_f32(a.my_mhc_rsqrt_x + static_cast<size_t>(slot) * kMaxVerifyRows + m,
+                              rsqrtf(tot_x / static_cast<float>(kHiddenSize) + kRmsNormEps));
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_gpu_u32(a.my_mhc_done + static_cast<size_t>(slot) * kP2pFlagStrideU32, tile_seq);
+            }
+        } else {
+            if (tid == 0) {
+                const uint32_t* dp = a.my_mhc_done + static_cast<size_t>(slot) * kP2pFlagStrideU32;
+                while (static_cast<int32_t>(ld_acquire_gpu_u32(dp) - tile_seq) < 0) {}
+            }
+        }
+        __syncthreads();
+
+        // 4. 32-CTA Parallel RMSNorm + Optional Direct Linear MXFP8 Quant on CTA b's 5 contiguous 32-elem blocks!
+        if (tid < cur_m) {
+            s_rsx[tid] = ld_cg_f32(a.my_mhc_rsqrt_x + static_cast<size_t>(slot) * kMaxVerifyRows + m0 + tid);
+        }
+        __syncthreads();
+
+        const int total_blks = cur_m * NBLK_CTA;
+        for (int task = warp; task < total_blks; task += 4) {
+            const int ml  = task / NBLK_CTA;
+            const int m   = m0 + ml;
+            const int sub = task - ml * NBLK_CTA;
+            const int blk = b * NBLK_CTA + sub;
+            const int d   = (blk << 5) + lane;
+            const __nv_bfloat16 nv = __float2bfloat16(
+                __bfloat162float(s_xcol[ml][(sub << 5) + lane]) * s_rsx[ml] * __bfloat162float(__ldg(d_norm_w + d)));
+            d_out_x[static_cast<size_t>(m) * kHiddenSize + d] = nv;
+            if (do_fp8) {
+                const float v = __bfloat162float(nv);
+                const float amax = warp_max_f32(fabsf(v));
+                const uint8_t sc_u8 = ceil_pow2_u8(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+                const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
+                d_out_x_fp8[static_cast<size_t>(m) * kHiddenSize + d] = f32_to_fp8_e4m3(v * inv_sc);
+                if (lane == 0) d_out_x_sc_lin[static_cast<size_t>(m) * (kHiddenSize >> 5) + blk] = sc_u8;
+            }
+        }
+        if constexpr (MultiTile) {
+            __syncthreads();
         }
     }
 
@@ -1345,19 +1358,29 @@ void allreduce_bf16_mhc_post_collapse(
     int M,
     cudaStream_t stream
 ) {
-    if (g.world_size <= 1 || M <= 0 || M > 16) return;
+    if (g.world_size <= 1 || M <= 0 || M > kMaxVerifyRows) return;
     P2pSmallArgs a = make_small_args(g, rank);
     const size_t nbytes = static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16);
     if (g.world_size == 2) {
-        k_p2p_ar_mhc_fused<2, false><<<kMaxP2pCtas, 128, 0, stream>>>(
+        if (M <= 16) {
+            k_p2p_ar_mhc_fused<2, false, false><<<kMaxP2pCtas, 128, 0, stream>>>(
+                d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
+                d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
+        } else {
+            k_p2p_ar_mhc_fused<2, false, true><<<kMaxP2pCtas, 128, 0, stream>>>(
+                d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
+                d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
+        }
+    } else if (M <= 16 && nbytes <= oneshot_p2p_max_bytes()) {
+        k_p2p_ar_mhc_fused<4, true, false><<<kMaxP2pCtas, 128, 0, stream>>>(
             d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
             d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
-    } else if (nbytes <= oneshot_p2p_max_bytes()) {
-        k_p2p_ar_mhc_fused<4, true><<<kMaxP2pCtas, 128, 0, stream>>>(
+    } else if (M <= 16) {
+        k_p2p_ar_mhc_fused<4, false, false><<<kMaxP2pCtas, 128, 0, stream>>>(
             d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
             d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
     } else {
-        k_p2p_ar_mhc_fused<4, false><<<kMaxP2pCtas, 128, 0, stream>>>(
+        k_p2p_ar_mhc_fused<4, false, true><<<kMaxP2pCtas, 128, 0, stream>>>(
             d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
             d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
     }

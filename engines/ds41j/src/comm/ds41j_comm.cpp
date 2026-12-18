@@ -120,8 +120,8 @@ bool PcieCommGroup::init(int ws, const int* dev_ids, std::string* err) {
                 CUDA_CHECK(cudaMemset(d_small_recv[r][s][p], 0, kP2pSmallMaxBytes));
             }
         }
-        const size_t mhc_part_bytes = static_cast<size_t>(kCommSlots) * 16ULL * kMaxP2pCtas * (2ULL * sizeof(float));
-        const size_t mhc_rsx_bytes  = static_cast<size_t>(kCommSlots) * 16ULL * sizeof(float);
+        const size_t mhc_part_bytes = static_cast<size_t>(kCommSlots) * kMaxVerifyRows * kMaxP2pCtas * (2ULL * sizeof(float));
+        const size_t mhc_rsx_bytes  = static_cast<size_t>(kCommSlots) * kMaxVerifyRows * sizeof(float);
         const size_t mhc_arr_bytes  = static_cast<size_t>(kCommSlots) * kMaxP2pCtas * kP2pFlagStrideU32 * sizeof(uint32_t);
         const size_t mhc_done_bytes = static_cast<size_t>(kCommSlots) * kP2pFlagStrideU32 * sizeof(uint32_t);
         if (cudaMalloc(&d_small_flags[r], flags_elems * sizeof(uint32_t)) != cudaSuccess ||

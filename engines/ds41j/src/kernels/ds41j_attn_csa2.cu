@@ -4479,7 +4479,7 @@ bool AttnWorkspace::init(int max_m, int max_ctx_tokens, int heads_per_rank, int 
     max_M = max_m;
     max_ctx = max_ctx_tokens;
     heads_local = heads_per_rank;
-    split_kv_cap = (heads_local <= 32) ? kSplitKvMaxM : 16; // 48 rows on 2x/4x (B=16 Batched DSpark!), 16 on tight 1x
+    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? 64 : 16); // 96 on 4x (37.7 MiB), 64 on 2x (50.3 MiB), 16 on tight 1x
     kv_world_size = std::max(1, kv_ws);
     local_pages_cap = std::max(1, local_pages);
     idx_score_batch = 16;

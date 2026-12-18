@@ -430,7 +430,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     const int Mmax = max_prefill_chunk_;
     const int kv_ws   = comm_.is_pcie_p2p() ? weights_.world_size : 1;
     const int kv_rank = comm_.is_pcie_p2p() ? weights_.rank : 0;
-    const int max_lin_m = (heads_local_ <= 32) ? kMaxVerifyRows : 16;
+    const int max_lin_m = (heads_local_ <= 16) ? 64 : ((heads_local_ <= 32) ? 48 : 16);
     if (!mws_.init(Mmax, 32768, max_lin_m) ||
         !moe_ws_.init(Mmax, i_rank_) ||
         !kv_pool_.init(static_cast<int>(cfg_.max_slots),
@@ -443,6 +443,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         destroy();
         return DS41_ERR_OOM_FLOOR;
     }
+    max_logits_rows_ = std::max(64, aws_.split_kv_cap);
 
     // Register peer KV pool pointers across GPUs for zero-duplication DCP=TP!
     if (comm_.is_pcie_p2p()) {
@@ -1841,7 +1842,7 @@ void Engine::forward_batch_meta(
     const bool use_graphs = !disable_graphs_ && !prof_on &&
                             (!comm_.is_distributed() || comm_.is_pcie_p2p());
     GraphPlan& plan = graph_plans_[capture_taps ? 1 : 0][M];
-    const int cap_thresh = (M <= 8 || (M <= 48 && (M & 3) == 0)) ? 1 : 3;
+    const int cap_thresh = (M <= 8 || (M <= kMaxVerifyRows && (M & 3) == 0)) ? 1 : 3;
     const bool capture_now = use_graphs && (plan.hits >= cap_thresh) && !plan.captured;
     const bool use_aux_overlap = (stream_aux_ != nullptr && ev_mhc_go_ != nullptr &&
                                   ev_mhc_done_ != nullptr && ev_shr_done_ != nullptr);
@@ -1949,7 +1950,7 @@ void Engine::forward_batch_meta(
         kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M, stream_, /*x_already_quantized=*/fuse_q);
         // Wait for concurrent Attention hc_fn+Sinkhorn before post-combining Attention branch!
         join_mhc_aux();
-        if (comm_.is_pcie_p2p() && M <= 16) {
+        if (comm_.is_pcie_p2p() && M <= kMaxVerifyRows) {
             float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
             comm_.allreduce_bf16_mhc_post_collapse(
                 d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
@@ -2016,7 +2017,7 @@ void Engine::forward_batch_meta(
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
         }
-        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M <= 16) {
+        if (can_fuse_ffn_next(l) && comm_.is_pcie_p2p() && M <= kMaxVerifyRows) {
             const auto& nlw = weights_.layers[l + 1];
             float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
             comm_.allreduce_bf16_mhc_post_collapse(
@@ -2828,13 +2829,18 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         return DS41_OK;
     }
 
-    // 2. Continuous Batching (B = 1..16) + Adaptive DSpark / Skeleton SAM Speculative Decoding!
-    // MoE Roofline Law: on 384-expert Top-6 MoE, B=1..4 benefits hugely from Batched DSpark (M<=16 keeps
-    // dense weights amortized & Blackwell BM=16 tiles 100% full), whereas B>=5 saturates MoE GDDR7 BW directly
-    // in Pure AR with zero tap-capture / DSpark-seed / verify overhead!
+    // 2. Wave 5C: Frontier Continuous Batching (B = 1..32) + Batched Adaptive DSpark/SAM (B = 1..16)!
     const int max_ver = aws_.split_kv_cap;
     const int max_b   = std::min(kMaxBatchSlots, max_ver);
-    const int max_spec_b = 4;
+    static const int env_max_spec_b = []() {
+        if (const char* e = std::getenv("DS41J_MAX_SPEC_B")) {
+            int v = std::atoi(e);
+            if (v >= 0 && v <= kMaxBatchSlots) return v;
+        }
+        return -1;
+    }();
+    const int auto_spec_b = (max_ver >= 32) ? 8 : 4;
+    const int max_spec_b  = (env_max_spec_b >= 0) ? std::min(env_max_spec_b, max_b) : std::min(auto_spec_b, max_b);
     const int n_slots = static_cast<int>(slots_.size());
     int active_slots[kMaxBatchSlots];
     int B = 0;
@@ -2849,14 +2855,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         return DS41_OK;
     }
     next_decode_rr_ = (active_slots[B - 1] + 1) % n_slots;
-    // Wave 3C: COPY=32 verbatim SAM for B=1 (up to 32 rows when max_ver>=32 & max_out>=32), M<=16 for B=2..4!
-    const int max_out_cap = (max_out > 0 && max_out < 64) ? static_cast<int>(max_out) : 32;
-    const int spec_row_cap = (B == 1) ? std::min({max_ver, 32, max_out_cap}) : std::min(max_ver, 16);
+    const int max_out_cap = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
+    const int batch_spec_cap = (B == 1) ? 32 : ((B <= 4) ? 24 : ((B <= 8) ? 48 : 64));
+    const int spec_row_cap   = std::min({max_ver, batch_spec_cap, max_out_cap});
 
     BatchSegment segs[kMaxBatchSlots]{};
     int32_t batch_toks[kMaxVerifyRows]{};
-    int32_t draft_toks[kMaxBatchSlots][kMaxVerifyRows]{};
-    float   draft_conf[kMaxBatchSlots][kMaxVerifyRows]{};
+    int32_t draft_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
+    float   draft_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
     float   draft_ms_b[kMaxBatchSlots]{};
     int     k_drafts[kMaxBatchSlots]{};
     bool    used_sam[kMaxBatchSlots]{};
@@ -2981,9 +2987,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     // Pass 2: Execute ONE single batched 3-layer DSpark CUDA-Graph forward across all DSpark slots (B=1..16!)
     int tot_dsp_k = 0;
     if (n_dsp > 0) {
-        int32_t dsp_toks[kMaxVerifyRows][kMaxVerifyRows]{};
-        float   dsp_conf[kMaxVerifyRows][kMaxVerifyRows]{};
-        int     dsp_emit[kMaxVerifyRows]{};
+        int32_t dsp_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
+        float   dsp_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
+        int     dsp_emit[kMaxBatchSlots]{};
         auto td0 = std::chrono::steady_clock::now();
         dspark_.draft_block_batch(n_dsp, dsp_slots, dsp_anchors, dsp_start_pos, dsp_k_req,
                                   mws_, moe_ws_, comm_, dsp_toks, dsp_conf, dsp_emit, stream_,

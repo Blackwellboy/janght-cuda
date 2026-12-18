@@ -40,7 +40,7 @@ inline constexpr int    kMaxBulkSlots      = 8;    // up to 8-deep ring for bulk
 inline constexpr int    kBulkDirectSlots   = 32;   // 32-deep event-only ring for bulk DMA AllGather / Bcast / Scatter (0 B VRAM!)
 inline constexpr int    kMaxP2pCtas        = 32;   // fixed CTA count for lockstep GPU-only P2P
 inline constexpr int    kP2pFlagStrideU32  = 32;   // 128 bytes per flag (full GPU L2/PCIe sector)
-inline constexpr size_t kP2pSmallMaxBytes  = 640ULL * 1024ULL;          // 640 KiB GPU-only staged path (covers M<=48 CUDA Graphs!)
+inline constexpr size_t kP2pSmallMaxBytes  = 1024ULL * 1024ULL;         // 1 MiB GPU-only staged path (covers M<=96 CUDA Graphs!)
 inline constexpr size_t kP2pBulkSliceBytes = 11ULL * 1024ULL * 1024ULL; // 11 MiB per peer slice (fits 10 MiB 1024x5120 half in 1 strip!)
 inline constexpr size_t kDefaultBufBytes   = 64ULL * 1024ULL * 1024ULL; // 64 MiB RoCE staging
 

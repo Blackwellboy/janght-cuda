@@ -138,8 +138,8 @@ struct DsparkGpuMarkovState {
     int32_t seg_k[kMaxBatchSlots];
     int32_t active[kMaxBatchSlots];
     int32_t out_emitted[kMaxBatchSlots];
-    int32_t out_tokens[kMaxBatchSlots][kMaxVerifyRows];
-    float   out_conf[kMaxBatchSlots][kMaxVerifyRows];
+    int32_t out_tokens[kMaxBatchSlots][kMaxDraftPerSlot];
+    float   out_conf[kMaxBatchSlots][kMaxDraftPerSlot];
 };
 
 // ============================================================================
@@ -237,8 +237,8 @@ public:
         kernels::MxFp8Workspace& mws,
         kernels::MoeWorkspace& moe_ws,
         comm::DirectComm& comm,
-        int32_t h_out_tokens[kMaxVerifyRows][kMaxVerifyRows],
-        float   h_out_conf[kMaxVerifyRows][kMaxVerifyRows],
+        int32_t h_out_tokens[kMaxBatchSlots][kMaxDraftPerSlot],
+        float   h_out_conf[kMaxBatchSlots][kMaxDraftPerSlot],
         int*    h_out_emitted,
         cudaStream_t stream,
         cudaStream_t stream_aux = nullptr,

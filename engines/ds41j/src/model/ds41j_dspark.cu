@@ -172,7 +172,13 @@ int AdaptiveDepthController::choose_k(int max_k, bool sam_hit, int sam_len, int 
         eff_max_d = env_max_d;
     }
     const int dsp_lim = std::min(k_lim, eff_max_d);
-    const float t_ar = std::max(0.1f, ver_base_ms + ver_per_tok_ms * static_cast<float>(B - 1));
+    // Exact batch-aware Dinkelbach fractional programming with 384-expert Top-6 MoE birthday-problem saturation:
+    // unique_experts(M) = 384 * (1 - (378/384)^M) -> sublinear per-row MoE BW cost at B=4/8/16!
+    auto eff_moe_units = [](int rows) -> float {
+        if (rows <= 1) return 0.0f;
+        return 64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f;
+    };
+    const float t_ar = std::max(0.1f, ver_base_ms + ver_per_tok_ms * eff_moe_units(B));
     float best_rate = 1.0f / t_ar; // K = 0 (pure AR baseline for batch B)
     int best_k = 0;
     float surv = 1.0f;
@@ -181,7 +187,7 @@ int AdaptiveDepthController::choose_k(int max_k, bool sam_hit, int sam_len, int 
         surv *= q_ema[k];
         expected_emit += surv;
         float t_draft = draft_base_ms + draft_per_tok_ms * static_cast<float>(B * k);
-        float t_ver   = t_ar          + ver_per_tok_ms   * static_cast<float>(B * k);
+        float t_ver   = ver_base_ms   + ver_per_tok_ms   * eff_moe_units(B * (1 + k));
         float rate    = expected_emit / std::max(0.1f, t_draft + t_ver);
         if (rate > best_rate) {
             best_rate = rate;
@@ -197,13 +203,14 @@ int AdaptiveDepthController::choose_k(int max_k, bool sam_hit, int sam_len, int 
 void AdaptiveDepthController::observe(int k_sent, int n_acc, float mean_conf,
                                       float draft_ms, float ver_ms, bool was_sam,
                                       int total_rows, int total_draft_rows) noexcept {
-    // 1. Update live hardware latency model (auto-calibrates on 1x/2x/4x RTX PRO & DGX Spark!)
+    // 1. Update live hardware latency model using exact 384-expert Top-6 MoE saturation units!
     if (ver_ms > 0.05f && ver_ms < 500.0f) {
-        const int extra_rows = (total_rows > 0) ? (total_rows - 1) : k_sent;
-        if (extra_rows <= 0) {
+        const int rows = (total_rows > 0) ? total_rows : (1 + k_sent);
+        if (rows <= 1) {
             ver_base_ms = 0.85f * ver_base_ms + 0.15f * ver_ms;
         } else {
-            float slope = std::max(0.05f, (ver_ms - ver_base_ms) / static_cast<float>(extra_rows));
+            const float eff_u = std::max(0.5f, 64.0f * (1.0f - powf(378.0f / 384.0f, static_cast<float>(rows))) - 1.0f);
+            float slope = std::max(0.05f, (ver_ms - ver_base_ms) / eff_u);
             ver_per_tok_ms = 0.85f * ver_per_tok_ms + 0.15f * std::min(slope, ver_base_ms * 0.5f);
         }
     }
@@ -1223,8 +1230,8 @@ void DsparkDrafter::draft_block_batch(
     kernels::MxFp8Workspace& mws,
     kernels::MoeWorkspace& moe_ws,
     comm::DirectComm& comm,
-    int32_t h_out_tokens[kMaxVerifyRows][kMaxVerifyRows],
-    float   h_out_conf[kMaxVerifyRows][kMaxVerifyRows],
+    int32_t h_out_tokens[kMaxBatchSlots][kMaxDraftPerSlot],
+    float   h_out_conf[kMaxBatchSlots][kMaxDraftPerSlot],
     int*    h_out_emitted,
     cudaStream_t stream,
     cudaStream_t stream_aux,
@@ -1233,16 +1240,16 @@ void DsparkDrafter::draft_block_batch(
     cudaEvent_t  ev_shr_done
 ) {
     for (int b = 0; b < B; ++b) h_out_emitted[b] = 0;
-    if (!available_ || B <= 0) return;
+    if (!available_ || B <= 0 || B > kMaxBatchSlots) return;
     kernels::ExactBatchGuard exact_guard(true);
 
     const auto& dsp = weights_->dspark;
-    int seg_base[kMaxVerifyRows]{};
-    int seg_k[kMaxVerifyRows]{};
+    int seg_base[kMaxBatchSlots]{};
+    int seg_k[kMaxBatchSlots]{};
     int K_tot = 0;
     int max_k_b = 0;
     for (int b = 0; b < B; ++b) {
-        const int kb = std::max(0, std::min(K_req[b], max_k_ - K_tot));
+        const int kb = std::max(0, std::min({K_req[b], kMaxDraftPerSlot, max_k_ - K_tot}));
         seg_base[b] = K_tot;
         seg_k[b] = kb;
         if (kb > max_k_b) max_k_b = kb;
@@ -1365,7 +1372,7 @@ void DsparkDrafter::draft_block_batch(
                                        /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
             kernels::mxfp8_linear(mws, d_o_mid_, dl.wo_b, d_branch_, K_tot, stream, /*x_already_quantized=*/fuse_q);
             join_mhc_aux();
-            if (comm.is_pcie_p2p() && K_tot <= 16) {
+            if (comm.is_pcie_p2p() && K_tot <= kMaxVerifyRows) {
                 float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
                 comm.allreduce_bf16_mhc_post_collapse(
                     d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
@@ -1428,7 +1435,7 @@ void DsparkDrafter::draft_block_batch(
                     dl.exp_gate, dl.exp_up, dl.exp_down,
                     d_branch_, K_tot, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream);
             }
-            if (m + 1 < kDsparkLayers && comm.is_pcie_p2p() && K_tot <= 16) {
+            if (m + 1 < kDsparkLayers && comm.is_pcie_p2p() && K_tot <= kMaxVerifyRows) {
                 const auto& ndl = dsp.layers[m + 1];
                 float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
                 comm.allreduce_bf16_mhc_post_collapse(
@@ -1602,8 +1609,8 @@ int DsparkDrafter::draft_block(
 ) {
     if (!available_ || K <= 0) return 0;
     K = std::min(K, max_k_);
-    int32_t tmp_toks[kMaxVerifyRows][kMaxVerifyRows]{};
-    float   tmp_conf[kMaxVerifyRows][kMaxVerifyRows]{};
+    int32_t tmp_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
+    float   tmp_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
     int     emitted = 0;
     draft_block_batch(1, &slot, &anchor_token, &start_pos, &K,
                       mws, moe_ws, comm, tmp_toks, tmp_conf, &emitted, stream);

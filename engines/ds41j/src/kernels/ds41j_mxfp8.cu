@@ -1570,7 +1570,8 @@ static void launch_mxfp8_mma_quantized(
         const int gx = (w.N + 7) / 8;
         if (M <= 16)      k_mxfp8_mma_u4_w1<false, 1><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, nullptr, 0, M, w.N, w.K);
         else if (M <= 32) k_mxfp8_mma_u4_w1<false, 2><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, nullptr, 0, M, w.N, w.K);
-        else              k_mxfp8_mma_u4_w1<false, 3><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, nullptr, 0, M, w.N, w.K);
+        else if (M <= 48) k_mxfp8_mma_u4_w1<false, 3><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, nullptr, 0, M, w.N, w.K);
+        else              k_mxfp8_mma_u4_w1<false, 4><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, nullptr, 0, M, w.N, w.K);
         return;
     }
     const int ks = (ws.d_splitk != nullptr) ? choose_split_k(w.N, w.K, 8192) : 1;
@@ -1578,11 +1579,13 @@ static void launch_mxfp8_mma_quantized(
     if (ks == 1) {
         if (M <= 16)      k_mxfp8_mma_u4_sk<4, false, 1><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, M, w.N, w.K, 1);
         else if (M <= 32) k_mxfp8_mma_u4_sk<4, false, 2><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, M, w.N, w.K, 1);
-        else              k_mxfp8_mma_u4_sk<4, false, 3><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, M, w.N, w.K, 1);
+        else if (M <= 48) k_mxfp8_mma_u4_sk<4, false, 3><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, M, w.N, w.K, 1);
+        else              k_mxfp8_mma_u4_sk<4, false, 4><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, y, nullptr, M, w.N, w.K, 1);
     } else {
         if (M <= 16)      k_mxfp8_mma_u4_sk<4, true, 1><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, nullptr, ws.d_splitk, M, w.N, w.K, ks);
         else if (M <= 32) k_mxfp8_mma_u4_sk<4, true, 2><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, nullptr, ws.d_splitk, M, w.N, w.K, ks);
-        else              k_mxfp8_mma_u4_sk<4, true, 3><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, nullptr, ws.d_splitk, M, w.N, w.K, ks);
+        else if (M <= 48) k_mxfp8_mma_u4_sk<4, true, 3><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, nullptr, ws.d_splitk, M, w.N, w.K, ks);
+        else              k_mxfp8_mma_u4_sk<4, true, 4><<<g, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w.weight, w.scales_raw, nullptr, ws.d_splitk, M, w.N, w.K, ks);
         const int tot = M * w.N;
         const int n_work = ((tot & 3) == 0) ? (tot >> 2) : tot;
         k_splitk_reduce_bf16<<<(n_work + 255) / 256, 256, 0, s>>>(ws.d_splitk, y, M, w.N, ks);
@@ -1824,7 +1827,7 @@ bool MxFp8Workspace::init(size_t max_m, size_t max_k, int max_lin_m) {
     destroy();
     max_M = max_m;
     max_K = max_k;
-    max_lin_M = (max_lin_m >= 48) ? 48 : ((max_lin_m >= 32) ? 32 : 16);
+    max_lin_M = (max_lin_m >= 64) ? 64 : ((max_lin_m >= 48) ? 48 : ((max_lin_m >= 32) ? 32 : 16));
     if (cublasLtCreate(&lt_handle) != CUBLAS_STATUS_SUCCESS) return false;
     CUDA_CHECK(cudaMalloc(&d_cublas_ws, cublas_ws_bytes));
     {
@@ -2124,8 +2127,12 @@ void mxfp8_qkv_fused_decode(
                 k_mxfp8_dual_mma_w1_sk<2><<<g1, 32, 0, s>>>(
                     ws.d_x_fp8, ws.d_x_sc_lin, wq_a.weight, wq_a.scales_raw, ws.d_splitk, wq_a.N, ctas0,
                     wkv.weight, wkv.scales_raw, ws.d_splitk_b, wkv.N, cur, wq_a.K, ks);
-            } else {
+            } else if (cur <= 48) {
                 k_mxfp8_dual_mma_w1_sk<3><<<g1, 32, 0, s>>>(
+                    ws.d_x_fp8, ws.d_x_sc_lin, wq_a.weight, wq_a.scales_raw, ws.d_splitk, wq_a.N, ctas0,
+                    wkv.weight, wkv.scales_raw, ws.d_splitk_b, wkv.N, cur, wq_a.K, ks);
+            } else {
+                k_mxfp8_dual_mma_w1_sk<4><<<g1, 32, 0, s>>>(
                     ws.d_x_fp8, ws.d_x_sc_lin, wq_a.weight, wq_a.scales_raw, ws.d_splitk, wq_a.N, ctas0,
                     wkv.weight, wkv.scales_raw, ws.d_splitk_b, wkv.N, cur, wq_a.K, ks);
             }
@@ -2140,7 +2147,8 @@ void mxfp8_qkv_fused_decode(
                 const dim3 g3((wq_b.N + 31) / 32, wqb_ks, 1);
                 if (cur <= 16)      k_mxfp8_mma_u4_sk<4, true, 1><<<g3, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, nullptr, ws.d_splitk, cur, wq_b.N, wq_b.K, wqb_ks);
                 else if (cur <= 32) k_mxfp8_mma_u4_sk<4, true, 2><<<g3, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, nullptr, ws.d_splitk, cur, wq_b.N, wq_b.K, wqb_ks);
-                else                k_mxfp8_mma_u4_sk<4, true, 3><<<g3, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, nullptr, ws.d_splitk, cur, wq_b.N, wq_b.K, wqb_ks);
+                else if (cur <= 48) k_mxfp8_mma_u4_sk<4, true, 3><<<g3, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, nullptr, ws.d_splitk, cur, wq_b.N, wq_b.K, wqb_ks);
+                else                k_mxfp8_mma_u4_sk<4, true, 4><<<g3, 128, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, nullptr, ws.d_splitk, cur, wq_b.N, wq_b.K, wqb_ks);
                 const int tot_pairs = cur * (wq_b.N >> 1);
                 k_splitk_reduce_rope_bf16<<<(tot_pairs + 255) / 256, 256, 0, s>>>(
                     ws.d_splitk, q_off, d_inv_freq, pos_off, spos_off, cur, wq_b.N, wqb_ks);
@@ -2148,7 +2156,8 @@ void mxfp8_qkv_fused_decode(
                 const int gx = (wq_b.N + 7) / 8;
                 if (cur <= 16)      k_mxfp8_mma_u4_w1<true, 1><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, q_off, d_inv_freq, pos_off, spos_off, cur, wq_b.N, wq_b.K);
                 else if (cur <= 32) k_mxfp8_mma_u4_w1<true, 2><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, q_off, d_inv_freq, pos_off, spos_off, cur, wq_b.N, wq_b.K);
-                else                k_mxfp8_mma_u4_w1<true, 3><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, q_off, d_inv_freq, pos_off, spos_off, cur, wq_b.N, wq_b.K);
+                else if (cur <= 48) k_mxfp8_mma_u4_w1<true, 3><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, q_off, d_inv_freq, pos_off, spos_off, cur, wq_b.N, wq_b.K);
+                else                k_mxfp8_mma_u4_w1<true, 4><<<gx, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wq_b.weight, wq_b.scales_raw, q_off, d_inv_freq, pos_off, spos_off, cur, wq_b.N, wq_b.K);
             }
         }
         return;
@@ -2192,7 +2201,8 @@ void mxfp8_dual_swiglu(
                 const dim3 g(ctas0 * 2, ks, 1);
                 if (cur <= 16)      k_mxfp8_dual_mma_w1_sk<1><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w_gate.weight, w_gate.scales_raw, ws.d_splitk, w_gate.N, ctas0, w_up.weight, w_up.scales_raw, ws.d_splitk_b, w_up.N, cur, w_gate.K, ks);
                 else if (cur <= 32) k_mxfp8_dual_mma_w1_sk<2><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w_gate.weight, w_gate.scales_raw, ws.d_splitk, w_gate.N, ctas0, w_up.weight, w_up.scales_raw, ws.d_splitk_b, w_up.N, cur, w_gate.K, ks);
-                else                k_mxfp8_dual_mma_w1_sk<3><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w_gate.weight, w_gate.scales_raw, ws.d_splitk, w_gate.N, ctas0, w_up.weight, w_up.scales_raw, ws.d_splitk_b, w_up.N, cur, w_gate.K, ks);
+                else if (cur <= 48) k_mxfp8_dual_mma_w1_sk<3><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w_gate.weight, w_gate.scales_raw, ws.d_splitk, w_gate.N, ctas0, w_up.weight, w_up.scales_raw, ws.d_splitk_b, w_up.N, cur, w_gate.K, ks);
+                else                k_mxfp8_dual_mma_w1_sk<4><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, w_gate.weight, w_gate.scales_raw, ws.d_splitk, w_gate.N, ctas0, w_up.weight, w_up.scales_raw, ws.d_splitk_b, w_up.N, cur, w_gate.K, ks);
                 if (do_q_next && (w_gate.N & 31) == 0) {
                     const int tot_warps = cur * (w_gate.N >> 5);
                     k_splitk_reduce_swiglu_mxfp8<<<(tot_warps + 7) / 8, 256, 0, s>>>(
@@ -2245,12 +2255,14 @@ void mxfp8_grouped_woa(
                 if (ks == 1) {
                     if (cur <= 16)      k_mxfp8_grouped_woa_mma_w1_sk<false, 1><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, y_off, nullptr, cur, G, 1);
                     else if (cur <= 32) k_mxfp8_grouped_woa_mma_w1_sk<false, 2><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, y_off, nullptr, cur, G, 1);
-                    else                k_mxfp8_grouped_woa_mma_w1_sk<false, 3><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, y_off, nullptr, cur, G, 1);
+                    else if (cur <= 48) k_mxfp8_grouped_woa_mma_w1_sk<false, 3><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, y_off, nullptr, cur, G, 1);
+                    else                k_mxfp8_grouped_woa_mma_w1_sk<false, 4><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, y_off, nullptr, cur, G, 1);
                     if (do_q_next) quantize_linear_act(y_off, ws, cur, N_tot, s);
                 } else {
                     if (cur <= 16)      k_mxfp8_grouped_woa_mma_w1_sk<true, 1><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, nullptr, ws.d_splitk, cur, G, ks);
                     else if (cur <= 32) k_mxfp8_grouped_woa_mma_w1_sk<true, 2><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, nullptr, ws.d_splitk, cur, G, ks);
-                    else                k_mxfp8_grouped_woa_mma_w1_sk<true, 3><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, nullptr, ws.d_splitk, cur, G, ks);
+                    else if (cur <= 48) k_mxfp8_grouped_woa_mma_w1_sk<true, 3><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, nullptr, ws.d_splitk, cur, G, ks);
+                    else                k_mxfp8_grouped_woa_mma_w1_sk<true, 4><<<g, 32, 0, s>>>(ws.d_x_fp8, ws.d_x_sc_lin, wo_a.weight, wo_a.scales_raw, nullptr, ws.d_splitk, cur, G, ks);
                     if (do_q_next) {
                         const int tot_warps = cur * (N_tot >> 5);
                         k_splitk_reduce_mxfp8<<<(tot_warps + 7) / 8, 256, 0, s>>>(
