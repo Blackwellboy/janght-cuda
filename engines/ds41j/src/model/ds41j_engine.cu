@@ -2053,7 +2053,6 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     const int max_ver = aws_.split_kv_cap;
     const int max_b   = std::min(kMaxBatchSlots, max_ver);
     const int max_spec_b = 4;
-    const int spec_row_cap = std::min(max_ver, 16); // Keep B=1..4 spec verify strictly inside single-tile M<=16!
     const int n_slots = static_cast<int>(slots_.size());
     int active_slots[kMaxBatchSlots];
     int B = 0;
@@ -2068,6 +2067,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         return DS41_OK;
     }
     next_decode_rr_ = (active_slots[B - 1] + 1) % n_slots;
+    // Wave 3C: COPY=32 verbatim SAM for B=1 (up to 32 rows when max_ver>=32 & max_out>=32), M<=16 for B=2..4!
+    const int max_out_cap = (max_out > 0 && max_out < 64) ? static_cast<int>(max_out) : 32;
+    const int spec_row_cap = (B == 1) ? std::min({max_ver, 32, max_out_cap}) : std::min(max_ver, 16);
 
     BatchSegment segs[kMaxBatchSlots]{};
     int32_t batch_toks[kMaxVerifyRows]{};
@@ -2132,6 +2134,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
     }
     int budget_used = 0;
+    int max_k_allowed_slot[kMaxBatchSlots]{};
     for (int b = 0; b < B; ++b) {
         const int sidx = active_slots[b];
         auto& sl = slots_[sidx];
@@ -2144,13 +2147,22 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         const int fair_budget = std::max(per_slot_budget, avail_rows - rem_slots_after * std::max(1, per_slot_budget));
         const int row_budget = std::min({avail_rows, max_single_rows, (B == 1) ? max_single_rows : fair_budget});
         const int max_k_allowed = std::min({row_budget - 1, std::max(0, rem_ctx), std::max(0, rem_gen)});
+        max_k_allowed_slot[b] = max_k_allowed;
 
         int K_b = 0;
         bool sam_b = false;
         if (!disable_spec_ && B <= max_spec_b && max_k_allowed >= 1) {
             int sam_k = 0;
+            int sam_mlen = 0;
             if (cfg_.enable_skeleton_sam) {
-                sam_k = sl.sam.draft(max_k_allowed, draft_toks[b], /*min_match_len=*/4);
+                sam_k = sl.sam.draft(max_k_allowed, draft_toks[b], /*min_match_len=*/4, &sam_mlen);
+                // Wave 3C: Gate COPY=24/32 strictly on true verbatim suffix match length (mlen >= 12/16)!
+                // Short 4..11-token n-gram matches stay <= 15 (single-tile M<=16 + fused P2P AR+mHC)!
+                if (B == 1 && sam_k > 15) {
+                    if (sam_mlen >= 16 && sam_k >= 31 && max_k_allowed >= 31)      sam_k = 31;
+                    else if (sam_mlen >= 12 && sam_k >= 23 && max_k_allowed >= 23) sam_k = 23;
+                    else                                                            sam_k = 15;
+                }
             }
             int desired_k = 0;
             if (sam_k >= 4) {
@@ -2203,6 +2215,20 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             for (int j = 0; j < dsp_emit[i]; ++j) {
                 draft_toks[b][j] = dsp_toks[i][j];
                 draft_conf[b][j] = dsp_conf[i][j];
+            }
+            // Wave 3C: Zero-cost 12-gram SAM tail extension on top of DSpark's drafted block (true verbatim continuation only!)
+            if (B == 1 && cfg_.enable_skeleton_sam && k_drafts[b] > 0 &&
+                draft_toks[b][k_drafts[b] - 1] != kEosTokenId) {
+                const int ext_cap = std::min(15, max_k_allowed_slot[b]);
+                if (k_drafts[b] < ext_cap) {
+                    const int old_k = k_drafts[b];
+                    const int new_k = slots_[active_slots[b]].sam.extend_tail(
+                        draft_toks[b], old_k, ext_cap, /*min_match_len=*/12);
+                    if (new_k > old_k) {
+                        for (int j = old_k; j < new_k; ++j) draft_conf[b][j] = 0.90f;
+                        k_drafts[b] = new_k;
+                    }
+                }
             }
         }
     }

@@ -7,10 +7,12 @@
 #include "ds41j_dspark.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 
@@ -54,7 +56,8 @@ void SkeletonSam::feed_one(int32_t tok) {
     }
 }
 
-int SkeletonSam::draft(int max_k, int32_t* out_tokens, int min_match_len) const {
+int SkeletonSam::draft(int max_k, int32_t* out_tokens, int min_match_len, int* out_match_len) const {
+    if (out_match_len) *out_match_len = 0;
     const int n = static_cast<int>(hist_.size());
     if (n < 8 || max_k <= 0 || !out_tokens) return 0;
     const int tail = n - 1;
@@ -67,6 +70,10 @@ int SkeletonSam::draft(int max_k, int32_t* out_tokens, int min_match_len) const 
     for (int slot = 0; slot < 4; ++slot) {
         int p = it->second.pos[slot];
         if (p < 3 || p >= tail - 1) continue; // must have continuation tokens before tail
+        if (hist_[p] != hist_[tail] || hist_[p - 1] != hist_[tail - 1] ||
+            hist_[p - 2] != hist_[tail - 2] || hist_[p - 3] != hist_[tail - 3]) {
+            continue;
+        }
         int mlen = 4;
         while (mlen < 64 && (p - mlen) >= 0 && (tail - mlen) >= 0 &&
                hist_[p - mlen] == hist_[tail - mlen]) {
@@ -83,7 +90,52 @@ int SkeletonSam::draft(int max_k, int32_t* out_tokens, int min_match_len) const 
     for (int j = 0; j < avail; ++j) {
         out_tokens[j] = hist_[best_pos + 1 + j];
     }
+    if (out_match_len) *out_match_len = best_len;
     return avail;
+}
+
+int SkeletonSam::extend_tail(int32_t* draft_buf, int cur_k, int max_k, int min_match_len) const {
+    const int n = static_cast<int>(hist_.size());
+    if (!draft_buf || cur_k <= 0 || cur_k >= max_k || n < std::max(4, min_match_len)) return cur_k;
+
+    int32_t win[64];
+    const int take_d = std::min(cur_k, 64);
+    const int take_h = std::min(n, 64 - take_d);
+    for (int i = 0; i < take_h; ++i) win[i] = hist_[n - take_h + i];
+    for (int i = 0; i < take_d; ++i) win[take_h + i] = draft_buf[cur_k - take_d + i];
+    const int wlen = take_h + take_d;
+    if (wlen < std::max(4, min_match_len)) return cur_k;
+
+    const uint64_t key = hash4(win[wlen - 4], win[wlen - 3], win[wlen - 2], win[wlen - 1]);
+    auto it = index4_.find(key);
+    if (it == index4_.end()) return cur_k;
+
+    int best_pos = -1;
+    int best_len = 0;
+    for (int slot = 0; slot < 4; ++slot) {
+        const int p = it->second.pos[slot];
+        if (p < 3 || p >= n - 1) continue;
+        if (hist_[p] != win[wlen - 1] || hist_[p - 1] != win[wlen - 2] ||
+            hist_[p - 2] != win[wlen - 3] || hist_[p - 3] != win[wlen - 4]) {
+            continue;
+        }
+        int mlen = 4;
+        while (mlen < wlen && (p - mlen) >= 0 && hist_[p - mlen] == win[wlen - 1 - mlen]) {
+            ++mlen;
+        }
+        if (mlen > best_len || (mlen == best_len && p > best_pos)) {
+            best_len = mlen;
+            best_pos = p;
+        }
+    }
+    if (best_pos < 0 || best_len < min_match_len) return cur_k;
+
+    const int extra = std::min(max_k - cur_k, (n - 1) - best_pos);
+    if (extra <= 0) return cur_k;
+    for (int j = 0; j < extra; ++j) {
+        draft_buf[cur_k + j] = hist_[best_pos + 1 + j];
+    }
+    return cur_k + extra;
 }
 
 // ============================================================================
@@ -224,22 +276,82 @@ __global__ void __launch_bounds__(256, 4) k_dspark_commit_win_batch(
     d_win[dst + tid + 256] = kv_in[src + tid + 256];
 }
 
-// DSpark Bidirectional Block + Past Target SWA Window Attention with exact `attn_sink`!
-// Reads per-row (slot, start_pos, win_v, seg_base, seg_len) from device `DsparkMeta` -> 100% CUDA-Graph safe for B=1..4!
-__global__ void __launch_bounds__(256, 3) k_dspark_bidir_swa_attn(
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint8_t dspark_ceil_pow2_ue8m0(float val) {
+    if (!(val > 0.0f)) return 1u;
+    const uint32_t bits = __float_as_uint(val);
+    const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const int mant = static_cast<int>(bits & ((1u << 23) - 1u));
+    int biased = exp + (mant != 0 ? 1 : 0) + 127;
+    if (biased < 1) biased = 1;
+    if (biased > 254) biased = 254;
+    return static_cast<uint8_t>(biased);
+}
+
+// Wave 3B: Blackwell BF16 Tensor-Core DSpark Bidirectional SWA Attention + Fused Interleaved Inverse-RoPE
+//          + Direct Linear MXFP8 Epilogue (16 Q heads share 1 KV load -> 16x less L2 traffic, 0 bank conflicts, 0 spills!)
+// Grid: (depth_tot, heads_local / 16, 1), Block: 128 threads (4 warps x 128 dims = 512 dims)
+__global__ void __launch_bounds__(128, 3) k_dspark_bidir_swa_attn_tc(
     const __nv_bfloat16* __restrict__ q,          // [depth_tot, heads_local, 512]
     const __nv_bfloat16* __restrict__ d_win,      // [max_slots, 3, 128, 512]
     const __nv_bfloat16* __restrict__ kv_own,     // [depth_tot, 512]
     const float* __restrict__ attn_sink,          // [heads_local]
-    __nv_bfloat16* __restrict__ out,              // [depth_tot, heads_local, 512]
+    const double* __restrict__ inv_freq,          // [32] ordinary RoPE inv_freq
+    const int32_t* __restrict__ d_pos,            // [depth_tot]
+    __nv_bfloat16* __restrict__ out_bf16,         // optional [depth_tot, heads_local, 512] (null when fused FP8)
+    uint8_t* __restrict__ out_fp8,                // optional [depth_tot, heads_local * 512]
+    uint8_t* __restrict__ out_sc_lin,             // optional [depth_tot, heads_local * 16]
     const DsparkMeta* __restrict__ meta,
     int mtp_idx, int depth_tot, int heads_local
 ) {
-    const int wg = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    if (wg >= depth_tot * heads_local) return;
-    const int m = wg / heads_local;
-    const int h = wg - m * heads_local;
+    const int m = blockIdx.x;
+    const int h_base = blockIdx.y * 16;
+    if (m >= depth_tot || h_base >= heads_local) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;       // 0..3 -> owns dims [warp*128 .. warp*128 + 127]
+    const int lane = tid & 31;
+    const int g    = lane >> 2;      // 0..7
+    const int t    = lane & 3;       // 0..3
+    const int d_base = warp * 128;
+
+    alignas(16) __shared__ __nv_bfloat16 sK[16][520]; // 16,640 B (stride=520 BF16 = 260 u32 -> 0 bank conflicts!)
+    __shared__ float         s_S[4][16][16];          //  4,096 B
+    alignas(16) __shared__ __nv_bfloat16 s_P[16][16]; //    512 B
+    __shared__ float         s_m[16];
+    __shared__ float         s_l[16];
+    __shared__ float         s_alpha[16];
+    __shared__ float         s_cos[32];
+    __shared__ float         s_sin[32];
+
+    if (tid < 32) {
+        if (inv_freq != nullptr) {
+            const double ang = static_cast<double>(d_pos[m]) * inv_freq[tid];
+            double sd, cd;
+            sincos(ang, &sd, &cd);
+            s_cos[tid] = static_cast<float>(cd);
+            s_sin[tid] = -static_cast<float>(sd); // Inverse RoPE!
+        } else {
+            s_cos[tid] = 1.0f;
+            s_sin[tid] = 0.0f;
+        }
+    }
+    if (tid < 16) {
+        s_m[tid] = attn_sink[h_base + tid];
+        s_l[tid] = 1.0f;
+    }
+
     const int slot      = meta->slot[m];
     const int start_pos = meta->start_pos[m];
     const int win_valid = meta->win_v[m];
@@ -247,177 +359,315 @@ __global__ void __launch_bounds__(256, 3) k_dspark_bidir_swa_attn(
     const int seg_len   = meta->seg_len[m];
     const float sm_scale = 1.0f / sqrtf(static_cast<float>(kHeadDim));
 
-    float qv[16];
-    const __nv_bfloat16* qptr = q + (static_cast<size_t>(m) * heads_local + h) * kHeadDim + lane * 16;
-    const uint4 q0 = *reinterpret_cast<const uint4*>(qptr + 0);
-    const uint4 q1 = *reinterpret_cast<const uint4*>(qptr + 8);
-    const uint32_t qu[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    // Load 16 Q heads x 128 dims into BF16 MMA A-operand registers (32 regs/thread)
+    const __nv_bfloat16* qp0 = q + (static_cast<size_t>(m) * heads_local + (h_base + g)) * kHeadDim + d_base;
+    const __nv_bfloat16* qp1 = q + (static_cast<size_t>(m) * heads_local + (h_base + g + 8)) * kHeadDim + d_base;
+    uint32_t q_reg[8][4];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        qv[i * 2 + 0] = __uint_as_float(qu[i] << 16);
-        qv[i * 2 + 1] = __uint_as_float(qu[i] & 0xffff0000u);
+    for (int kd = 0; kd < 8; ++kd) {
+        const int c0 = kd * 16 + t * 2;
+        q_reg[kd][0] = *reinterpret_cast<const uint32_t*>(qp0 + c0);
+        q_reg[kd][1] = *reinterpret_cast<const uint32_t*>(qp1 + c0);
+        q_reg[kd][2] = *reinterpret_cast<const uint32_t*>(qp0 + c0 + 8);
+        q_reg[kd][3] = *reinterpret_cast<const uint32_t*>(qp1 + c0 + 8);
     }
 
-    float max_l = attn_sink[h];
-    float sum_e = 1.0f;
-    float acc[16];
+    float O[16][4];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    for (int nd = 0; nd < 16; ++nd) {
+        O[nd][0] = 0.0f; O[nd][1] = 0.0f; O[nd][2] = 0.0f; O[nd][3] = 0.0f;
+    }
 
-    auto attend_vec = [&](const __nv_bfloat16* kptr) {
-        const uint4 k0 = *reinterpret_cast<const uint4*>(kptr + 0);
-        const uint4 k1 = *reinterpret_cast<const uint4*>(kptr + 8);
-        const uint32_t ku[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
-        float kv[16];
-        float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            kv[i * 2 + 0] = __uint_as_float(ku[i] << 16);
-            kv[i * 2 + 1] = __uint_as_float(ku[i] & 0xffff0000u);
-            dot = fmaf(qv[i * 2 + 0], kv[i * 2 + 0], dot);
-            dot = fmaf(qv[i * 2 + 1], kv[i * 2 + 1], dot);
-        }
-        float score = warp_sum_f32(dot) * sm_scale;
-        float nm = fmaxf(max_l, score);
-        float al = expf(max_l - nm);
-        float w  = expf(score - nm);
-        sum_e = sum_e * al + w;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) acc[i] = fmaf(w, kv[i], acc[i] * al);
-        max_l = nm;
-    };
-
-    // 1. Past target window: full [start_pos - ctx_rows .. start_pos - 1] (exact oracle deepseek_dspark.py!)
     const int ctx_rows = min(win_valid, kSwaWindow);
-    const __nv_bfloat16* ring_base = d_win + (static_cast<size_t>(slot) * kDsparkLayers + mtp_idx) * (kSwaWindow * kHeadDim);
-    for (int p = start_pos - ctx_rows; p < start_pos; ++p) {
-        if (p < 0) continue;
-        attend_vec(ring_base + static_cast<size_t>(p & (kSwaWindow - 1)) * kHeadDim + lane * 16);
-    }
+    const int p0       = max(0, start_pos - ctx_rows);
+    const int n_past   = max(0, start_pos - p0);
+    const int n_total  = n_past + seg_len;
+    const __nv_bfloat16* ring_base =
+        d_win + (static_cast<size_t>(slot) * kDsparkLayers + mtp_idx) * (kSwaWindow * kHeadDim);
 
-    // 2. Own draft block (full bidirectional attention across seg_base .. seg_base + seg_len - 1!)
-    for (int j = 0; j < seg_len; ++j) {
-        attend_vec(kv_own + static_cast<size_t>(seg_base + j) * kHeadDim + lane * 16);
-    }
+    const int r_loc  = tid >> 3;          // 0..15 (16 KV rows/tile)
+    const int c_lane = tid & 7;           // 0..7  (8 threads/row x 8 uint4 = 512 BF16)
+    const int hh     = warp * 4 + (lane >> 3); // 0..15 head for parallel softmax
+    const int lk     = lane & 7;               // 0..7  key pair (lk, lk+8)
 
-    const float inv_s = 1.0f / sum_e;
-    __nv_bfloat16* optr = out + (static_cast<size_t>(m) * heads_local + h) * kHeadDim + lane * 16;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) optr[i] = __float2bfloat16(acc[i] * inv_s);
-}
-
-// One-time GPU quantization of markov_head [V_local, 256] BF16 -> Row-wise Symmetric INT8!
-__global__ void __launch_bounds__(256, 4) k_quant_markov_head_i8(
-    const __nv_bfloat16* __restrict__ mh_bf16,    // [V_local, 256]
-    int8_t* __restrict__ mh_i8,                   // [V_local, 256]
-    float* __restrict__ mh_sc,                    // [V_local]
-    int V_local
-) {
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int lane = threadIdx.x & 31;
-    if (warp >= V_local) return;
-    const __nv_bfloat16* src = mh_bf16 + static_cast<size_t>(warp) * kDsparkMarkovRank + lane * 8;
-    const uint4 raw = *reinterpret_cast<const uint4*>(src);
-    const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
-    float vals[8];
-    float amax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        vals[i * 2 + 0] = __uint_as_float(u[i] << 16);
-        vals[i * 2 + 1] = __uint_as_float(u[i] & 0xffff0000u);
-        amax = fmaxf(amax, fmaxf(fabsf(vals[i * 2 + 0]), fabsf(vals[i * 2 + 1])));
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
-    const float inv_sc = 1.0f / sc;
-    if (lane == 0) mh_sc[warp] = sc;
-    int8_t q[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int qi = __float2int_rn(fminf(fmaxf(vals[i] * inv_sc, -127.0f), 127.0f));
-        q[i] = static_cast<int8_t>(qi);
-    }
-    *reinterpret_cast<uint2*>(mh_i8 + static_cast<size_t>(warp) * kDsparkMarkovRank + lane * 8) =
-        *reinterpret_cast<const uint2*>(q);
-}
-
-// Pack C8: Zero-PCIe-Storm 1-CTA/slot Markov embed fetch + INT8 quantizer!
-// Reads each slot's 512B markov_embed vector ONCE over P2P (8 KiB total at B=16 instead of 6,016 CTAs hammering PCIe!)
-__global__ void __launch_bounds__(256, 4) k_dspark_quant_me_batch(
-    const DsparkMarkovStep* __restrict__ step,
-    __nv_bfloat16* __restrict__ local_me_bf16,    // [n_act, 256]
-    int32_t* __restrict__ out_me_i8x4,            // [n_act, 64]
-    float* __restrict__ out_me_sc                 // [n_act]
-) {
-    const int ai   = blockIdx.x;
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    __shared__ int8_t s_q[kDsparkMarkovRank];
-    __shared__ float  s_wmax[8];
-    __shared__ float  s_sc;
-
-    const __nv_bfloat16* src = step->me_ptr[ai];
-    const __nv_bfloat16 bv = src[tid];
-    local_me_bf16[static_cast<size_t>(ai) * kDsparkMarkovRank + tid] = bv;
-    const float mv = __bfloat162float(bv);
-    float am = fabsf(mv);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off));
-    if (lane == 0) s_wmax[warp] = am;
     __syncthreads();
-    if (warp == 0) {
-        float gmax = (lane < 8) ? s_wmax[lane] : 0.0f;
+
+    for (int t0 = 0; t0 < n_total; t0 += 16) {
+        const int cnt = min(16, n_total - t0);
+        if (r_loc < cnt) {
+            const int kv_i = t0 + r_loc;
+            const __nv_bfloat16* src = (kv_i < n_past)
+                ? (ring_base + static_cast<size_t>((p0 + kv_i) & (kSwaWindow - 1)) * kHeadDim)
+                : (kv_own + static_cast<size_t>(seg_base + (kv_i - n_past)) * kHeadDim);
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, off));
-        if (lane == 0) {
-            s_sc = (gmax > 1e-12f) ? (gmax / 127.0f) : 1.0f;
-            out_me_sc[ai] = s_sc;
+            for (int u = 0; u < 8; ++u) {
+                const int c = (u * 8 + c_lane) * 8;
+                *reinterpret_cast<uint4*>(&sK[r_loc][c]) = *reinterpret_cast<const uint4*>(src + c);
+            }
+        } else {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const int c = (u * 8 + c_lane) * 8;
+                *reinterpret_cast<uint4*>(&sK[r_loc][c]) = z;
+            }
+        }
+        __syncthreads();
+
+        // 1. Q x K^T via mma.m16n8k16 (4 warps split D=512 -> 128 dims/warp)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            const int k_row = nt * 8 + g;
+#pragma unroll
+            for (int kd = 0; kd < 8; ++kd) {
+                const int c0 = d_base + kd * 16 + t * 2;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[k_row][c0]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[k_row][c0 + 8]);
+                mma_m16n8k16_bf16(d0, d1, d2, d3,
+                                  q_reg[kd][0], q_reg[kd][1], q_reg[kd][2], q_reg[kd][3],
+                                  b0, b1);
+            }
+            s_S[warp][g    ][nt * 8 + t * 2 + 0] = d0;
+            s_S[warp][g    ][nt * 8 + t * 2 + 1] = d1;
+            s_S[warp][g + 8][nt * 8 + t * 2 + 0] = d2;
+            s_S[warp][g + 8][nt * 8 + t * 2 + 1] = d3;
+        }
+        __syncthreads();
+
+        // 2. Parallel 16-head Warp-Group Online Softmax (4 warps x 4 heads/warp, 8 lanes/head)
+        {
+            const int k0 = lk;
+            const int k1 = lk + 8;
+            const float sc0 = (k0 < cnt)
+                ? (s_S[0][hh][k0] + s_S[1][hh][k0] + s_S[2][hh][k0] + s_S[3][hh][k0]) * sm_scale
+                : -1e30f;
+            const float sc1 = (k1 < cnt)
+                ? (s_S[0][hh][k1] + s_S[1][hh][k1] + s_S[2][hh][k1] + s_S[3][hh][k1]) * sm_scale
+                : -1e30f;
+            float rmax = fmaxf(sc0, sc1);
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 4));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
+            rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
+
+            const float m_old = s_m[hh];
+            const float m_new = fmaxf(m_old, rmax);
+            const float alpha = expf(m_old - m_new);
+            const float p0v = (k0 < cnt) ? expf(sc0 - m_new) : 0.0f;
+            const float p1v = (k1 < cnt) ? expf(sc1 - m_new) : 0.0f;
+            s_P[hh][k0] = __float2bfloat16_rn(p0v);
+            s_P[hh][k1] = __float2bfloat16_rn(p1v);
+
+            float rsum = p0v + p1v;
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 4);
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 2);
+            rsum += __shfl_xor_sync(0xffffffffu, rsum, 1);
+            if (lk == 0) {
+                s_m[hh]     = m_new;
+                s_l[hh]     = s_l[hh] * alpha + rsum;
+                s_alpha[hh] = alpha;
+            }
+        }
+        __syncthreads();
+
+        // 3. Rescale O + P x V via mma.m16n8k16 (V == K directly from sK, 0 bank conflicts!)
+        const float al0 = s_alpha[g];
+        const float al1 = s_alpha[g + 8];
+#pragma unroll
+        for (int nd = 0; nd < 16; ++nd) {
+            O[nd][0] *= al0; O[nd][1] *= al0;
+            O[nd][2] *= al1; O[nd][3] *= al1;
+        }
+        const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&s_P[g    ][t * 2]);
+        const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&s_P[g + 8][t * 2]);
+        const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&s_P[g    ][t * 2 + 8]);
+        const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&s_P[g + 8][t * 2 + 8]);
+#pragma unroll
+        for (int nd = 0; nd < 16; ++nd) {
+            const int col = d_base + nd * 8 + g;
+            const uint32_t b0 = static_cast<uint32_t>(__bfloat16_as_ushort(sK[t * 2 + 0][col])) |
+                                (static_cast<uint32_t>(__bfloat16_as_ushort(sK[t * 2 + 1][col])) << 16);
+            const uint32_t b1 = static_cast<uint32_t>(__bfloat16_as_ushort(sK[t * 2 + 8][col])) |
+                                (static_cast<uint32_t>(__bfloat16_as_ushort(sK[t * 2 + 9][col])) << 16);
+            mma_m16n8k16_bf16(O[nd][0], O[nd][1], O[nd][2], O[nd][3], pa0, pa1, pa2, pa3, b0, b1);
+        }
+        __syncthreads();
+    }
+
+    // 4. Fused Epilogue: Normalize + Interleaved Inverse-RoPE on dims 448..511 + Direct Linear MXFP8 (or BF16)!
+    const float inv_l0 = 1.0f / s_l[g];
+    const float inv_l1 = 1.0f / s_l[g + 8];
+    const size_t row_h0 = static_cast<size_t>(m) * heads_local + (h_base + g);
+    const size_t row_h1 = static_cast<size_t>(m) * heads_local + (h_base + g + 8);
+    const bool do_fp8 = (out_fp8 != nullptr && out_sc_lin != nullptr);
+
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        float v0[8], v1[8];
+        float amax0 = 0.0f, amax1 = 0.0f;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int nd = blk * 4 + u;
+            float a0 = __bfloat162float(__float2bfloat16(O[nd][0] * inv_l0));
+            float a1 = __bfloat162float(__float2bfloat16(O[nd][1] * inv_l0));
+            float b0 = __bfloat162float(__float2bfloat16(O[nd][2] * inv_l1));
+            float b1 = __bfloat162float(__float2bfloat16(O[nd][3] * inv_l1));
+            if (warp == 3 && nd >= 8) {
+                const int pidx = (nd - 8) * 4 + t;
+                const float c = s_cos[pidx];
+                const float s = s_sin[pidx];
+                const float na0 = __bfloat162float(__float2bfloat16(a0 * c - a1 * s));
+                const float na1 = __bfloat162float(__float2bfloat16(a0 * s + a1 * c));
+                const float nb0 = __bfloat162float(__float2bfloat16(b0 * c - b1 * s));
+                const float nb1 = __bfloat162float(__float2bfloat16(b0 * s + b1 * c));
+                a0 = na0; a1 = na1; b0 = nb0; b1 = nb1;
+            }
+            v0[u * 2 + 0] = a0; v0[u * 2 + 1] = a1;
+            v1[u * 2 + 0] = b0; v1[u * 2 + 1] = b1;
+            amax0 = fmaxf(amax0, fmaxf(fabsf(a0), fabsf(a1)));
+            amax1 = fmaxf(amax1, fmaxf(fabsf(b0), fabsf(b1)));
+        }
+
+        if (do_fp8) {
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 1));
+            amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 2));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 1));
+            amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 2));
+
+            const uint8_t sc0 = dspark_ceil_pow2_ue8m0(fmaxf(amax0, 1e-4f) * (1.0f / 448.0f));
+            const uint8_t sc1 = dspark_ceil_pow2_ue8m0(fmaxf(amax1, 1e-4f) * (1.0f / 448.0f));
+            const float isc0 = __uint_as_float(static_cast<uint32_t>(254u - sc0) << 23);
+            const float isc1 = __uint_as_float(static_cast<uint32_t>(254u - sc1) << 23);
+
+            uint8_t* fdst0 = out_fp8 + row_h0 * kHeadDim + d_base;
+            uint8_t* fdst1 = out_fp8 + row_h1 * kHeadDim + d_base;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int col_off = (blk * 4 + u) * 8 + t * 2;
+                __nv_fp8_e4m3 q0a(fminf(fmaxf(v0[u * 2 + 0] * isc0, -448.0f), 448.0f));
+                __nv_fp8_e4m3 q0b(fminf(fmaxf(v0[u * 2 + 1] * isc0, -448.0f), 448.0f));
+                __nv_fp8_e4m3 q1a(fminf(fmaxf(v1[u * 2 + 0] * isc1, -448.0f), 448.0f));
+                __nv_fp8_e4m3 q1b(fminf(fmaxf(v1[u * 2 + 1] * isc1, -448.0f), 448.0f));
+                const uint16_t p0 = static_cast<uint16_t>(*reinterpret_cast<const uint8_t*>(&q0a)) |
+                                    (static_cast<uint16_t>(*reinterpret_cast<const uint8_t*>(&q0b)) << 8);
+                const uint16_t p1 = static_cast<uint16_t>(*reinterpret_cast<const uint8_t*>(&q1a)) |
+                                    (static_cast<uint16_t>(*reinterpret_cast<const uint8_t*>(&q1b)) << 8);
+                *reinterpret_cast<uint16_t*>(fdst0 + col_off) = p0;
+                *reinterpret_cast<uint16_t*>(fdst1 + col_off) = p1;
+            }
+            if (t == 0) {
+                const int kb = (d_base >> 5) + blk;
+                out_sc_lin[row_h0 * (kHeadDim >> 5) + kb] = sc0;
+                out_sc_lin[row_h1 * (kHeadDim >> 5) + kb] = sc1;
+            }
+        }
+
+        if (out_bf16 != nullptr) {
+            __nv_bfloat16* bdst0 = out_bf16 + row_h0 * kHeadDim + d_base;
+            __nv_bfloat16* bdst1 = out_bf16 + row_h1 * kHeadDim + d_base;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int col_off = (blk * 4 + u) * 8 + t * 2;
+                *reinterpret_cast<__nv_bfloat162*>(bdst0 + col_off) = __floats2bfloat162_rn(v0[u * 2 + 0], v0[u * 2 + 1]);
+                *reinterpret_cast<__nv_bfloat162*>(bdst1 + col_off) = __floats2bfloat162_rn(v1[u * 2 + 0], v1[u * 2 + 1]);
+            }
         }
     }
-    __syncthreads();
-    const float inv_sc = 1.0f / s_sc;
-    s_q[tid] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(mv * inv_sc, -127.0f), 127.0f)));
-    __syncthreads();
-    if (tid < kDsparkMarkovRank / 4) {
-        out_me_i8x4[static_cast<size_t>(ai) * (kDsparkMarkovRank / 4) + tid] =
-            reinterpret_cast<const int32_t*>(s_q)[tid];
+}
+
+struct DsparkMeTablePtrs {
+    const __nv_bfloat16* ptr[comm::kMaxWorld];
+    int world_size;
+};
+
+// Wave 3B: Zero-PCIe-Storm 1-CTA/slot P2P Markov-Embed Fetch + Simultaneous ConfidenceHead!
+// Reads each active slot's 512B markov_embed vector ONCE over P2P into local `d_me_vec_` (0 PCIe storm!)
+// and computes sigmoid(dot(conf_proj, [x_pre, me])) directly into `local_cand[b].conf`!
+__global__ void __launch_bounds__(256, 4) k_dspark_fetch_me_and_conf(
+    DsparkMeTablePtrs me_ptrs,
+    const __nv_bfloat16* __restrict__ me_fallback,// nullable [B, 256] (RoCEv2 fallback)
+    __nv_bfloat16* __restrict__ local_me,         // [B, 256]
+    const __nv_bfloat16* __restrict__ x_pre_all,  // [K_tot, 5120]
+    const __nv_bfloat16* __restrict__ conf_proj,  // nullable [5376]
+    const DsparkGpuMarkovState* __restrict__ st,
+    DsparkPinnedCand* __restrict__ local_cand,    // [B]
+    int step_j, int V_local, int B
+) {
+    __shared__ float s_sum[8];
+    const int b    = blockIdx.x;
+    if (b >= B) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (!st->active[b] || step_j >= st->seg_k[b]) {
+        if (tid == 0) local_cand[b] = DsparkPinnedCand{-1e38f, 0, 0.5f, 0};
+        return;
+    }
+
+    __nv_bfloat16 bv;
+    if (me_fallback != nullptr) {
+        bv = me_fallback[static_cast<size_t>(b) * kDsparkMarkovRank + tid];
+    } else {
+        const int32_t prev_tok = st->cur_tok[b];
+        int owner = prev_tok / V_local;
+        if (owner < 0) owner = 0;
+        if (owner >= me_ptrs.world_size) owner = me_ptrs.world_size - 1;
+        int local_t = prev_tok - owner * V_local;
+        if (local_t < 0) local_t = 0;
+        if (local_t >= V_local) local_t = V_local - 1;
+        bv = me_ptrs.ptr[owner][static_cast<size_t>(local_t) * kDsparkMarkovRank + tid];
+    }
+    local_me[static_cast<size_t>(b) * kDsparkMarkovRank + tid] = bv;
+
+    if (conf_proj != nullptr) {
+        const int row = st->seg_base[b] + step_j;
+        const __nv_bfloat16* hr = x_pre_all + static_cast<size_t>(row) * kHiddenSize;
+        float acc = fmaf(__bfloat162float(bv), __bfloat162float(conf_proj[kHiddenSize + tid]), 0.0f);
+        for (int i = tid; i < kHiddenSize; i += 256) {
+            acc = fmaf(__bfloat162float(hr[i]), __bfloat162float(conf_proj[i]), acc);
+        }
+        acc = warp_sum_f32(acc);
+        if (lane == 0) s_sum[warp] = acc;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = (lane < 8) ? s_sum[lane] : 0.0f;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+            if (lane == 0) local_cand[b].conf = 1.0f / (1.0f + expf(-tot));
+        }
+    } else if (tid == 0) {
+        local_cand[b].conf = 0.5f;
     }
 }
 
-// Pack C8: Single-Weight-Read Multi-Slot INT8 Markov-256 Argmax (__dp4a)!
-// Reads mh_i8 [V_local, 256] ONCE across all n_act slots (1..16) -> 20x-70x faster at B=16!
+// Wave 3B: L2-Resident 100% Exact Full-Vocab BF16 Single-Weight-Read Multi-Slot Markov-256 Argmax!
+// On RTX PRO 6000 (128 MB L2, 188 SMs), markov_head [V_local, 256] BF16 is 16.5 MiB (4x) / 33 MiB (2x)
+// -> fits 100% in L2 (~5-7 us/step!), 0.0% Top-512 approximation error, 0.0% INT8 quant error, 0 MiB d_mh_i8!
 template <int MAX_B>
-__global__ void __launch_bounds__(256, 4) k_dspark_markov_argmax_p1_i8_batch(
+__global__ void __launch_bounds__(256, 4) k_dspark_markov_full_bf16_p1(
     const float* __restrict__ all_logits,         // [K_tot, V_local]
-    const int8_t* __restrict__ mh_i8,             // [V_local, 256]
-    const float* __restrict__ mh_sc,              // [V_local]
-    const DsparkMarkovStep* __restrict__ step,
-    const int32_t* __restrict__ me_i8x4,          // [n_act, 64]
-    const float* __restrict__ me_sc,              // [n_act]
-    float* __restrict__ blk_sc,                   // [n_act, n_blks]
-    int32_t* __restrict__ blk_id,                 // [n_act, n_blks]
-    int V_local, int vocab_offset, int n_act
+    const __nv_bfloat16* __restrict__ markov_head,// [V_local, 256]
+    const __nv_bfloat16* __restrict__ local_me,   // [B, 256]
+    const DsparkGpuMarkovState* __restrict__ st,
+    DsparkTopCand* __restrict__ blk_cand,         // [B, n_blks]
+    int step_j, int V_local, int vocab_offset, int B
 ) {
-    __shared__ int32_t s_me[MAX_B][kDsparkMarkovRank / 4]; // <= 4 KiB
-    __shared__ float   s_msc[MAX_B];
+    __shared__ float   s_me[MAX_B][kDsparkMarkovRank];
     __shared__ int32_t s_row[MAX_B];
+    __shared__ int32_t s_act[MAX_B];
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int tot_w = n_act * (kDsparkMarkovRank / 4);
-    for (int idx = tid; idx < tot_w; idx += 256) {
-        const int ai = idx >> 6;
-        const int wi = idx & 63;
-        s_me[ai][wi] = me_i8x4[idx];
+    if (tid < B) {
+        const int a = (st->active[tid] && step_j < st->seg_k[tid]) ? 1 : 0;
+        s_act[tid] = a;
+        s_row[tid] = a ? (st->seg_base[tid] + step_j) : 0;
     }
-    if (tid < n_act) {
-        s_msc[tid] = me_sc[tid];
-        s_row[tid] = step->row_idx[tid];
+    for (int b = 0; b < B; ++b) {
+        s_me[b][tid] = __bfloat162float(local_me[static_cast<size_t>(b) * kDsparkMarkovRank + tid]);
     }
     __syncthreads();
 
@@ -427,29 +677,33 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_argmax_p1_i8_batch(
     float   best_sc[MAX_B];
     int32_t best_id[MAX_B];
 #pragma unroll
-    for (int ai = 0; ai < MAX_B; ++ai) {
-        best_sc[ai] = -1e30f;
-        best_id[ai] = vocab_offset;
+    for (int b = 0; b < MAX_B; ++b) {
+        best_sc[b] = -1e38f;
+        best_id[b] = vocab_offset;
     }
 
     for (int v = gwarp; v < V_local; v += stride) {
-        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
-            mh_i8 + static_cast<size_t>(v) * kDsparkMarkovRank + lane * 8));
-        const float wsc = (lane == 0) ? __ldg(mh_sc + v) : 0.0f;
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+            markov_head + static_cast<size_t>(v) * kDsparkMarkovRank + lane * 8));
+        const float w0 = __uint_as_float(raw.x << 16), w1 = __uint_as_float(raw.x & 0xffff0000u);
+        const float w2 = __uint_as_float(raw.y << 16), w3 = __uint_as_float(raw.y & 0xffff0000u);
+        const float w4 = __uint_as_float(raw.z << 16), w5 = __uint_as_float(raw.z & 0xffff0000u);
+        const float w6 = __uint_as_float(raw.w << 16), w7 = __uint_as_float(raw.w & 0xffff0000u);
         const int32_t gid = vocab_offset + v;
 #pragma unroll
-        for (int ai = 0; ai < MAX_B; ++ai) {
-            if (ai < n_act) {
-                int32_t idot = __dp4a(static_cast<int32_t>(raw.x), s_me[ai][lane * 2 + 0], 0);
-                idot         = __dp4a(static_cast<int32_t>(raw.y), s_me[ai][lane * 2 + 1], idot);
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) idot += __shfl_xor_sync(0xffffffffu, idot, off);
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < B && s_act[b]) {
+                const float* me = &s_me[b][lane * 8];
+                float dot = fmaf(w0, me[0], fmaf(w1, me[1], 0.0f));
+                dot = fmaf(w2, me[2], fmaf(w3, me[3], dot));
+                dot = fmaf(w4, me[4], fmaf(w5, me[5], dot));
+                dot = fmaf(w6, me[6], fmaf(w7, me[7], dot));
+                dot = warp_sum_f32(dot);
                 if (lane == 0) {
-                    const float sc = all_logits[static_cast<size_t>(s_row[ai]) * V_local + v] +
-                                     static_cast<float>(idot) * (wsc * s_msc[ai]);
-                    if (sc > best_sc[ai] || (sc == best_sc[ai] && gid < best_id[ai])) {
-                        best_sc[ai] = sc;
-                        best_id[ai] = gid;
+                    const float sc = __ldg(all_logits + static_cast<size_t>(s_row[b]) * V_local + v) + dot;
+                    if (sc > best_sc[b] || (sc == best_sc[b] && gid < best_id[b])) {
+                        best_sc[b] = sc;
+                        best_id[b] = gid;
                     }
                 }
             }
@@ -460,148 +714,102 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_argmax_p1_i8_batch(
     __shared__ int32_t s_wid[MAX_B][8];
     if (lane == 0) {
 #pragma unroll
-        for (int ai = 0; ai < MAX_B; ++ai) {
-            if (ai < n_act) {
-                s_wsc[ai][warp] = best_sc[ai];
-                s_wid[ai][warp] = best_id[ai];
+        for (int b = 0; b < MAX_B; ++b) {
+            if (b < B) {
+                s_wsc[b][warp] = best_sc[b];
+                s_wid[b][warp] = best_id[b];
             }
         }
     }
     __syncthreads();
-    if (tid < n_act) {
-        const int ai = tid;
-        float bs = -1e30f;
+    if (tid < B) {
+        const int b = tid;
+        float   bs = -1e38f;
         int32_t bi = vocab_offset;
-        for (int w = 0; w < 8; ++w) {
-            if (s_wsc[ai][w] > bs || (s_wsc[ai][w] == bs && s_wid[ai][w] < bi)) {
-                bs = s_wsc[ai][w];
-                bi = s_wid[ai][w];
-            }
-        }
-        const size_t out_off = static_cast<size_t>(ai) * gridDim.x + blockIdx.x;
-        blk_sc[out_off] = bs;
-        blk_id[out_off] = bi;
-    }
-}
-
-// Fused Batched Markov Head Argmax (BF16 fallback, reads local_me_bf16 -> zero PCIe P2P reads!)
-__global__ void __launch_bounds__(256, 4) k_dspark_markov_argmax_p1_batch(
-    const float* __restrict__ all_logits,         // [K_tot, V_local]
-    const __nv_bfloat16* __restrict__ markov_head,// [V_local, 256]
-    const DsparkMarkovStep* __restrict__ step,
-    const __nv_bfloat16* __restrict__ local_me,   // [n_act, 256]
-    float* __restrict__ blk_sc,                   // [n_act, n_blks]
-    int32_t* __restrict__ blk_id,                 // [n_act, n_blks]
-    int V_local, int vocab_offset
-) {
-    __shared__ float s_me[kDsparkMarkovRank];
-    const int ai  = blockIdx.y;
-    const int tid = threadIdx.x;
-    const int row = step->row_idx[ai];
-    const __nv_bfloat16* me_vec = local_me + static_cast<size_t>(ai) * kDsparkMarkovRank;
-    const float* base_logits    = all_logits + static_cast<size_t>(row) * V_local;
-    if (tid < kDsparkMarkovRank) s_me[tid] = __bfloat162float(me_vec[tid]);
-    __syncthreads();
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int gwarp = blockIdx.x * 8 + warp;
-    const int stride = gridDim.x * 8;
-
-    float best_sc = -1e30f;
-    int32_t best_id = vocab_offset;
-
-    for (int v = gwarp; v < V_local; v += stride) {
-        const __nv_bfloat16* mh = markov_head + static_cast<size_t>(v) * kDsparkMarkovRank + lane * 8;
-        const uint4 raw = *reinterpret_cast<const uint4*>(mh);
-        const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
-        float dot = 0.0f;
+        if (s_act[b]) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            dot = fmaf(__uint_as_float(u[i] << 16),         s_me[lane * 8 + i * 2 + 0], dot);
-            dot = fmaf(__uint_as_float(u[i] & 0xffff0000u), s_me[lane * 8 + i * 2 + 1], dot);
-        }
-        dot = warp_sum_f32(dot);
-        if (lane == 0) {
-            float sc = base_logits[v] + dot;
-            int32_t gid = vocab_offset + v;
-            if (sc > best_sc || (sc == best_sc && gid < best_id)) {
-                best_sc = sc;
-                best_id = gid;
+            for (int w = 0; w < 8; ++w) {
+                if (s_wsc[b][w] > bs || (s_wsc[b][w] == bs && s_wid[b][w] < bi)) {
+                    bs = s_wsc[b][w];
+                    bi = s_wid[b][w];
+                }
             }
         }
-    }
-
-    __shared__ float s_wsc[8];
-    __shared__ int32_t s_wid[8];
-    if (lane == 0) { s_wsc[warp] = best_sc; s_wid[warp] = best_id; }
-    __syncthreads();
-    if (tid == 0) {
-        float bs = -1e30f;
-        int32_t bi = vocab_offset;
-        for (int w = 0; w < 8; ++w) {
-            if (s_wsc[w] > bs || (s_wsc[w] == bs && s_wid[w] < bi)) {
-                bs = s_wsc[w];
-                bi = s_wid[w];
-            }
-        }
-        const size_t out_off = static_cast<size_t>(ai) * gridDim.x + blockIdx.x;
-        blk_sc[out_off] = bs;
-        blk_id[out_off] = bi;
+        blk_cand[static_cast<size_t>(b) * gridDim.x + blockIdx.x] = DsparkTopCand{bs, bi};
     }
 }
 
-__global__ void k_dspark_markov_argmax_p2_batch(
-    const float* __restrict__ blk_sc,             // [n_act, n_blks]
-    const int32_t* __restrict__ blk_id,           // [n_act, n_blks]
-    float* __restrict__ out_sc,                   // [n_act]
-    int32_t* __restrict__ out_id,                 // [n_act]
-    int n_blks
+// Warp-parallel reduction over `n_blks` block candidates -> writes `local_cand[b].{sc, id}` (preserving `.conf`)!
+__global__ void __launch_bounds__(256, 4) k_dspark_markov_full_p2(
+    const DsparkTopCand* __restrict__ blk_cand,   // [B, n_blks]
+    const DsparkGpuMarkovState* __restrict__ st,
+    DsparkPinnedCand* __restrict__ local_cand,    // [B]
+    int step_j, int n_blks, int B
 ) {
-    if (threadIdx.x != 0) return;
-    const int ai = blockIdx.x;
-    const float*   bsc = blk_sc + static_cast<size_t>(ai) * n_blks;
-    const int32_t* bid = blk_id + static_cast<size_t>(ai) * n_blks;
-    float bs = -1e30f;
-    int32_t bi = 0;
-    for (int i = 0; i < n_blks; ++i) {
-        if (bsc[i] > bs || (bsc[i] == bs && bid[i] < bi)) {
-            bs = bsc[i];
-            bi = bid[i];
-        }
-    }
-    out_sc[ai] = bs;
-    out_id[ai] = bi;
-}
+    __shared__ float   s_bv[8];
+    __shared__ int32_t s_bi[8];
+    const int b = blockIdx.x;
+    if (b >= B || !st->active[b] || step_j >= st->seg_k[b]) return;
 
-__global__ void k_dspark_confidence_batch(
-    const __nv_bfloat16* __restrict__ x_pre_all,  // [K_tot, 5120]
-    const DsparkMarkovStep* __restrict__ step,
-    const __nv_bfloat16* __restrict__ local_me,   // [n_act, 256]
-    const __nv_bfloat16* __restrict__ conf_proj,  // [5376]
-    float* __restrict__ out_conf                  // [n_act]
-) {
-    const int ai   = blockIdx.x;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const __nv_bfloat16* x_pre_row = x_pre_all + static_cast<size_t>(step->row_idx[ai]) * kHiddenSize;
-    const __nv_bfloat16* me_vec    = local_me  + static_cast<size_t>(ai) * kDsparkMarkovRank;
-    float acc = 0.0f;
-    for (int d = tid; d < kHiddenSize; d += 256) {
-        acc = fmaf(__bfloat162float(x_pre_row[d]), __bfloat162float(conf_proj[d]), acc);
+    const DsparkTopCand* src = blk_cand + static_cast<size_t>(b) * n_blks;
+
+    float   bv = -1e38f;
+    int32_t bi = 0;
+    for (int i = tid; i < n_blks; i += 256) {
+        const DsparkTopCand c = src[i];
+        if (c.v > bv || (c.v == bv && c.i < bi)) { bv = c.v; bi = c.i; }
     }
-    if (tid < kDsparkMarkovRank) {
-        acc = fmaf(__bfloat162float(me_vec[tid]), __bfloat162float(conf_proj[kHiddenSize + tid]), acc);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    acc = warp_sum_f32(acc);
-    __shared__ float sw[8];
-    if (lane == 0) sw[warp] = acc;
+    if (lane == 0) { s_bv[warp] = bv; s_bi[warp] = bi; }
     __syncthreads();
-    if (tid == 0) {
-        float tot = 0.0f;
-        for (int w = 0; w < 8; ++w) tot += sw[w];
-        out_conf[ai] = 1.0f / (1.0f + expf(-tot));
+    if (warp == 0) {
+        float   v = (lane < 8) ? s_bv[lane] : -1e38f;
+        int32_t i = (lane < 8) ? s_bi[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xffffffffu, v, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, i, off);
+            if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+        }
+        if (lane == 0) {
+            local_cand[b].sc = v;
+            local_cand[b].id = i;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32, 4) k_dspark_commit_cand_gpu(
+    const DsparkPinnedCand* __restrict__ all_cand, // [world_size, B]
+    DsparkGpuMarkovState* __restrict__ st,
+    int step_j, int B, int world_size
+) {
+    const int b = threadIdx.x;
+    if (b >= B) return;
+    if (!st->active[b] || step_j >= st->seg_k[b]) return;
+
+    DsparkPinnedCand win = all_cand[b];
+    const float conf0 = win.conf;
+    for (int r = 1; r < world_size; ++r) {
+        const DsparkPinnedCand c = all_cand[r * B + b];
+        if (c.sc > win.sc || (c.sc == win.sc && c.id < win.id)) {
+            win.sc = c.sc;
+            win.id = c.id;
+        }
+    }
+    st->out_tokens[b][step_j] = win.id;
+    st->out_conf[b][step_j]   = conf0;
+    st->cur_tok[b]            = win.id;
+    st->out_emitted[b]        = step_j + 1;
+    if (win.id == kEosTokenId) {
+        st->active[b] = 0;
     }
 }
 
@@ -654,21 +862,17 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
         !alloc(&d_logits_, static_cast<size_t>(max_k_) * v_local_) ||
         !alloc(&d_ids_, static_cast<size_t>(max_k_)) ||
         !alloc(&d_me_vec_, static_cast<size_t>(kMaxBatchSlots) * kDsparkMarkovRank) ||
-        !alloc(&d_me_i8x4_, static_cast<size_t>(kMaxBatchSlots) * (kDsparkMarkovRank / 4)) ||
-        !alloc(&d_me_sc_, static_cast<size_t>(kMaxBatchSlots)) ||
-        !alloc(&d_best_sc_, kMaxVerifyRows) ||
-        !alloc(&d_best_id_, kMaxVerifyRows) ||
-        !alloc(&d_conf_out_, kMaxVerifyRows) ||
-        !alloc(&d_blk_sc_, static_cast<size_t>(kMaxBatchSlots) * 512ULL) ||
-        !alloc(&d_blk_id_, static_cast<size_t>(kMaxBatchSlots) * 512ULL) ||
+        !alloc(&d_blk_cand_, static_cast<size_t>(kMaxBatchSlots) * 512ULL) ||
+        !alloc(&d_local_cand_, kMaxBatchSlots) ||
+        !alloc(&d_global_cand_, static_cast<size_t>(comm::kMaxWorld) * kMaxBatchSlots) ||
+        !alloc(&d_mk_state_, 1) ||
         !alloc(&d_meta_, 1) ||
-        !alloc(&d_mk_step_, 1) ||
         !alloc(&d_pos_, static_cast<size_t>(max_k_)) ||
         cudaHostAlloc(&h_meta_pin_, sizeof(DsparkMeta), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_mk_step_pin_, sizeof(DsparkMarkovStep), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&h_mk_state_pin_, sizeof(DsparkGpuMarkovState), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc(&h_pos_pin_, static_cast<size_t>(max_k_) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc(&h_ids_pin_, static_cast<size_t>(max_k_) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&h_cand_pin_, static_cast<size_t>(kMaxVerifyRows) * sizeof(PinnedCand), cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc(&h_cand_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(DsparkPinnedCand), cudaHostAllocDefault) != cudaSuccess) {
         destroy();
         return false;
     }
@@ -676,23 +880,6 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
     win_last_pos_.assign(max_slots_, -1);
     win_valid_.assign(max_slots_, 0);
 
-    // DSpark Diet: Quantize markov_head [V_local, 256] BF16 -> INT8 (31.5 MiB on 1x, 7.9 MiB on 4x)
-    size_t vfree = 0, vtot = 0;
-    cudaMemGetInfo(&vfree, &vtot);
-    const size_t i8_bytes = static_cast<size_t>(v_local_) * kDsparkMarkovRank;
-    const size_t sc_bytes = static_cast<size_t>(v_local_) * sizeof(float);
-    if (weights.dspark.markov_head != nullptr && vfree > i8_bytes + sc_bytes + 128ULL * 1024ULL * 1024ULL) {
-        if (cudaMalloc(&d_mh_i8_, i8_bytes) == cudaSuccess &&
-            cudaMalloc(&d_mh_sc_, sc_bytes) == cudaSuccess) {
-            k_quant_markov_head_i8<<<(v_local_ + 7) / 8, 256>>>(
-                static_cast<const __nv_bfloat16*>(weights.dspark.markov_head),
-                d_mh_i8_, d_mh_sc_, v_local_);
-            CUDA_CHECK(cudaDeviceSynchronize());
-        } else {
-            if (d_mh_i8_) { cudaFree(d_mh_i8_); d_mh_i8_ = nullptr; }
-            if (d_mh_sc_) { cudaFree(d_mh_sc_); d_mh_sc_ = nullptr; }
-        }
-    }
     const char* dg_env = std::getenv("DS41J_DISABLE_GRAPHS");
     disable_graphs_ = (dg_env && std::atoi(dg_env) != 0);
     available_ = true;
@@ -715,12 +902,10 @@ void DsparkDrafter::destroy() {
     freep(d_pre_a_); freep(d_pre_b_); freep(d_post_); freep(d_comb_);
     freep(d_x_norm_); freep(d_x_pre_); freep(d_qr_); freep(d_q_);
     freep(d_kv_own_); freep(d_attn_out_); freep(d_o_mid_); freep(d_branch_);
-    freep(d_logits_); freep(d_ids_); freep(d_me_vec_); freep(d_me_i8x4_); freep(d_me_sc_);
-    freep(d_best_sc_); freep(d_best_id_); freep(d_conf_out_);
-    freep(d_blk_sc_); freep(d_blk_id_);
-    freep(d_mh_i8_); freep(d_mh_sc_);
-    freep(d_meta_); freep(d_mk_step_); freep(d_pos_);
-    freeh(h_meta_pin_); freeh(h_mk_step_pin_); freeh(h_pos_pin_); freeh(h_ids_pin_); freeh(h_cand_pin_);
+    freep(d_logits_); freep(d_ids_); freep(d_me_vec_);
+    freep(d_blk_cand_); freep(d_local_cand_); freep(d_global_cand_); freep(d_mk_state_);
+    freep(d_meta_); freep(d_pos_);
+    freeh(h_meta_pin_); freeh(h_mk_state_pin_); freeh(h_pos_pin_); freeh(h_ids_pin_); freeh(h_cand_pin_);
     available_ = false;
 }
 
@@ -922,6 +1107,7 @@ void DsparkDrafter::draft_block_batch(
         for (int m = 0; m < kDsparkLayers; ++m) {
             const auto& dl = dsp.layers[m];
             const bool fuse_q = (K_tot <= mws.max_lin_M);
+            const bool fuse_att_q = fuse_q && (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws.max_K);
 
             if (m == 0) {
                 kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, dl.hc_attn,
@@ -936,24 +1122,39 @@ void DsparkDrafter::draft_block_batch(
                 d_ord_inv_freq_, d_pos_, 0, d_qr_, d_q_, d_kv_own_, K_tot, stream,
                 /*x_already_quantized=*/fuse_q, /*skip_kv_qdq=*/true);
 
-            int n_warps = K_tot * heads_local_;
-            k_dspark_bidir_swa_attn<<<(n_warps + 7) / 8, 256, 0, stream>>>(
-                d_q_, d_win_, d_kv_own_, dl.attn_sink, d_attn_out_,
+            // Wave 3B: Blackwell BF16 Tensor-Core SWA Attention + Fused Inverse-RoPE + Direct Linear MXFP8!
+            const dim3 g_att(K_tot, heads_local_ / 16, 1);
+            k_dspark_bidir_swa_attn_tc<<<g_att, 128, 0, stream>>>(
+                d_q_, d_win_, d_kv_own_, dl.attn_sink, d_ord_inv_freq_, d_pos_,
+                fuse_att_q ? nullptr : d_attn_out_,
+                fuse_att_q ? mws.d_x_fp8 : nullptr,
+                fuse_att_q ? mws.d_x_sc_lin : nullptr,
                 d_meta_, m, K_tot, heads_local_);
-            kernels::rope_apply_pos(d_attn_out_, 0, d_ord_inv_freq_, K_tot, heads_local_, kHeadDim, stream, /*inverse=*/true, d_pos_);
 
             kernels::mxfp8_grouped_woa(mws, d_attn_out_, dl.wo_a, d_o_mid_, K_tot, o_groups_local_, stream,
-                                       /*x_already_quantized=*/false, /*quant_out_for_next=*/fuse_q);
+                                       /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
             kernels::mxfp8_linear(mws, d_o_mid_, dl.wo_b, d_branch_, K_tot, stream, /*x_already_quantized=*/fuse_q);
-            if (comm.is_distributed()) {
-                comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
+            if (comm.is_pcie_p2p() && K_tot <= 16) {
+                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
+                comm.allreduce_bf16_mhc_post_collapse(
+                    d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
+                    d_pre_b_, static_cast<const __nv_bfloat16*>(dl.ffn_norm),
+                    d_x_norm_, d_rsq,
+                    fuse_q ? mws.d_x_fp8 : nullptr,
+                    fuse_q ? mws.d_x_sc_lin : nullptr, K_tot, stream);
+                kernels::mhc_launch_fn_and_sinkhorn(
+                    d_h4_b_, dl.hc_ffn, d_pre_a_, d_post_, d_comb_, K_tot, stream);
+            } else {
+                if (comm.is_distributed()) {
+                    comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
+                }
+                kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                                               d_pre_b_, dl.hc_ffn,
+                                               static_cast<const __nv_bfloat16*>(dl.ffn_norm),
+                                               d_pre_a_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
+                                               fuse_q ? mws.d_x_fp8 : nullptr,
+                                               fuse_q ? mws.d_x_sc_lin : nullptr);
             }
-            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
-                                           d_pre_b_, dl.hc_ffn,
-                                           static_cast<const __nv_bfloat16*>(dl.ffn_norm),
-                                           d_pre_a_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
-                                           fuse_q ? mws.d_x_fp8 : nullptr,
-                                           fuse_q ? mws.d_x_sc_lin : nullptr);
             kernels::moe_router_1214(d_x_norm_, static_cast<const __nv_bfloat16*>(dl.gate_weight),
                                      dl.gate_bias, nullptr, nullptr,
                                      moe_ws.d_topk_ids, moe_ws.d_topk_wts,
@@ -967,19 +1168,32 @@ void DsparkDrafter::draft_block_batch(
                 moe_ws, d_x_norm_, moe_ws.d_topk_ids, moe_ws.d_topk_wts,
                 dl.exp_gate, dl.exp_up, dl.exp_down,
                 d_branch_, K_tot, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream);
-            if (comm.is_distributed()) {
-                comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
-            }
-            if (m + 1 < kDsparkLayers) {
+            if (m + 1 < kDsparkLayers && comm.is_pcie_p2p() && K_tot <= 16) {
                 const auto& ndl = dsp.layers[m + 1];
-                kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
-                                               d_pre_a_, ndl.hc_attn,
-                                               static_cast<const __nv_bfloat16*>(ndl.attn_norm),
-                                               d_pre_b_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
-                                               fuse_q ? mws.d_x_fp8 : nullptr,
-                                               fuse_q ? mws.d_x_sc_lin : nullptr);
+                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
+                comm.allreduce_bf16_mhc_post_collapse(
+                    d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
+                    d_pre_a_, static_cast<const __nv_bfloat16*>(ndl.attn_norm),
+                    d_x_norm_, d_rsq,
+                    fuse_q ? mws.d_x_fp8 : nullptr,
+                    fuse_q ? mws.d_x_sc_lin : nullptr, K_tot, stream);
+                kernels::mhc_launch_fn_and_sinkhorn(
+                    d_h4_a_, ndl.hc_attn, d_pre_b_, d_post_, d_comb_, K_tot, stream);
             } else {
-                kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, K_tot, stream);
+                if (comm.is_distributed()) {
+                    comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
+                }
+                if (m + 1 < kDsparkLayers) {
+                    const auto& ndl = dsp.layers[m + 1];
+                    kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
+                                                   d_pre_a_, ndl.hc_attn,
+                                                   static_cast<const __nv_bfloat16*>(ndl.attn_norm),
+                                                   d_pre_b_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
+                                                   fuse_q ? mws.d_x_fp8 : nullptr,
+                                                   fuse_q ? mws.d_x_sc_lin : nullptr);
+                } else {
+                    kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, K_tot, stream);
+                }
             }
         }
 
@@ -1012,122 +1226,132 @@ void DsparkDrafter::draft_block_batch(
         emit_dspark_body();
     }
 
-    // Autoregressive DSpark Diet (INT8 Markov-256) batched across all active slots -> 1 sync per step j!
-    int32_t cur_tok[kMaxVerifyRows]{};
-    bool    active[kMaxVerifyRows]{};
-    for (int b = 0; b < B; ++b) {
-        cur_tok[b] = anchors[b];
-        active[b]  = (seg_k[b] > 0);
-    }
+    // Wave 3B: L2-Resident 100% Exact Full-Vocab BF16 Markov-256 Autoregressive Loop!
+    // On TP=1 & PCIe P2P (TP=2/4): 100% GPU-resident with ZERO intermediate cudaStreamSynchronize!
     const __nv_bfloat16* me_tab = static_cast<const __nv_bfloat16*>(dsp.markov_embed);
     const __nv_bfloat16* mh_tab = static_cast<const __nv_bfloat16*>(dsp.markov_head);
     const __nv_bfloat16* cf_w   = static_cast<const __nv_bfloat16*>(dsp.conf_proj);
-    const int arg_blks = std::min(512, std::max(256, current_device_sm_count() * 2));
     const comm::PcieCommGroup* pcie_grp = comm.is_pcie_p2p() ? comm.pcie_group() : nullptr;
     const bool p2p_me = (pcie_grp != nullptr && pcie_grp->dspark_me_ready);
+    const bool gpu_only_loop = (!comm.is_distributed()) || (comm.is_pcie_p2p() && p2p_me);
+    const int arg_blks = std::min(512, std::max(256, current_device_sm_count() * 2));
 
-    for (int j = 0; j < max_k_b; ++j) {
-        int act_idx[kMaxVerifyRows];
-        int n_act = 0;
-        for (int b = 0; b < B; ++b) {
-            if (active[b] && j < seg_k[b]) act_idx[n_act++] = b;
+    DsparkMeTablePtrs me_ptrs{};
+    me_ptrs.world_size = comm.world_size();
+    if (!comm.is_distributed()) {
+        me_ptrs.ptr[0] = me_tab;
+    } else if (p2p_me) {
+        for (int r = 0; r < comm.world_size(); ++r) {
+            me_ptrs.ptr[r] = static_cast<const __nv_bfloat16*>(pcie_grp->dspark_me_ptrs[r]);
         }
-        if (n_act == 0) break;
+    }
 
-        for (int ai = 0; ai < n_act; ++ai) {
-            const int b = act_idx[ai];
-            const int row = seg_base[b] + j;
-            const __nv_bfloat16* me_ptr = d_me_vec_ + static_cast<size_t>(ai) * kDsparkMarkovRank;
-            if (!comm.is_distributed()) {
-                int local_t = std::max(0, std::min(v_local_ - 1, cur_tok[b]));
-                me_ptr = me_tab + static_cast<size_t>(local_t) * kDsparkMarkovRank;
-            } else if (p2p_me) {
-                int owner = std::max(0, std::min(comm.world_size() - 1, cur_tok[b] / v_local_));
-                int local_t = std::max(0, std::min(v_local_ - 1, cur_tok[b] - owner * v_local_));
-                const auto* peer_me = static_cast<const __nv_bfloat16*>(pcie_grp->dspark_me_ptrs[owner]);
-                me_ptr = peer_me + static_cast<size_t>(local_t) * kDsparkMarkovRank;
-            } else {
-                uint16_t h_send[kDsparkMarkovRank]{};
-                uint16_t h_all[comm::kMaxWorld][kDsparkMarkovRank]{};
-                int owner = std::max(0, std::min(comm.world_size() - 1, cur_tok[b] / v_local_));
-                int local_t = cur_tok[b] - vocab_offset_;
-                if (local_t >= 0 && local_t < v_local_) {
-                    CUDA_CHECK(cudaMemcpyAsync(h_send, me_tab + static_cast<size_t>(local_t) * kDsparkMarkovRank,
-                                               sizeof(h_send), cudaMemcpyDeviceToHost, stream));
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
-                }
-                comm.allgather_small(h_send, h_all, sizeof(h_send));
-                CUDA_CHECK(cudaMemcpyAsync(d_me_vec_ + static_cast<size_t>(ai) * kDsparkMarkovRank,
-                                           h_all[owner], sizeof(h_send), cudaMemcpyHostToDevice, stream));
-            }
-            h_mk_step_pin_->row_idx[ai] = row;
-            h_mk_step_pin_->me_ptr[ai]  = me_ptr;
-        }
-        CUDA_CHECK(cudaMemcpyAsync(d_mk_step_, h_mk_step_pin_, sizeof(DsparkMarkovStep), cudaMemcpyHostToDevice, stream));
-        // Pack C8: Fetch each slot's 512B markov_embed ONCE over P2P (1..16 CTAs total!) & quantize to INT8!
-        k_dspark_quant_me_batch<<<n_act, 256, 0, stream>>>(d_mk_step_, d_me_vec_, d_me_i8x4_, d_me_sc_);
-        if (d_mh_i8_ != nullptr) {
-            if (n_act == 1) {
-                k_dspark_markov_argmax_p1_i8_batch<1><<<arg_blks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, d_mk_step_, d_me_i8x4_, d_me_sc_, d_blk_sc_, d_blk_id_, v_local_, vocab_offset_, n_act);
-            } else if (n_act <= 4) {
-                k_dspark_markov_argmax_p1_i8_batch<4><<<arg_blks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, d_mk_step_, d_me_i8x4_, d_me_sc_, d_blk_sc_, d_blk_id_, v_local_, vocab_offset_, n_act);
-            } else if (n_act <= 8) {
-                k_dspark_markov_argmax_p1_i8_batch<8><<<arg_blks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, d_mk_step_, d_me_i8x4_, d_me_sc_, d_blk_sc_, d_blk_id_, v_local_, vocab_offset_, n_act);
-            } else {
-                k_dspark_markov_argmax_p1_i8_batch<16><<<arg_blks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, d_mk_step_, d_me_i8x4_, d_me_sc_, d_blk_sc_, d_blk_id_, v_local_, vocab_offset_, n_act);
-            }
+    for (int b = 0; b < B; ++b) {
+        h_mk_state_pin_->cur_tok[b]     = anchors[b];
+        h_mk_state_pin_->seg_base[b]    = seg_base[b];
+        h_mk_state_pin_->seg_k[b]       = seg_k[b];
+        h_mk_state_pin_->active[b]      = (seg_k[b] > 0) ? 1 : 0;
+        h_mk_state_pin_->out_emitted[b] = 0;
+    }
+
+    auto launch_full_bf16_p1 = [&](int step_j) {
+        if (B == 1) {
+            k_dspark_markov_full_bf16_p1<1><<<arg_blks, 256, 0, stream>>>(
+                d_logits_, mh_tab, d_me_vec_, d_mk_state_, d_blk_cand_, step_j, v_local_, vocab_offset_, B);
+        } else if (B <= 4) {
+            k_dspark_markov_full_bf16_p1<4><<<arg_blks, 256, 0, stream>>>(
+                d_logits_, mh_tab, d_me_vec_, d_mk_state_, d_blk_cand_, step_j, v_local_, vocab_offset_, B);
         } else {
-            const dim3 g_mk(arg_blks, n_act, 1);
-            k_dspark_markov_argmax_p1_batch<<<g_mk, 256, 0, stream>>>(
-                d_logits_, mh_tab, d_mk_step_, d_me_vec_, d_blk_sc_, d_blk_id_, v_local_, vocab_offset_);
+            k_dspark_markov_full_bf16_p1<16><<<arg_blks, 256, 0, stream>>>(
+                d_logits_, mh_tab, d_me_vec_, d_mk_state_, d_blk_cand_, step_j, v_local_, vocab_offset_, B);
         }
-        k_dspark_markov_argmax_p2_batch<<<n_act, 32, 0, stream>>>(
-            d_blk_sc_, d_blk_id_, d_best_sc_, d_best_id_, arg_blks);
-        if (cf_w) {
-            k_dspark_confidence_batch<<<n_act, 256, 0, stream>>>(
-                d_x_pre_, d_mk_step_, d_me_vec_, cf_w, d_conf_out_);
-        }
+    };
 
-        float   h_sc[kMaxVerifyRows]{};
-        int32_t h_id[kMaxVerifyRows]{};
-        float   h_cf[kMaxVerifyRows]{};
-        CUDA_CHECK(cudaMemcpyAsync(h_sc, d_best_sc_, static_cast<size_t>(n_act) * sizeof(float),   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_id, d_best_id_, static_cast<size_t>(n_act) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-        if (cf_w) CUDA_CHECK(cudaMemcpyAsync(h_cf, d_conf_out_, static_cast<size_t>(n_act) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (gpu_only_loop) {
+        CUDA_CHECK(cudaMemcpyAsync(d_mk_state_, h_mk_state_pin_,
+                                   offsetof(DsparkGpuMarkovState, out_tokens),
+                                   cudaMemcpyHostToDevice, stream));
+        const int W = comm.world_size();
+        for (int j = 0; j < max_k_b; ++j) {
+            k_dspark_fetch_me_and_conf<<<B, 256, 0, stream>>>(
+                me_ptrs, nullptr, d_me_vec_, d_x_pre_, cf_w, d_mk_state_, d_local_cand_, j, v_local_, B);
+            launch_full_bf16_p1(j);
+            k_dspark_markov_full_p2<<<B, 256, 0, stream>>>(
+                d_blk_cand_, d_mk_state_, d_local_cand_, j, arg_blks, B);
+            const DsparkPinnedCand* all_cand = d_local_cand_;
+            if (W > 1) {
+                comm.allgather_bytes_gpu(d_local_cand_, d_global_cand_,
+                                         static_cast<size_t>(B) * sizeof(DsparkPinnedCand), stream);
+                all_cand = d_global_cand_;
+            }
+            k_dspark_commit_cand_gpu<<<1, 32, 0, stream>>>(all_cand, d_mk_state_, j, B, W);
+        }
+        // ONE single D2H copy + sync for ALL j = 0..max_k_b-1 steps across ALL B slots!
+        CUDA_CHECK(cudaMemcpyAsync(h_mk_state_pin_, d_mk_state_, sizeof(DsparkGpuMarkovState),
+                                   cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        for (int ai = 0; ai < n_act; ++ai) {
-            h_cand_pin_[ai] = PinnedCand{h_sc[ai], h_id[ai], cf_w ? h_cf[ai] : 0.5f};
+        for (int b = 0; b < B; ++b) {
+            const int em = std::max(0, std::min(seg_k[b], h_mk_state_pin_->out_emitted[b]));
+            h_out_emitted[b] = em;
+            for (int j = 0; j < em; ++j) {
+                h_out_tokens[b][j] = h_mk_state_pin_->out_tokens[b][j];
+                h_out_conf[b][j]   = h_mk_state_pin_->out_conf[b][j];
+            }
         }
+    } else {
+        // Distributed RoCEv2 (DGX Spark) fallback: 100% exact full-vocab BF16 + host allgather_small
+        for (int j = 0; j < max_k_b; ++j) {
+            bool any_act = false;
+            for (int b = 0; b < B; ++b) {
+                if (h_mk_state_pin_->active[b] && j < seg_k[b]) {
+                    any_act = true;
+                    uint16_t h_send[kDsparkMarkovRank]{};
+                    uint16_t h_all[comm::kMaxWorld][kDsparkMarkovRank]{};
+                    const int32_t tok = h_mk_state_pin_->cur_tok[b];
+                    const int owner = std::max(0, std::min(comm.world_size() - 1, tok / v_local_));
+                    const int local_t = tok - vocab_offset_;
+                    if (local_t >= 0 && local_t < v_local_) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_send, me_tab + static_cast<size_t>(local_t) * kDsparkMarkovRank,
+                                                   sizeof(h_send), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                    }
+                    comm.allgather_small(h_send, h_all, sizeof(h_send));
+                    CUDA_CHECK(cudaMemcpyAsync(d_me_vec_ + static_cast<size_t>(b) * kDsparkMarkovRank,
+                                               h_all[owner], sizeof(h_send), cudaMemcpyHostToDevice, stream));
+                }
+            }
+            if (!any_act) break;
+            CUDA_CHECK(cudaMemcpyAsync(d_mk_state_, h_mk_state_pin_,
+                                       offsetof(DsparkGpuMarkovState, out_tokens),
+                                       cudaMemcpyHostToDevice, stream));
+            k_dspark_fetch_me_and_conf<<<B, 256, 0, stream>>>(
+                me_ptrs, d_me_vec_, d_me_vec_, d_x_pre_, cf_w, d_mk_state_, d_local_cand_, j, v_local_, B);
+            launch_full_bf16_p1(j);
+            k_dspark_markov_full_p2<<<B, 256, 0, stream>>>(
+                d_blk_cand_, d_mk_state_, d_local_cand_, j, arg_blks, B);
+            CUDA_CHECK(cudaMemcpyAsync(h_cand_pin_, d_local_cand_,
+                                       static_cast<size_t>(B) * sizeof(DsparkPinnedCand),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        PinnedCand all_c[comm::kMaxWorld * kMaxVerifyRows]{};
-        if (comm.is_distributed()) {
-            comm.allgather_small(h_cand_pin_, all_c, static_cast<size_t>(n_act) * sizeof(PinnedCand));
-        }
-        for (int ai = 0; ai < n_act; ++ai) {
-            const int b = act_idx[ai];
-            PinnedCand win = h_cand_pin_[ai];
-            if (comm.is_distributed()) {
-                win = all_c[ai];
+            DsparkPinnedCand all_c[comm::kMaxWorld * kMaxBatchSlots]{};
+            comm.allgather_small(h_cand_pin_, all_c, static_cast<size_t>(B) * sizeof(DsparkPinnedCand));
+            for (int b = 0; b < B; ++b) {
+                if (!h_mk_state_pin_->active[b] || j >= seg_k[b]) continue;
+                DsparkPinnedCand win = all_c[b];
+                const float conf0 = win.conf;
                 for (int p = 1; p < comm.world_size(); ++p) {
-                    const PinnedCand& c = all_c[p * n_act + ai];
+                    const DsparkPinnedCand& c = all_c[p * B + b];
                     if (c.sc > win.sc || (c.sc == win.sc && c.id < win.id)) {
                         win.sc = c.sc;
                         win.id = c.id;
                     }
                 }
-                win.conf = all_c[ai].conf;
-            }
-            h_out_tokens[b][j] = win.id;
-            h_out_conf[b][j]   = win.conf;
-            cur_tok[b] = win.id;
-            h_out_emitted[b] = j + 1;
-            if (win.id == kEosTokenId) {
-                active[b] = false;
+                h_out_tokens[b][j] = win.id;
+                h_out_conf[b][j]   = conf0;
+                h_mk_state_pin_->cur_tok[b] = win.id;
+                h_out_emitted[b]   = j + 1;
+                if (win.id == kEosTokenId) h_mk_state_pin_->active[b] = 0;
             }
         }
     }

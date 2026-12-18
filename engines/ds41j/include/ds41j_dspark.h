@@ -25,7 +25,13 @@ public:
     void feed_one(int32_t tok);
     // Attempts to draft up to `max_k` tokens continuing the current tail.
     // Returns number of drafted tokens (0 if no strong suffix match >= min_match_len).
-    int draft(int max_k, int32_t* out_tokens, int min_match_len = 4) const;
+    // If `out_match_len` is non-null, writes the matched suffix length (4..64).
+    int draft(int max_k, int32_t* out_tokens, int min_match_len = 4, int* out_match_len = nullptr) const;
+
+    // Wave 3C: Zero-cost 6-gram/8-gram tail extension on top of DSpark's just-drafted block!
+    // Checks if the tail of (hist_ + draft_buf[0..cur_k-1]) matches an earlier span in hist_,
+    // extending `draft_buf` up to `max_k` verbatim tokens at 0.0 ms GPU cost (100% lossless!).
+    int extend_tail(int32_t* draft_buf, int cur_k, int max_k, int min_match_len = 6) const;
 
     size_t length() const noexcept { return hist_.size(); }
 
@@ -53,9 +59,9 @@ private:
 //    unbounded K=8..15 expansion on structured code, JSON, reasoning, and SAM!
 // ============================================================================
 struct AdaptiveDepthController {
-    static constexpr int kMaxDepth       = 15; // Per-slot max SAM draft depth (0 ms draft cost -> up to 15!)
+    static constexpr int kMaxDepth       = 31; // Wave 3C: COPY=32 verbatim SAM depth (0 ms GPU draft cost -> up to 31!)
     static constexpr int kMaxDsparkDepth = 5;  // Native DSpark trained block_size = 5 (prevents wasteful j>5!)
-    float q_ema[kMaxDepth + 1]{};       // conditional acceptance prob at pos 1..15
+    float q_ema[kMaxDepth + 1]{};       // conditional acceptance prob at pos 1..31
     float draft_base_ms    = 0.80f;
     float draft_per_tok_ms = 0.08f;
     float ver_base_ms      = 12.0f;
@@ -113,10 +119,27 @@ struct DsparkMeta {
     int32_t seg_len[kMaxVerifyRows];
 };
 
-// Fixed-address per-step Markov argmax descriptors for batched B=1..16 DSpark (3 launches instead of 48!)
-struct DsparkMarkovStep {
-    int32_t row_idx[kMaxBatchSlots];
-    const __nv_bfloat16* me_ptr[kMaxBatchSlots];
+// Wave 3B: Fixed-address GPU-resident state for zero-intermediate-sync Top-512 Markov loop!
+struct alignas(8) DsparkTopCand {
+    float   v;
+    int32_t i;
+};
+
+struct alignas(16) DsparkPinnedCand {
+    float   sc;
+    int32_t id;
+    float   conf;
+    int32_t pad;
+};
+
+struct DsparkGpuMarkovState {
+    int32_t cur_tok[kMaxBatchSlots];
+    int32_t seg_base[kMaxBatchSlots];
+    int32_t seg_k[kMaxBatchSlots];
+    int32_t active[kMaxBatchSlots];
+    int32_t out_emitted[kMaxBatchSlots];
+    int32_t out_tokens[kMaxBatchSlots][kMaxVerifyRows];
+    float   out_conf[kMaxBatchSlots][kMaxVerifyRows];
 };
 
 // ============================================================================
@@ -236,31 +259,23 @@ private:
     __nv_bfloat16* d_branch_   = nullptr;   // [max_k, 5120]
     float*         d_logits_   = nullptr;   // [max_k, V_local]
     int32_t*       d_ids_      = nullptr;   // [max_k]
-    __nv_bfloat16* d_me_vec_   = nullptr;   // [256]
-    float*         d_best_sc_  = nullptr;   // [1]
-    int32_t*       d_best_id_  = nullptr;   // [1]
-    float*         d_conf_out_ = nullptr;   // [1]
-    // Block reduction scratch for markov argmax (up to 512 blocks for 188-SM RTX PRO!)
-    float*         d_blk_sc_   = nullptr;   // [512]
-    int32_t*       d_blk_id_   = nullptr;   // [512]
+    __nv_bfloat16* d_me_vec_   = nullptr;   // [kMaxBatchSlots, 256] (RoCEv2 fallback)
 
-    // DSpark Diet: Row-wise Symmetric INT8 Markov-256 (2x faster __dp4a Markov chain!)
-    int8_t*        d_mh_i8_    = nullptr;   // [V_local, 256]
-    float*         d_mh_sc_    = nullptr;   // [V_local]
-    int32_t*       d_me_i8x4_  = nullptr;   // [kMaxBatchSlots, 64]
-    float*         d_me_sc_    = nullptr;   // [kMaxBatchSlots]
+    // Wave 3B: L2-resident 100% exact full-vocab BF16 Markov + GPU-only P2P loop state (frees 8-32 MiB d_mh_i8!)
+    DsparkTopCand*        d_blk_cand_      = nullptr;   // [kMaxBatchSlots * 512] (64 KiB)
+    DsparkPinnedCand*     d_local_cand_    = nullptr;   // [kMaxBatchSlots]
+    DsparkPinnedCand*     d_global_cand_   = nullptr;   // [kMaxWorld * kMaxBatchSlots]
+    DsparkGpuMarkovState* d_mk_state_      = nullptr;
+    DsparkGpuMarkovState* h_mk_state_pin_  = nullptr;
 
     // 3-Layer DSpark CUDA Graph state + pinned metadata/result buffers
-    DsparkMeta*    d_meta_     = nullptr;
-    DsparkMeta*    h_meta_pin_ = nullptr;
-    DsparkMarkovStep* d_mk_step_     = nullptr;
-    DsparkMarkovStep* h_mk_step_pin_ = nullptr;
-    int32_t*       d_pos_      = nullptr;   // [max_k]
-    int32_t*       h_pos_pin_  = nullptr;   // [max_k]
-    int32_t*       h_ids_pin_  = nullptr;   // [max_k]
-    struct PinnedCand { float sc; int32_t id; float conf; };
-    PinnedCand*    h_cand_pin_ = nullptr;
-    bool           disable_graphs_ = false;
+    DsparkMeta*       d_meta_      = nullptr;
+    DsparkMeta*       h_meta_pin_  = nullptr;
+    int32_t*          d_pos_       = nullptr;   // [max_k]
+    int32_t*          h_pos_pin_   = nullptr;   // [max_k]
+    int32_t*          h_ids_pin_   = nullptr;   // [max_k]
+    DsparkPinnedCand* h_cand_pin_  = nullptr;
+    bool              disable_graphs_ = false;
     struct DraftGraphPlan {
         int  hits = 0;
         bool captured = false;

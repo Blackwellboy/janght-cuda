@@ -150,7 +150,7 @@ static uint32_t probe_dio_align(int fd) {
 
 // Minimal raw Linux io_uring wrapper for batched IORING_OP_READ_FIXED (zero external deps!)
 struct RawIoUring {
-    static constexpr uint32_t kQueueDepth = 128;
+    static constexpr uint32_t kQueueDepth = 512;
     int ring_fd = -1;
     void* sq_ptr = nullptr;
     size_t sq_sz = 0;
@@ -370,15 +370,22 @@ struct EngramStore::Impl {
     RowCacheShard cache[kCacheShards];
 
     // Persistent worker pool with per-worker io_uring
+    struct MissItem {
+        uint64_t row;
+        uint32_t uid;
+    };
     struct Worker {
         std::thread th;
         RawIoUring ring;
         uint8_t* fallback_buf = nullptr;
         size_t fallback_sz = 0;
+        std::vector<MissItem> misses;
     };
     std::vector<Worker> workers;
 
     // Work dispatch state
+    enum class WorkMode : int { SmallUniq = 0, BulkLookup = 1, BulkRead = 2, BulkScatter = 3 };
+    std::mutex bulk_mu;
     std::mutex work_mu;
     std::condition_variable work_cv;
     std::condition_variable done_cv;
@@ -386,12 +393,18 @@ struct EngramStore::Impl {
     uint64_t gen = 0;
     int active_workers = 0;
 
+    WorkMode work_mode = WorkMode::SmallUniq;
     int cur_layer_slot = 0;
     const std::vector<int64_t>* cur_uniq = nullptr;
     std::vector<uint16_t>* cur_out_uniq = nullptr;
-    // Fast parallel bulk-prefill mode (zero single-threaded unordered_map / memcpy!)
-    bool bulk_mode = false;
-    const int64_t* bulk_row_ids = nullptr;
+
+    // Reusable bulk-prefill scratch buffers (dedup -> parallel LRU -> LBA-sorted sector-coalesced io_uring -> parallel scatter)
+    std::vector<int64_t>  dedup_keys;
+    std::vector<uint32_t> dedup_vals;
+    std::vector<uint64_t> bulk_uniq_rows;
+    std::vector<int32_t>  bulk_slot_to_uniq;
+    std::vector<uint16_t> bulk_uniq_bf16;
+    std::vector<MissItem> bulk_misses;
     size_t bulk_total_slots = 0;
     uint16_t* bulk_out_bf16 = nullptr;
 
@@ -410,13 +423,29 @@ struct EngramStore::Impl {
     std::atomic<uint64_t> stat_ssd_reads{0};
     std::atomic<uint64_t> stat_ssd_bytes{0};
 
+    void run_workers(WorkMode mode, int layer_slot) {
+        std::unique_lock<std::mutex> lk(work_mu);
+        work_mode = mode;
+        cur_layer_slot = layer_slot;
+        active_workers = static_cast<int>(workers.size());
+        ++gen;
+        work_cv.notify_all();
+        done_cv.wait(lk, [&] { return active_workers == 0; });
+    }
+
     void worker_loop(int wid) {
         uint64_t my_gen = 0;
         const size_t n_workers = workers.size();
         const uint32_t align = using_dio ? dio_align : 1u;
         // Per row we read 256B weight + 8B scale; aligned chunk is <= align*2 per op
         const uint32_t slot_stride = std::max(align * 2u, 1024u);
-        const uint32_t max_batch_rows = RawIoUring::kQueueDepth / 2u; // 2 reads (w + s) per row = 64 rows/syscall!
+        const uint32_t max_batch_rows = RawIoUring::kQueueDepth / 2u;
+
+        std::vector<RawIoUring::ReadReq> reqs(RawIoUring::kQueueDepth);
+        std::vector<uint32_t> w_in_off(RawIoUring::kQueueDepth);
+        std::vector<uint32_t> s_in_off(RawIoUring::kQueueDepth);
+        std::vector<uint32_t> batch_uid(RawIoUring::kQueueDepth);
+        std::vector<uint64_t> batch_row(RawIoUring::kQueueDepth);
 
         while (true) {
             {
@@ -429,102 +458,141 @@ struct EngramStore::Impl {
             const auto& lf = files[cur_layer_slot];
             const int fd = using_dio ? lf.fd_dio : lf.fd_buf;
             RawIoUring& ring = workers[wid].ring;
-            RawIoUring::ReadReq reqs[RawIoUring::kQueueDepth];
-            uint32_t w_in_off[RawIoUring::kQueueDepth / 2u];
-            uint32_t s_in_off[RawIoUring::kQueueDepth / 2u];
             uint64_t local_reads = 0;
             uint64_t local_bytes = 0;
             uint64_t local_hits = 0;
 
-            if (bulk_mode) {
-                // Parallel bulk prefill: each worker checks LRU, batches SSD misses via io_uring,
-                // dequants DIRECTLY into bulk_out_bf16, and inserts into sharded LRU in parallel!
+            if (work_mode == WorkMode::BulkLookup) {
+                const size_t total_u = bulk_uniq_rows.size();
+                const size_t chunk = (total_u + n_workers - 1) / n_workers;
+                const size_t i0 = std::min(total_u, wid * chunk);
+                const size_t i1 = std::min(total_u, i0 + chunk);
+                const int lslot = cur_layer_slot;
+                auto& my_misses = workers[wid].misses;
+                my_misses.clear();
+                for (size_t u = i0; u < i1; ++u) {
+                    const uint64_t row = bulk_uniq_rows[u];
+                    const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | row;
+                    const size_t shard = (ckey * 11400714819323198485ULL) >> 58;
+                    if (cache[shard].lookup(ckey, bulk_uniq_bf16.data() + u * 256ULL)) {
+                        ++local_hits;
+                    } else {
+                        my_misses.push_back(MissItem{row, static_cast<uint32_t>(u)});
+                    }
+                }
+                stat_hits.fetch_add(local_hits, std::memory_order_relaxed);
+            } else if (work_mode == WorkMode::BulkRead) {
+                // Contiguous sorted-LBA partition per worker -> maximal scale-sector (64 rows/512B) & weight-sector (2 rows/512B) coalescing!
+                const size_t total_m = bulk_misses.size();
+                const size_t chunk = (total_m + n_workers - 1) / n_workers;
+                const size_t i0 = std::min(total_m, wid * chunk);
+                const size_t i1 = std::min(total_m, i0 + chunk);
+                const int lslot = cur_layer_slot;
+
+                if (using_uring && ring.ring_fd >= 0) {
+                    uint32_t n_reqs = 0;
+                    uint32_t n_rows = 0;
+                    uint64_t last_w_al = UINT64_MAX, last_s_al = UINT64_MAX;
+                    uint32_t last_w_buf = 0, last_w_len = 0, last_s_buf = 0, last_s_len = 0;
+
+                    auto flush_coalesced = [&]() {
+                        if (n_rows == 0) return;
+                        ring.submit_and_wait(reqs.data(), n_reqs);
+                        for (uint32_t j = 0; j < n_rows; ++j) {
+                            uint16_t* dst = bulk_uniq_bf16.data() + static_cast<size_t>(batch_uid[j]) * 256ULL;
+                            dequant_engram_row(ring.reg_buf + w_in_off[j], ring.reg_buf + s_in_off[j], dst);
+                            const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | batch_row[j];
+                            const size_t shard = (ckey * 11400714819323198485ULL) >> 58;
+                            cache[shard].insert(ckey, dst);
+                        }
+                        n_reqs = 0;
+                        n_rows = 0;
+                        last_w_al = UINT64_MAX;
+                        last_s_al = UINT64_MAX;
+                    };
+
+                    for (size_t m = i0; m < i1; ++m) {
+                        const uint64_t row = bulk_misses[m].row;
+                        const uint32_t uid = bulk_misses[m].uid;
+                        const uint64_t w_abs = lf.w_off + row * 256ULL;
+                        const uint64_t s_abs = lf.s_off + row * 8ULL;
+                        const uint64_t w_al = using_dio ? (w_abs & ~static_cast<uint64_t>(align - 1u)) : w_abs;
+                        const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
+                        const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
+                        const uint64_t s_al = using_dio ? (s_abs & ~static_cast<uint64_t>(align - 1u)) : s_abs;
+                        const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
+                        const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
+
+                        bool reuse_w = (using_dio && last_w_al != UINT64_MAX && w_abs >= last_w_al &&
+                                        (w_abs - last_w_al) + 256ULL <= last_w_len);
+                        bool reuse_s = (using_dio && last_s_al != UINT64_MAX && s_abs >= last_s_al &&
+                                        (s_abs - last_s_al) + 8ULL <= last_s_len);
+                        uint32_t add_reqs = (reuse_w ? 0u : 1u) + (reuse_s ? 0u : 1u);
+                        if (n_reqs + add_reqs > RawIoUring::kQueueDepth || n_rows >= RawIoUring::kQueueDepth) {
+                            flush_coalesced();
+                            reuse_w = false;
+                            reuse_s = false;
+                        }
+                        if (!reuse_w) {
+                            const uint32_t buf_w = n_reqs * slot_stride;
+                            reqs[n_reqs++] = {fd, w_al, w_len, buf_w};
+                            last_w_al = w_al; last_w_buf = buf_w; last_w_len = w_len;
+                            ++local_reads;
+                            local_bytes += w_len;
+                        }
+                        if (!reuse_s) {
+                            const uint32_t buf_s = n_reqs * slot_stride;
+                            reqs[n_reqs++] = {fd, s_al, s_len, buf_s};
+                            last_s_al = s_al; last_s_buf = buf_s; last_s_len = s_len;
+                            ++local_reads;
+                            local_bytes += s_len;
+                        }
+                        w_in_off[n_rows] = last_w_buf + static_cast<uint32_t>(w_abs - last_w_al);
+                        s_in_off[n_rows] = last_s_buf + static_cast<uint32_t>(s_abs - last_s_al);
+                        batch_uid[n_rows] = uid;
+                        batch_row[n_rows] = row;
+                        ++n_rows;
+                    }
+                    flush_coalesced();
+                } else {
+                    uint8_t* fbuf = workers[wid].fallback_buf;
+                    for (size_t m = i0; m < i1; ++m) {
+                        const uint64_t row = bulk_misses[m].row;
+                        const uint32_t uid = bulk_misses[m].uid;
+                        const uint64_t w_abs = lf.w_off + row * 256ULL;
+                        const uint64_t s_abs = lf.s_off + row * 8ULL;
+                        const uint64_t w_al = using_dio ? (w_abs & ~static_cast<uint64_t>(align - 1u)) : w_abs;
+                        const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
+                        const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
+                        const uint64_t s_al = using_dio ? (s_abs & ~static_cast<uint64_t>(align - 1u)) : s_abs;
+                        const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
+                        const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
+                        (void)::pread(fd, fbuf, w_len, static_cast<off_t>(w_al));
+                        (void)::pread(fd, fbuf + slot_stride, s_len, static_cast<off_t>(s_al));
+                        uint16_t* dst = bulk_uniq_bf16.data() + static_cast<size_t>(uid) * 256ULL;
+                        dequant_engram_row(fbuf + w_pre, fbuf + slot_stride + s_pre, dst);
+                        const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | row;
+                        const size_t shard = (ckey * 11400714819323198485ULL) >> 58;
+                        cache[shard].insert(ckey, dst);
+                        local_reads += 2;
+                        local_bytes += w_len + s_len;
+                    }
+                }
+            } else if (work_mode == WorkMode::BulkScatter) {
                 const size_t total = bulk_total_slots;
                 const size_t chunk = (total + n_workers - 1) / n_workers;
                 const size_t i0 = std::min(total, wid * chunk);
                 const size_t i1 = std::min(total, i0 + chunk);
-                const uint64_t max_rows = lf.num_rows;
-                const int lslot = cur_layer_slot;
-
-                size_t miss_slots[RawIoUring::kQueueDepth / 2u];
-                uint64_t miss_rows[RawIoUring::kQueueDepth / 2u];
-                uint32_t bcnt = 0;
-
-                auto flush_batch = [&]() {
-                    if (bcnt == 0) return;
-                    if (using_uring && ring.ring_fd >= 0) {
-                        for (uint32_t j = 0; j < bcnt; ++j) {
-                            const uint64_t row = miss_rows[j];
-                            const uint64_t w_abs = lf.w_off + row * 256ULL;
-                            const uint64_t s_abs = lf.s_off + row * 8ULL;
-                            const uint64_t w_al = using_dio ? (w_abs & ~static_cast<uint64_t>(align - 1u)) : w_abs;
-                            const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
-                            const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
-                            const uint64_t s_al = using_dio ? (s_abs & ~static_cast<uint64_t>(align - 1u)) : s_abs;
-                            const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
-                            const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
-                            const uint32_t buf_w = (2u * j + 0u) * slot_stride;
-                            const uint32_t buf_s = (2u * j + 1u) * slot_stride;
-                            reqs[2u * j + 0u] = {fd, w_al, w_len, buf_w};
-                            reqs[2u * j + 1u] = {fd, s_al, s_len, buf_s};
-                            w_in_off[j] = buf_w + w_pre;
-                            s_in_off[j] = buf_s + s_pre;
-                            local_reads += 2;
-                            local_bytes += w_len + s_len;
-                        }
-                        ring.submit_and_wait(reqs, bcnt * 2u);
-                        for (uint32_t j = 0; j < bcnt; ++j) {
-                            uint16_t* dst = bulk_out_bf16 + miss_slots[j] * 256ULL;
-                            dequant_engram_row(ring.reg_buf + w_in_off[j], ring.reg_buf + s_in_off[j], dst);
-                            const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | miss_rows[j];
-                            const size_t shard = (ckey * 11400714819323198485ULL) >> 58;
-                            cache[shard].insert(ckey, dst);
-                        }
-                    } else {
-                        uint8_t* fbuf = workers[wid].fallback_buf;
-                        for (uint32_t j = 0; j < bcnt; ++j) {
-                            const uint64_t row = miss_rows[j];
-                            const uint64_t w_abs = lf.w_off + row * 256ULL;
-                            const uint64_t s_abs = lf.s_off + row * 8ULL;
-                            const uint64_t w_al = using_dio ? (w_abs & ~static_cast<uint64_t>(align - 1u)) : w_abs;
-                            const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
-                            const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
-                            const uint64_t s_al = using_dio ? (s_abs & ~static_cast<uint64_t>(align - 1u)) : s_abs;
-                            const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
-                            const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
-                            (void)::pread(fd, fbuf, w_len, static_cast<off_t>(w_al));
-                            (void)::pread(fd, fbuf + slot_stride, s_len, static_cast<off_t>(s_al));
-                            uint16_t* dst = bulk_out_bf16 + miss_slots[j] * 256ULL;
-                            dequant_engram_row(fbuf + w_pre, fbuf + slot_stride + s_pre, dst);
-                            const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | row;
-                            const size_t shard = (ckey * 11400714819323198485ULL) >> 58;
-                            cache[shard].insert(ckey, dst);
-                            local_reads += 2;
-                            local_bytes += w_len + s_len;
-                        }
-                    }
-                    bcnt = 0;
-                };
-
                 for (size_t s = i0; s < i1; ++s) {
-                    const int64_t r = bulk_row_ids[s];
+                    const int32_t uid = bulk_slot_to_uniq[s];
                     uint16_t* dst = bulk_out_bf16 + s * 256ULL;
-                    if (r < 0 || static_cast<uint64_t>(r) >= max_rows) {
+                    if (uid < 0) {
                         std::memset(dst, 0, 256 * sizeof(uint16_t));
-                        continue;
+                    } else {
+                        std::memcpy(dst, bulk_uniq_bf16.data() + static_cast<size_t>(uid) * 256ULL,
+                                    256 * sizeof(uint16_t));
                     }
-                    const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | static_cast<uint64_t>(r);
-                    const size_t shard = (ckey * 11400714819323198485ULL) >> 58;
-                    if (cache[shard].lookup(ckey, dst)) {
-                        ++local_hits;
-                        continue;
-                    }
-                    miss_slots[bcnt] = s;
-                    miss_rows[bcnt]  = static_cast<uint64_t>(r);
-                    if (++bcnt == max_batch_rows) flush_batch();
                 }
-                flush_batch();
-                stat_hits.fetch_add(local_hits, std::memory_order_relaxed);
             } else {
                 const auto& uniq = *cur_uniq;
                 auto& out_uniq = *cur_out_uniq;
@@ -558,7 +626,7 @@ struct EngramStore::Impl {
                             local_reads += 2;
                             local_bytes += w_len + s_len;
                         }
-                        ring.submit_and_wait(reqs, bcnt * 2u);
+                        ring.submit_and_wait(reqs.data(), bcnt * 2u);
                         for (uint32_t j = 0; j < bcnt; ++j) {
                             uint16_t* dst = out_uniq.data() + (idx + j) * 256ULL;
                             dequant_engram_row(ring.reg_buf + w_in_off[j], ring.reg_buf + s_in_off[j], dst);
@@ -602,19 +670,66 @@ struct EngramStore::Impl {
         stat_lookups.fetch_add(total_slots, std::memory_order_relaxed);
         const uint64_t max_rows = files[layer_slot].num_rows;
 
-        // Fast parallel bulk path for prefill (n_tokens >= 64): ZERO single-threaded hash map or memcpy!
+        // Wave 3A: Deduplicated, Ascending-LBA Sorted, Sector-Coalesced QD=512 Bulk Prefill (n_tokens >= 64)
         if (n_tokens >= 64) {
-            std::unique_lock<std::mutex> lk(work_mu);
-            cur_layer_slot = layer_slot;
-            bulk_mode = true;
-            bulk_row_ids = row_ids;
+            std::lock_guard<std::mutex> blk(bulk_mu);
+            size_t cap = 1024;
+            while (cap < total_slots * 2ULL) cap <<= 1;
+            const size_t mask = cap - 1ULL;
+            if (dedup_keys.size() < cap) {
+                dedup_keys.resize(cap);
+                dedup_vals.resize(cap);
+            }
+            std::fill_n(dedup_keys.data(), cap, -1LL);
+            bulk_uniq_rows.clear();
+            bulk_uniq_rows.reserve(total_slots);
+            bulk_slot_to_uniq.resize(total_slots);
+
+            for (size_t s = 0; s < total_slots; ++s) {
+                const int64_t r = row_ids[s];
+                if (r < 0 || static_cast<uint64_t>(r) >= max_rows) {
+                    bulk_slot_to_uniq[s] = -1;
+                    continue;
+                }
+                size_t idx = (static_cast<uint64_t>(r) * 11400714819323198485ULL) & mask;
+                while (true) {
+                    const int64_t k = dedup_keys[idx];
+                    if (k == r) {
+                        bulk_slot_to_uniq[s] = static_cast<int32_t>(dedup_vals[idx]);
+                        break;
+                    }
+                    if (k < 0) {
+                        const uint32_t uid = static_cast<uint32_t>(bulk_uniq_rows.size());
+                        dedup_keys[idx] = r;
+                        dedup_vals[idx] = uid;
+                        bulk_uniq_rows.push_back(static_cast<uint64_t>(r));
+                        bulk_slot_to_uniq[s] = static_cast<int32_t>(uid);
+                        break;
+                    }
+                    idx = (idx + 1ULL) & mask;
+                }
+            }
+
+            bulk_uniq_bf16.resize(bulk_uniq_rows.size() * 256ULL);
             bulk_total_slots = total_slots;
             bulk_out_bf16 = out_bf16;
-            active_workers = static_cast<int>(workers.size());
-            ++gen;
-            work_cv.notify_all();
-            done_cv.wait(lk, [&] { return active_workers == 0; });
-            bulk_mode = false;
+
+            // 1. Parallel LRU lookup across unique rows
+            run_workers(WorkMode::BulkLookup, layer_slot);
+
+            // 2. Gather & sort unique misses by ascending row_id (sequential NVMe LBA sweeps + sector coalescing!)
+            bulk_misses.clear();
+            for (const auto& w : workers) {
+                bulk_misses.insert(bulk_misses.end(), w.misses.begin(), w.misses.end());
+            }
+            if (!bulk_misses.empty()) {
+                std::sort(bulk_misses.begin(), bulk_misses.end(),
+                          [](const MissItem& a, const MissItem& b) { return a.row < b.row; });
+                run_workers(WorkMode::BulkRead, layer_slot);
+            }
+
+            // 3. Parallel scatter unique BF16 rows -> out_bf16
+            run_workers(WorkMode::BulkScatter, layer_slot);
             return true;
         }
 
@@ -655,15 +770,10 @@ struct EngramStore::Impl {
         // 2. Parallel io_uring SSD read + dequant of unique misses
         std::vector<uint16_t> miss_bf16(miss_uniq.size() * 256ULL);
         {
-            std::unique_lock<std::mutex> lk(work_mu);
-            cur_layer_slot = layer_slot;
-            bulk_mode = false;
+            std::lock_guard<std::mutex> blk(bulk_mu);
             cur_uniq = &miss_uniq;
             cur_out_uniq = &miss_bf16;
-            active_workers = static_cast<int>(workers.size());
-            ++gen;
-            work_cv.notify_all();
-            done_cv.wait(lk, [&] { return active_workers == 0; });
+            run_workers(WorkMode::SmallUniq, layer_slot);
         }
 
         // 3. Populate LRU cache and scatter to output buffer
@@ -732,8 +842,9 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
     const size_t per_shard = total_entries / Impl::kCacheShards;
     for (int s = 0; s < Impl::kCacheShards; ++s) impl->cache[s].max_entries = per_shard;
 
-    // Initialize parallel io_uring workers
-    const int nw = std::max(1, std::min(16, cfg.num_workers));
+    // Initialize parallel io_uring workers (up to 16, clamped to available CPU cores)
+    const int hw_cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int nw = std::max(1, std::min({16, hw_cores, cfg.num_workers}));
     const uint32_t slot_stride = std::max(impl->dio_align * 2u, 1024u);
     const size_t ring_buf_sz = static_cast<size_t>(RawIoUring::kQueueDepth) * slot_stride;
     impl->workers.resize(nw);

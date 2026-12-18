@@ -30,7 +30,7 @@ namespace ds41j::engram {
 struct EngramConfig {
     std::string engram_dir;                 // Directory containing model-00047 & model-00048 safetensors
     size_t      ram_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB default LRU cache
-    int         num_workers     = 8;        // 8 parallel io_uring workers
+    int         num_workers     = 16;       // Up to 16 parallel io_uring workers (clamped by CPU cores)
     int         apst_keepalive_ms = 25;     // 25 ms APST keepalive
     bool        use_o_direct    = true;
 };
