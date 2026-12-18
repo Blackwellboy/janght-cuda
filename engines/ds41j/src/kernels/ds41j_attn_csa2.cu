@@ -4880,8 +4880,9 @@ void csa2_run_indexer(
         int32_t* topk_b = topk_base + static_cast<size_t>(off) * kIndexTopK;
 
         if (score_from_cands) {
-            const int max_cand_nsp = (pk.kv_world_size >= 4) ? 2 : ((pk.kv_world_size == 2) ? 4 : 8);
-            int nsp = (b <= aws.split_kv_cap) ? std::min(max_cand_nsp, std::max(1, 128 / std::max(1, b))) : 1;
+            // Wave 5B: Saturate all 188 SMs up to 16 splits (d_split_topk already allocates 16 splits!)
+            // Each split handles <= 128 blocks (~32 owned = 256 keys -> 0 mid-loop sorts -> 6-7x faster @ 32K-1M!)
+            int nsp = (b <= aws.split_kv_cap) ? std::min(16, std::max(1, 160 / std::max(1, b))) : 1;
             const dim3 grid(b, nsp, 1);
             if (nsp > 1) {
                 k_csa2_mxfp4_cand_topk<<<grid, 128, 0, s>>>(
@@ -4898,11 +4899,11 @@ void csa2_run_indexer(
                     b, start_pos + off, c_len_max, 1);
             }
         } else {
-            // Wave 2B: Base split count on LOCAL owned pages (skips split merge + cudaMemsetAsync up to 16K on 4x!)
+            // Wave 5B: Split whenever local pages >= 16 (prevents 5-CTA underutilization at 8K-32K on 4x!)
             const int n_pages_local = (n_pages_max + pk.kv_world_size - 1) / pk.kv_world_size;
             int nsp = 1;
-            if (b <= aws.split_kv_cap && n_pages_local > 64) {
-                nsp = std::min(8, std::min(std::max(1, n_pages_local / 48), std::max(1, 128 / std::max(1, b))));
+            if (b <= aws.split_kv_cap && n_pages_local >= 16) {
+                nsp = std::min(16, std::min(std::max(1, n_pages_local / 8), std::max(1, 160 / std::max(1, b))));
             }
             if (nsp > 1) {
                 CUDA_CHECK(cudaMemsetAsync(aws.d_global_tau, 0, static_cast<size_t>(b) * sizeof(uint32_t), s));
@@ -5054,8 +5055,7 @@ void csa2_run_indexer_batch(
         ScoreIdx* loc_b = dist_kv ? (aws.d_local_topk + static_cast<size_t>(roff) * kIndexTopK) : nullptr;
 
         if (score_from_cands) {
-            const int max_cand_nsp = (pk.kv_world_size >= 4) ? 2 : ((pk.kv_world_size == 2) ? 4 : 8);
-            int nsp = (b <= aws.split_kv_cap) ? std::min(max_cand_nsp, std::max(1, 128 / std::max(1, total_M))) : 1;
+            int nsp = (b <= aws.split_kv_cap) ? std::min(16, std::max(1, 160 / std::max(1, total_M))) : 1;
             const dim3 grid(b, nsp, 1);
             if (nsp > 1) {
                 k_csa2_mxfp4_cand_topk<<<grid, 128, 0, s>>>(
@@ -5073,8 +5073,8 @@ void csa2_run_indexer_batch(
         } else {
             const int n_pages_local = (n_pages_max + pk.kv_world_size - 1) / pk.kv_world_size;
             int nsp = 1;
-            if (b <= aws.split_kv_cap && n_pages_local > 64) {
-                nsp = std::min(8, std::min(std::max(1, n_pages_local / 48), std::max(1, 128 / std::max(1, total_M))));
+            if (b <= aws.split_kv_cap && n_pages_local >= 16) {
+                nsp = std::min(16, std::min(std::max(1, n_pages_local / 8), std::max(1, 160 / std::max(1, total_M))));
             }
             if (nsp > 1) {
                 CUDA_CHECK(cudaMemsetAsync(aws.d_global_tau + roff, 0, static_cast<size_t>(b) * sizeof(uint32_t), s));

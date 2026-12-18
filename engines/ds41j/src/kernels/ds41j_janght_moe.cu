@@ -1208,7 +1208,7 @@ __global__ void __launch_bounds__(64, 8) k_jangt_pair_swiglu_tc_s1(
     const int sh_t = (t == 0) ? 0 : ((t == 1) ? SH1 : ((t == 2) ? SH2 : SH3));
     const int kh2  = K >> 1;
     const int n_kt = K >> 7;                      // K=5120 -> 40 kt-tiles
-    const int W2   = W >> 1;
+    const int W2   = W >> 1;                      // W is 2 mod 4 (162/242/322/402/482) -> 8B uint2 aligned!
 
     const uint32_t* w_packed = (warp == 0) ? g_packed : u_packed;
     const float*    w_scale  = (warp == 0) ? g_scale  : u_scale;
@@ -3499,8 +3499,8 @@ void janght_moe_routed_forward(
             }
         }
 
-        // 3. Down projection Blackwell FP16 TC (BN=32, 4x-MLP uint4 burst; Zero-sA Zero-barrier for cnt==1!)
-        const int dn_grid = std::min(routes * (down.N >> 5), sms * 6);
+        // 3. Down projection Blackwell FP16 TC (BN=32, 4x-MLP uint4 burst; exact resident wave grid!)
+        const int dn_grid = std::min(routes * (down.N >> 5), sms * (direct_m1 ? 5 : 4));
         if (down.scheme == ExpertScheme::Jangt) {
             const bool dn_has_outliers = (down.n_out > 0 && down.jt_ocol != nullptr);
             int d_sc = 0;

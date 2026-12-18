@@ -483,8 +483,15 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     alloc(&d_attn_out_,  static_cast<size_t>(Mmax) * heads_local_ * kHeadDim);
     alloc(&d_o_mid_,     static_cast<size_t>(Mmax) * o_groups_local_ * kOLoraRank);
     alloc(&d_branch_,    static_cast<size_t>(Mmax) * kHiddenSize);
-    alloc(&d_engram_in_, static_cast<size_t>(Mmax) * kEngramInDim);
-    alloc(&d_engram_kv_, static_cast<size_t>(Mmax) * kEngramKvOutDim);
+    // Wave 5B: Alias mutually-exclusive Engram scratch onto d_q_ / d_attn_out_ (saves 109-436 MiB/GPU!)
+    d_engram_in_ = d_q_;
+    if (heads_local_ * kHeadDim >= kEngramKvOutDim) {
+        d_engram_kv_ = d_attn_out_;
+        engram_kv_aliased_ = true;
+    } else {
+        alloc(&d_engram_kv_, static_cast<size_t>(Mmax) * kEngramKvOutDim);
+        engram_kv_aliased_ = false;
+    }
     alloc(&d_taps_,      static_cast<size_t>(kSwaWindow) * 3ULL * kHiddenSize);
     alloc(&d_logits_,    static_cast<size_t>(max_logits_rows_) * v_local_);
 
@@ -563,7 +570,10 @@ void Engine::destroy() {
     freep(d_pre_a_); freep(d_pre_b_); freep(d_post_); freep(d_comb_);
     freep(d_x_norm_); freep(d_qr_); freep(d_q_); freep(d_kv_win_);
     freep(d_attn_out_); freep(d_o_mid_); freep(d_branch_);
-    freep(d_engram_in_); freep(d_engram_kv_); freep(d_taps_); freep(d_logits_);
+    d_engram_in_ = nullptr; // aliased onto d_q_
+    if (!engram_kv_aliased_) freep(d_engram_kv_); else d_engram_kv_ = nullptr;
+    engram_kv_aliased_ = false;
+    freep(d_taps_); freep(d_logits_);
     freep(d_seeds_); freep(d_steps_); freep(d_temps_); freep(d_topps_); freep(d_topks_); freep(d_cands_);
     freep(d_row_meta_);
     if (h_row_meta_)   { cudaFreeHost(h_row_meta_);   h_row_meta_ = nullptr; }
@@ -1774,6 +1784,12 @@ void Engine::forward_batch_meta(
         }
         forward_chunk(segs[0].slot_idx, h_tokens, segs[0].prev3, segs[0].start_pos, M,
                       nullptr, capture_taps, LogitsMode::AllRows);
+        if (capture_taps) {
+            for (int j = 0; j < M; ++j) h_row_meta_->pos[j] = segs[0].start_pos + j;
+            CUDA_CHECK(cudaMemcpyAsync(d_row_meta_->pos, h_row_meta_->pos, static_cast<size_t>(M) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_));
+            dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_);
+        }
         return;
     }
 
@@ -2187,13 +2203,24 @@ void Engine::forward_batch_meta(
     run_kv_idx_gap(36);
 
     // Seg 10: L36 post + L37..L39 (+ DSpark taps!) + Final Norm + LM Head
+    //         + Wave 5B Overlapped DSpark precompute_seed_from_taps on stream_aux_ (inside Seg-10 Graph!)
     run_seg(10, [&]() {
         emit_layer_post_idx(36);
         for (int l = 37; l <= 39; ++l) emit_layer_full(l);
         kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_,
                                    static_cast<const __nv_bfloat16*>(weights_.final_norm),
                                    d_x_norm_, M, stream_);
+        if (capture_taps && use_aux_overlap) {
+            CUDA_CHECK(cudaEventRecord(ev_mhc_go_, stream_));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_aux_, ev_mhc_go_, 0));
+            dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_aux_);
+            CUDA_CHECK(cudaEventRecord(ev_mhc_done_, stream_aux_));
+            mhc_aux_pending = true;
+        }
         kernels::affine_lm_head(weights_.head, d_x_norm_, d_logits_, M, stream_);
+        if (capture_taps && !use_aux_overlap) {
+            dspark_.precompute_seed_from_taps(M, d_taps_, d_row_meta_->pos, mws_, stream_);
+        }
     });
 
     if (use_graphs) {
@@ -2959,7 +2986,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         int     dsp_emit[kMaxVerifyRows]{};
         auto td0 = std::chrono::steady_clock::now();
         dspark_.draft_block_batch(n_dsp, dsp_slots, dsp_anchors, dsp_start_pos, dsp_k_req,
-                                  mws_, moe_ws_, comm_, dsp_toks, dsp_conf, dsp_emit, stream_);
+                                  mws_, moe_ws_, comm_, dsp_toks, dsp_conf, dsp_emit, stream_,
+                                  stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_);
         auto td1 = std::chrono::steady_clock::now();
         const float batch_draft_ms = std::chrono::duration<float, std::milli>(td1 - td0).count();
         for (int i = 0; i < n_dsp; ++i) {
@@ -2971,14 +2999,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 draft_toks[b][j] = dsp_toks[i][j];
                 draft_conf[b][j] = dsp_conf[i][j];
             }
-            // Wave 3C: Zero-cost 12-gram SAM tail extension on top of DSpark's drafted block (true verbatim continuation only!)
+            // Wave 5B: Zero-cost 8-gram SAM tail extension on top of DSpark's drafted block (true verbatim continuation!)
             if (B == 1 && cfg_.enable_skeleton_sam && k_drafts[b] > 0 &&
                 draft_toks[b][k_drafts[b] - 1] != kEosTokenId) {
                 const int ext_cap = std::min(15, max_k_allowed_slot[b]);
                 if (k_drafts[b] < ext_cap) {
                     const int old_k = k_drafts[b];
                     const int new_k = slots_[active_slots[b]].sam.extend_tail(
-                        draft_toks[b], old_k, ext_cap, /*min_match_len=*/12);
+                        draft_toks[b], old_k, ext_cap, /*min_match_len=*/8);
                     if (new_k > old_k) {
                         for (int j = old_k; j < new_k; ++j) draft_conf[b][j] = 0.90f;
                         k_drafts[b] = new_k;
@@ -3139,8 +3167,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
     }
     if (n_seed > 0) {
-        dspark_.seed_from_taps_batch(n_seed, seed_slots, seed_offs, seed_starts, seed_commits,
-                                     total_M, d_taps_, mws_, stream_);
+        dspark_.commit_precomputed_seed_batch(n_seed, seed_slots, seed_offs, seed_starts, seed_commits,
+                                              total_M, stream_);
     }
     for (int f = 0; f < n_fin; ++f) {
         park_or_free_slot(fin_slots[f], /*allow_park=*/true);

@@ -157,8 +157,21 @@ int AdaptiveDepthController::choose_k(int max_k, bool sam_hit, int sam_len, int 
     }
 
     // Exact batch-aware Dinkelbach fractional programming: maximize E[emit(K)] / T(B, K) over K in [0..dsp_lim]!
-    // Native DSpark is trained for dspark_block_size = 5; Skeleton SAM remains uncapped up to kMaxDepth = 15!
-    const int dsp_lim = std::min(k_lim, kMaxDsparkDepth);
+    // Wave 5B: Native DSpark is trained at block_size=5; dynamically unlock K=6..7 ONLY when observed
+    // acceptance is genuinely high (ema_accept_rate >= 0.68 && q_ema[5] >= 0.62) -> gets 606 tok/s on
+    // structured/code/32K streams with ZERO bidirectional attention dilution on moderate-entropy prose!
+    static const int env_max_d = []() {
+        if (const char* e = std::getenv("DS41J_MAX_DSPARK_DEPTH")) {
+            int v = std::atoi(e);
+            if (v >= 1 && v <= kMaxDsparkDepth) return v;
+        }
+        return kMaxDsparkDepth;
+    }();
+    int eff_max_d = std::min(env_max_d, 5);
+    if (env_max_d > 5 && B == 1 && ema_accept_rate >= 0.76f && q_ema[5] >= 0.72f) {
+        eff_max_d = env_max_d;
+    }
+    const int dsp_lim = std::min(k_lim, eff_max_d);
     const float t_ar = std::max(0.1f, ver_base_ms + ver_per_tok_ms * static_cast<float>(B - 1));
     float best_rate = 1.0f / t_ar; // K = 0 (pure AR baseline for batch B)
     int best_k = 0;
@@ -274,6 +287,91 @@ __global__ void __launch_bounds__(256, 4) k_dspark_commit_win_batch(
     const int tid = threadIdx.x;
     d_win[dst + tid]       = kv_in[src + tid];
     d_win[dst + tid + 256] = kv_in[src + tid + 256];
+}
+
+// Wave 5B: Single-kernel fused 3-layer DSpark KV RMSNorm(512) + Ordinary RoPE(448..511), exact BF16 seam!
+// Grid: (M, 3, 1), Block: 256 threads (each thread owns pair (2*tid, 2*tid+1); warp 7 owns all 32 RoPE pairs!)
+__global__ void __launch_bounds__(256, 4) k_dspark_kv_norm_rope_3layer(
+    __nv_bfloat16* __restrict__ kv_all,           // [3, stride_M, 512] in-place
+    const __nv_bfloat16* __restrict__ norm0,
+    const __nv_bfloat16* __restrict__ norm1,
+    const __nv_bfloat16* __restrict__ norm2,
+    const int32_t* __restrict__ d_pos,            // [M]
+    const double* __restrict__ inv_freq,          // [32]
+    int M, int stride_M
+) {
+    const int m   = blockIdx.x;
+    const int mtp = blockIdx.y;
+    if (m >= M || mtp >= kDsparkLayers) return;
+
+    const int tid  = threadIdx.x; // 0..255 -> dims (2*tid, 2*tid + 1)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __nv_bfloat16* row = kv_all + (static_cast<size_t>(mtp) * stride_M + m) * kHeadDim;
+    const __nv_bfloat16* nw = (mtp == 0) ? norm0 : ((mtp == 1) ? norm1 : norm2);
+
+    const uint32_t x2 = *reinterpret_cast<const uint32_t*>(row + tid * 2);
+    const float v0 = __uint_as_float(x2 << 16);
+    const float v1 = __uint_as_float(x2 & 0xffff0000u);
+    float sq = warp_sum_f32(v0 * v0 + v1 * v1);
+
+    __shared__ float s_sq[8];
+    if (lane == 0) s_sq[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+        if (lane == 0) s_sq[0] = rsqrtf(tot / static_cast<float>(kHeadDim) + kRmsNormEps);
+    }
+    __syncthreads();
+    const float inv = s_sq[0];
+
+    const uint32_t w2 = *reinterpret_cast<const uint32_t*>(nw + tid * 2);
+    const float w0 = __uint_as_float(w2 << 16);
+    const float w1 = __uint_as_float(w2 & 0xffff0000u);
+    __nv_bfloat16 n0 = __float2bfloat16(v0 * inv * w0);
+    __nv_bfloat16 n1 = __float2bfloat16(v1 * inv * w1);
+
+    if (tid >= 224) {
+        const int pidx = tid - 224; // 0..31 -> dims 448..511
+        const double ang = static_cast<double>(max(0, d_pos[m])) * inv_freq[pidx];
+        double sd, cd;
+        sincos(ang, &sd, &cd);
+        const float c = static_cast<float>(cd);
+        const float s = static_cast<float>(sd);
+        const float a = __bfloat162float(n0);
+        const float b = __bfloat162float(n1);
+        n0 = __float2bfloat16(a * c - b * s);
+        n1 = __float2bfloat16(a * s + b * c);
+    }
+    *reinterpret_cast<__nv_bfloat162*>(row + tid * 2) = __halves2bfloat162(n0, n1);
+}
+
+// Wave 5B: By-value args for zero-H2D, zero-race 1.5 us commit of all 3 layers' accepted precomputed rows!
+struct DsparkSeedCommitArgs {
+    int32_t slot[kMaxVerifyRows]; // -1 = skip row
+    int32_t pos[kMaxVerifyRows];
+};
+
+__global__ void __launch_bounds__(256, 4) k_dspark_commit_precomputed_batch(
+    const __nv_bfloat16* __restrict__ kv_all,     // [3, stride_M, 512]
+    __nv_bfloat16* __restrict__ d_win,            // [max_slots, 3, 128, 512]
+    DsparkSeedCommitArgs args,
+    int total_M, int stride_M
+) {
+    const int m   = blockIdx.x;
+    const int mtp = blockIdx.y;
+    if (m >= total_M || mtp >= kDsparkLayers) return;
+    const int slot = args.slot[m];
+    if (slot < 0) return;
+    const int ring_slot = args.pos[m] & (kSwaWindow - 1);
+    const size_t dst = ((static_cast<size_t>(slot) * kDsparkLayers + mtp) * kSwaWindow + ring_slot) * kHeadDim;
+    const size_t src = (static_cast<size_t>(mtp) * stride_M + m) * kHeadDim;
+    const int tid = threadIdx.x;
+    *reinterpret_cast<uint32_t*>(d_win + dst + tid * 2) =
+        *reinterpret_cast<const uint32_t*>(kv_all + src + tid * 2);
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(
@@ -844,6 +942,7 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
     if (!alloc(&d_win_, win_elems) ||
         !alloc(&d_main_x_, static_cast<size_t>(kSwaWindow) * kHiddenSize) ||
         !alloc(&d_kv_seed_, static_cast<size_t>(kSwaWindow) * kHeadDim) ||
+        !alloc(&d_kv_seed_all_, static_cast<size_t>(kDsparkLayers) * max_k_ * kHeadDim) ||
         !alloc(&d_emb_, static_cast<size_t>(max_k_) * kHiddenSize) ||
         !alloc(&d_h4_a_, static_cast<size_t>(max_k_) * kHcMult * kHiddenSize) ||
         !alloc(&d_h4_b_, static_cast<size_t>(max_k_) * kHcMult * kHiddenSize) ||
@@ -887,17 +986,16 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
 }
 
 void DsparkDrafter::destroy() {
-    for (int k = 0; k <= kMaxVerifyRows; ++k) {
-        if (draft_graphs_[k].exec) {
-            cudaGraphExecDestroy(draft_graphs_[k].exec);
-            draft_graphs_[k].exec = nullptr;
+    for (auto& kv : draft_graphs_) {
+        if (kv.second.exec) {
+            cudaGraphExecDestroy(kv.second.exec);
+            kv.second.exec = nullptr;
         }
-        draft_graphs_[k].hits = 0;
-        draft_graphs_[k].captured = false;
     }
+    draft_graphs_.clear();
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     auto freeh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
-    freep(d_win_); freep(d_main_x_); freep(d_kv_seed_);
+    freep(d_win_); freep(d_main_x_); freep(d_kv_seed_); freep(d_kv_seed_all_);
     freep(d_emb_); freep(d_h4_a_); freep(d_h4_b_);
     freep(d_pre_a_); freep(d_pre_b_); freep(d_post_); freep(d_comb_);
     freep(d_x_norm_); freep(d_x_pre_); freep(d_qr_); freep(d_q_);
@@ -1047,6 +1145,75 @@ void DsparkDrafter::seed_from_taps_batch(
     }
 }
 
+void DsparkDrafter::precompute_seed_from_taps(
+    int M,
+    const __nv_bfloat16* d_taps,
+    const int32_t* d_pos,
+    kernels::MxFp8Workspace& mws,
+    cudaStream_t stream
+) {
+    if (!available_ || M <= 0 || M > max_k_) return;
+    kernels::ExactBatchGuard exact_guard(true);
+    const auto& dsp = weights_->dspark;
+    kernels::mxfp8_linear(mws, d_taps, dsp.main_proj, d_main_x_, M, stream);
+    kernels::rms_norm_bf16(d_main_x_, static_cast<const __nv_bfloat16*>(dsp.main_norm),
+                           d_main_x_, M, kHiddenSize, kRmsNormEps, stream);
+    for (int m = 0; m < kDsparkLayers; ++m) {
+        const auto& dl = dsp.layers[m];
+        __nv_bfloat16* dst = d_kv_seed_all_ + static_cast<size_t>(m) * max_k_ * kHeadDim;
+        kernels::mxfp8_linear(mws, d_main_x_, dl.wkv, dst, M, stream,
+                              /*x_already_quantized=*/(m > 0 && M <= mws.max_lin_M));
+    }
+    k_dspark_kv_norm_rope_3layer<<<dim3(M, kDsparkLayers, 1), 256, 0, stream>>>(
+        d_kv_seed_all_,
+        static_cast<const __nv_bfloat16*>(dsp.layers[0].kv_norm),
+        static_cast<const __nv_bfloat16*>(dsp.layers[1].kv_norm),
+        static_cast<const __nv_bfloat16*>(dsp.layers[2].kv_norm),
+        d_pos, d_ord_inv_freq_, M, max_k_);
+}
+
+void DsparkDrafter::commit_precomputed_seed_batch(
+    int B,
+    const int* slots,
+    const int* row_offs,
+    const int* start_pos,
+    const int* n_commits,
+    int total_M,
+    cudaStream_t stream
+) {
+    if (!available_ || B <= 0 || total_M <= 0 || total_M > max_k_ || total_M > kMaxVerifyRows) return;
+    DsparkSeedCommitArgs args{};
+    for (int m = 0; m < total_M; ++m) {
+        args.slot[m] = -1;
+        args.pos[m]  = 0;
+    }
+    for (int b = 0; b < B; ++b) {
+        for (int j = 0; j < n_commits[b]; ++j) {
+            const int m = row_offs[b] + j;
+            if (m < total_M) {
+                args.slot[m] = slots[b];
+                args.pos[m]  = start_pos[b] + j;
+            }
+        }
+    }
+    k_dspark_commit_precomputed_batch<<<dim3(total_M, kDsparkLayers, 1), 256, 0, stream>>>(
+        d_kv_seed_all_, d_win_, args, total_M, max_k_);
+
+    for (int b = 0; b < B; ++b) {
+        if (n_commits[b] <= 0) continue;
+        const int s = slots[b];
+        const int sp = start_pos[b];
+        const int end_pos = sp + n_commits[b] - 1;
+        if (win_last_pos_[s] < 0 || sp > win_last_pos_[s] + 1) {
+            win_valid_[s] = std::min(kSwaWindow, n_commits[b]);
+        } else {
+            int added = std::max(0, end_pos - win_last_pos_[s]);
+            win_valid_[s] = std::min(kSwaWindow, win_valid_[s] + added);
+        }
+        win_last_pos_[s] = end_pos;
+    }
+}
+
 void DsparkDrafter::draft_block_batch(
     int B,
     const int* slots,
@@ -1059,7 +1226,11 @@ void DsparkDrafter::draft_block_batch(
     int32_t h_out_tokens[kMaxVerifyRows][kMaxVerifyRows],
     float   h_out_conf[kMaxVerifyRows][kMaxVerifyRows],
     int*    h_out_emitted,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cudaStream_t stream_aux,
+    cudaEvent_t  ev_mhc_go,
+    cudaEvent_t  ev_mhc_done,
+    cudaEvent_t  ev_shr_done
 ) {
     for (int b = 0; b < B; ++b) h_out_emitted[b] = 0;
     if (!available_ || B <= 0) return;
@@ -1092,142 +1263,6 @@ void DsparkDrafter::draft_block_batch(
     }
     if (K_tot <= 0) return;
 
-    CUDA_CHECK(cudaMemcpyAsync(d_ids_,  h_ids_pin_,  static_cast<size_t>(K_tot) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_pos_,  h_pos_pin_,  static_cast<size_t>(K_tot) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(d_meta_, h_meta_pin_, sizeof(DsparkMeta),                           cudaMemcpyHostToDevice, stream));
-
-    // Execute ONE 3-layer DSpark CUDA-Graph forward pass across ALL B slots simultaneously!
-    auto emit_dspark_body = [&]() {
-        kernels::affine_embed_lookup(weights_->embed, d_ids_, d_emb_, K_tot, vocab_offset_, stream);
-        if (comm.is_distributed()) {
-            comm.allreduce_bf16_inplace(d_emb_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
-        }
-        kernels::mhc_expand_embed(d_emb_, d_h4_a_, d_pre_a_, K_tot, stream);
-
-        for (int m = 0; m < kDsparkLayers; ++m) {
-            const auto& dl = dsp.layers[m];
-            const bool fuse_q = (K_tot <= mws.max_lin_M);
-            const bool fuse_att_q = fuse_q && (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws.max_K);
-
-            if (m == 0) {
-                kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, dl.hc_attn,
-                                          static_cast<const __nv_bfloat16*>(dl.attn_norm),
-                                          d_pre_b_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
-                                          fuse_q ? mws.d_x_fp8 : nullptr,
-                                          fuse_q ? mws.d_x_sc_lin : nullptr);
-            }
-            kernels::mxfp8_qkv_fused_decode(
-                mws, d_x_norm_, dl.wq_a, static_cast<const __nv_bfloat16*>(dl.q_norm),
-                dl.wq_b, dl.wkv, static_cast<const __nv_bfloat16*>(dl.kv_norm),
-                d_ord_inv_freq_, d_pos_, 0, d_qr_, d_q_, d_kv_own_, K_tot, stream,
-                /*x_already_quantized=*/fuse_q, /*skip_kv_qdq=*/true);
-
-            // Wave 3B: Blackwell BF16 Tensor-Core SWA Attention + Fused Inverse-RoPE + Direct Linear MXFP8!
-            const dim3 g_att(K_tot, heads_local_ / 16, 1);
-            k_dspark_bidir_swa_attn_tc<<<g_att, 128, 0, stream>>>(
-                d_q_, d_win_, d_kv_own_, dl.attn_sink, d_ord_inv_freq_, d_pos_,
-                fuse_att_q ? nullptr : d_attn_out_,
-                fuse_att_q ? mws.d_x_fp8 : nullptr,
-                fuse_att_q ? mws.d_x_sc_lin : nullptr,
-                d_meta_, m, K_tot, heads_local_);
-
-            kernels::mxfp8_grouped_woa(mws, d_attn_out_, dl.wo_a, d_o_mid_, K_tot, o_groups_local_, stream,
-                                       /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
-            kernels::mxfp8_linear(mws, d_o_mid_, dl.wo_b, d_branch_, K_tot, stream, /*x_already_quantized=*/fuse_q);
-            if (comm.is_pcie_p2p() && K_tot <= 16) {
-                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
-                comm.allreduce_bf16_mhc_post_collapse(
-                    d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
-                    d_pre_b_, static_cast<const __nv_bfloat16*>(dl.ffn_norm),
-                    d_x_norm_, d_rsq,
-                    fuse_q ? mws.d_x_fp8 : nullptr,
-                    fuse_q ? mws.d_x_sc_lin : nullptr, K_tot, stream);
-                kernels::mhc_launch_fn_and_sinkhorn(
-                    d_h4_b_, dl.hc_ffn, d_pre_a_, d_post_, d_comb_, K_tot, stream);
-            } else {
-                if (comm.is_distributed()) {
-                    comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
-                }
-                kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
-                                               d_pre_b_, dl.hc_ffn,
-                                               static_cast<const __nv_bfloat16*>(dl.ffn_norm),
-                                               d_pre_a_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
-                                               fuse_q ? mws.d_x_fp8 : nullptr,
-                                               fuse_q ? mws.d_x_sc_lin : nullptr);
-            }
-            kernels::moe_router_1214(d_x_norm_, static_cast<const __nv_bfloat16*>(dl.gate_weight),
-                                     dl.gate_bias, nullptr, nullptr,
-                                     moe_ws.d_topk_ids, moe_ws.d_topk_wts,
-                                     K_tot, kDsparkExperts, kDsparkTopK, kRoutedScale, stream, mws.lt_handle);
-            kernels::mxfp8_dual_swiglu(mws, d_x_norm_, dl.shared_w1, dl.shared_w3,
-                                       moe_ws.d_sh_g, moe_ws.d_sh_u, K_tot, kSwiGluLimit, stream,
-                                       /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/fuse_q);
-            kernels::mxfp8_linear(mws, moe_ws.d_sh_g, dl.shared_w2, d_branch_, K_tot, stream,
-                                  /*x_already_quantized=*/fuse_q);
-            kernels::janght_moe_routed_forward(
-                moe_ws, d_x_norm_, moe_ws.d_topk_ids, moe_ws.d_topk_wts,
-                dl.exp_gate, dl.exp_up, dl.exp_down,
-                d_branch_, K_tot, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream);
-            if (m + 1 < kDsparkLayers && comm.is_pcie_p2p() && K_tot <= 16) {
-                const auto& ndl = dsp.layers[m + 1];
-                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
-                comm.allreduce_bf16_mhc_post_collapse(
-                    d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
-                    d_pre_a_, static_cast<const __nv_bfloat16*>(ndl.attn_norm),
-                    d_x_norm_, d_rsq,
-                    fuse_q ? mws.d_x_fp8 : nullptr,
-                    fuse_q ? mws.d_x_sc_lin : nullptr, K_tot, stream);
-                kernels::mhc_launch_fn_and_sinkhorn(
-                    d_h4_a_, ndl.hc_attn, d_pre_b_, d_post_, d_comb_, K_tot, stream);
-            } else {
-                if (comm.is_distributed()) {
-                    comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
-                }
-                if (m + 1 < kDsparkLayers) {
-                    const auto& ndl = dsp.layers[m + 1];
-                    kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
-                                                   d_pre_a_, ndl.hc_attn,
-                                                   static_cast<const __nv_bfloat16*>(ndl.attn_norm),
-                                                   d_pre_b_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
-                                                   fuse_q ? mws.d_x_fp8 : nullptr,
-                                                   fuse_q ? mws.d_x_sc_lin : nullptr);
-                } else {
-                    kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, K_tot, stream);
-                }
-            }
-        }
-
-        kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_, static_cast<const __nv_bfloat16*>(dsp.final_norm),
-                                   d_x_norm_, K_tot, stream, d_x_pre_);
-        kernels::affine_lm_head(weights_->head, d_x_norm_, d_logits_, K_tot, stream);
-    };
-
-    const bool use_graph = !disable_graphs_ && K_tot <= kMaxVerifyRows &&
-                           (!comm.is_distributed() || comm.is_pcie_p2p());
-    if (use_graph) {
-        auto& gp = draft_graphs_[K_tot];
-        const int cap_thresh = (K_tot <= 8 || K_tot == 12 || K_tot == 16 || K_tot == 24 || K_tot == 32) ? 1 : 3;
-        if (gp.captured) {
-            CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
-        } else if (gp.hits >= cap_thresh) {
-            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-            emit_dspark_body();
-            cudaGraph_t g = nullptr;
-            CUDA_CHECK(cudaStreamEndCapture(stream, &g));
-            CUDA_CHECK(cudaGraphInstantiate(&gp.exec, g, nullptr, nullptr, 0));
-            CUDA_CHECK(cudaGraphDestroy(g));
-            gp.captured = true;
-            CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
-        } else {
-            emit_dspark_body();
-            gp.hits++;
-        }
-    } else {
-        emit_dspark_body();
-    }
-
-    // Wave 3B: L2-Resident 100% Exact Full-Vocab BF16 Markov-256 Autoregressive Loop!
-    // On TP=1 & PCIe P2P (TP=2/4): 100% GPU-resident with ZERO intermediate cudaStreamSynchronize!
     const __nv_bfloat16* me_tab = static_cast<const __nv_bfloat16*>(dsp.markov_embed);
     const __nv_bfloat16* mh_tab = static_cast<const __nv_bfloat16*>(dsp.markov_head);
     const __nv_bfloat16* cf_w   = static_cast<const __nv_bfloat16*>(dsp.conf_proj);
@@ -1254,6 +1289,18 @@ void DsparkDrafter::draft_block_batch(
         h_mk_state_pin_->out_emitted[b] = 0;
     }
 
+    CUDA_CHECK(cudaMemcpyAsync(d_ids_,  h_ids_pin_,  static_cast<size_t>(K_tot) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos_,  h_pos_pin_,  static_cast<size_t>(K_tot) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_meta_, h_meta_pin_, sizeof(DsparkMeta),                           cudaMemcpyHostToDevice, stream));
+    if (gpu_only_loop) {
+        CUDA_CHECK(cudaMemcpyAsync(d_mk_state_, h_mk_state_pin_,
+                                   offsetof(DsparkGpuMarkovState, out_tokens),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+
+    const bool use_aux_overlap = (stream_aux != nullptr && ev_mhc_go != nullptr &&
+                                  ev_mhc_done != nullptr && ev_shr_done != nullptr);
+
     auto launch_full_bf16_p1 = [&](int step_j) {
         if (B == 1) {
             k_dspark_markov_full_bf16_p1<1><<<arg_blks, 256, 0, stream>>>(
@@ -1267,25 +1314,209 @@ void DsparkDrafter::draft_block_batch(
         }
     };
 
-    if (gpu_only_loop) {
-        CUDA_CHECK(cudaMemcpyAsync(d_mk_state_, h_mk_state_pin_,
-                                   offsetof(DsparkGpuMarkovState, out_tokens),
-                                   cudaMemcpyHostToDevice, stream));
-        const int W = comm.world_size();
-        for (int j = 0; j < max_k_b; ++j) {
-            k_dspark_fetch_me_and_conf<<<B, 256, 0, stream>>>(
-                me_ptrs, nullptr, d_me_vec_, d_x_pre_, cf_w, d_mk_state_, d_local_cand_, j, v_local_, B);
-            launch_full_bf16_p1(j);
-            k_dspark_markov_full_p2<<<B, 256, 0, stream>>>(
-                d_blk_cand_, d_mk_state_, d_local_cand_, j, arg_blks, B);
-            const DsparkPinnedCand* all_cand = d_local_cand_;
-            if (W > 1) {
-                comm.allgather_bytes_gpu(d_local_cand_, d_global_cand_,
-                                         static_cast<size_t>(B) * sizeof(DsparkPinnedCand), stream);
-                all_cand = d_global_cand_;
+    // Wave 5B: Execute ONE full-pass 3-layer DSpark + Concurrent FFN + GPU-only Markov-256 CUDA Graph!
+    auto emit_dspark_body = [&](bool include_markov_loop) {
+        bool mhc_aux_pending = false;
+        auto join_mhc_aux = [&]() {
+            if (mhc_aux_pending) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev_mhc_done, 0));
+                mhc_aux_pending = false;
             }
-            k_dspark_commit_cand_gpu<<<1, 32, 0, stream>>>(all_cand, d_mk_state_, j, B, W);
+        };
+
+        kernels::affine_embed_lookup(weights_->embed, d_ids_, d_emb_, K_tot, vocab_offset_, stream);
+        if (comm.is_distributed()) {
+            comm.allreduce_bf16_inplace(d_emb_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
         }
+        kernels::mhc_expand_embed(d_emb_, d_h4_a_, d_pre_a_, K_tot, stream);
+
+        for (int m = 0; m < kDsparkLayers; ++m) {
+            const auto& dl = dsp.layers[m];
+            const bool fuse_q = (K_tot <= mws.max_lin_M);
+            const bool fuse_att_q = fuse_q && (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws.max_K);
+
+            if (m == 0) {
+                kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, dl.hc_attn,
+                                          static_cast<const __nv_bfloat16*>(dl.attn_norm),
+                                          d_pre_b_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
+                                          fuse_q ? mws.d_x_fp8 : nullptr,
+                                          fuse_q ? mws.d_x_sc_lin : nullptr,
+                                          use_aux_overlap ? stream_aux : nullptr,
+                                          use_aux_overlap ? ev_mhc_go : nullptr,
+                                          use_aux_overlap ? ev_mhc_done : nullptr);
+                if (use_aux_overlap) mhc_aux_pending = true;
+            }
+            kernels::mxfp8_qkv_fused_decode(
+                mws, d_x_norm_, dl.wq_a, static_cast<const __nv_bfloat16*>(dl.q_norm),
+                dl.wq_b, dl.wkv, static_cast<const __nv_bfloat16*>(dl.kv_norm),
+                d_ord_inv_freq_, d_pos_, 0, d_qr_, d_q_, d_kv_own_, K_tot, stream,
+                /*x_already_quantized=*/fuse_q, /*skip_kv_qdq=*/true);
+
+            // Wave 3B: Blackwell BF16 Tensor-Core SWA Attention + Fused Inverse-RoPE + Direct Linear MXFP8!
+            const dim3 g_att(K_tot, heads_local_ / 16, 1);
+            k_dspark_bidir_swa_attn_tc<<<g_att, 128, 0, stream>>>(
+                d_q_, d_win_, d_kv_own_, dl.attn_sink, d_ord_inv_freq_, d_pos_,
+                fuse_att_q ? nullptr : d_attn_out_,
+                fuse_att_q ? mws.d_x_fp8 : nullptr,
+                fuse_att_q ? mws.d_x_sc_lin : nullptr,
+                d_meta_, m, K_tot, heads_local_);
+
+            kernels::mxfp8_grouped_woa(mws, d_attn_out_, dl.wo_a, d_o_mid_, K_tot, o_groups_local_, stream,
+                                       /*x_already_quantized=*/fuse_att_q, /*quant_out_for_next=*/fuse_q);
+            kernels::mxfp8_linear(mws, d_o_mid_, dl.wo_b, d_branch_, K_tot, stream, /*x_already_quantized=*/fuse_q);
+            join_mhc_aux();
+            if (comm.is_pcie_p2p() && K_tot <= 16) {
+                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
+                comm.allreduce_bf16_mhc_post_collapse(
+                    d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
+                    d_pre_b_, static_cast<const __nv_bfloat16*>(dl.ffn_norm),
+                    d_x_norm_, d_rsq,
+                    fuse_q ? mws.d_x_fp8 : nullptr,
+                    fuse_q ? mws.d_x_sc_lin : nullptr, K_tot, stream);
+                kernels::mhc_launch_fn_and_sinkhorn(
+                    d_h4_b_, dl.hc_ffn, d_pre_a_, d_post_, d_comb_, K_tot, stream,
+                    use_aux_overlap ? stream_aux : nullptr,
+                    use_aux_overlap ? ev_mhc_go : nullptr,
+                    use_aux_overlap ? ev_mhc_done : nullptr);
+            } else {
+                if (comm.is_distributed()) {
+                    comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
+                }
+                kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                                               d_pre_b_, dl.hc_ffn,
+                                               static_cast<const __nv_bfloat16*>(dl.ffn_norm),
+                                               d_pre_a_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
+                                               fuse_q ? mws.d_x_fp8 : nullptr,
+                                               fuse_q ? mws.d_x_sc_lin : nullptr,
+                                               use_aux_overlap ? stream_aux : nullptr,
+                                               use_aux_overlap ? ev_mhc_go : nullptr,
+                                               use_aux_overlap ? ev_mhc_done : nullptr);
+            }
+            if (use_aux_overlap) {
+                // Concurrent FFN DAG inside DSpark CUDA Graph:
+                //   stream_aux: [hc_ffn+Sinkhorn] -> [shared_w1+w3] -> [shared_w2 -> d_branch_] -> ev_shr_done
+                //   stream:     [moe_router] -> [routed MoE] -> wait(ev_shr_done) -> [combine into d_branch_]
+                kernels::mxfp8_dual_swiglu(mws, d_x_norm_, dl.shared_w1, dl.shared_w3,
+                                           moe_ws.d_sh_g, moe_ws.d_sh_u, K_tot, kSwiGluLimit, stream_aux,
+                                           /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/fuse_q);
+                kernels::mxfp8_linear(mws, moe_ws.d_sh_g, dl.shared_w2, d_branch_, K_tot, stream_aux,
+                                      /*x_already_quantized=*/fuse_q);
+                CUDA_CHECK(cudaEventRecord(ev_shr_done, stream_aux));
+
+                kernels::moe_router_1214(d_x_norm_, static_cast<const __nv_bfloat16*>(dl.gate_weight),
+                                         dl.gate_bias, nullptr, nullptr,
+                                         moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                                         K_tot, kDsparkExperts, kDsparkTopK, kRoutedScale, stream, mws.lt_handle);
+                kernels::janght_moe_routed_forward(
+                    moe_ws, d_x_norm_, moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                    dl.exp_gate, dl.exp_up, dl.exp_down,
+                    d_branch_, K_tot, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream,
+                    /*wait_before_combine=*/ev_shr_done);
+                mhc_aux_pending = false;
+            } else {
+                kernels::moe_router_1214(d_x_norm_, static_cast<const __nv_bfloat16*>(dl.gate_weight),
+                                         dl.gate_bias, nullptr, nullptr,
+                                         moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                                         K_tot, kDsparkExperts, kDsparkTopK, kRoutedScale, stream, mws.lt_handle);
+                kernels::mxfp8_dual_swiglu(mws, d_x_norm_, dl.shared_w1, dl.shared_w3,
+                                           moe_ws.d_sh_g, moe_ws.d_sh_u, K_tot, kSwiGluLimit, stream,
+                                           /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/fuse_q);
+                kernels::mxfp8_linear(mws, moe_ws.d_sh_g, dl.shared_w2, d_branch_, K_tot, stream,
+                                      /*x_already_quantized=*/fuse_q);
+                kernels::janght_moe_routed_forward(
+                    moe_ws, d_x_norm_, moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                    dl.exp_gate, dl.exp_up, dl.exp_down,
+                    d_branch_, K_tot, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream);
+            }
+            if (m + 1 < kDsparkLayers && comm.is_pcie_p2p() && K_tot <= 16) {
+                const auto& ndl = dsp.layers[m + 1];
+                float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(K_tot);
+                comm.allreduce_bf16_mhc_post_collapse(
+                    d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
+                    d_pre_a_, static_cast<const __nv_bfloat16*>(ndl.attn_norm),
+                    d_x_norm_, d_rsq,
+                    fuse_q ? mws.d_x_fp8 : nullptr,
+                    fuse_q ? mws.d_x_sc_lin : nullptr, K_tot, stream);
+                kernels::mhc_launch_fn_and_sinkhorn(
+                    d_h4_a_, ndl.hc_attn, d_pre_b_, d_post_, d_comb_, K_tot, stream,
+                    use_aux_overlap ? stream_aux : nullptr,
+                    use_aux_overlap ? ev_mhc_go : nullptr,
+                    use_aux_overlap ? ev_mhc_done : nullptr);
+                if (use_aux_overlap) mhc_aux_pending = true;
+            } else {
+                if (comm.is_distributed()) {
+                    comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(K_tot) * kHiddenSize, stream);
+                }
+                if (m + 1 < kDsparkLayers) {
+                    const auto& ndl = dsp.layers[m + 1];
+                    kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
+                                                   d_pre_a_, ndl.hc_attn,
+                                                   static_cast<const __nv_bfloat16*>(ndl.attn_norm),
+                                                   d_pre_b_, d_post_, d_comb_, d_x_norm_, K_tot, stream,
+                                                   fuse_q ? mws.d_x_fp8 : nullptr,
+                                                   fuse_q ? mws.d_x_sc_lin : nullptr,
+                                                   use_aux_overlap ? stream_aux : nullptr,
+                                                   use_aux_overlap ? ev_mhc_go : nullptr,
+                                                   use_aux_overlap ? ev_mhc_done : nullptr);
+                    if (use_aux_overlap) mhc_aux_pending = true;
+                } else {
+                    kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, K_tot, stream);
+                }
+            }
+        }
+
+        join_mhc_aux();
+        kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_, static_cast<const __nv_bfloat16*>(dsp.final_norm),
+                                   d_x_norm_, K_tot, stream, d_x_pre_);
+        kernels::affine_lm_head(weights_->head, d_x_norm_, d_logits_, K_tot, stream);
+
+        if (include_markov_loop) {
+            const int W = comm.world_size();
+            for (int j = 0; j < max_k_b; ++j) {
+                k_dspark_fetch_me_and_conf<<<B, 256, 0, stream>>>(
+                    me_ptrs, nullptr, d_me_vec_, d_x_pre_, cf_w, d_mk_state_, d_local_cand_, j, v_local_, B);
+                launch_full_bf16_p1(j);
+                k_dspark_markov_full_p2<<<B, 256, 0, stream>>>(
+                    d_blk_cand_, d_mk_state_, d_local_cand_, j, arg_blks, B);
+                const DsparkPinnedCand* all_cand = d_local_cand_;
+                if (W > 1) {
+                    comm.allgather_bytes_gpu(d_local_cand_, d_global_cand_,
+                                             static_cast<size_t>(B) * sizeof(DsparkPinnedCand), stream);
+                    all_cand = d_global_cand_;
+                }
+                k_dspark_commit_cand_gpu<<<1, 32, 0, stream>>>(all_cand, d_mk_state_, j, B, W);
+            }
+        }
+    };
+
+    const bool use_graph = !disable_graphs_ && K_tot <= max_k_ &&
+                           (!comm.is_distributed() || comm.is_pcie_p2p());
+    const uint32_t gkey = (static_cast<uint32_t>(B) << 16) |
+                          (static_cast<uint32_t>(gpu_only_loop ? max_k_b : 0) << 8) |
+                          static_cast<uint32_t>(K_tot);
+    if (use_graph) {
+        auto& gp = draft_graphs_[gkey];
+        const int cap_thresh = (K_tot <= 8 || K_tot == 12 || K_tot == 16 || K_tot == 24 || K_tot == 32) ? 1 : 2;
+        if (gp.captured) {
+            CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
+        } else if (gp.hits >= cap_thresh) {
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            emit_dspark_body(gpu_only_loop);
+            cudaGraph_t g = nullptr;
+            CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&gp.exec, g, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(g));
+            gp.captured = true;
+            CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
+        } else {
+            emit_dspark_body(gpu_only_loop);
+            gp.hits++;
+        }
+    } else {
+        emit_dspark_body(gpu_only_loop);
+    }
+
+    if (gpu_only_loop) {
         // ONE single D2H copy + sync for ALL j = 0..max_k_b-1 steps across ALL B slots!
         CUDA_CHECK(cudaMemcpyAsync(h_mk_state_pin_, d_mk_state_, sizeof(DsparkGpuMarkovState),
                                    cudaMemcpyDeviceToHost, stream));

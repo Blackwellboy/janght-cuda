@@ -60,7 +60,7 @@ private:
 // ============================================================================
 struct AdaptiveDepthController {
     static constexpr int kMaxDepth       = 31; // Wave 3C: COPY=32 verbatim SAM depth (0 ms GPU draft cost -> up to 31!)
-    static constexpr int kMaxDsparkDepth = 5;  // Native DSpark trained block_size = 5 (prevents wasteful j>5!)
+    static constexpr int kMaxDsparkDepth = 7;  // Wave 5B: Up to D=7 (runtime-tunable via DS41J_MAX_DSPARK_DEPTH)
     float q_ema[kMaxDepth + 1]{};       // conditional acceptance prob at pos 1..31
     float draft_base_ms    = 0.80f;
     float draft_per_tok_ms = 0.08f;
@@ -177,7 +177,7 @@ public:
         cudaStream_t stream
     );
 
-    // Batched seed for B=2..4 slots in ONE main_proj + 3 wkv launch (4x faster than serial!)
+    // Batched seed for B=2..16 slots in ONE main_proj + 3 wkv launch (4x faster than serial!)
     void seed_from_taps_batch(
         int B,
         const int* slots,
@@ -187,6 +187,27 @@ public:
         int total_M,
         const __nv_bfloat16* d_taps,
         kernels::MxFp8Workspace& mws,
+        cudaStream_t stream
+    );
+
+    // Wave 5B: Seg-10 overlapped precomputation of main_proj + main_norm + 3x wkv + fused norm+RoPE
+    // for all M verify rows concurrently with affine_lm_head on stream_aux (inside Seg-10 CUDA Graph!).
+    void precompute_seed_from_taps(
+        int M,
+        const __nv_bfloat16* d_taps,
+        const int32_t* d_pos,
+        kernels::MxFp8Workspace& mws,
+        cudaStream_t stream
+    );
+
+    // Wave 5B: Single 1.5 us kernel to commit accepted rows from precomputed d_kv_seed_all_ -> d_win_!
+    void commit_precomputed_seed_batch(
+        int B,
+        const int* slots,
+        const int* row_offs,
+        const int* start_pos,
+        const int* n_commits,
+        int total_M,
         cudaStream_t stream
     );
 
@@ -206,7 +227,7 @@ public:
         cudaStream_t stream
     );
 
-    // Batched 3-layer DSpark block draft for B=2..4 slots in ONE single CUDA-Graph forward pass!
+    // Batched 3-layer DSpark block draft for B=1..16 slots in ONE full-pass CUDA Graph (body + Markov loop)!
     void draft_block_batch(
         int B,
         const int* slots,
@@ -219,7 +240,11 @@ public:
         int32_t h_out_tokens[kMaxVerifyRows][kMaxVerifyRows],
         float   h_out_conf[kMaxVerifyRows][kMaxVerifyRows],
         int*    h_out_emitted,
-        cudaStream_t stream
+        cudaStream_t stream,
+        cudaStream_t stream_aux = nullptr,
+        cudaEvent_t  ev_mhc_go = nullptr,
+        cudaEvent_t  ev_mhc_done = nullptr,
+        cudaEvent_t  ev_shr_done = nullptr
     );
 
 private:
@@ -240,8 +265,9 @@ private:
     std::vector<int> win_valid_;
 
     // Scratch buffers for seeding (up to 128 rows) and drafting (up to max_k rows)
-    __nv_bfloat16* d_main_x_   = nullptr;   // [128, 5120]
-    __nv_bfloat16* d_kv_seed_  = nullptr;   // [128, 512]
+    __nv_bfloat16* d_main_x_      = nullptr;   // [128, 5120]
+    __nv_bfloat16* d_kv_seed_     = nullptr;   // [128, 512]
+    __nv_bfloat16* d_kv_seed_all_ = nullptr;   // [3, max_k, 512] (Seg-10 precomputed KV seed!)
     __nv_bfloat16* d_emb_      = nullptr;   // [max_k, 5120]
     __nv_bfloat16* d_h4_a_     = nullptr;   // [max_k, 4, 5120]
     __nv_bfloat16* d_h4_b_     = nullptr;   // [max_k, 4, 5120]
@@ -281,7 +307,7 @@ private:
         bool captured = false;
         cudaGraphExec_t exec = nullptr;
     };
-    DraftGraphPlan draft_graphs_[kMaxVerifyRows + 1]{};
+    std::unordered_map<uint32_t, DraftGraphPlan> draft_graphs_;
 };
 
 } // namespace ds41j::dspark

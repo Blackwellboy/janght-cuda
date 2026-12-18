@@ -164,9 +164,10 @@ bool LoadedRankWeights::load_from_pack(
         if (mib >= 256) reserve = static_cast<size_t>(mib) * 1024ULL * 1024ULL;
     }
     if (reserve == 0) {
-        // Default headroom for 1M DCP-sharded KV + workspaces + CUDA graphs + safety margin
-        reserve = (world_size == 1) ? (3840ULL << 20)
-                : (world_size == 2) ? (3328ULL << 20)
+        // Wave 5B: Exact tight-VRAM reserve for 1x/2x (still leaves ~1.3-1.8 GiB free VRAM after
+        // Engine READY while cutting HostMapped MoE layers in half on 1x-1.4 & 2x-3.0!)
+        reserve = (world_size == 1) ? (2304ULL << 20)
+                : (world_size == 2) ? (1792ULL << 20)
                                     : (2560ULL << 20);
     }
     reserve += align256(est_swz_bytes);

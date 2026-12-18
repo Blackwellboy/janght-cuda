@@ -301,8 +301,9 @@ private:
     __nv_bfloat16* d_attn_out_   = nullptr; // [max_M, heads_local * 512]
     __nv_bfloat16* d_o_mid_      = nullptr; // [max_M, o_groups_local * 1024]
     __nv_bfloat16* d_branch_     = nullptr; // [max_M, 5120]
-    __nv_bfloat16* d_engram_in_  = nullptr; // [max_M, 6144]
-    __nv_bfloat16* d_engram_kv_  = nullptr; // [max_M, 25600]
+    __nv_bfloat16* d_engram_in_  = nullptr; // aliased onto d_q_ (mutually exclusive!)
+    __nv_bfloat16* d_engram_kv_  = nullptr; // aliased onto d_attn_out_ on TP=1, dedicated on TP>=2
+    bool           engram_kv_aliased_ = false;
     __nv_bfloat16* d_taps_       = nullptr; // [128, 3, 5120] (captures trailing <=128 rows for DSpark!)
     float*         d_logits_     = nullptr; // [max_logits_rows, V_local]
     int            max_logits_rows_ = 64;

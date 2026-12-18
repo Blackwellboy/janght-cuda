@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace ds41j::comm::pcie_detail {
 namespace {
@@ -207,12 +208,23 @@ static P2pSmallArgs make_small_args(const PcieCommGroup& g, int rank) {
     return a;
 }
 
+static size_t oneshot_p2p_max_bytes() {
+    static size_t cached = []() -> size_t {
+        if (const char* env = std::getenv("DS41J_P2P_ONESHOT_KB")) {
+            int kb = std::atoi(env);
+            return (kb > 0) ? (static_cast<size_t>(kb) * 1024ULL) : 0ULL;
+        }
+        return 80ULL * 1024ULL; // Default: M <= 8 (80 KiB) 1-round simultaneous P2P push!
+    }();
+    return cached;
+}
+
 // ============================================================================
-// 1. Small GPU-Only Staged PCIe P2P AllReduce (BF16 & FP32, W=2 & W=4)
+// 1. Small GPU-Only Staged / 1-Shot PCIe P2P AllReduce (BF16 & FP32, W=2 & W=4)
 //    Fixed kMaxP2pCtas=32 CTAs -> all CTAs advance d_cta_seq in lockstep,
 //    100% CUDA-Graph replay safe, 0-ULP fixed r0+r1(+r2+r3) FP32 order!
 // ============================================================================
-template <int W, bool IsF32>
+template <int W, bool IsF32, bool OneShot = false>
 __global__ void __launch_bounds__(128, 4) k_p2p_small_allreduce(
     void* __restrict__ d_buf_v,
     size_t count,
@@ -240,28 +252,54 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allreduce(
 
     uint4* local_u4 = static_cast<uint4*>(d_buf_v);
 
-    // Staged 1-outbound + 1-inbound push per stage (eliminates root-complex contention!)
+    if constexpr (OneShot && W == 4) {
+        // Wave 5B: 1-round simultaneous P2P push for tiny payloads (1 PCIe RTT instead of 3!)
 #pragma unroll
-    for (int stage = 1; stage < W; ++stage) {
-        const int dst = (r + stage) & (W - 1);
-        const int src = (r - stage + W) & (W - 1);
-
-        uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
-        for (size_t i = lo + tid; i < hi; i += blockDim.x) {
-            st_global_wt_u4(dst_u4 + i, local_u4[i]);
-        }
-        if (b == 0 && tid == 0 && tail_bytes > 0) {
-            const uint8_t* s_tail = static_cast<const uint8_t*>(d_buf_v) + (total_u4 << 4);
-            uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
-            for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+        for (int stage = 1; stage < 4; ++stage) {
+            const int dst = (r + stage) & 3;
+            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
+            for (size_t i = lo + tid; i < hi; i += blockDim.x) {
+                st_global_wt_u4(dst_u4 + i, local_u4[i]);
+            }
+            if (b == 0 && tid == 0 && tail_bytes > 0) {
+                const uint8_t* s_tail = static_cast<const uint8_t*>(d_buf_v) + (total_u4 << 4);
+                uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
+                for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+            }
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid < 3) {
+            const int dst = (r + tid + 1) & 3;
             st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
+            const int src = (r - (tid + 1) + 4) & 3;
             const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
             while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
         }
         __syncthreads();
+    } else {
+        // Staged 1-outbound + 1-inbound push per stage (eliminates root-complex contention on >80 KiB!)
+#pragma unroll
+        for (int stage = 1; stage < W; ++stage) {
+            const int dst = (r + stage) & (W - 1);
+            const int src = (r - stage + W) & (W - 1);
+
+            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
+            for (size_t i = lo + tid; i < hi; i += blockDim.x) {
+                st_global_wt_u4(dst_u4 + i, local_u4[i]);
+            }
+            if (b == 0 && tid == 0 && tail_bytes > 0) {
+                const uint8_t* s_tail = static_cast<const uint8_t*>(d_buf_v) + (total_u4 << 4);
+                uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
+                for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
+                const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
+                while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
+            }
+            __syncthreads();
+        }
     }
 
     // Exact fixed rank-order reduction: r0 + r1 (+ r2 + r3) in FP32!
@@ -328,7 +366,7 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allreduce(
 //     - 0-ULP bit-exact with unfused k_mhc_post_combine_collapse_rsqrt (identical
 //       32-chunk x 20-uint4 warp reduction tree!) & 100% CUDA-Graph replay safe!
 // ============================================================================
-template <int W>
+template <int W, bool OneShot = false>
 __global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
     const __nv_bfloat16* __restrict__ d_branch,       // [M, 5120]
     const __nv_bfloat16* __restrict__ d_h4_in,        // [M, 4, 5120]
@@ -369,23 +407,25 @@ __global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
     const uint4* local_br = reinterpret_cast<const uint4*>(d_branch);
     const size_t cta_recv_base = static_cast<size_t>(b) * total_u4;
 
-    // 1. Staged 1-outbound + 1-inbound P2P push of CTA b's contiguous 20-u4 column slice!
+    if constexpr (OneShot && W == 4) {
+        // Wave 5B: 1-round simultaneous P2P push of CTA b's tiny 20-u4 column slice (1 PCIe RTT vs 3!)
 #pragma unroll
-    for (int stage = 1; stage < W; ++stage) {
-        const int dst = (r + stage) & (W - 1);
-        const int src = (r - stage + W) & (W - 1);
-        uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]) + cta_recv_base;
-        for (int idx = tid; idx < total_u4; idx += 128) {
-            const int m = idx / SLICE_U4;
-            const int j = idx - m * SLICE_U4;
-            st_global_wt_u4(dst_u4 + idx, __ldg(local_br + static_cast<size_t>(m) * D8 + b * SLICE_U4 + j));
+        for (int stage = 1; stage < 4; ++stage) {
+            const int dst = (r + stage) & 3;
+            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]) + cta_recv_base;
+            for (int idx = tid; idx < total_u4; idx += 128) {
+                const int m = idx / SLICE_U4;
+                const int j = idx - m * SLICE_U4;
+                st_global_wt_u4(dst_u4 + idx, __ldg(local_br + static_cast<size_t>(m) * D8 + b * SLICE_U4 + j));
+            }
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid < 3) {
+            const int dst = (r + tid + 1) & 3;
             st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
         }
-        // Hide local GDDR7 -> L2/L1 fetch of h4_in & norm_w behind the final PCIe wire transit!
-        if (stage == W - 1 && warp >= 1) {
+        // Hide local GDDR7 -> L2/L1 fetch of h4_in & norm_w behind the single PCIe wire transit!
+        if (warp >= 1) {
             const int pf_tid = tid - 32; // 0..95
             if (pf_tid < 20) {
                 const uint4* nw4 = reinterpret_cast<const uint4*>(d_norm_w) + b * SLICE_U4 + pf_tid;
@@ -398,11 +438,48 @@ __global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
                 asm volatile("prefetch.global.L1 [%0];" :: "l"(hp));
             }
         }
-        if (tid == 0) {
+        if (tid < 3) {
+            const int src = (r - (tid + 1) + 4) & 3;
             const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
             while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
         }
         __syncthreads();
+    } else {
+        // 1. Staged 1-outbound + 1-inbound P2P push of CTA b's contiguous 20-u4 column slice!
+#pragma unroll
+        for (int stage = 1; stage < W; ++stage) {
+            const int dst = (r + stage) & (W - 1);
+            const int src = (r - stage + W) & (W - 1);
+            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]) + cta_recv_base;
+            for (int idx = tid; idx < total_u4; idx += 128) {
+                const int m = idx / SLICE_U4;
+                const int j = idx - m * SLICE_U4;
+                st_global_wt_u4(dst_u4 + idx, __ldg(local_br + static_cast<size_t>(m) * D8 + b * SLICE_U4 + j));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
+            }
+            // Hide local GDDR7 -> L2/L1 fetch of h4_in & norm_w behind the final PCIe wire transit!
+            if (stage == W - 1 && warp >= 1) {
+                const int pf_tid = tid - 32; // 0..95
+                if (pf_tid < 20) {
+                    const uint4* nw4 = reinterpret_cast<const uint4*>(d_norm_w) + b * SLICE_U4 + pf_tid;
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(nw4));
+                }
+                for (int idx = pf_tid; idx < M * 4 * SLICE_U4; idx += 96) {
+                    const int ms = idx / SLICE_U4;
+                    const int j  = idx - ms * SLICE_U4;
+                    const uint4* hp = reinterpret_cast<const uint4*>(d_h4_in) + static_cast<size_t>(ms) * D8 + b * SLICE_U4 + j;
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(hp));
+                }
+            }
+            if (tid == 0) {
+                const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
+                while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
+            }
+            __syncthreads();
+        }
     }
 
     // 2. Register-fused rank-ordered FP32 AR + mHC Post-Combine + Next Collapse + partial (sq_h, sq_x)
@@ -575,7 +652,7 @@ __global__ void __launch_bounds__(128, 4) k_p2p_ar_mhc_fused(
 // 2. Small GPU-Only Staged PCIe P2P AllGather (bytes <= 256 KiB, CUDA-Graph safe!)
 //    Each rank provides `d_in [nbytes]` -> writes `d_out_all [W * nbytes]`.
 // ============================================================================
-template <int W>
+template <int W, bool OneShot = false>
 __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
     const void* __restrict__ d_in_v,
     void* __restrict__ d_out_v,
@@ -614,40 +691,81 @@ __global__ void __launch_bounds__(128, 4) k_p2p_small_allgather(
         }
     }
 
-    // Staged 1-to-1 P2P push of own slice to all peers
+    if constexpr (OneShot && W == 4) {
+        // Wave 5B: 1-round simultaneous P2P push for tiny allgather (Markov 16B, Sampler, Indexer!)
 #pragma unroll
-    for (int stage = 1; stage < W; ++stage) {
-        const int dst = (r + stage) & (W - 1);
-        const int src = (r - stage + W) & (W - 1);
-
-        uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
-        for (size_t i = lo + tid; i < hi; i += blockDim.x) {
-            st_global_wt_u4(dst_u4 + i, in_u4[i]);
-        }
-        if (b == 0 && tid == 0 && tail_bytes > 0) {
-            const uint8_t* s_tail = static_cast<const uint8_t*>(d_in_v) + (total_u4 << 4);
-            uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
-            for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+        for (int stage = 1; stage < 4; ++stage) {
+            const int dst = (r + stage) & 3;
+            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
+            for (size_t i = lo + tid; i < hi; i += blockDim.x) {
+                st_global_wt_u4(dst_u4 + i, in_u4[i]);
+            }
+            if (b == 0 && tid == 0 && tail_bytes > 0) {
+                const uint8_t* s_tail = static_cast<const uint8_t*>(d_in_v) + (total_u4 << 4);
+                uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
+                for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+            }
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid < 3) {
+            const int dst = (r + tid + 1) & 3;
             st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
+            const int src = (r - (tid + 1) + 4) & 3;
             const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
             while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
         }
         __syncthreads();
+#pragma unroll
+        for (int stage = 1; stage < 4; ++stage) {
+            const int src = (r - stage + 4) & 3;
+            if ((nbytes & 15ULL) == 0) {
+                const uint4* src_u4 = static_cast<const uint4*>(a.my_recv_src[slot][src]);
+                uint4* dst_out = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(src) * nbytes);
+                for (size_t i = lo + tid; i < hi; i += blockDim.x) dst_out[i] = ld_global_cv_u4(src_u4 + i);
+            } else {
+                const uint8_t* src_b = static_cast<const uint8_t*>(a.my_recv_src[slot][src]);
+                uint8_t* dst_out = out_b + static_cast<size_t>(src) * nbytes;
+                const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
+                const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
+                for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_out[i] = src_b[i];
+            }
+        }
+    } else {
+        // Staged 1-to-1 P2P push of own slice to all peers
+#pragma unroll
+        for (int stage = 1; stage < W; ++stage) {
+            const int dst = (r + stage) & (W - 1);
+            const int src = (r - stage + W) & (W - 1);
 
-        // Copy received slice from src into d_out_all[src * nbytes]
-        if ((nbytes & 15ULL) == 0) {
-            const uint4* src_u4 = static_cast<const uint4*>(a.my_recv_src[slot][src]);
-            uint4* dst_out = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(src) * nbytes);
-            for (size_t i = lo + tid; i < hi; i += blockDim.x) dst_out[i] = ld_global_cv_u4(src_u4 + i);
-        } else {
-            const uint8_t* src_b = static_cast<const uint8_t*>(a.my_recv_src[slot][src]);
-            uint8_t* dst_out = out_b + static_cast<size_t>(src) * nbytes;
-            const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
-            const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
-            for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_out[i] = src_b[i];
+            uint4* dst_u4 = static_cast<uint4*>(a.peer_recv_dst[slot][dst]);
+            for (size_t i = lo + tid; i < hi; i += blockDim.x) {
+                st_global_wt_u4(dst_u4 + i, in_u4[i]);
+            }
+            if (b == 0 && tid == 0 && tail_bytes > 0) {
+                const uint8_t* s_tail = static_cast<const uint8_t*>(d_in_v) + (total_u4 << 4);
+                uint8_t* d_tail = static_cast<uint8_t*>(a.peer_recv_dst[slot][dst]) + (total_u4 << 4);
+                for (size_t k = 0; k < tail_bytes; ++k) d_tail[k] = s_tail[k];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(a.peer_flags[dst] + small_flag_off(slot, r, b), seq);
+                const uint32_t* wait_p = a.my_flags + small_flag_off(slot, src, b);
+                while (static_cast<int32_t>(ld_acquire_sys_u32(wait_p) - seq) < 0) {}
+            }
+            __syncthreads();
+
+            // Copy received slice from src into d_out_all[src * nbytes]
+            if ((nbytes & 15ULL) == 0) {
+                const uint4* src_u4 = static_cast<const uint4*>(a.my_recv_src[slot][src]);
+                uint4* dst_out = reinterpret_cast<uint4*>(out_b + static_cast<size_t>(src) * nbytes);
+                for (size_t i = lo + tid; i < hi; i += blockDim.x) dst_out[i] = ld_global_cv_u4(src_u4 + i);
+            } else {
+                const uint8_t* src_b = static_cast<const uint8_t*>(a.my_recv_src[slot][src]);
+                uint8_t* dst_out = out_b + static_cast<size_t>(src) * nbytes;
+                const size_t blo = (nbytes * static_cast<size_t>(b)) / kMaxP2pCtas;
+                const size_t bhi = (nbytes * static_cast<size_t>(b + 1)) / kMaxP2pCtas;
+                for (size_t i = blo + tid; i < bhi; i += blockDim.x) dst_out[i] = src_b[i];
+            }
         }
     }
 
@@ -931,9 +1049,11 @@ void allreduce_bf16_inplace(PcieCommGroup& g, int rank, __nv_bfloat16* d_buf, si
     if (nbytes <= kP2pSmallMaxBytes) {
         P2pSmallArgs a = make_small_args(g, rank);
         if (g.world_size == 2) {
-            k_p2p_small_allreduce<2, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
+            k_p2p_small_allreduce<2, false, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
+        } else if (nbytes <= oneshot_p2p_max_bytes()) {
+            k_p2p_small_allreduce<4, false, true><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
         } else {
-            k_p2p_small_allreduce<4, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
+            k_p2p_small_allreduce<4, false, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
         }
     } else {
         bulk_allreduce_staged_dma<__nv_bfloat16, false>(g, rank, d_buf, count, stream);
@@ -946,9 +1066,11 @@ void allreduce_f32_inplace(PcieCommGroup& g, int rank, float* d_buf, size_t coun
     if (nbytes <= kP2pSmallMaxBytes) {
         P2pSmallArgs a = make_small_args(g, rank);
         if (g.world_size == 2) {
-            k_p2p_small_allreduce<2, true><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
+            k_p2p_small_allreduce<2, true, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
+        } else if (nbytes <= oneshot_p2p_max_bytes()) {
+            k_p2p_small_allreduce<4, true, true><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
         } else {
-            k_p2p_small_allreduce<4, true><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
+            k_p2p_small_allreduce<4, true, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_buf, count, a);
         }
     } else {
         bulk_allreduce_staged_dma<float, true>(g, rank, d_buf, count, stream);
@@ -982,9 +1104,11 @@ void allgather_bytes_gpu(PcieCommGroup& g, int rank, const void* d_in, void* d_o
     if (!force_dma && nbytes_per_rank <= kP2pSmallMaxBytes) {
         P2pSmallArgs a = make_small_args(g, rank);
         if (g.world_size == 2) {
-            k_p2p_small_allgather<2><<<kMaxP2pCtas, 128, 0, stream>>>(d_in, d_out_all, nbytes_per_rank, a);
+            k_p2p_small_allgather<2, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_in, d_out_all, nbytes_per_rank, a);
+        } else if (nbytes_per_rank <= oneshot_p2p_max_bytes()) {
+            k_p2p_small_allgather<4, true><<<kMaxP2pCtas, 128, 0, stream>>>(d_in, d_out_all, nbytes_per_rank, a);
         } else {
-            k_p2p_small_allgather<4><<<kMaxP2pCtas, 128, 0, stream>>>(d_in, d_out_all, nbytes_per_rank, a);
+            k_p2p_small_allgather<4, false><<<kMaxP2pCtas, 128, 0, stream>>>(d_in, d_out_all, nbytes_per_rank, a);
         }
         return;
     }
@@ -1223,12 +1347,17 @@ void allreduce_bf16_mhc_post_collapse(
 ) {
     if (g.world_size <= 1 || M <= 0 || M > 16) return;
     P2pSmallArgs a = make_small_args(g, rank);
+    const size_t nbytes = static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16);
     if (g.world_size == 2) {
-        k_p2p_ar_mhc_fused<2><<<kMaxP2pCtas, 128, 0, stream>>>(
+        k_p2p_ar_mhc_fused<2, false><<<kMaxP2pCtas, 128, 0, stream>>>(
+            d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
+            d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
+    } else if (nbytes <= oneshot_p2p_max_bytes()) {
+        k_p2p_ar_mhc_fused<4, true><<<kMaxP2pCtas, 128, 0, stream>>>(
             d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
             d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
     } else {
-        k_p2p_ar_mhc_fused<4><<<kMaxP2pCtas, 128, 0, stream>>>(
+        k_p2p_ar_mhc_fused<4, false><<<kMaxP2pCtas, 128, 0, stream>>>(
             d_branch, d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
             d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin, M, a);
     }
