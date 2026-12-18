@@ -4066,8 +4066,12 @@ bool KvPool::init(int max_slots, int kv_pool_tokens, int max_model_len,
 
     slots_.assign(max_slots_, SlotKvState{});
     page_refcnt_.assign(total_pages_, 0u);
-    free_pages_.resize(total_pages_);
-    for (int i = 0; i < total_pages_; ++i) free_pages_[i] = total_pages_ - 1 - i;
+    for (int r = 0; r < comm::kMaxWorld; ++r) free_pages_by_owner_[r].clear();
+    for (int r = 0; r < kv_world_size; ++r) free_pages_by_owner_[r].reserve(local_pages_);
+    for (int i = total_pages_ - 1; i >= 0; --i) {
+        free_pages_by_owner_[i & (kv_world_size - 1)].push_back(i);
+    }
+    total_free_pages_ = total_pages_;
 
     std::printf("[KvPool] rank=%d/%d: %.1f MiB local (%.1f MiB paged FP4/GPU -> %.1f MiB cluster for %d tok, %d/%d pages, %.0f B/tok cluster)\n",
                 kv_rank, kv_world_size,
@@ -4105,28 +4109,49 @@ void KvPool::destroy() {
     paged_kv_bytes_local_ = 0;
     max_local_page_used_ = 0;
     snap_owner_slot_ = -1;
-    slots_.clear(); free_pages_.clear(); page_refcnt_.clear();
+    slots_.clear();
+    for (int r = 0; r < comm::kMaxWorld; ++r) free_pages_by_owner_[r].clear();
+    total_free_pages_ = 0;
+    page_refcnt_.clear();
 }
 
-int KvPool::alloc_page() {
-    if (free_pages_.empty()) return -1;
-    int pid = free_pages_.back();
-    free_pages_.pop_back();
+int KvPool::alloc_page_with_owner(int owner) {
+    if (owner < 0 || owner >= peer_ptrs_.kv_world_size) return -1;
+    auto& fl = free_pages_by_owner_[owner];
+    if (fl.empty()) return -1;
+    int pid = fl.back();
+    fl.pop_back();
+    --total_free_pages_;
     page_refcnt_[pid] = 1u;
     int lp = (pid >> peer_ptrs_.kv_shift) + 1;
     if (lp > max_local_page_used_) max_local_page_used_ = lp;
     return pid;
 }
 
+int KvPool::alloc_page() {
+    if (total_free_pages_ <= 0) return -1;
+    // Rank-invariant load-balanced owner choice: pick owner with largest free list (lowest rank on tie)
+    int best_r = -1;
+    size_t best_sz = 0;
+    for (int r = 0; r < peer_ptrs_.kv_world_size; ++r) {
+        if (free_pages_by_owner_[r].size() > best_sz) {
+            best_sz = free_pages_by_owner_[r].size();
+            best_r = r;
+        }
+    }
+    return (best_r >= 0) ? alloc_page_with_owner(best_r) : -1;
+}
+
 void KvPool::release_page(int pid) {
     if (pid < 0 || pid >= total_pages_) return;
     if (page_refcnt_[pid] > 0 && --page_refcnt_[pid] == 0u) {
-        free_pages_.push_back(pid);
+        free_pages_by_owner_[pid & (peer_ptrs_.kv_world_size - 1)].push_back(pid);
+        ++total_free_pages_;
     }
 }
 
 int KvPool::used_tokens_approx() const noexcept {
-    int used_pages = total_pages_ - static_cast<int>(free_pages_.size());
+    int used_pages = total_pages_ - total_free_pages_;
     return static_cast<int>((static_cast<uint64_t>(used_pages) * kPageEntries * 2ULL) / 5ULL);
 }
 
@@ -4159,7 +4184,7 @@ bool KvPool::ensure_capacity(int s, int target_seq_len, cudaStream_t stream, com
             need_new_pages += static_cast<size_t>(need_pages - static_cast<int>(st.pages[src].size()));
         }
     }
-    if (need_new_pages > free_pages_.size()) return false;
+    if (need_new_pages > static_cast<size_t>(total_free_pages_)) return false;
 
     bool changed = false;
     bool did_cow = false;
@@ -4342,6 +4367,183 @@ bool KvPool::fork_from_checkpoint(int src_slot, int dst_slot, const KvCheckpoint
     CUDA_CHECK(cudaMemcpyAsync(d_carry_pos_ + static_cast<size_t>(dst_slot) * 3,
                                ckpt.carry_pos, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     sync_page_table(dst_slot, stream);
+    return true;
+}
+
+void KvPool::detach_pages(int src_slot, std::vector<int32_t> out_pages[4], int out_comp_len[4], int& out_seq_len) {
+    auto& st = slots_[src_slot];
+    out_seq_len = st.seq_len;
+    for (int src = 0; src < 4; ++src) {
+        out_pages[src] = std::move(st.pages[src]);
+        st.pages[src].clear();
+        out_comp_len[src] = st.comp_len[src];
+        st.comp_len[src] = 0;
+    }
+    st.seq_len = 0;
+    st.snap_seq_len = -1;
+    for (int i = 0; i < 3; ++i) { st.carry_valid[i] = 0; st.carry_pos[i] = -1; }
+}
+
+void KvPool::release_detached_pages(std::vector<int32_t> pages[4]) {
+    for (int src = 0; src < 4; ++src) {
+        for (int pid : pages[src]) release_page(pid);
+        pages[src].clear();
+    }
+}
+
+bool KvPool::fork_from_detached(int dst_slot, const std::vector<int32_t> pages[4],
+                                const KvCheckpoint& ckpt, cudaStream_t stream) {
+    free_slot(dst_slot, stream);
+    auto& dst = slots_[dst_slot];
+    dst.seq_len = ckpt.seq_len;
+    for (int k = 0; k < 4; ++k) {
+        int clen = ckpt.comp_len[k];
+        dst.comp_len[k] = clen;
+        int np = (clen + kPageEntries - 1) / kPageEntries;
+        if (np > static_cast<int>(pages[k].size())) {
+            free_slot(dst_slot, stream);
+            return false;
+        }
+        dst.pages[k].reserve(np);
+        for (int p = 0; p < np; ++p) {
+            int pid = pages[k][p];
+            page_refcnt_[pid]++;
+            dst.pages[k].push_back(pid);
+        }
+    }
+    const size_t ring_elems = static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim;
+    const size_t c_elems = 3ULL * kHeadDim;
+    CUDA_CHECK(cudaMemcpyAsync(d_win_ring_ + static_cast<size_t>(dst_slot) * ring_elems,
+                               ckpt.win_ring_host.data(), ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    for (int i = 0; i < 3; ++i) {
+        dst.carry_valid[i] = ckpt.carry_valid[i];
+        dst.carry_pos[i]   = ckpt.carry_pos[i];
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_ckv_ + static_cast<size_t>(dst_slot) * c_elems,
+                               ckpt.carry_ckv_host.data(), c_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_cscore_ + static_cast<size_t>(dst_slot) * c_elems,
+                               ckpt.carry_cscore_host.data(), c_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_pos_ + static_cast<size_t>(dst_slot) * 3,
+                               ckpt.carry_pos, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    sync_page_table(dst_slot, stream);
+    return true;
+}
+
+void KvPool::spill_detached_to_host(const std::vector<int32_t> pages[4], HostSpilledPages& out, cudaStream_t stream) {
+    out.clear();
+    const int ws_mask = peer_ptrs_.kv_world_size - 1;
+    const int my_rank = peer_ptrs_.kv_rank;
+    const int shift   = peer_ptrs_.kv_shift;
+    for (int src = 0; src < 4; ++src) {
+        out.page_owners[src].resize(pages[src].size());
+        for (size_t p = 0; p < pages[src].size(); ++p) {
+            int owner = pages[src][p] & ws_mask;
+            out.page_owners[src][p] = static_cast<uint8_t>(owner);
+            out.owner_counts[owner]++;
+            out.total_pages++;
+        }
+    }
+    const size_t cent_b = static_cast<size_t>(kIndexHeadDim) * sizeof(__half);
+    out.local_blob.resize(static_cast<size_t>(out.owner_counts[my_rank]) * kPageSpillBytes);
+    size_t local_idx = 0;
+    for (int src = 0; src < 4; ++src) {
+        for (size_t p = 0; p < pages[src].size(); ++p) {
+            int pid = pages[src][p];
+            if ((pid & ws_mask) != my_rank) continue;
+            const size_t lpid = static_cast<size_t>(pid >> shift);
+            uint8_t* dst = out.local_blob.data() + local_idx * kPageSpillBytes;
+            CUDA_CHECK(cudaMemcpyAsync(dst, d_comp_kv_ + lpid * kPageKvBytes, kPageKvBytes, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst + kPageKvBytes, d_idx_k_ + lpid * kPageIkBytes, kPageIkBytes, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst + kPageKvBytes + kPageIkBytes,
+                                       d_page_cent_ + lpid * kIndexHeadDim, cent_b, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(dst + kPageKvBytes + kPageIkBytes + cent_b,
+                                       d_page_rad_ + lpid, sizeof(float), cudaMemcpyDeviceToHost, stream));
+            ++local_idx;
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+bool KvPool::can_restore_from_host(const HostSpilledPages& spill, const KvCheckpoint& ckpt) const {
+    int need[comm::kMaxWorld] = {0, 0, 0, 0};
+    for (int src = 0; src < 4; ++src) {
+        int np = (ckpt.comp_len[src] + kPageEntries - 1) / kPageEntries;
+        if (np > static_cast<int>(spill.page_owners[src].size())) return false;
+        for (int p = 0; p < np; ++p) {
+            int owner = static_cast<int>(spill.page_owners[src][p]);
+            if (owner < 0 || owner >= peer_ptrs_.kv_world_size) return false;
+            need[owner]++;
+        }
+    }
+    for (int r = 0; r < peer_ptrs_.kv_world_size; ++r) {
+        if (static_cast<int>(free_pages_by_owner_[r].size()) < need[r]) return false;
+    }
+    return true;
+}
+
+bool KvPool::restore_from_host(int dst_slot, const HostSpilledPages& spill, const KvCheckpoint& ckpt,
+                               cudaStream_t stream, comm::DirectComm* comm) {
+    free_slot(dst_slot, stream);
+    if (!can_restore_from_host(spill, ckpt)) return false;
+
+    auto& dst = slots_[dst_slot];
+    dst.seq_len = ckpt.seq_len;
+    const int my_rank = peer_ptrs_.kv_rank;
+    const int shift   = peer_ptrs_.kv_shift;
+    const size_t cent_b = static_cast<size_t>(kIndexHeadDim) * sizeof(__half);
+    size_t local_idx = 0;
+
+    for (int src = 0; src < 4; ++src) {
+        int clen = ckpt.comp_len[src];
+        dst.comp_len[src] = clen;
+        int np = (clen + kPageEntries - 1) / kPageEntries;
+        int total_src = static_cast<int>(spill.page_owners[src].size());
+        dst.pages[src].reserve(np);
+        for (int p = 0; p < np; ++p) {
+            int owner = static_cast<int>(spill.page_owners[src][p]);
+            int pid = alloc_page_with_owner(owner);
+            if (pid < 0) {
+                free_slot(dst_slot, stream);
+                return false;
+            }
+            dst.pages[src].push_back(pid);
+            if (owner == my_rank) {
+                const size_t lpid = static_cast<size_t>(pid >> shift);
+                const uint8_t* sp = spill.local_blob.data() + local_idx * kPageSpillBytes;
+                CUDA_CHECK(cudaMemcpyAsync(d_comp_kv_ + lpid * kPageKvBytes, sp, kPageKvBytes, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_idx_k_ + lpid * kPageIkBytes, sp + kPageKvBytes, kPageIkBytes, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_page_cent_ + lpid * kIndexHeadDim,
+                                           sp + kPageKvBytes + kPageIkBytes, cent_b, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_page_rad_ + lpid,
+                                           sp + kPageKvBytes + kPageIkBytes + cent_b, sizeof(float), cudaMemcpyHostToDevice, stream));
+                ++local_idx;
+            }
+        }
+        // Advance local_idx past trailing spilled pages beyond this partial checkpoint!
+        for (int p = np; p < total_src; ++p) {
+            if (static_cast<int>(spill.page_owners[src][p]) == my_rank) ++local_idx;
+        }
+    }
+    const size_t ring_elems = static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim;
+    const size_t c_elems = 3ULL * kHeadDim;
+    CUDA_CHECK(cudaMemcpyAsync(d_win_ring_ + static_cast<size_t>(dst_slot) * ring_elems,
+                               ckpt.win_ring_host.data(), ring_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+    for (int i = 0; i < 3; ++i) {
+        dst.carry_valid[i] = ckpt.carry_valid[i];
+        dst.carry_pos[i]   = ckpt.carry_pos[i];
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_ckv_ + static_cast<size_t>(dst_slot) * c_elems,
+                               ckpt.carry_ckv_host.data(), c_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_cscore_ + static_cast<size_t>(dst_slot) * c_elems,
+                               ckpt.carry_cscore_host.data(), c_elems * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_carry_pos_ + static_cast<size_t>(dst_slot) * 3,
+                               ckpt.carry_pos, 3 * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    sync_page_table(dst_slot, stream);
+    // Sync before returning so spill.local_blob can safely be evicted/modified later, and barrier for P2P visibility!
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (peer_ptrs_.kv_world_size > 1 && comm != nullptr) {
+        comm->gpu_barrier(stream);
+    }
     return true;
 }
 

@@ -90,6 +90,9 @@ private:
         uint64_t last_used_tick = 0;
         ds41_req_params_t params{};
         bool ignore_eos = false;
+        bool bypass_cache = false;
+        int  cache_breakpoint = 0;          // optional explicit prompt checkpoint offset (Anthropic cache_control!)
+        int  last_ckpt_gen = 0;             // generated count at last periodic decode checkpoint
 
         // Full token history (prompt + emitted tokens) for Engram prev3, SAM, and Prefix Cache matching!
         std::vector<int32_t> tokens;
@@ -113,6 +116,24 @@ private:
                 if (sp.d_embeds) { cudaFree(sp.d_embeds); sp.d_embeds = nullptr; }
             }
         }
+    };
+
+    // Wave 5D: Decoupled ParkedPrefixPool entry (holds GPU FP4 KV pages OR Host RAM L2 spilled pages
+    // independently of `max_slots` GPU SWA rings -> 128 cached conversations with zero GPU slot waste!)
+    static constexpr size_t kMaxParkedPoolEntries = 128;
+    struct ParkedPrefixEntry {
+        uint64_t entry_id = 0;
+        uint64_t cache_salt_hash = 0;
+        uint64_t last_used_tick = 0;
+        int      seq_len = 0;
+        int      comp_len[4] = {0, 0, 0, 0};
+        std::vector<int32_t> tokens;
+        std::vector<VlSpanMeta> vl_spans;
+        std::vector<attn::KvCheckpoint> checkpoints;
+        std::vector<int32_t> pages[4];          // GPU-resident global page IDs (when !in_host_ram)
+        bool   in_host_ram = false;
+        size_t cluster_ram_bytes = 0;
+        attn::HostSpilledPages host_spill;      // Rank-local Host RAM L2 blob (when in_host_ram)
     };
 
     // Control plane opcodes broadcast from Rank 0 -> Rank 1 on TP=2
@@ -216,8 +237,12 @@ private:
         int32_t* h_out_tokens
     );
 
-    // Slot management & 0-ULP Prefix Cache
-    int allocate_slot();
+    // Slot management & 0-ULP Branching Prefix Cache + Decoupled ParkedPrefixPool + Host RAM L2
+    int allocate_slot(int protect_slot = -1);
+    bool demote_parked_slot_to_pool(int slot_idx);
+    bool evict_one_gpu_prefix_entry(int protect_slot = -1, uint64_t protect_entry_id = 0);
+    bool evict_one_host_prefix_entry(uint64_t protect_entry_id = 0);
+    void free_pool_entry(size_t idx);
     bool ensure_kv_capacity(int slot_idx, int target_seq_len);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
@@ -268,6 +293,10 @@ private:
     dspark::DsparkDrafter dspark_;
 
     std::vector<Slot> slots_;
+    std::vector<ParkedPrefixEntry> parked_pool_;
+    uint64_t pool_id_counter_ = 0;
+    size_t ram_prefix_budget_bytes_ = 0;
+    size_t ram_prefix_used_bytes_   = 0;
     mutable std::mutex api_mu_;
 
     // Metrics

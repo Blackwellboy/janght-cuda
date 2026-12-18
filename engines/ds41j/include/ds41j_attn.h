@@ -81,6 +81,26 @@ struct KvCheckpoint {
     std::vector<float>    carry_cscore_host;// 3 * 512 F32 = 6 KiB
 };
 
+inline constexpr size_t kPageSpillBytes =
+    static_cast<size_t>(kPageKvBytes) + static_cast<size_t>(kPageIkBytes) +
+    static_cast<size_t>(kIndexHeadDim) * sizeof(__half) + sizeof(float); // 23,044 B / page (~903 B/tok cluster!)
+
+// Zero-duplication Host RAM L2 spilled KV pages: each rank stores ONLY its locally owned pages!
+struct HostSpilledPages {
+    int total_pages = 0;
+    int owner_counts[comm::kMaxWorld] = {0, 0, 0, 0};
+    std::vector<uint8_t> page_owners[4];    // [src][p] -> original owner rank (identical across ranks!)
+    std::vector<uint8_t> local_blob;        // tightly packed kPageSpillBytes for this rank's pages only
+    size_t cluster_bytes() const noexcept { return static_cast<size_t>(total_pages) * kPageSpillBytes; }
+    void clear() {
+        total_pages = 0;
+        for (int r = 0; r < comm::kMaxWorld; ++r) owner_counts[r] = 0;
+        for (int s = 0; s < 4; ++s) page_owners[s].clear();
+        local_blob.clear();
+        local_blob.shrink_to_fit();
+    }
+};
+
 class KvPool {
 public:
     KvPool() = default;
@@ -105,7 +125,10 @@ public:
     int local_pages() const noexcept { return local_pages_; }
     int kv_world_size() const noexcept { return peer_ptrs_.kv_world_size; }
     int kv_rank() const noexcept { return peer_ptrs_.kv_rank; }
-    int free_page_count() const noexcept { return static_cast<int>(free_pages_.size()); }
+    int free_page_count() const noexcept { return total_free_pages_; }
+    int free_page_count_for_owner(int owner) const noexcept {
+        return (owner >= 0 && owner < comm::kMaxWorld) ? static_cast<int>(free_pages_by_owner_[owner].size()) : 0;
+    }
     int used_tokens_approx() const noexcept;
     size_t allocated_bytes() const noexcept { return allocated_bytes_; }
     size_t paged_kv_bytes_local() const noexcept { return paged_kv_bytes_local_; }
@@ -123,6 +146,15 @@ public:
     // Capture/restore exact SWA ring + odd-token carry checkpoint for 0-ULP partial/odd prefix reuse!
     void capture_checkpoint(int slot, KvCheckpoint& out, cudaStream_t stream);
     bool fork_from_checkpoint(int src_slot, int dst_slot, const KvCheckpoint& ckpt, cudaStream_t stream);
+
+    // Wave 5D: Decoupled ParkedPrefixPool ownership transfer & COW fork + Host RAM L2 spill/restore
+    void detach_pages(int src_slot, std::vector<int32_t> out_pages[4], int out_comp_len[4], int& out_seq_len);
+    void release_detached_pages(std::vector<int32_t> pages[4]);
+    bool fork_from_detached(int dst_slot, const std::vector<int32_t> pages[4], const KvCheckpoint& ckpt, cudaStream_t stream);
+    void spill_detached_to_host(const std::vector<int32_t> pages[4], HostSpilledPages& out, cudaStream_t stream);
+    bool can_restore_from_host(const HostSpilledPages& spill, const KvCheckpoint& ckpt) const;
+    bool restore_from_host(int dst_slot, const HostSpilledPages& spill, const KvCheckpoint& ckpt,
+                           cudaStream_t stream, comm::DirectComm* comm = nullptr);
 
     // Speculative checkpoint & O(1) 0-ULP rollback (supports single-slot and multi-slot row-range snapshots!)
     void snapshot_slot(int slot, cudaStream_t stream);
@@ -159,11 +191,13 @@ public:
 
 private:
     int alloc_page();
+    int alloc_page_with_owner(int owner);
     void release_page(int pid);
 
     int max_slots_ = 0;
     int total_pages_ = 0;
     int local_pages_ = 0;
+    int total_free_pages_ = 0;
     int max_local_page_used_ = 0;
     int max_pages_per_src_ = 0;
     int snap_owner_slot_ = -1;
@@ -189,7 +223,7 @@ private:
     float*         d_ver_cscore_    = nullptr;
 
     std::vector<SlotKvState> slots_;
-    std::vector<int32_t> free_pages_;
+    std::vector<int32_t> free_pages_by_owner_[comm::kMaxWorld];
     std::vector<uint32_t> page_refcnt_;
 };
 

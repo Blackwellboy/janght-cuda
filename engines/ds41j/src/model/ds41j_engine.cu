@@ -520,16 +520,27 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     }
 
     slots_.resize(cfg_.max_slots);
+    parked_pool_.clear();
+    pool_id_counter_ = 0;
+    ram_prefix_used_bytes_ = 0;
+    ram_prefix_budget_bytes_ = 0;
+    if (const char* r_env = std::getenv("DS41J_RAM_PREFIX_GIB")) {
+        double gib = std::atof(r_env);
+        if (gib > 0.0) {
+            ram_prefix_budget_bytes_ = static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (comm_.is_distributed()) comm_.tcp_barrier();
 
     initialized_ = true;
     const bool graphs_en = !disable_graphs_ && (!comm_.is_distributed() || comm_.is_pcie_p2p());
-    std::printf("[ds41j] Engine READY! rank=%d/%d dev=%d i_rank=%d chunk=%d max_ver=%d | max_ctx=%u | kv_local=%.1f MiB (paged=%.1f MiB/GPU, %.1f MiB cluster) | dspark=%d | vision=%d | spec=%s | graphs=%s\n",
+    std::printf("[ds41j] Engine READY! rank=%d/%d dev=%d i_rank=%d chunk=%d max_ver=%d | max_ctx=%u | kv_local=%.1f MiB (paged=%.1f MiB/GPU, %.1f MiB cluster, ram_l2=%.1f GiB) | dspark=%d | vision=%d | spec=%s | graphs=%s\n",
                 weights_.rank, weights_.world_size, device_id_, i_rank_, max_prefill_chunk_, aws_.split_kv_cap, cfg_.max_model_len,
                 kv_pool_.allocated_bytes() / (1024.0 * 1024.0),
                 kv_pool_.paged_kv_bytes_local() / (1024.0 * 1024.0),
                 kv_pool_.paged_kv_bytes_cluster() / (1024.0 * 1024.0),
+                ram_prefix_budget_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 (int)dspark_.available(), (int)weights_.vision.valid,
                 disable_spec_ ? "OFF" : "ADAPTIVE",
                 graphs_en ? "11-SEG-CUDA-GRAPH" : "OFF");
@@ -562,6 +573,12 @@ void Engine::destroy() {
             graph_plans_[t][m].captured = false;
         }
     }
+    for (auto& e : parked_pool_) {
+        if (!e.in_host_ram) kv_pool_.release_detached_pages(e.pages);
+        e.host_spill.clear();
+    }
+    parked_pool_.clear();
+    ram_prefix_used_bytes_ = 0;
     for (auto& sl : slots_) sl.free_vl_gpu();
     slots_.clear();
 
@@ -2300,53 +2317,183 @@ void Engine::sample_rows(
 }
 
 // ============================================================================
-// Slot Allocation & 0-ULP Multi-Turn Prefix Caching
+// Wave 5D: Production Branching Prefix Cache, Decoupled ParkedPrefixPool (128),
+//          In-Flight Decode COW Sharing & Zero-Duplication Host RAM L2 Spill
 // ============================================================================
-int Engine::allocate_slot() {
+void Engine::free_pool_entry(size_t idx) {
+    if (idx >= parked_pool_.size()) return;
+    auto& e = parked_pool_[idx];
+    if (!e.in_host_ram) {
+        kv_pool_.release_detached_pages(e.pages);
+    } else {
+        if (ram_prefix_used_bytes_ >= e.cluster_ram_bytes) ram_prefix_used_bytes_ -= e.cluster_ram_bytes;
+        else ram_prefix_used_bytes_ = 0;
+        e.host_spill.clear();
+    }
+    if (idx + 1 < parked_pool_.size()) {
+        parked_pool_[idx] = std::move(parked_pool_.back());
+    }
+    parked_pool_.pop_back();
+}
+
+bool Engine::evict_one_host_prefix_entry(uint64_t protect_entry_id) {
+    size_t best = parked_pool_.size();
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < parked_pool_.size(); ++i) {
+        if (parked_pool_[i].in_host_ram && parked_pool_[i].entry_id != protect_entry_id &&
+            parked_pool_[i].last_used_tick < oldest) {
+            oldest = parked_pool_[i].last_used_tick;
+            best = i;
+        }
+    }
+    if (best >= parked_pool_.size()) return false;
+    free_pool_entry(best);
+    return true;
+}
+
+bool Engine::demote_parked_slot_to_pool(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= static_cast<int>(slots_.size())) return false;
+    auto& sl = slots_[slot_idx];
+    if (sl.state != SlotState::Parked) return false;
+    if (!cfg_.reuse_exact || kv_pool_.slot(slot_idx).seq_len <= 0) {
+        kv_pool_.free_slot(slot_idx, stream_);
+        dspark_.reset_slot(slot_idx);
+        sl.free_vl_gpu();
+        sl.vl_spans.clear();
+        sl.checkpoints.clear();
+        sl.tokens.clear();
+        sl.state = SlotState::Free;
+        sl.request_id = 0;
+        return false;
+    }
+    // Ensure a checkpoint at exact `seq_len` exists before detaching GPU SWA ring!
+    maybe_capture_checkpoint(slot_idx, /*force=*/false);
+    while (parked_pool_.size() >= kMaxParkedPoolEntries) {
+        size_t best = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < parked_pool_.size(); ++i) {
+            if (parked_pool_[i].last_used_tick < oldest) {
+                oldest = parked_pool_[i].last_used_tick;
+                best = i;
+            }
+        }
+        free_pool_entry(best);
+    }
+
+    ParkedPrefixEntry entry{};
+    entry.entry_id        = ++pool_id_counter_;
+    entry.cache_salt_hash = sl.cache_salt_hash;
+    entry.last_used_tick  = sl.last_used_tick;
+    entry.tokens          = std::move(sl.tokens);
+    entry.vl_spans        = std::move(sl.vl_spans);
+    for (auto& sp : entry.vl_spans) sp.d_embeds = nullptr;
+    entry.checkpoints     = std::move(sl.checkpoints);
+    kv_pool_.detach_pages(slot_idx, entry.pages, entry.comp_len, entry.seq_len);
+    dspark_.reset_slot(slot_idx);
+
+    sl.tokens.clear();
+    sl.vl_spans.clear();
+    sl.checkpoints.clear();
+    sl.state = SlotState::Free;
+    sl.request_id = 0;
+
+    parked_pool_.push_back(std::move(entry));
+    return true;
+}
+
+bool Engine::evict_one_gpu_prefix_entry(int protect_slot, uint64_t protect_entry_id) {
+    auto try_spill_or_free_pool = [&](size_t idx) -> bool {
+        auto& e = parked_pool_[idx];
+        size_t total_pages = 0;
+        for (int s = 0; s < 4; ++s) total_pages += e.pages[s].size();
+        const size_t need_ram = total_pages * attn::kPageSpillBytes;
+        if (ram_prefix_budget_bytes_ > 0 && need_ram > 0 && need_ram <= ram_prefix_budget_bytes_) {
+            const uint64_t eid = e.entry_id;
+            while (ram_prefix_used_bytes_ + need_ram > ram_prefix_budget_bytes_) {
+                if (!evict_one_host_prefix_entry(eid)) break;
+            }
+            // Re-locate `eid` after potential swap-pop in `evict_one_host_prefix_entry`!
+            size_t cur = parked_pool_.size();
+            for (size_t i = 0; i < parked_pool_.size(); ++i) {
+                if (parked_pool_[i].entry_id == eid) { cur = i; break; }
+            }
+            if (cur < parked_pool_.size() && ram_prefix_used_bytes_ + need_ram <= ram_prefix_budget_bytes_) {
+                auto& pe = parked_pool_[cur];
+                kv_pool_.spill_detached_to_host(pe.pages, pe.host_spill, stream_);
+                kv_pool_.release_detached_pages(pe.pages);
+                pe.in_host_ram = true;
+                pe.cluster_ram_bytes = pe.host_spill.cluster_bytes();
+                ram_prefix_used_bytes_ += pe.cluster_ram_bytes;
+                return true;
+            }
+            if (cur < parked_pool_.size()) free_pool_entry(cur);
+            return true;
+        }
+        free_pool_entry(idx);
+        return true;
+    };
+
+    // 1. Prefer evicting/spilling oldest LRU GPU-resident entry from decoupled `parked_pool_` first!
+    size_t best_pool = parked_pool_.size();
+    uint64_t oldest_pool = UINT64_MAX;
+    for (size_t i = 0; i < parked_pool_.size(); ++i) {
+        if (!parked_pool_[i].in_host_ram && parked_pool_[i].entry_id != protect_entry_id &&
+            parked_pool_[i].last_used_tick < oldest_pool) {
+            oldest_pool = parked_pool_[i].last_used_tick;
+            best_pool = i;
+        }
+    }
+    if (best_pool < parked_pool_.size()) {
+        return try_spill_or_free_pool(best_pool);
+    }
+
+    // 2. Otherwise evict/spill oldest LRU live `SlotState::Parked` slot (other than `protect_slot`)
+    int best_slot = -1;
+    uint64_t oldest_slot = UINT64_MAX;
+    for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+        if (i != protect_slot && slots_[i].state == SlotState::Parked && slots_[i].last_used_tick < oldest_slot) {
+            oldest_slot = slots_[i].last_used_tick;
+            best_slot = i;
+        }
+    }
+    if (best_slot < 0) return false;
+    if (ram_prefix_budget_bytes_ > 0 && demote_parked_slot_to_pool(best_slot)) {
+        return try_spill_or_free_pool(parked_pool_.size() - 1);
+    }
+    kv_pool_.free_slot(best_slot, stream_);
+    dspark_.reset_slot(best_slot);
+    slots_[best_slot].free_vl_gpu();
+    slots_[best_slot].vl_spans.clear();
+    slots_[best_slot].checkpoints.clear();
+    slots_[best_slot].tokens.clear();
+    slots_[best_slot].state = SlotState::Free;
+    slots_[best_slot].request_id = 0;
+    return true;
+}
+
+int Engine::allocate_slot(int protect_slot) {
     // 1. Prefer genuinely Free slot
     for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
         if (slots_[i].state == SlotState::Free) return i;
     }
-    // 2. Evict oldest LRU Parked slot
+    // 2. Demote oldest LRU Parked slot into decoupled `parked_pool_` (0 bytes copied, keeps GPU KV hot!)
     int best = -1;
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
-        if (slots_[i].state == SlotState::Parked && slots_[i].last_used_tick < oldest) {
+        if (i != protect_slot && slots_[i].state == SlotState::Parked && slots_[i].last_used_tick < oldest) {
             oldest = slots_[i].last_used_tick;
             best = i;
         }
     }
     if (best >= 0) {
-        kv_pool_.free_slot(best, stream_);
-        dspark_.reset_slot(best);
-        slots_[best].free_vl_gpu();
-        slots_[best].vl_spans.clear();
-        slots_[best].checkpoints.clear();
-        slots_[best].tokens.clear();
-        slots_[best].state = SlotState::Free;
+        demote_parked_slot_to_pool(best);
     }
     return best;
 }
 
 bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
     while (!kv_pool_.ensure_capacity(slot_idx, target_seq_len, stream_, &comm_)) {
-        // Evict oldest LRU Parked prefix-cache slot in lockstep across all ranks to reclaim KV pages!
-        int best = -1;
-        uint64_t oldest = UINT64_MAX;
-        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
-            if (i != slot_idx && slots_[i].state == SlotState::Parked && slots_[i].last_used_tick < oldest) {
-                oldest = slots_[i].last_used_tick;
-                best = i;
-            }
-        }
-        if (best < 0) return false;
-        kv_pool_.free_slot(best, stream_);
-        dspark_.reset_slot(best);
-        slots_[best].free_vl_gpu();
-        slots_[best].vl_spans.clear();
-        slots_[best].checkpoints.clear();
-        slots_[best].tokens.clear();
-        slots_[best].state = SlotState::Free;
+        if (!evict_one_gpu_prefix_entry(slot_idx, 0ULL)) return false;
     }
     return true;
 }
@@ -2356,9 +2503,8 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     const int cur_len = kv_pool_.slot(s).seq_len;
     if (cur_len <= 0) return;
     if (!force && !sl.checkpoints.empty() && sl.checkpoints.back().seq_len == cur_len) return;
-    // Bound checkpoints per slot to <= 20 (~100 MiB host RAM max) by thinning intermediate ones
-    if (sl.checkpoints.size() >= 20) {
-        // Erase oldest non-first intermediate checkpoint
+    // Bound checkpoints per slot to <= 24 (~120 MiB host RAM max) by thinning intermediate ones
+    if (sl.checkpoints.size() >= 24) {
         sl.checkpoints.erase(sl.checkpoints.begin() + 1);
     }
     attn::KvCheckpoint ck{};
@@ -2369,15 +2515,30 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
 void Engine::park_or_free_slot(int s, bool allow_park) {
     auto& sl = slots_[s];
     sl.free_vl_gpu();
-    if (allow_park && cfg_.reuse_exact && kv_pool_.slot(s).seq_len > 0) {
+    if (allow_park && !sl.bypass_cache && cfg_.reuse_exact && kv_pool_.slot(s).seq_len > 0) {
         maybe_capture_checkpoint(s, /*force=*/true);
         sl.state = SlotState::Parked;
         sl.last_used_tick = ++tick_counter_;
         sl.request_id = 0;
 
-        // ParkedSlotPrefixManager: automatic prefix subsumption eviction!
-        // If an older parked slot `i` (same cache_salt) is a strict prefix of this longer slot `s`,
-        // evict `i` immediately so we never waste slots or duplicate SWA checkpoints on strict prefixes.
+        auto vl_subset = [](const std::vector<VlSpanMeta>& old_v, const std::vector<VlSpanMeta>& new_v) -> bool {
+            if (old_v.size() > new_v.size()) return false;
+            for (const auto& osp : old_v) {
+                bool found = false;
+                for (const auto& nsp : new_v) {
+                    if (nsp.span_start == osp.span_start && nsp.span_len == osp.span_len &&
+                        nsp.content_hash == osp.content_hash) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
+        };
+
+        // ParkedSlotPrefixManager: automatic prefix subsumption eviction across BOTH live Parked slots
+        // AND decoupled `parked_pool_`!
         const int my_len = kv_pool_.slot(s).seq_len;
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
             if (i == s || slots_[i].state != SlotState::Parked) continue;
@@ -2390,25 +2551,9 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
             if (std::memcmp(old.tokens.data(), sl.tokens.data(), static_cast<size_t>(old_len) * sizeof(int32_t)) != 0) {
                 continue;
             }
-            // Verify VL span hashes also match across [0..old_len) before subsuming!
-            bool vl_eq = (old.vl_spans.size() <= sl.vl_spans.size());
-            if (vl_eq) {
-                for (const auto& osp : old.vl_spans) {
-                    bool found = false;
-                    for (const auto& nsp : sl.vl_spans) {
-                        if (nsp.span_start == osp.span_start && nsp.span_len == osp.span_len &&
-                            nsp.content_hash == osp.content_hash) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) { vl_eq = false; break; }
-                }
-            }
-            if (!vl_eq) continue;
-            // Transfer any unique intermediate checkpoints from `old` before freeing it
+            if (!vl_subset(old.vl_spans, sl.vl_spans)) continue;
             for (auto& ck : old.checkpoints) {
-                if (ck.seq_len < my_len && sl.checkpoints.size() < 20) {
+                if (ck.seq_len < my_len && sl.checkpoints.size() < 24) {
                     bool dup = false;
                     for (const auto& e : sl.checkpoints) if (e.seq_len == ck.seq_len) { dup = true; break; }
                     if (!dup) sl.checkpoints.push_back(std::move(ck));
@@ -2422,6 +2567,28 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
             old.tokens.clear();
             old.state = SlotState::Free;
             old.request_id = 0;
+        }
+
+        // Also subsume strict prefixes inside decoupled `parked_pool_`!
+        for (size_t pi = 0; pi < parked_pool_.size(); ) {
+            auto& pe = parked_pool_[pi];
+            if (pe.cache_salt_hash == sl.cache_salt_hash &&
+                pe.seq_len > 0 && pe.seq_len <= my_len &&
+                static_cast<int>(pe.tokens.size()) >= pe.seq_len &&
+                static_cast<int>(sl.tokens.size()) >= pe.seq_len &&
+                std::memcmp(pe.tokens.data(), sl.tokens.data(), static_cast<size_t>(pe.seq_len) * sizeof(int32_t)) == 0 &&
+                vl_subset(pe.vl_spans, sl.vl_spans)) {
+                for (auto& ck : pe.checkpoints) {
+                    if (ck.seq_len < my_len && sl.checkpoints.size() < 24) {
+                        bool dup = false;
+                        for (const auto& e : sl.checkpoints) if (e.seq_len == ck.seq_len) { dup = true; break; }
+                        if (!dup) sl.checkpoints.push_back(std::move(ck));
+                    }
+                }
+                free_pool_entry(pi);
+            } else {
+                ++pi;
+            }
         }
     } else {
         kv_pool_.free_slot(s, stream_);
@@ -2451,73 +2618,105 @@ ds41_status_t Engine::submit_impl(
         return DS41_ERR_INVALID_ARG;
     }
 
-    // Capture checkpoint at prompt_len - 1 when prompt_len >= 2? Wait: capture exact prompt_len!
-    // Also check if prompt_len == parked_len (exact identical prompt re-query): reuse parked_len - 1 if checkpoint exists!
-    const bool need_prof = (std::getenv("DS41J_PROFILE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE")) != 0);
-    (void)need_prof;
+    enum class MatchKind : uint8_t { None = 0, LiveParkedAdopt, LiveSlotCkpt, PoolGpu, PoolHost };
+    MatchKind best_kind = MatchKind::None;
     int best_src = -1;
+    uint64_t best_entry_id = 0;
     int best_reuse_len = 0;
-    int best_ckpt_idx = -1; // -1 => exact full parked slot live hit!
+    int best_ckpt_idx = -1;
 
-    if (cfg_.reuse_exact && prompt_len >= 2) {
+    auto find_hash_at = [](const std::vector<VlSpanMeta>& v, int pos) -> uint64_t {
+        for (const auto& sp : v) {
+            if (pos >= static_cast<int>(sp.span_start) && pos < static_cast<int>(sp.span_start + sp.span_len)) {
+                return sp.content_hash;
+            }
+        }
+        return 0ULL;
+    };
+    auto compute_safe_limit = [&](const std::vector<int32_t>& cand_toks,
+                                  const std::vector<VlSpanMeta>& cand_vl) -> int {
+        const int max_cmp = static_cast<int>(std::min<size_t>(cand_toks.size(), prompt_len));
+        int match = 0;
+        while (match < max_cmp && cand_toks[match] == prompt_tokens[match]) ++match;
+        if (match <= 0) return 0;
+        if (!cand_vl.empty() || !vl_metas.empty()) {
+            for (int p = 0; p < match; ++p) {
+                if (prompt_tokens[p] == kImageTokenId ||
+                    find_hash_at(cand_vl, p) != find_hash_at(vl_metas, p)) {
+                    if (find_hash_at(cand_vl, p) != find_hash_at(vl_metas, p)) {
+                        match = p;
+                        break;
+                    }
+                }
+            }
+        }
+        return std::min(match, static_cast<int>(prompt_len) - 1);
+    };
+
+    const bool bypass_cache = (opts.bypass_cache != 0);
+    if (!bypass_cache && cfg_.reuse_exact && prompt_len >= 2) {
+        // 1. Scan live `SlotState::Parked` (adopt + checkpoints) AND in-flight `Decode`/`Prefill` (COW checkpoints!)
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
             const auto& ps = slots_[i];
-            if (ps.state != SlotState::Parked) continue;
+            if (ps.state == SlotState::Free) continue;
+            if (ps.bypass_cache) continue;
             if (ps.cache_salt_hash != opts.cache_salt_hash) continue;
-            const int max_cmp = static_cast<int>(std::min<size_t>(ps.tokens.size(), prompt_len));
-            int match = 0;
-            while (match < max_cmp && ps.tokens[match] == prompt_tokens[match]) ++match;
-            if (match <= 0) continue;
-
-            // Enforce VL image-content hash safety: stop match before ANY mismatched image span!
-            auto find_hash_at = [](const std::vector<VlSpanMeta>& v, int pos) -> uint64_t {
-                for (const auto& sp : v) {
-                    if (pos >= static_cast<int>(sp.span_start) && pos < static_cast<int>(sp.span_start + sp.span_len)) {
-                        return sp.content_hash;
-                    }
-                }
-                return 0ULL;
-            };
-            if (!ps.vl_spans.empty() || !vl_metas.empty()) {
-                for (int p = 0; p < match; ++p) {
-                    if (prompt_tokens[p] == kImageTokenId ||
-                        find_hash_at(ps.vl_spans, p) != find_hash_at(vl_metas, p)) {
-                        if (find_hash_at(ps.vl_spans, p) != find_hash_at(vl_metas, p)) {
-                            match = p;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Always leave >= 1 prompt token to evaluate so we get fresh logits at prompt_len - 1!
-            const int limit = std::min(match, static_cast<int>(prompt_len) - 1);
+            const int limit = compute_safe_limit(ps.tokens, ps.vl_spans);
             if (limit <= 0) continue;
 
-            const int parked_len = kv_pool_.slot(i).seq_len;
-            if (parked_len > 0 && parked_len <= limit && parked_len > best_reuse_len) {
-                best_reuse_len = parked_len;
-                best_src = i;
-                best_ckpt_idx = -1;
+            if (ps.state == SlotState::Parked) {
+                const int parked_len = kv_pool_.slot(i).seq_len;
+                // Prefer zero-copy `adopt_slot` strictly on ties (`>=`)!
+                if (parked_len > 0 && parked_len <= limit &&
+                    (parked_len > best_reuse_len ||
+                     (parked_len == best_reuse_len && best_kind != MatchKind::LiveParkedAdopt))) {
+                    best_kind = MatchKind::LiveParkedAdopt;
+                    best_reuse_len = parked_len;
+                    best_src = i;
+                    best_ckpt_idx = -1;
+                }
             }
-            // Check exact SWA+carry checkpoints for unaligned/odd partial hits!
+            // Check exact SWA+carry checkpoints (valid for Parked AND in-flight Decode/Prefill slots via COW!)
             for (int ci = 0; ci < static_cast<int>(ps.checkpoints.size()); ++ci) {
                 int clen = ps.checkpoints[ci].seq_len;
                 if (clen > 0 && clen <= limit && clen > best_reuse_len) {
+                    best_kind = MatchKind::LiveSlotCkpt;
                     best_reuse_len = clen;
                     best_src = i;
                     best_ckpt_idx = ci;
                 }
             }
         }
+
+        // 2. Scan decoupled `parked_pool_` (GPU-resident AND Host RAM L2 spilled entries!)
+        for (size_t pi = 0; pi < parked_pool_.size(); ++pi) {
+            const auto& pe = parked_pool_[pi];
+            if (pe.cache_salt_hash != opts.cache_salt_hash) continue;
+            const int limit = compute_safe_limit(pe.tokens, pe.vl_spans);
+            if (limit <= 0) continue;
+            const MatchKind cand_kind = pe.in_host_ram ? MatchKind::PoolHost : MatchKind::PoolGpu;
+            for (int ci = 0; ci < static_cast<int>(pe.checkpoints.size()); ++ci) {
+                int clen = pe.checkpoints[ci].seq_len;
+                if (clen <= 0 || clen > limit) continue;
+                bool better = (clen > best_reuse_len) ||
+                              (clen == best_reuse_len && cand_kind == MatchKind::PoolGpu && best_kind == MatchKind::PoolHost);
+                if (better) {
+                    best_kind = cand_kind;
+                    best_reuse_len = clen;
+                    best_entry_id = pe.entry_id;
+                    best_ckpt_idx = ci;
+                    best_src = -1;
+                }
+            }
+        }
     }
 
     // ParkedSlotPrefixManager: Zero-Duplication In-Place Slot Adoption (`adopt_slot`)!
-    // If this request is a strict continuation of an idle Parked slot (`best_ckpt_idx < 0` and
-    // `best_reuse_len == parked_len`), adopt `best_src` directly in place with 0 bytes copied!
-    const bool can_adopt = (best_src >= 0 && best_ckpt_idx < 0 &&
-                            best_reuse_len > 0 && best_reuse_len == kv_pool_.slot(best_src).seq_len);
-    int dst = can_adopt ? best_src : allocate_slot();
+    const bool can_adopt = (best_kind == MatchKind::LiveParkedAdopt &&
+                            best_src >= 0 && best_reuse_len > 0 &&
+                            best_reuse_len == kv_pool_.slot(best_src).seq_len);
+    const int protect_slot = (best_kind == MatchKind::LiveSlotCkpt) ? best_src : -1;
+    int dst = can_adopt ? best_src : allocate_slot(protect_slot);
     if (dst < 0) return DS41_ERR_ADMISSION;
 
     auto& sl = slots_[dst];
@@ -2527,6 +2726,10 @@ ds41_status_t Engine::submit_impl(
     sl.last_used_tick = ++tick_counter_;
     sl.params = params;
     sl.ignore_eos = (opts.ignore_eos != 0);
+    sl.bypass_cache = bypass_cache;
+    sl.cache_breakpoint = (opts.cache_breakpoint > 0 && opts.cache_breakpoint < prompt_len)
+                              ? static_cast<int>(opts.cache_breakpoint) : 0;
+    sl.last_ckpt_gen = 0;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     sl.prompt_len = static_cast<int>(prompt_len);
     sl.prefill_done = 0;
@@ -2541,23 +2744,53 @@ ds41_status_t Engine::submit_impl(
 
     int cached = 0;
     if (can_adopt) {
-        // Zero-copy in-place adoption: SWA ring, 2:1 carry, paged FP4 KV, DSpark SWA & checkpoints stay intact!
         cached = best_reuse_len;
         sl.prefill_done = cached;
         prefix_cache_hits_.fetch_add(1);
-    } else if (best_src >= 0 && best_reuse_len > 0) {
-        bool ok = false;
-        if (best_ckpt_idx < 0) {
-            ok = kv_pool_.fork_prefix(best_src, dst, best_reuse_len, stream_);
-            if (ok) dspark_.fork_slot(best_src, dst, best_reuse_len, stream_);
-        } else {
-            ok = kv_pool_.fork_from_checkpoint(best_src, dst, slots_[best_src].checkpoints[best_ckpt_idx], stream_);
-            dspark_.reset_slot(dst);
-        }
+    } else if (best_kind == MatchKind::LiveSlotCkpt && best_src >= 0 && best_ckpt_idx >= 0) {
+        bool ok = kv_pool_.fork_from_checkpoint(best_src, dst, slots_[best_src].checkpoints[best_ckpt_idx], stream_);
+        dspark_.reset_slot(dst);
         if (ok) {
             cached = best_reuse_len;
             sl.prefill_done = cached;
             slots_[best_src].last_used_tick = ++tick_counter_;
+            prefix_cache_hits_.fetch_add(1);
+        }
+    } else if ((best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) && best_entry_id != 0) {
+        auto find_entry = [&](uint64_t eid) -> size_t {
+            for (size_t i = 0; i < parked_pool_.size(); ++i) {
+                if (parked_pool_[i].entry_id == eid) return i;
+            }
+            return parked_pool_.size();
+        };
+        size_t pi = find_entry(best_entry_id);
+        bool ok = false;
+        if (pi < parked_pool_.size() && best_ckpt_idx >= 0 &&
+            best_ckpt_idx < static_cast<int>(parked_pool_[pi].checkpoints.size())) {
+            if (!parked_pool_[pi].in_host_ram) {
+                ok = kv_pool_.fork_from_detached(dst, parked_pool_[pi].pages,
+                                                 parked_pool_[pi].checkpoints[best_ckpt_idx], stream_);
+            } else {
+                // Ensure sufficient free GPU pages on every exact owner rank before Host RAM L2 restore!
+                while (pi < parked_pool_.size() &&
+                       !kv_pool_.can_restore_from_host(parked_pool_[pi].host_spill,
+                                                       parked_pool_[pi].checkpoints[best_ckpt_idx])) {
+                    if (!evict_one_gpu_prefix_entry(dst, best_entry_id)) break;
+                    pi = find_entry(best_entry_id);
+                }
+                if (pi < parked_pool_.size()) {
+                    ok = kv_pool_.restore_from_host(dst, parked_pool_[pi].host_spill,
+                                                    parked_pool_[pi].checkpoints[best_ckpt_idx], stream_, &comm_);
+                }
+            }
+            if (ok && pi < parked_pool_.size()) {
+                parked_pool_[pi].last_used_tick = ++tick_counter_;
+            }
+        }
+        dspark_.reset_slot(dst);
+        if (ok) {
+            cached = best_reuse_len;
+            sl.prefill_done = cached;
             prefix_cache_hits_.fetch_add(1);
         }
     }
@@ -2605,7 +2838,7 @@ ds41_status_t Engine::submit_ex(
 
         // Probe expected prefix reuse length using content hashes BEFORE running ViT
         int expected_cached = 0;
-        if (cfg_.reuse_exact && prompt_len >= 2) {
+        if (sopts.bypass_cache == 0 && cfg_.reuse_exact && prompt_len >= 2) {
             auto find_hash_at = [](const std::vector<VlSpanMeta>& v, int pos) -> uint64_t {
                 for (const auto& sp : v) {
                     if (pos >= static_cast<int>(sp.span_start) && pos < static_cast<int>(sp.span_start + sp.span_len)) {
@@ -2614,24 +2847,32 @@ ds41_status_t Engine::submit_ex(
                 }
                 return 0ULL;
             };
-            for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
-                const auto& ps = slots_[i];
-                if (ps.state != SlotState::Parked || ps.cache_salt_hash != sopts.cache_salt_hash) continue;
-                const int max_cmp = static_cast<int>(std::min<size_t>(ps.tokens.size(), prompt_len));
+            auto probe_cand = [&](const std::vector<int32_t>& ctoks, const std::vector<VlSpanMeta>& cvl,
+                                  int full_len, const std::vector<attn::KvCheckpoint>& cks) {
+                const int max_cmp = static_cast<int>(std::min<size_t>(ctoks.size(), prompt_len));
                 int match = 0;
-                while (match < max_cmp && ps.tokens[match] == prompt_tokens[match]) ++match;
+                while (match < max_cmp && ctoks[match] == prompt_tokens[match]) ++match;
                 for (int p = 0; p < match; ++p) {
-                    if (find_hash_at(ps.vl_spans, p) != find_hash_at(vl_metas, p)) {
+                    if (find_hash_at(cvl, p) != find_hash_at(vl_metas, p)) {
                         match = p;
                         break;
                     }
                 }
                 const int limit = std::min(match, static_cast<int>(prompt_len) - 1);
-                const int parked_len = kv_pool_.slot(i).seq_len;
-                if (parked_len > 0 && parked_len <= limit && parked_len > expected_cached) expected_cached = parked_len;
-                for (const auto& ck : ps.checkpoints) {
+                if (full_len > 0 && full_len <= limit && full_len > expected_cached) expected_cached = full_len;
+                for (const auto& ck : cks) {
                     if (ck.seq_len > 0 && ck.seq_len <= limit && ck.seq_len > expected_cached) expected_cached = ck.seq_len;
                 }
+            };
+            for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+                const auto& ps = slots_[i];
+                if (ps.state == SlotState::Free || ps.bypass_cache || ps.cache_salt_hash != sopts.cache_salt_hash) continue;
+                int full_len = (ps.state == SlotState::Parked) ? kv_pool_.slot(i).seq_len : 0;
+                probe_cand(ps.tokens, ps.vl_spans, full_len, ps.checkpoints);
+            }
+            for (const auto& pe : parked_pool_) {
+                if (pe.cache_salt_hash != sopts.cache_salt_hash) continue;
+                probe_cand(pe.tokens, pe.vl_spans, 0, pe.checkpoints);
             }
         }
 
@@ -2746,8 +2987,10 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     if (pf_slot >= 0) {
         auto& sl = slots_[pf_slot];
         const int start_pos = sl.prefill_done;
-        const int rem = sl.prompt_len - start_pos;
-        const int chunk = std::min(rem, max_prefill_chunk_);
+        const bool before_bp = (sl.cache_breakpoint > start_pos && sl.cache_breakpoint < sl.prompt_len);
+        const int target_end = before_bp ? sl.cache_breakpoint : sl.prompt_len;
+        const int chunk = std::min(target_end - start_pos, max_prefill_chunk_);
+        const bool is_bp_chunk    = before_bp && (start_pos + chunk == sl.cache_breakpoint);
         const bool is_final_chunk = (start_pos + chunk == sl.prompt_len);
 
         int32_t prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
@@ -2778,7 +3021,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             int nxt_pos = 0, nxt_M = 0;
             if (!is_final_chunk) {
                 nxt_pos = start_pos + chunk;
-                nxt_M   = std::min(sl.prompt_len - nxt_pos, max_prefill_chunk_);
+                const int nxt_end = (sl.cache_breakpoint > nxt_pos && sl.cache_breakpoint < sl.prompt_len)
+                                        ? sl.cache_breakpoint : sl.prompt_len;
+                nxt_M   = std::min(nxt_end - nxt_pos, max_prefill_chunk_);
                 nxt_tok = sl.tokens.data() + nxt_pos;
                 for (int k = 1; k <= 3; ++k) {
                     if (nxt_pos - k >= 0) nxt_prev3[3 - k] = sl.tokens[nxt_pos - k];
@@ -2788,14 +3033,15 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                           &sl.vl_spans, /*capture_taps=*/want_taps,
                           is_final_chunk ? LogitsMode::LastOnly : LogitsMode::None,
                           nxt_tok, nxt_prev3, nxt_pos, nxt_M,
-                          /*prompt_total_len=*/sl.prompt_len);
+                          /*prompt_total_len=*/target_end);
         }
         sl.prefill_done += chunk;
 
-        // Capture exact 0-ULP checkpoint whenever all 40 layers' SWA rings are exact at chunk end!
+        // Capture exact 0-ULP checkpoint at explicit `cache_breakpoint`, near-end chunk, or end-of-prefill!
         if (!is_final_chunk) {
-            if (start_pos + chunk >= sl.prompt_len - (kSwaWindow + 1)) {
-                maybe_capture_checkpoint(pf_slot, /*force=*/false);
+            if (!sl.bypass_cache && cfg_.reuse_exact &&
+                (is_bp_chunk || start_pos + chunk >= sl.prompt_len - (kSwaWindow + 1))) {
+                maybe_capture_checkpoint(pf_slot, /*force=*/is_bp_chunk);
             }
         } else {
             // Prefill complete! Seed DSpark SWA window ONLY when speculative decoding is enabled!
@@ -2803,7 +3049,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 int cap_c = std::min(chunk, kSwaWindow);
                 dspark_.seed_from_taps(pf_slot, d_taps_, start_pos + chunk - cap_c, cap_c, mws_, stream_);
             }
-            maybe_capture_checkpoint(pf_slot, /*force=*/true);
+            if (!sl.bypass_cache && cfg_.reuse_exact) {
+                maybe_capture_checkpoint(pf_slot, /*force=*/true);
+            }
             sl.free_vl_gpu(); // Image embeddings no longer needed after prefill!
 
             int32_t first_tok = 0;
@@ -3170,6 +3418,10 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
 
         if (finished) {
             fin_slots[n_fin++] = sidx;
+        } else if (cfg_.reuse_exact && !sl.bypass_cache && (sl.generated - sl.last_ckpt_gen >= 512)) {
+            // Periodic 0-ULP branching checkpoint every 512 generated tokens for long-running decode sharing!
+            maybe_capture_checkpoint(sidx, /*force=*/false);
+            sl.last_ckpt_gen = sl.generated;
         }
     }
     if (n_seed > 0) {

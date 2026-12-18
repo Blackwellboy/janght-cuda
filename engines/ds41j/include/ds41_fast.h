@@ -184,8 +184,18 @@ typedef struct ds41_image_input_t {
 typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
-    uint8_t  reserved[7];         // must be 0
+    uint8_t  bypass_cache;        // 1 = cache_prompt:false (do not lookup or park into prefix cache)
+    uint8_t  reserved[2];         // must be 0
+    uint32_t cache_breakpoint;    // 0 = none; >0 = capture exact 0-ULP prefix checkpoint at this token offset
 } ds41_submit_opts_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(ds41_submit_opts_t) == 16, "ds41_submit_opts_t ABI v2 size mismatch");
+static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "opts cache_salt_hash offset");
+static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "opts ignore_eos offset");
+static_assert(offsetof(ds41_submit_opts_t, bypass_cache) == 9, "opts bypass_cache offset");
+static_assert(offsetof(ds41_submit_opts_t, cache_breakpoint) == 12, "opts cache_breakpoint offset");
+#endif
 
 // Request admission & execution (rank-invariant lockstep)
 ds41_status_t ds41_engine_submit(

@@ -552,6 +552,197 @@ int main(int argc, char** argv) {
             }
             if (!compare_token_vecs("Prefix Cache 32K Multi-Turn Warm vs Cold", lc_cold.tokens, lc_warm.tokens)) ++failures;
         }
+
+        // Wave 5D-1: In-Flight Concurrent `SlotState::Decode` COW Sharing (Request B shares active Request A's prefix!)
+        {
+            std::vector<int32_t> shared_sys = make_prompt_tokens(2065, 75001, false);
+            std::vector<int32_t> req_a_p = shared_sys;
+            std::vector<int32_t> req_b_p = shared_sys;
+            auto suf_b = make_prompt_tokens(25, 75002, false);
+            req_b_p.insert(req_b_p.end(), suf_b.begin() + 1, suf_b.end());
+
+            // Cold references for A and B under isolated salts
+            GenResult cold_a{}, cold_b{};
+            run_single_request(eng, next_req_id++, req_a_p, 24, 0.0f, 333, 85001, true, cold_a);
+            run_single_request(eng, next_req_id++, req_b_p, 24, 0.0f, 444, 85002, true, cold_b);
+
+            // Submit Request A under salt 85003, run prefill + 2 decode steps so A is ACTIVELY in `SlotState::Decode`!
+            uint64_t rid_a = next_req_id++, rid_b = next_req_id++;
+            ds41_req_params_t pa{}, pb{};
+            pa.request_id = rid_a; pa.max_tokens = 24; pa.temperature = 0.0f; pa.top_p = 1.0f; pa.seed = 333;
+            pb.request_id = rid_b; pb.max_tokens = 24; pb.temperature = 0.0f; pb.top_p = 1.0f; pb.seed = 444;
+            ds41_submit_opts_t opt_ab{};
+            opt_ab.cache_salt_hash = 85003; opt_ab.ignore_eos = 1u;
+            uint32_t cached_a = 0, cached_b = 0;
+            if (ds41_engine_submit_ex(eng, &pa, req_a_p.data(), req_a_p.size(), &opt_ab, &cached_a) != DS41_OK) ++failures;
+
+            std::vector<int32_t> got_a, got_b;
+            bool fin_a = false, fin_b = false;
+            std::vector<ds41_step_token_t> buf(256);
+            while (got_a.size() < 4 && !fin_a) {
+                size_t cnt = 0;
+                if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
+                for (size_t i = 0; i < cnt; ++i) {
+                    if (buf[i].request_id == rid_a) {
+                        got_a.push_back(buf[i].token_id);
+                        if (buf[i].is_finished) fin_a = true;
+                    }
+                }
+            }
+            // Now while A is STILL in `SlotState::Decode`, submit B with same shared prefix!
+            if (ds41_engine_submit_ex(eng, &pb, req_b_p.data(), req_b_p.size(), &opt_ab, &cached_b) != DS41_OK) ++failures;
+            while (!fin_a || !fin_b) {
+                size_t cnt = 0;
+                if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
+                for (size_t i = 0; i < cnt; ++i) {
+                    if (buf[i].request_id == rid_a) { got_a.push_back(buf[i].token_id); if (buf[i].is_finished) fin_a = true; }
+                    if (buf[i].request_id == rid_b) { got_b.push_back(buf[i].token_id); if (buf[i].is_finished) fin_b = true; }
+                }
+            }
+            std::printf("  Wave 5D In-Flight Decode COW Sharing: cached_b=%u / %zu (A still decoding!)\n",
+                        cached_b, shared_sys.size());
+            if (cached_b != shared_sys.size()) {
+                std::printf("  [FAIL] Expected in-flight Decode COW hit == %zu, got %u\n", shared_sys.size(), cached_b);
+                ++failures;
+            }
+            if (!compare_token_vecs("Wave 5D In-Flight Decode COW Slot-A vs Cold", cold_a.tokens, got_a)) ++failures;
+            if (!compare_token_vecs("Wave 5D In-Flight Decode COW Slot-B vs Cold", cold_b.tokens, got_b)) ++failures;
+        }
+
+        // Wave 5D-2: Explicit `cache_breakpoint` Mid-Prompt Branching (Anthropic `cache_control`!)
+        {
+            std::vector<int32_t> sys_p = make_prompt_tokens(1501, 76001, false); // odd 1501!
+            auto ua = make_prompt_tokens(200, 76002, false);
+            auto ub = make_prompt_tokens(41,  76003, false);
+            std::vector<int32_t> pa_tok = sys_p; pa_tok.insert(pa_tok.end(), ua.begin() + 1, ua.end());
+            std::vector<int32_t> pb_tok = sys_p; pb_tok.insert(pb_tok.end(), ub.begin() + 1, ub.end());
+
+            GenResult cold_b{};
+            run_single_request(eng, next_req_id++, pb_tok, 24, 0.0f, 555, 86001, true, cold_b);
+
+            // Submit A with explicit `cache_breakpoint = 1501` under salt 86002
+            ds41_req_params_t pa{};
+            pa.request_id = next_req_id++; pa.max_tokens = 8; pa.temperature = 0.0f; pa.top_p = 1.0f; pa.seed = 555;
+            ds41_submit_opts_t opt_a{};
+            opt_a.cache_salt_hash = 86002; opt_a.ignore_eos = 1u; opt_a.cache_breakpoint = static_cast<uint32_t>(sys_p.size());
+            if (ds41_engine_submit_ex(eng, &pa, pa_tok.data(), pa_tok.size(), &opt_a, nullptr) != DS41_OK) ++failures;
+            std::vector<ds41_step_token_t> buf(256);
+            bool fin_a = false;
+            while (!fin_a) {
+                size_t cnt = 0;
+                if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
+                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == pa.request_id && buf[i].is_finished) fin_a = true;
+            }
+            // Submit B (same 1501-tok system prompt, DIFFERENT user turn!) under salt 86002 -> MUST hit 1501!
+            GenResult warm_b{};
+            run_single_request(eng, next_req_id++, pb_tok, 24, 0.0f, 555, 86002, true, warm_b);
+            std::printf("  Wave 5D Explicit cache_breakpoint=%zu Branch Hit: cached=%u (cold TTFT=%.1f ms -> warm TTFT=%.1f ms)\n",
+                        sys_p.size(), warm_b.cached_tokens, cold_b.ttft_ms, warm_b.ttft_ms);
+            if (warm_b.cached_tokens != sys_p.size()) {
+                std::printf("  [FAIL] Expected cache_breakpoint hit == %zu, got %u\n", sys_p.size(), warm_b.cached_tokens);
+                ++failures;
+            }
+            if (!compare_token_vecs("Wave 5D Breakpoint Branch Warm vs Cold", cold_b.tokens, warm_b.tokens)) ++failures;
+        }
+
+        // Wave 5D-3: Decoupled `ParkedPrefixPool` Retention Beyond `max_slots`!
+        {
+            const uint32_t n_fill = max_slots + 4;
+            std::vector<int32_t> p0 = make_prompt_tokens(257, 77000, false);
+            std::vector<int32_t> p0_ext = p0;
+            auto suf0 = make_prompt_tokens(25, 77999, false);
+            p0_ext.insert(p0_ext.end(), suf0.begin() + 1, suf0.end());
+
+            GenResult cold_p0{};
+            run_single_request(eng, next_req_id++, p0_ext, 24, 0.0f, 666, 87999, true, cold_p0);
+            // Populate p0 under salt 87000, then push `max_slots + 3` other distinct prefixes so p0 MUST demote to `parked_pool_`!
+            GenResult tmp{};
+            run_single_request(eng, next_req_id++, p0, 4, 0.0f, 666, 87000, true, tmp);
+            for (uint32_t k = 1; k < n_fill; ++k) {
+                auto pk = make_prompt_tokens(128, 77000 + k, false);
+                run_single_request(eng, next_req_id++, pk, 4, 0.0f, 666, 87000 + k, true, tmp);
+            }
+            // Re-query p0_ext under salt 87000 -> MUST hit `parked_pool_` (257 cached tokens, 0-ULP!)
+            GenResult warm_p0{};
+            run_single_request(eng, next_req_id++, p0_ext, 24, 0.0f, 666, 87000, true, warm_p0);
+            std::printf("  Wave 5D ParkedPrefixPool (>max_slots=%u, pushed %u prefixes): p0 cached=%u / %zu\n",
+                        max_slots, n_fill, warm_p0.cached_tokens, p0.size());
+            if (warm_p0.cached_tokens != p0.size()) {
+                std::printf("  [FAIL] Expected ParkedPrefixPool hit == %zu after demotion, got %u\n", p0.size(), warm_p0.cached_tokens);
+                ++failures;
+            }
+            if (!compare_token_vecs("Wave 5D ParkedPrefixPool Warm vs Cold", cold_p0.tokens, warm_p0.tokens)) ++failures;
+        }
+
+        // Wave 5D-4: `bypass_cache` (`cache_prompt: false`) Isolation!
+        {
+            std::vector<int32_t> bp_p = make_prompt_tokens(257, 78001, false);
+            std::vector<int32_t> bp_ext = bp_p;
+            bp_ext.push_back(999);
+            // First submit `bp_p` with bypass_cache = 1 -> must NOT park!
+            ds41_req_params_t p1{};
+            p1.request_id = next_req_id++; p1.max_tokens = 4; p1.temperature = 0.0f; p1.top_p = 1.0f; p1.seed = 777;
+            ds41_submit_opts_t opt_bp{};
+            opt_bp.cache_salt_hash = 88001; opt_bp.ignore_eos = 1u; opt_bp.bypass_cache = 1u;
+            uint32_t c1 = 999, c2 = 999;
+            ds41_engine_submit_ex(eng, &p1, bp_p.data(), bp_p.size(), &opt_bp, &c1);
+            std::vector<ds41_step_token_t> buf(64);
+            bool fin = false;
+            while (!fin) {
+                size_t cnt = 0;
+                ds41_engine_step(eng, buf.data(), buf.size(), &cnt);
+                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == p1.request_id && buf[i].is_finished) fin = true;
+            }
+            // Normal request on `bp_ext` under same salt -> MUST miss (`cached == 0`) because `bp_p` bypassed cache!
+            GenResult r_after{};
+            run_single_request(eng, next_req_id++, bp_ext, 4, 0.0f, 777, 88001, true, r_after);
+            // Now `bp_ext` IS parked; another request with `bypass_cache = 1` on `bp_ext + [1000]` MUST still see `c2 == 0`!
+            std::vector<int32_t> bp_ext2 = bp_ext; bp_ext2.push_back(1000);
+            ds41_req_params_t p2 = p1; p2.request_id = next_req_id++;
+            ds41_engine_submit_ex(eng, &p2, bp_ext2.data(), bp_ext2.size(), &opt_bp, &c2);
+            fin = false;
+            while (!fin) {
+                size_t cnt = 0;
+                ds41_engine_step(eng, buf.data(), buf.size(), &cnt);
+                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == p2.request_id && buf[i].is_finished) fin = true;
+            }
+            std::printf("  Wave 5D bypass_cache (cache_prompt:false): c1=%u, after_bypass=%u, c2_bypass=%u\n",
+                        c1, r_after.cached_tokens, c2);
+            if (c1 != 0 || r_after.cached_tokens != 0 || c2 != 0) {
+                std::printf("  [FAIL] bypass_cache isolation violated!\n");
+                ++failures;
+            } else {
+                std::printf("  [PASS] Wave 5D bypass_cache isolation PASSED!\n");
+            }
+        }
+
+        // Wave 5D-5: Zero-Duplication Host RAM L2 Spill & Restore 0-ULP Parity (runs when DS41J_RAM_PREFIX_GIB > 0 && kv_tokens <= 32768)
+        if (const char* r_env = std::getenv("DS41J_RAM_PREFIX_GIB"); r_env && std::atof(r_env) > 0.0 && kv_tokens <= 32768) {
+            std::vector<int32_t> p_l2 = make_prompt_tokens(4097, 79000, false); // odd 4097!
+            std::vector<int32_t> p_l2_ext = p_l2;
+            auto suf_l2 = make_prompt_tokens(25, 79999, false);
+            p_l2_ext.insert(p_l2_ext.end(), suf_l2.begin() + 1, suf_l2.end());
+
+            GenResult cold_l2{}, tmp{};
+            run_single_request(eng, next_req_id++, p_l2_ext, 24, 0.0f, 888, 89999, true, cold_l2);
+            // Populate p_l2 under salt 89000, then overflow GPU KV pool (`kv_tokens`) to force Host RAM L2 spill!
+            run_single_request(eng, next_req_id++, p_l2, 4, 0.0f, 888, 89000, true, tmp);
+            const int n_evict = static_cast<int>(kv_tokens / 4096) + 2;
+            for (int k = 1; k <= n_evict; ++k) {
+                auto pk = make_prompt_tokens(4096, 79100 + k, false);
+                run_single_request(eng, next_req_id++, pk, 4, 0.0f, 888, 89100 + k, true, tmp);
+            }
+            // Re-query p_l2_ext under salt 89000 -> MUST restore from Host RAM L2 with 4097 cached tokens & 0-ULP!
+            GenResult warm_l2{};
+            run_single_request(eng, next_req_id++, p_l2_ext, 24, 0.0f, 888, 89000, true, warm_l2);
+            std::printf("  Wave 5D Host RAM L2 Spill+Restore (kv_pool=%u, spilled by %d x 4K): cached=%u / %zu (cold TTFT=%.1f ms -> L2 restore TTFT=%.1f ms)\n",
+                        kv_tokens, n_evict, warm_l2.cached_tokens, p_l2.size(), cold_l2.ttft_ms, warm_l2.ttft_ms);
+            if (warm_l2.cached_tokens != p_l2.size()) {
+                std::printf("  [FAIL] Expected Host RAM L2 restore hit == %zu, got %u\n", p_l2.size(), warm_l2.cached_tokens);
+                ++failures;
+            }
+            if (!compare_token_vecs("Wave 5D Host RAM L2 Restore Warm vs Cold", cold_l2.tokens, warm_l2.tokens)) ++failures;
+        }
     }
 
     // 4. Prefill Throughput (2K, 8K, 32K) + Long-Context Decode Scaling

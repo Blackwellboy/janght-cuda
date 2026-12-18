@@ -53,8 +53,8 @@ Usage:
 
   ./janght-rtxpro start [--profile auto|4x-3.0|2x-3.0|2x-1.4|1x-1.4] [--port 8080]
                         [--listen 0.0.0.0] [--model <hf_or_pack>] [--model-name <id>]
-                        [--api-key <key>] [--max-conc 16] [--kv-tokens 1048576]
-                        [--vision] [--no-dspark] [--no-wait] [--foreground]
+                        [--api-key <key>] [--max-conc 32] [--kv-tokens 8388608]
+                        [--ram-prefix-gib 32] [--vision] [--no-dspark] [--no-wait] [--foreground]
       Start ds41-serve (OpenAI /v1/chat/completions, Anthropic /v1/messages, Native 1214 VL)
       and wait until /health reports ready.
 
@@ -128,8 +128,9 @@ resolve_profile() {
             PROF_PACK="${PACKS_ROOT}/janght30-tp4/rank0.ds41j"
             PROF_MODEL="${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
             PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
-            PROF_SLOTS=16
-            PROF_KV=1048576
+            PROF_SLOTS=32
+            PROF_KV=8388608
+            PROF_RAM_PREFIX_GIB=32
             ;;
         2x-3.0)
             PROF_TP=2
@@ -139,6 +140,7 @@ resolve_profile() {
             PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
             PROF_SLOTS=8
             PROF_KV=1048576
+            PROF_RAM_PREFIX_GIB=16
             ;;
         2x-1.4)
             PROF_TP=2
@@ -146,8 +148,9 @@ resolve_profile() {
             PROF_PACK="${PACKS_ROOT}/janght14-tp2/rank0.ds41j"
             PROF_MODEL="${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
             PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
-            PROF_SLOTS=16
-            PROF_KV=1048576
+            PROF_SLOTS=32
+            PROF_KV=8388608
+            PROF_RAM_PREFIX_GIB=32
             ;;
         1x-1.4)
             PROF_TP=1
@@ -157,6 +160,7 @@ resolve_profile() {
             PROF_MODEL_NAME="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
             PROF_SLOTS=8
             PROF_KV=1048576
+            PROF_RAM_PREFIX_GIB=16
             ;;
         *)
             echo "ERROR: Unknown --profile '${prof}'. Expected: auto, 4x-3.0, 2x-3.0, 2x-1.4, 1x-1.4" >&2
@@ -284,7 +288,7 @@ cmd_start() {
     local orig_args=("$@")
     local profile="auto"
     local pack="" model_arg="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
-    local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" model_name="" api_key=""
+    local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" ram_prefix_gib="" model_name="" api_key=""
     local vision=0 no_dspark=0 no_wait=0 fg=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -300,6 +304,7 @@ cmd_start() {
             --port)                  port="$2"; shift 2 ;;
             --max-slots|--max-conc)  max_slots="$2"; shift 2 ;;
             --kv-tokens)             kv_tokens="$2"; shift 2 ;;
+            --ram-prefix-gib)        ram_prefix_gib="$2"; shift 2 ;;
             --model-name)            model_name="$2"; shift 2 ;;
             --api-key)               api_key="$2"; shift 2 ;;
             --vision)                vision=1; shift ;;
@@ -340,6 +345,7 @@ cmd_start() {
     tokenizer="${tokenizer:-${PROF_MODEL}/tokenizer.json}"
     max_slots="${max_slots:-${PROF_SLOTS}}"
     kv_tokens="${kv_tokens:-${PROF_KV}}"
+    ram_prefix_gib="${ram_prefix_gib:-${DS41J_RAM_PREFIX_GIB:-${PROF_RAM_PREFIX_GIB}}}"
     model_name="${model_name:-${PROF_MODEL_NAME}}"
     if [[ -z "${bind}" ]]; then
         bind="${listen}:${port}"
@@ -398,6 +404,7 @@ cmd_start() {
     export DS41J_ENGRAM_DIR="${engram}"
     export DS41_MAX_MODEL_LEN="1048576"
     export DS41_KV_TOKENS="${kv_tokens}"
+    export DS41J_RAM_PREFIX_GIB="${ram_prefix_gib}"
     export DS41_MIN_FREE_MIB="1024"
     export DS41_SERVED_MODEL_NAME="${model_name}"
     if [[ "${no_dspark}" -eq 1 ]]; then
