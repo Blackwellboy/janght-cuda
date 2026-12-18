@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# ============================================================================
+# janght — Unified Auto-Detecting Entrypoint for DGX Spark (GB10 sm_121a)
+#          and RTX PRO 6000 Blackwell (sm_120a)
+#
+# Override platform explicitly with JANGHT_PLATFORM=spark|rtxpro, or invoke
+# ./janght-spark / ./janght-rtxpro directly.
+# ============================================================================
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+detect_platform() {
+    if [[ -n "${JANGHT_PLATFORM:-}" ]]; then
+        echo "${JANGHT_PLATFORM}"
+        return
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        local info
+        info="$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader 2>/dev/null | head -n1 || true)"
+        if [[ "${info}" == *"GB10"* || "${info}" == *"12.1"* ]]; then
+            echo "spark"
+            return
+        fi
+    fi
+    if [[ "$(uname -m)" == "aarch64" ]]; then
+        echo "spark"
+    else
+        echo "rtxpro"
+    fi
+}
+
+PLAT="$(detect_platform)"
+case "${PLAT}" in
+    spark)  exec bash "${ROOT_DIR}/engines/ds41j/scripts/janght-spark" "$@" ;;
+    rtxpro) exec bash "${ROOT_DIR}/engines/ds41j/scripts/janght-rtxpro" "$@" ;;
+    *)      echo "Unknown JANGHT_PLATFORM='${PLAT}' (expected spark or rtxpro)" >&2; exit 2 ;;
+esac

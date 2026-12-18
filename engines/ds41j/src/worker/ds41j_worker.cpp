@@ -5,6 +5,7 @@
 #include "ds41_fast.h"
 #include "ds41j_config.h"
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,17 +13,29 @@
 
 extern "C" int ds41j_run_worker(const ds41_init_cfg_t* cfg);
 
+static uint32_t env_u32_or(const char* name, uint32_t def_val) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return def_val;
+    long n = std::atol(v);
+    return (n > 0) ? static_cast<uint32_t>(n) : def_val;
+}
+
 int main(int argc, char** argv) {
+    // Allow SIGTERM/SIGINT to exit promptly if Rank 0 is already gone
+    std::signal(SIGPIPE, SIG_IGN);
+
     ds41_init_cfg_t cfg{};
     cfg.abi_version = DS41_ABI_VERSION;
     cfg.rank = 1u;
     cfg.world_size = 2u;
-    cfg.max_model_len = ds41j::kMaxCtx;
-    cfg.kv_pool_tokens = ds41j::kMaxCtx;
-    cfg.max_slots = 16u;
+    cfg.max_model_len = env_u32_or("DS41_MAX_MODEL_LEN", ds41j::kMaxCtx);
+    cfg.kv_pool_tokens = env_u32_or("DS41J_KV_POOL_TOKENS",
+                                    env_u32_or("DS41_KV_TOKENS", cfg.max_model_len));
+    cfg.max_slots = env_u32_or("DS41_MAX_SLOTS", 16u);
     cfg.reuse_exact = 1u;
     cfg.enable_skeleton_sam = 1u;
     cfg.enable_conf_alloc = 1u;
+    // Rank 0 owns vision encoding and broadcasts BF16 image embeddings to Rank 1+
     cfg.enable_vision = 0u;
 
     std::string pack_path, peers, verbs;
@@ -38,12 +51,19 @@ int main(int argc, char** argv) {
             cfg.kv_pool_tokens = cfg.max_model_len;
         } else if (a == "--kv-tokens" && i + 1 < argc) {
             cfg.kv_pool_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
-        } else if (a == "--max-slots" && i + 1 < argc) {
+        } else if ((a == "--max-slots" || a == "--max-conc") && i + 1 < argc) {
             cfg.max_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (a == "--vision") {
+            // Accepted for CLI parity with Rank 0; Rank 0 encodes and broadcasts VL embeddings
+        } else if (a == "--vision-pack" && i + 1 < argc) {
+            ++i; // Accepted for CLI parity with Rank 0
         }
     }
     if (pack_path.empty() || peers.empty()) {
-        std::fprintf(stderr, "Usage: %s --pack <rank1.ds41j> --peers <r0_ip:port,r1_ip:port> [--verbs <dev0,dev1>] [--max-ctx 1048576]\n", argv[0]);
+        std::fprintf(stderr,
+            "Usage: %s --pack <rank1.ds41j> --peers <r0_ip:port,r1_ip:port> "
+            "[--verbs <dev0,dev1>] [--rank 1] [--world-size 2] [--max-ctx 1048576] "
+            "[--kv-tokens 1048576] [--max-slots 16]\n", argv[0]);
         return 1;
     }
     cfg.pack_path = pack_path.c_str();

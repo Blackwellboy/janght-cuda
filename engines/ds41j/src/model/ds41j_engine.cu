@@ -269,7 +269,9 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     if (cfg_.max_model_len == 0) cfg_.max_model_len = kMaxCtx;
     if (cfg_.max_model_len > static_cast<uint32_t>(kMaxCtx)) cfg_.max_model_len = kMaxCtx;
     if (cfg_.kv_pool_tokens == 0) cfg_.kv_pool_tokens = cfg_.max_model_len;
-    if (const char* env_kv = std::getenv("DS41J_KV_POOL_TOKENS")) {
+    const char* env_kv = std::getenv("DS41J_KV_POOL_TOKENS");
+    if (!env_kv || !*env_kv) env_kv = std::getenv("DS41_KV_TOKENS");
+    if (env_kv && *env_kv) {
         long kv = std::atol(env_kv);
         if (kv >= 16384 && kv <= static_cast<long>(kMaxCtx * 8)) cfg_.kv_pool_tokens = static_cast<uint32_t>(kv);
     }
@@ -5359,6 +5361,11 @@ ds41_status_t Engine::step(ds41_step_token_t* out_tokens, size_t max_out, size_t
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return DS41_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
+    // Unified worker ABI: allows `ds41-serve --worker --rank 1` to drive lockstep worker ops cleanly!
+    if (comm_.is_distributed() && weights_.rank > 0) {
+        if (out_count) *out_count = 0;
+        return run_worker_once();
+    }
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Step);
         comm_.bcast_ctrl(&op, sizeof(op));
@@ -5497,69 +5504,73 @@ ds41_status_t Engine::health_generate(uint32_t timeout_ms) {
 }
 
 // ============================================================================
-// Rank-1 Lockstep Worker Loop (for 2x DGX Spark TP=2)
+// Rank-1+ Lockstep Worker Dispatch (ds41j_worker, ds41-serve --worker, PCIe threads)
 // ============================================================================
+ds41_status_t Engine::run_worker_once() {
+    if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return DS41_ERR_INVALID_ARG;
+    uint32_t op_u = 0;
+    if (!comm_.bcast_ctrl(&op_u, sizeof(op_u))) {
+        std::fprintf(stderr, "[ds41j_worker] Control link closed; exiting.\n");
+        return DS41_ERR_NOT_FOUND;
+    }
+    CtrlOp op = static_cast<CtrlOp>(op_u);
+    if (op == CtrlOp::Shutdown) {
+        std::printf("[ds41j_worker] Shutdown received; exiting cleanly.\n");
+        std::fflush(stdout);
+        return DS41_ERR_NOT_FOUND;
+    } else if (op == CtrlOp::Submit) {
+        ds41_req_params_t params{};
+        ds41_submit_opts_t sopts{};
+        ds41_sampling_ext_t sext{0.0f, 1.0f, 0.0f, 0.0f};
+        uint64_t plen = 0;
+        comm_.bcast_ctrl(&params, sizeof(params));
+        comm_.bcast_ctrl(&sopts, sizeof(sopts));
+        comm_.bcast_ctrl(&sext, sizeof(sext));
+        comm_.bcast_ctrl(&plen, sizeof(plen));
+        std::vector<int32_t> ptoks(plen);
+        comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
+        uint32_t nimg = 0;
+        comm_.bcast_ctrl(&nimg, sizeof(nimg));
+        std::vector<VlSpanMeta> vl_metas(nimg);
+        for (uint32_t i = 0; i < nimg; ++i) {
+            struct VlHdr { uint32_t s, l, has_emb; uint64_t h; } vh{};
+            comm_.bcast_ctrl(&vh, sizeof(vh));
+            vl_metas[i].span_start = vh.s;
+            vl_metas[i].span_len = vh.l;
+            vl_metas[i].content_hash = vh.h;
+            vl_metas[i].d_embeds = nullptr;
+            if (vh.has_emb) {
+                CUDA_CHECK(cudaMalloc(&vl_metas[i].d_embeds, static_cast<size_t>(vh.l) * kHiddenSize * sizeof(__nv_bfloat16)));
+                comm_.bcast_bf16_from_r0(vl_metas[i].d_embeds, static_cast<size_t>(vh.l) * kHiddenSize, stream_);
+            }
+        }
+        submit_impl(params, ptoks.data(), static_cast<size_t>(plen), sopts, sext, vl_metas, nullptr);
+    } else if (op == CtrlOp::Cancel) {
+        uint64_t rid = 0;
+        comm_.bcast_ctrl(&rid, sizeof(rid));
+        cancel_impl(rid);
+    } else if (op == CtrlOp::AbortAll) {
+        abort_all_impl();
+    } else if (op == CtrlOp::Step) {
+        size_t cnt = 0;
+        step_impl(nullptr, 0, &cnt);
+    } else if (op == CtrlOp::PromptLogprobs) {
+        uint64_t plen = 0;
+        comm_.bcast_ctrl(&plen, sizeof(plen));
+        std::vector<int32_t> ptoks(plen);
+        comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
+        prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr);
+    } else if (op == CtrlOp::Health) {
+        comm_.tcp_barrier();
+    }
+    return DS41_OK;
+}
+
 int Engine::run_worker_loop() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return -1;
     std::printf("[ds41j_worker] Rank %d entering lockstep loop...\n", weights_.rank);
     std::fflush(stdout);
-
-    while (true) {
-        uint32_t op_u = 0;
-        if (!comm_.bcast_ctrl(&op_u, sizeof(op_u))) {
-            std::fprintf(stderr, "[ds41j_worker] Control link closed; exiting.\n");
-            break;
-        }
-        CtrlOp op = static_cast<CtrlOp>(op_u);
-        if (op == CtrlOp::Shutdown) {
-            std::printf("[ds41j_worker] Shutdown received; exiting cleanly.\n");
-            break;
-        } else if (op == CtrlOp::Submit) {
-            ds41_req_params_t params{};
-            ds41_submit_opts_t sopts{};
-            ds41_sampling_ext_t sext{0.0f, 1.0f, 0.0f, 0.0f};
-            uint64_t plen = 0;
-            comm_.bcast_ctrl(&params, sizeof(params));
-            comm_.bcast_ctrl(&sopts, sizeof(sopts));
-            comm_.bcast_ctrl(&sext, sizeof(sext));
-            comm_.bcast_ctrl(&plen, sizeof(plen));
-            std::vector<int32_t> ptoks(plen);
-            comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
-            uint32_t nimg = 0;
-            comm_.bcast_ctrl(&nimg, sizeof(nimg));
-            std::vector<VlSpanMeta> vl_metas(nimg);
-            for (uint32_t i = 0; i < nimg; ++i) {
-                struct VlHdr { uint32_t s, l, has_emb; uint64_t h; } vh{};
-                comm_.bcast_ctrl(&vh, sizeof(vh));
-                vl_metas[i].span_start = vh.s;
-                vl_metas[i].span_len = vh.l;
-                vl_metas[i].content_hash = vh.h;
-                vl_metas[i].d_embeds = nullptr;
-                if (vh.has_emb) {
-                    CUDA_CHECK(cudaMalloc(&vl_metas[i].d_embeds, static_cast<size_t>(vh.l) * kHiddenSize * sizeof(__nv_bfloat16)));
-                    comm_.bcast_bf16_from_r0(vl_metas[i].d_embeds, static_cast<size_t>(vh.l) * kHiddenSize, stream_);
-                }
-            }
-            submit_impl(params, ptoks.data(), static_cast<size_t>(plen), sopts, sext, vl_metas, nullptr);
-        } else if (op == CtrlOp::Cancel) {
-            uint64_t rid = 0;
-            comm_.bcast_ctrl(&rid, sizeof(rid));
-            cancel_impl(rid);
-        } else if (op == CtrlOp::AbortAll) {
-            abort_all_impl();
-        } else if (op == CtrlOp::Step) {
-            size_t cnt = 0;
-            step_impl(nullptr, 0, &cnt);
-        } else if (op == CtrlOp::PromptLogprobs) {
-            uint64_t plen = 0;
-            comm_.bcast_ctrl(&plen, sizeof(plen));
-            std::vector<int32_t> ptoks(plen);
-            comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
-            prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr);
-        } else if (op == CtrlOp::Health) {
-            comm_.tcp_barrier();
-        }
-    }
+    while (run_worker_once() == DS41_OK) {}
     return 0;
 }
 

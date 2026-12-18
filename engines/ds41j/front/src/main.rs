@@ -3313,7 +3313,7 @@ fn format_openai_chat_response_with_stop(
         ));
         sse.push_str("data: [DONE]\n\n");
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
             sse.len(), sse
         )
     } else {
@@ -3338,7 +3338,7 @@ fn format_openai_chat_response_with_stop(
             cached_tokens,
         );
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
             resp_body.len(), resp_body
         )
     }
@@ -3547,7 +3547,7 @@ fn format_anthropic_message_response_full(
         ));
         sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
             sse.len(), sse
         )
     } else {
@@ -3598,7 +3598,7 @@ fn format_anthropic_message_response_full(
             content_blocks.join(",")
         );
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
             resp_body.len(), resp_body
         )
     }
@@ -3657,7 +3657,7 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
 
 fn http_json_error(status: &str, body: &str) -> String {
     format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
 }
@@ -3986,7 +3986,7 @@ fn handle_parsed_anthropic_count_tokens(
     };
     let resp = format!("{{\"input_tokens\":{count}}}");
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
         resp.len(), resp
     )
 }
@@ -4387,6 +4387,11 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     };
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
+    let include_usage = root
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(true);
     let (mut stream, cached_tokens) = match submit_chat_with_bp(backend, &root, &mut params, prompt_ids, images, auto_bp) {
         Ok(s) => s,
         Err(resp) => {
@@ -4396,7 +4401,7 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     };
     drop(root);
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
     if write_sse_frame(tcp, hdr).is_err() {
         stream.cancel();
         return;
@@ -4582,17 +4587,25 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     } else {
         "length"
     };
-    let tail = format!(
-        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{oai_model}\",\
-         \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
-         data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{oai_model}\",\
-         \"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\n\
-         data: [DONE]\n\n",
-        prompt_len,
-        completion_tokens,
-        prompt_len + completion_tokens,
-        cached_tokens
-    );
+    let tail = if include_usage {
+        format!(
+            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{oai_model}\",\
+             \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
+             data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{oai_model}\",\
+             \"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\n\
+             data: [DONE]\n\n",
+            prompt_len,
+            completion_tokens,
+            prompt_len + completion_tokens,
+            cached_tokens
+        )
+    } else {
+        format!(
+            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{oai_model}\",\
+             \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
+             data: [DONE]\n\n"
+        )
+    };
     let _ = write_sse_frame(tcp, &tail);
 }
 
@@ -4782,7 +4795,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         emit_cache_creation,
     );
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n\
          event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{anth_model}\",\"content\":[],\"usage\":{{{start_usage}}}}}}}\n\n"
     );
     if write_sse_frame(tcp, &hdr).is_err() {
@@ -5140,7 +5153,7 @@ fn handle_parsed_tokenize(
     }
     let _ = write!(body, r#"],"count":{},"max_model_len":{max_model_len}}}"#, tokens.len());
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
@@ -5301,7 +5314,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
         prompt_len + 1
     );
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     )
@@ -5484,7 +5497,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
             cached_tokens,
         );
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -5492,7 +5505,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         return;
     }
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
     if write_sse_frame(tcp, hdr).is_err() {
         stream.cancel();
         return;
@@ -5958,16 +5971,21 @@ fn serve_parsed_openai_responses_live<B: EngineBackend>(
             "incomplete"
         };
         let output_json = build_responses_output_items_json(req_id, &parsed.reasoning, &parsed.content, &parsed.tool_calls);
+        let reasoning_tokens = if parsed.reasoning.is_empty() {
+            0usize
+        } else {
+            tokenizer.encode_literal_bpe(&parsed.reasoning).len().min(gen.completion_tokens)
+        };
         let body = format!(
             "{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"{status}\",\"model\":\"{oai_model}\",\
               \"output\":{output_json},\
               \"usage\":{{\"input_tokens\":{prompt_len},\"input_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\
-              \"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{}}}}}",
+              \"output_tokens\":{},\"output_tokens_details\":{{\"reasoning_tokens\":{reasoning_tokens}}},\"total_tokens\":{}}}}}",
             gen.completion_tokens,
             prompt_len + gen.completion_tokens,
         );
         let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -5977,7 +5995,7 @@ fn serve_parsed_openai_responses_live<B: EngineBackend>(
 
     // Streaming OpenAI Responses SSE
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n\
          event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"in_progress\",\"model\":\"{oai_model}\",\"output\":[]}}}}\n\n\
          event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"in_progress\",\"model\":\"{oai_model}\",\"output\":[]}}}}\n\n"
     );
@@ -6264,9 +6282,14 @@ fn serve_parsed_openai_responses_live<B: EngineBackend>(
             json_escape(args)
         ));
     }
+    let reasoning_tokens = if reasoning_acc.is_empty() {
+        0usize
+    } else {
+        tokenizer.encode_literal_bpe(&reasoning_acc).len().min(completion_tokens)
+    };
     let ev_name = if status == "completed" { "response.completed" } else { "response.incomplete" };
     let tail = format!(
-        "event: {ev_name}\ndata: {{\"type\":\"{ev_name}\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"{status}\",\"model\":\"{oai_model}\",\"output\":[{}],\"usage\":{{\"input_tokens\":{prompt_len},\"input_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"reasoning_tokens\":0}},\"total_tokens\":{}}}}}}}\n\n",
+        "event: {ev_name}\ndata: {{\"type\":\"{ev_name}\",\"response\":{{\"id\":\"{resp_id}\",\"object\":\"response\",\"created_at\":{created},\"status\":\"{status}\",\"model\":\"{oai_model}\",\"output\":[{}],\"usage\":{{\"input_tokens\":{prompt_len},\"input_tokens_details\":{{\"cached_tokens\":{cached_tokens}}},\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"reasoning_tokens\":{reasoning_tokens}}},\"total_tokens\":{}}}}}}}\n\n",
         final_items.join(","),
         prompt_len + completion_tokens,
     );
@@ -6443,7 +6466,7 @@ fn handle_http_with_backend<B: EngineBackend>(
                         backend.max_model_len()
                     );
                     return format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -6460,10 +6483,10 @@ fn handle_http_with_backend<B: EngineBackend>(
     match (method, path) {
         ("GET", "/health") => {
             if backend.is_healthy() {
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
                     .to_string()
             } else {
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"status\":\"faulted\"}"
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 20\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{\"status\":\"faulted\"}"
                     .to_string()
             }
         }
@@ -6488,7 +6511,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             let body = if ok { "{\"status\":\"ok\"}" } else { "{\"status\":\"unhealthy\"}" };
             let status = if ok { "200 OK" } else { "503 Service Unavailable" };
             format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
         }
@@ -6498,7 +6521,7 @@ fn handle_http_with_backend<B: EngineBackend>(
                 backend.max_model_len()
             );
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             )
@@ -6509,7 +6532,7 @@ fn handle_http_with_backend<B: EngineBackend>(
                 backend.queue_depth(),
             );
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             )
@@ -6930,6 +6953,17 @@ fn env_u32(name: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+fn env_u32_any(names: &[&str], default: u32) -> u32 {
+    for name in names {
+        if let Ok(v) = std::env::var(name) {
+            if let Ok(parsed) = v.parse::<u32>() {
+                return parsed;
+            }
+        }
+    }
+    default
+}
+
 fn engine_name_from_info(info: &ffi::Ds41EngineInfo) -> String {
     let bytes: Vec<u8> = info
         .engine_name
@@ -7132,7 +7166,7 @@ fn main() {
         rank: cli.rank,
         world_size: cli.world_size,
         max_model_len: env_u32("DS41_MAX_MODEL_LEN", 1_048_576),
-        kv_pool_tokens: env_u32("DS41_KV_TOKENS", 2_097_152),
+        kv_pool_tokens: env_u32_any(&["DS41_KV_TOKENS", "DS41J_KV_POOL_TOKENS"], 2_097_152),
         max_slots: cli.max_slots,
         min_free_ram_mib: env_u32("DS41_MIN_FREE_MIB", 8192),
         reuse_exact: true,

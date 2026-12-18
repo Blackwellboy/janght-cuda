@@ -52,11 +52,12 @@ Usage:
       Pack HuggingFace JANGHT1.4 / JANGHT3.0 safetensors into rank{0..tp-1}.ds41j.
 
   ./janght-rtxpro start [--profile auto|4x-3.0|2x-3.0|2x-1.4|1x-1.4] [--port 8080]
-                        [--listen 0.0.0.0] [--model <hf_or_pack>] [--model-name <id>]
-                        [--api-key <key>] [--max-conc 32] [--kv-tokens 8388608]
-                        [--ram-prefix-gib 32] [--vision] [--no-dspark] [--no-wait] [--foreground]
-      Start ds41-serve (OpenAI /v1/chat/completions, Anthropic /v1/messages, Native 1214 VL)
-      and wait until /health reports ready.
+                        [--listen 0.0.0.0] [--bind HOST:PORT] [--model <hf_or_pack>]
+                        [--engram-dir <dir>] [--model-name <id>] [--api-key <key>]
+                        [--max-conc 32] [--kv-tokens 8388608] [--ram-prefix-gib 32]
+                        [--vision] [--vision-pack <path>] [--no-dspark] [--no-wait] [--foreground]
+      Start ds41-serve (OpenAI /v1/chat/completions + /v1/responses, Anthropic /v1/messages,
+      Native 1214 VL) and wait until /health reports ready.
 
   ./janght-rtxpro restart [same flags as start; omit to reuse last start flags]
       Cleanly stop and restart ds41-serve.
@@ -289,7 +290,7 @@ cmd_start() {
     local profile="auto"
     local pack="" model_arg="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
     local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" ram_prefix_gib="" model_name="" api_key=""
-    local vision=0 no_dspark=0 no_wait=0 fg=0
+    local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --profile)               profile="$2"; shift 2 ;;
@@ -298,7 +299,7 @@ cmd_start() {
             --tokenizer)             tokenizer="$2"; shift 2 ;;
             --tp)                    tp="$2"; shift 2 ;;
             --gpus)                  gpus="$2"; shift 2 ;;
-            --engram)                engram="$2"; shift 2 ;;
+            --engram|--engram-dir)   engram="$2"; shift 2 ;;
             --bind)                  bind="$2"; shift 2 ;;
             --listen)                listen="$2"; shift 2 ;;
             --port)                  port="$2"; shift 2 ;;
@@ -308,6 +309,7 @@ cmd_start() {
             --model-name)            model_name="$2"; shift 2 ;;
             --api-key)               api_key="$2"; shift 2 ;;
             --vision)                vision=1; shift ;;
+            --vision-pack)           vision_pack="$2"; vision=1; shift 2 ;;
             --no-dspark)             no_dspark=1; shift ;;
             --no-wait)               no_wait=1; shift ;;
             --foreground)            fg=1; shift ;;
@@ -369,6 +371,11 @@ cmd_start() {
         exit 1
     fi
 
+    # Stop any existing managed instance gracefully before starting to avoid bind conflicts
+    if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
+        cmd_stop --pid-file "${PID_FILE}" || true
+    fi
+
     # Persist start arguments & port for `restart` and `status`
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${STATE_ARGS_FILE}")"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
@@ -397,13 +404,18 @@ cmd_start() {
     if [[ "${vision}" -eq 1 ]]; then
         args+=(--vision)
     fi
+    if [[ -n "${vision_pack}" ]]; then
+        args+=(--vision-pack "${vision_pack}")
+    fi
     if [[ -n "${api_key}" ]]; then
         args+=(--api-key "${api_key}")
     fi
 
+    export DS41J_PROFILE="0"
     export DS41J_ENGRAM_DIR="${engram}"
     export DS41_MAX_MODEL_LEN="1048576"
     export DS41_KV_TOKENS="${kv_tokens}"
+    export DS41J_KV_POOL_TOKENS="${kv_tokens}"
     export DS41J_RAM_PREFIX_GIB="${ram_prefix_gib}"
     export DS41_MIN_FREE_MIB="1024"
     export DS41_SERVED_MODEL_NAME="${model_name}"
@@ -443,7 +455,8 @@ cmd_start() {
         done
         if [[ "${ready}" -eq 1 ]]; then
             echo " READY!"
-            echo "[janght-rtxpro] OpenAI API    : http://${bind}/v1/chat/completions"
+            echo "[janght-rtxpro] OpenAI Chat   : http://${bind}/v1/chat/completions"
+            echo "[janght-rtxpro] OpenAI Resp   : http://${bind}/v1/responses"
             echo "[janght-rtxpro] Anthropic API : http://${bind}/v1/messages"
             echo "[janght-rtxpro] Model ID      : ${model_name}"
         else
@@ -551,7 +564,7 @@ cmd_bench() {
             --pack)      pack="$2"; shift 2 ;;
             --tp)        tp="$2"; shift 2 ;;
             --gpus)      gpus="$2"; shift 2 ;;
-            --engram)    engram="$2"; shift 2 ;;
+            --engram|--engram-dir) engram="$2"; shift 2 ;;
             --build-dir) BUILD_DIR="$2"; shift 2 ;;
             -h|--help)   usage; exit 0 ;;
             *)           extra+=("$1"); shift ;;

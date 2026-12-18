@@ -67,7 +67,8 @@ public:
     ds41_status_t health_generate(uint32_t timeout_ms);
     ds41_status_t metrics(ds41_metrics_t* out_metrics) const;
 
-    // Blocking worker loop executed on Rank 1 in 2x DGX Spark TP=2 mode
+    // Lockstep worker step (for ds41-serve --worker) & blocking worker loop (for ds41j_worker / PCIe threads)
+    ds41_status_t run_worker_once();
     int run_worker_loop();
 
 private:

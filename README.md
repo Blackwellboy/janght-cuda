@@ -62,6 +62,8 @@ Measured on **RTX PRO 6000 Blackwell Max-Q Workstation Edition (`250 W` TDP cap,
 
 ## Quickstart
 
+Use the unified top-level **`./janght`** CLI (auto-detects **DGX Spark `GB10 sm_121a`** vs **RTX PRO 6000 `sm_120a`** with identical subcommands `discover`, `install`, `pack`, `start`, `restart`, `stop`, `status`, `logs`, `bench`, identical `--engram`/`--engram-dir`, `--bind`/`--listen`/`--port`, `--max-slots`/`--max-conc`, `--kv-tokens`, `--ram-prefix-gib`, `--vision`/`--vision-pack`, `--api-key`, `--model-name`, and graceful `SIGTERM` + `CtrlOp::Shutdown` teardown), or invoke `./janght-spark` / `./janght-rtxpro` directly.
+
 ### `1× / 2× / 4×` DGX Spark (`GB10 sm_121a`)
 
 Prebuilt `aarch64` DGX Spark binaries are included in `bin/dgx-spark/` (or rebuild from source via `./janght-spark install`). ConnectX-7 200GbE/400GbE RoCEv2 peer rails are auto-detected and auto-paired at startup:
@@ -120,16 +122,18 @@ Prebuilt `aarch64` DGX Spark binaries are included in `bin/dgx-spark/` (or rebui
   - Canonical `REDUCTION_SCHEME_NONE` prefill path across all `M` (`!exact_batch_mode()`) guarantees 0-ULP bit-exact parity even on short (`M <= 16`) follow-up suffixes at arbitrary odd/unaligned boundaries.
   - Zero-duplication `900.9–905.8 MiB` 1M paged FP4 KV pool (`906 B/tok`), in-place `adopt_slot` + in-flight `SlotState::Decode` COW sharing, decoupled 128-entry `ParkedPrefixPool`, explicit `cache_breakpoint` + O(N) zero-double-BPE automatic shared-prefix breakpoints (`602.5 ms` warm TTFT @ `1,026,057` tokens on `2×` Spark = `639.7×` faster; `23.1 ms` @ `32K` on `4×` RTX PRO = `61.2×` faster), `bypass_cache` (`cache_prompt: false`), optional Host RAM L2 spill/restore (`DS41J_RAM_PREFIX_GIB`), and VL image content-hash isolation.
 - **Unified OpenAI / Anthropic / Codex API & Exact Distributed GPU Sampling (`ds41-serve` + `ds41j_affine_head.cu`)**:
-  - Endpoints: `POST /v1/chat/completions`, `POST /v1/responses` (Codex / Agents SDK, streaming + non-streaming + tools + reasoning), `POST /v1/messages` & `/anthropic/v1/messages` (+ `/count_tokens`), `POST /v1/completions`, `GET /v1/models` & `/v1/models/{id}`, `GET /health`, `OPTIONS` CORS preflight, and `--api-key` constant-time auth.
+  - Endpoints: `POST /v1/chat/completions`, `POST /v1/responses` (Codex / Agents SDK, streaming + non-streaming + tools + reasoning with accurate `reasoning_tokens`), `POST /v1/messages` & `/anthropic/v1/messages` (+ `/count_tokens`), `POST /v1/completions`, `POST /tokenize`, `GET /v1/models` & `/v1/models/{id}`, `GET /health`, `GET /metrics`, `OPTIONS` CORS preflight + `Access-Control-Allow-Origin: *` across all responses, and `--api-key` constant-time auth.
   - Exact distributed GPU `top_k -> top_p -> min_p` (4-pass 256-bin IEEE-754 float radix across `TP=1/2/4`, 0 spills, rank-invariant tie-break) + exact HF `repetition_penalty` + OpenAI `presence_penalty` / `frequency_penalty` with **zero decode slowdown**.
-  - Full `thinking: {type: disabled|enabled|adaptive}`, `reasoning.effort` / `output_config.effort` / `chat_template_kwargs.reasoning_effort`, dynamic `max_model_len - prompt_len` token cap, `prompt_cache_key`, `cache_prompt: false`, Anthropic `cache_control` + `cache_creation/read_input_tokens`, DSML tool-call parsing, and trailing assistant prefill (`prefix: true`).
+  - Full `thinking: {type: disabled|enabled|adaptive}`, `reasoning.effort` / `output_config.effort` / `chat_template_kwargs.reasoning_effort`, `stream_options.include_usage`, dynamic `max_model_len - prompt_len` token cap, `prompt_cache_key`, `cache_prompt: false`, Anthropic `cache_control` + `cache_creation/read_input_tokens`, DSML tool-call parsing, and trailing assistant prefill (`prefix: true`).
+  - Unified graceful shutdown (`SIGINT`/`SIGTERM` HTTP drain -> `ds41_engine_destroy()` -> `CtrlOp::Shutdown` broadcast to both PCIe P2P and RoCEv2 worker ranks; both `ds41j_worker` and `ds41-serve --worker` supported).
 
 ## Directory Layout
 
 ```text
 janght-cuda/
-├── janght-spark             # Top-level unified 1x/2x/4x DGX Spark (GB10 sm_121a) CLI
-├── janght-rtxpro            # Top-level unified 1x/2x/4x RTX PRO 6000 Blackwell CLI
+├── janght                   # Top-level auto-detecting unified CLI (routes Spark GB10 vs RTX PRO 6000)
+├── janght-spark             # Unified 1x/2x/4x DGX Spark (GB10 sm_121a) CLI
+├── janght-rtxpro            # Unified 1x/2x/4x RTX PRO 6000 Blackwell (sm_120a) CLI
 ├── bin/
 │   └── dgx-spark/           # Prebuilt aarch64 sm_121a binaries (libds41j.so, ds41-serve, ds41j_worker, ds41j_pack)
 ├── docs/
