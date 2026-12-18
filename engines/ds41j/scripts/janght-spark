@@ -268,12 +268,33 @@ cmd_stop() {
     echo "[janght-spark] Stopped."
 }
 
+# Host to probe /health on: the bind host, or loopback for wildcard binds.
+probe_host_for_bind() {
+    local host="${1%:*}"
+    case "${host}" in
+        ""|0.0.0.0|"[::]"|"::") echo "127.0.0.1" ;;
+        *) echo "${host}" ;;
+    esac
+}
+
+# Warn when the server will accept LAN connections without an API key.
+warn_if_open_bind() {
+    local bind="$1" api_key="$2" tool="$3"
+    case "${bind}" in
+        127.0.0.1:*|localhost:*|"[::1]":*) return 0 ;;
+    esac
+    if [[ -z "${api_key}" ]]; then
+        echo "[${tool}] WARNING: listening on ${bind} with auth OFF: anyone who can reach this host can use the model." >&2
+        echo "[${tool}]          Pass --api-key <key> (or export DS41_API_KEY), or --listen 127.0.0.1 for local-only." >&2
+    fi
+}
+
 cmd_start() {
     local orig_args=("$@")
     local profile="auto" peer="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
-    local model_name="" api_key=""
+    local model_name="" api_key="${DS41_API_KEY:-}"
     local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
 
     while [[ $# -gt 0 ]]; do
@@ -413,7 +434,9 @@ cmd_start() {
 
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${ARGS_FILE}")"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
-        printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}"
+        # May contain --api-key: keep it readable by the owner only.
+        # Recreate it, since umask doesn't tighten a file that already exists.
+        (umask 077; rm -f "${ARGS_FILE}"; printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}")
     else
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
     fi
@@ -456,7 +479,10 @@ cmd_start() {
     [[ -n "${tokenizer}" ]] && serve_args+=(--tokenizer "${tokenizer}")
     [[ "${world_size}" -eq 2 ]] && serve_args+=(--peers "${peers_arg}")
     [[ "${world_size}" -eq 2 && -n "${local_verbs}" ]] && serve_args+=(--verbs "${local_verbs}")
-    [[ -n "${api_key}" ]] && serve_args+=(--api-key "${api_key}")
+    # Pass the key through the environment (ds41-serve reads DS41_API_KEY), not argv,
+    # so it doesn't show up in `ps` output.
+    [[ -n "${api_key}" ]] && export DS41_API_KEY="${api_key}"
+    warn_if_open_bind "${bind}" "${api_key}" janght-spark
     [[ "${vision}" -eq 1 ]] && serve_args+=(--vision)
     [[ -n "${vision_pack}" ]] && serve_args+=(--vision-pack "${vision_pack}")
 
@@ -471,7 +497,7 @@ cmd_start() {
 
     if [[ "${no_wait}" -eq 0 ]]; then
         for i in $(seq 1 180); do
-            if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+            if curl -sf "http://$(probe_host_for_bind "${bind}"):${port}/health" >/dev/null 2>&1; then
                 echo "[janght-spark] READY in ${i}s (PID ${pid})"
                 echo "[janght-spark] OpenAI Chat   : http://${bind}/v1/chat/completions"
                 echo "[janght-spark] OpenAI Resp   : http://${bind}/v1/responses"

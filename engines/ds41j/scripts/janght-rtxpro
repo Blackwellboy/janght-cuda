@@ -285,11 +285,32 @@ cmd_pack() {
     "${BUILD_DIR}/ds41j_pack" --model "${model}" --out "${out}" --tp "${tp}" "${extra[@]}"
 }
 
+# Host to probe /health on: the bind host, or loopback for wildcard binds.
+probe_host_for_bind() {
+    local host="${1%:*}"
+    case "${host}" in
+        ""|0.0.0.0|"[::]"|"::") echo "127.0.0.1" ;;
+        *) echo "${host}" ;;
+    esac
+}
+
+# Warn when the server will accept LAN connections without an API key.
+warn_if_open_bind() {
+    local bind="$1" api_key="$2" tool="$3"
+    case "${bind}" in
+        127.0.0.1:*|localhost:*|"[::1]":*) return 0 ;;
+    esac
+    if [[ -z "${api_key}" ]]; then
+        echo "[${tool}] WARNING: listening on ${bind} with auth OFF: anyone who can reach this host can use the model." >&2
+        echo "[${tool}]          Pass --api-key <key> (or export DS41_API_KEY), or --listen 127.0.0.1 for local-only." >&2
+    fi
+}
+
 cmd_start() {
     local orig_args=("$@")
     local profile="auto"
     local pack="" model_arg="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
-    local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" ram_prefix_gib="" model_name="" api_key=""
+    local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" ram_prefix_gib="" model_name="" api_key="${DS41_API_KEY:-}"
     local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -379,7 +400,9 @@ cmd_start() {
     # Persist start arguments & port for `restart` and `status`
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${STATE_ARGS_FILE}")"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
-        printf '%q ' "${orig_args[@]}" > "${STATE_ARGS_FILE}"
+        # May contain --api-key: keep it readable by the owner only.
+        # Recreate it, since umask doesn't tighten a file that already exists.
+        (umask 077; rm -f "${STATE_ARGS_FILE}"; printf '%q ' "${orig_args[@]}" > "${STATE_ARGS_FILE}")
     else
         printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
     fi
@@ -407,9 +430,12 @@ cmd_start() {
     if [[ -n "${vision_pack}" ]]; then
         args+=(--vision-pack "${vision_pack}")
     fi
+    # Pass the key through the environment (ds41-serve reads DS41_API_KEY), not argv,
+    # so it doesn't show up in `ps` output.
     if [[ -n "${api_key}" ]]; then
-        args+=(--api-key "${api_key}")
+        export DS41_API_KEY="${api_key}"
     fi
+    warn_if_open_bind "${bind}" "${api_key}" janght-rtxpro
 
     export DS41J_PROFILE="0"
     export DS41J_ENGRAM_DIR="${engram}"
@@ -438,7 +464,9 @@ cmd_start() {
     echo "[janght-rtxpro] Launched PID ${pid} | log: ${LOG_FILE}"
 
     if [[ "${no_wait}" -eq 0 ]] && command -v curl >/dev/null 2>&1; then
-        echo -n "[janght-rtxpro] Waiting for http://127.0.0.1:${port}/health "
+        local probe_host
+        probe_host="$(probe_host_for_bind "${bind}")"
+        echo -n "[janght-rtxpro] Waiting for http://${probe_host}:${port}/health "
         local ready=0
         for _ in $(seq 1 180); do
             if ! kill -0 "${pid}" 2>/dev/null; then
@@ -446,7 +474,7 @@ cmd_start() {
                 tail -n 40 "${LOG_FILE}" >&2 || true
                 exit 1
             fi
-            if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+            if curl -sf "http://${probe_host}:${port}/health" >/dev/null 2>&1; then
                 ready=1
                 break
             fi
