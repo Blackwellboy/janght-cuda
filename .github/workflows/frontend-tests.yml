@@ -1,0 +1,34 @@
+name: ds41-serve frontend tests
+
+on:
+  push:
+    paths:
+      - "engines/ds41j/front/**"
+      - "engines/ds41j/include/ds41_fast.h"
+      - "engines/ds41j/tests/mock/**"
+      - ".github/workflows/frontend-tests.yml"
+  pull_request:
+    paths:
+      - "engines/ds41j/front/**"
+      - "engines/ds41j/include/ds41_fast.h"
+      - "engines/ds41j/tests/mock/**"
+      - ".github/workflows/frontend-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CPU mock engine
+        run: make -C engines/ds41j/tests/mock
+      - name: cargo test
+        working-directory: engines/ds41j/front
+        run: cargo test --release --locked
