@@ -865,6 +865,7 @@ void Engine::forward_chunk(
 
     int row_off = 0;
     int last_idx_row_off = 0;
+    int l20_cand_row_off = 0;
     int M_cur   = M;
     int pos_cur = start_pos;
     bool need_kick_next_l1 = false;
@@ -1509,9 +1510,12 @@ void Engine::forward_chunk(
             }
             if (is_idx_src_layer(l)) {
                 last_idx_row_off = row_off;
+                if (l == kCandidateSourceLayer) l20_cand_row_off = row_off;
+                const int cand_off = (l > kCandidateSourceLayer) ? (row_off - l20_cand_row_off) : 0;
                 attn::csa2_run_indexer(kv_pool_, aws_, mws_, slot_idx, l, ksrc, ratio,
                                        x_att_in, d_qr_, lw, d_yarn_inv_freq_,
-                                       pos_cur, M_cur, stream_, &comm_);
+                                       pos_cur, M_cur, stream_, &comm_,
+                                       /*topk_row_off=*/0, /*cand_row_off=*/cand_off);
                 if (kv_pool_.kv_world_size() > 1) {
                     attn::csa2_stage_dcp_topk_kv(kv_pool_, aws_, slot_idx, ksrc, ratio,
                                                  nullptr, pos_cur, M_cur, stream_, &comm_);

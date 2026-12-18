@@ -354,7 +354,8 @@ void csa2_run_indexer(
     int start_pos, int M,
     cudaStream_t s,
     comm::DirectComm* comm = nullptr,
-    int topk_row_off = 0
+    int topk_row_off = 0,
+    int cand_row_off = -1
 );
 
 // Pack C7 Batched CSA2 Sparse Indexer across B=2..16 slots:

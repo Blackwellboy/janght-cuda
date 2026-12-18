@@ -1443,6 +1443,7 @@ __device__ __forceinline__ void mma_mxf4_m16n8k64_b(
 }
 
 __device__ __forceinline__ uint32_t float_to_sortable_u32(float f) {
+    if (f == 0.0f) f = 0.0f; // Canonicalize -0.0f -> +0.0f for deterministic ordering
     uint32_t u = __float_as_uint(f);
     uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return u ^ mask;
@@ -1744,12 +1745,13 @@ __global__ void __launch_bounds__(128, 4) k_csa2_mxfp4_pruned_topk(
     __shared__ float               s_iw[32];             //   128 B
     __shared__ float               s_qnorm[32];          //   128 B
     __shared__ alignas(16) __half  s_cent[128];          //   256 B
-    __shared__ float               s_ub_w[4];            //    16 B
+    __shared__ float               s_ub_w[8];            //    32 B (4 raw + 4 abs Higham slack)
     __shared__ float               s_page_sc[64];        //   256 B
     __shared__ float               s_cand_sc[1024];      // 4,096 B
     __shared__ int32_t             s_cand_id[1024];      // 4,096 B
     __shared__ int                 s_cnt;
     __shared__ float               s_tau;
+    __shared__ float               s_cur_tau;
 
     // Load Query q ONCE into SMEM (reused across all pages!)
     {
@@ -1811,15 +1813,21 @@ __global__ void __launch_bounds__(128, 4) k_csa2_mxfp4_pruned_topk(
         if (pid < 0 || (pid & (pk.kv_world_size - 1)) != pk.kv_rank) continue;
         const int lpid = pid >> pk.kv_shift;
 
-        // Refresh global tightest lower bound tau across splits
-        float cur_tau = s_tau;
-        if (d_global_tau != nullptr) {
-            uint32_t gu = *reinterpret_cast<const volatile uint32_t*>(&d_global_tau[q]);
-            if (gu != 0u) {
-                float gtau = sortable_u32_to_float(gu);
-                if (gtau > cur_tau) cur_tau = gtau;
+        // Refresh global tightest lower bound tau across splits ONCE via tid==0 -> CTA-uniform!
+        // Prevents warp-divergent volatile reads across concurrent atomicMax updates before __syncthreads()!
+        if (tid == 0) {
+            float ct = s_tau;
+            if (d_global_tau != nullptr) {
+                uint32_t gu = *reinterpret_cast<const volatile uint32_t*>(&d_global_tau[q]);
+                if (gu != 0u) {
+                    float gtau = sortable_u32_to_float(gu);
+                    if (gtau > ct) ct = gtau;
+                }
             }
+            s_cur_tau = ct;
         }
+        __syncthreads();
+        const float cur_tau = s_cur_tau;
 
         // 1. Higham-Certified 64-Page Centroid Pruning Check (0/512 diffs mathematically guaranteed!)
         //    Pack C5: 4 lanes/head x 8 heads/warp in parallel -> ONLY 2 shuffles instead of 40 (20x fewer shuffles!)
@@ -1835,41 +1843,60 @@ __global__ void __launch_bounds__(128, 4) k_csa2_mxfp4_pruned_topk(
                 const uint4* cp = reinterpret_cast<const uint4*>(&s_cent[seg * 32]);
                 const uint4* qp = reinterpret_cast<const uint4*>(&s_iq_h[h][seg * 32]);
                 float dot = 0.0f;
+                float abs_dot = 0.0f;
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
                     const uint4 cv = cp[u];
                     const uint4 qv = qp[u];
-                    const __half2 c0 = *reinterpret_cast<const __half2*>(&cv.x);
-                    const __half2 q0 = *reinterpret_cast<const __half2*>(&qv.x);
-                    const __half2 c1 = *reinterpret_cast<const __half2*>(&cv.y);
-                    const __half2 q1 = *reinterpret_cast<const __half2*>(&qv.y);
-                    const __half2 c2 = *reinterpret_cast<const __half2*>(&cv.z);
-                    const __half2 q2 = *reinterpret_cast<const __half2*>(&qv.z);
-                    const __half2 c3 = *reinterpret_cast<const __half2*>(&cv.w);
-                    const __half2 q3 = *reinterpret_cast<const __half2*>(&qv.w);
-                    const float2 p0 = __half22float2(__hmul2(c0, q0));
-                    const float2 p1 = __half22float2(__hmul2(c1, q1));
-                    const float2 p2 = __half22float2(__hmul2(c2, q2));
-                    const float2 p3 = __half22float2(__hmul2(c3, q3));
-                    dot += (p0.x + p0.y) + (p1.x + p1.y) + (p2.x + p2.y) + (p3.x + p3.y);
+                    const float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(&cv.x));
+                    const float2 q0 = __half22float2(*reinterpret_cast<const __half2*>(&qv.x));
+                    const float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(&cv.y));
+                    const float2 q1 = __half22float2(*reinterpret_cast<const __half2*>(&qv.y));
+                    const float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(&cv.z));
+                    const float2 q2 = __half22float2(*reinterpret_cast<const __half2*>(&qv.z));
+                    const float2 c3 = __half22float2(*reinterpret_cast<const __half2*>(&cv.w));
+                    const float2 q3 = __half22float2(*reinterpret_cast<const __half2*>(&qv.w));
+                    const float p0x = c0.x * q0.x, p0y = c0.y * q0.y;
+                    const float p1x = c1.x * q1.x, p1y = c1.y * q1.y;
+                    const float p2x = c2.x * q2.x, p2y = c2.y * q2.y;
+                    const float p3x = c3.x * q3.x, p3y = c3.y * q3.y;
+                    dot     += (p0x + p0y) + (p1x + p1y) + (p2x + p2y) + (p3x + p3y);
+                    abs_dot += (fabsf(p0x) + fabsf(p0y)) + (fabsf(p1x) + fabsf(p1y)) +
+                               (fabsf(p2x) + fabsf(p2y)) + (fabsf(p3x) + fabsf(p3y));
                 }
-                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
-                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                dot     += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot     += __shfl_xor_sync(0xffffffffu, dot, 1);
+                abs_dot += __shfl_xor_sync(0xffffffffu, abs_dot, 2);
+                abs_dot += __shfl_xor_sync(0xffffffffu, abs_dot, 1);
                 float contrib = 0.0f;
+                float abs_term = 0.0f;
                 if (seg == 0) {
                     const float w = s_iw[h];
                     const float dmax = s_qnorm[h] * rad;
-                    const float bound = (w >= 0.0f) ? fmaxf(dot + dmax, 0.0f) : fmaxf(dot - dmax, 0.0f);
-                    contrib = w * bound;
+                    if (isfinite(dot) && isfinite(abs_dot) && isfinite(dmax)) {
+                        const float bound = (w >= 0.0f) ? fmaxf(dot + dmax, 0.0f) : fmaxf(dot - dmax, 0.0f);
+                        contrib  = w * bound;
+                        abs_term = fabsf(w) * (abs_dot + dmax);
+                    } else {
+                        contrib  = 1e30f; // Non-finite FP16 query/centroid -> never prune!
+                        abs_term = 0.0f;
+                    }
                 }
-                contrib += __shfl_xor_sync(0xffffffffu, contrib, 16);
-                contrib += __shfl_xor_sync(0xffffffffu, contrib, 8);
-                contrib += __shfl_xor_sync(0xffffffffu, contrib, 4);
-                if (lane == 0) s_ub_w[warp] = contrib;
+                contrib  += __shfl_xor_sync(0xffffffffu, contrib, 16);
+                contrib  += __shfl_xor_sync(0xffffffffu, contrib, 8);
+                contrib  += __shfl_xor_sync(0xffffffffu, contrib, 4);
+                abs_term += __shfl_xor_sync(0xffffffffu, abs_term, 16);
+                abs_term += __shfl_xor_sync(0xffffffffu, abs_term, 8);
+                abs_term += __shfl_xor_sync(0xffffffffu, abs_term, 4);
+                if (lane == 0) {
+                    s_ub_w[warp] = contrib;
+                    s_ub_w[4 + warp] = abs_term;
+                }
                 __syncthreads();
                 const float ub_raw = s_ub_w[0] + s_ub_w[1] + s_ub_w[2] + s_ub_w[3];
-                const float ub_cert = ub_raw + 2e-4f * fabsf(ub_raw) + 2e-5f;
-                if (ub_cert < cur_tau) continue; // Certified mathematically impossible to enter Top-512!
+                const float ub_abs = s_ub_w[4] + s_ub_w[5] + s_ub_w[6] + s_ub_w[7];
+                const float ub_cert = ub_raw + 2e-3f * ub_abs + 1e-3f;
+                if (isfinite(ub_cert) && ub_cert < cur_tau) continue; // Certified mathematically impossible to enter Top-512!
             }
         }
 
@@ -2524,21 +2551,38 @@ __global__ void __launch_bounds__(256, 2) k_radix_topk_select(
 
     if (tid == 0) {
         uint32_t cnt = s_out_cnt;
-        const int n_ties = min(s_nties, kCandidateTopKBlocks);
-        if (cnt < static_cast<uint32_t>(K_out) && n_ties > 0) {
-            for (int a = 0; a < n_ties; ++a) s_ties[a] = map_i(s_ties[a]);
-            for (int a = 1; a < n_ties; ++a) {
-                int32_t v = s_ties[a];
-                int b = a - 1;
-                while (b >= 0 && s_ties[b] > v) { s_ties[b + 1] = s_ties[b]; --b; }
-                s_ties[b + 1] = v;
-            }
-            const float thresh_f = sortable_u32_to_float(thresh);
-            for (int a = 0; a < n_ties && cnt < static_cast<uint32_t>(K_out); ++a) {
-                if (s_ties[a] >= 0) {
-                    if (dst_p) dst_p[cnt] = attn::ScoreIdx{thresh_f, s_ties[a]};
-                    if (dst_idx) dst_idx[cnt] = s_ties[a];
-                    ++cnt;
+        const float thresh_f = sortable_u32_to_float(thresh);
+        if (cnt < static_cast<uint32_t>(K_out) && s_nties > 0) {
+            if (s_nties <= kCandidateTopKBlocks) {
+                const int n_ties = s_nties;
+                for (int a = 0; a < n_ties; ++a) s_ties[a] = map_i(s_ties[a]);
+                for (int a = 1; a < n_ties; ++a) {
+                    int32_t v = s_ties[a];
+                    int b = a - 1;
+                    while (b >= 0 && s_ties[b] > v) { s_ties[b + 1] = s_ties[b]; --b; }
+                    s_ties[b + 1] = v;
+                }
+                for (int a = 0; a < n_ties && cnt < static_cast<uint32_t>(K_out); ++a) {
+                    if (s_ties[a] >= 0) {
+                        if (dst_p) dst_p[cnt] = attn::ScoreIdx{thresh_f, s_ties[a]};
+                        if (dst_idx) dst_idx[cnt] = s_ties[a];
+                        ++cnt;
+                    }
+                }
+            } else {
+                // Overflow-safe exact ascending-idx scan when >2048 ties occur (e.g. score==0.0f at 32K-1M!):
+                // `i` and `map_i(i)` are strictly monotonic ascending -> 100% deterministic lowest-idx selection!
+                for (int i = 0; i < n_valid && cnt < static_cast<uint32_t>(K_out); ++i) {
+                    const float sc = srow[i];
+                    if (sc <= -1e29f) continue;
+                    if (float_to_sortable_u32(sc) == thresh) {
+                        const int val = map_i(i);
+                        if (val >= 0) {
+                            if (dst_p) dst_p[cnt] = attn::ScoreIdx{thresh_f, val};
+                            if (dst_idx) dst_idx[cnt] = val;
+                            ++cnt;
+                        }
+                    }
                 }
             }
         }
@@ -2696,24 +2740,85 @@ __global__ void __launch_bounds__(256, 2) k_merge_distributed_topk(
         }
         __syncthreads();
 
-        // Canonical ascending-idx tie break over ONLY the parallel-collected ties (typically 1..4 items!)
-        if (tid == 0) {
-            uint32_t cnt = s_out_cnt;
-            const int n_ties = min(s_nties, kCandidateTopKBlocks);
-            if (cnt < static_cast<uint32_t>(K_out) && n_ties > 0) {
-                for (int a = 1; a < n_ties; ++a) {
-                    int32_t v = s_ties[a];
-                    int b = a - 1;
-                    while (b >= 0 && s_ties[b] > v) { s_ties[b + 1] = s_ties[b]; --b; }
-                    s_ties[b + 1] = v;
+        // Canonical ascending-idx tie break (overflow-safe even when s_nties > 2048 at 32K-1M!):
+        if (s_nties <= kCandidateTopKBlocks) {
+            if (tid == 0) {
+                uint32_t cnt = s_out_cnt;
+                const int n_ties = s_nties;
+                if (cnt < static_cast<uint32_t>(K_out) && n_ties > 0) {
+                    for (int a = 1; a < n_ties; ++a) {
+                        int32_t v = s_ties[a];
+                        int b = a - 1;
+                        while (b >= 0 && s_ties[b] > v) { s_ties[b + 1] = s_ties[b]; --b; }
+                        s_ties[b + 1] = v;
+                    }
+                    for (int a = 0; a < n_ties && cnt < static_cast<uint32_t>(K_out); ++a) {
+                        s_out_idx[cnt++] = s_ties[a];
+                    }
                 }
-                for (int a = 0; a < n_ties && cnt < static_cast<uint32_t>(K_out); ++a) {
-                    s_out_idx[cnt++] = s_ties[a];
-                }
+                while (cnt < static_cast<uint32_t>(K_out)) s_out_idx[cnt++] = -1;
             }
-            while (cnt < static_cast<uint32_t>(K_out)) s_out_idx[cnt++] = -1;
+            __syncthreads();
+        } else {
+            // Exact 2-pass 11-bit parallel radix selection on `it.idx` (covers 0..4,194,303, 0 extra SMEM!)
+            // Finds exact `rem`-th smallest `it.idx` across all `s_nties` ties -> 100.000% deterministic!
+            if (tid == 0) {
+                s_prefix = 0u;
+                s_k_rem  = (s_out_cnt < static_cast<uint32_t>(K_out))
+                               ? (static_cast<uint32_t>(K_out) - s_out_cnt) : 0u;
+            }
+            __syncthreads();
+            if (s_k_rem > 0u) {
+                constexpr int id_shifts[2]      = {11, 0};
+                constexpr uint32_t id_pmasks[2] = {0u, 0xFFE00000u >> 10}; // 0x003FF800u
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+                    __syncthreads();
+                    const uint32_t pfx = s_prefix;
+                    const uint32_t pm  = id_pmasks[pass];
+                    const int sh       = id_shifts[pass];
+                    for (int i = tid; i < N_tot; i += 256) {
+                        attn::ScoreIdx it = load_item(i);
+                        if (it.idx < 0 || it.score <= -1e29f) continue;
+                        if (float_to_sortable_u32(it.score) != thresh) continue;
+                        const uint32_t idu = static_cast<uint32_t>(it.idx);
+                        if (pass == 0 || (idu & pm) == pfx) {
+                            atomicAdd(&s_hist[(idu >> sh) & 2047u], 1u);
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        uint32_t acc = 0u;
+                        const uint32_t target = s_k_rem;
+                        int chosen = 2047;
+                        for (int b = 0; b < 2048; ++b) {
+                            const uint32_t c = s_hist[b];
+                            if (acc + c >= target) {
+                                chosen = b;
+                                s_k_rem = target - acc;
+                                break;
+                            }
+                            acc += c;
+                        }
+                        s_prefix = pfx | (static_cast<uint32_t>(chosen) << sh);
+                    }
+                    __syncthreads();
+                }
+                const int32_t idx_thresh = static_cast<int32_t>(s_prefix);
+                for (int i = tid; i < N_tot; i += 256) {
+                    attn::ScoreIdx it = load_item(i);
+                    if (it.idx < 0 || it.score <= -1e29f) continue;
+                    if (float_to_sortable_u32(it.score) == thresh && it.idx <= idx_thresh) {
+                        uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                        if (pos < static_cast<uint32_t>(K_out)) s_out_idx[pos] = it.idx;
+                    }
+                }
+                __syncthreads();
+            }
+            const uint32_t cnt = s_out_cnt;
+            for (uint32_t i = cnt + tid; i < static_cast<uint32_t>(K_out); i += 256) s_out_idx[i] = -1;
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (K_out == kIndexTopK) {
@@ -4969,11 +5074,13 @@ void csa2_run_indexer(
     int start_pos, int M,
     cudaStream_t s,
     comm::DirectComm* comm,
-    int topk_row_off
+    int topk_row_off,
+    int cand_row_off
 ) {
+    const int c_off = (cand_row_off >= 0) ? cand_row_off : topk_row_off;
     int32_t* topk_base = aws.d_topk_comp + static_cast<size_t>(topk_row_off) * kIndexTopK;
-    int32_t* cand_blk_base = aws.d_cand_blocks + static_cast<size_t>(topk_row_off) * kCandidateTopKBlocks;
-    int32_t* cand_cnt_base = aws.d_cand_count + topk_row_off;
+    int32_t* cand_blk_base = aws.d_cand_blocks + static_cast<size_t>(c_off) * kCandidateTopKBlocks;
+    int32_t* cand_cnt_base = aws.d_cand_count + c_off;
     const int c_len_max = pool.slot(slot).comp_len[kv_src_idx];
     if (c_len_max <= 0) {
         CUDA_CHECK(cudaMemsetAsync(topk_base, 0xFF, static_cast<size_t>(M) * kIndexTopK * sizeof(int32_t), s));
