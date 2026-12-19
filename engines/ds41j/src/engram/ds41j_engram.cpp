@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -273,26 +275,35 @@ struct RawIoUring {
         __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
 
         uint32_t completed = 0;
-        long ret = ::syscall(__NR_io_uring_enter, ring_fd, count, count, IORING_ENTER_GETEVENTS, nullptr, 0);
+        long ret = 0;
+        do {
+            ret = ::syscall(__NR_io_uring_enter, ring_fd, count, count, IORING_ENTER_GETEVENTS, nullptr, 0);
+        } while (ret < 0 && errno == EINTR);
         if (ret < 0) return false;
 
         uint32_t c_head = *cq_head;
         const uint32_t c_mask = *cq_mask;
+        bool any_err = false;
         while (completed < count) {
             uint32_t c_tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
             if (c_head == c_tail) {
-                ::syscall(__NR_io_uring_enter, ring_fd, 0, count - completed, IORING_ENTER_GETEVENTS, nullptr, 0);
+                long r = ::syscall(__NR_io_uring_enter, ring_fd, 0, count - completed, IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) {
+                    __atomic_store_n(cq_head, c_head, __ATOMIC_RELEASE);
+                    return false;
+                }
                 continue;
             }
             while (c_head != c_tail && completed < count) {
                 const struct io_uring_cqe& cqe = cqes[c_head & c_mask];
-                if (cqe.res < 0) return false;
+                if (cqe.res < 0) any_err = true;
                 ++c_head;
                 ++completed;
             }
             __atomic_store_n(cq_head, c_head, __ATOMIC_RELEASE);
         }
-        return true;
+        return !any_err;
     }
 };
 
@@ -547,7 +558,117 @@ struct EngramStore::Impl {
     std::atomic<uint64_t> stat_ssd_reads{0};
     std::atomic<uint64_t> stat_ssd_bytes{0};
 
+    // Small reads (a decode step's few dozen rows) go out from the calling thread on a serialized per-layer ring.
+    RawIoUring quick[2];
+    std::mutex quick_mu[2];
+    std::atomic<int> bulk_active{0};
+    static constexpr size_t kQuickRows = 256;
+    static bool quick_on() {
+        static const bool v = [] {
+            const char* e = std::getenv("DS41J_ENGRAM_QUICK");
+            return !e || std::atoi(e) != 0;
+        }();
+        return v;
+    }
+
+    static inline void cpu_relax() noexcept {
+#if defined(__aarch64__)
+        __asm__ __volatile__("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+        __asm__ __volatile__("pause" ::: "memory");
+#endif
+    }
+
+    bool quick_read(int l, const std::vector<int64_t>& uniq, uint8_t* out_w, uint8_t* out_s) {
+        if (uniq.empty()) return true;
+        if (!quick_on()) return false;
+        const auto& lf = files[l];
+        const size_t max_rows = lf.scale_ram ? (2 * kQuickRows) : kQuickRows;
+        if (uniq.size() > max_rows) return false;
+        std::lock_guard<std::mutex> qlk(quick_mu[l]);
+        RawIoUring& ring = quick[l];
+        if (ring.ring_fd < 0) return false;
+        const int fd = using_dio ? lf.fd_dio : lf.fd_buf;
+        const uint64_t mask = using_dio ? ~static_cast<uint64_t>(dio_align - 1u) : ~0ULL;
+        RawIoUring::ReadReq rq[2 * kQuickRows];
+        uint32_t w_at[2 * kQuickRows], s_at[kQuickRows], n = 0;
+        uint64_t bytes = 0;
+        auto put = [&](uint64_t abs, uint32_t len) {
+            const uint64_t al = abs & mask;
+            const uint32_t pre = static_cast<uint32_t>(abs - al);
+            const uint32_t rl = using_dio ? ((pre + len + dio_align - 1u) & ~(dio_align - 1u)) : len;
+            const uint32_t buf = n * slot_stride;
+            rq[n++] = {fd, al, rl, buf};
+            bytes += rl;
+            return buf + pre;
+        };
+        for (size_t j = 0; j < uniq.size(); ++j) {
+            const uint64_t row = static_cast<uint64_t>(uniq[j]);
+            w_at[j] = put(lf.w_off + row * 256ULL, 256u);
+            if (!lf.scale_ram) s_at[j] = put(lf.s_off + row * 8ULL, 8u);
+        }
+        if (!ring.submit_and_wait(rq, n)) return false;
+        for (size_t j = 0; j < uniq.size(); ++j) {
+            std::memcpy(out_w + j * 256ULL, ring.reg_buf + w_at[j], 256);
+            std::memcpy(out_s + j * 8ULL,
+                        lf.scale_ram ? (lf.scale_ram + static_cast<uint64_t>(uniq[j]) * 8ULL) : (ring.reg_buf + s_at[j]), 8);
+        }
+        stat_ssd_reads.fetch_add(n, std::memory_order_relaxed);
+        stat_ssd_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        return true;
+    }
+
+    // One standing thread per layer runs packed prefetches: spins briefly after decode jobs (unless bulk prefill is active), then sleeps.
+    struct Standing {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        std::atomic<uint64_t> posted{0};
+        std::atomic<bool> stop{false};
+        std::vector<int64_t> ids;
+        int n_tokens = 0;
+        uint8_t* out = nullptr;
+    } standing[2];
+
+    void standing_loop(int l) {
+        Standing& w = standing[l];
+        uint64_t seen = 0;
+        int last_n_tokens = 0;
+        while (true) {
+            bool got = (w.posted.load(std::memory_order_acquire) != seen);
+            if (!got && last_n_tokens > 0 && last_n_tokens <= 64 && bulk_active.load(std::memory_order_relaxed) == 0) {
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+                unsigned k = 0;
+                while (!(got = (w.posted.load(std::memory_order_acquire) != seen)) &&
+                       !w.stop.load(std::memory_order_relaxed) &&
+                       bulk_active.load(std::memory_order_relaxed) == 0) {
+                    cpu_relax();
+                    if ((++k & 255u) == 0u && std::chrono::steady_clock::now() > until) break;
+                }
+            }
+            if (!got) {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] {
+                    return w.stop.load(std::memory_order_acquire) || w.posted.load(std::memory_order_acquire) != seen;
+                });
+            }
+            if (w.stop.load(std::memory_order_acquire)) return;
+            ++seen;
+            last_n_tokens = w.n_tokens;
+            pf_ok[l] = fetch_core(l, w.ids.data(), w.n_tokens, w.out, nullptr);
+            {
+                std::lock_guard<std::mutex> lk(w.done_mu);
+                pf_done[l].store(true, std::memory_order_release);
+            }
+            w.done_cv.notify_all();
+        }
+    }
+
     void run_workers(WorkMode mode, int layer_slot) {
+        const bool is_bulk = (mode != WorkMode::SmallUniq);
+        if (is_bulk) bulk_active.fetch_add(1, std::memory_order_relaxed);
         std::unique_lock<std::mutex> lk(work_mu);
         work_mode = mode;
         cur_layer_slot = layer_slot;
@@ -555,6 +676,7 @@ struct EngramStore::Impl {
         ++gen;
         work_cv.notify_all();
         done_cv.wait(lk, [&] { return active_workers == 0; });
+        if (is_bulk) bulk_active.fetch_sub(1, std::memory_order_relaxed);
     }
 
     void worker_loop(int wid) {
@@ -996,7 +1118,7 @@ struct EngramStore::Impl {
 
         std::vector<uint8_t> miss_fp8(miss_uniq.size() * 256ULL);
         std::vector<uint8_t> miss_sc(miss_uniq.size() * 8ULL);
-        {
+        if (!quick_read(layer_slot, miss_uniq, miss_fp8.data(), miss_sc.data())) {
             std::lock_guard<std::mutex> blk(bulk_mu);
             cur_uniq = &miss_uniq;
             cur_out_uniq_fp8 = &miss_fp8;
@@ -1200,6 +1322,12 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
     for (int w = 0; w < nw; ++w) {
         impl->workers[w].th = std::thread([impl, w]() { impl->worker_loop(w); });
     }
+    if (Impl::quick_on()) {
+        for (int l = 0; l < 2; ++l) {
+            (void)impl->quick[l].init(2 * Impl::kQuickRows * static_cast<size_t>(impl->slot_stride));
+            impl->standing[l].th = std::thread([impl, l]() { impl->standing_loop(l); });
+        }
+    }
 
     // Background 25 ms APST NVMe keepalive thread
     if (cfg.apst_keepalive_ms > 0 && impl->using_dio) {
@@ -1225,6 +1353,12 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
 void EngramStore::destroy() {
     if (!impl_) return;
     for (int l = 0; l < 2; ++l) wait_prefetch(l);
+    for (auto& w : impl_->standing) {
+        { std::lock_guard<std::mutex> lk(w.mu); w.stop.store(true, std::memory_order_release); }
+        w.cv.notify_one();
+        if (w.th.joinable()) w.th.join();
+    }
+    for (auto& q : impl_->quick) q.destroy();
     impl_->apst_stop.store(true, std::memory_order_relaxed);
     if (impl_->apst_th.joinable()) impl_->apst_th.join();
     {
@@ -1349,6 +1483,18 @@ void EngramStore::begin_prefetch(int layer_slot, const int64_t* row_ids, int n_t
 void EngramStore::begin_prefetch_packed_fp8(int layer_slot, const int64_t* row_ids, int n_tokens, uint8_t* out_packed) {
     if (!impl_ || layer_slot < 0 || layer_slot > 1) return;
     wait_prefetch(layer_slot);
+    if (n_tokens <= 0) return;
+    if (Impl::quick_on() && impl_->standing[layer_slot].th.joinable()) {
+        auto& w = impl_->standing[layer_slot];
+        w.ids.assign(row_ids, row_ids + static_cast<size_t>(n_tokens) * kEngramRowsPerTok);
+        w.n_tokens = n_tokens;
+        w.out = out_packed;
+        impl_->pf_active[layer_slot] = true;
+        impl_->pf_done[layer_slot].store(false, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(w.mu); w.posted.fetch_add(1, std::memory_order_release); }
+        w.cv.notify_one();
+        return;
+    }
     std::vector<int64_t> ids_copy(row_ids, row_ids + static_cast<size_t>(n_tokens) * kEngramRowsPerTok);
     impl_->pf_active[layer_slot] = true;
     impl_->pf_done[layer_slot].store(false, std::memory_order_release);
@@ -1366,7 +1512,21 @@ bool EngramStore::is_prefetch_done(int layer_slot) const noexcept {
 bool EngramStore::wait_prefetch(int layer_slot) {
     if (!impl_ || layer_slot < 0 || layer_slot > 1) return true;
     if (impl_->pf_active[layer_slot]) {
-        if (impl_->pf_thread[layer_slot].joinable()) impl_->pf_thread[layer_slot].join();
+        if (impl_->pf_thread[layer_slot].joinable()) {
+            impl_->pf_thread[layer_slot].join();
+        } else if (!impl_->pf_done[layer_slot].load(std::memory_order_acquire)) {
+            const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+            unsigned k = 0;
+            while (!impl_->pf_done[layer_slot].load(std::memory_order_acquire)) {
+                Impl::cpu_relax();
+                if ((++k & 255u) == 0u && std::chrono::steady_clock::now() > spin_until) {
+                    auto& w = impl_->standing[layer_slot];
+                    std::unique_lock<std::mutex> lk(w.done_mu);
+                    w.done_cv.wait(lk, [&] { return impl_->pf_done[layer_slot].load(std::memory_order_acquire); });
+                    break;
+                }
+            }
+        }
         impl_->pf_active[layer_slot] = false;
         impl_->pf_done[layer_slot].store(true, std::memory_order_release);
     }
