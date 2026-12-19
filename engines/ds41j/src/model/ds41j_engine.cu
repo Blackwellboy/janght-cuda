@@ -15,6 +15,7 @@
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
+#include "ds41j_hostt.h"
 #include "ds41j_engine.h"
 
 #include <cuda_bf16.h>
@@ -2490,7 +2491,13 @@ void Engine::forward_batch_meta(
 
     // Host Gap A: Layer 1 Engram H2D + overlap L14 NVMe fetch
     if (engram_mode_ > 0 && weights_.layers[1].engram_wkv.valid() && fetch_engram_here) {
-        engram_.wait_prefetch(0);
+        if (hostt::in_uma_step()) {
+            const double t_w = hostt::now();
+            engram_.wait_prefetch(0);
+            hostt::add(hostt::kWaitL1, hostt::now() - t_w);
+        } else {
+            engram_.wait_prefetch(0);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l1_,
                                    static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                    cudaMemcpyHostToDevice, stream_));
@@ -2527,7 +2534,13 @@ void Engine::forward_batch_meta(
 
     // Host Gap B: Layer 14 Engram H2D (0.000 ms wait since overlapped across L2..L13!)
     if (engram_mode_ > 0 && weights_.layers[14].engram_wkv.valid() && fetch_engram_here) {
-        engram_.wait_prefetch(1);
+        if (hostt::in_uma_step()) {
+            const double t_w = hostt::now();
+            engram_.wait_prefetch(1);
+            hostt::add(hostt::kWaitL14, hostt::now() - t_w);
+        } else {
+            engram_.wait_prefetch(1);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l14_,
                                    static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                    cudaMemcpyHostToDevice, stream_));
@@ -3930,6 +3943,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 }
             }
         }
+        hostt::reset_idle();
         steps_total_.fetch_add(1);
         if (out_count) *out_count = n_out;
         return DS41_OK;
@@ -3971,6 +3985,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     //   (Strictly guarded by `weights_.is_uma` -> 0 lines executed on RTX PRO!)
     // ========================================================================
     if (weights_.is_uma) {
+        hostt::UmaScope hostt_scope;
+        hostt::lap(hostt::kIdle);
         using Clock = std::chrono::steady_clock;
         static const bool conf_plan_on = []() {
             const char* e = std::getenv("DS41J_CONF_PLAN");
@@ -4112,6 +4128,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         if (comm_.is_distributed()) {
             comm_.bcast_ctrl(&ctrl_plan, sizeof(ctrl_plan));
         }
+        hostt::lap(hostt::kPlan);
         const int32_t* h_desired_k = ctrl_plan.desired_k;
 
         // Collect neural vs SAM slots
@@ -4236,6 +4253,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
 
         // Per-Token Platt-Calibrated mtp_2_confidence_head Renewal Planner (BOTH B == 1 + Y-Tree AND Batched B >= 2!)
+        hostt::lap(hostt::kDraft);
         int orig_neural_k[kMaxBatchSlots]{};
         for (int b = 0; b < uma_b; ++b) orig_neural_k[b] = b_neural_k[b];
 
@@ -4457,6 +4475,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             }
         }
 
+        hostt::lap(hostt::kPick);
         // Build verification segments + optional Zero-Duplicate Y-Tree Fork segment!
         BatchSegment segs_u[kMaxBatchSlots]{};
         int32_t batch_toks_u[kMaxVerifyRows]{};
@@ -4620,6 +4639,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         const bool need_dspark_taps = (!disable_spec_ && dspark_.available());
         captured_graph_in_step_ = false;
         auto tv0 = Clock::now();
+        hostt::lap(hostt::kPrep);
         forward_batch_meta(segs_u, B_exec, total_M, batch_toks_u, /*engram_l1_prefetched=*/fetch_engram_early,
                            need_dspark_taps, all_greedy_exact);
 
@@ -4666,6 +4686,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         int32_t all_target_toks[kMaxVerifyRows]{};
         sample_rows_batch(total_M, row_seeds_u, row_steps_u, row_temps_u, row_topps_u, row_topks_u,
                           all_target_toks, row_minps_u, batch_pen_u.empty() ? nullptr : &batch_pen_u);
+        hostt::lap(hostt::kVerify);
         const double verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
 
         if (weights_.rank == 0) {
@@ -4899,6 +4920,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             }
         }
 
+        hostt::lap(hostt::kPost);
+        hostt::step_done(weights_.rank);
         if (weights_.rank == 0) {
             static const bool dbg_spec = (std::getenv("DS41J_DEBUG_SPEC") != nullptr && std::atoi(std::getenv("DS41J_DEBUG_SPEC")) != 0);
             if (dbg_spec) {
