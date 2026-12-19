@@ -1582,8 +1582,9 @@ static inline bool dspark_shortlist_enabled() noexcept {
 
 static inline bool dspark_iter_blocks_enabled() noexcept {
     static const bool en = []() {
+        // Off by default, measured on two Sparks: a second drafting pass costs more than its extra words bring (code 104 to 110 tok/s without it).
         const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
-        return (e == nullptr) || (std::atoi(e) != 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     return en;
 }

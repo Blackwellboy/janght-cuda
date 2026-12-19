@@ -3981,8 +3981,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             return e ? std::atoi(e) : -1;
         }();
         static const bool iter_blocks_on = []() {
-            const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
-            return (e == nullptr) || (std::atoi(e) != 0);
+            const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");   // keep the default in step with ds41j_dspark.cu
+            return (e != nullptr) && (std::atoi(e) != 0);
         }();
 
         static const int kUmaBatchRowCap = []() {
