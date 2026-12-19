@@ -3515,10 +3515,9 @@ __global__ void __launch_bounds__(256, 4) k_group_decode_experts_spark(
     if (tid == 0) d_num_grps[0] = s_ng;
 }
 
-// Whole-tile loads for the trellis expert kernels: [0] down, [1] gate + up.
-// When the packed tile is contiguous and 16-byte aligned, all of its rows are loaded in one wave instead of
-// dependent per-chunk pieces. Same words, same arithmetic order: results are bit-identical.
-// DS41J_WHOLE_TILE: two digits, down then gate + up (default "11"; "00" restores the chunked loads).
+// Whole-tile load for k_jangt_down_grouped when the packed tile is contiguous and 16-byte aligned.
+// Loads all 16 rows in one streamed uint4 wave into shared memory instead of dependent per-chunk pieces.
+// Same words, same arithmetic order -> 0-ULP bit-identical. Set DS41J_WHOLE_TILE=0 (or 00) to disable.
 __constant__ int c_whole_tile[2];
 
 // ============================================================================
@@ -4023,7 +4022,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
     constexpr int TILE_WORDS = 16 * (TILE_W > CHUNK_STRIDE ? TILE_W : CHUNK_STRIDE);
     __shared__ alignas(16) uint32_t s_tile[TILE_WORDS];
     uint32_t (*s_w)[CHUNK_STRIDE] = reinterpret_cast<uint32_t (*)[CHUNK_STRIDE]>(s_tile);
-    const bool whole = c_whole_tile[0] && W == TILE_W && (N & 15) == 0 && (reinterpret_cast<uintptr_t>(d_packed) & 15u) == 0u;
+    const bool whole = c_whole_tile[0] && K == 1152 && W == TILE_W && (N & 15) == 0 &&
+                       (reinterpret_cast<uintptr_t>(d_packed) & 15u) == 0u;
 
     auto load_chunk = [&](const uint32_t* dp, int g8_chunk, bool keep_l2 = false) {
         const int w_chunk   = (g8_chunk >> 5) * STEP_BITS;
@@ -4114,7 +4114,7 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                 float a0 = 0.0f;
                 for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 64) {
                     if (!whole) load_chunk(dp, g8_chunk);
-                    const uint32_t* wr = whole ? s_tile + sub * TILE_W + (g8_chunk >> 5) * STEP_BITS : s_w[sub];
+                    const int br = whole ? (sub * TILE_W + (g8_chunk >> 5) * STEP_BITS) : (sub * CHUNK_STRIDE);
                     __half2 ah = __floats2half2_rn(0.0f, 0.0f);
 #pragma unroll
                     for (int sk = 0; sk < 4; ++sk) {
@@ -4123,8 +4123,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                         if (g8 < n_groups8) {
                             const int sw0 = sk * SUB_WORDS + lwi;
                             const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xh + g8 * 4));
-                            const uint32_t w0 = wr[sw0];
-                            const uint32_t w1 = (lsh + SH3 + 12 > 32) ? wr[sw0 + 1] : 0u;
+                            const uint32_t w0 = s_tile[br + sw0];
+                            const uint32_t w1 = (lsh + SH3 + 12 > 32) ? s_tile[br + sw0 + 1] : 0u;
                             const uint32_t b  = (lsh == 0) ? w0 : fshr_u32(w0, w1, lsh);
                             ah = __hfma2(decode_trellis_raw_h2<MULT>( b         & 0xFFFu), *reinterpret_cast<const __half2*>(&xv.x), ah);
                             ah = __hfma2(decode_trellis_raw_h2<MULT>((b >> SH1) & 0xFFFu), *reinterpret_cast<const __half2*>(&xv.y), ah);
@@ -4134,7 +4134,7 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                     }
                     const float2 f = __half22float2(ah);
                     a0 += f.x + f.y;
-                    __syncwarp();
+                    if (!whole) __syncwarp();
                 }
                 a0 += __shfl_xor_sync(0xffffffffu, a0, 8);
                 a0 += __shfl_xor_sync(0xffffffffu, a0, 4);
@@ -4157,7 +4157,7 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 64) {
                         if (!whole) load_chunk(dp, g8_chunk, keep_l2);
-                        const uint32_t* wr = whole ? s_tile + sub * TILE_W + (g8_chunk >> 5) * STEP_BITS : s_w[sub];
+                        const int br = whole ? (sub * TILE_W + (g8_chunk >> 5) * STEP_BITS) : (sub * CHUNK_STRIDE);
                         __half2 ah[4];
 #pragma unroll
                         for (int c = 0; c < 4; ++c) ah[c] = __floats2half2_rn(0.0f, 0.0f);
@@ -4167,8 +4167,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                             const int g8 = g8_chunk + sk * 16 + slane;
                             if (g8 < n_groups8) {
                                 const int sw0 = sk * SUB_WORDS + lwi;
-                                const uint32_t w0 = wr[sw0];
-                                const uint32_t w1 = (lsh + SH3 + 12 > 32) ? wr[sw0 + 1] : 0u;
+                                const uint32_t w0 = s_tile[br + sw0];
+                                const uint32_t w1 = (lsh + SH3 + 12 > 32) ? s_tile[br + sw0 + 1] : 0u;
                                 const uint32_t b  = (lsh == 0) ? w0 : fshr_u32(w0, w1, lsh);
                                 const __half2 v0 = decode_trellis_raw_h2<MULT>( b         & 0xFFFu);
                                 const __half2 v1 = decode_trellis_raw_h2<MULT>((b >> SH1) & 0xFFFu);
@@ -4194,7 +4194,7 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                                 acc[c] += f.x + f.y;
                             }
                         }
-                        __syncwarp();
+                        if (!whole) __syncwarp();
                     }
 #pragma unroll
                     for (int c = 0; c < 4; ++c) {
