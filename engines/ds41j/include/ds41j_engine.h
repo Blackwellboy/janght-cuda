@@ -8,6 +8,7 @@
 #include "ds41j_kernels.h"
 #include "ds41j_attn.h"
 #include "ds41j_dspark.h"
+#include "ds41j_loop.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -116,6 +117,7 @@ private:
         // Speculative decoding state
         dspark::SkeletonSam sam;
         dspark::AdaptiveDepthController adapt;
+        ThinkLoopGuard think_loop;
 
         void free_vl_gpu() {
             for (auto& sp : vl_spans) {
@@ -312,6 +314,7 @@ private:
     int          embed_vocab_off_ = 0;
     dspark::C1StepTimeModel step_tm_{};
     bool         captured_graph_in_step_ = false;
+    bool         loop_guard_enabled_ = true;
     comm::DirectComm comm_;
     engram::EngramStore engram_;
     kernels::MxFp8Workspace mws_;
