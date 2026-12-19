@@ -4538,7 +4538,8 @@ int DsparkDrafter::draft_block_uma_v2(
     cudaEvent_t  ev_mhc_go,
     cudaEvent_t  ev_mhc_done,
     cudaEvent_t  ev_shr_done,
-    float iter_hurdle
+    float iter_hurdle,
+    int iter_blocks_override
 ) {
     if (fork_out) {
         *fork_out = YTreeForkOut{};
@@ -4562,7 +4563,8 @@ int DsparkDrafter::draft_block_uma_v2(
     const bool use_sandwich = (sam_prefix != nullptr && sam_prefix_len > 0 &&
                                sam_prefix_len + 1 <= K && sam_prefix_len + kDsparkBlock <= 24);
     const bool want_ytree   = (fork_out != nullptr && ytree_fork_enabled());
-    const bool use_iter     = (dspark_iter_blocks_enabled() && K > kDsparkBlock);
+    const bool iter_en      = (iter_blocks_override >= 0) ? (iter_blocks_override != 0) : dspark_iter_blocks_enabled();
+    const bool use_iter     = (iter_en && K > kDsparkBlock);
 
     const __nv_bfloat16* me_full = (dist && d_me_full_ != nullptr)
         ? d_me_full_

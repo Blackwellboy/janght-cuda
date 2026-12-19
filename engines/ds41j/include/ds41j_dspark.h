@@ -521,7 +521,8 @@ public:
         cudaEvent_t  ev_mhc_go = nullptr,
         cudaEvent_t  ev_mhc_done = nullptr,
         cudaEvent_t  ev_shr_done = nullptr,
-        float iter_hurdle = 0.0f
+        float iter_hurdle = 0.0f,
+        int iter_blocks_override = -1
     );
 
     // Spark UMA Wave-9.16d/10 Supercharged Batched Drafter (B=2..8):

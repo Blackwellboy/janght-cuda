@@ -4021,7 +4021,11 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         struct CtrlUmaPlan {
             int32_t desired_k[kMaxBatchSlots]{};
             float   iter_hurdle = 0.34f;
+            int32_t iter_blocks = 0;
         } ctrl_plan{};
+        if (weights_.rank == 0) {
+            ctrl_plan.iter_blocks = iter_blocks_on ? 1 : 0;
+        }
         int32_t h_sam_k[kMaxBatchSlots]{};
         bool    b0_sam_dv_saved = false;
         int32_t b0_sam_alt_toks[8]{};
@@ -4164,7 +4168,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     cfg_.enable_skeleton_sam ? &sl0.sam : nullptr,
                     (b0_sam_prefix_len > 0) ? sam_pre_buf : nullptr, b0_sam_prefix_len,
                     b_draft_is_sam[0], sl0.adapt.conf_bias,
-                    stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_, iter_hurdle_val);
+                    stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_, iter_hurdle_val,
+                    ctrl_plan.iter_blocks);
                 b_k[0] = ke;
                 b_neural_k[0] = ke;
                 total_neural_k = ke;
