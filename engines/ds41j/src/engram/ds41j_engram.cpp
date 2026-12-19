@@ -18,6 +18,7 @@
 #include "ds41j_engram.h"
 #include "ds41j_config.h"
 
+#include <chrono>
 #include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -547,6 +548,80 @@ struct EngramStore::Impl {
     std::atomic<uint64_t> stat_ssd_reads{0};
     std::atomic<uint64_t> stat_ssd_bytes{0};
 
+    // Small reads (a decode step's few dozen rows) go out from the calling thread on a ring of its own per layer: no worker is woken.
+    RawIoUring quick[2];
+    static constexpr size_t kQuickRows = 256;
+    static bool quick_on() { static const bool v = [] { const char* e = std::getenv("DS41J_ENGRAM_QUICK"); return !e || std::atoi(e) != 0; }(); return v; }
+
+    bool quick_read(int l, const std::vector<int64_t>& uniq, uint8_t* out_w, uint8_t* out_s) {
+        RawIoUring& ring = quick[l];
+        if (!quick_on() || ring.ring_fd < 0 || uniq.size() > kQuickRows) return false;
+        const auto& lf = files[l];
+        const int fd = using_dio ? lf.fd_dio : lf.fd_buf;
+        const uint64_t mask = using_dio ? ~static_cast<uint64_t>(dio_align - 1u) : ~0ULL;
+        RawIoUring::ReadReq rq[2 * kQuickRows];
+        uint32_t w_at[kQuickRows], s_at[kQuickRows], n = 0;
+        uint64_t bytes = 0;
+        auto put = [&](uint64_t abs, uint32_t len) {
+            const uint64_t al = abs & mask;
+            const uint32_t pre = static_cast<uint32_t>(abs - al);
+            const uint32_t rl = using_dio ? ((pre + len + dio_align - 1u) & ~(dio_align - 1u)) : len;
+            const uint32_t buf = n * slot_stride;
+            rq[n++] = {fd, al, rl, buf};
+            bytes += rl;
+            return buf + pre;
+        };
+        for (size_t j = 0; j < uniq.size(); ++j) {
+            const uint64_t row = static_cast<uint64_t>(uniq[j]);
+            w_at[j] = put(lf.w_off + row * 256ULL, 256u);
+            if (!lf.scale_ram) s_at[j] = put(lf.s_off + row * 8ULL, 8u);
+        }
+        if (!ring.submit_and_wait(rq, n)) return false;
+        for (size_t j = 0; j < uniq.size(); ++j) {
+            std::memcpy(out_w + j * 256ULL, ring.reg_buf + w_at[j], 256);
+            std::memcpy(out_s + j * 8ULL, lf.scale_ram ? lf.scale_ram + static_cast<uint64_t>(uniq[j]) * 8ULL : ring.reg_buf + s_at[j], 8);
+        }
+        stat_ssd_reads.fetch_add(n, std::memory_order_relaxed);
+        stat_ssd_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        return true;
+    }
+
+    // One standing thread per layer runs the packed prefetches: it polls for 20 ms after a job, then sleeps.
+    struct Standing {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<uint64_t> posted{0};
+        std::atomic<bool> stop{false};
+        std::vector<int64_t> ids;
+        int n_tokens = 0;
+        uint8_t* out = nullptr;
+    } standing[2];
+
+    void standing_loop(int l) {
+        Standing& w = standing[l];
+        uint64_t seen = 0;
+        while (true) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+            unsigned k = 0;
+            bool got = false;
+            while (!(got = w.posted.load(std::memory_order_acquire) != seen) && !w.stop.load(std::memory_order_relaxed)) {
+#if defined(__aarch64__)
+                __asm__ __volatile__("isb" ::: "memory");
+#endif
+                if ((++k & 255) == 0 && std::chrono::steady_clock::now() > until) break;
+            }
+            if (!got) {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.stop.load() || w.posted.load() != seen; });
+            }
+            if (w.stop.load()) return;
+            ++seen;
+            pf_ok[l] = fetch_core(l, w.ids.data(), w.n_tokens, w.out, nullptr);
+            pf_done[l].store(true, std::memory_order_release);
+        }
+    }
+
     void run_workers(WorkMode mode, int layer_slot) {
         std::unique_lock<std::mutex> lk(work_mu);
         work_mode = mode;
@@ -996,7 +1071,7 @@ struct EngramStore::Impl {
 
         std::vector<uint8_t> miss_fp8(miss_uniq.size() * 256ULL);
         std::vector<uint8_t> miss_sc(miss_uniq.size() * 8ULL);
-        {
+        if (!quick_read(layer_slot, miss_uniq, miss_fp8.data(), miss_sc.data())) {
             std::lock_guard<std::mutex> blk(bulk_mu);
             cur_uniq = &miss_uniq;
             cur_out_uniq_fp8 = &miss_fp8;
@@ -1201,6 +1276,11 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
         impl->workers[w].th = std::thread([impl, w]() { impl->worker_loop(w); });
     }
 
+    if (Impl::quick_on()) for (int l = 0; l < 2; ++l) {
+        (void)impl->quick[l].init(2 * Impl::kQuickRows * static_cast<size_t>(impl->slot_stride));
+        impl->standing[l].th = std::thread([impl, l]() { impl->standing_loop(l); });
+    }
+
     // Background 25 ms APST NVMe keepalive thread
     if (cfg.apst_keepalive_ms > 0 && impl->using_dio) {
         impl->apst_th = std::thread([impl]() {
@@ -1225,6 +1305,12 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
 void EngramStore::destroy() {
     if (!impl_) return;
     for (int l = 0; l < 2; ++l) wait_prefetch(l);
+    for (auto& w : impl_->standing) {
+        { std::lock_guard<std::mutex> lk(w.mu); w.stop.store(true); }
+        w.cv.notify_one();
+        if (w.th.joinable()) w.th.join();
+    }
+    for (auto& q : impl_->quick) q.destroy();
     impl_->apst_stop.store(true, std::memory_order_relaxed);
     if (impl_->apst_th.joinable()) impl_->apst_th.join();
     {
@@ -1349,6 +1435,17 @@ void EngramStore::begin_prefetch(int layer_slot, const int64_t* row_ids, int n_t
 void EngramStore::begin_prefetch_packed_fp8(int layer_slot, const int64_t* row_ids, int n_tokens, uint8_t* out_packed) {
     if (!impl_ || layer_slot < 0 || layer_slot > 1) return;
     wait_prefetch(layer_slot);
+    if (Impl::quick_on() && impl_->standing[layer_slot].th.joinable()) {
+        auto& w = impl_->standing[layer_slot];
+        w.ids.assign(row_ids, row_ids + static_cast<size_t>(n_tokens) * kEngramRowsPerTok);
+        w.n_tokens = n_tokens;
+        w.out = out_packed;
+        impl_->pf_active[layer_slot] = true;
+        impl_->pf_done[layer_slot].store(false, std::memory_order_release);
+        { std::lock_guard<std::mutex> lk(w.mu); w.posted.fetch_add(1, std::memory_order_release); }
+        w.cv.notify_one();
+        return;
+    }
     std::vector<int64_t> ids_copy(row_ids, row_ids + static_cast<size_t>(n_tokens) * kEngramRowsPerTok);
     impl_->pf_active[layer_slot] = true;
     impl_->pf_done[layer_slot].store(false, std::memory_order_release);
@@ -1367,6 +1464,11 @@ bool EngramStore::wait_prefetch(int layer_slot) {
     if (!impl_ || layer_slot < 0 || layer_slot > 1) return true;
     if (impl_->pf_active[layer_slot]) {
         if (impl_->pf_thread[layer_slot].joinable()) impl_->pf_thread[layer_slot].join();
+        else while (!impl_->pf_done[layer_slot].load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("isb" ::: "memory");
+#endif
+        }
         impl_->pf_active[layer_slot] = false;
         impl_->pf_done[layer_slot].store(true, std::memory_order_release);
     }
