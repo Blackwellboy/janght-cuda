@@ -33,6 +33,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
@@ -3514,6 +3515,12 @@ __global__ void __launch_bounds__(256, 4) k_group_decode_experts_spark(
     if (tid == 0) d_num_grps[0] = s_ng;
 }
 
+// Whole-tile loads for the trellis expert kernels: [0] down, [1] gate + up.
+// When the packed tile is contiguous and 16-byte aligned, all of its rows are loaded in one wave instead of
+// dependent per-chunk pieces. Same words, same arithmetic order: results are bit-identical.
+// DS41J_WHOLE_TILE: two digits, down then gate + up (default "11"; "00" restores the chunked loads).
+__constant__ int c_whole_tile[2];
+
 // ============================================================================
 // 3. WAVE-7F 4-CTA/SM 128-GROUP COALESCED-SMEM FUSED GATE+UP+SWIGLU JANGT (M = 1..16)
 //    - __launch_bounds__(256, 4) (<= 64 regs -> 4 CTAs/SM = 32 active warps/SM!)
@@ -3573,8 +3580,17 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
     __shared__ float    s_xbias[16];
     __shared__ float    s_xout_g[16][8];
     __shared__ float    s_xout_u[16][8];
-    __shared__ alignas(16) uint32_t s_wg[8][CHUNK_STRIDE]; // 100% coalesced 128-bit Gate cache/warp
-    __shared__ alignas(16) uint32_t s_wu[8][CHUNK_STRIDE]; // 100% coalesced 128-bit Up cache/warp
+    // Whole tile in one wave: 8 rows of gate and 8 of up, W words each. The chunked path keeps its chunks in the same memory.
+    // Only for 2- and 3-bit tiles (STEP_BITS <= 12): wider ones would cost occupancy (shared memory) and registers.
+    constexpr bool WHOLE_OK = STEP_BITS <= 12;
+    constexpr int TILE_W  = (STEP_BITS * 640) / 32 + 2;   // K = 5120 plus the two halo words
+    constexpr int TILE_U4 = 2 * TILE_W;                   // uint4s of one matrix
+    constexpr int TILE_IT = WHOLE_OK ? (2 * TILE_U4 + 255) / 256 : 1;
+    __shared__ alignas(16) uint32_t s_tile[16 * (WHOLE_OK ? TILE_W : CHUNK_STRIDE)];
+    uint32_t (*s_wg)[CHUNK_STRIDE] = reinterpret_cast<uint32_t (*)[CHUNK_STRIDE]>(s_tile);
+    uint32_t (*s_wu)[CHUNK_STRIDE] = reinterpret_cast<uint32_t (*)[CHUNK_STRIDE]>(s_tile + 8 * CHUNK_STRIDE);
+    const bool whole = WHOLE_OK && c_whole_tile[1] && W == TILE_W && (N & 7) == 0 &&
+                       ((reinterpret_cast<uintptr_t>(g_packed) | reinterpret_cast<uintptr_t>(u_packed)) & 15u) == 0u;
 
     // Wave-9.7/9.14: 100% 128-bit single-wave chunk loader!
     // Uses L2-retaining __ldg when `keep_l2 == true` (cnt > 8 multi-pass) so Pass 2 hits GB10's 24 MiB L2 @ 1500 GB/s!
@@ -3656,6 +3672,22 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
 
         const int e = grp_exp[grp];
         const int cnt = grp_cnt[grp];
+        if (whole) {
+            const size_t o = (static_cast<size_t>(e) * N + nt * 8) * W;
+            const uint4* g4 = reinterpret_cast<const uint4*>(g_packed + o);
+            const uint4* u4 = reinterpret_cast<const uint4*>(u_packed + o);
+            uint4 v[TILE_IT];
+#pragma unroll
+            for (int it = 0; it < TILE_IT; ++it) {
+                const int u = it * 256 + tid;
+                if (u < 2 * TILE_U4) v[it] = ld_stream_u4(u < TILE_U4 ? g4 + u : u4 + (u - TILE_U4));
+            }
+#pragma unroll
+            for (int it = 0; it < TILE_IT; ++it) {
+                const int u = it * 256 + tid;
+                if (u < 2 * TILE_U4) reinterpret_cast<uint4*>(s_tile)[u] = v[it];
+            }
+        }
 
         if (tid < 16) {
             int sl = (tid < cnt) ? grp_slots[grp * 16 + tid] : 0;
@@ -3705,7 +3737,9 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
                 float ag = 0.0f, au = 0.0f;
                 for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 128) {
                     const int w_chunk = (g8_chunk >> 5) * STEP_BITS;
-                    load_pair_chunk(gp, up, w_chunk, row_aligned16);
+                    if (!whole) load_pair_chunk(gp, up, w_chunk, row_aligned16);
+                    const uint32_t* wg = whole ? s_tile + warp * TILE_W + w_chunk : s_wg[warp];
+                    const uint32_t* wu = whole ? s_tile + (8 + warp) * TILE_W + w_chunk : s_wu[warp];
                     __half2 gh = __floats2half2_rn(0.0f, 0.0f);
                     __half2 uh = __floats2half2_rn(0.0f, 0.0f);
 #pragma unroll
@@ -3720,16 +3754,16 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
                             const __half2 x2 = *reinterpret_cast<const __half2*>(&xv.z);
                             const __half2 x3 = *reinterpret_cast<const __half2*>(&xv.w);
 
-                            const uint32_t gw0 = s_wg[warp][sw0];
-                            const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? s_wg[warp][sw0 + 1] : 0u;
+                            const uint32_t gw0 = wg[sw0];
+                            const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? wg[sw0 + 1] : 0u;
                             const uint32_t gb  = (lsh == 0) ? gw0 : fshr_u32(gw0, gw1, lsh);
                             gh = __hfma2(decode_trellis_raw_h2<MULT>( gb         & 0xFFFu), x0, gh);
                             gh = __hfma2(decode_trellis_raw_h2<MULT>((gb >> SH1) & 0xFFFu), x1, gh);
                             gh = __hfma2(decode_trellis_raw_h2<MULT>((gb >> SH2) & 0xFFFu), x2, gh);
                             gh = __hfma2(decode_trellis_raw_h2<MULT>((gb >> SH3) & 0xFFFu), x3, gh);
 
-                            const uint32_t uw0 = s_wu[warp][sw0];
-                            const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? s_wu[warp][sw0 + 1] : 0u;
+                            const uint32_t uw0 = wu[sw0];
+                            const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? wu[sw0 + 1] : 0u;
                             const uint32_t ub  = (lsh == 0) ? uw0 : fshr_u32(uw0, uw1, lsh);
                             uh = __hfma2(decode_trellis_raw_h2<MULT>( ub         & 0xFFFu), x0, uh);
                             uh = __hfma2(decode_trellis_raw_h2<MULT>((ub >> SH1) & 0xFFFu), x1, uh);
@@ -3772,7 +3806,9 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
                 float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
                 for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 128) {
                     const int w_chunk = (g8_chunk >> 5) * STEP_BITS;
-                    load_pair_chunk(gp, up, w_chunk, row_aligned16);
+                    if (!whole) load_pair_chunk(gp, up, w_chunk, row_aligned16);
+                    const uint32_t* wg = whole ? s_tile + warp * TILE_W + w_chunk : s_wg[warp];
+                    const uint32_t* wu = whole ? s_tile + (8 + warp) * TILE_W + w_chunk : s_wu[warp];
                     __half2 gh0 = __floats2half2_rn(0.0f, 0.0f), gh1 = __floats2half2_rn(0.0f, 0.0f);
                     __half2 uh0 = __floats2half2_rn(0.0f, 0.0f), uh1 = __floats2half2_rn(0.0f, 0.0f);
 #pragma unroll
@@ -3781,16 +3817,16 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
                         const int g8 = g8_chunk + sub * 32 + lane;
                         if (g8 < n_groups8) {
                             const int sw0 = sub * STEP_BITS + lwi;
-                            const uint32_t gw0 = s_wg[warp][sw0];
-                            const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? s_wg[warp][sw0 + 1] : 0u;
+                            const uint32_t gw0 = wg[sw0];
+                            const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? wg[sw0 + 1] : 0u;
                             const uint32_t gb  = (lsh == 0) ? gw0 : fshr_u32(gw0, gw1, lsh);
                             const __half2 g0 = decode_trellis_raw_h2<MULT>( gb         & 0xFFFu);
                             const __half2 g1 = decode_trellis_raw_h2<MULT>((gb >> SH1) & 0xFFFu);
                             const __half2 g2 = decode_trellis_raw_h2<MULT>((gb >> SH2) & 0xFFFu);
                             const __half2 g3 = decode_trellis_raw_h2<MULT>((gb >> SH3) & 0xFFFu);
 
-                            const uint32_t uw0 = s_wu[warp][sw0];
-                            const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? s_wu[warp][sw0 + 1] : 0u;
+                            const uint32_t uw0 = wu[sw0];
+                            const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? wu[sw0 + 1] : 0u;
                             const uint32_t ub  = (lsh == 0) ? uw0 : fshr_u32(uw0, uw1, lsh);
                             const __half2 u0 = decode_trellis_raw_h2<MULT>( ub         & 0xFFFu);
                             const __half2 u1 = decode_trellis_raw_h2<MULT>((ub >> SH1) & 0xFFFu);
@@ -3863,7 +3899,9 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
                     float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 128) {
                         const int w_chunk = (g8_chunk >> 5) * STEP_BITS;
-                        load_pair_chunk(gp, up, w_chunk, row_aligned16, keep_l2);
+                        if (!whole) load_pair_chunk(gp, up, w_chunk, row_aligned16, keep_l2);
+                        const uint32_t* wg = whole ? s_tile + warp * TILE_W + w_chunk : s_wg[warp];
+                        const uint32_t* wu = whole ? s_tile + (8 + warp) * TILE_W + w_chunk : s_wu[warp];
                         __half2 gh[4], uh[4];
 #pragma unroll
                         for (int c = 0; c < 4; ++c) {
@@ -3876,16 +3914,16 @@ __global__ void __launch_bounds__(256, 4) k_jangt_pair_swiglu_grouped(
                             const int g8 = g8_chunk + sub * 32 + lane;
                             if (g8 < n_groups8) {
                                 const int sw0 = sub * STEP_BITS + lwi;
-                                const uint32_t gw0 = s_wg[warp][sw0];
-                                const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? s_wg[warp][sw0 + 1] : 0u;
+                                const uint32_t gw0 = wg[sw0];
+                                const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? wg[sw0 + 1] : 0u;
                                 const uint32_t gb  = (lsh == 0) ? gw0 : fshr_u32(gw0, gw1, lsh);
                                 const __half2 g0 = decode_trellis_raw_h2<MULT>( gb         & 0xFFFu);
                                 const __half2 g1 = decode_trellis_raw_h2<MULT>((gb >> SH1) & 0xFFFu);
                                 const __half2 g2 = decode_trellis_raw_h2<MULT>((gb >> SH2) & 0xFFFu);
                                 const __half2 g3 = decode_trellis_raw_h2<MULT>((gb >> SH3) & 0xFFFu);
 
-                                const uint32_t uw0 = s_wu[warp][sw0];
-                                const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? s_wu[warp][sw0 + 1] : 0u;
+                                const uint32_t uw0 = wu[sw0];
+                                const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? wu[sw0 + 1] : 0u;
                                 const uint32_t ub  = (lsh == 0) ? uw0 : fshr_u32(uw0, uw1, lsh);
                                 const __half2 u0 = decode_trellis_raw_h2<MULT>( ub         & 0xFFFu);
                                 const __half2 u1 = decode_trellis_raw_h2<MULT>((ub >> SH1) & 0xFFFu);
@@ -4751,6 +4789,12 @@ bool MoeWorkspace::init(int max_m, int i_rank) {
     destroy();
     max_M = max_m;
     I_rank = i_rank;
+    {
+        const char* e = std::getenv("DS41J_WHOLE_TILE");
+        int v[2] = {1, 1};
+        for (int i = 0; e && i < 2 && e[i]; ++i) v[i] = e[i] != '0';
+        CUDA_CHECK(cudaMemcpyToSymbol(c_whole_tile, v, sizeof(v)));
+    }
     const size_t max_routes = static_cast<size_t>(max_M) * topk_max;
     const size_t dec_routes = static_cast<size_t>(kMaxVerifyRows) * topk_max; // 48 * 6 = 288 (saves ~560 MiB/GPU @ M=8192!)
     const size_t max_tiles = (static_cast<size_t>(E_max) + max_routes / 32 + 64) * ((std::max(kHiddenSize, i_rank) + 63) / 64);
