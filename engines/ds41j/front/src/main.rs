@@ -3625,23 +3625,16 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
         return (false, 0);
     }
     if let Some(eff_val) = root.get("output_config").and_then(|oc| oc.get("effort")) {
-        match eff_val {
-            JsonVal::Str(s) => match s.as_str() {
-                "none" => return (false, 0),
-                "minimal" | "low" => return (true, 50),
-                "medium" | "high" | "xhigh" => return (true, 75),
-                "max" => return (true, 100),
-                _ => {}
-            },
-            JsonVal::Num(n) => {
-                if let Ok(v) = n.parse::<i32>() {
-                    if v <= 0 {
-                        return (false, 0);
-                    }
-                    return (true, v.clamp(1, 100) as u32);
+        if let Some(v) = parse_effort_json_val(eff_val) {
+            return if v <= 0 { (false, 0) } else { (true, v as u32) };
+        }
+        if let JsonVal::Num(n) = eff_val {
+            if let Ok(v) = n.parse::<i32>() {
+                if v <= 0 {
+                    return (false, 0);
                 }
+                return (true, v.clamp(1, 100) as u32);
             }
-            _ => {}
         }
     }
     if let Some(budget) = root
@@ -10877,14 +10870,44 @@ sys.stdout.buffer.write(out.tobytes())
 
     #[test]
     fn test_default_output_limit_follows_effort() {
-        let limit = |body: &str| default_max_tokens(parse_chat_req_params(&parse_json(body).unwrap(), 1).unwrap().reasoning_effort);
+        let limit = |body: &str| {
+            default_max_tokens(
+                parse_chat_req_params(&parse_json(body).unwrap(), 1)
+                    .unwrap()
+                    .reasoning_effort,
+            )
+        };
         assert_eq!(limit(r#"{}"#), 65_536);
         assert_eq!(limit(r#"{"reasoning_effort":"low"}"#), 65_536);
         assert_eq!(limit(r#"{"reasoning_effort":"Ultra"}"#), 262_144);
-        assert_eq!(limit(r#"{"reasoning_effort":"100"}"#), 262_144);
+        assert_eq!(limit(r#"{"reasoning_effort":" 100 "}"#), 262_144);
         assert_eq!(limit(r#"{"reasoning_effort":"none"}"#), 8192);
-        assert_eq!(limit(r#"{"reasoning_effort":"max","chat_template_kwargs":{"enable_thinking":false}}"#), 8192);
+        assert_eq!(limit(r#"{"reasoning_effort":"OFF"}"#), 8192);
+        assert_eq!(
+            limit(r#"{"reasoning_effort":"max","chat_template_kwargs":{"enable_thinking":false}}"#),
+            8192
+        );
         assert!(parse_chat_req_params(&parse_json(r#"{"reasoning_effort":"lots"}"#).unwrap(), 1).is_err());
+
+        // Anthropic output_config.effort accepts the same extended effort strings consistently
+        assert_eq!(
+            anthropic_thinking_config(
+                &parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"Ultra"}}"#).unwrap()
+            ),
+            (true, 100)
+        );
+        assert_eq!(
+            anthropic_thinking_config(
+                &parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"off"}}"#).unwrap()
+            ),
+            (false, 0)
+        );
+        assert_eq!(
+            anthropic_thinking_config(
+                &parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"80"}}"#).unwrap()
+            ),
+            (true, 80)
+        );
     }
 
     #[test]
