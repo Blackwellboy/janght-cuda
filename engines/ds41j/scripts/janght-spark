@@ -277,6 +277,14 @@ probe_host_for_bind() {
     esac
 }
 
+# Strip leading/trailing whitespace (ds41-serve trims keys the same way).
+trim_ws() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "${v}"
+}
+
 # Warn when the server will accept LAN connections without an API key.
 warn_if_open_bind() {
     local bind="$1" api_key="$2" tool="$3"
@@ -294,7 +302,7 @@ cmd_start() {
     local profile="auto" peer="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
-    local model_name="" api_key="${DS41_API_KEY:-}"
+    local model_name="" api_key=""
     local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
 
     while [[ $# -gt 0 ]]; do
@@ -330,6 +338,9 @@ cmd_start() {
             *) echo "Unknown start option: $1" >&2; exit 2 ;;
         esac
     done
+    # A whitespace-only --api-key must not wipe out a key set in the environment.
+    api_key="$(trim_ws "${api_key}")"
+    [[ -z "${api_key}" ]] && api_key="$(trim_ws "${DS41_API_KEY:-}")"
 
     # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines
     if [[ "${profile}" == "4x-ergo" ]]; then
@@ -434,9 +445,14 @@ cmd_start() {
 
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${ARGS_FILE}")"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
-        # May contain --api-key: keep it readable by the owner only.
-        # Recreate it, since umask doesn't tighten a file that already exists.
-        (umask 077; rm -f "${ARGS_FILE}"; printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}")
+        # May contain --api-key: keep it readable by the owner only. Recreate the
+        # file and chmod it explicitly before writing: umask alone neither tightens
+        # an existing file nor wins over a default ACL inherited from the directory
+        # (chmod 600 also sets the ACL mask to none, so named ACL entries get no access).
+        rm -f "${ARGS_FILE}"
+        (umask 077; : > "${ARGS_FILE}")
+        chmod 600 "${ARGS_FILE}"
+        printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}"
     else
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
     fi
