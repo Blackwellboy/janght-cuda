@@ -2591,13 +2591,16 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
     const float cs_lb_f   = (use_cs && s_exact_lb[0] > -1e29f && s_exact_lb[1] > -1e29f)
                           ? (fminf(s_exact_lb[0], s_exact_lb[1]) - 1e-3f) : -1e30f;
 
-    int me8[8], me8_off = 0;   // this lane's 32 values for the first pass
+    const bool use_i4 = (mh_i4 != nullptr && mh_e2 != nullptr && use_cs && cs_lb_f > -1e29f);
+    int me8_off = 0;
+    if (use_i4) {
+        const int l8_base = (lane16 & 7) * 8;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        me8[k] = s_me_dp4[(lane16 & 7) * 8 + k];
-        me8_off = __dp4a(0x01010101, me8[k], me8_off);
+        for (int k = 0; k < 8; ++k) {
+            me8_off = __dp4a(0x01010101, s_me_dp4[l8_base + k], me8_off);
+        }
+        me8_off *= 120;
     }
-    me8_off *= 120;
 
     const int ghw    = blockIdx.x * 16 + hw;
     const int stride = gridDim.x * 16;
@@ -2621,12 +2624,14 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
             }
         }
         uint32_t m16 = (__ballot_sync(hw_mask, alive) >> ((hw & 1) << 4)) & 0xFFFFu;
-        if (mh_i4 != nullptr && use_cs && cs_lb_f > -1e29f && __popc(m16) > 2) {
-            // Half-size first pass, two words at a time: keep a word only if it could still reach the bound, so the result is unchanged.
+        if (use_i4 && __popc(m16) > 2) {
+            // Half-size 4-bit first pass, two candidates per half-warp: exact Cauchy-Schwarz upper bound prunes before 8-bit.
             uint32_t keep = 0u;
+            const int l8 = lane16 & 7;
+            const int l8_base = l8 * 8;
             for (int p = 0; p < 8; ++p) {
                 if (((m16 >> (2 * p)) & 3u) == 0u) continue;
-                const int bit = 2 * p + (lane16 >> 3), v = (c16 << 4) + bit, l8 = lane16 & 7;
+                const int bit = 2 * p + (lane16 >> 3), v = (c16 << 4) + bit;
                 bool ok = false;
                 int a4 = 0;
                 const bool in = v < V_local;
@@ -2642,8 +2647,8 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
                     const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        a4 = __dp4a(static_cast<int>(w[k] & 0x0F0F0F0Fu), me8[2 * k], a4);
-                        a4 = __dp4a(static_cast<int>((w[k] >> 4) & 0x0F0F0F0Fu), me8[2 * k + 1], a4);
+                        a4 = __dp4a(static_cast<int>(w[k] & 0x0F0F0F0Fu), s_me_dp4[l8_base + 2 * k], a4);
+                        a4 = __dp4a(static_cast<int>((w[k] >> 4) & 0x0F0F0F0Fu), s_me_dp4[l8_base + 2 * k + 1], a4);
                     }
                     a4 = 16 * a4 - me8_off;
                 }
@@ -3510,8 +3515,14 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
                 k_quant_bf16_256_to_i8<<<(v_local_ + 7) / 8, 256, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(weights.dspark.markov_head), d_mh_i8_, d_mh_sc_, d_mh_l2_, v_local_);
                 const char* e4 = std::getenv("DS41J_MARKOV_I4");
-                if ((!e4 || std::atoi(e4) != 0) && alloc(&d_mh_i4_, static_cast<size_t>(v_local_) * 128) && alloc(&d_mh_e2_, static_cast<size_t>(v_local_))) {
-                    k_build_mh_i4<<<(v_local_ + 7) / 8, 256, 0, stream>>>(d_mh_i8_, d_mh_sc_, d_mh_i4_, d_mh_e2_, v_local_);
+                if (!e4 || std::atoi(e4) != 0) {
+                    if (alloc(&d_mh_i4_, static_cast<size_t>(v_local_) * 128) &&
+                        alloc(&d_mh_e2_, static_cast<size_t>(v_local_))) {
+                        k_build_mh_i4<<<(v_local_ + 7) / 8, 256, 0, stream>>>(d_mh_i8_, d_mh_sc_, d_mh_i4_, d_mh_e2_, v_local_);
+                    } else {
+                        if (d_mh_i4_) { cudaFree(d_mh_i4_); d_mh_i4_ = nullptr; }
+                        if (d_mh_e2_) { cudaFree(d_mh_e2_); d_mh_e2_ = nullptr; }
+                    }
                 }
                 std::vector<float> h_l2(static_cast<size_t>(v_local_));
                 CUDA_CHECK(cudaMemcpyAsync(h_l2.data(), d_mh_l2_, static_cast<size_t>(v_local_) * sizeof(float),
