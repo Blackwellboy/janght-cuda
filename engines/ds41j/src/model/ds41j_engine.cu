@@ -663,6 +663,7 @@ void Engine::destroy() {
     if (initialized_) cudaSetDevice(device_id_);
     if (initialized_ && comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Shutdown);
+        comm_.expect_close();
         comm_.bcast_ctrl(&op, sizeof(op));
     }
     if (stream_) cudaStreamSynchronize(stream_);
@@ -5538,6 +5539,7 @@ ds41_status_t Engine::run_worker_once() {
     }
     CtrlOp op = static_cast<CtrlOp>(op_u);
     if (op == CtrlOp::Shutdown) {
+        comm_.expect_close();
         std::printf("[ds41j_worker] Shutdown received; exiting cleanly.\n");
         std::fflush(stdout);
         return DS41_ERR_NOT_FOUND;

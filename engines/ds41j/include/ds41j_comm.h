@@ -219,6 +219,7 @@ public:
     bool tcp_recv_all(void* buf, size_t nbytes);
     bool tcp_barrier();
     bool bcast_ctrl(void* buf, size_t nbytes);
+    void expect_close();   // normal shutdown started: peer closing control TCP is no longer a fault
     // TP=2 peer exchange (legacy Spark helper; prefer allgather_small for TP=1/2/4!)
     bool exchange_small(const void* send_buf, void* recv_buf, size_t nbytes);
     // Generalized small host AllGather across all `world_size` ranks -> `recv_all_buf[r * nbytes]`
