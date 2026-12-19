@@ -1582,8 +1582,9 @@ static inline bool dspark_shortlist_enabled() noexcept {
 
 static inline bool dspark_iter_blocks_enabled() noexcept {
     static const bool en = []() {
+        // Off by default, measured on two Sparks: a second drafting pass costs more than its extra words bring (code 104 to 110 tok/s without it).
         const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
-        return (e == nullptr) || (std::atoi(e) != 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     return en;
 }
@@ -2394,6 +2395,23 @@ __global__ void __launch_bounds__(32, 1) k_hfd_pa_update_miss(
     }
 }
 
+// First-pass table: h = (q + 128) >> 4 for each 8-bit value q, so q = 16 h - 120 + e with e in [-8, 7].
+// Byte b of 32-bit word w holds value 8w + b (low half) and 8w + 4 + b (high half).
+__global__ void k_build_mh_i4(const int8_t* __restrict__ q, const float* __restrict__ sc, uint8_t* __restrict__ out, float* __restrict__ e2, int V) {
+    const int v = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (v >= V) return;
+    const int8_t* r = q + static_cast<size_t>(v) * kDsparkMarkovRank + lane * 8;
+    uint32_t w = 0; int sq = 0;
+    for (int i = 0; i < 8; ++i) {
+        const int x = r[i], n = (x + 128) >> 4, e = x - (16 * n - 120);
+        sq += e * e;
+        w |= static_cast<uint32_t>(n) << ((i & 3) * 8 + ((i & 4) ? 4 : 0));
+    }
+    reinterpret_cast<uint32_t*>(out + static_cast<size_t>(v) * 128)[lane] = w;
+    const float t = warp_sum_f32(static_cast<float>(sq));
+    if (lane == 0) e2[v] = sqrtf(t) * sc[v];
+}
+
 __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
     const float* __restrict__ base_logits, const int8_t* __restrict__ mh_i8,
     const float* __restrict__ mh_sc, const __nv_bfloat16* __restrict__ me_full,
@@ -2409,7 +2427,9 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
     const DsparkBaseTop2Uma* __restrict__ base_top2 = nullptr,
     const uint8_t* __restrict__ hfd_act_all = nullptr,
     int st_slot = 0,
-    const SamSoftPriorTable* __restrict__ sam_sp = nullptr
+    const SamSoftPriorTable* __restrict__ sam_sp = nullptr,
+    const uint8_t* __restrict__ mh_i4 = nullptr,
+    const float* __restrict__ mh_e2 = nullptr
 ) {
     if (st != nullptr && st->stopped[st_slot] != 0) return;
 
@@ -2572,6 +2592,17 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
     const float cs_lb_f   = (use_cs && s_exact_lb[0] > -1e29f && s_exact_lb[1] > -1e29f)
                           ? (fminf(s_exact_lb[0], s_exact_lb[1]) - 1e-3f) : -1e30f;
 
+    const bool use_i4 = (mh_i4 != nullptr && mh_e2 != nullptr && use_cs && cs_lb_f > -1e29f);
+    int me8_off = 0;
+    if (use_i4) {
+        const int l8_base = (lane16 & 7) * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            me8_off = __dp4a(0x01010101, s_me_dp4[l8_base + k], me8_off);
+        }
+        me8_off *= 120;
+    }
+
     const int ghw    = blockIdx.x * 16 + hw;
     const int stride = gridDim.x * 16;
     const int n_chunks16 = (V_local + 15) >> 4;
@@ -2594,6 +2625,47 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
             }
         }
         uint32_t m16 = (__ballot_sync(hw_mask, alive) >> ((hw & 1) << 4)) & 0xFFFFu;
+        if (use_i4 && __popc(m16) > 2) {
+            // Half-size 4-bit first pass, two candidates per half-warp: exact Cauchy-Schwarz upper bound prunes before 8-bit.
+            uint32_t keep = 0u;
+            const int l8 = lane16 & 7;
+            const int l8_base = l8 * 8;
+            for (int p = 0; p < 8; ++p) {
+                if (((m16 >> (2 * p)) & 3u) == 0u) continue;
+                const int bit = 2 * p + (lane16 >> 3), v = (c16 << 4) + bit;
+                bool ok = false;
+                int a4 = 0;
+                const bool in = v < V_local;
+                if (in) {
+                    uint4 raw;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
+                                 : "l"(mh_i4 + static_cast<size_t>(v) * 128ULL + l8 * 16));
+#else
+                    raw = __ldg(reinterpret_cast<const uint4*>(mh_i4 + static_cast<size_t>(v) * 128ULL + l8 * 16));
+#endif
+                    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        a4 = __dp4a(static_cast<int>(w[k] & 0x0F0F0F0Fu), s_me_dp4[l8_base + 2 * k], a4);
+                        a4 = __dp4a(static_cast<int>((w[k] >> 4) & 0x0F0F0F0Fu), s_me_dp4[l8_base + 2 * k + 1], a4);
+                    }
+                    a4 = 16 * a4 - me8_off;
+                }
+                a4 += __shfl_xor_sync(hw_mask, a4, 4);
+                a4 += __shfl_xor_sync(hw_mask, a4, 2);
+                a4 += __shfl_xor_sync(hw_mask, a4, 1);
+                const float bl = __shfl_sync(hw_mask, bl_lane, ((hw & 1) << 4) + bit);
+                if (in && l8 == 0) {
+                    const float hp = use_hfd ? ((hfd_act == nullptr) ? 3.0f : (static_cast<float>(__ldg(hfd_act + v)) * 0.0125f)) : 0.0f;
+                    ok = (v == s_sp_v) || (bl + static_cast<float>(a4) * __ldg(mh_sc + v) * me_sc + me_l2_pad * __ldg(mh_e2 + v) + hp >= cs_lb_f);
+                }
+                const uint32_t r = (__ballot_sync(hw_mask, ok) >> ((hw & 1) << 4)) & 0xFFFFu;
+                keep |= ((r & 1u) | ((r >> 7) & 2u)) << (2 * p);
+            }
+            m16 &= keep;
+        }
         while (m16 != 0u) {
             const int bit = __ffs(m16) - 1;
             m16 &= (m16 - 1u);
@@ -3443,6 +3515,16 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
             if (weights.dspark.markov_head != nullptr) {
                 k_quant_bf16_256_to_i8<<<(v_local_ + 7) / 8, 256, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(weights.dspark.markov_head), d_mh_i8_, d_mh_sc_, d_mh_l2_, v_local_);
+                const char* e4 = std::getenv("DS41J_MARKOV_I4");
+                if (!e4 || std::atoi(e4) != 0) {
+                    if (alloc(&d_mh_i4_, static_cast<size_t>(v_local_) * 128) &&
+                        alloc(&d_mh_e2_, static_cast<size_t>(v_local_))) {
+                        k_build_mh_i4<<<(v_local_ + 7) / 8, 256, 0, stream>>>(d_mh_i8_, d_mh_sc_, d_mh_i4_, d_mh_e2_, v_local_);
+                    } else {
+                        if (d_mh_i4_) { cudaFree(d_mh_i4_); d_mh_i4_ = nullptr; }
+                        if (d_mh_e2_) { cudaFree(d_mh_e2_); d_mh_e2_ = nullptr; }
+                    }
+                }
                 std::vector<float> h_l2(static_cast<size_t>(v_local_));
                 CUDA_CHECK(cudaMemcpyAsync(h_l2.data(), d_mh_l2_, static_cast<size_t>(v_local_) * sizeof(float),
                                            cudaMemcpyDeviceToHost, stream));
@@ -3518,7 +3600,7 @@ void DsparkDrafter::destroy() {
     freep(d_logits_); freep(d_ids_); freep(d_me_vec_); freep(d_me_full_);
     freep(d_blk_cand_); freep(d_local_cand_); freep(d_global_cand_); freep(d_mk_state_);
     freep(d_meta_); freep(d_pos_);
-    freep(d_mh_i8_); freep(d_mh_sc_); freep(d_mh_l2_); freep(d_base_top2_uma_);
+    freep(d_mh_i8_); freep(d_mh_sc_); freep(d_mh_l2_); freep(d_mh_i4_); freep(d_mh_e2_); freep(d_base_top2_uma_);
     freep(d_blk_sc_uma_); freep(d_blk_id_uma_);
     freep(d_uma_cand_local_); freep(d_uma_cand_peer_);
     if (h_b_slot_pin_)   { cudaFreeHost(h_b_slot_pin_);   h_b_slot_pin_   = nullptr; d_b_slot_uma_   = nullptr; }
@@ -4537,7 +4619,8 @@ int DsparkDrafter::draft_block_uma_v2(
     cudaEvent_t  ev_mhc_go,
     cudaEvent_t  ev_mhc_done,
     cudaEvent_t  ev_shr_done,
-    float iter_hurdle
+    float iter_hurdle,
+    int iter_blocks_override
 ) {
     if (fork_out) {
         *fork_out = YTreeForkOut{};
@@ -4561,7 +4644,8 @@ int DsparkDrafter::draft_block_uma_v2(
     const bool use_sandwich = (sam_prefix != nullptr && sam_prefix_len > 0 &&
                                sam_prefix_len + 1 <= K && sam_prefix_len + kDsparkBlock <= 24);
     const bool want_ytree   = (fork_out != nullptr && ytree_fork_enabled());
-    const bool use_iter     = (dspark_iter_blocks_enabled() && K > kDsparkBlock);
+    const bool iter_en      = (iter_blocks_override >= 0) ? (iter_blocks_override != 0) : dspark_iter_blocks_enabled();
+    const bool use_iter     = (iter_en && K > kDsparkBlock);
 
     const __nv_bfloat16* me_full = (dist && d_me_full_ != nullptr)
         ? d_me_full_
@@ -4855,7 +4939,7 @@ int DsparkDrafter::draft_block_uma_v2(
                             d_logits_ + static_cast<size_t>(j) * v_local_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
                             d_blk_sc_uma_, d_blk_id_uma_, v_local_, vocab_offset_,
                             hf_all, hb_all, hs_ptr, hfd_slots_,
-                            d_mh_l2_, d_base_top2_uma_ ? (d_base_top2_uma_ + j) : nullptr, ha_all, 0, d_sam_sp_);
+                            d_mh_l2_, d_base_top2_uma_ ? (d_base_top2_uma_ + j) : nullptr, ha_all, 0, d_sam_sp_, d_mh_i4_, d_mh_e2_);
                         k_dspark_markov_p2_and_conf_uma<<<1, 256, 0, stream>>>(
                             d_blk_sc_uma_, d_blk_id_uma_, d_x_pre_ + static_cast<size_t>(j) * kHiddenSize,
                             me_full, nullptr, d_uma_mk_pin_, cf_w, loc_c, kMarkovBlks);
@@ -4970,7 +5054,7 @@ int DsparkDrafter::draft_block_uma_v2(
                 lrow, d_mh_i8_, d_mh_sc_, me_full, me_row, nullptr,
                 d_blk_sc_uma_, d_blk_id_uma_, v_local_, vocab_offset_,
                 hf_all_fb, hb_all_fb, hs_ptr_fb, hfd_slots_,
-                d_mh_l2_, d_base_top2_uma_ ? (d_base_top2_uma_ + row_j) : nullptr, ha_all_fb, 0);
+                d_mh_l2_, d_base_top2_uma_ ? (d_base_top2_uma_ + row_j) : nullptr, ha_all_fb, 0, nullptr, d_mh_i4_, d_mh_e2_);
             k_dspark_markov_p2_and_conf_uma<<<1, 256, 0, stream>>>(
                 d_blk_sc_uma_, d_blk_id_uma_,
                 eval_conf ? (d_x_pre_ + static_cast<size_t>(row_j) * kHiddenSize) : nullptr,
@@ -5148,7 +5232,7 @@ int DsparkDrafter::draft_block_uma_v2(
                             d_logits_ + static_cast<size_t>(rj) * v_local_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
                             d_blk_sc_uma_, d_blk_id_uma_, v_local_, vocab_offset_,
                             hf_all_fb, hb_all_fb, hs_ptr_fb, hfd_slots_,
-                            d_mh_l2_, d_base_top2_uma_ ? (d_base_top2_uma_ + rj) : nullptr, ha_all_fb, f, d_sam_sp_);
+                            d_mh_l2_, d_base_top2_uma_ ? (d_base_top2_uma_ + rj) : nullptr, ha_all_fb, f, d_sam_sp_, d_mh_i4_, d_mh_e2_);
                         k_dspark_markov_p2_and_conf_uma<<<1, 256, 0, stream>>>(
                             d_blk_sc_uma_, d_blk_id_uma_, d_x_pre_ + static_cast<size_t>(rj) * kHiddenSize,
                             me_full, nullptr, d_uma_mk_pin_, cf_w, loc_c, kMarkovBlks, f);

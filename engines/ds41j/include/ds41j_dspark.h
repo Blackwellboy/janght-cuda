@@ -521,7 +521,8 @@ public:
         cudaEvent_t  ev_mhc_go = nullptr,
         cudaEvent_t  ev_mhc_done = nullptr,
         cudaEvent_t  ev_shr_done = nullptr,
-        float iter_hurdle = 0.0f
+        float iter_hurdle = 0.0f,
+        int iter_blocks_override = -1
     );
 
     // Spark UMA Wave-9.16d/10 Supercharged Batched Drafter (B=2..8):
@@ -584,6 +585,8 @@ private:
     static constexpr int kSvdRank = 256;
     int8_t*               d_mh_i8_          = nullptr; // [V_local, 256]
     float*                d_mh_sc_          = nullptr; // [V_local]
+    uint8_t*              d_mh_i4_          = nullptr; // [V_local, 128] top 4 bits of mh_i8 (first pass, DS41J_MARKOV_I4=0: off)
+    float*                d_mh_e2_          = nullptr; // [V_local] length of what those 4 bits leave out, times mh_sc
     float*                d_mh_l2_          = nullptr; // [V_local] exact ||mh_i8[v]||_2 * mh_sc[v] (CS bound!)
     float                 mh_l2_max_        = 0.0f;    // max_v d_mh_l2_[v]
     DsparkBaseTop2Uma*    d_base_top2_uma_  = nullptr; // [32] exact (v1, i1, v2, i2) of base_logits per row

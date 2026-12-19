@@ -148,6 +148,17 @@ janght-cuda/
     └── discover_sparks.sh   # ConnectX-7 200GbE/400GbE RoCEv2 peer & HCA auto-pairing probe
 ```
 
+## Running the frontend tests (no GPU needed)
+
+The `ds41-serve` HTTP/tokenizer/API tests run against a small CPU mock of the `ds41_fast.h` engine ABI:
+
+```bash
+make -C engines/ds41j/tests/mock          # builds engines/ds41j/build/libds41_mock.{so,dylib}
+cd engines/ds41j/front && cargo test --release
+```
+
+CI runs the same steps on Linux x86_64, Linux arm64 and macOS (`.github/workflows/frontend-tests.yml`).
+
 ## License
 
 MIT License. Includes MIT-licensed HTTP/tokenizer frontend and C ABI components derived from `ds41-fast` (Christopher Owen). See [`LICENSE`](LICENSE).

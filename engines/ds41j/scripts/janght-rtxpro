@@ -34,6 +34,7 @@ PID_FILE="${DS41J_PID_FILE:-${BUILD_DIR}/ds41-serve.pid}"
 LOG_FILE="${DS41J_LOG_FILE:-${BUILD_DIR}/ds41-serve.log}"
 STATE_ARGS_FILE="${DS41J_STATE_ARGS_FILE:-${BUILD_DIR}/.last_start_args}"
 STATE_PORT_FILE="${DS41J_STATE_PORT_FILE:-${BUILD_DIR}/.last_port}"
+STATE_HOST_FILE="${DS41J_STATE_HOST_FILE:-${BUILD_DIR}/.last_probe_host}"
 
 usage() {
     cat <<'EOF'
@@ -285,6 +286,35 @@ cmd_pack() {
     "${BUILD_DIR}/ds41j_pack" --model "${model}" --out "${out}" --tp "${tp}" "${extra[@]}"
 }
 
+# Host to probe /health on: the bind host, or loopback for wildcard binds.
+probe_host_for_bind() {
+    local host="${1%:*}"
+    case "${host}" in
+        ""|0.0.0.0|"[::]"|"::") echo "127.0.0.1" ;;
+        *) echo "${host}" ;;
+    esac
+}
+
+# Strip leading/trailing whitespace (ds41-serve trims keys the same way).
+trim_ws() {
+    local v="$1"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s' "${v}"
+}
+
+# Warn when the server will accept LAN connections without an API key.
+warn_if_open_bind() {
+    local bind="$1" api_key="$2" tool="$3"
+    case "${bind}" in
+        127.0.0.1:*|localhost:*|"[::1]":*) return 0 ;;
+    esac
+    if [[ -z "${api_key}" ]]; then
+        echo "[${tool}] WARNING: listening on ${bind} with auth OFF: anyone who can reach this host can use the model." >&2
+        echo "[${tool}]          Pass --api-key <key> (or export DS41_API_KEY), or --listen 127.0.0.1 for local-only." >&2
+    fi
+}
+
 cmd_start() {
     local orig_args=("$@")
     local profile="auto"
@@ -320,6 +350,11 @@ cmd_start() {
             *) echo "Unknown start option: $1" >&2; exit 2 ;;
         esac
     done
+    # A whitespace-only --api-key must not wipe out a key set in the environment.
+    api_key="$(trim_ws "${api_key}")"
+    if [[ -z "${api_key}" ]]; then
+        api_key="$(trim_ws "${DS41_API_KEY:-}")"
+    fi
 
     # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
     if [[ -n "${model_arg}" ]]; then
@@ -378,12 +413,20 @@ cmd_start() {
 
     # Persist start arguments & port for `restart` and `status`
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${STATE_ARGS_FILE}")"
+    # May contain --api-key: keep it readable by the owner only. Recreate the
+    # file and chmod it explicitly before writing: umask alone neither tightens
+    # an existing file nor wins over a default ACL inherited from the directory
+    # (chmod 600 also sets the ACL mask to none, so named ACL entries get no access).
+    rm -f "${STATE_ARGS_FILE}"
+    (umask 077; : > "${STATE_ARGS_FILE}")
+    chmod 600 "${STATE_ARGS_FILE}"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
         printf '%q ' "${orig_args[@]}" > "${STATE_ARGS_FILE}"
     else
         printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
     fi
     echo "${port}" > "${STATE_PORT_FILE}"
+    probe_host_for_bind "${bind}" > "${STATE_HOST_FILE}"
 
     local args=(
         --lib "${lib_path}"
@@ -407,9 +450,12 @@ cmd_start() {
     if [[ -n "${vision_pack}" ]]; then
         args+=(--vision-pack "${vision_pack}")
     fi
+    # Pass the key through the environment (ds41-serve reads DS41_API_KEY), not argv,
+    # so it doesn't show up in `ps` output.
     if [[ -n "${api_key}" ]]; then
-        args+=(--api-key "${api_key}")
+        export DS41_API_KEY="${api_key}"
     fi
+    warn_if_open_bind "${bind}" "${api_key}" janght-rtxpro
 
     export DS41J_PROFILE="0"
     export DS41J_ENGRAM_DIR="${engram}"
@@ -438,7 +484,9 @@ cmd_start() {
     echo "[janght-rtxpro] Launched PID ${pid} | log: ${LOG_FILE}"
 
     if [[ "${no_wait}" -eq 0 ]] && command -v curl >/dev/null 2>&1; then
-        echo -n "[janght-rtxpro] Waiting for http://127.0.0.1:${port}/health "
+        local probe_host
+        probe_host="$(probe_host_for_bind "${bind}")"
+        echo -n "[janght-rtxpro] Waiting for http://${probe_host}:${port}/health "
         local ready=0
         for _ in $(seq 1 180); do
             if ! kill -0 "${pid}" 2>/dev/null; then
@@ -446,7 +494,7 @@ cmd_start() {
                 tail -n 40 "${LOG_FILE}" >&2 || true
                 exit 1
             fi
-            if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+            if curl -sf "http://${probe_host}:${port}/health" >/dev/null 2>&1; then
                 ready=1
                 break
             fi
@@ -520,6 +568,11 @@ cmd_status() {
         port="$(cat "${STATE_PORT_FILE}")"
     fi
     port="${port:-8080}"
+    # Probe the host the server was started on (loopback for wildcard binds).
+    local host="127.0.0.1"
+    if [[ -s "${STATE_HOST_FILE}" ]]; then
+        host="$(cat "${STATE_HOST_FILE}")"
+    fi
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]]; then
         local pid
@@ -534,10 +587,10 @@ cmd_status() {
     fi
     if command -v curl >/dev/null 2>&1; then
         echo "--- /health ---"
-        curl -sS "http://127.0.0.1:${port}/health" || true
+        curl -sS "http://${host}:${port}/health" || true
         echo ""
         echo "--- /metrics ---"
-        curl -sS "http://127.0.0.1:${port}/metrics" | head -n 30 || true
+        curl -sS "http://${host}:${port}/metrics" | head -n 30 || true
         echo ""
     fi
 }

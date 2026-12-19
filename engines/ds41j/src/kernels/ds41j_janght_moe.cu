@@ -33,6 +33,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <type_traits>
@@ -3514,6 +3515,11 @@ __global__ void __launch_bounds__(256, 4) k_group_decode_experts_spark(
     if (tid == 0) d_num_grps[0] = s_ng;
 }
 
+// Whole-tile load for k_jangt_down_grouped when the packed tile is contiguous and 16-byte aligned.
+// Loads all 16 rows in one streamed uint4 wave into shared memory instead of dependent per-chunk pieces.
+// Same words, same arithmetic order -> 0-ULP bit-identical. Set DS41J_WHOLE_TILE=0 (or 00) to disable.
+__constant__ int c_whole_tile[2];
+
 // ============================================================================
 // 3. WAVE-7F 4-CTA/SM 128-GROUP COALESCED-SMEM FUSED GATE+UP+SWIGLU JANGT (M = 1..16)
 //    - __launch_bounds__(256, 4) (<= 64 regs -> 4 CTAs/SM = 32 active warps/SM!)
@@ -4011,7 +4017,13 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
     __shared__ float    s_xsc[16];
     __shared__ float    s_xbias[16];
     __shared__ float    s_xout[16][8];
-    __shared__ alignas(16) uint32_t s_w[16][CHUNK_STRIDE]; // max 3.25 KiB!
+    // Whole tile in one wave (rows are contiguous): s_tile holds 16 rows of W words; the chunked path needs 16 * CHUNK_STRIDE.
+    constexpr int TILE_W = (STEP_BITS * 144) / 32 + 2;   // K = 1152 plus the two halo words
+    constexpr int TILE_WORDS = 16 * (TILE_W > CHUNK_STRIDE ? TILE_W : CHUNK_STRIDE);
+    __shared__ alignas(16) uint32_t s_tile[TILE_WORDS];
+    uint32_t (*s_w)[CHUNK_STRIDE] = reinterpret_cast<uint32_t (*)[CHUNK_STRIDE]>(s_tile);
+    const bool whole = c_whole_tile[0] && K == 1152 && W == TILE_W && (N & 15) == 0 &&
+                       (reinterpret_cast<uintptr_t>(d_packed) & 15u) == 0u;
 
     auto load_chunk = [&](const uint32_t* dp, int g8_chunk, bool keep_l2 = false) {
         const int w_chunk   = (g8_chunk >> 5) * STEP_BITS;
@@ -4060,6 +4072,10 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
 
         const int e = grp_exp[grp];
         const int cnt = grp_cnt[grp];
+        if (whole) {
+            const uint4* t4 = reinterpret_cast<const uint4*>(d_packed + (static_cast<size_t>(e) * N + nt * 16) * W);
+            for (int u = tid; u < 4 * TILE_W; u += 256) reinterpret_cast<uint4*>(s_tile)[u] = ld_stream_u4(t4 + u);
+        }
         if (tid < 16) {
             int sl = (tid < cnt) ? grp_slots[grp * 16 + tid] : 0;
             s_slots[tid] = sl;
@@ -4097,7 +4113,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                 const __half2* xh = mid_h2 + static_cast<size_t>(s_slots[0]) * (K >> 1);
                 float a0 = 0.0f;
                 for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 64) {
-                    load_chunk(dp, g8_chunk);
+                    if (!whole) load_chunk(dp, g8_chunk);
+                    const int br = whole ? (sub * TILE_W + (g8_chunk >> 5) * STEP_BITS) : (sub * CHUNK_STRIDE);
                     __half2 ah = __floats2half2_rn(0.0f, 0.0f);
 #pragma unroll
                     for (int sk = 0; sk < 4; ++sk) {
@@ -4106,8 +4123,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                         if (g8 < n_groups8) {
                             const int sw0 = sk * SUB_WORDS + lwi;
                             const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xh + g8 * 4));
-                            const uint32_t w0 = s_w[sub][sw0];
-                            const uint32_t w1 = (lsh + SH3 + 12 > 32) ? s_w[sub][sw0 + 1] : 0u;
+                            const uint32_t w0 = s_tile[br + sw0];
+                            const uint32_t w1 = (lsh + SH3 + 12 > 32) ? s_tile[br + sw0 + 1] : 0u;
                             const uint32_t b  = (lsh == 0) ? w0 : fshr_u32(w0, w1, lsh);
                             ah = __hfma2(decode_trellis_raw_h2<MULT>( b         & 0xFFFu), *reinterpret_cast<const __half2*>(&xv.x), ah);
                             ah = __hfma2(decode_trellis_raw_h2<MULT>((b >> SH1) & 0xFFFu), *reinterpret_cast<const __half2*>(&xv.y), ah);
@@ -4117,7 +4134,7 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                     }
                     const float2 f = __half22float2(ah);
                     a0 += f.x + f.y;
-                    __syncwarp();
+                    if (!whole) __syncwarp();
                 }
                 a0 += __shfl_xor_sync(0xffffffffu, a0, 8);
                 a0 += __shfl_xor_sync(0xffffffffu, a0, 4);
@@ -4139,7 +4156,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                     const bool keep_l2 = (c_base + 4 < cnt);
                     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 64) {
-                        load_chunk(dp, g8_chunk, keep_l2);
+                        if (!whole) load_chunk(dp, g8_chunk, keep_l2);
+                        const int br = whole ? (sub * TILE_W + (g8_chunk >> 5) * STEP_BITS) : (sub * CHUNK_STRIDE);
                         __half2 ah[4];
 #pragma unroll
                         for (int c = 0; c < 4; ++c) ah[c] = __floats2half2_rn(0.0f, 0.0f);
@@ -4149,8 +4167,8 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                             const int g8 = g8_chunk + sk * 16 + slane;
                             if (g8 < n_groups8) {
                                 const int sw0 = sk * SUB_WORDS + lwi;
-                                const uint32_t w0 = s_w[sub][sw0];
-                                const uint32_t w1 = (lsh + SH3 + 12 > 32) ? s_w[sub][sw0 + 1] : 0u;
+                                const uint32_t w0 = s_tile[br + sw0];
+                                const uint32_t w1 = (lsh + SH3 + 12 > 32) ? s_tile[br + sw0 + 1] : 0u;
                                 const uint32_t b  = (lsh == 0) ? w0 : fshr_u32(w0, w1, lsh);
                                 const __half2 v0 = decode_trellis_raw_h2<MULT>( b         & 0xFFFu);
                                 const __half2 v1 = decode_trellis_raw_h2<MULT>((b >> SH1) & 0xFFFu);
@@ -4176,7 +4194,7 @@ __global__ void __launch_bounds__(256, 4) k_jangt_down_grouped(
                                 acc[c] += f.x + f.y;
                             }
                         }
-                        __syncwarp();
+                        if (!whole) __syncwarp();
                     }
 #pragma unroll
                     for (int c = 0; c < 4; ++c) {
@@ -4751,6 +4769,12 @@ bool MoeWorkspace::init(int max_m, int i_rank) {
     destroy();
     max_M = max_m;
     I_rank = i_rank;
+    {
+        const char* e = std::getenv("DS41J_WHOLE_TILE");
+        int v[2] = {1, 1};
+        for (int i = 0; e && i < 2 && e[i]; ++i) v[i] = e[i] != '0';
+        CUDA_CHECK(cudaMemcpyToSymbol(c_whole_tile, v, sizeof(v)));
+    }
     const size_t max_routes = static_cast<size_t>(max_M) * topk_max;
     const size_t dec_routes = static_cast<size_t>(kMaxVerifyRows) * topk_max; // 48 * 6 = 288 (saves ~560 MiB/GPU @ M=8192!)
     const size_t max_tiles = (static_cast<size_t>(E_max) + max_routes / 32 + 64) * ((std::max(kHiddenSize, i_rank) + 63) / 64);
