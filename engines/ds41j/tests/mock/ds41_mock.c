@@ -306,7 +306,7 @@ ds41_status_t ds41_engine_submit_ext(ds41_engine_t* e, const ds41_req_params_t* 
     if (num_images > 0 && (!images || !e->info.vision_active)) return DS41_ERR_INVALID_ARG;
     if (opts && (opts->reserved[0] || opts->reserved[1])) return DS41_ERR_INVALID_ARG;
     (void)sx;
-    if (n + (size_t)p->max_tokens > e->info.max_model_len) return DS41_ERR_ADMISSION;
+    if (n > e->info.max_model_len || (size_t)p->max_tokens > e->info.max_model_len - n) return DS41_ERR_ADMISSION;
 
     pthread_mutex_lock(&e->mu);
     if (find_slot(e, p->request_id)) { pthread_mutex_unlock(&e->mu); return DS41_ERR_INVALID_ARG; }
