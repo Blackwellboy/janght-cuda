@@ -1582,7 +1582,6 @@ static inline bool dspark_shortlist_enabled() noexcept {
 
 static inline bool dspark_iter_blocks_enabled() noexcept {
     static const bool en = []() {
-        // Off by default, measured on two Sparks: a second drafting pass costs more than its extra words bring (code 104 to 110 tok/s without it).
         const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
         return (e != nullptr) && (std::atoi(e) != 0);
     }();
@@ -4620,6 +4619,7 @@ int DsparkDrafter::draft_block_uma_v2(
     cudaEvent_t  ev_mhc_done,
     cudaEvent_t  ev_shr_done,
     float iter_hurdle,
+    int sam_max_k,
     int iter_blocks_override
 ) {
     if (fork_out) {
@@ -4629,9 +4629,11 @@ int DsparkDrafter::draft_block_uma_v2(
         }
     }
     if (!available_ || K <= 0 || d_mh_i8_ == nullptr || d_mh_sc_ == nullptr) return 0;
-    K = std::min(K, std::min(max_k_, 23));
+    const int k_hard = std::min(max_k_, 23);
+    K = std::min(K, k_hard);
+    const int K_sam = std::min(std::max(K, sam_max_k), k_hard);
     if (h_out_is_sam) {
-        for (int j = 0; j < K; ++j) h_out_is_sam[j] = 0u;
+        for (int j = 0; j < K_sam; ++j) h_out_is_sam[j] = 0u;
     }
     kernels::ExactBatchGuard exact_guard(true);
 
@@ -5307,10 +5309,10 @@ int DsparkDrafter::draft_block_uma_v2(
 
     // Inter-Round Free SAM Chaining + Unified Iterative Multi-Block DSpark (Rounds 2..4)!
     auto append_free_sam = [&]() -> int {
-        if (!sam || emitted <= 0 || emitted >= K || h_out_tokens[emitted - 1] == kEosTokenId) return 0;
+        if (!sam || emitted <= 0 || emitted >= K_sam || h_out_tokens[emitted - 1] == kEosTokenId) return 0;
         int cmlen = 0;
         bool cdv = false;
-        const int cap = std::min(K - emitted, 20);
+        const int cap = std::min(K_sam - emitted, 20);
         int ck = sam->draft_with_suffix(h_out_tokens, emitted, cap, h_out_tokens + emitted,
                                         /*min_match_len=*/3, &cmlen, &cdv);
         if (ck > 0 && (cdv || cmlen >= 4)) {
