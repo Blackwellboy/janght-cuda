@@ -314,6 +314,7 @@ private:
     int          embed_vocab_off_ = 0;
     dspark::C1StepTimeModel step_tm_{};
     bool         captured_graph_in_step_ = false;
+    bool         loop_guard_enabled_ = true;
     comm::DirectComm comm_;
     engram::EngramStore engram_;
     kernels::MxFp8Workspace mws_;

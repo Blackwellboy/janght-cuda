@@ -34,13 +34,6 @@
 
 namespace ds41j {
 
-// The word to go on with: the model's own, or the end of thinking when the thinking has been repeating itself.
-static int32_t close_looping_think(ThinkLoopGuard& g, const std::vector<int32_t>& tokens, int32_t next, int rank) {
-    if (!g.looping(tokens) || next == kEosTokenId || next == ThinkLoopGuard::kThinkEnd) return next;
-    if (rank == 0) std::fprintf(stderr, "ds41j: thinking repeated a %d-token passage, closed after %zu tokens\n", g.period, tokens.size() - g.start);
-    g.open = false;
-    return ThinkLoopGuard::kThinkEnd;
-}
 namespace {
 
 static std::string dirname_of(const std::string& p) {
@@ -446,12 +439,14 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             cfg_.kv_pool_tokens = static_cast<uint32_t>(kMaxCtx);
         }
         bool chunk_explicit = (std::getenv("DS41J_PREFILL_CHUNK") != nullptr);
+        loop_guard_enabled_ = ThinkLoopGuard::env_enabled();
         if (comm_.is_distributed()) {
-            uint32_t sync_cfg[4] = {
+            uint32_t sync_cfg[5] = {
                 cfg_.max_model_len,
                 cfg_.kv_pool_tokens,
                 cfg_.max_slots,
-                chunk_explicit ? static_cast<uint32_t>(max_prefill_chunk_) : 0u
+                chunk_explicit ? static_cast<uint32_t>(max_prefill_chunk_) : 0u,
+                loop_guard_enabled_ ? 1u : 0u
             };
             if (!comm_.bcast_ctrl(sync_cfg, sizeof(sync_cfg))) {
                 std::fprintf(stderr, "[ds41j] Startup config broadcast failed on rank %d\n", weights_.rank);
@@ -465,6 +460,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             if (chunk_explicit) {
                 max_prefill_chunk_ = static_cast<int>(sync_cfg[3]);
             }
+            loop_guard_enabled_ = (sync_cfg[4] != 0u);
         }
         if (!chunk_explicit) {
             int32_t tier = weights_.is_uma
@@ -3535,7 +3531,7 @@ ds41_status_t Engine::submit_impl(
                               ? static_cast<int>(opts.cache_breakpoint) : 0;
     sl.last_ckpt_gen = 0;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
-    sl.think_loop.begin(prompt_tokens, prompt_len);
+    sl.think_loop.begin(prompt_tokens, prompt_len, loop_guard_enabled_);
     sl.prompt_len = static_cast<int>(prompt_len);
     sl.prefill_done = 0;
     sl.generated = 0;
@@ -4741,6 +4737,12 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     }
                 }
             }
+            if (sl.think_loop.apply_verify(sl.tokens, active_drafts, n_acc, bonus_or_fix_tok,
+                                           kEosTokenId, sl.ignore_eos, weights_.rank)) {
+                if (b == 0 && win_fi >= 0 && n_acc <= fork_jds[win_fi]) {
+                    win_fi = -1;
+                }
+            }
             const bool ytree_hit = (b == 0 && win_fi >= 0);
             if (b == 0) dbg_n_acc0 = n_acc;
 
@@ -4853,7 +4855,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), u_sam || (active_is_sam[j] != 0u));
             }
             if (!finished) {
-                int32_t next_tok = close_looping_think(sl.think_loop, sl.tokens, bonus_or_fix_tok, weights_.rank);
+                int32_t next_tok = bonus_or_fix_tok;
                 sl.generated++;
                 sl.pending_tok = next_tok;
                 sl.tokens.push_back(next_tok);
@@ -5285,6 +5287,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             if (target_toks[row_off + j] == draft_toks[b][j]) ++n_acc;
             else break;
         }
+        int32_t next_bonus_tok = target_toks[row_off + n_acc];
+        sl.think_loop.apply_verify(sl.tokens, draft_toks[b], n_acc, next_bonus_tok,
+                                   kEosTokenId, sl.ignore_eos, weights_.rank);
         const int n_commit = 1 + n_acc;
 
         if (K_b > 0) {
@@ -5331,7 +5336,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
 
         if (!finished) {
-            int32_t next_tok = close_looping_think(sl.think_loop, sl.tokens, target_toks[row_off + n_acc], weights_.rank);
+            int32_t next_tok = next_bonus_tok;
             sl.generated++;
             sl.pending_tok = next_tok;
             sl.tokens.push_back(next_tok);
