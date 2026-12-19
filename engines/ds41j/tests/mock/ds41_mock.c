@@ -19,7 +19,7 @@
  *     cached_tokens for replays; bypass_cache skips lookup and parking.
  *   - --glp loads a Weightless GLP GGUF header (glp.hook_point,
  *     glp.alpha_default, direction.<layer> tensors) and fails closed on a
- *     missing/invalid file or an alpha outside [0, 4].
+ *     missing/invalid file or an alpha outside [0, 8].
  *
  * Build: cc -O2 -std=c11 -shared -fPIC -I../../include ds41_mock.c -o libds41_mock.so -lpthread -lm
  */
@@ -37,7 +37,7 @@
 #define MOCK_TOKEN_SPAN 90 /* 32..121 */
 #define MOCK_CACHE_ENTRIES 32
 #define MOCK_MAX_SLOTS 64u
-#define MOCK_GLP_ALPHA_MAX 4.0f
+#define MOCK_GLP_ALPHA_MAX 8.0f /* same bound as DS41_GLP_ALPHA_MAX in front/src/ffi.rs */
 
 typedef struct {
     int      active;
