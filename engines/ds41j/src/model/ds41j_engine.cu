@@ -4062,7 +4062,10 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 }
                 h_sam_k[b] = sam_k;
                 if (weights_.rank == 0) {
-                    const int neural_max_k = std::min(max_k_allowed, 23);
+                    // DS41J_DRAFT_CAP: most words the drafter itself proposes in one pass for a single user (default 6, 0: no cap).
+                    // Lookup (SAM) copies can still extend the draft past it.
+                    static const int draft_cap = [] { const char* e = std::getenv("DS41J_DRAFT_CAP"); return (e && *e) ? (std::atoi(e) > 0 ? std::atoi(e) : 23) : 6; }();
+                    const int neural_max_k = std::min(max_k_allowed, (uma_b == 1) ? std::min(draft_cap, 23) : 23);
                     bool use_sam_ch = false;
                     int ck = sl.adapt.choose_k_uma(max_k_allowed, sam_k >= 2, sam_k, sam_mlen, sam_dv,
                                                    step_tm_, uma_b, &use_sam_ch);
@@ -4081,7 +4084,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                                 (sam_k + kDsparkBlock <= neural_max_k)) {
                                 ctrl_plan.desired_k[b] = sam_k * 1000 + neural_max_k;
                             } else {
-                                ck = iter_blocks_on ? neural_max_k : std::max(ck, std::min(neural_max_k, kDsparkBlock));
+                                ck = iter_blocks_on ? neural_max_k : std::min(neural_max_k, std::max(ck, std::min(neural_max_k, kDsparkBlock)));
                                 ctrl_plan.desired_k[b] = ck;
                             }
                         } else if (batch_conf_plan_ok && sl.adapt.cooldown_steps == 0) {
