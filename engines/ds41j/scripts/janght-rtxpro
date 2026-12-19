@@ -34,6 +34,7 @@ PID_FILE="${DS41J_PID_FILE:-${BUILD_DIR}/ds41-serve.pid}"
 LOG_FILE="${DS41J_LOG_FILE:-${BUILD_DIR}/ds41-serve.log}"
 STATE_ARGS_FILE="${DS41J_STATE_ARGS_FILE:-${BUILD_DIR}/.last_start_args}"
 STATE_PORT_FILE="${DS41J_STATE_PORT_FILE:-${BUILD_DIR}/.last_port}"
+STATE_HOST_FILE="${DS41J_STATE_HOST_FILE:-${BUILD_DIR}/.last_probe_host}"
 
 usage() {
     cat <<'EOF'
@@ -423,6 +424,7 @@ cmd_start() {
         printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
     fi
     echo "${port}" > "${STATE_PORT_FILE}"
+    probe_host_for_bind "${bind}" > "${STATE_HOST_FILE}"
 
     local args=(
         --lib "${lib_path}"
@@ -564,6 +566,9 @@ cmd_status() {
         port="$(cat "${STATE_PORT_FILE}")"
     fi
     port="${port:-8080}"
+    # Probe the host the server was started on (loopback for wildcard binds).
+    local host="127.0.0.1"
+    [[ -s "${STATE_HOST_FILE}" ]] && host="$(cat "${STATE_HOST_FILE}")"
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]]; then
         local pid
@@ -578,10 +583,10 @@ cmd_status() {
     fi
     if command -v curl >/dev/null 2>&1; then
         echo "--- /health ---"
-        curl -sS "http://127.0.0.1:${port}/health" || true
+        curl -sS "http://${host}:${port}/health" || true
         echo ""
         echo "--- /metrics ---"
-        curl -sS "http://127.0.0.1:${port}/metrics" | head -n 30 || true
+        curl -sS "http://${host}:${port}/metrics" | head -n 30 || true
         echo ""
     fi
 }

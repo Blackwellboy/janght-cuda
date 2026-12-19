@@ -38,6 +38,7 @@ PID_FILE="${DS41J_PID_FILE:-${STATE_DIR}/ds41-serve.pid}"
 LOG_FILE="${DS41J_LOG_FILE:-${STATE_DIR}/ds41-serve.log}"
 PEER_FILE="${STATE_DIR}/.last_peer"
 PORT_FILE="${DS41J_STATE_PORT_FILE:-${STATE_DIR}/.last_port}"
+HOST_FILE="${DS41J_STATE_HOST_FILE:-${STATE_DIR}/.last_probe_host}"
 ARGS_FILE="${DS41J_STATE_ARGS_FILE:-${STATE_DIR}/.last_start_args}"
 REMOTE_PID_FILE="/tmp/ds41j_worker_r1.pid"
 
@@ -457,6 +458,7 @@ cmd_start() {
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
     fi
     echo "${port}" > "${PORT_FILE}"
+    probe_host_for_bind "${bind}" > "${HOST_FILE}"
 
     local env_prefix=(
         "LD_LIBRARY_PATH=${bdir}:${LD_LIBRARY_PATH:-}"
@@ -547,6 +549,9 @@ cmd_status() {
         port="$(cat "${PORT_FILE}")"
     fi
     port="${port:-8080}"
+    # Probe the host the server was started on (loopback for wildcard binds).
+    local host="127.0.0.1"
+    [[ -s "${HOST_FILE}" ]] && host="$(cat "${HOST_FILE}")"
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
         echo "[janght-spark] Server RUNNING (PID $(cat "${PID_FILE}"), port ${port})"
@@ -555,10 +560,10 @@ cmd_status() {
     fi
     if command -v curl >/dev/null 2>&1; then
         echo "--- /health ---"
-        curl -sS "http://127.0.0.1:${port}/health" || true
+        curl -sS "http://${host}:${port}/health" || true
         echo ""
         echo "--- /metrics ---"
-        curl -sS "http://127.0.0.1:${port}/metrics" | head -n 30 || true
+        curl -sS "http://${host}:${port}/metrics" | head -n 30 || true
         echo ""
     fi
 }
