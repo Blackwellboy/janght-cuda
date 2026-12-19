@@ -21,6 +21,16 @@ static NEXT_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAX_TOKENS: i32 = 8192;
 
+/// Output limit when the request sets none: 8K without thinking, 64K with thinking, 256K at max effort.
+/// Thinking counts against the limit, so 8K can end a long answer before it starts.
+fn default_max_tokens(effort: i32) -> i32 {
+    match effort {
+        i32::MIN..=0 => DEFAULT_MAX_TOKENS,
+        1..=99 => 65_536,
+        _ => 262_144,
+    }
+}
+
 static MODEL_NAME_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static API_KEY_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
@@ -1243,12 +1253,12 @@ fn thinking_allowed(root: &JsonVal) -> bool {
 
 fn parse_effort_json_val(val: &JsonVal) -> Option<i32> {
     match val {
-        JsonVal::Str(s) => match s.as_str() {
-            "none" => Some(0),
+        JsonVal::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(0),
             "minimal" | "low" => Some(50),
             "medium" | "high" | "xhigh" => Some(75),
-            "max" => Some(100),
-            _ => None,
+            "max" | "ultra" => Some(100),
+            n => n.parse::<i32>().ok().filter(|v| (0..=100).contains(v)),
         },
         JsonVal::Num(n) => n.parse::<i32>().ok().filter(|v| (0..=100).contains(v)),
         _ => None,
@@ -3615,23 +3625,16 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
         return (false, 0);
     }
     if let Some(eff_val) = root.get("output_config").and_then(|oc| oc.get("effort")) {
-        match eff_val {
-            JsonVal::Str(s) => match s.as_str() {
-                "none" => return (false, 0),
-                "minimal" | "low" => return (true, 50),
-                "medium" | "high" | "xhigh" => return (true, 75),
-                "max" => return (true, 100),
-                _ => {}
-            },
-            JsonVal::Num(n) => {
-                if let Ok(v) = n.parse::<i32>() {
-                    if v <= 0 {
-                        return (false, 0);
-                    }
-                    return (true, v.clamp(1, 100) as u32);
+        if let Some(v) = parse_effort_json_val(eff_val) {
+            return if v <= 0 { (false, 0) } else { (true, v as u32) };
+        }
+        if let JsonVal::Num(n) = eff_val {
+            if let Ok(v) = n.parse::<i32>() {
+                if v <= 0 {
+                    return (false, 0);
                 }
+                return (true, v.clamp(1, 100) as u32);
             }
-            _ => {}
         }
     }
     if let Some(budget) = root
@@ -3829,7 +3832,7 @@ fn submit_chat_with_bp<'a, B: EngineBackend>(
     if ["max_tokens", "max_completion_tokens", "max_output_tokens"].iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
-        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+        params.max_tokens = remaining.min(default_max_tokens(params.reasoning_effort) as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(i32::MAX as usize) as i32;
     }
@@ -5425,7 +5428,7 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         .iter()
         .all(|key| matches!(root.get(key), None | Some(JsonVal::Null)))
     {
-        params.max_tokens = remaining.min(DEFAULT_MAX_TOKENS as usize) as i32;
+        params.max_tokens = remaining.min(default_max_tokens(params.reasoning_effort) as usize) as i32;
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(i32::MAX as usize) as i32;
     }
@@ -10862,6 +10865,48 @@ sys.stdout.buffer.write(out.tobytes())
                 128,
             ),
             Err(HttpReadError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn test_default_output_limit_follows_effort() {
+        let limit = |body: &str| {
+            default_max_tokens(
+                parse_chat_req_params(&parse_json(body).unwrap(), 1)
+                    .unwrap()
+                    .reasoning_effort,
+            )
+        };
+        assert_eq!(limit(r#"{}"#), 65_536);
+        assert_eq!(limit(r#"{"reasoning_effort":"low"}"#), 65_536);
+        assert_eq!(limit(r#"{"reasoning_effort":"Ultra"}"#), 262_144);
+        assert_eq!(limit(r#"{"reasoning_effort":" 100 "}"#), 262_144);
+        assert_eq!(limit(r#"{"reasoning_effort":"none"}"#), 8192);
+        assert_eq!(limit(r#"{"reasoning_effort":"OFF"}"#), 8192);
+        assert_eq!(
+            limit(r#"{"reasoning_effort":"max","chat_template_kwargs":{"enable_thinking":false}}"#),
+            8192
+        );
+        assert!(parse_chat_req_params(&parse_json(r#"{"reasoning_effort":"lots"}"#).unwrap(), 1).is_err());
+
+        // Anthropic output_config.effort accepts the same extended effort strings consistently
+        assert_eq!(
+            anthropic_thinking_config(
+                &parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"Ultra"}}"#).unwrap()
+            ),
+            (true, 100)
+        );
+        assert_eq!(
+            anthropic_thinking_config(
+                &parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"off"}}"#).unwrap()
+            ),
+            (false, 0)
+        );
+        assert_eq!(
+            anthropic_thinking_config(
+                &parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"80"}}"#).unwrap()
+            ),
+            (true, 80)
         );
     }
 
