@@ -352,7 +352,9 @@ cmd_start() {
     done
     # A whitespace-only --api-key must not wipe out a key set in the environment.
     api_key="$(trim_ws "${api_key}")"
-    [[ -z "${api_key}" ]] && api_key="$(trim_ws "${DS41_API_KEY:-}")"
+    if [[ -z "${api_key}" ]]; then
+        api_key="$(trim_ws "${DS41_API_KEY:-}")"
+    fi
 
     # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
     if [[ -n "${model_arg}" ]]; then
@@ -411,14 +413,14 @@ cmd_start() {
 
     # Persist start arguments & port for `restart` and `status`
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${STATE_ARGS_FILE}")"
+    # May contain --api-key: keep it readable by the owner only. Recreate the
+    # file and chmod it explicitly before writing: umask alone neither tightens
+    # an existing file nor wins over a default ACL inherited from the directory
+    # (chmod 600 also sets the ACL mask to none, so named ACL entries get no access).
+    rm -f "${STATE_ARGS_FILE}"
+    (umask 077; : > "${STATE_ARGS_FILE}")
+    chmod 600 "${STATE_ARGS_FILE}"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
-        # May contain --api-key: keep it readable by the owner only. Recreate the
-        # file and chmod it explicitly before writing: umask alone neither tightens
-        # an existing file nor wins over a default ACL inherited from the directory
-        # (chmod 600 also sets the ACL mask to none, so named ACL entries get no access).
-        rm -f "${STATE_ARGS_FILE}"
-        (umask 077; : > "${STATE_ARGS_FILE}")
-        chmod 600 "${STATE_ARGS_FILE}"
         printf '%q ' "${orig_args[@]}" > "${STATE_ARGS_FILE}"
     else
         printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
@@ -568,7 +570,9 @@ cmd_status() {
     port="${port:-8080}"
     # Probe the host the server was started on (loopback for wildcard binds).
     local host="127.0.0.1"
-    [[ -s "${STATE_HOST_FILE}" ]] && host="$(cat "${STATE_HOST_FILE}")"
+    if [[ -s "${STATE_HOST_FILE}" ]]; then
+        host="$(cat "${STATE_HOST_FILE}")"
+    fi
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]]; then
         local pid

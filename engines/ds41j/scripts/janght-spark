@@ -341,7 +341,9 @@ cmd_start() {
     done
     # A whitespace-only --api-key must not wipe out a key set in the environment.
     api_key="$(trim_ws "${api_key}")"
-    [[ -z "${api_key}" ]] && api_key="$(trim_ws "${DS41_API_KEY:-}")"
+    if [[ -z "${api_key}" ]]; then
+        api_key="$(trim_ws "${DS41_API_KEY:-}")"
+    fi
 
     # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines
     if [[ "${profile}" == "4x-ergo" ]]; then
@@ -445,14 +447,14 @@ cmd_start() {
     fi
 
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${ARGS_FILE}")"
+    # May contain --api-key: keep it readable by the owner only. Recreate the
+    # file and chmod it explicitly before writing: umask alone neither tightens
+    # an existing file nor wins over a default ACL inherited from the directory
+    # (chmod 600 also sets the ACL mask to none, so named ACL entries get no access).
+    rm -f "${ARGS_FILE}"
+    (umask 077; : > "${ARGS_FILE}")
+    chmod 600 "${ARGS_FILE}"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
-        # May contain --api-key: keep it readable by the owner only. Recreate the
-        # file and chmod it explicitly before writing: umask alone neither tightens
-        # an existing file nor wins over a default ACL inherited from the directory
-        # (chmod 600 also sets the ACL mask to none, so named ACL entries get no access).
-        rm -f "${ARGS_FILE}"
-        (umask 077; : > "${ARGS_FILE}")
-        chmod 600 "${ARGS_FILE}"
         printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}"
     else
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
@@ -499,7 +501,9 @@ cmd_start() {
     [[ "${world_size}" -eq 2 && -n "${local_verbs}" ]] && serve_args+=(--verbs "${local_verbs}")
     # Pass the key through the environment (ds41-serve reads DS41_API_KEY), not argv,
     # so it doesn't show up in `ps` output.
-    [[ -n "${api_key}" ]] && export DS41_API_KEY="${api_key}"
+    if [[ -n "${api_key}" ]]; then
+        export DS41_API_KEY="${api_key}"
+    fi
     warn_if_open_bind "${bind}" "${api_key}" janght-spark
     [[ "${vision}" -eq 1 ]] && serve_args+=(--vision)
     [[ -n "${vision_pack}" ]] && serve_args+=(--vision-pack "${vision_pack}")
@@ -514,8 +518,10 @@ cmd_start() {
     echo "${pid}" > "${PID_FILE}"
 
     if [[ "${no_wait}" -eq 0 ]]; then
+        local probe_host
+        probe_host="$(probe_host_for_bind "${bind}")"
         for i in $(seq 1 180); do
-            if curl -sf "http://$(probe_host_for_bind "${bind}"):${port}/health" >/dev/null 2>&1; then
+            if curl -sf "http://${probe_host}:${port}/health" >/dev/null 2>&1; then
                 echo "[janght-spark] READY in ${i}s (PID ${pid})"
                 echo "[janght-spark] OpenAI Chat   : http://${bind}/v1/chat/completions"
                 echo "[janght-spark] OpenAI Resp   : http://${bind}/v1/responses"
@@ -531,7 +537,7 @@ cmd_start() {
             fi
             sleep 1
         done
-        echo "ERROR: Timed out waiting for /health on port ${port}." >&2
+        echo "ERROR: Timed out waiting for http://${probe_host}:${port}/health." >&2
         exit 1
     fi
 }
@@ -551,7 +557,9 @@ cmd_status() {
     port="${port:-8080}"
     # Probe the host the server was started on (loopback for wildcard binds).
     local host="127.0.0.1"
-    [[ -s "${HOST_FILE}" ]] && host="$(cat "${HOST_FILE}")"
+    if [[ -s "${HOST_FILE}" ]]; then
+        host="$(cat "${HOST_FILE}")"
+    fi
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
         echo "[janght-spark] Server RUNNING (PID $(cat "${PID_FILE}"), port ${port})"
