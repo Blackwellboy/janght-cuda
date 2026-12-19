@@ -2491,7 +2491,13 @@ void Engine::forward_batch_meta(
 
     // Host Gap A: Layer 1 Engram H2D + overlap L14 NVMe fetch
     if (engram_mode_ > 0 && weights_.layers[1].engram_wkv.valid() && fetch_engram_here) {
-        { const double t_w = hostt::now(); engram_.wait_prefetch(0); hostt::add(hostt::kWaitL1, hostt::now() - t_w); }
+        if (hostt::in_uma_step()) {
+            const double t_w = hostt::now();
+            engram_.wait_prefetch(0);
+            hostt::add(hostt::kWaitL1, hostt::now() - t_w);
+        } else {
+            engram_.wait_prefetch(0);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l1_,
                                    static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                    cudaMemcpyHostToDevice, stream_));
@@ -2528,7 +2534,13 @@ void Engine::forward_batch_meta(
 
     // Host Gap B: Layer 14 Engram H2D (0.000 ms wait since overlapped across L2..L13!)
     if (engram_mode_ > 0 && weights_.layers[14].engram_wkv.valid() && fetch_engram_here) {
-        { const double t_w = hostt::now(); engram_.wait_prefetch(1); hostt::add(hostt::kWaitL14, hostt::now() - t_w); }
+        if (hostt::in_uma_step()) {
+            const double t_w = hostt::now();
+            engram_.wait_prefetch(1);
+            hostt::add(hostt::kWaitL14, hostt::now() - t_w);
+        } else {
+            engram_.wait_prefetch(1);
+        }
         CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l14_,
                                    static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                    cudaMemcpyHostToDevice, stream_));
@@ -3931,6 +3943,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 }
             }
         }
+        hostt::reset_idle();
         steps_total_.fetch_add(1);
         if (out_count) *out_count = n_out;
         return DS41_OK;
@@ -3972,6 +3985,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     //   (Strictly guarded by `weights_.is_uma` -> 0 lines executed on RTX PRO!)
     // ========================================================================
     if (weights_.is_uma) {
+        hostt::UmaScope hostt_scope;
         hostt::lap(hostt::kIdle);
         using Clock = std::chrono::steady_clock;
         static const bool conf_plan_on = []() {
