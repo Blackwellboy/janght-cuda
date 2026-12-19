@@ -29,9 +29,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -924,9 +926,11 @@ struct Rail {
 struct DirectComm::Impl {
     int tcp_fd = -1;
     // Watches the control connection: if the other engine is gone and we are still running 2 s later, stop instead of sitting out the
-    // 60 s network timeouts (DS41J_PEER_WATCH=0: off). Keepalive covers a host that vanished without closing the connection (about 13 s).
-    std::atomic<bool> watch_stop{false};
-    std::thread       watch_th;
+    // 60 s network timeouts (DS41J_PEER_WATCH=0: off). Keepalive + TCP_USER_TIMEOUT cover a host that vanished without closing (~13 s).
+    std::atomic<bool>       watch_stop{false};
+    std::mutex              watch_mu;
+    std::condition_variable watch_cv;
+    std::thread             watch_th;
     void watch_peer(int rank) {
         const char* e = std::getenv("DS41J_PEER_WATCH");
         if (tcp_fd < 0 || (e != nullptr && std::atoi(e) == 0)) return;
@@ -935,20 +939,42 @@ struct DirectComm::Impl {
         ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
         ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
         ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
+#ifdef TCP_USER_TIMEOUT
+        const unsigned int user_timeout_ms = static_cast<unsigned int>((idle + every * tries) * 1000);
+        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+#endif
+        watch_stop.store(false, std::memory_order_release);
         watch_th = std::thread([this, rank] {
             int gone = 0;   // checks in a row with the peer gone
-            while (!watch_stop.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::unique_lock<std::mutex> lk(watch_mu);
+            while (!watch_stop.load(std::memory_order_acquire)) {
+                if (watch_cv.wait_for(lk, std::chrono::milliseconds(250),
+                                      [this] { return watch_stop.load(std::memory_order_acquire); })) {
+                    break;
+                }
+#ifdef POLLRDHUP
+                constexpr short kGoneMask = POLLRDHUP | POLLHUP | POLLERR;
                 struct pollfd pf{tcp_fd, POLLRDHUP, 0};
-                gone = (::poll(&pf, 1, 0) > 0 && (pf.revents & (POLLRDHUP | POLLHUP | POLLERR))) ? gone + 1 : 0;
-                if (gone < 8 || watch_stop.load()) continue;
+#else
+                constexpr short kGoneMask = POLLHUP | POLLERR;
+                struct pollfd pf{tcp_fd, 0, 0};
+#endif
+                gone = (::poll(&pf, 1, 0) > 0 && (pf.revents & kGoneMask)) ? gone + 1 : 0;
+                if (gone < 8 || watch_stop.load(std::memory_order_acquire)) continue;
                 std::fprintf(stderr, "[ds41j FATAL] rank %d: the engine on the other Spark is gone, stopping\n", rank);
                 std::fflush(stderr);
                 ::_exit(70);
             }
         });
     }
-    void stop_watch() { watch_stop.store(true); if (watch_th.joinable()) watch_th.join(); }
+    void stop_watch() {
+        {
+            std::lock_guard<std::mutex> lk(watch_mu);
+            watch_stop.store(true, std::memory_order_release);
+        }
+        watch_cv.notify_all();
+        if (watch_th.joinable()) watch_th.join();
+    }
 #ifdef DS41J_HAS_IBVERBS
     Rail rails[kMaxRails];
     std::atomic<bool> proxy_stop{false};
@@ -1281,7 +1307,9 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     return true;
 }
 
-void DirectComm::expect_close() { if (impl_) impl_->stop_watch(); }
+void DirectComm::expect_close() {
+    if (impl_) impl_->stop_watch();
+}
 
 void DirectComm::destroy() {
     if (impl_) {
