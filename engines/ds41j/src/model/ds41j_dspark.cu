@@ -1582,8 +1582,9 @@ static inline bool dspark_shortlist_enabled() noexcept {
 
 static inline bool dspark_iter_blocks_enabled() noexcept {
     static const bool en = []() {
+        // Off by default, measured on two Sparks: a second drafting pass costs more than its extra words bring (code 104 to 110 tok/s without it).
         const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
-        return (e == nullptr) || (std::atoi(e) != 0);
+        return (e != nullptr) && (std::atoi(e) != 0);
     }();
     return en;
 }
@@ -4618,7 +4619,8 @@ int DsparkDrafter::draft_block_uma_v2(
     cudaEvent_t  ev_mhc_go,
     cudaEvent_t  ev_mhc_done,
     cudaEvent_t  ev_shr_done,
-    float iter_hurdle
+    float iter_hurdle,
+    int iter_blocks_override
 ) {
     if (fork_out) {
         *fork_out = YTreeForkOut{};
@@ -4642,7 +4644,8 @@ int DsparkDrafter::draft_block_uma_v2(
     const bool use_sandwich = (sam_prefix != nullptr && sam_prefix_len > 0 &&
                                sam_prefix_len + 1 <= K && sam_prefix_len + kDsparkBlock <= 24);
     const bool want_ytree   = (fork_out != nullptr && ytree_fork_enabled());
-    const bool use_iter     = (dspark_iter_blocks_enabled() && K > kDsparkBlock);
+    const bool iter_en      = (iter_blocks_override >= 0) ? (iter_blocks_override != 0) : dspark_iter_blocks_enabled();
+    const bool use_iter     = (iter_en && K > kDsparkBlock);
 
     const __nv_bfloat16* me_full = (dist && d_me_full_ != nullptr)
         ? d_me_full_
