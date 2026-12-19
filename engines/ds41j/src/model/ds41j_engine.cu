@@ -33,6 +33,14 @@
 #include <thread>
 
 namespace ds41j {
+
+// The word to go on with: the model's own, or the end of thinking when the thinking has been repeating itself.
+static int32_t close_looping_think(ThinkLoopGuard& g, const std::vector<int32_t>& tokens, int32_t next, int rank) {
+    if (!g.looping(tokens) || next == kEosTokenId || next == ThinkLoopGuard::kThinkEnd) return next;
+    if (rank == 0) std::fprintf(stderr, "ds41j: thinking repeated a %d-token passage, closed after %zu tokens\n", g.period, tokens.size() - g.start);
+    g.open = false;
+    return ThinkLoopGuard::kThinkEnd;
+}
 namespace {
 
 static std::string dirname_of(const std::string& p) {
@@ -3527,6 +3535,7 @@ ds41_status_t Engine::submit_impl(
                               ? static_cast<int>(opts.cache_breakpoint) : 0;
     sl.last_ckpt_gen = 0;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
+    sl.think_loop.begin(prompt_tokens, prompt_len);
     sl.prompt_len = static_cast<int>(prompt_len);
     sl.prefill_done = 0;
     sl.generated = 0;
@@ -4844,7 +4853,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), u_sam || (active_is_sam[j] != 0u));
             }
             if (!finished) {
-                int32_t next_tok = bonus_or_fix_tok;
+                int32_t next_tok = close_looping_think(sl.think_loop, sl.tokens, bonus_or_fix_tok, weights_.rank);
                 sl.generated++;
                 sl.pending_tok = next_tok;
                 sl.tokens.push_back(next_tok);
@@ -5322,7 +5331,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
 
         if (!finished) {
-            int32_t next_tok = target_toks[row_off + n_acc];
+            int32_t next_tok = close_looping_think(sl.think_loop, sl.tokens, target_toks[row_off + n_acc], weights_.rank);
             sl.generated++;
             sl.pending_tok = next_tok;
             sl.tokens.push_back(next_tok);
