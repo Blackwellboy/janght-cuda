@@ -1275,6 +1275,19 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     }
     tcp_barrier();
 
+    // Decode-step control over RDMA only if both ranks want it (DS41J_CTRL_RDMA=0 on either one: TCP for both).
+    if (num_rails_ > 0) {
+        const char* e = std::getenv("DS41J_CTRL_RDMA");
+        uint32_t mine = (e == nullptr || std::atoi(e) != 0) ? 1u : 0u, theirs = 0u;
+        if (!exchange_small(&mine, &theirs, sizeof(mine))) {
+            if (err) *err = "control transport agreement failed";
+            destroy();
+            return false;
+        }
+        ctrl_rdma_ = (mine != 0u && theirs != 0u);
+        if (mine != theirs) std::fprintf(stderr, "[ds41j_comm r=%d] DS41J_CTRL_RDMA differs between ranks: TCP control on both\n", rank_);
+    }
+
     // Start pinned host-proxy RoCE ring thread (default ON on RoCE TP=2 -> unlocks 11-seg CUDA Graphs!)
     const bool want_ring = []() {
         const char* e = std::getenv("DS41J_ROCE_RING");
@@ -1455,13 +1468,29 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
         return pcie_group_->host_bcast_ctrl(rank_, buf, nbytes);
     }
     ++ctrl_tcp_;
+    if (mbox_on()) {
+        // Each TCP control message carries the number of mailbox messages sent before it, so rank 1 never takes it ahead
+        // of an earlier step that is still on its way over RDMA.
+        if (rank_ == 0) {
+            const uint64_t w = mbox_seq_;
+            return tcp_send_all(&w, sizeof(w)) && tcp_send_all(buf, nbytes);
+        }
+        uint64_t w = 0;
+        if (wm_pending_) { w = wm_; wm_pending_ = false; }
+        else if (!tcp_recv_all(&w, sizeof(w))) return false;
+        if (w != mbox_seq_) {
+            std::fprintf(stderr, "[ds41j_comm r=%d] control order lost: TCP message after mailbox %llu, at %llu here\n",
+                         rank_, (unsigned long long)w, (unsigned long long)mbox_seq_);
+            return false;
+        }
+        return tcp_recv_all(buf, nbytes);
+    }
     return (rank_ == 0) ? tcp_send_all(buf, nbytes) : tcp_recv_all(buf, nbytes);
 }
 
 bool DirectComm::mbox_on() const {
-    static const bool on = [] { const char* e = std::getenv("DS41J_CTRL_RDMA"); return e == nullptr || std::atoi(e) != 0; }();
 #ifdef DS41J_HAS_IBVERBS
-    return on && impl_ && num_rails_ > 0 && !is_pcie_p2p();
+    return ctrl_rdma_ && impl_ && num_rails_ > 0 && !is_pcie_p2p();   // agreed by both ranks at startup
 #else
     return false;
 #endif
@@ -1503,11 +1532,17 @@ bool DirectComm::recv_op(uint32_t* op) {
     const auto t0 = std::chrono::steady_clock::now();
     bool idle = false;
     for (unsigned n = 0;; ++n) {
+        // A TCP message whose header has been read goes next once every mailbox message sent before it is taken.
+        if (wm_pending_ && mbox_seq_ >= wm_) return bcast_ctrl(op, sizeof(*op));
         if (mbox_take(op, sizeof(*op))) return true;
-        if (idle || (n & 15u) == 0u) {
+        if (!wm_pending_ && (idle || (n & 15u) == 0u)) {
             // Busy for 60 ms after the last operation, then look once a millisecond.
             struct pollfd pf{impl_->tcp_fd, POLLIN, 0};
-            if (::poll(&pf, 1, idle ? 1 : 0) > 0) return bcast_ctrl(op, sizeof(*op));
+            if (::poll(&pf, 1, idle ? 1 : 0) > 0) {
+                if (!tcp_recv_all(&wm_, sizeof(wm_))) return false;
+                wm_pending_ = true;
+                continue;
+            }
             if (!idle && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(60)) idle = true;
         }
         cpu_relax();
