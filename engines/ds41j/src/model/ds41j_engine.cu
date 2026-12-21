@@ -475,8 +475,14 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             loop_guard_enabled_ = (sync_cfg[4] != 0u);
         }
         if (!chunk_explicit) {
+            // The 10 GiB step assumes the default 1M-token KV pool; a bigger pool (890 B/token, all on each rank over
+            // RoCE) is allocated after this, so it comes off the free memory before the 8192 step is chosen.
+            const int kv_split = comm_.is_pcie_p2p() ? std::max(1, weights_.world_size) : 1;
+            const size_t kv_extra = (cfg_.kv_pool_tokens > (1u << 20))
+                ? static_cast<size_t>(cfg_.kv_pool_tokens - (1u << 20)) * 890u / static_cast<size_t>(kv_split) : 0;
+            const size_t vfree_after_kv = (vfree > kv_extra) ? vfree - kv_extra : 0;
             int32_t tier = weights_.is_uma
-                ? ((weights_.world_size >= 2 && vfree >= (8ULL << 30)) ? (vfree >= (10ULL << 30) ? 8192 : 4096) : 2048)
+                ? ((weights_.world_size >= 2 && vfree >= (8ULL << 30)) ? (vfree_after_kv >= (10ULL << 30) ? 8192 : 4096) : 2048)
                 : ((vfree >= (30ULL << 30)) ? 8192 : ((vfree >= (20ULL << 30)) ? 4096 : 2048));
             if (comm_.is_distributed()) {
                 int32_t all_tiers[comm::kMaxWorld]{};
