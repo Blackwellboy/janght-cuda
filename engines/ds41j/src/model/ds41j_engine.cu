@@ -3218,14 +3218,16 @@ bool Engine::demote_parked_slot_to_pool(int slot_idx) {
         return weights_.is_uma && n > 160;
     };
     while (parked_pool_.size() >= kMaxParkedPoolEntries || (!parked_pool_.empty() && too_many_ckpts())) {
-        size_t best = 0;
+        size_t best = parked_pool_.size();
         uint64_t oldest = UINT64_MAX;
         for (size_t i = 0; i < parked_pool_.size(); ++i) {
+            if (parked_pool_[i].entry_id == pool_protect_id_ && pool_protect_id_ != 0) continue;   // the donor of the request being admitted
             if (parked_pool_[i].last_used_tick < oldest) {
                 oldest = parked_pool_[i].last_used_tick;
                 best = i;
             }
         }
+        if (best == parked_pool_.size()) break;   // only the donor is left: keep it for now
         free_pool_entry(best);
     }
 
@@ -3575,7 +3577,10 @@ ds41_status_t Engine::submit_impl(
                             best_src >= 0 && best_reuse_len > 0 &&
                             best_reuse_len == kv_pool_.slot(best_src).seq_len);
     const int protect_slot = (best_kind == MatchKind::LiveSlotCkpt) ? best_src : -1;
+    // The pool entry chosen as the donor must survive the demotion that frees a slot for this request.
+    pool_protect_id_ = (best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) ? best_entry_id : 0;
     int dst = can_adopt ? best_src : allocate_slot(protect_slot);
+    pool_protect_id_ = 0;
     if (dst < 0) return DS41_ERR_ADMISSION;
 
     auto& sl = slots_[dst];
