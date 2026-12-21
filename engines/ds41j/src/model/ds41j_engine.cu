@@ -2326,6 +2326,7 @@ void Engine::forward_batch_meta(
                                   /*x_already_quantized=*/fuse_q);
             CUDA_CHECK(cudaEventRecord(ev_shr_done_, stream_aux_));
 
+            kernels::janght_moe_prep_ahead(moe_ws_, d_x_norm_, lw.exp_gate, lw.exp_up, M, stream_);
             kernels::moe_router_1214(
                 d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
