@@ -1,4 +1,5 @@
 #include "ds41j_kernels.h"
+#include "ds41j_draw.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -291,36 +292,6 @@ __global__ void __launch_bounds__(256, (MAX_M <= 8 && PASSES == 1) ? 4 : 2) k_af
 // Exact FP64 Philox4x32-10 Gumbel-Max / Greedy Local Shard Sampler
 // Matches ds41-fast's exact 52-bit clamped u in [2^-53, 1 - 2^-53] contract!
 // ============================================================================
-__device__ __forceinline__ uint4 philox4x32_10(uint4 ctr, uint2 key) {
-    constexpr uint32_t kM0 = 0xD2511F53u;
-    constexpr uint32_t kM1 = 0xCD9E8D57u;
-    constexpr uint32_t kW0 = 0x9E3779B9u;
-    constexpr uint32_t kW1 = 0xBB67AE85u;
-#pragma unroll
-    for (int r = 0; r < 10; ++r) {
-        uint64_t p0 = static_cast<uint64_t>(kM0) * ctr.x;
-        uint64_t p1 = static_cast<uint64_t>(kM1) * ctr.z;
-        uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
-        uint32_t lo0 = static_cast<uint32_t>(p0);
-        uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
-        uint32_t lo1 = static_cast<uint32_t>(p1);
-        ctr = make_uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
-        key.x += kW0;
-        key.y += kW1;
-    }
-    return ctr;
-}
-
-__device__ __forceinline__ double philox_gumbel_f64(uint64_t seed, uint64_t step, uint32_t vocab_id) {
-    uint4 ctr = make_uint4(vocab_id, static_cast<uint32_t>(step), static_cast<uint32_t>(step >> 32), 0x47554D42u);
-    uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
-    uint4 rnd = philox4x32_10(ctr, key);
-    uint64_t u53 = ((static_cast<uint64_t>(rnd.x) << 21) ^ static_cast<uint64_t>(rnd.y)) & ((1ULL << 53) - 1ULL);
-    if (u53 == 0ULL) u53 = 1ULL;
-    if (u53 >= ((1ULL << 53) - 1ULL)) u53 = (1ULL << 53) - 2ULL;
-    double u = static_cast<double>(u53) * (1.0 / 9007199254740992.0); // 2^-53
-    return -log(-log(u));
-}
 
 // Wave 5B: 2-Stage Parallel Multi-CTA Local Shard Sampler (64 CTAs/row -> ~4 us vs 42 us on 4x & ~6 us vs 160 us on 1x!)
 // 100.000% 0-ULP bit-exact deterministic tie-break (lowest token_id) for both Greedy T=0 and Philox4x32 T>0!

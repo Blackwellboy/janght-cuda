@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 
 #include "ds41j_config.h"
 #include "ds41j_pack.h"
@@ -382,6 +383,9 @@ struct DsparkMeta {
     int32_t win_v[kMaxVerifyRows];
     int32_t seg_base[kMaxVerifyRows];
     int32_t seg_len[kMaxVerifyRows];
+    uint64_t draw_seed[kMaxVerifyRows];    // temperature > 0: the sampler's draw for each head row, see ds41j_draw.h
+    uint64_t draw_step[kMaxVerifyRows];
+    float    draw_temp[kMaxVerifyRows];    // 0: draft the likeliest words
 };
 
 // Wave 3B: Fixed-address GPU-resident state for zero-intermediate-sync Top-512 Markov loop!
@@ -547,6 +551,14 @@ public:
     // Spark UMA Wave-9.16d/10 Supercharged Single-Slot Drafter:
     //   1-Graph 3-Layer Body (via RoCE Ring!) + Layer-0 Noise Dedup + Pruned mtp.2 + SVD/I4 Proposal Head +
     //   16-lane uint4 INT8 __dp4a Markov + HFD-1214 Lite + Multi-Depth Y-Tree Fork + Fork/Sandwich/Inter-Round SAM!
+    // Temperature and seed of request b of the next draft call (temperature 0: draft the likeliest words).
+    // DS41J_DRAW_SCALE: how strongly the draw steers the drafter (1: as strongly as the sampler; 0.7 gave the most words a step).
+    // It only changes how often guesses are right.
+    void set_draw(int b, float temp, uint64_t seed) {
+        static const float scale = [] { const char* e = std::getenv("DS41J_DRAW_SCALE"); return (e && *e) ? static_cast<float>(std::atof(e)) : 0.7f; }();
+        draw_temp_[b] = temp > 1e-6f ? temp * scale : 0.0f; draw_seed_[b] = seed;
+    }
+
     int draft_block_uma_v2(
         int slot,
         int32_t anchor_token,
@@ -718,6 +730,11 @@ private:
     DsparkGpuMarkovState* h_mk_state_pin_  = nullptr;
 
     // 3-Layer DSpark CUDA Graph state + pinned metadata/result buffers
+    float             draw_temp_[kMaxBatchSlots] = {};
+    uint64_t          draw_seed_[kMaxBatchSlots] = {};
+    void fill_draw(int row, int b, uint64_t step) {
+        h_meta_pin_->draw_seed[row] = draw_seed_[b]; h_meta_pin_->draw_step[row] = step; h_meta_pin_->draw_temp[row] = draw_temp_[b];
+    }
     DsparkMeta*       d_meta_      = nullptr;
     DsparkMeta*       h_meta_pin_  = nullptr;
     int32_t*          d_pos_       = nullptr;   // [max_k]

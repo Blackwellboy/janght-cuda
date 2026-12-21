@@ -15,6 +15,7 @@
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
+#include "ds41j_draw.h"
 #include "ds41j_pf.h"
 #include "ds41j_hostt.h"
 #include "ds41j_engine.h"
@@ -4167,13 +4168,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             const int max_k_allowed = std::min({slot_cap, std::max(0, rem_ctx), std::max(0, rem_gen)});
             b_max_k[b] = max_k_allowed;
 
-            const bool is_greedy_clean = (sl.params.temperature <= 1e-6f);
+            const bool draw_spec       = spec_temp(uma_b);   // guesses at temperature > 0
+            const bool is_greedy_clean = (sl.params.temperature <= 1e-6f) || draw_spec;
             const bool is_filtered_t   = (sl.params.temperature > 1e-6f) &&
                 ((sl.params.top_p > 0.0f && sl.params.top_p < 1.0f) ||
                  (sl.params.top_k > 0 && sl.params.top_k < kVocabSize) ||
                  (sl.samp_ext.min_p > 0.0f));
 
-            if (!disable_spec_ && max_k_allowed >= 1 && !is_filtered_t) {
+            if (!disable_spec_ && max_k_allowed >= 1 && (!is_filtered_t || draw_spec)) {
                 int sam_k = 0, sam_mlen = 0;
                 bool sam_dv = false;
                 if (cfg_.enable_skeleton_sam && is_greedy_clean) {
@@ -4271,7 +4273,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             const int sid = b_slots[b];
             auto& sl = slots_[sid];
             const int raw_plan = h_desired_k[b];
-            if (!disable_spec_ && raw_plan < 0 && h_sam_k[b] >= 2 && sl.params.temperature <= 1e-6f) {
+            if (!disable_spec_ && raw_plan < 0 && h_sam_k[b] >= 2 && (sl.params.temperature <= 1e-6f || spec_temp(uma_b))) {
                 b_k[b] = std::min(h_sam_k[b], -raw_plan);
                 b_used_sam[b] = true;
                 for (int j = 0; j < b_k[b]; ++j) b_draft_is_sam[b][j] = 1u;
@@ -4295,7 +4297,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             auto td0 = Clock::now();
             if (uma_b == 1 && n_neural == 1) {
                 const auto& sl0 = slots_[b_slots[0]];
-                const bool allow_ytree = (sl0.params.temperature <= 1e-6f) &&
+                dspark_.set_draw(0, sl0.params.temperature, sl0.params.seed);
+                const bool allow_ytree = (sl0.params.temperature <= 1e-6f || spec_temp(1)) &&
                     (sl0.samp_ext.repetition_penalty == 1.0f &&
                      sl0.samp_ext.presence_penalty == 0.0f &&
                      sl0.samp_ext.frequency_penalty == 0.0f);
@@ -4341,6 +4344,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 int32_t nb_out_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
                 float   nb_out_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
                 int     nb_emitted[kMaxBatchSlots]{};
+                for (int i = 0; i < n_neural; ++i) dspark_.set_draw(i, slots_[nb_slots[i]].params.temperature, slots_[nb_slots[i]].params.seed);
                 dspark_.draft_block_batch_uma_v2(
                     n_neural, nb_slots, nb_anchors, nb_pos, nb_req_k,
                     mws_, moe_ws_, comm_, nb_out_toks, nb_out_conf, nb_emitted, stream_,
