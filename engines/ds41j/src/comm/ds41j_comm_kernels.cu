@@ -496,6 +496,38 @@ void DirectComm::allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, 
     }
 }
 
+// Queues a bulk exchange on `stream`: copy to the send slot, signal + wait on the ring, then consume(received, offset, bytes).
+// The host never waits. Only one stream at a time may have ring operations in flight, in the same order on both Sparks.
+template <typename F>
+void DirectComm::ring_bulk(const void* d_src, size_t nbytes, cudaStream_t stream, F consume) {
+    const size_t cap = buf_bytes_ & ~size_t{255};
+    for (size_t off = 0; off < nbytes; off += cap) {
+        const size_t cur = std::min(cap, nbytes - off);
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        ++ring_expected_seq_;
+        const size_t n_u4 = cur >> 4;
+        k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(d_send_[slot], static_cast<const uint8_t*>(d_src) + off, n_u4);
+        k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                                                  static_cast<uint32_t>(slot), static_cast<uint32_t>(cur));
+        consume(d_recv_[slot], off, cur);
+    }
+}
+
+bool DirectComm::ring_bulk_ok() const {
+    static const bool on = [] { const char* e = std::getenv("DS41J_SPARK_SHARD"); return e == nullptr || std::atoi(e) != 0; }();
+    return on && world_size_ == 2 && !is_pcie_p2p() && ring_active_ && d_ring_ctrl_ && d_send_[0] && d_send_[1] && d_recv_[0] && d_recv_[1];
+}
+
+static inline bool u4_aligned(const void* a, const void* b, size_t nbytes) {
+    return ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | nbytes) & 15ULL) == 0ULL;
+}
+
+static inline bool stream_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusActive;
+}
+
 void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream) {
     if (count_per_rank == 0) return;
     const size_t nbytes = count_per_rank * sizeof(__nv_bfloat16);
@@ -505,6 +537,19 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
     }
     if (is_pcie_p2p()) {
         pcie_detail::allgather_bf16(*pcie_group_, rank_, d_in, d_out, count_per_rank, stream);
+        stats_.allgather_calls++;
+        stats_.allgather_bytes += nbytes;
+        return;
+    }
+    if (ring_bulk_ok() && u4_aligned(d_in, d_out, nbytes) && !stream_capturing(stream)) {
+        uint8_t* out = reinterpret_cast<uint8_t*>(d_out);
+        uint8_t* mine = out + static_cast<size_t>(rank_) * nbytes;
+        if (static_cast<const void*>(mine) != static_cast<const void*>(d_in)) CUDA_CHECK(cudaMemcpyAsync(mine, d_in, nbytes, cudaMemcpyDeviceToDevice, stream));
+        uint8_t* peer_out = out + static_cast<size_t>(rank_ ^ 1) * nbytes;
+        ring_bulk(d_in, nbytes, stream, [&](const void* got, size_t off, size_t cur) {
+            const size_t n_u4 = cur >> 4;
+            k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(peer_out + off, got, n_u4);
+        });
         stats_.allgather_calls++;
         stats_.allgather_bytes += nbytes;
         return;
@@ -533,6 +578,19 @@ void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t n
     }
     if (is_pcie_p2p()) {
         pcie_detail::allgather_bytes_gpu(*pcie_group_, rank_, d_in, d_out_all, nbytes_per_rank, stream, force_dma);
+        stats_.allgather_calls++;
+        stats_.allgather_bytes += nbytes_per_rank;
+        return;
+    }
+    if (ring_bulk_ok() && u4_aligned(d_in, d_out_all, nbytes_per_rank) && !stream_capturing(stream)) {
+        uint8_t* out = reinterpret_cast<uint8_t*>(d_out_all);
+        uint8_t* mine = out + static_cast<size_t>(rank_) * nbytes_per_rank;
+        if (static_cast<const void*>(mine) != static_cast<const void*>(d_in)) CUDA_CHECK(cudaMemcpyAsync(mine, d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+        uint8_t* peer_out = out + static_cast<size_t>(rank_ ^ 1) * nbytes_per_rank;
+        ring_bulk(d_in, nbytes_per_rank, stream, [&](const void* got, size_t off, size_t cur) {
+            const size_t n_u4 = cur >> 4;
+            k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(peer_out + off, got, n_u4);
+        });
         stats_.allgather_calls++;
         stats_.allgather_bytes += nbytes_per_rank;
         return;
@@ -643,7 +701,20 @@ void DirectComm::reduce_scatter_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d
         stats_.allreduce_bytes += elems_per_rank * sizeof(__nv_bfloat16);
         return;
     }
-    die("DirectComm::reduce_scatter_bf16 is PCIe P2P only");
+    const size_t nbytes = elems_per_rank * sizeof(__nv_bfloat16);
+    if (ring_bulk_ok() && u4_aligned(d_in, d_out_shard, nbytes)) {
+        const __nv_bfloat16* mine = d_in + static_cast<size_t>(rank_) * elems_per_rank;
+        if (d_out_shard != mine) CUDA_CHECK(cudaMemcpyAsync(d_out_shard, mine, nbytes, cudaMemcpyDeviceToDevice, stream));
+        ring_bulk(d_in + static_cast<size_t>(rank_ ^ 1) * elems_per_rank, nbytes, stream, [&](const void* got, size_t off, size_t cur) {
+            const size_t cnt = cur / sizeof(__nv_bfloat16);
+            k_reduce_bf16_pair_ordered<<<static_cast<int>(((cnt + 3ULL) / 4ULL + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_out_shard + off / sizeof(__nv_bfloat16), static_cast<const __nv_bfloat16*>(got), cnt, rank_);
+        });
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += nbytes;
+        return;
+    }
+    die("DirectComm::reduce_scatter_bf16 needs PCIe P2P or the RoCE ring");
 }
 
 void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream) {
