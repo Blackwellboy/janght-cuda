@@ -96,6 +96,9 @@ private:
         ds41_sampling_ext_t samp_ext{0.0f, 1.0f, 0.0f, 0.0f};
         bool ignore_eos = false;
         bool bypass_cache = false;
+        bool short_read = false;            // prompt short enough for the writing path's expert kernels (whole length, so caching cannot change it)
+        bool mixed = false;                 // started from a saved point that holds written words
+        int read_by(int seq_len) const { return (mixed || seq_len > prompt_len) ? 2 : (short_read ? 1 : 0); }
         int  cache_breakpoint = 0;          // optional explicit prompt checkpoint offset (Anthropic cache_control!)
         int  last_ckpt_gen = 0;             // generated count at last periodic decode checkpoint
         std::unordered_map<int32_t, int32_t> all_tok_cnt; // populated ONLY when repetition_penalty != 1.0
