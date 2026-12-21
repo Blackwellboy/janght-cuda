@@ -133,6 +133,7 @@ private:
     // Wave 5D: Decoupled ParkedPrefixPool entry (holds GPU FP4 KV pages OR Host RAM L2 spilled pages
     // independently of `max_slots` GPU SWA rings -> 128 cached conversations with zero GPU slot waste!)
     static constexpr size_t kMaxParkedPoolEntries = 128;
+    uint64_t pool_protect_id_ = 0;   // pool entry that eviction must skip while a request is being admitted from it
     struct ParkedPrefixEntry {
         uint64_t entry_id = 0;
         uint64_t cache_salt_hash = 0;
