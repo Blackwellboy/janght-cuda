@@ -5491,16 +5491,23 @@ void kv_compress_and_store(
     int n_out = 0;
 
     if (ratio == 1) {
-        kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),
+        const __nv_bfloat16* lat = aws.d_comp_latent;
+        if (aws.pre_x) lat = reinterpret_cast<const __nv_bfloat16*>(aws.d_comp_ckv) + (x_norm - aws.pre_x) / kHiddenSize * kHeadDim;
+        else kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),
                              aws.d_comp_latent, M, kHeadDim, kHiddenSize, s);
-        kernels::rms_norm_bf16(aws.d_comp_latent, static_cast<const __nv_bfloat16*>(lw.comp_norm),
+        kernels::rms_norm_bf16(lat, static_cast<const __nv_bfloat16*>(lw.comp_norm),
                                aws.d_comp_latent, M, kHeadDim, kRmsNormEps, s);
         n_out = M;
     } else {
         __nv_bfloat16* ckv_bf = reinterpret_cast<__nv_bfloat16*>(aws.d_comp_ckv);
         __nv_bfloat16* csc_bf = reinterpret_cast<__nv_bfloat16*>(aws.d_comp_cscore);
-        kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),   ckv_bf, M, kHeadDim, kHiddenSize, s);
-        kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wgate), csc_bf, M, kHeadDim, kHiddenSize, s);
+        if (aws.pre_x) {
+            const ptrdiff_t off = (x_norm - aws.pre_x) / kHiddenSize * kHeadDim;
+            ckv_bf += off; csc_bf += off;
+        } else {
+            kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),   ckv_bf, M, kHeadDim, kHiddenSize, s);
+            kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wgate), csc_bf, M, kHeadDim, kHiddenSize, s);
+        }
         if (M <= kMaxVerifyRows && ver_row_off + M <= kMaxVerifyRows &&
             kv_src_idx >= 0 && kv_src_idx < 3 && pool.d_ver_ckv()) {
             int tot = M * kHeadDim;
@@ -5589,9 +5596,11 @@ void kv_compress_and_store_batch(
     int total_n_out = 0;
 
     if (ratio == 1) {
-        kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),
+        const __nv_bfloat16* lat = aws.d_comp_latent;
+        if (aws.pre_x) lat = reinterpret_cast<const __nv_bfloat16*>(aws.d_comp_ckv) + (x_norm - aws.pre_x) / kHiddenSize * kHeadDim;
+        else kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),
                              aws.d_comp_latent, total_M, kHeadDim, kHiddenSize, s);
-        kernels::rms_norm_bf16(aws.d_comp_latent, static_cast<const __nv_bfloat16*>(lw.comp_norm),
+        kernels::rms_norm_bf16(lat, static_cast<const __nv_bfloat16*>(lw.comp_norm),
                                aws.d_comp_latent, total_M, kHeadDim, kRmsNormEps, s);
         for (int si = 0; si < n_segs; ++si) {
             seg_lat_off[si] = row_offs[si];
@@ -5601,8 +5610,13 @@ void kv_compress_and_store_batch(
     } else {
         __nv_bfloat16* ckv_bf = reinterpret_cast<__nv_bfloat16*>(aws.d_comp_ckv);
         __nv_bfloat16* csc_bf = reinterpret_cast<__nv_bfloat16*>(aws.d_comp_cscore);
-        kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),   ckv_bf, total_M, kHeadDim, kHiddenSize, s);
-        kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wgate), csc_bf, total_M, kHeadDim, kHiddenSize, s);
+        if (aws.pre_x) {
+            const ptrdiff_t off = (x_norm - aws.pre_x) / kHiddenSize * kHeadDim;
+            ckv_bf += off; csc_bf += off;
+        } else {
+            kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wkv),   ckv_bf, total_M, kHeadDim, kHiddenSize, s);
+            kernels::bf16_linear(lt, x_norm, static_cast<const __nv_bfloat16*>(lw.comp_wgate), csc_bf, total_M, kHeadDim, kHiddenSize, s);
+        }
         if (total_M <= kMaxVerifyRows && kv_src_idx >= 0 && kv_src_idx < 3 && pool.d_ver_ckv()) {
             const int tot = total_M * kHeadDim;
             k_save_verify_carry_rows<<<(tot + 255) / 256, 256, 0, s>>>(
