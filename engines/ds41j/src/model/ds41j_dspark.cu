@@ -23,6 +23,10 @@
 
 namespace ds41j::dspark {
 
+// Shortest match that lets lookup copies extend the drafter's words (DS41J_CHAIN_MIN_MATCH, default 3). Same setting as in ds41j_engine.cu.
+static bool chain_off() { static const bool v = [] { const char* e = std::getenv("DS41J_CHAIN_OFF"); return e && std::atoi(e) != 0; }(); return v; }
+static int chain_min_match() { static const int v = [] { const char* e = std::getenv("DS41J_CHAIN_MIN_MATCH"); return (e && std::atoi(e) > 0) ? std::atoi(e) : 3; }(); return v; }
+
 __host__ __device__ __forceinline__ uint64_t sp_hash_gram(int order, int32_t t0, int32_t t1, int32_t t2, int32_t t3) noexcept {
     uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(order) * 0x9E3779B97F4A7C15ULL);
     auto mix = [&](int32_t v) {
@@ -5313,7 +5317,7 @@ int DsparkDrafter::draft_block_uma_v2(
 
         for (int f = 0; f < n_sel; ++f) {
             auto& fb = fork_out->forks[f];
-            if (sam && fb.fork_len > 0 && fb.fork_len < 12 &&
+            if (!chain_off() && sam && fb.fork_len > 0 && fb.fork_len < 12 &&
                 fb.fork_toks[fb.fork_len - 1] != kEosTokenId) {
                 int32_t fork_ctx[48]{};
                 int ctx_n = 0;
@@ -5324,7 +5328,7 @@ int DsparkDrafter::draft_block_uma_v2(
                 const int fcap = std::min(12 - fb.fork_len, 8);
                 int fck = sam->draft_with_suffix(fork_ctx, ctx_n, fcap,
                                                  fb.fork_toks + fb.fork_len,
-                                                 /*min_match_len=*/3, &fmlen, &fdv);
+                                                 chain_min_match(), &fmlen, &fdv);
                 if (fck > 0 && (fdv || fmlen >= 5)) {
                     const float cval = fdv ? 0.96f : 0.82f;
                     for (int c = 0; c < fck; ++c) {
@@ -5340,12 +5344,12 @@ int DsparkDrafter::draft_block_uma_v2(
 
     // Inter-Round Free SAM Chaining + Unified Iterative Multi-Block DSpark (Rounds 2..4)!
     auto append_free_sam = [&]() -> int {
-        if (!sam || emitted <= 0 || emitted >= K_sam || h_out_tokens[emitted - 1] == kEosTokenId) return 0;
+        if (chain_off() || !sam || emitted <= 0 || emitted >= K_sam || h_out_tokens[emitted - 1] == kEosTokenId) return 0;
         int cmlen = 0;
         bool cdv = false;
         const int cap = std::min(K_sam - emitted, 20);
         int ck = sam->draft_with_suffix(h_out_tokens, emitted, cap, h_out_tokens + emitted,
-                                        /*min_match_len=*/3, &cmlen, &cdv);
+                                        chain_min_match(), &cmlen, &cdv);
         if (ck > 0 && (cdv || cmlen >= 4)) {
             const float cval = cdv ? 0.96f : ((cmlen >= 5) ? 0.82f : 0.68f);
             for (int c = 0; c < ck; ++c) {
