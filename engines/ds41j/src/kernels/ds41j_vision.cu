@@ -30,8 +30,8 @@ __global__ void __launch_bounds__(256, 4) k_f32_to_bf16(const float* src, __nv_b
 }
 
 // Split QKV [N, 3*1024] -> Q, K, V [N, 16, 64] + apply exact 2D axial RoPE on Q and K!
-// First 32 dims of each head rotate by row (r = p / n_w), second 32 dims rotate by col (c = p % n_w),
-// non-interleaved half-rotation matching DeepSeek-V4.1 vision.py!
+// Pairs are (d, d + 32) in each 64-dim head: pairs 0..15 rotate by row (r = p / n_w), pairs 16..31 by
+// col (c = p % n_w), matching apply_rotary in DeepSeek-V4.1 vision.py.
 __global__ void __launch_bounds__(256, 4) k_vit_split_qkv_rope2d(
     const __nv_bfloat16* __restrict__ qkv,       // [N, 3072]
     __nv_bfloat16* __restrict__ q_out,           // [N, 16, 64]
@@ -47,20 +47,18 @@ __global__ void __launch_bounds__(256, 4) k_vit_split_qkv_rope2d(
     const __nv_bfloat16* row = qkv + static_cast<size_t>(p) * 3072;
     v_out[static_cast<size_t>(p) * 1024 + idx] = row[2048 + idx];
 
-    // 2D axial RoPE: d in [0..31] uses row pos (pairs (d, d+16) for d<16), d in [32..63] uses col pos!
     const int r_pos = p / n_w;
     const int c_pos = p - r_pos * n_w;
-    const bool is_col = (d >= 32);
-    const int sub = d & 31;                      // 0..31
-    const int pair_i = sub & 15;                 // 0..15
-    const bool is_hi = (sub >= 16);
+    const bool is_col = (d & 16) != 0;
+    const int pair_i = d & 15;                   // 0..15
+    const bool is_hi = (d >= 32);
     const float pos = static_cast<float>(is_col ? c_pos : r_pos);
     const float inv_freq = 1.0f / powf(kVisionRopeTheta, static_cast<float>(pair_i * 2) / 32.0f);
     const float ang = pos * inv_freq;
     const float cs = cosf(ang), sn = sinf(ang);
 
-    const int d_lo = (is_col ? 32 : 0) + pair_i;
-    const int d_hi = d_lo + 16;
+    const int d_lo = d & 31;
+    const int d_hi = d_lo + 32;
     auto rot = [&](const __nv_bfloat16* base, __nv_bfloat16* dst) {
         float x0 = __bfloat162float(base[h * 64 + d_lo]);
         float x1 = __bfloat162float(base[h * 64 + d_hi]);
