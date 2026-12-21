@@ -443,12 +443,22 @@ static bool send_exact(int fd, const void* buf, size_t n) {
     return true;
 }
 
+// The control messages of a decode step arrive within a few ms: poll that long (DS41J_CTRL_SPIN_US, 0: off) before sleeping in recv.
 static bool recv_exact(int fd, void* buf, size_t n) {
+    static const long spin_us = [] { const char* e = std::getenv("DS41J_CTRL_SPIN_US"); return e ? std::atol(e) : 60000L; }();
+    bool spin = spin_us > 0;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+    unsigned polls = 0;
     uint8_t* p = static_cast<uint8_t*>(buf);
     while (n > 0) {
-        ssize_t r = ::recv(fd, p, n, 0);
+        ssize_t r = ::recv(fd, p, n, spin ? MSG_DONTWAIT : 0);
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && spin && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                cpu_relax();
+                if ((++polls & 63) == 0 && std::chrono::steady_clock::now() > until) spin = false;
+                continue;
+            }
             return false;
         }
         p += r;
