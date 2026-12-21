@@ -4933,6 +4933,33 @@ void swiglu_limit_bf16(const __nv_bfloat16* g, const __nv_bfloat16* u, __nv_bflo
     k_swiglu_limit_bf16<<<static_cast<int>((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
 }
 
+namespace {
+struct PrepAhead { const MoeWorkspace* ws = nullptr; const __nv_bfloat16* x = nullptr; int M = 0; cudaEvent_t go = nullptr, done = nullptr; cudaStream_t side = nullptr; };
+PrepAhead g_prep;
+}  // namespace
+
+void janght_moe_prep_ahead(MoeWorkspace& ws, const __nv_bfloat16* x, const ExpertProjWeights& gate,
+                           const ExpertProjWeights& up, int M, cudaStream_t main) {
+    static const bool en = []() { const char* e = std::getenv("DS41J_PREP_AHEAD"); return e == nullptr || std::atoi(e) != 0; }();
+    g_prep.ws = nullptr;
+    const bool per_route = (gate.n_out > 0 && gate.jt_ocol != nullptr) || gate.jt_cs != nullptr;
+    if (!en || M <= 0 || M > 48 || !exact_batch_mode() || per_route || gate.is_host_mapped || up.is_host_mapped ||
+        current_device_sm_count() > 64) return;
+    if (g_prep.side == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&g_prep.side, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&g_prep.go, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&g_prep.done, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(g_prep.go, main));
+    CUDA_CHECK(cudaStreamWaitEvent(g_prep.side, g_prep.go, 0));
+    const auto c = get_jangt_consts(gate.bits_x2);
+    k_jangt_prep_x_h2_spark<<<M, 256, 0, g_prep.side>>>(
+        x, gate.jt_su, nullptr, nullptr, nullptr, nullptr, ws.d_x_rot_h2, ws.d_x_rot_sc, ws.d_x_rot_sum, nullptr, nullptr,
+        c.inv_sd0, c.inv_sd1, -c.mu0 * c.inv_sd0, -c.mu1 * c.inv_sd1, gate.K, M, 1, 0, false, false);
+    CUDA_CHECK(cudaEventRecord(g_prep.done, g_prep.side));
+    g_prep.ws = &ws; g_prep.x = x; g_prep.M = M;
+}
+
 void janght_moe_routed_forward(
     MoeWorkspace& ws,
     const __nv_bfloat16* x,
@@ -4950,6 +4977,9 @@ void janght_moe_routed_forward(
 ) {
     if (M <= 0) return;
     const int routes = M * topk;
+    const bool prepped = g_prep.ws == &ws && g_prep.x == x && g_prep.M == M;
+    if (prepped) CUDA_CHECK(cudaStreamWaitEvent(s, g_prep.done, 0));   // also keeps every other path behind the side stream
+    g_prep.ws = nullptr;
     const bool gu_has_outliers = (gate.n_out > 0 && gate.jt_ocol != nullptr);
     const bool gu_has_cs       = (gate.jt_cs != nullptr);
     const bool gu_per_route    = (gu_has_outliers || gu_has_cs);
@@ -4987,7 +5017,7 @@ void janght_moe_routed_forward(
             const int x_rot_rows = gu_per_route ? routes : M;
             const bool pre_gu_out = gu_has_outliers && gu_per_route && (gate.n_out <= 4) && (up.n_out <= 4) &&
                                     (ws.d_pf_xout_g != nullptr) && (ws.d_pf_xout_u != nullptr);
-            k_jangt_prep_x_h2_spark<<<x_rot_rows, 256, 0, s>>>(
+            if (!prepped) k_jangt_prep_x_h2_spark<<<x_rot_rows, 256, 0, s>>>(
                 x, gate.jt_su, gate.jt_cs, gate.jt_ocol, pre_gu_out ? up.jt_ocol : nullptr, topk_ids,
                 ws.d_x_rot_h2, ws.d_x_rot_sc, ws.d_x_rot_sum,
                 pre_gu_out ? ws.d_pf_xout_g : nullptr, pre_gu_out ? ws.d_pf_xout_u : nullptr,

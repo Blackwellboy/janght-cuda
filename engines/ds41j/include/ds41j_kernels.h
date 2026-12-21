@@ -271,6 +271,11 @@ void moe_router_1214(
     const float*  gate_s_i8 = nullptr
 );
 
+// Rotates the expert input on a side stream while the router runs (DS41J_PREP_AHEAD=0: off; shared-sign packs only).
+// The next janght_moe_routed_forward on the same workspace and input picks it up; otherwise it rotates as usual.
+void janght_moe_prep_ahead(MoeWorkspace& ws, const __nv_bfloat16* x, const ExpertProjWeights& gate,
+                           const ExpertProjWeights& up, int M, cudaStream_t main);
+
 // Full routed JANGHT MoE forward (auto-dispatches M=1 lean megakernel, M=2..16 grouped TC megakernel,
 // or M>16 Blackwell FP8 m16n8k32.e4m3 TC prefill!).
 // Adds routed expert output into `y_out [M, 5120]` (or writes if add_to_y == false).
