@@ -4105,6 +4105,20 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         const int per_slot_budget = std::max(0, (uma_row_cap / uma_b) - 1);
         int rem_extra_rows = std::max(0, uma_row_cap - uma_b * (1 + per_slot_budget));
 
+        // One user: second guesses (Y-Tree forks) need free slots. Finished chats stay parked in theirs, so after DS41_MAX_SLOTS
+        // requests no slot was free and the forks stopped for good. Move the oldest parked chats to the pool, where they stay reusable.
+        if (uma_b == 1 && !disable_spec_ && n_slots > 4) {
+            int n_free = 0;
+            for (const auto& x : slots_) n_free += (x.state == SlotState::Free);
+            while (n_free < dspark::YTreeForkOut::kMaxForks) {
+                int best = -1;
+                for (int i = 0; i < n_slots; ++i)
+                    if (slots_[i].state == SlotState::Parked && (best < 0 || slots_[i].last_used_tick < slots_[best].last_used_tick)) best = i;
+                if (best < 0 || !demote_parked_slot_to_pool(best)) break;
+                ++n_free;
+            }
+        }
+
         int b_slots[kMaxBatchSlots]{};
         int b_pos[kMaxBatchSlots]{};
         int b_max_k[kMaxBatchSlots]{};
