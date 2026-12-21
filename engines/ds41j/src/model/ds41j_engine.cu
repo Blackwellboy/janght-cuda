@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -4526,13 +4527,42 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     }
                 }
 
+                // One user on two Sparks: price verify rows 3, 4 and 5 at their measured cost instead of the fitted line
+                // (DS41J_SPRINT_PRICE=0: fitted line only). The intercept, the forks and longer drafts keep the fitted costs.
+                static const bool sprint_price = [] {
+                    const char* e = std::getenv("DS41J_SPRINT_PRICE");
+                    return !e || (e[0] == '1' && !e[1]);
+                }();
+                auto row_ms = [&](double m) {
+                    if (m <= 2.0) return step_tm_.verify_ms(static_cast<int>(m));
+                    double ms = step_tm_.verify_ms(2);
+                    ms += 4.943 * std::min(1.0, m - 2.0);
+                    if (m > 3.0) ms += 4.411 * std::min(1.0, m - 3.0);
+                    if (m > 4.0) ms += 3.664 * std::min(1.0, m - 4.0);
+                    if (m > 5.0) ms += step_tm_.verify_ms_f(m) - step_tm_.verify_ms_f(5.0);
+                    return ms;
+                };
+                // DS41J_ROW_MS="a,b,c,d": ms for row 3, 4, 5 and for every row after that, instead of the prices above.
+                static const std::array<double, 4> row_env = [] {
+                    std::array<double, 4> v{};
+                    const char* e = std::getenv("DS41J_ROW_MS");
+                    if (e && std::sscanf(e, "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]) != 4) v[0] = 0.0;
+                    return v;
+                }();
+                auto price_ms = [&](double m) {
+                    if (row_env[0] <= 0.0) return row_ms(m);
+                    if (m <= 2.0) return step_tm_.verify_ms(static_cast<int>(m));
+                    double ms = step_tm_.verify_ms(2);
+                    for (int r = 0; m > 2.0 + r; ++r) ms += row_env[std::min(r, 3)] * std::min(1.0, m - 2.0 - r);
+                    return ms;
+                };
                 const double t_draft_paid = std::max(1.2, draft_ms_total);
                 int best_km = 0;
                 int best_fl[kMaxF]{};
                 double best_rate = E_main[0] / (t_draft_paid + step_tm_.verify_ms(1));
                 const int max_km_cand = (p[0] < 0.25) ? std::min(k_tot, 1) : k_tot;
                 for (int km = 1; km <= max_km_cand; ++km) {
-                    const double rate = E_main[km] / (t_draft_paid + step_tm_.verify_ms(1 + km));
+                    const double rate = E_main[km] / (t_draft_paid + (sprint_price ? price_ms(1.0 + km) : step_tm_.verify_ms(1 + km)));
                     if (rate > best_rate) {
                         best_rate = rate;
                         best_km = km;
@@ -4576,7 +4606,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                         phys_m++;
                         E_tot += pick_dg;
                         eff_m += pick_dm;
-                        const double f_rate = E_tot / (t_draft_paid + step_tm_.verify_ms_f(eff_m));
+                        const double f_rate = E_tot / (t_draft_paid + (sprint_price ? price_ms(eff_m) : step_tm_.verify_ms_f(eff_m)));
                         if (f_rate > best_rate) {
                             best_rate = f_rate;
                             best_km = km;
