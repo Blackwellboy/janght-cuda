@@ -36,6 +36,13 @@
 #include <thread>
 
 namespace ds41j {
+
+// Lookup copies added after the drafter's words: shortest match that counts (DS41J_CHAIN_MIN_MATCH, default 3) and how far to
+// trust them in the planner (DS41J_CHAIN_TRUST, 1 = the built-in 0.95 / 0.80 a word).
+static int chain_min_match() { static const int v = [] { const char* e = std::getenv("DS41J_CHAIN_MIN_MATCH"); return (e && std::atoi(e) > 0) ? std::atoi(e) : 3; }(); return v; }
+static bool chain_off() { static const bool v = [] { const char* e = std::getenv("DS41J_CHAIN_OFF"); return e && std::atoi(e) != 0; }(); return v; }
+static double chain_p(double p) { static const double t = [] { const char* e = std::getenv("DS41J_CHAIN_TRUST"); return (e && *e) ? std::atof(e) : 1.0; }(); return p * t; }
+
 // Running tokens per ms of single-user decode (rank 0 only): the speed a lookup copy has to beat.
 static double g_plan_tok = 2.0 * 50.0, g_plan_ms = 37.0 * 50.0, g_plan_last = 0.0;
 // DS41J_SHORT_PF (default 1): read prompts of up to DS41J_SHORT_PF_ROWS (48) tokens with the expert kernels of the writing path.
@@ -4337,14 +4344,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                         b_draft_conf[b][j]   = nb_out_conf[i][j];
                         b_draft_is_sam[b][j] = 0u;
                     }
-                    if (cfg_.enable_skeleton_sam && ke > 0 && ke < b_max_k[b] &&
+                    if (!chain_off() && cfg_.enable_skeleton_sam && ke > 0 && ke < b_max_k[b] &&
                         b_draft_toks[b][ke - 1] != kEosTokenId) {
                         int chain_mlen = 0;
                         bool chain_dv = false;
                         const int chain_cap = std::min(b_max_k[b] - ke, 16);
                         int chain_k = sl.sam.draft_with_suffix(
                             b_draft_toks[b], ke, chain_cap, b_draft_toks[b] + ke,
-                            /*min_match_len=*/3, &chain_mlen, &chain_dv);
+                            /*min_match_len=*/chain_min_match(), &chain_mlen, &chain_dv);
                         if (chain_k > 0) {
                             b_chain_diff_ver[b] = chain_dv;
                             for (int c = 0; c < chain_k; ++c) {
@@ -4389,7 +4396,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                             reach_slot[b][j + 1] = reach_slot[b][j] * p_slot[b][j];
                         }
                         for (int j = ke; j < kt; ++j) {
-                            p_slot[b][j] = b_chain_diff_ver[b] ? 0.95 : 0.80;
+                            p_slot[b][j] = b_chain_diff_ver[b] ? chain_p(0.95) : chain_p(0.80);
                             reach_slot[b][j + 1] = reach_slot[b][j] * p_slot[b][j];
                         }
                         cur_km[b] = 0;
@@ -4471,7 +4478,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                         ++nj;
                     }
                 }
-                for (int j = ke; j < k_tot; ++j) p[j] = b_chain_diff_ver[0] ? 0.95 : 0.80;
+                for (int j = ke; j < k_tot; ++j) p[j] = b_chain_diff_ver[0] ? chain_p(0.95) : chain_p(0.80);
 
                 double E_main[33]{}, reach[33]{};
                 E_main[0] = 1.0; reach[0] = 1.0;
