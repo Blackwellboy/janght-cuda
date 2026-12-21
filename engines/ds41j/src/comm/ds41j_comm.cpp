@@ -522,6 +522,15 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
 
 #ifdef DS41J_HAS_IBVERBS
 inline constexpr size_t kRoceSmallBytes    = 65536ULL;
+// Upper half of small slot 1: mailbox for decode-step control messages (see bcast_step). exchange_small keeps to the lower half.
+inline constexpr size_t kMboxOff = 32768ULL, kMboxEntry = 256ULL, kMboxEntries = 64ULL;
+struct MboxHead { uint64_t seq, tcp; uint32_t len, sum; };
+inline constexpr size_t kMboxPayload = kMboxEntry - sizeof(MboxHead);
+static uint32_t mbox_sum(const MboxHead& m, const uint8_t* p) {
+    uint64_t v = 1469598103934665603ULL ^ m.seq; v *= 1099511628211ULL; v ^= m.tcp; v *= 1099511628211ULL; v ^= m.len; v *= 1099511628211ULL;
+    for (uint32_t i = 0; i < m.len; ++i) { v ^= p[i]; v *= 1099511628211ULL; }
+    return static_cast<uint32_t>(v ^ (v >> 32));
+}
 inline constexpr size_t kDualRailMinBytes  = 16384ULL; // Stripe ALL M >= 2 across both 200GbE ConnectX-7 rails!
 
 struct QpWireInfo {
@@ -889,6 +898,30 @@ struct Rail {
         return true;
     }
 
+    // Plain write (no completion on the other side) of `len` bytes at `off` in small slot `slot`.
+    bool post_write_small_at(int slot, size_t off, size_t len) {
+        for (uint64_t spins = 0; pending_send_cqe >= 3; ++spins) {
+            if (!poll_once()) return false;
+            if (spins > 2000000000ULL) return false;
+        }
+        struct ibv_sge sge{};
+        sge.addr   = reinterpret_cast<uint64_t>(mr_small_send[slot]->addr) + off;
+        sge.length = static_cast<uint32_t>(len);
+        sge.lkey   = mr_small_send[slot]->lkey;
+        struct ibv_send_wr wr{}, *bad = nullptr;
+        wr.wr_id = 0x1000ULL;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_RDMA_WRITE;
+        ++send_cnt;
+        wr.send_flags = IBV_SEND_SIGNALED | ((len <= 256) ? IBV_SEND_INLINE : 0);
+        wr.wr.rdma.remote_addr = remote_info.raddr_small_recv[slot] + off;
+        wr.wr.rdma.rkey        = remote_info.rkey_small_recv[slot];
+        if (ibv_post_send(qp, &wr, &bad) != 0) return false;
+        ++pending_send_cqe;
+        return true;
+    }
+
     bool wait_recv() {
         uint64_t spins = 0;
         auto t0 = std::chrono::steady_clock::time_point{};
@@ -1242,6 +1275,19 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     }
     tcp_barrier();
 
+    // Decode-step control over RDMA only if both ranks want it (DS41J_CTRL_RDMA=0 on either one: TCP for both).
+    if (num_rails_ > 0) {
+        const char* e = std::getenv("DS41J_CTRL_RDMA");
+        uint32_t mine = (e == nullptr || std::atoi(e) != 0) ? 1u : 0u, theirs = 0u;
+        if (!exchange_small(&mine, &theirs, sizeof(mine))) {
+            if (err) *err = "control transport agreement failed";
+            destroy();
+            return false;
+        }
+        ctrl_rdma_ = (mine != 0u && theirs != 0u);
+        if (mine != theirs) std::fprintf(stderr, "[ds41j_comm r=%d] DS41J_CTRL_RDMA differs between ranks: TCP control on both\n", rank_);
+    }
+
     // Start pinned host-proxy RoCE ring thread (default ON on RoCE TP=2 -> unlocks 11-seg CUDA Graphs!)
     const bool want_ring = []() {
         const char* e = std::getenv("DS41J_ROCE_RING");
@@ -1381,7 +1427,7 @@ bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nby
         return true;
     }
 #ifdef DS41J_HAS_IBVERBS
-    if (num_rails_ > 0 && nbytes > 0 && nbytes <= kRoceSmallBytes) {
+    if (num_rails_ > 0 && nbytes > 0 && nbytes <= kMboxOff) {
         if (ring_active_ && !ring_wait_idle()) return false;
         const int sslot = small_slot_;
         small_slot_ ^= 1;
@@ -1421,7 +1467,100 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     if (is_pcie_p2p()) {
         return pcie_group_->host_bcast_ctrl(rank_, buf, nbytes);
     }
+    ++ctrl_tcp_;
+    if (mbox_on()) {
+        // Each TCP control message carries the number of mailbox messages sent before it, so rank 1 never takes it ahead
+        // of an earlier step that is still on its way over RDMA.
+        if (rank_ == 0) {
+            const uint64_t w = mbox_seq_;
+            return tcp_send_all(&w, sizeof(w)) && tcp_send_all(buf, nbytes);
+        }
+        uint64_t w = 0;
+        if (wm_pending_) { w = wm_; wm_pending_ = false; }
+        else if (!tcp_recv_all(&w, sizeof(w))) return false;
+        if (w != mbox_seq_) {
+            std::fprintf(stderr, "[ds41j_comm r=%d] control order lost: TCP message after mailbox %llu, at %llu here\n",
+                         rank_, (unsigned long long)w, (unsigned long long)mbox_seq_);
+            return false;
+        }
+        return tcp_recv_all(buf, nbytes);
+    }
     return (rank_ == 0) ? tcp_send_all(buf, nbytes) : tcp_recv_all(buf, nbytes);
+}
+
+bool DirectComm::mbox_on() const {
+#ifdef DS41J_HAS_IBVERBS
+    return ctrl_rdma_ && impl_ && num_rails_ > 0 && !is_pcie_p2p();   // agreed by both ranks at startup
+#else
+    return false;
+#endif
+}
+
+bool DirectComm::mbox_send(const void* buf, size_t nbytes) {
+#ifdef DS41J_HAS_IBVERBS
+    if (ring_active_ && !ring_wait_idle()) return false;   // the ring thread uses the same queue pair
+    const size_t off = kMboxOff + (mbox_seq_ % kMboxEntries) * kMboxEntry;
+    uint8_t* p = static_cast<uint8_t*>(h_small_send_[1]) + off;
+    MboxHead m{mbox_seq_++, ctrl_tcp_, static_cast<uint32_t>(nbytes), 0u};
+    m.sum = mbox_sum(m, static_cast<const uint8_t*>(buf));
+    std::memcpy(p, &m, sizeof(m));
+    std::memcpy(p + sizeof(m), buf, nbytes);
+    return impl_->rails[0].post_write_small_at(1, off, sizeof(m) + nbytes);
+#else
+    (void)buf; (void)nbytes; return false;
+#endif
+}
+
+bool DirectComm::mbox_take(void* buf, size_t nbytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(h_small_recv_[1]) + kMboxOff + (mbox_seq_ % kMboxEntries) * kMboxEntry;
+    if (__atomic_load_n(reinterpret_cast<const uint64_t*>(p), __ATOMIC_ACQUIRE) != mbox_seq_) return false;
+    uint8_t e[kMboxEntry];
+    for (size_t i = 0; i < kMboxEntry; i += 8) { const uint64_t v = __atomic_load_n(reinterpret_cast<const uint64_t*>(p + i), __ATOMIC_RELAXED); std::memcpy(e + i, &v, 8); }
+    MboxHead m;
+    std::memcpy(&m, e, sizeof(m));
+    if (m.len != nbytes || m.len > kMboxPayload || m.sum != mbox_sum(m, e + sizeof(m))) return false;   // still being written
+    if (m.tcp != ctrl_tcp_) return false;                                                                // an earlier TCP message comes first
+    std::memcpy(buf, e + sizeof(m), nbytes);
+    ++mbox_seq_;
+    return true;
+}
+
+bool DirectComm::send_step(uint32_t op) { return mbox_on() ? mbox_send(&op, sizeof(op)) : bcast_ctrl(&op, sizeof(op)); }
+
+bool DirectComm::recv_op(uint32_t* op) {
+    if (!mbox_on()) return bcast_ctrl(op, sizeof(*op));
+    const auto t0 = std::chrono::steady_clock::now();
+    bool idle = false;
+    for (unsigned n = 0;; ++n) {
+        // A TCP message whose header has been read goes next once every mailbox message sent before it is taken.
+        if (wm_pending_ && mbox_seq_ >= wm_) return bcast_ctrl(op, sizeof(*op));
+        if (mbox_take(op, sizeof(*op))) return true;
+        if (!wm_pending_ && (idle || (n & 15u) == 0u)) {
+            // Busy for 60 ms after the last operation, then look once a millisecond.
+            struct pollfd pf{impl_->tcp_fd, POLLIN, 0};
+            if (::poll(&pf, 1, idle ? 1 : 0) > 0) {
+                if (!tcp_recv_all(&wm_, sizeof(wm_))) return false;
+                wm_pending_ = true;
+                continue;
+            }
+            if (!idle && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(60)) idle = true;
+        }
+        cpu_relax();
+    }
+}
+
+bool DirectComm::bcast_step(void* buf, size_t nbytes) {
+    if (!mbox_on() || nbytes > kMboxPayload) return bcast_ctrl(buf, nbytes);
+    if (rank_ == 0) return mbox_send(buf, nbytes);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (unsigned n = 1;; ++n) {
+        if (mbox_take(buf, nbytes)) return true;
+        if ((n & 65535u) == 0u && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) {
+            std::fprintf(stderr, "[ds41j_comm r=%d] TIMEOUT waiting for step message %llu\n", rank_, (unsigned long long)mbox_seq_);
+            return false;
+        }
+        cpu_relax();
+    }
 }
 
 bool DirectComm::tcp_barrier() {
