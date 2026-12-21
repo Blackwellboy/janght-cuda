@@ -702,6 +702,7 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
     }
     const int slot = next_slot_ & 1;
     next_slot_ ^= 1;
+    bool fused = false;
     if (ring_active_) {
         cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusActive) {
@@ -709,7 +710,11 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
         } else {
             ++ring_expected_seq_;
         }
-        if (d_send_[slot] != nullptr && (nbytes & 15ULL) == 0ULL &&
+        fused = kernels::mhc_can_exchange(M) && d_send_[slot] != nullptr && d_recv_[slot] != nullptr &&
+                (reinterpret_cast<uintptr_t>(d_branch) & 15ULL) == 0ULL;
+        if (fused) {
+            // the launch below sends, waits and combines
+        } else if (d_send_[slot] != nullptr && (nbytes & 15ULL) == 0ULL &&
             (reinterpret_cast<uintptr_t>(d_branch) & 15ULL) == 0ULL && nbytes <= 262144ULL) {
             const int n_th = (nbytes > 32768ULL) ? 1024 : 256;
             k_comm_ring_xchg_u4<<<1, n_th, 0, stream>>>(
@@ -747,7 +752,9 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
         d_branch, peer_ptr, rank_,
         d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
         d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin,
-        d_out_x_i8, d_out_x_i8_sc, d_out_x_i8_sum8, M, stream);
+        d_out_x_i8, d_out_x_i8_sc, d_out_x_i8_sum8, M, stream,
+        fused ? d_send_[slot] : nullptr, fused ? d_ring_ctrl_ : nullptr,
+        static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));
     stats_.allreduce_calls++;
     stats_.allreduce_bytes += nbytes;
 }

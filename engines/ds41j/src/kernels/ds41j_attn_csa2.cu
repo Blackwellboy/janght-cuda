@@ -6,6 +6,7 @@
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
+#include "ds41j_comm.h"
 #include "ds41j_attn.h"
 #include "ds41j_kernels.h"
 
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -570,6 +572,313 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
         }
         xm4[i] = make_uint4(ou[0], ou[1], ou[2], ou[3]);
     }
+}
+
+// Exchange inside the step below (DS41J_FUSE_XCHG=0: separate launch). Every block reports its part of the send buffer; the last one hands
+// the buffer to the network thread. The counter in dev_seq only moves after all blocks have reported, so each block can read it first.
+// Only that last block talks to the CPU side; it wakes the others through `filled[1]` in GPU memory, so they do not all poll one host line.
+__device__ __forceinline__ void ring_wait_cpu(comm::CommRingCtrl* ctrl, uint64_t next) {
+    for (uint32_t spins = 0u;; ) {
+        uint64_t done = 0ULL;
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+        if (done >= next) break;
+        if ((spins & 63u) == 0u) {
+            uint32_t flt = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+            if (flt != 0u) break;
+        }
+        if (++spins >= 120000000u) { atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u); break; }
+        if (spins > 8192u) __nanosleep(32u);
+    }
+    __threadfence_system();
+}
+// Returns true in the one block that then waits for the network thread (ring_wait_cpu); `round` is what filled[1] shows once the data is in.
+__device__ __forceinline__ bool ring_start(comm::CommRingCtrl* ctrl, unsigned* filled, unsigned blocks, uint32_t slot, uint32_t nbytes,
+                                           unsigned& round, uint64_t& next) {
+    round = reinterpret_cast<volatile unsigned*>(filled)[1] + 1u;
+    __threadfence();
+    if (atomicAdd(filled, 1u) != blocks - 1u) return false;
+    reinterpret_cast<volatile unsigned*>(filled)[0] = 0u;
+    next = ctrl->dev_seq + 1ULL;
+    ctrl->dev_seq    = next;
+    ctrl->gpu_slot   = slot;
+    ctrl->gpu_nbytes = nbytes;
+    __threadfence_system();
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+    return true;
+}
+
+// The same step with each row split over 8 blocks (up to 24 rows; DS41J_MHC_SPLIT=0: off). Every block handles 4 of the 32 chunks, waits
+// until all 8 have written their chunk sums, then adds the 32 sums in the same order, so results are bit-identical. All blocks of a launch must be resident together: BLOCKS a SM = 1 up to 6 rows, 2 up to 12 (48 SMs).
+// 13 to 24 rows: 320 threads and 4 blocks a SM, the last part then takes two turns of 10 warps.
+template <int BLOCKS, int THREADS = 640>
+__global__ void __launch_bounds__(THREADS, BLOCKS) k_mhc_post_combine_collapse_split(
+    const __nv_bfloat16* __restrict__ h4_in,       // [M, 4, 5120]
+    const __nv_bfloat16* __restrict__ branch,      // [M, 5120]
+    const __nv_bfloat16* __restrict__ branch_peer, // optional RoCEv2 peer [M, 5120] in pinned UMA RAM!
+    int rank,
+    const float* __restrict__ post,                // [M, 4]
+    const float* __restrict__ comb,                // [M, 16]
+    __nv_bfloat16* __restrict__ h4_out,            // [M, 4, 5120]
+    const float* __restrict__ next_pre,            // [M, 4]
+    const __nv_bfloat16* __restrict__ norm_w,      // [5120]
+    __nv_bfloat16* __restrict__ out_x,             // [M, 5120]
+    float* __restrict__ out_rsqrt_h,               // [M]
+    uint8_t* __restrict__ out_x_fp8,               // optional [M, 5120] linear FP8 E4M3 (M<=16)
+    uint8_t* __restrict__ out_x_sc_lin,            // optional [M, 160]  linear UE8M0    (M<=16)
+    int8_t*  __restrict__ out_x_i8,                // optional [M, 5120] Spark UMA INT8-g32
+    float*   __restrict__ out_x_i8_sc,             // optional [M, 160]
+    int32_t* __restrict__ out_x_i8_sum8,           // optional [M, 160]
+    int M,
+    volatile float* part_sums,                     // [M, 2, 32]
+    unsigned* arrived,                             // [M], grows by 8 a launch
+    uint4* ring_send,                              // not null: this launch also does the exchange (see ring_start / ring_wait)
+    comm::CommRingCtrl* ring,
+    unsigned* ring_arrived,                        // blocks that have filled the send buffer, back to 0 before the signal
+    uint32_t ring_slot,
+    uint32_t ring_nbytes
+) {
+    const int m = blockIdx.x;
+    const int part = blockIdx.y;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_rsqrt_x;
+    __shared__ alignas(16) __nv_bfloat16 s_xcol[kHiddenSize / 8];
+
+    const float pm0 = post[m * 4 + 0], pm1 = post[m * 4 + 1], pm2 = post[m * 4 + 2], pm3 = post[m * 4 + 3];
+    const float* cm = comb + m * 16;
+    const float c00 = cm[0],  c01 = cm[1],  c02 = cm[2],  c03 = cm[3];
+    const float c10 = cm[4],  c11 = cm[5],  c12 = cm[6],  c13 = cm[7];
+    const float c20 = cm[8],  c21 = cm[9],  c22 = cm[10], c23 = cm[11];
+    const float c30 = cm[12], c31 = cm[13], c32 = cm[14], c33 = cm[15];
+    const float p0 = next_pre[m * 4 + 0], p1 = next_pre[m * 4 + 1],
+                p2 = next_pre[m * 4 + 2], p3 = next_pre[m * 4 + 3];
+
+    const __nv_bfloat16* hi = h4_in  + static_cast<size_t>(m) * (4 * kHiddenSize);
+    __nv_bfloat16*       ho = h4_out + static_cast<size_t>(m) * (4 * kHiddenSize);
+    const uint4* hi0 = reinterpret_cast<const uint4*>(hi + 0 * kHiddenSize);
+    const uint4* hi1 = reinterpret_cast<const uint4*>(hi + 1 * kHiddenSize);
+    const uint4* hi2 = reinterpret_cast<const uint4*>(hi + 2 * kHiddenSize);
+    const uint4* hi3 = reinterpret_cast<const uint4*>(hi + 3 * kHiddenSize);
+    const uint4* br4 = reinterpret_cast<const uint4*>(branch + static_cast<size_t>(m) * kHiddenSize);
+    const uint4* bp4 = branch_peer ? reinterpret_cast<const uint4*>(branch_peer + static_cast<size_t>(m) * kHiddenSize) : nullptr;
+    uint4* ho0 = reinterpret_cast<uint4*>(ho + 0 * kHiddenSize);
+    uint4* ho1 = reinterpret_cast<uint4*>(ho + 1 * kHiddenSize);
+    uint4* ho2 = reinterpret_cast<uint4*>(ho + 2 * kHiddenSize);
+    uint4* ho3 = reinterpret_cast<uint4*>(ho + 3 * kHiddenSize);
+    uint4* s_dst = reinterpret_cast<uint4*>(s_xcol);
+
+    // Exact 32-chunk x 20-uint4 reduction tree (16 warps x 2 chunks) -> 0-ULP bit-identical to fused k_p2p_ar_mhc_fused!
+    constexpr int D8 = kHiddenSize / 8;
+    constexpr int CHUNK_U4 = D8 / 32; // 20 uint4s = 160 BF16 elems
+    volatile float* sums = part_sums + static_cast<size_t>(m) * 64;
+    uint4 e0{}, e1{}, e2{}, e3{}, eb{};
+    if (ring_send != nullptr) {
+        // Send our rows, then read the hidden state while the other Spark's rows are on their way.
+        if (warp < 4 && lane < CHUNK_U4) {
+            const int i = (part * 4 + warp) * CHUNK_U4 + lane;
+            eb = __ldg(br4 + i);
+            ring_send[static_cast<size_t>(m) * D8 + i] = eb;
+        }
+        __syncthreads();
+        uint64_t next = 0ULL;
+        unsigned round = 0u;
+        bool last = false;
+        if (tid == 0) last = ring_start(ring, ring_arrived, static_cast<unsigned>(M) * 8u, ring_slot, ring_nbytes, round, next);
+        if (warp < 4 && lane < CHUNK_U4) {
+            const int i = (part * 4 + warp) * CHUNK_U4 + lane;
+            e0 = ld_cv_u4(hi0 + i); e1 = ld_cv_u4(hi1 + i); e2 = ld_cv_u4(hi2 + i); e3 = ld_cv_u4(hi3 + i);
+        }
+        if (last) {
+            ring_wait_cpu(ring, next);
+            reinterpret_cast<volatile unsigned*>(ring_arrived)[1] = round;
+            __threadfence();
+        } else if (tid == 0) {
+            while (reinterpret_cast<volatile unsigned*>(ring_arrived)[1] != round) {}
+            __threadfence();
+        }
+        __syncthreads();
+    }
+    if (warp < 4) {
+        const int c = part * 4 + warp; // 0..31
+        float sq_h = 0.0f;
+        float sq_x = 0.0f;
+        if (lane < CHUNK_U4) {
+            const int i = c * CHUNK_U4 + lane;
+            const uint4 v0 = ring_send ? e0 : __ldg(hi0 + i);
+            const uint4 v1 = ring_send ? e1 : __ldg(hi1 + i);
+            const uint4 v2 = ring_send ? e2 : __ldg(hi2 + i);
+            const uint4 v3 = ring_send ? e3 : __ldg(hi3 + i);
+            uint4 vb = ring_send ? eb : __ldg(br4 + i);
+            uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
+            if (bp4 != nullptr) {
+                const uint4 vp = ld_cv_u4(bp4 + i);
+                const uint32_t up[4] = {vp.x, vp.y, vp.z, vp.w};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t r0u = (rank == 0) ? ub[q] : up[q];
+                    const uint32_t r1u = (rank == 0) ? up[q] : ub[q];
+                    float f0a = __uint_as_float(r0u << 16), f0b = __uint_as_float(r0u & 0xffff0000u);
+                    float f1a = __uint_as_float(r1u << 16), f1b = __uint_as_float(r1u & 0xffff0000u);
+                    __nv_bfloat162 s2 = __floats2bfloat162_rn(f0a + f1a, f0b + f1b);
+                    ub[q] = *reinterpret_cast<const uint32_t*>(&s2);
+                }
+            }
+            const uint32_t u0[4] = {v0.x, v0.y, v0.z, v0.w};
+            const uint32_t u1[4] = {v1.x, v1.y, v1.z, v1.w};
+            const uint32_t u2[4] = {v2.x, v2.y, v2.z, v2.w};
+            const uint32_t u3[4] = {v3.x, v3.y, v3.z, v3.w};
+            uint32_t o0[4], o1[4], o2[4], o3[4], ox[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float a0 = __uint_as_float(u0[q] << 16), a1 = __uint_as_float(u0[q] & 0xffff0000u);
+                float b0 = __uint_as_float(u1[q] << 16), b1 = __uint_as_float(u1[q] & 0xffff0000u);
+                float c0 = __uint_as_float(u2[q] << 16), c1 = __uint_as_float(u2[q] & 0xffff0000u);
+                float d0 = __uint_as_float(u3[q] << 16), d1 = __uint_as_float(u3[q] & 0xffff0000u);
+                float r0 = __uint_as_float(ub[q] << 16), r1 = __uint_as_float(ub[q] & 0xffff0000u);
+
+                __nv_bfloat16 n0_0 = __float2bfloat16(pm0 * r0 + c00 * a0 + c10 * b0 + c20 * c0 + c30 * d0);
+                __nv_bfloat16 n0_1 = __float2bfloat16(pm0 * r1 + c00 * a1 + c10 * b1 + c20 * c1 + c30 * d1);
+                __nv_bfloat16 n1_0 = __float2bfloat16(pm1 * r0 + c01 * a0 + c11 * b0 + c21 * c0 + c31 * d0);
+                __nv_bfloat16 n1_1 = __float2bfloat16(pm1 * r1 + c01 * a1 + c11 * b1 + c21 * c1 + c31 * d1);
+                __nv_bfloat16 n2_0 = __float2bfloat16(pm2 * r0 + c02 * a0 + c12 * b0 + c22 * c0 + c32 * d0);
+                __nv_bfloat16 n2_1 = __float2bfloat16(pm2 * r1 + c02 * a1 + c12 * b1 + c22 * c1 + c32 * d1);
+                __nv_bfloat16 n3_0 = __float2bfloat16(pm3 * r0 + c03 * a0 + c13 * b0 + c23 * c0 + c33 * d0);
+                __nv_bfloat16 n3_1 = __float2bfloat16(pm3 * r1 + c03 * a1 + c13 * b1 + c23 * c1 + c33 * d1);
+
+                o0[q] = pack_bf16x2(n0_0, n0_1);
+                o1[q] = pack_bf16x2(n1_0, n1_1);
+                o2[q] = pack_bf16x2(n2_0, n2_1);
+                o3[q] = pack_bf16x2(n3_0, n3_1);
+
+                float f00 = __bfloat162float(n0_0), f01 = __bfloat162float(n0_1);
+                float f10 = __bfloat162float(n1_0), f11 = __bfloat162float(n1_1);
+                float f20 = __bfloat162float(n2_0), f21 = __bfloat162float(n2_1);
+                float f30 = __bfloat162float(n3_0), f31 = __bfloat162float(n3_1);
+
+                sq_h += f00 * f00 + f10 * f10 + f20 * f20 + f30 * f30 +
+                        f01 * f01 + f11 * f11 + f21 * f21 + f31 * f31;
+                __nv_bfloat16 cb0 = __float2bfloat16(p0 * f00 + p1 * f10 + p2 * f20 + p3 * f30);
+                __nv_bfloat16 cb1 = __float2bfloat16(p0 * f01 + p1 * f11 + p2 * f21 + p3 * f31);
+                float x0 = __bfloat162float(cb0), x1 = __bfloat162float(cb1);
+                sq_x += x0 * x0 + x1 * x1;
+                ox[q] = pack_bf16x2(cb0, cb1);
+            }
+            ho0[i] = make_uint4(o0[0], o0[1], o0[2], o0[3]);
+            ho1[i] = make_uint4(o1[0], o1[1], o1[2], o1[3]);
+            ho2[i] = make_uint4(o2[0], o2[1], o2[2], o2[3]);
+            ho3[i] = make_uint4(o3[0], o3[1], o3[2], o3[3]);
+            s_dst[i - part * (D8 / 8)] = make_uint4(ox[0], ox[1], ox[2], ox[3]);
+        }
+        sq_h = warp_sum_f32(sq_h);
+        sq_x = warp_sum_f32(sq_x);
+        if (lane == 0) {
+            sums[c]      = sq_h;
+            sums[32 + c] = sq_x;
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned want = (atomicAdd(arrived + m, 1u) / 8u + 1u) * 8u;
+        volatile unsigned* seen = arrived + m;
+        while (static_cast<int>(*seen - want) < 0) {}
+        __threadfence();
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot_h = warp_sum_f32(sums[lane]);
+        float tot_x = warp_sum_f32(sums[32 + lane]);
+        if (lane == 0) {
+            if (part == 0) out_rsqrt_h[m] = rsqrtf(tot_h / static_cast<float>(kHcMult * kHiddenSize) + kRmsNormEps);
+            s_rsqrt_x      = rsqrtf(tot_x / static_cast<float>(kHiddenSize) + kRmsNormEps);
+        }
+    }
+    __syncthreads();
+    const float rsqrt_x = s_rsqrt_x;
+
+    if (out_x_fp8 != nullptr && out_x_sc_lin != nullptr) {
+        __nv_bfloat16* xm = out_x + static_cast<size_t>(m) * kHiddenSize;
+        uint8_t* xf = out_x_fp8 + static_cast<size_t>(m) * kHiddenSize;
+        uint8_t* xs = out_x_sc_lin + static_cast<size_t>(m) * (kHiddenSize >> 5);
+        constexpr int NBLK = kHiddenSize >> 5;
+        for (int turn = 0; turn < 640 / THREADS; ++turn) {
+            const int b = part * (NBLK / 8) + turn * (THREADS / 32) + warp;
+            const int d = (b << 5) + lane;
+            const __nv_bfloat16 nv = __float2bfloat16(__bfloat162float(s_xcol[d - part * (kHiddenSize / 8)]) * rsqrt_x * __bfloat162float(__ldg(norm_w + d)));
+            xm[d] = nv;
+            const float v = __bfloat162float(nv);
+            const float amax = warp_max_f32(fabsf(v));
+            const uint8_t sc_u8 = ceil_pow2_u8(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+            const float inv_sc = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
+            xf[d] = f32_to_fp8_e4m3(v * inv_sc);
+            if (lane == 0) xs[b] = sc_u8;
+        }
+        return;
+    }
+    if (out_x_i8 != nullptr && out_x_i8_sc != nullptr && out_x_i8_sum8 != nullptr) {
+        __nv_bfloat16* xm = out_x + static_cast<size_t>(m) * kHiddenSize;
+        constexpr int NBLK = kHiddenSize >> 5;
+        for (int turn = 0; turn < 640 / THREADS; ++turn) {
+            const int b = part * (NBLK / 8) + turn * (THREADS / 32) + warp;
+            const int d = (b << 5) + lane;
+            const __nv_bfloat16 nv = __float2bfloat16(__bfloat162float(s_xcol[d - part * (kHiddenSize / 8)]) * rsqrt_x * __bfloat162float(__ldg(norm_w + d)));
+            xm[d] = nv;
+            quant_warp32_to_i8_eo(__bfloat162float(nv), lane, m, b, NBLK, out_x_i8, out_x_i8_sc, out_x_i8_sum8);
+        }
+        return;
+    }
+
+    uint4* xm4 = reinterpret_cast<uint4*>(out_x + static_cast<size_t>(m) * kHiddenSize);
+    const uint4* nw4 = reinterpret_cast<const uint4*>(norm_w);
+    if (tid < D8 / 8) {
+        const int i = part * (D8 / 8) + tid;
+        const uint4 xv = s_dst[tid];
+        const uint4 wv = __ldg(nw4 + i);
+        const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+        const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
+        uint32_t ou[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float x0 = __uint_as_float(xu[q] << 16), x1 = __uint_as_float(xu[q] & 0xffff0000u);
+            float w0 = __uint_as_float(wu[q] << 16), w1 = __uint_as_float(wu[q] & 0xffff0000u);
+            ou[q] = pack_bf16x2(__float2bfloat16(x0 * rsqrt_x * w0), __float2bfloat16(x1 * rsqrt_x * w1));
+        }
+        xm4[i] = make_uint4(ou[0], ou[1], ou[2], ou[3]);
+    }
+}
+
+struct MhcSplit { float* sums = nullptr; unsigned* arrived = nullptr; unsigned* filled = nullptr; int rows = 0; };
+// One scratch set per CUDA device: in single-process PCIe TP 2/4 each rank thread runs on its own GPU, and the
+// partial sums and arrival counters must live on (and only be shared within) that GPU.
+static const MhcSplit* mhc_split(int M) {
+    static const bool off = [] {
+        const char* e = std::getenv("DS41J_MHC_SPLIT");
+        return e != nullptr && std::atoi(e) == 0;
+    }();
+    if (off) return nullptr;
+    constexpr int kMaxDev = 64;
+    static MhcSplit per_dev[kMaxDev];
+    static std::once_flag once[kMaxDev];
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= kMaxDev) return nullptr;
+    std::call_once(once[dev], [dev] {
+        MhcSplit& t = per_dev[dev];
+        CUDA_CHECK(cudaMalloc(&t.sums, 24 * 64 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&t.arrived, 24 * sizeof(unsigned)));
+        CUDA_CHECK(cudaMemset(t.arrived, 0, 24 * sizeof(unsigned)));
+        CUDA_CHECK(cudaMalloc(&t.filled, 128));
+        CUDA_CHECK(cudaMemset(t.filled, 0, 128));
+        // 2 x 640 or 4 x 320 threads fit on one SM. DS41J_MHC_SPLIT_ROWS=12: never the second.
+        const char* e = std::getenv("DS41J_MHC_SPLIT_ROWS");
+        t.rows = std::min(std::max(1, std::min(24, e ? std::atoi(e) : 24)), current_device_sm_count() / 2);
+    });
+    const MhcSplit& v = per_dev[dev];
+    return (v.sums != nullptr && M <= v.rows) ? &v : nullptr;
 }
 
 __device__ __forceinline__ float ld_cg_f32(const float* p) {
@@ -4147,6 +4456,35 @@ void mhc_post_and_next_pre(
     if (M <= 0) return;
     auto& scr = current_mhc_scratch();
     scr.ensure(M);
+    if (const MhcSplit* sp = mhc_split(M)) {
+    if (M * 8 <= current_device_sm_count())
+    k_mhc_post_combine_collapse_split<1><<<dim3(M, 8, 1), 640, 0, s>>>(
+        h4_in, branch, nullptr, 0, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, scr.d_rsqrt,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived, nullptr, nullptr, nullptr, 0u, 0u);
+    else if (M * 4 <= current_device_sm_count())
+    k_mhc_post_combine_collapse_split<2><<<dim3(M, 8, 1), 640, 0, s>>>(
+        h4_in, branch, nullptr, 0, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, scr.d_rsqrt,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived, nullptr, nullptr, nullptr, 0u, 0u);
+    else
+    k_mhc_post_combine_collapse_split<4, 320><<<dim3(M, 8, 1), 320, 0, s>>>(
+        h4_in, branch, nullptr, 0, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, scr.d_rsqrt,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived, nullptr, nullptr, nullptr, 0u, 0u);
+    } else {
     k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
         h4_in, branch, nullptr, 0, prev_post, prev_comb, h4_out,
         next_prev_pre, next_norm_w, out_x, scr.d_rsqrt,
@@ -4155,6 +4493,7 @@ void mhc_post_and_next_pre(
         (M <= 32) ? out_x_i8 : nullptr,
         (M <= 32) ? out_x_i8_sc : nullptr,
         (M <= 32) ? out_x_i8_sum8 : nullptr, M);
+    }
     if (aux_stream && ev_go && ev_done) {
         CUDA_CHECK(cudaEventRecord(ev_go, s));
         CUDA_CHECK(cudaStreamWaitEvent(aux_stream, ev_go, 0));
@@ -4183,9 +4522,45 @@ void mhc_post_collapse_roce(
     float*   out_x_i8_sc,
     int32_t* out_x_i8_sum8,
     int M,
-    cudaStream_t s
+    cudaStream_t s,
+    void* ring_send,
+    void* ring_ctrl,
+    uint32_t ring_slot,
+    uint32_t ring_nbytes
 ) {
     if (M <= 0) return;
+    if (const MhcSplit* sp = mhc_split(M)) {
+    if (M * 8 <= current_device_sm_count())
+    k_mhc_post_combine_collapse_split<1><<<dim3(M, 8, 1), 640, 0, s>>>(
+        h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived,
+        static_cast<uint4*>(ring_send), static_cast<comm::CommRingCtrl*>(ring_ctrl), sp->filled, ring_slot, ring_nbytes);
+    else if (M * 4 <= current_device_sm_count())
+    k_mhc_post_combine_collapse_split<2><<<dim3(M, 8, 1), 640, 0, s>>>(
+        h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived,
+        static_cast<uint4*>(ring_send), static_cast<comm::CommRingCtrl*>(ring_ctrl), sp->filled, ring_slot, ring_nbytes);
+    else
+    k_mhc_post_combine_collapse_split<4, 320><<<dim3(M, 8, 1), 320, 0, s>>>(
+        h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
+        next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
+        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+        (M <= 32) ? out_x_i8 : nullptr,
+        (M <= 32) ? out_x_i8_sc : nullptr,
+        (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived,
+        static_cast<uint4*>(ring_send), static_cast<comm::CommRingCtrl*>(ring_ctrl), sp->filled, ring_slot, ring_nbytes);
+    } else {
     k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
         h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
         next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
@@ -4194,6 +4569,12 @@ void mhc_post_collapse_roce(
         (M <= 32) ? out_x_i8 : nullptr,
         (M <= 32) ? out_x_i8_sc : nullptr,
         (M <= 32) ? out_x_i8_sum8 : nullptr, M);
+    }
+}
+
+bool mhc_can_exchange(int M) {
+    static const bool on = [] { const char* e = std::getenv("DS41J_FUSE_XCHG"); return e == nullptr || std::atoi(e) != 0; }();
+    return on && mhc_split(M) != nullptr;
 }
 
 float* mhc_ensure_rsqrt_ptr(int M) {
