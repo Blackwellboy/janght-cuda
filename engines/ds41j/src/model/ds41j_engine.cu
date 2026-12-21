@@ -36,13 +36,15 @@
 namespace ds41j {
 // DS41J_SHORT_PF (default 1): read prompts of up to DS41J_SHORT_PF_ROWS (48) tokens with the expert kernels of the writing path.
 // The whole prompt's length decides, and a prompt only reuses saved points read the same way, so the cache cannot change a reply.
-static bool short_prompt(size_t len) {
-    static const size_t most = [] {
+// The cutoff is agreed across tensor-parallel ranks at startup, so every rank makes the same cache decisions.
+static int& short_prompt_most() {
+    static int most = [] {
         const char* e = std::getenv("DS41J_SHORT_PF"); const char* n = std::getenv("DS41J_SHORT_PF_ROWS");
         return (e && *e && std::atoi(e) == 0) ? 0 : ((n && *n) ? std::min(48, std::max(0, std::atoi(n))) : 48);
     }();
-    return len <= most;
+    return most;
 }
+static bool short_prompt(size_t len) { return len <= static_cast<size_t>(short_prompt_most()); }
 static bool may_reuse(int read_by, size_t len) { return read_by == 2 || read_by == (short_prompt(len) ? 1 : 0); }
 namespace {
 
@@ -654,7 +656,21 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (comm_.is_distributed()) comm_.tcp_barrier();
+    if (comm_.is_distributed()) {
+        // Every rank uses the smallest short-prompt cutoff, so cache reuse (and with it each prefill's rows) matches.
+        int32_t mine = short_prompt_most();
+        int32_t all[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&mine, all, sizeof(int32_t))) {
+            std::fprintf(stderr, "[ds41j] Short-prompt cutoff allgather failed on rank %d\n", weights_.rank);
+            destroy();
+            return DS41_ERR_INTERNAL;
+        }
+        int32_t agreed = mine;
+        for (int r = 0; r < weights_.world_size; ++r) agreed = std::min(agreed, all[r]);
+        if (agreed != mine) std::fprintf(stderr, "[ds41j] rank %d: short-prompt cutoff %d -> %d (agreed with peers)\n", weights_.rank, mine, agreed);
+        short_prompt_most() = agreed;
+        comm_.tcp_barrier();
+    }
 
     initialized_ = true;
     const bool graphs_en = !disable_graphs_ && (!comm_.is_distributed() || comm_.is_pcie_p2p() || comm_.ring_active());
@@ -3357,6 +3373,12 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
             return true;
         };
 
+        // Saved points read another way (long vs short routine) cannot be handed to this slot.
+        auto all_compatible = [&](const std::vector<attn::KvCheckpoint>& cks) {
+            for (const auto& ck : cks) if (ck.read_by != 2 && ck.read_by != sl.read_by(0)) return false;
+            return true;
+        };
+
         // ParkedSlotPrefixManager: automatic prefix subsumption eviction across BOTH live Parked slots
         // AND decoupled `parked_pool_`!
         const int my_len = kv_pool_.slot(s).seq_len;
@@ -3372,8 +3394,10 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
                 continue;
             }
             if (!vl_subset(old.vl_spans, sl.vl_spans)) continue;
+            // A saved point read another way cannot move into this slot: keep the old entry rather than lose it.
+            if (!all_compatible(old.checkpoints)) continue;
             for (auto& ck : old.checkpoints) {
-                if (ck.seq_len < my_len && sl.checkpoints.size() < 24 && (ck.read_by == 2 || ck.read_by == sl.read_by(0))) {
+                if (ck.seq_len < my_len && sl.checkpoints.size() < 24) {
                     bool dup = false;
                     for (const auto& e : sl.checkpoints) if (e.seq_len == ck.seq_len) { dup = true; break; }
                     if (!dup) sl.checkpoints.push_back(std::move(ck));
@@ -3397,9 +3421,9 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
                 static_cast<int>(pe.tokens.size()) >= pe.seq_len &&
                 static_cast<int>(sl.tokens.size()) >= pe.seq_len &&
                 std::memcmp(pe.tokens.data(), sl.tokens.data(), static_cast<size_t>(pe.seq_len) * sizeof(int32_t)) == 0 &&
-                vl_subset(pe.vl_spans, sl.vl_spans)) {
+                vl_subset(pe.vl_spans, sl.vl_spans) && all_compatible(pe.checkpoints)) {
                 for (auto& ck : pe.checkpoints) {
-                    if (ck.seq_len < my_len && sl.checkpoints.size() < 24 && (ck.read_by == 2 || ck.read_by == sl.read_by(0))) {
+                    if (ck.seq_len < my_len && sl.checkpoints.size() < 24) {
                         bool dup = false;
                         for (const auto& e : sl.checkpoints) if (e.seq_len == ck.seq_len) { dup = true; break; }
                         if (!dup) sl.checkpoints.push_back(std::move(ck));
@@ -5457,7 +5481,8 @@ ds41_status_t Engine::prompt_logprobs_impl(
     int slot = allocate_slot();
     if (slot < 0) return DS41_ERR_ADMISSION;
     kv_pool_.free_slot(slot, stream_);
-    slots_[slot].short_read = false;
+    slots_[slot].short_read = short_prompt(prompt_len);   // same expert kernels as an ordinary submit of this prompt
+    slots_[slot].mixed = false;
 
     if (out_logprobs) out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
 
