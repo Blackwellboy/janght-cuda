@@ -370,6 +370,8 @@ struct alignas(16) DsparkUmaMarkovState {
     float   alt_gap[8];
     int32_t sp_ctx[4][4];    // [slot 0..3][0..3] live trailing 4-token context for in-graph SAM Soft Prior
     int32_t sp_ctx_len[4];
+    float   reach = 1.0f;         // chance, by the drafter's own confidence, that every main-chain token so far is right
+    float   min_reach = 0.0f;     // stop the main chain below this (0: off)
 };
 
 struct DsparkGpuMarkovState {
