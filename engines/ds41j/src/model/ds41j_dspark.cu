@@ -5,6 +5,7 @@
 
 #define DS41J_WITH_CUDA 1
 #include "ds41j_dspark.h"
+#include "ds41j_pf.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -3583,6 +3584,7 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
 
 void DsparkDrafter::destroy() {
     for (auto& kv : draft_graphs_) {
+        if (kv.second.head) { cudaGraphExecDestroy(kv.second.head); kv.second.head = nullptr; }
         if (kv.second.exec) {
             cudaGraphExecDestroy(kv.second.exec);
             kv.second.exec = nullptr;
@@ -4721,6 +4723,7 @@ int DsparkDrafter::draft_block_uma_v2(
         CUDA_CHECK(cudaMemcpyAsync(d_pos_,  h_pos_pin_,  static_cast<size_t>(blk)  * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_meta_, h_meta_pin_, sizeof(DsparkMeta),                           cudaMemcpyHostToDevice, stream));
 
+        cudaGraphExec_t* cut_to = nullptr;   // set while capturing: where the first part goes
         auto emit_body = [&]() {
             bool mhc_aux_pending = false;
             auto join_mhc_aux = [&]() {
@@ -4800,6 +4803,14 @@ int DsparkDrafter::draft_block_uma_v2(
                 kernels::mxfp8_grouped_woa(mws, d_attn_out_, dl.wo_a, d_o_mid_, mq, o_groups_local_, stream);
                 kernels::mxfp8_linear(mws, d_o_mid_, dl.wo_b, d_branch_, mq, stream);
                 join_mhc_aux();
+                if (m == 0 && cut_to != nullptr) {
+                    cudaGraph_t g = nullptr;
+                    CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+                    CUDA_CHECK(cudaGraphInstantiate(cut_to, g, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphDestroy(g));
+                    CUDA_CHECK(cudaGraphLaunch(*cut_to, stream));
+                    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                }
 
                 const __nv_bfloat16* h4_in_a = d_h4_a_ + static_cast<size_t>(ro) * (kHcMult * kHiddenSize);
                 const float* post_in = d_post_ + static_cast<size_t>(ro) * kHcMult;
@@ -4964,12 +4975,15 @@ int DsparkDrafter::draft_block_uma_v2(
         if (use_graph) {
             auto& gp = draft_graphs_[gkey];
             if (gp.captured) {
+                if (gp.head != nullptr) CUDA_CHECK(cudaGraphLaunch(gp.head, stream));
                 if (gp.ring_ops > 0) comm.ring_note_submitted(gp.ring_ops);
                 CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
             } else if (gp.hits >= 1) {
                 comm.reset_capture_ring_ops();
                 CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                cut_to = (pf::beside(2) && embed_full_ != nullptr) ? &gp.head : nullptr;   // no exchange in the first part
                 emit_body();
+                cut_to = nullptr;
                 cudaGraph_t g = nullptr;
                 CUDA_CHECK(cudaStreamEndCapture(stream, &g));
                 gp.ring_ops = comm.take_capture_ring_ops();

@@ -13,6 +13,7 @@
 // ============================================================================
 
 #include "ds41j_kernels.h"
+#include "ds41j_pf.h"
 #include "ds41j_comm.h"
 
 #include <cuda_bf16.h>
@@ -3378,13 +3379,14 @@ bool spark_i4_qkv_fused_decode(
     if (!spark_i4_dual_linear(ws, x_norm, wq_a, d_qr_out, wkv, d_kv_win_out, M, s, x_already_quantized)) {
         return false;
     }
+    const cudaStream_t kv_s = pf::armed() ? pf::fork(s) : s;
     // Fused q_norm + INT8 quant directly into ws.d_x_i8 for wq_b!
     k_rms_norm_to_i8_g32_eo<<<M, 256, 0, s>>>(
         d_qr_out, q_norm_w, d_qr_out, ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, M, kQLoraRank, kRmsNormEps);
     ws.last_x_is_i8 = true;
 
     // Fused 1-kernel kv_norm + RoPE + optional FP8 QDQ (saves 80 launches/step!)
-    k_kv_norm_rope_qdq<<<M, 256, 0, s>>>(
+    k_kv_norm_rope_qdq<<<M, 256, 0, kv_s>>>(
         d_kv_win_out, kv_norm_w, d_inv_freq, d_pos, start_pos, M, !skip_kv_qdq);
 
     // wq_b INT4-g32 consuming pre-quantized ws.d_x_i8 + trailing-64 RoPE

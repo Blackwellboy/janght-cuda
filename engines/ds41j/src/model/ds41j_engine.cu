@@ -2110,6 +2110,7 @@ void Engine::forward_batch_meta(
             emit_body();
             join_mhc_aux();
             pf::join(stream_);
+            pf::join_work(stream_);
         };
         if (!use_roce_graphs) {
             run_and_join();
@@ -2136,6 +2137,7 @@ void Engine::forward_batch_meta(
             emit_body();
             join_mhc_aux();
             pf::join(stream_);
+            pf::join_work(stream_);
         };
         if (!use_graphs) {
             run_and_join();
@@ -2219,6 +2221,9 @@ void Engine::forward_batch_meta(
     const bool fuse_att_q = fuse_q && (aws_.d_split_o != nullptr) &&
                             (static_cast<size_t>(o_groups_local_) * 4096ULL <= mws_.max_K);
 
+    // The compression projections of a layer can run beside its attention inputs: both only read d_x_norm_.
+    auto kv_ahead = [&](int l) { return use_graphs && use_spark_i4 && M <= 16 && pf::beside(1) && is_kv_src_layer(l); };
+
     auto emit_layer_pre_idx = [&](int l) {
         const auto& lw = weights_.layers[l];
         if (capture_taps && (l == 37 || l == 38 || l == 39)) {
@@ -2252,11 +2257,20 @@ void Engine::forward_batch_meta(
         const int ratio = kLayerCompressRatio[l];
         const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
         pm0();
+        if (kv_ahead(l)) {   // run_kv_idx_gap reads these
+            const cudaStream_t ws = pf::fork(stream_);
+            kernels::bf16_linear(mws_.lt_handle, d_x_norm_, static_cast<const __nv_bfloat16*>(lw.comp_wkv),
+                                 reinterpret_cast<__nv_bfloat16*>(aws_.d_comp_ckv), M, kHeadDim, kHiddenSize, ws);
+            if (ratio != 1) kernels::bf16_linear(mws_.lt_handle, d_x_norm_, static_cast<const __nv_bfloat16*>(lw.comp_wgate),
+                                 reinterpret_cast<__nv_bfloat16*>(aws_.d_comp_cscore), M, kHeadDim, kHiddenSize, ws);
+        }
+        pf::arm(use_spark_i4 && pf::beside(0));
         kernels::mxfp8_qkv_fused_decode(
             mws_, d_x_norm_, lw.wq_a, static_cast<const __nv_bfloat16*>(lw.q_norm),
             lw.wq_b, lw.wkv, static_cast<const __nv_bfloat16*>(lw.kv_norm),
             inv_f, d_row_meta_->pos, 0, d_qr_, d_q_, d_kv_win_, M, stream_,
             /*x_already_quantized=*/(fuse_q || fuse_i8));
+        pf::arm(false);
         pm1(pm_qkv);
     };
 
@@ -2269,8 +2283,9 @@ void Engine::forward_batch_meta(
         if (use_spark_i4) { const MxFp8Linear* w[] = {&lw.wo_a, &lw.wo_b}; pf::weights(1, w, 2, stream_); }
         pm0();
         if (weights_.is_uma) {
-            attn::kv_commit_swa_fork_meta(kv_pool_, l, d_kv_win_, d_row_meta_, stream_);
+            attn::kv_commit_swa_fork_meta(kv_pool_, l, d_kv_win_, d_row_meta_, pf::open_work(stream_));
         }
+        pf::join_work(stream_);
         const bool fuse_att_i8 = fuse_i8 && (ratio > 0) && (ksrc >= 0) && (M <= aws_.split_kv_cap) && (aws_.d_split_o != nullptr);
         attn::csa2_sparse_flash_attn_meta(kv_pool_, aws_, l, ksrc, ratio,
                                           d_q_, d_kv_win_, lw.attn_sink, d_attn_out_,
@@ -2474,6 +2489,7 @@ void Engine::forward_batch_meta(
         const int ratio = kLayerCompressRatio[l];
         const int ksrc  = kv_src_idx_for_layer(l);
         const bool do_kv = is_kv_src_layer(l);
+        aws_.pre_x = kv_ahead(l) ? d_x_norm_ : nullptr;
         if (n_segs == 1) {
             const auto& sg = segs[0];
             const __nv_bfloat16* x_seg  = d_x_norm_ + static_cast<size_t>(sg.row_off) * kHiddenSize;
@@ -2531,6 +2547,7 @@ void Engine::forward_batch_meta(
                 kv_pool_, aws_, mws_, n_segs, b_slots, b_starts, b_offs, b_lens, M, d_row_meta_->pos,
                 l, ksrc, ratio, d_x_norm_, d_qr_, lw, d_yarn_inv_freq_, stream_, &comm_);
         }
+        aws_.pre_x = nullptr;
         if (kv_pool_.kv_world_size() > 1) {
             attn::csa2_stage_dcp_topk_kv(kv_pool_, aws_, 0, ksrc, ratio,
                                          d_row_meta_, 0, M, stream_, &comm_);

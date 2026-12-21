@@ -683,6 +683,7 @@ private:
         bool     captured = false;
         uint64_t ring_ops = 0;
         cudaGraphExec_t exec = nullptr;
+        cudaGraphExec_t head = nullptr;   // launched before exec when set, so the GPU starts while exec is being submitted
     };
     std::unordered_map<uint32_t, DraftGraphPlan> draft_graphs_;
 };

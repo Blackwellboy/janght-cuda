@@ -243,6 +243,7 @@ inline constexpr int kSplitKvNumSplits   = 12; // 4 parallel SWA splits (32 keys
 inline constexpr int kDcpStageCapPerRank = 32768; // 32K unique entries/rank (9 MiB/rank; 0 bytes on TP=1!)
 
 struct AttnWorkspace {
+    const __nv_bfloat16* pre_x = nullptr;   // when set: d_comp_ckv / d_comp_cscore already hold the compression projections of these rows
     int max_M = 0;
     int max_ctx = 0;
     int heads_local = 64;                   // 64 (TP=1), 32 (TP=2), or 16 (TP=4)
