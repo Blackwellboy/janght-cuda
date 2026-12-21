@@ -5317,7 +5317,7 @@ int DsparkDrafter::draft_block_uma_v2(
 
         for (int f = 0; f < n_sel; ++f) {
             auto& fb = fork_out->forks[f];
-            if (sam && fb.fork_len > 0 && fb.fork_len < 12 &&
+            if (!chain_off() && sam && fb.fork_len > 0 && fb.fork_len < 12 &&
                 fb.fork_toks[fb.fork_len - 1] != kEosTokenId) {
                 int32_t fork_ctx[48]{};
                 int ctx_n = 0;
@@ -5328,7 +5328,7 @@ int DsparkDrafter::draft_block_uma_v2(
                 const int fcap = std::min(12 - fb.fork_len, 8);
                 int fck = sam->draft_with_suffix(fork_ctx, ctx_n, fcap,
                                                  fb.fork_toks + fb.fork_len,
-                                                 /*min_match_len=*/3, &fmlen, &fdv);
+                                                 chain_min_match(), &fmlen, &fdv);
                 if (fck > 0 && (fdv || fmlen >= 5)) {
                     const float cval = fdv ? 0.96f : 0.82f;
                     for (int c = 0; c < fck; ++c) {
