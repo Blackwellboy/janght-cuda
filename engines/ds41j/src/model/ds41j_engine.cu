@@ -3188,7 +3188,14 @@ bool Engine::demote_parked_slot_to_pool(int slot_idx) {
     }
     // Ensure a checkpoint at exact `seq_len` exists before detaching GPU SWA ring!
     maybe_capture_checkpoint(slot_idx, /*force=*/false);
-    while (parked_pool_.size() >= kMaxParkedPoolEntries) {
+    // A stored prompt keeps ~5 MiB of host memory per checkpoint, which on a Spark is the GPU's memory too: at most 160 (~0.8 GiB)
+    // across the pool, oldest prompts first out. Both ranks hold the same entries, so both drop the same ones.
+    auto too_many_ckpts = [&]() {
+        size_t n = sl.checkpoints.size();
+        for (const auto& e : parked_pool_) n += e.checkpoints.size();
+        return weights_.is_uma && n > 160;
+    };
+    while (parked_pool_.size() >= kMaxParkedPoolEntries || (!parked_pool_.empty() && too_many_ckpts())) {
         size_t best = 0;
         uint64_t oldest = UINT64_MAX;
         for (size_t i = 0; i < parked_pool_.size(); ++i) {
