@@ -231,6 +231,49 @@ struct YTreeForkOut {
 //  - Automatic K=0 backoff on pure high-entropy text (with periodic probe) and
 //    unbounded K=8..15 expansion on structured code, JSON, reasoning, and SAM!
 // ============================================================================
+// Decides when a lookup copy may replace the drafter for one user, from how often copies were right in this reply. Copies are
+// found for free at every step, so each one is also compared with the words the step produced when the drafter was used instead.
+struct CopyJudge {
+    static constexpr int kClasses = 7;
+    float ok[kClasses]{}, bad[kClasses]{};
+    void reset() noexcept {
+        static constexpr float kPrior[kClasses] = {0.512f, 0.480f, 0.543f, 0.732f, 0.9605f, 0.978f, 0.984f};
+        for (int c = 0; c < kClasses; ++c) { ok[c] = 20.0f * kPrior[c]; bad[c] = 20.0f - ok[c]; }
+    }
+    // 0, 1: two earlier places agree on under 6 words, on 6 and up; else by how many words before the copy match:
+    // under 6, under 10, under 16, under 32, 32 and up. A long match is strong proof by itself, so it starts out trusted.
+    static int cls(int len, int match_len, bool verified) noexcept {
+        if (verified) return len < 6 ? 0 : 1;
+        return match_len < 6 ? 2 : match_len < 10 ? 3 : match_len < 16 ? 4 : match_len < 32 ? 5 : 6;
+    }
+    void note(int len, int match_len, bool verified, int right, bool missed) noexcept {
+        const int c = cls(len, match_len, verified);
+        ok[c] = 0.8f * ok[c] + static_cast<float>(right); bad[c] = 0.8f * bad[c] + (missed ? 1.0f : 0.0f);
+    }
+    // Words to copy (0: use the drafter). `words_per_ms` is the speed the copy has to beat.
+    int choose(int len, int match_len, bool verified, double words_per_ms) const noexcept {
+        const int c = cls(len, match_len, verified);
+        const double p = ok[c] / (ok[c] + bad[c]);
+        double reach = 1.0, words = 1.0, best = 0.0;
+        int best_k = 0;
+        for (int k = 1; k <= len; ++k) {
+            reach *= p; words += reach;
+            const double gain = words - words_per_ms * row_ms(1 + k);
+            if (k >= 2 && gain > best) { best = gain; best_k = k; }
+        }
+        return best_k;
+    }
+    // Measured step time of a copy on two Sparks, by rows checked.
+    static double row_ms(int rows) noexcept {
+        static constexpr int    kM[]  = {3, 7, 12, 17, 22, 32};
+        static constexpr double kMs[] = {31.5, 49.2, 71.0, 90.0, 105.5, 149.0};
+        if (rows <= kM[0]) return kMs[0];
+        for (int i = 1; i < 6; ++i)
+            if (rows <= kM[i]) return kMs[i - 1] + (kMs[i] - kMs[i - 1]) * (rows - kM[i - 1]) / (kM[i] - kM[i - 1]);
+        return kMs[5];
+    }
+};
+
 struct AdaptiveDepthController {
     static constexpr int kMaxDepth       = 31; // Wave 3C: COPY=32 verbatim SAM depth (0 ms GPU draft cost -> up to 31!)
     static constexpr int kMaxDsparkDepth = 7;  // Wave 5B: Up to D=7 on discrete GPUs (UMA uses multi-round iterative DSpark up to 15!)
@@ -253,6 +296,7 @@ struct AdaptiveDepthController {
     int   cur_k            = 5;
     int   steps_since_spec = 0;
     bool  is_uma_mode      = false;
+    CopyJudge copies;
 
     AdaptiveDepthController() { reset(1, false); }
 
@@ -280,6 +324,7 @@ struct AdaptiveDepthController {
         zero_streak      = 0;
         cooldown_steps   = 0;
         skip_streak      = 0;
+        copies.reset();
         if (is_uma) {
             if (world_size >= 2) {
                 draft_base_ms    = 1.50f;
