@@ -57,7 +57,10 @@ static int& short_prompt_most() {
     return most;
 }
 static bool short_prompt(size_t len) { return len <= static_cast<size_t>(short_prompt_most()); }
-static bool may_reuse(int read_by, size_t len) { return read_by == 2 || read_by == (short_prompt(len) ? 1 : 0); }
+// DS41J_EXACT_TURNS (default 1): a new turn never starts from words as they were written (which round differently, and leave out experts
+// when the trim is on). It starts from the last saved prompt and reads the stored reply again, as a fresh read would. 0: old behaviour.
+static bool exact_turns() { static const bool v = [] { const char* e = std::getenv("DS41J_EXACT_TURNS"); return !e || std::atoi(e) != 0; }(); return v; }
+static bool may_reuse(int read_by, size_t len) { return (read_by == 2 && !exact_turns()) || read_by == (short_prompt(len) ? 1 : 0); }
 static double plan_rate() { return g_plan_tok / g_plan_ms; }
 // Several users: measured time of one shared pass. Every extra row costs about the same (4 rows 41 ms, 8 rows 62, 22 rows 118),
 // while step_tm_ charges later rows a third of that, so weak guesses looked worth sending. DS41J_MULTI_ROW_MS=0: old prices.
