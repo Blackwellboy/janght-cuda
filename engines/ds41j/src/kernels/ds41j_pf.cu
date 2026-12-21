@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 namespace ds41j::pf {
 struct Arg { const char* p[8]; int64_t n[8]; int cnt; int piece; };
 
@@ -36,9 +37,25 @@ static const Cfg& cfg() {
     }();
     return c;
 }
-static cudaStream_t side() { static cudaStream_t s = [] { cudaStream_t t = nullptr; cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking); return t; }(); return s; }
-static cudaEvent_t ev(int i) { static cudaEvent_t e[2] = {}; if (!e[i]) cudaEventCreateWithFlags(&e[i], cudaEventDisableTiming); return e[i]; }
-static bool g_open = false;
+// Streams, events and the open flag belong to one GPU: in single-process PCIe TP 2/4 every rank thread has its own device.
+struct Dev { cudaStream_t side = nullptr, work = nullptr; cudaEvent_t ev[2] = {}, wev[2] = {}; bool open = false, work_open = false, armed = false; };
+static Dev& dev() {
+    constexpr int kMaxDev = 64;
+    static Dev d[kMaxDev];
+    static std::once_flag once[kMaxDev];
+    int i = 0;
+    cudaGetDevice(&i);
+    if (i < 0 || i >= kMaxDev) i = 0;
+    std::call_once(once[i], [i] {
+        cudaStreamCreateWithFlags(&d[i].side, cudaStreamNonBlocking);
+        cudaStreamCreateWithFlags(&d[i].work, cudaStreamNonBlocking);
+        for (auto& e : d[i].ev) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+        for (auto& e : d[i].wev) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+    });
+    return d[i];
+}
+static cudaStream_t side() { return dev().side; }
+static cudaEvent_t ev(int i) { return dev().ev[i]; }
 
 bool on(int slot) { return cfg().slot[slot]; }
 
@@ -62,36 +79,37 @@ void weights(int slot, const MxFp8Linear* const* w, int cnt, cudaStream_t main) 
     cudaEventRecord(ev(0), main);
     cudaStreamWaitEvent(side(), ev(0), 0);
     k_weights_l2<<<c.blocks, 256, 0, side()>>>(a);
-    g_open = true;
+    dev().open = true;
 }
 
 void join(cudaStream_t main) {
-    if (!g_open) return;
-    g_open = false;
+    Dev& d = dev();
+    if (!d.open) return;
+    d.open = false;
     cudaEventRecord(ev(1), side());
     cudaStreamWaitEvent(main, ev(1), 0);
 }
 
-static cudaStream_t work() { static cudaStream_t s = [] { cudaStream_t t = nullptr; cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking); return t; }(); return s; }
-static cudaEvent_t wev(int i) { static cudaEvent_t e[2] = {}; if (!e[i]) cudaEventCreateWithFlags(&e[i], cudaEventDisableTiming); return e[i]; }
-static bool g_work = false, g_armed = false;
+static cudaStream_t work() { return dev().work; }
+static cudaEvent_t wev(int i) { return dev().wev[i]; }
 
 bool beside(int what) {
     static const char* const c = [] { const char* e = std::getenv("DS41J_BESIDE"); return (e && std::strlen(e) >= 3) ? e : "111"; }();
     return c[what] == '1';
 }
-void arm(bool on) { g_armed = on; }
-bool armed() { return g_armed; }
+void arm(bool on) { dev().armed = on; }
+bool armed() { return dev().armed; }
 cudaStream_t fork(cudaStream_t main) {
     cudaEventRecord(wev(0), main);
     cudaStreamWaitEvent(work(), wev(0), 0);
-    g_work = true;
+    dev().work_open = true;
     return work();
 }
-cudaStream_t open_work(cudaStream_t main) { return g_work ? work() : main; }
+cudaStream_t open_work(cudaStream_t main) { return dev().work_open ? work() : main; }
 void join_work(cudaStream_t main) {
-    if (!g_work) return;
-    g_work = false;
+    Dev& d = dev();
+    if (!d.work_open) return;
+    d.work_open = false;
     cudaEventRecord(wev(1), work());
     cudaStreamWaitEvent(main, wev(1), 0);
 }
