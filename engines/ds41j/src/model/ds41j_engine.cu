@@ -36,6 +36,8 @@
 #include <thread>
 
 namespace ds41j {
+// Running tokens per ms of single-user decode (rank 0 only): the speed a lookup copy has to beat.
+static double g_plan_tok = 2.0 * 50.0, g_plan_ms = 37.0 * 50.0, g_plan_last = 0.0;
 // DS41J_SHORT_PF (default 1): read prompts of up to DS41J_SHORT_PF_ROWS (48) tokens with the expert kernels of the writing path.
 // The whole prompt's length decides, and a prompt only reuses saved points read the same way, so the cache cannot change a reply.
 static bool short_prompt(size_t len) {
@@ -46,6 +48,19 @@ static bool short_prompt(size_t len) {
     return len <= most;
 }
 static bool may_reuse(int read_by, size_t len) { return read_by == 2 || read_by == (short_prompt(len) ? 1 : 0); }
+static double plan_rate() { return g_plan_tok / g_plan_ms; }
+static void plan_rate_note(int tokens) {
+    const double t = hostt::now() * 1e-3, d = t - g_plan_last;
+    g_plan_last = t;
+    if (d <= 0.0 || d > 120.0 || tokens <= 0) return;   // a new reply, or a pause
+    g_plan_tok = g_plan_tok * 0.99 + tokens;
+    g_plan_ms  = g_plan_ms * 0.99 + d;
+}
+
+// DS41J_COPY_LEARN: 1 (default) lets copies replace the drafter only as far as copies have been right in this reply
+// (two Sparks, one user), 0 whenever the lookup finds a long enough match, 2 never (for measuring the drafter alone).
+static int copy_learn() { static const int v = [] { const char* e = std::getenv("DS41J_COPY_LEARN"); return e ? std::atoi(e) : 1; }(); return v; }
+
 namespace {
 
 static std::string dirname_of(const std::string& p) {
@@ -4117,6 +4132,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         bool    b0_sam_dv_saved = false;
         int32_t b0_sam_alt_toks[8]{};
         int     b0_sam_alt_len = 0;
+        int     b0_sam_mlen = 0, b0_sam_len = 0;
 
         for (int b = 0; b < uma_b; ++b) {
             const int sid = b_slots[b];
@@ -4147,6 +4163,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     }
                     if (b == 0 && sam_k >= 2) {
                         b0_sam_dv_saved = sam_dv;
+                        b0_sam_mlen = sam_mlen;
+                        b0_sam_len = sam_k;
                         b0_sam_alt_len = std::min(sam_k, 6);
                         for (int j = 0; j < b0_sam_alt_len; ++j) b0_sam_alt_toks[j] = b_draft_toks[0][j];
                     }
@@ -4165,8 +4183,12 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     if (b == 0) ctrl_plan.sam_max_k = sam_cap;
                     const int neural_max_k = std::min(max_k_allowed, (uma_b == 1) ? std::min(draft_cap, 23) : 23);
                     bool use_sam_ch = false;
-                    int ck = sl.adapt.choose_k_uma(max_k_allowed, sam_k >= 2, sam_k, sam_mlen, sam_dv,
-                                                   step_tm_, uma_b, &use_sam_ch);
+                    const bool judged = copy_learn() && uma_b == 1 && weights_.world_size == 2 && force_k_env < 0 && dspark_.available();
+                    const int copy_k = (judged && sam_k >= 2 && copy_learn() != 2) ? sl.adapt.copies.choose(std::min(sam_k, max_k_allowed), sam_mlen, sam_dv, plan_rate()) : 0;
+                    int ck = copy_k;
+                    if (copy_k > 0) use_sam_ch = true;
+                    else ck = sl.adapt.choose_k_uma(max_k_allowed, !judged && sam_k >= 2, sam_k, sam_mlen, sam_dv,
+                                                    step_tm_, uma_b, &use_sam_ch);
                     if (use_sam_ch && ck > 0) {
                         if (uma_b == 1 && iter_blocks_on && conf_plan_on && force_k_env < 0 && dspark_.available() &&
                             is_greedy_clean && sl.adapt.cooldown_steps == 0 &&
@@ -4876,6 +4898,12 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             }
             const bool ytree_hit = (b == 0 && win_fi >= 0);
             if (b == 0) dbg_n_acc0 = n_acc;
+            if (b == 0 && uma_b == 1 && b0_sam_alt_len >= 2) {   // was the copy found for this step right, used or not?
+                int seen = std::min(b0_sam_alt_len, n_acc + 1), same = 0;
+                if (u_sam) { seen = K_b; same = n_acc; }
+                else while (same < seen && b0_sam_alt_toks[same] == (same < n_acc ? active_drafts[same] : bonus_or_fix_tok)) ++same;
+                sl.adapt.copies.note(b0_sam_len, b0_sam_mlen, b0_sam_dv_saved, same, same < seen);
+            }
 
             // HFD-1214 Lite sparse PA update on greedy misses (ZERO RoCE, 100% 0-ULP lossless!)
             if (!disable_spec_ && sl.params.temperature <= 1e-6f && dspark_.hfd_active()) {
@@ -5057,6 +5085,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             }
         }
 
+        if (weights_.rank == 0 && uma_b == 1) plan_rate_note(n_out);
         steps_total_.fetch_add(1);
         if (out_count) *out_count = n_out;
         return DS41_OK;
