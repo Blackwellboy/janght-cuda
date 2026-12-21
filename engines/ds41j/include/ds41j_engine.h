@@ -121,6 +121,7 @@ private:
         dspark::SkeletonSam sam;
         dspark::AdaptiveDepthController adapt;
         ThinkLoopGuard think_loop;
+        bool think_off = false;      // the prompt ends with thinking closed (the chat template's way to switch it off)
 
         void free_vl_gpu() {
             for (auto& sp : vl_spans) {

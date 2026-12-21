@@ -62,6 +62,7 @@ struct BatchRowMeta {
     int32_t fork_p0;                    // start_pos[0] for shared Y-Tree prefix
     int32_t fork_slot[kMaxYTreeForks];  // fork slot id for branch f in [0..num_forks-1]
     int32_t fork_plen[kMaxYTreeForks];  // shared prefix rows [0..fork_plen[f]-1] in kv_win_cur
+    float   trim_cap[kMaxVerifyRows];   // share of a row's expert weight that may be left out (0 = use all its experts)
 };
 
 struct SlotKvState {
