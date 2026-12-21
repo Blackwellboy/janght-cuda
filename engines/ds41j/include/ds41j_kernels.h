@@ -380,8 +380,13 @@ void mhc_post_collapse_roce(
     float*   out_x_i8_sc,
     int32_t* out_x_i8_sum8,
     int M,
-    cudaStream_t s
+    cudaStream_t s,
+    void* ring_send = nullptr,   // not null: the launch also does the Spark-to-Spark exchange
+    void* ring_ctrl = nullptr,
+    uint32_t ring_slot = 0,
+    uint32_t ring_nbytes = 0
 );
+bool mhc_can_exchange(int M);
 
 // Helpers paired with fused comm::allreduce_bf16_mhc_post_collapse (writes d_rsqrt, then launches hc_fn+Sinkhorn!)
 float* mhc_ensure_rsqrt_ptr(int M);
