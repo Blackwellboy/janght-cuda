@@ -9,9 +9,15 @@ namespace ds41j {
 
 // DS41J_SPEC_TEMP: guess ahead at temperature > 0 too (default 1). A guess is kept only when it equals the word the sampler
 // picks for that position, so for a given seed the reply is the same with or without it. 0: one word a step, as before.
+// For up to DS41J_SPEC_TEMP_USERS users at once (default 8): with more, a guessed row costs as much time as it wins.
 inline bool spec_temp(int users) {
-    static const bool on = [] { const char* e = std::getenv("DS41J_SPEC_TEMP"); return !(e && std::atoi(e) == 0); }();
-    return on && users <= 1;
+    static const int most = [] {
+        const char* e = std::getenv("DS41J_SPEC_TEMP");
+        if (e && std::atoi(e) == 0) return 0;
+        const char* u = std::getenv("DS41J_SPEC_TEMP_USERS");
+        return (u && std::atoi(u) > 0) ? std::atoi(u) : 8;
+    }();
+    return users <= most;
 }
 
 #ifdef __CUDACC__

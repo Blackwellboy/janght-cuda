@@ -57,6 +57,11 @@ static bool short_prompt(size_t len) {
 }
 static bool may_reuse(int read_by, size_t len) { return read_by == 2 || read_by == (short_prompt(len) ? 1 : 0); }
 static double plan_rate() { return g_plan_tok / g_plan_ms; }
+// Several users: measured time of one shared pass. Every extra row costs about the same (4 rows 41 ms, 8 rows 62, 22 rows 118),
+// while step_tm_ charges later rows a third of that, so weak guesses looked worth sending. DS41J_MULTI_ROW_MS=0: old prices.
+static double multi_row_ms() { static const double v = [] { const char* e = std::getenv("DS41J_MULTI_ROW_MS"); return (e && *e) ? std::atof(e) : 4.2; }(); return v; }
+static double g_multi_gain = 1.1;   // recent planned speed with guesses / speed without (rank 0)
+static int    g_multi_pause = 0;    // passes left without drafting
 static void plan_rate_note(int tokens) {
     const double t = hostt::now() * 1e-3, d = t - g_plan_last;
     g_plan_last = t;
@@ -4158,9 +4163,11 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             int v = std::atoi(e);
             return (v >= 16 && v <= 32) ? v : 24;
         }();
+        static const bool row_cap_set = std::getenv("DS41J_UMA_BATCH_CAP") != nullptr;
         const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
         const int uma_b = std::min(B, kUmaBatchRowCap);
-        const int uma_row_cap = std::min({aws_.split_kv_cap, uma_max_out, (uma_b == 1) ? 32 : kUmaBatchRowCap});
+        const int batch_rows  = (!row_cap_set && uma_b <= 8 && multi_row_ms() > 0) ? 32 : kUmaBatchRowCap;   // up to 8 users: the planner decides how many pay
+        const int uma_row_cap = std::min({aws_.split_kv_cap, uma_max_out, (uma_b == 1) ? 32 : batch_rows});
         const int per_slot_budget = std::max(0, (uma_row_cap / uma_b) - 1);
         int rem_extra_rows = std::max(0, uma_row_cap - uma_b * (1 + per_slot_budget));
 
@@ -4195,9 +4202,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             const auto& sl = slots_[b_slots[b]];
             if (sl.params.temperature > 1e-6f) any_temp_or_filter = true;
         }
-        const bool batch_conf_plan_ok = (uma_b > 1) && !any_temp_or_filter && conf_plan_on &&
+        const bool batch_conf_plan_ok = (uma_b > 1) && (!any_temp_or_filter || spec_temp(uma_b)) && conf_plan_on &&
                                         (force_k_env < 0) && dspark_.available() && (uma_b <= 8);
-        const int batch_draft_cap = batch_conf_plan_ok ? std::min(kDsparkBlock, kUmaBatchRowCap / uma_b) : per_slot_budget;
+        const int batch_draft_cap = batch_conf_plan_ok ? std::min(kDsparkBlock, batch_rows / uma_b) : per_slot_budget;
 
         struct CtrlUmaPlan {
             int32_t desired_k[kMaxBatchSlots]{};
@@ -4288,6 +4295,8 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                                 ck = iter_blocks_on ? neural_max_k : std::min(neural_max_k, std::max(ck, std::min(neural_max_k, kDsparkBlock)));
                                 ctrl_plan.desired_k[b] = ck;
                             }
+                        } else if (uma_b > 1 && multi_row_ms() > 0 && g_multi_pause > 0) {
+                            ctrl_plan.desired_k[b] = 0;   // guesses are not paying for their drafting right now
                         } else if (batch_conf_plan_ok && sl.adapt.cooldown_steps == 0) {
                             const int b_dcap = std::min({batch_draft_cap, std::max(0, rem_ctx), std::max(0, rem_gen)});
                             ctrl_plan.desired_k[b] = std::max(std::min(ck, neural_max_k), b_dcap);
@@ -4313,6 +4322,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 }
             }
         }
+        if (uma_b > 1 && g_multi_pause > 0 && --g_multi_pause == 0) g_multi_gain = 1.0;
         if (comm_.is_distributed()) {
             comm_.bcast_step(&ctrl_plan, sizeof(ctrl_plan));
         }
@@ -4490,7 +4500,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     }
                 }
                 const double t_draft_paid = std::max(1.2, draft_ms_total);
-                double best_rate = E_cur / (t_draft_paid + step_tm_.verify_ms(M_cur, uma_b));
+                const double row_ms = multi_row_ms();
+                const auto pass_ms = [&](int M) { return row_ms > 0 ? 24.0 + row_ms * M : step_tm_.verify_ms(M, uma_b); };
+                double best_rate = E_cur / (t_draft_paid + pass_ms(M_cur));
                 for (int b = 0; b < uma_b; ++b) best_km[b] = cur_km[b];
                 while (M_cur < uma_row_cap) {
                     int best_b = -1;
@@ -4505,15 +4517,19 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     cur_km[best_b]++;
                     M_cur++;
                     E_cur += best_gain;
-                    const double rate = E_cur / (t_draft_paid + step_tm_.verify_ms(M_cur, uma_b));
+                    const double rate = E_cur / (t_draft_paid + pass_ms(M_cur));
                     if (rate > best_rate) {
                         best_rate = rate;
                         for (int b = 0; b < uma_b; ++b) best_km[b] = cur_km[b];
                     }
                 }
+                if (row_ms > 0) {
+                    g_multi_gain = 0.9 * g_multi_gain + 0.1 * best_rate * pass_ms(uma_b) / uma_b;
+                    if (g_multi_gain < 1.0) g_multi_pause = 12;
+                }
             }
             if (comm_.is_distributed()) {
-                comm_.bcast_ctrl(best_km, static_cast<size_t>(uma_b) * sizeof(int32_t));
+                comm_.bcast_step(best_km, static_cast<size_t>(uma_b) * sizeof(int32_t));
             }
             for (int b = 0; b < uma_b; ++b) {
                 if (!b_used_sam[b] && b_neural_k[b] > 0) {
