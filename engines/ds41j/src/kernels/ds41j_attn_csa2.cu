@@ -851,25 +851,34 @@ __global__ void __launch_bounds__(THREADS, BLOCKS) k_mhc_post_combine_collapse_s
     }
 }
 
-struct MhcSplit { float* sums = nullptr; unsigned* arrived = nullptr; unsigned* filled = nullptr; };
+struct MhcSplit { float* sums = nullptr; unsigned* arrived = nullptr; unsigned* filled = nullptr; int rows = 0; };
+// One scratch set per CUDA device: in single-process PCIe TP 2/4 each rank thread runs on its own GPU, and the
+// partial sums and arrival counters must live on (and only be shared within) that GPU.
 static const MhcSplit* mhc_split(int M) {
-    static const MhcSplit v = [] {
-        MhcSplit t;
+    static const bool off = [] {
         const char* e = std::getenv("DS41J_MHC_SPLIT");
-        if (e != nullptr && std::atoi(e) == 0) return t;
+        return e != nullptr && std::atoi(e) == 0;
+    }();
+    if (off) return nullptr;
+    constexpr int kMaxDev = 64;
+    static MhcSplit per_dev[kMaxDev];
+    static std::once_flag once[kMaxDev];
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= kMaxDev) return nullptr;
+    std::call_once(once[dev], [dev] {
+        MhcSplit& t = per_dev[dev];
         CUDA_CHECK(cudaMalloc(&t.sums, 24 * 64 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&t.arrived, 24 * sizeof(unsigned)));
         CUDA_CHECK(cudaMemset(t.arrived, 0, 24 * sizeof(unsigned)));
         CUDA_CHECK(cudaMalloc(&t.filled, 128));
         CUDA_CHECK(cudaMemset(t.filled, 0, 128));
-        return t;
-    }();
-    // 2 x 640 or 4 x 320 threads fit on one SM. DS41J_MHC_SPLIT_ROWS=12: never the second.
-    static const int rows = [] {
+        // 2 x 640 or 4 x 320 threads fit on one SM. DS41J_MHC_SPLIT_ROWS=12: never the second.
         const char* e = std::getenv("DS41J_MHC_SPLIT_ROWS");
-        return std::min(std::max(1, std::min(24, e ? std::atoi(e) : 24)), current_device_sm_count() / 2);
-    }();
-    return (v.sums != nullptr && M <= rows) ? &v : nullptr;
+        t.rows = std::min(std::max(1, std::min(24, e ? std::atoi(e) : 24)), current_device_sm_count() / 2);
+    });
+    const MhcSplit& v = per_dev[dev];
+    return (v.sums != nullptr && M <= v.rows) ? &v : nullptr;
 }
 
 __device__ __forceinline__ float ld_cg_f32(const float* p) {
