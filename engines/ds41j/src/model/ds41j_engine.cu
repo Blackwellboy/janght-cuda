@@ -2836,6 +2836,64 @@ void Engine::sample_rows_batch(
         return;
     }
 
+    // Two Sparks: top_k up to 64, or top_p / min_p that keep no more than that, from one exchange of each rank's likeliest words.
+    // Same rules, same draw and same word as the passes below, which take over when a row does not fit. DS41J_FILTER_FAST=0: always those.
+    static const bool filter_fast = [] { const char* e = std::getenv("DS41J_FILTER_FAST"); return !e || std::atoi(e) != 0; }();
+    if (filter_fast && comm_.world_size() == 2 && !comm_.is_pcie_p2p() &&
+        static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow) <= comm_.slot_capacity()) {
+        const size_t bytes = static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow);
+        kernels::sample_filter_rows(d_logits_, n_rows, v_local_, vocab_offset_, d_seeds_, d_steps_, d_temps_, d_topks_,
+                                    reinterpret_cast<kernels::FilterRow*>(comm_.d_send_bf16(0)), stream_);
+        CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
+        CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
+        if (!comm_.rdma_exchange_pinned(0, bytes)) die("sample_rows_batch filter exchange failed");
+        const auto* mine = reinterpret_cast<const kernels::FilterRow*>(comm_.send_buf(0));
+        const auto* peer = reinterpret_cast<const kernels::FilterRow*>(comm_.recv_buf(0));
+        const auto* r0 = weights_.rank == 0 ? mine : peer;   // rank order, so both ranks add up in the same order
+        const auto* r1 = weights_.rank == 0 ? peer : mine;
+        bool all_ok = true;
+        for (int i = 0; i < n_rows && all_ok; ++i) {
+            const auto &a = r0[i], &b = r1[i];
+            if (a.n < 1 || b.n < 1) { all_ok = false; break; }
+            const kernels::ShardSampleCand* top[kernels::kFilterList];
+            int n = 0;
+            for (int x = 0, y = 0; n < kernels::kFilterList && (x < a.n || y < b.n);) {
+                const bool from_a = y >= b.n || (x < a.n && (a.c[x].max_logit > b.c[y].max_logit ||
+                    (a.c[x].max_logit == b.c[y].max_logit && a.c[x].token_id < b.c[y].token_id)));
+                top[n++] = from_a ? &a.c[x++] : &b.c[y++];
+            }
+            if (temps[i] <= 1e-6f) { h_out_tokens[i] = top[0]->token_id; continue; }
+            const double t = temps[i], gm = top[0]->max_logit;
+            const bool has_k = top_ks[i] > 0 && top_ks[i] < kVocabSize;
+            const bool whole = n < kernels::kFilterList;     // nothing that could matter is missing from the list
+            if (has_k && top_ks[i] > n && !whole) { all_ok = false; break; }
+            int keep = has_k ? std::min<int>(top_ks[i], n) : n;
+            bool closed = has_k || whole;                    // is the kept set known to end inside the list?
+            if (top_ps[i] > 0.0f && top_ps[i] < 1.0f) {
+                auto p_of = [&](int j) { return std::exp((static_cast<double>(top[j]->max_logit) - gm) / t); };
+                double z = 0.0, cum = 0.0;
+                if (has_k) for (int j = 0; j < keep; ++j) z += p_of(j);
+                else z = a.sum * std::exp((static_cast<double>(a.max_logit) - gm) / t) + b.sum * std::exp((static_cast<double>(b.max_logit) - gm) / t);
+                for (int j = 0; j < keep; ++j) {
+                    cum += p_of(j);
+                    if (cum >= static_cast<double>(top_ps[i]) * z) { keep = j + 1; closed = true; break; }
+                }
+            }
+            if (min_ps && min_ps[i] > 0.0f) {
+                const float cut = static_cast<float>(gm + t * std::log(std::min<double>(min_ps[i], 1.0)));
+                int j = 1;
+                while (j < keep && top[j]->max_logit >= cut) ++j;
+                if (j < keep) { keep = j; closed = true; }
+            }
+            if (!closed) { all_ok = false; break; }
+            const kernels::ShardSampleCand* best = top[0];
+            for (int j = 1; j < keep; ++j)
+                if (top[j]->score > best->score || (top[j]->score == best->score && top[j]->token_id < best->token_id)) best = top[j];
+            h_out_tokens[i] = best->token_id;
+        }
+        if (all_ok) return;
+    }
+
     // Exact Distributed GPU top_k / top_p / min_p (4-pass 256-bin IEEE float radix, 100% TP=1/2/4 invariant!)
     ensure_filter_sample_scratch();
     auto float_to_ord_host = [](float x) -> uint32_t {

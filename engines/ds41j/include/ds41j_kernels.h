@@ -490,6 +490,21 @@ struct ShardSampleCand {
     float   max_logit;
 };
 
+// The likeliest words of one row on this rank, in order (logit down, then id up), each with its sampling score. Enough for top_k up
+// to kFilterList, and for top_p / min_p whenever the words they keep fit in the list, so both ranks can sample after one exchange.
+constexpr int kFilterList = 64;
+struct FilterRow {
+    double  sum;                            // sum of exp((logit - max_logit) / T) over this rank's words; 0 when top_k makes it unneeded
+    float   max_logit;
+    int32_t n;                              // words listed; fewer than kFilterList: all others are 32 T or more below the best; -1: no list
+    ShardSampleCand c[kFilterList];         // max_logit holds the word's own logit here
+};
+void sample_filter_rows(
+    const float* d_logits, int M, int V_local, int vocab_offset,
+    const uint64_t* d_seeds, const uint64_t* d_steps, const float* d_temps, const int32_t* d_top_ks,
+    FilterRow* d_out, cudaStream_t s
+);
+
 struct PenaltyEntry {
     int32_t row;                            // row index in [0..M-1]
     int32_t local_id;                       // local vocab index in [0..V_local-1]
