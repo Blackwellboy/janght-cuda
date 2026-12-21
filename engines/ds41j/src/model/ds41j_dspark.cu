@@ -5,6 +5,7 @@
 
 #define DS41J_WITH_CUDA 1
 #include "ds41j_dspark.h"
+#include "ds41j_draw.h"
 #include "ds41j_pf.h"
 
 #include <cuda_bf16.h>
@@ -2425,6 +2426,22 @@ __global__ void k_build_mh_i4(const int8_t* __restrict__ q, const float* __restr
     if (lane == 0) e2[v] = sqrtf(t) * sc[v];
 }
 
+// Adds the sampler's own draw to the drafter's scores, so that its best word is the one most likely to be sampled for that
+// position. ids: shortlist entries (n a row), or null when the row holds the whole local vocabulary.
+__global__ void __launch_bounds__(256, 4) k_dspark_add_draw(
+    float* __restrict__ scores, const int32_t* __restrict__ ids, const DsparkMeta* __restrict__ meta, int n, int vocab_offset
+) {
+    const int r = blockIdx.y;
+    const double t = static_cast<double>(meta->draw_temp[r]);
+    if (t <= 0.0) return;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        const int id = ids ? ids[static_cast<size_t>(r) * n + i] : i;
+        if (id < 0) continue;
+        scores[static_cast<size_t>(r) * n + i] += static_cast<float>(
+            t * philox_gumbel_f64(meta->draw_seed[r], meta->draw_step[r], static_cast<uint32_t>(vocab_offset + id)));
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) k_dspark_markov_i8_p1_uma(
     const float* __restrict__ base_logits, const int8_t* __restrict__ mh_i8,
     const float* __restrict__ mh_sc, const __nv_bfloat16* __restrict__ me_full,
@@ -4710,6 +4727,7 @@ int DsparkDrafter::draft_block_uma_v2(
             h_meta_pin_->seg_base[r]  = 0;
             h_meta_pin_->seg_len[r]   = (r < head_off) ? (r + 1) : blk;
         }
+        for (int r = 0; r < head_cnt; ++r) fill_draw(r, 0, static_cast<uint64_t>(start_pos + 1 + head_off + r));
         if (fuse_mk) {
             h_uma_mk_pin_->cur_tok[0]     = mk_init_tok;
             h_uma_mk_pin_->stopped[0]     = 0;
@@ -4948,6 +4966,10 @@ int DsparkDrafter::draft_block_uma_v2(
                                        d_x_norm_, head_cnt, stream, d_x_pre_);
             const int svd_rk = run_proposal_lm_head(mws, d_x_norm_, d_logits_, head_cnt, stream);
             const bool use_shortlist_r = (svd_rk > 0);
+            if (draw_temp_[0] > 0.0f) {
+                if (use_shortlist_r) k_dspark_add_draw<<<dim3((svd_rk + 255) / 256, head_cnt), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk, vocab_offset_);
+                else                 k_dspark_add_draw<<<dim3(256, head_cnt), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
+            }
             if (!use_shortlist_r && d_base_top2_uma_ != nullptr) {
                 k_dspark_logit_top2_rows_uma<<<head_cnt, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, head_cnt, v_local_);
             }
@@ -4991,7 +5013,7 @@ int DsparkDrafter::draft_block_uma_v2(
         const uint32_t mk_tag = fuse_mk ? (static_cast<uint32_t>(mk_steps) * 4u + (stop_min_j == 0 ? 1u : 0u) + (stop_conf_min > 0.03f ? 2u : 0u)) : 0u;
         const uint32_t gkey = 0x40000000u | ((mk_tag & 0x1Fu) << 25) | (static_cast<uint32_t>(do_l0_dedup ? 1 : 0) << 24) |
                               (static_cast<uint32_t>(head_off) << 16) |
-                              (static_cast<uint32_t>(head_cnt) << 8) | static_cast<uint32_t>(blk);
+                              (static_cast<uint32_t>(head_cnt) << 8) | (draw_temp_[0] > 0.0f ? 0x80u : 0u) | static_cast<uint32_t>(blk);
         if (use_graph) {
             auto& gp = draft_graphs_[gkey];
             if (gp.captured) {
@@ -5462,6 +5484,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
     if (B == 1 || B > 8 || B * blk > max_k_ || B * K_max > 32) {
         for (int b = 0; b < B; ++b) {
             if (K_req[b] <= 0) continue;
+            draw_temp_[0] = draw_temp_[b]; draw_seed_[0] = draw_seed_[b];   // b = 0 comes first, so no request loses its own
             h_out_emitted[b] = draft_block_uma_v2(
                 slots[b], anchors[b], start_pos[b], K_req[b],
                 mws, moe_ws, comm, h_out_tokens[b], h_out_conf[b], stream,
@@ -5511,6 +5534,11 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         }
     }
     h_ids_pin_[B] = dsp.noise_token_id;
+    bool any_draw = false;
+    for (int b = 0; b < B; ++b) {
+        any_draw = any_draw || draw_temp_[b] > 0.0f;
+        for (int j = 0; j < K_max; ++j) fill_draw(b * K_max + j, b, static_cast<uint64_t>(start_pos[b] + 1 + j));
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_ids_,        h_ids_pin_, static_cast<size_t>(M_ded) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_pos_,        h_pos_pin_, static_cast<size_t>(M_d)   * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_meta_,       h_meta_pin_, sizeof(DsparkMeta),                           cudaMemcpyHostToDevice, stream));
@@ -5693,6 +5721,10 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         }
         const int  svd_rk_b = run_proposal_lm_head(mws, head_in, d_logits_, B * K_max, stream);
         const bool use_shortlist_b = (svd_rk_b > 0);
+        if (any_draw) {
+            if (use_shortlist_b) k_dspark_add_draw<<<dim3((svd_rk_b + 255) / 256, B * K_max), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk_b, vocab_offset_);
+            else                 k_dspark_add_draw<<<dim3(256, B * K_max), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
+        }
         if (!use_shortlist_b && d_base_top2_uma_ != nullptr) {
             k_dspark_logit_top2_rows_uma<<<B * K_max, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, B * K_max, v_local_);
         }
@@ -5741,7 +5773,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
     };
 
     const bool use_graph = !disable_graphs_ && (!dist || comm.is_pcie_p2p() || comm.ring_active());
-    const uint32_t gkey = 0x50000000u | (static_cast<uint32_t>(in_graph_mk ? 1 : 0) << 24) |
+    const uint32_t gkey = 0x50000000u | (any_draw ? 0x02000000u : 0u) | (static_cast<uint32_t>(in_graph_mk ? 1 : 0) << 24) |
                           (static_cast<uint32_t>(B) << 16) |
                           (static_cast<uint32_t>(K_max) << 8) | static_cast<uint32_t>(blk);
     if (use_graph) {
