@@ -889,7 +889,10 @@ void Engine::forward_chunk(
         (std::getenv("DS41J_DISABLE_CE_OVERLAP") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_CE_OVERLAP")) != 0);
     const int W = weights_.world_size;
     const int rank = weights_.rank;
-    const bool use_row_shard = (!disable_row_shard && comm_.is_pcie_p2p() && W > 1 && M >= 256 && (M % W) == 0);
+    // Two Sparks take this path only with the overlapped halves below, which hide the exchanges behind the next half's work.
+    const bool spark_shard = comm_.ring_bulk_ok() && !disable_ce_overlap && d_embed_full_slab_ != nullptr && engram_mode_ != 2 &&
+                             stream_comm_ != nullptr && stream_aux_ != nullptr && M >= 512 && (M % 8) == 0;
+    const bool use_row_shard = (!disable_row_shard && (comm_.is_pcie_p2p() || spark_shard) && W > 1 && M >= 256 && (M % W) == 0);
     // Wave 5A-4 Phase 2: 2-Half Copy-Engine `stream_comm_` Overlap across Encoder Layers 0..19!
     // Overlaps PCIe DMA collectives (Attn AG, Attn RS, FFN AG, FFN RS) behind Attention, Shared, Combine & QKV!
     const bool use_ce_overlap = (use_row_shard && !disable_ce_overlap && stream_comm_ != nullptr &&
@@ -924,7 +927,15 @@ void Engine::forward_chunk(
     CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tokens, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
     kernels::affine_embed_lookup(embed_active_, d_tokens_, d_emb_, M, embed_vocab_off_, stream_);
     __nv_bfloat16* d_emb_active = d_emb_;
-    if (use_ce_overlap) {
+    if (use_ce_overlap && spark_shard) {
+        // Both Sparks hold the whole embedding: each just takes its own rows.
+        for (int h = 0; h < 2; ++h) {
+            CUDA_CHECK(cudaMemcpyAsync(d_branch_ + static_cast<size_t>(h * M_h_loc) * kHiddenSize,
+                                       d_emb_ + static_cast<size_t>(h * M_h + rank * M_h_loc) * kHiddenSize,
+                                       static_cast<size_t>(M_h_loc) * kHiddenSize * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+        }
+        d_emb_active = d_branch_;
+    } else if (use_ce_overlap) {
         comm_.reduce_scatter_bf16(d_emb_, d_branch_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_);
         comm_.reduce_scatter_bf16(d_emb_ + static_cast<size_t>(M_h) * kHiddenSize,
                                   d_branch_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
