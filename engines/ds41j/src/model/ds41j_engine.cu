@@ -3868,8 +3868,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         }
 
         const bool want_taps = is_final_chunk && !disable_spec_ && dspark_.available();
-        if (is_final_chunk && chunk == 1 && !has_vl_here) {
-            // Instant CUDA-Graph 1-token prefix-cache hit fast-path!
+        if (is_final_chunk && chunk == 1 && !has_vl_here && sl.read_by(start_pos) == 2) {
+            // Instant CUDA-Graph 1-token prefix-cache hit fast-path! Only after written words: one last word of a plain prompt
+            // is read like the rest of it, so the reply is the same as after a fresh read.
             BatchSegment sg{};
             sg.slot_idx = pf_slot;
             sg.start_pos = start_pos;
