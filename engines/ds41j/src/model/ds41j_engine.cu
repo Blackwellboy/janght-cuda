@@ -436,7 +436,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
 
     // 4. Sync KV pool / slot config from Rank 0 & auto-size prefill chunk based on minimum free VRAM across ranks:
     //      - DGX Spark UMA (121 GiB): default 1M KV (~902 MiB) when <20 GiB free (unless user overrides),
-    //        and chunk=4096 on 2x Spark (>= 8 GiB free) / chunk=2048 on 1x Spark.
+    //        and chunk=8192 on 2x Spark (>= 10 GiB free; 4096 from 8 GiB) / chunk=2048 on 1x Spark.
     //      - RTX PRO 6000 (96 GiB/GPU): >=30 GiB -> 8192, >=20 GiB -> 4096, <20 GiB -> 2048.
     {
         size_t vfree = 0, vtot = 0;
@@ -474,7 +474,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         }
         if (!chunk_explicit) {
             int32_t tier = weights_.is_uma
-                ? ((vfree >= (8ULL << 30) && weights_.world_size >= 2) ? 4096 : 2048)
+                ? ((weights_.world_size >= 2 && vfree >= (8ULL << 30)) ? (vfree >= (10ULL << 30) ? 8192 : 4096) : 2048)
                 : ((vfree >= (30ULL << 30)) ? 8192 : ((vfree >= (20ULL << 30)) ? 4096 : 2048));
             if (comm_.is_distributed()) {
                 int32_t all_tiers[comm::kMaxWorld]{};
@@ -488,6 +488,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                 }
             }
             max_prefill_chunk_ = tier;
+            std::printf("[ds41j] Rank %d: prefill chunk %d (%.1f GiB free here)\n", weights_.rank, tier, vfree / 1073741824.0);
         }
     }
 
