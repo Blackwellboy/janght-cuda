@@ -482,6 +482,12 @@ cmd_start() {
         local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
         [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=${engram_dir}"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
+        # Every other DS41J_* / DS41_* setting of this shell goes to the worker too, so both ranks run the same options.
+        local kv
+        while IFS= read -r kv; do
+            [[ "${w_env}" == *" ${kv%%=*}="* || "${w_env}" == "${kv%%=*}="* ]] && continue
+            w_env="${w_env} $(printf '%q' "${kv}")"
+        done < <(env | grep -E '^DS41J?_[A-Z0-9_]+=' | grep -vE '^DS41J?_(SERVED_MODEL_NAME|MIN_FREE_MIB)=' || true)
         local verbs_flag=""
         [[ -n "${peer_verbs}" ]] && verbs_flag="--verbs ${peer_verbs}"
         ssh -o BatchMode=yes "${peer}" "nohup env ${w_env} ${worker_bin} --pack ${peer_pack} --rank 1 --world-size 2 --peers ${peers_arg} --kv-tokens ${kv_tokens} --max-slots ${max_slots} ${verbs_flag} >/tmp/ds41j_worker_r1.log 2>&1 < /dev/null & echo \$! > '${REMOTE_PID_FILE}'"
