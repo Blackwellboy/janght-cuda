@@ -1589,6 +1589,15 @@ static inline bool dspark_iter_blocks_enabled() noexcept {
     return en;
 }
 
+// DS41J_CHAIN_MIN_REACH: stop guessing words once the chance that all of them are right falls below this (the plan can't use more).
+static inline float dspark_chain_min_reach() noexcept {
+    static const float v = []() {
+        const char* e = std::getenv("DS41J_CHAIN_MIN_REACH");
+        return (e && *e) ? static_cast<float>(std::atof(e)) : 0.2f;
+    }();
+    return v;
+}
+
 static inline float dspark_iter_reach5() noexcept {
     static const float v = []() {
         const char* e = std::getenv("DS41J_ITER_REACH5");
@@ -2807,7 +2816,12 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_b1(
         }
     }
     st->out_emitted[st_slot] = j + 1;
-    if (win.id == kEosTokenId || (has_cf && j >= stop_min_j && win.conf < stop_conf_min)) {
+    bool far = false;
+    if (has_cf && st_slot == 0 && st->min_reach > 0.0f) {
+        st->reach *= win.conf;
+        far = st->reach < st->min_reach;
+    }
+    if (far || win.id == kEosTokenId || (has_cf && j >= stop_min_j && win.conf < stop_conf_min)) {
         st->stopped[st_slot] = 1;
     }
 }
@@ -4696,6 +4710,8 @@ int DsparkDrafter::draft_block_uma_v2(
             h_uma_mk_pin_->cur_tok[0]     = mk_init_tok;
             h_uma_mk_pin_->stopped[0]     = 0;
             h_uma_mk_pin_->out_emitted[0] = 0;
+            h_uma_mk_pin_->reach          = 1.0f;
+            h_uma_mk_pin_->min_reach      = (head_off == 0) ? dspark_chain_min_reach() : 0.0f;
             for (int j = 0; j < 8; ++j) {
                 h_uma_mk_pin_->alt_id[j]  = -1;
                 h_uma_mk_pin_->alt_gap[j] = 1e9f;
@@ -5208,6 +5224,7 @@ int DsparkDrafter::draft_block_uma_v2(
         }
 
         if (n_sel > 0 && any_cont_gpu && in_graph_mk) {
+            h_uma_mk_pin_->min_reach = 0.0f;
             for (int f = 0; f < n_sel; ++f) {
                 h_uma_mk_pin_->cur_tok[f]     = fork_out->forks[f].fork_toks[0];
                 h_uma_mk_pin_->stopped[f]     = (want_len_f[f] > 1) ? 0 : 1;
