@@ -219,7 +219,12 @@ public:
     bool tcp_recv_all(void* buf, size_t nbytes);
     bool tcp_barrier();
     bool bcast_ctrl(void* buf, size_t nbytes);
-    void expect_close();   // normal shutdown started: peer closing control TCP is no longer a fault
+    // Decode-step control over RDMA (DS41J_CTRL_RDMA=0: TCP). Rank 0 announces a step with send_step, rank 1 takes the next operation,
+    // from either link and in the order it was sent, with recv_op. bcast_step is bcast_ctrl for messages inside a step.
+    bool send_step(uint32_t op);
+    void expect_close();   // a normal shutdown has begun: the other engine closing is no longer a fault
+    bool recv_op(uint32_t* op);
+    bool bcast_step(void* buf, size_t nbytes);
     // TP=2 peer exchange (legacy Spark helper; prefer allgather_small for TP=1/2/4!)
     bool exchange_small(const void* send_buf, void* recv_buf, size_t nbytes);
     // Generalized small host AllGather across all `world_size` ranks -> `recv_all_buf[r * nbytes]`
@@ -314,6 +319,11 @@ private:
     int num_rails_ = 0;
     int next_slot_ = 0;
     int small_slot_ = 0;
+    bool mbox_on() const;
+    bool mbox_send(const void* buf, size_t nbytes);
+    bool mbox_take(void* buf, size_t nbytes);   // false: nothing there yet
+    uint64_t mbox_seq_  = 1;                    // next message to send (rank 0) or to take (rank 1)
+    uint64_t ctrl_tcp_  = 0;                    // control messages sent or received over TCP so far
     size_t buf_bytes_ = 0;
     void* h_send_[kRoceSlots]{};
     void* h_recv_[kRoceSlots]{};

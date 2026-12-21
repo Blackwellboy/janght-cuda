@@ -4175,7 +4175,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             }
         }
         if (comm_.is_distributed()) {
-            comm_.bcast_ctrl(&ctrl_plan, sizeof(ctrl_plan));
+            comm_.bcast_step(&ctrl_plan, sizeof(ctrl_plan));
         }
         hostt::lap(hostt::kPlan);
         const int32_t* h_desired_k = ctrl_plan.desired_k;
@@ -4517,7 +4517,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 plan_f[0] = best_km;
                 for (int f = 0; f < kMaxF; ++f) plan_f[1 + f] = best_fl[f];
             }
-            if (comm_.is_distributed()) comm_.bcast_ctrl(plan_f, sizeof(plan_f));
+            if (comm_.is_distributed()) comm_.bcast_step(plan_f, sizeof(plan_f));
             b_k[0] = plan_f[0];
             b_neural_k[0] = std::min(b_neural_k[0], plan_f[0]);
             for (int f = 0; f < ytree_fork.num_forks && f < kMaxF; ++f) {
@@ -5054,7 +5054,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         agg.steps_since_spec = all_zero_k ? min_steps_since : 0;
         uniform_batch_k = agg.choose_k(per_slot_budget - 1, false, 0, B);
         if (comm_.is_distributed()) {
-            comm_.bcast_ctrl(&uniform_batch_k, sizeof(uniform_batch_k));
+            comm_.bcast_step(&uniform_batch_k, sizeof(uniform_batch_k));
         }
         for (int b = 0; b < B; ++b) {
             auto& ad = slots_[active_slots[b]].adapt;
@@ -5117,7 +5117,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     }
                 }
                 if (comm_.is_distributed()) {
-                    comm_.bcast_ctrl(&up, sizeof(up));
+                    comm_.bcast_step(&up, sizeof(up));
                 }
                 if (up.mode == 1 && up.sam_len > 0) {
                     K_b = up.sam_len;
@@ -5133,14 +5133,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 if (sam_k >= 4) {
                     desired_k = std::min(max_k_allowed, sam_k);
                     if (comm_.is_distributed() && uniform_batch_k < 0) {
-                        comm_.bcast_ctrl(&desired_k, sizeof(desired_k));
+                        comm_.bcast_step(&desired_k, sizeof(desired_k));
                     }
                 } else if (uniform_batch_k >= 0) {
                     desired_k = std::min(max_k_allowed, uniform_batch_k);
                 } else {
                     desired_k = sl.adapt.choose_k(max_k_allowed, false, 0, B);
                     if (comm_.is_distributed()) {
-                        comm_.bcast_ctrl(&desired_k, sizeof(desired_k));
+                        comm_.bcast_step(&desired_k, sizeof(desired_k));
                     }
                 }
                 if (sam_k >= 4 && desired_k > 0) {
@@ -5449,8 +5449,12 @@ ds41_status_t Engine::step(ds41_step_token_t* out_tokens, size_t max_out, size_t
         return run_worker_once();
     }
     if (comm_.is_distributed() && weights_.rank == 0) {
-        uint32_t op = static_cast<uint32_t>(CtrlOp::Step);
-        comm_.bcast_ctrl(&op, sizeof(op));
+        const uint32_t op = static_cast<uint32_t>(CtrlOp::Step);
+        // A step with no work never waits for rank 1, so it stays on TCP, which cannot overrun.
+        bool work = false;
+        for (const auto& sl : slots_) work = work || sl.state == SlotState::Prefill || sl.state == SlotState::Decode;
+        uint32_t tcp_op = op;
+        if (work) comm_.send_step(op); else comm_.bcast_ctrl(&tcp_op, sizeof(tcp_op));
     }
     return step_impl(out_tokens, max_out, out_count);
 }
@@ -5592,7 +5596,7 @@ ds41_status_t Engine::health_generate(uint32_t timeout_ms) {
 ds41_status_t Engine::run_worker_once() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return DS41_ERR_INVALID_ARG;
     uint32_t op_u = 0;
-    if (!comm_.bcast_ctrl(&op_u, sizeof(op_u))) {
+    if (!comm_.recv_op(&op_u)) {
         std::fprintf(stderr, "[ds41j_worker] Control link closed; exiting.\n");
         return DS41_ERR_NOT_FOUND;
     }
