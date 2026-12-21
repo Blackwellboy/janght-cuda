@@ -15,6 +15,7 @@
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
+#include "ds41j_pf.h"
 #include "ds41j_hostt.h"
 #include "ds41j_engine.h"
 
@@ -2086,6 +2087,7 @@ void Engine::forward_batch_meta(
         auto run_and_join = [&]() {
             emit_body();
             join_mhc_aux();
+            pf::join(stream_);
         };
         if (!use_roce_graphs) {
             run_and_join();
@@ -2111,6 +2113,7 @@ void Engine::forward_batch_meta(
         auto run_and_join = [&]() {
             emit_body();
             join_mhc_aux();
+            pf::join(stream_);
         };
         if (!use_graphs) {
             run_and_join();
@@ -2241,6 +2244,7 @@ void Engine::forward_batch_meta(
         const int ksrc  = kv_src_idx_for_layer(l);
         const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
 
+        if (use_spark_i4) { const MxFp8Linear* w[] = {&lw.wo_a, &lw.wo_b}; pf::weights(1, w, 2, stream_); }
         pm0();
         if (weights_.is_uma) {
             attn::kv_commit_swa_fork_meta(kv_pool_, l, d_kv_win_, d_row_meta_, stream_);
@@ -2332,6 +2336,7 @@ void Engine::forward_batch_meta(
             }
         }
         if (comm_.is_distributed() && M <= kMaxVerifyRows) {
+            if (use_spark_i4) { const MxFp8Linear* w[] = {&lw.shared_w1, &lw.shared_w3, &lw.shared_w2}; pf::weights(2, w, 3, stream_); }
             float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
             pm0();
             comm_.allreduce_bf16_mhc_post_collapse(
@@ -2368,6 +2373,7 @@ void Engine::forward_batch_meta(
         }
         if (can_fuse_ffn_next(l) && comm_.is_distributed() && M <= kMaxVerifyRows) {
             const auto& nlw = weights_.layers[l + 1];
+            if (use_spark_i4) { const MxFp8Linear* w[] = {&nlw.wq_a, &nlw.wkv, &nlw.wq_b}; pf::weights(0, w, 3, stream_); }
             float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M);
             pm0();
             comm_.allreduce_bf16_mhc_post_collapse(

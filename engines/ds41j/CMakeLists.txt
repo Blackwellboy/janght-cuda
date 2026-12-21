@@ -43,6 +43,7 @@ set(DS41J_CORE_SRCS
   src/engram/ds41j_engram.cpp
   src/kernels/ds41j_mxfp8.cu
   src/kernels/ds41j_spark_i4.cu
+  src/kernels/ds41j_pf.cu
   src/kernels/ds41j_janght_moe.cu
   src/kernels/ds41j_attn_csa2.cu
   src/kernels/ds41j_affine_head.cu
