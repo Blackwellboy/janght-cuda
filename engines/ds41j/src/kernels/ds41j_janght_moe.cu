@@ -2066,6 +2066,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_combine_bf16(
     }
     for (int k = 0; k < topk; ++k) {
         const float w = topk_wts[m * topk + k];
+        if (w == 0.0f) continue;                  // left out: its slot holds an older step's numbers
         const int r = m * topk + k;
         const int sp = inv_sorted_pos ? inv_sorted_pos[r] : r;
         const uint4 sv = __ldg(reinterpret_cast<const uint4*>(slot_out + static_cast<size_t>(sp) * H + d));
@@ -3467,14 +3468,34 @@ __global__ void __launch_bounds__(256, 4) k_group_decode_experts_spark(
     int32_t* __restrict__ grp_slots,              // [routes * 16]
     int32_t* __restrict__ d_num_grps,             // [1]
     int32_t* __restrict__ d_tile_ctr,             // [4] (zeroed for CUDA-Graph-safe dynamic work-stealing!)
-    int routes
+    int routes,
+    float* __restrict__ topk_wts = nullptr,       // [routes], with row_cap only
+    const float* __restrict__ row_cap = nullptr,  // [routes / topk]
+    int topk = 0
 ) {
     __shared__ int32_t s_cnt[384];
     __shared__ int32_t s_exp_g0[384];
-    __shared__ int32_t s_route_pos[288];
+    __shared__ int32_t s_route_pos[576];
     __shared__ int32_t s_ng;
 
     const int tid = threadIdx.x;
+    // Own-row trim: a row leaves out its lightest experts while their weight together stays within its cap. The others keep their
+    // weight. It looks at nothing but the row itself, so a row comes out the same in any company.
+    if (row_cap != nullptr && tid * topk < routes && row_cap[tid] > 0.0f) {
+        int32_t* id = const_cast<int32_t*>(topk_ids) + tid * topk;
+        float* w = topk_wts + tid * topk;
+        float left = 0.0f;
+        for (int k = 0; k < topk; ++k) left += w[k];
+        left *= row_cap[tid];
+        for (int n = 1; n < topk; ++n) {
+            int b = -1;
+            for (int k = 0; k < topk; ++k) if (id[k] >= 0 && (b < 0 || w[k] < w[b])) b = k;
+            if (b < 0 || w[b] > left) break;
+            left -= w[b];
+            id[b] = -1;
+            w[b] = 0.0f;
+        }
+    }
     for (int e = tid; e < 384; e += 256) s_cnt[e] = 0;
     if (tid == 0) {
         s_ng = 0;
@@ -4973,7 +4994,8 @@ void janght_moe_routed_forward(
     bool add_to_y,
     cudaStream_t s,
     cudaEvent_t wait_before_combine,
-    cudaEvent_t half0_done_ev
+    cudaEvent_t half0_done_ev,
+    const float* row_cap
 ) {
     if (M <= 0) return;
     const int routes = M * topk;
@@ -5008,11 +5030,12 @@ void janght_moe_routed_forward(
         const bool spark_layer_ok = (gate.N <= 1536)
             ? (gate.bits_x2 >= 2)
             : (gate.bits_x2 >= 4 && !(down.scheme == ExpertScheme::Jangh && down.jh_bits <= 2));
-        if (spark_grouped_en && sms <= 64 && !any_host && M <= 48 && routes <= 288 && spark_layer_ok) {
+        if (spark_grouped_en && sms <= 64 && !any_host && M <= (row_cap ? kMaxVerifyRows : 48) && routes <= (row_cap ? 576 : 288) && spark_layer_ok) {  // a trimmed row must not depend on the width of the step
             int32_t* gu_ctr = use_dyn_moe ? (ws.d_tile_ctr + 0) : nullptr;
             int32_t* dn_ctr = use_dyn_moe ? (ws.d_tile_ctr + 1) : nullptr;
             k_group_decode_experts_spark<<<1, 256, 0, s>>>(
-                topk_ids, ws.d_grp_exp, ws.d_grp_cnt, ws.d_grp_slots, ws.d_num_grps, ws.d_tile_ctr, routes);
+                topk_ids, ws.d_grp_exp, ws.d_grp_cnt, ws.d_grp_slots, ws.d_num_grps, ws.d_tile_ctr, routes,
+                const_cast<float*>(topk_wts), row_cap, topk);
             const auto gu_c = get_jangt_consts(gate.bits_x2);
             const int x_rot_rows = gu_per_route ? routes : M;
             const bool pre_gu_out = gu_has_outliers && gu_per_route && (gate.n_out <= 4) && (up.n_out <= 4) &&

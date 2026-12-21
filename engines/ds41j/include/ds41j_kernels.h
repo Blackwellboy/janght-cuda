@@ -292,7 +292,8 @@ void janght_moe_routed_forward(
     bool add_to_y,
     cudaStream_t s,
     cudaEvent_t wait_before_combine = nullptr,
-    cudaEvent_t half0_done_ev = nullptr
+    cudaEvent_t half0_done_ev = nullptr,
+    const float* row_cap = nullptr          // [M] own-row expert trim (writing steps on a Spark only); dropped ids become -1
 );
 
 // Standalone fused SwiGLU (limit=10.0) for shared expert: out = silu(min(g, lim)) * clamp(u, -lim, lim)

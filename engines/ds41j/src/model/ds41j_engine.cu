@@ -2018,8 +2018,15 @@ void Engine::forward_batch_meta(
         h_row_meta_->fork_slot[f] = -1;
         h_row_meta_->fork_plen[f] = 0;
     }
+    // DS41J_TRIM_OFF=0.30: replies written with thinking off leave out their lightest experts, up to 30% of a row's weight. Default 0.
+    // DS41J_TRIM_ON: the same for replies with thinking on. Default 0.
+    static const auto trim_env = [](const char* n) { const char* e = std::getenv(n); return e ? std::min(0.6f, std::max(0.0f, static_cast<float>(std::atof(e)))) : 0.0f; };
+    static const float trim_off = trim_env("DS41J_TRIM_OFF"), trim_on = trim_env("DS41J_TRIM_ON");
+    const float* row_cap = (trim_off > 0.0f || trim_on > 0.0f) ? d_row_meta_->trim_cap : nullptr;
     for (int si = 0; si < n_segs; ++si) {
         const auto& sg = segs[si];
+        const auto& own = slots_[sg.fork_prefix_len > 0 ? segs[0].slot_idx : sg.slot_idx];
+        const float cap = own.think_off ? trim_off : trim_on;
         if (!ensure_kv_capacity(sg.slot_idx, sg.start_pos + sg.row_len)) {
             die("KvPool exhausted on slot %d at seq_len=%d", sg.slot_idx, sg.start_pos + sg.row_len);
         }
@@ -2035,6 +2042,7 @@ void Engine::forward_batch_meta(
             h_row_meta_->pos[m]        = sg.start_pos + j;
             h_row_meta_->win_base_m[m] = sg.row_off;
             h_row_meta_->win_len[m]    = sg.row_len;
+            h_row_meta_->trim_cap[m]   = (sg.start_pos + j >= own.prompt_len) ? cap : 0.0f;  // a prompt is always read with all its experts: others may reuse it
         }
     }
     std::memcpy(h_tokens_pin_, h_tokens, static_cast<size_t>(M) * sizeof(int32_t));
@@ -2344,7 +2352,7 @@ void Engine::forward_batch_meta(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_,
-                /*wait_before_combine=*/ev_shr_done_);
+                /*wait_before_combine=*/ev_shr_done_, /*half0_done_ev=*/nullptr, row_cap);
             mhc_aux_pending = false;
         } else {
             pm0();
@@ -2366,7 +2374,7 @@ void Engine::forward_batch_meta(
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
-                d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
+                d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_, nullptr, nullptr, row_cap);
             pm1(pm_moe);
         }
     };
@@ -3691,6 +3699,9 @@ ds41_status_t Engine::submit_impl(
     sl.last_ckpt_gen = 0;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     sl.think_loop.begin(prompt_tokens, prompt_len, loop_guard_enabled_);
+    sl.think_off = false;
+    for (size_t i = prompt_len; i-- > 0 && i + 3 >= prompt_len;)
+        if (prompt_tokens[i] == ThinkLoopGuard::kThinkEnd) sl.think_off = true;
     sl.prompt_len = static_cast<int>(prompt_len);
     sl.short_read = short_prompt(prompt_len);
     sl.mixed = from_mixed;
