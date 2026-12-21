@@ -773,6 +773,92 @@ void apply_penalties_shard(
     k_apply_penalties_shard<<<grid, 256, 0, s>>>(d_logits, V_local, d_entries, n_entries);
 }
 
+// One block a row: the row's maximum, a histogram of the distance to it, then the words of the closest bins, ranked.
+__global__ void __launch_bounds__(256, 2) k_sample_filter_rows(
+    const float* __restrict__ logits, int V_local, int vocab_offset,
+    const uint64_t* __restrict__ seeds, const uint64_t* __restrict__ steps,
+    const float* __restrict__ temps, const int32_t* __restrict__ top_ks, FilterRow* __restrict__ out
+) {
+    constexpr int kBins = 512, kCap = 384;
+    const int m = blockIdx.x, tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(m) * V_local;
+    const float t = temps[m] > 1e-6f ? temps[m] : 1.0f;
+    const float inv = 16.0f / t;             // 16 bins for every factor e, 32 of those
+    __shared__ float    s_mx[256];
+    __shared__ double   s_sum[256];
+    __shared__ uint32_t s_hist[kBins];
+    __shared__ float    s_v[kCap];
+    __shared__ int32_t  s_id[kCap];
+    __shared__ uint32_t s_n;
+    __shared__ int      s_thr;
+
+    float mx = -INFINITY;
+    for (int i = tid; i < V_local; i += 256) mx = fmaxf(mx, row[i]);
+    s_mx[tid] = mx;
+    for (int b = tid; b < kBins; b += 256) s_hist[b] = 0u;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) s_mx[tid] = fmaxf(s_mx[tid], s_mx[tid + st]);
+        __syncthreads();
+    }
+    mx = s_mx[0];
+    auto bin = [&](float v) { const float d = (mx - v) * inv; return d < static_cast<float>(kBins - 1) ? static_cast<int>(d) : kBins - 1; };
+    const bool want_sum = !(top_ks[m] > 0 && top_ks[m] <= kFilterList);
+    double sum = 0.0;
+    for (int i = tid; i < V_local; i += 256) {
+        const float v = row[i];
+        const int b = bin(v);
+        if (b < kBins - 1) atomicAdd(&s_hist[b], 1u);
+        if (want_sum) sum += exp((static_cast<double>(v) - static_cast<double>(mx)) / static_cast<double>(t));
+    }
+    s_sum[tid] = sum;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) s_sum[tid] += s_sum[tid + st];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        uint32_t c = 0u;
+        int b = 0;
+        for (; b < kBins - 1; ++b) { c += s_hist[b]; if (c >= static_cast<uint32_t>(kFilterList)) break; }
+        s_thr = (b < kBins - 1) ? b : kBins - 2;
+        s_n = 0u;
+        out[m].sum = s_sum[0];
+        out[m].max_logit = mx;
+        out[m].n = (c > static_cast<uint32_t>(kCap)) ? -1 : static_cast<int32_t>(min(c, static_cast<uint32_t>(kFilterList)));
+        if (c > static_cast<uint32_t>(kCap)) s_thr = -1;
+    }
+    __syncthreads();
+    const int thr = s_thr;
+    if (thr < 0) return;
+    for (int i = tid; i < V_local; i += 256) {
+        const float v = row[i];
+        if (bin(v) <= thr) { const uint32_t at = atomicAdd(&s_n, 1u); s_v[at] = v; s_id[at] = vocab_offset + i; }
+    }
+    __syncthreads();
+    const int n = static_cast<int>(s_n);
+    for (int i = tid; i < n; i += 256) {
+        const float v = s_v[i];
+        const int32_t id = s_id[i];
+        int rank = 0;
+        for (int j = 0; j < n; ++j) rank += (s_v[j] > v || (s_v[j] == v && s_id[j] < id));
+        if (rank < kFilterList) {
+            auto& o = out[m].c[rank];
+            o.score = static_cast<double>(v) * (1.0 / static_cast<double>(t)) + philox_gumbel_f64(seeds[m], steps[m], static_cast<uint32_t>(id));
+            o.token_id = id;
+            o.max_logit = v;
+        }
+    }
+}
+
+void sample_filter_rows(
+    const float* d_logits, int M, int V_local, int vocab_offset,
+    const uint64_t* d_seeds, const uint64_t* d_steps, const float* d_temps, const int32_t* d_top_ks,
+    FilterRow* d_out, cudaStream_t s
+) {
+    if (M > 0) k_sample_filter_rows<<<M, 256, 0, s>>>(d_logits, V_local, vocab_offset, d_seeds, d_steps, d_temps, d_top_ks, d_out);
+}
+
 void sample_local_shard(
     const float* d_logits,
     int M, int V_local, int vocab_offset,
