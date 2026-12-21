@@ -324,6 +324,9 @@ private:
     bool mbox_take(void* buf, size_t nbytes);   // false: nothing there yet
     uint64_t mbox_seq_  = 1;                    // next message to send (rank 0) or to take (rank 1)
     uint64_t ctrl_tcp_  = 0;                    // control messages sent or received over TCP so far
+    bool     ctrl_rdma_ = false;                // both ranks agreed at startup to send step control over RDMA
+    bool     wm_pending_ = false;               // rank 1: the next TCP message's header has been read already
+    uint64_t wm_        = 0;                    // ...and says how many mailbox messages were sent before it
     size_t buf_bytes_ = 0;
     void* h_send_[kRoceSlots]{};
     void* h_recv_[kRoceSlots]{};
