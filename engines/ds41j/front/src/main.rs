@@ -1415,6 +1415,21 @@ fn anthropic_invalid_error(message: &str) -> String {
     http_json_error("400 Bad Request", &body)
 }
 
+// top_p and top_k for requests that don't send their own: DS41_DEFAULT_TOP_P and DS41_DEFAULT_TOP_K. Unset or out of range: 1.0 and 0 (off).
+fn parse_default_sampling(top_p: Option<&str>, top_k: Option<&str>) -> (f64, i32) {
+    let p = top_p.and_then(|v| v.trim().parse::<f64>().ok()).filter(|p| *p as f32 > 0.0 && *p <= 1.0);
+    let k = top_k.and_then(|v| v.trim().parse::<i32>().ok()).filter(|k| *k >= 0);
+    (p.unwrap_or(1.0), k.unwrap_or(0))
+}
+
+fn default_sampling() -> (f64, i32) {
+    static V: std::sync::OnceLock<(f64, i32)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| parse_default_sampling(
+        std::env::var("DS41_DEFAULT_TOP_P").ok().as_deref(),
+        std::env::var("DS41_DEFAULT_TOP_K").ok().as_deref(),
+    ))
+}
+
 // Validate before tokenization and admission, regardless of the response transport.
 fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
     let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
@@ -1433,8 +1448,8 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
             .ok_or_else(|| invalid(key, &format!("Expected an integer in [{min}, {max}]")))
     };
     let temperature = number("temperature", 1.0)?;
-    let top_p = number("top_p", 1.0)?;
-    let top_k = integer("top_k", 0, -1, i32::MAX)?;
+    let top_p = number("top_p", default_sampling().0)?;
+    let top_k = integer("top_k", default_sampling().1, -1, i32::MAX)?;
     if temperature < 0.0 || !(temperature as f32).is_finite()
         || (temperature > 0.0 && temperature as f32 == 0.0)
     {
@@ -1612,8 +1627,8 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
         },
         _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
     };
-    let top_p = number("top_p", 1.0)?;
-    let top_k = integer("top_k", 0, -1, i32::MAX)?;
+    let top_p = number("top_p", default_sampling().0)?;
+    let top_k = integer("top_k", default_sampling().1, -1, i32::MAX)?;
     let temperature = number("temperature", 1.0)?;
     if temperature < 0.0 || !(temperature as f32).is_finite()
         || (temperature > 0.0 && temperature as f32 == 0.0)
@@ -8446,6 +8461,15 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // Production engine name with non-scaffold library path passes without --allow-scaffold.
         let prod_info = make_info("ds41-fast-sm121a-v0.6");
         assert!(check_live_serving_allowed(&prod_info, "/opt/libds41_fast.so", false).is_ok());
+    }
+
+    #[test]
+    fn default_sampling_from_env_values() {
+        assert_eq!(parse_default_sampling(None, None), (1.0, 0));
+        assert_eq!(parse_default_sampling(Some("0.95"), Some("20")), (0.95, 20));
+        assert_eq!(parse_default_sampling(Some("0"), Some("-1")), (1.0, 0));
+        assert_eq!(parse_default_sampling(Some("1.5"), Some("x")), (1.0, 0));
+        assert_eq!(parse_default_sampling(Some("NaN"), Some("")), (1.0, 0));
     }
 
     #[test]
