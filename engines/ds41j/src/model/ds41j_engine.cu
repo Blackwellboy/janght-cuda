@@ -3603,10 +3603,15 @@ ds41_status_t Engine::submit_impl(
     const std::vector<VlSpanMeta>& vl_metas,
     uint32_t* out_cached_tokens
 ) {
-    if (!initialized_ || !prompt_tokens || prompt_len == 0) return DS41_ERR_INVALID_ARG;
+    // submit_ex allocated this request's image embeddings (on every rank); a slot owns them only once admitted.
+    auto reject = [&](ds41_status_t code) {
+        for (const auto& image : vl_metas) if (image.d_embeds) cudaFree(image.d_embeds);
+        return code;
+    };
+    if (!initialized_ || !prompt_tokens || prompt_len == 0) return reject(DS41_ERR_INVALID_ARG);
     if (prompt_len > cfg_.max_model_len) {
         std::fprintf(stderr, "[ds41j] Warning: prompt_len=%zu exceeds max_model_len=%u\n", prompt_len, cfg_.max_model_len);
-        return DS41_ERR_INVALID_ARG;
+        return reject(DS41_ERR_INVALID_ARG);
     }
 
     enum class MatchKind : uint8_t { None = 0, LiveParkedAdopt, LiveSlotCkpt, PoolGpu, PoolHost };
@@ -3711,7 +3716,7 @@ ds41_status_t Engine::submit_impl(
     pool_protect_id_ = (best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) ? best_entry_id : 0;
     int dst = can_adopt ? best_src : allocate_slot(protect_slot);
     pool_protect_id_ = 0;
-    if (dst < 0) return DS41_ERR_ADMISSION;
+    if (dst < 0) return reject(DS41_ERR_ADMISSION);
 
     auto& sl = slots_[dst];
     const bool from_mixed = can_adopt && sl.read_by(best_reuse_len) == 2;
