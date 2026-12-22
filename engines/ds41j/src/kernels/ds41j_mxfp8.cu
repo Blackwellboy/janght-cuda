@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -1643,7 +1644,7 @@ struct Bf16LtKeyHash {
 };
 static std::unordered_map<Bf16LtKey, LtAlgoEntry, Bf16LtKeyHash> g_bf16_lt_cache;
 
-static void run_cublaslt_bf16_cached(
+static bool run_cublaslt_bf16_cached(
     cublasLtHandle_t lt,
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
@@ -1707,12 +1708,13 @@ static void run_cublaslt_bf16_cached(
     cublasStatus_t st = cublasLtMatmul(lt, opDesc, &alpha, w, aDesc, x, bDesc, &beta, y, cDesc, y, cDesc,
                                        entry.valid ? &entry.algo : nullptr, ws, ws_bytes, s);
     if (st != CUBLAS_STATUS_SUCCESS) {
-        cublasLtMatmul(lt, opDesc, &alpha, w, aDesc, x, bDesc, &beta, y, cDesc, y, cDesc, nullptr, ws, ws_bytes, s);
+        st = cublasLtMatmul(lt, opDesc, &alpha, w, aDesc, x, bDesc, &beta, y, cDesc, y, cDesc, nullptr, ws, ws_bytes, s);
     }
     cublasLtMatrixLayoutDestroy(cDesc);
     cublasLtMatrixLayoutDestroy(bDesc);
     cublasLtMatrixLayoutDestroy(aDesc);
     cublasLtMatmulDescDestroy(opDesc);
+    return st == CUBLAS_STATUS_SUCCESS;
 }
 
 static bool run_cublaslt_mxfp8(
@@ -1908,7 +1910,9 @@ void mxfp8_quantize_act(const __nv_bfloat16* x, uint8_t* out_fp8, uint8_t* out_s
     k_quant_bf16_to_mxfp8_128x4<<<grid, 256, 0, s>>>(x, out_fp8, out_sc_swz, M, K, m_pad, k_blk, kb_pad);
 }
 
-void mxfp8_linear(
+// Returns whether the workspace still holds all of x, quantized the way this path reads it, so a second weight on the same x
+// may pass x_already_quantized. The 16-row fallbacks overwrite it a block at a time.
+static bool mxfp8_linear_keeps_x(
     MxFp8Workspace& ws,
     const __nv_bfloat16* x,
     const MxFp8Linear& w,
@@ -1917,9 +1921,9 @@ void mxfp8_linear(
     cudaStream_t s,
     bool x_already_quantized
 ) {
-    if (M <= 0 || !w.valid()) return;
+    if (M <= 0 || !w.valid()) return x_already_quantized;
     if (exact_batch_mode() && w.w_i4 != nullptr && M <= 32 && spark_i4_linear(ws, x, w, y, M, s, x_already_quantized)) {
-        return;
+        return true;
     }
 
     // Blackwell mma.m16n8k32.e4m3 + LDG.128.NA + single-weight-read BM=16/32/48 for decode & exact batch!
@@ -1927,7 +1931,7 @@ void mxfp8_linear(
     if (exact_batch_mode() && M <= ws.max_lin_M) {
         if (!x_already_quantized) quantize_linear_act(x, ws, M, w.K, s);
         launch_mxfp8_mma_quantized(ws, w, y, M, s);
-        return;
+        return true;
     }
     if (exact_batch_mode()) {
         for (int off = 0; off < M; off += ws.max_lin_M) {
@@ -1935,7 +1939,7 @@ void mxfp8_linear(
             quantize_linear_act(x + static_cast<size_t>(off) * w.K, ws, cur, w.K, s);
             launch_mxfp8_mma_quantized(ws, w, y + static_cast<size_t>(off) * w.N, cur, s);
         }
-        return;
+        return false;
     }
 
     // Blackwell cuBLASLt native VEC32_UE8M0 Tensor Core GEMM (~490+ TFLOPS!)
@@ -1946,7 +1950,7 @@ void mxfp8_linear(
         if (run_cublaslt_mxfp8(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
                                ws.d_x_fp8, ws.d_x_sc_swz, w.weight, w.scales_swz,
                                y, M, w.N, w.K, w.K, w.N, s)) {
-            return;
+            return true;
         }
     }
 
@@ -1955,6 +1959,19 @@ void mxfp8_linear(
         quantize_linear_act(x + static_cast<size_t>(off) * w.K, ws, cur, w.K, s);
         launch_mxfp8_mma_quantized(ws, w, y + static_cast<size_t>(off) * w.N, cur, s);
     }
+    return false;
+}
+
+void mxfp8_linear(
+    MxFp8Workspace& ws,
+    const __nv_bfloat16* x,
+    const MxFp8Linear& w,
+    __nv_bfloat16* y,
+    int M,
+    cudaStream_t s,
+    bool x_already_quantized
+) {
+    mxfp8_linear_keeps_x(ws, x, w, y, M, s, x_already_quantized);
 }
 
 __device__ __forceinline__ float engram_e4m3_f32(uint8_t b) {
@@ -2162,8 +2179,8 @@ void mxfp8_dual_linear(
         }
         return;
     }
-    mxfp8_linear(ws, x, w0, y0, M, s, /*x_already_quantized=*/x_already_quantized);
-    mxfp8_linear(ws, x, w1, y1, M, s, /*x_already_quantized=*/true);
+    const bool kept = mxfp8_linear_keeps_x(ws, x, w0, y0, M, s, /*x_already_quantized=*/x_already_quantized);
+    mxfp8_linear(ws, x, w1, y1, M, s, /*x_already_quantized=*/kept);
 }
 
 void mxfp8_qkv_fused_decode(
@@ -2324,8 +2341,8 @@ void mxfp8_dual_swiglu(
         return;
     }
 
-    mxfp8_linear(ws, x, w_gate, y_out, M, s, /*x_already_quantized=*/false);
-    mxfp8_linear(ws, x, w_up,   scratch_u, M, s, /*x_already_quantized=*/true);
+    const bool kept = mxfp8_linear_keeps_x(ws, x, w_gate, y_out, M, s, /*x_already_quantized=*/false);
+    mxfp8_linear(ws, x, w_up,   scratch_u, M, s, /*x_already_quantized=*/kept);
     swiglu_limit_bf16(y_out, scratch_u, y_out, M, w_gate.N, limit, s);
 }
 
@@ -2588,7 +2605,23 @@ void bf16_linear(
     const __nv_bfloat16* bias
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if ((exact_batch_mode() || lt == nullptr) && (K & 7) == 0) {
+    const bool use_det = (exact_batch_mode() || lt == nullptr) && (K & 7) == 0;
+    if (!use_det) {
+        if (run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/false, M, N, K, s)) {
+            if (bias != nullptr) {
+                const size_t tot = static_cast<size_t>(M) * N;
+                k_add_bias_bf16<<<static_cast<int>((tot + 255) / 256), 256, 0, s>>>(y, bias, M, N);
+            }
+            return;
+        }
+        // cuBLASLt refused even without the cached algorithm: y was never written.
+        if ((K & 7) != 0) {
+            std::fprintf(stderr, "[ds41j] cuBLASLt refused a BF16 multiply (M=%d N=%d K=%d) and K is not a multiple of 8\n", M, N, K);
+            std::abort();
+        }
+        std::fprintf(stderr, "[ds41j] cuBLASLt refused a BF16 multiply (M=%d N=%d K=%d); using the 16-row kernel\n", M, N, K);
+    }
+    {
         const bool use_coop = (N <= 512 && K >= 2048);
         const int grid = (N + 3) / 4;
         for (int off = 0; off < M; off += 16) {
@@ -2609,12 +2642,6 @@ void bf16_linear(
                 else               k_bf16_linear_det_mr<16><<<grid, 128, 0, s>>>(xm, w, ym, bias, cur, N, K);
             }
         }
-        return;
-    }
-    run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/false, M, N, K, s);
-    if (bias != nullptr) {
-        const size_t tot = static_cast<size_t>(M) * N;
-        k_add_bias_bf16<<<static_cast<int>((tot + 255) / 256), 256, 0, s>>>(y, bias, M, N);
     }
 }
 
@@ -2627,7 +2654,11 @@ void bf16_linear_f32(
     cudaStream_t s
 ) {
     if (M <= 0 || N <= 0 || K <= 0 || !lt) return;
-    run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/true, M, N, K, s);
+    if (!run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/true, M, N, K, s)) {
+        // No other kernel writes FP32 output here, and y would be left as it was.
+        std::fprintf(stderr, "[ds41j] cuBLASLt refused a BF16->FP32 multiply (M=%d N=%d K=%d)\n", M, N, K);
+        std::abort();
+    }
 }
 
 } // namespace ds41j::kernels
