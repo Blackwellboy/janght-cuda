@@ -1251,6 +1251,26 @@ fn thinking_allowed(root: &JsonVal) -> bool {
         })
 }
 
+/// `drop_thinking`, on the request or in `chat_template_kwargs`. DS41_DROP_THINKING=1 makes it the default for requests that
+/// don't say (default off). On matches DeepSeek's encoder, but a chat's next prompt then no longer starts with the stored one,
+/// so the engine reads the last question and reply again.
+fn render_opts(root: &JsonVal) -> encoding1214::RenderOpts {
+    static DROP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    render_opts_with(root, *DROP.get_or_init(|| {
+        std::env::var("DS41_DROP_THINKING").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    }))
+}
+
+fn render_opts_with(root: &JsonVal, drop_default: bool) -> encoding1214::RenderOpts {
+    let kwargs = root.get("chat_template_kwargs");
+    let drop_thinking = root
+        .get("drop_thinking")
+        .or_else(|| kwargs.and_then(|k| k.get("drop_thinking")))
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(drop_default);
+    encoding1214::RenderOpts { drop_thinking, last_user: None }
+}
+
 fn parse_effort_json_val(val: &JsonVal) -> Option<i32> {
     match val {
         JsonVal::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -3723,6 +3743,7 @@ fn prepare_chat_with_vision(
         params.thinking_mode != 0,
         params.reasoning_effort as u32,
         trailing_prefill,
+        render_opts(root),
     )
     .map_err(|err| {
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
@@ -3764,6 +3785,7 @@ fn exact_anthropic_breakpoint_tok(
     bp_msg_count: usize,
     thinking_on: bool,
     effort: u32,
+    opts: encoding1214::RenderOpts,
     prompt_ids: &[i32],
 ) -> u32 {
     if bp_msg_count == 0 || bp_msg_count >= msgs.len() {
@@ -3784,6 +3806,7 @@ fn exact_anthropic_breakpoint_tok(
         thinking_on,
         effort,
         false,
+        encoding1214::RenderOpts { last_user: Some(encoding1214::last_user_index(msgs)), ..opts },
     ) {
         let bp_ids = tokenizer.encode_prompt(&bp_enc);
         let common = bp_ids
@@ -3967,12 +3990,14 @@ fn handle_parsed_anthropic_count_tokens(
         Ok(m) => m,
         Err(err) => return anthropic_invalid_error(&err),
     };
+    let opts = render_opts(&root);
     drop(root);
     let encoded = match encoding1214::encode_messages_1214_with_prefill(
         &msgs,
         thinking_on,
         effort,
         anthropic_has_trailing_assistant_prefill(&msgs),
+        opts,
     ) {
         Ok((enc, _)) => enc,
         Err(err) => return anthropic_invalid_error(&err),
@@ -4050,9 +4075,10 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     let has_top_sys = msgs.first().is_some_and(|m| m.role == "system");
     let (has_cache_control, bp_msg_count) = anthropic_cache_control_markers(&root, has_top_sys);
     let trailing_prefill = anthropic_has_trailing_assistant_prefill(&msgs);
+    let opts = render_opts(&root);
     drop(root);
     let (encoded, output_in_thinking) =
-        match encoding1214::encode_messages_1214_with_prefill(&msgs, thinking_on, effort, trailing_prefill) {
+        match encoding1214::encode_messages_1214_with_prefill(&msgs, thinking_on, effort, trailing_prefill, opts) {
             Ok(e) => e,
             Err(err) => return anthropic_invalid_error(&err),
         };
@@ -4075,7 +4101,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     if submit_opts.bypass_cache == 0 && images.is_empty() {
         if has_cache_control && bp_msg_count > 0 && bp_msg_count < msgs.len() {
             submit_opts.cache_breakpoint = exact_anthropic_breakpoint_tok(
-                tokenizer, &msgs, bp_msg_count, thinking_on, effort, &prompt_ids,
+                tokenizer, &msgs, bp_msg_count, thinking_on, effort, opts, &prompt_ids,
             );
         } else {
             submit_opts.cache_breakpoint = auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256);
@@ -4707,9 +4733,10 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let has_top_sys = msgs.first().is_some_and(|m| m.role == "system");
     let (has_cache_control, bp_msg_count) = anthropic_cache_control_markers(&root, has_top_sys);
     let trailing_prefill = anthropic_has_trailing_assistant_prefill(&msgs);
+    let opts = render_opts(&root);
     drop(root);
     let (encoded, output_in_thinking) =
-        match encoding1214::encode_messages_1214_with_prefill(&msgs, thinking_on, effort, trailing_prefill) {
+        match encoding1214::encode_messages_1214_with_prefill(&msgs, thinking_on, effort, trailing_prefill, opts) {
             Ok(e) => e,
             Err(err) => {
                 let resp = anthropic_invalid_error(&err);
@@ -4740,7 +4767,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     if submit_opts.bypass_cache == 0 && images.is_empty() {
         if has_cache_control && bp_msg_count > 0 && bp_msg_count < msgs.len() {
             submit_opts.cache_breakpoint = exact_anthropic_breakpoint_tok(
-                tokenizer, &msgs, bp_msg_count, thinking_on, effort, &prompt_ids,
+                tokenizer, &msgs, bp_msg_count, thinking_on, effort, opts, &prompt_ids,
             );
         } else {
             submit_opts.cache_breakpoint = auto_prefix_breakpoint_tok(tokenizer, &prompt_ids, 256);
@@ -5892,6 +5919,7 @@ fn serve_parsed_openai_responses_live<B: EngineBackend>(
         params.thinking_mode != 0,
         params.reasoning_effort as u32,
         false,
+        render_opts(&root),
     ) {
         Ok(e) => e,
         Err(err) => {
@@ -7465,6 +7493,71 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             r#"{"revision":813,"active":true,"filter":{"ids":[1,2]},"label":"813"}"#);
         assert_eq!(parsed.tool_calls[1].name, "done");
         assert!(parsed.tool_calls[1].params.is_empty());
+    }
+
+    fn render(body: &str) -> String {
+        render_with(body, true)
+    }
+
+    fn render_with(body: &str, drop_default: bool) -> String {
+        let root = parse_json(body).unwrap();
+        let p = parse_chat_req_params(&root, 1).unwrap();
+        encoding1214::encode_messages_1214_with_prefill(
+            &parse_chat_messages(&root).unwrap(), p.thinking_mode != 0, p.reasoning_effort as u32, false,
+            render_opts_with(&root, drop_default),
+        ).unwrap().0.text
+    }
+
+    const EFFORT_75: &str = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+    #[test]
+    fn old_reasoning_is_dropped_only_without_tools() {
+        let past = r#"{"role":"user","content":"Q1"},{"role":"assistant","reasoning_content":"R1","content":"A1"},{"role":"user","content":"Q2"}"#;
+        let head = format!("<｜begin▁of▁sentence｜><｜System｜>{EFFORT_75}");
+        assert_eq!(render(&format!(r#"{{"messages":[{past}]}}"#)),
+            format!("{head}<｜User｜>Q1<｜Assistant｜></think>A1<｜end▁of▁sentence｜><｜User｜>Q2<｜Assistant｜><think>"));
+        assert!(render(&format!(r#"{{"messages":[{past}],"chat_template_kwargs":{{"drop_thinking":false}}}}"#))
+            .contains("<｜Assistant｜><think>R1</think>A1"));
+        // Off by default: today's prompt, unless the request asks.
+        assert!(render_with(&format!(r#"{{"messages":[{past}]}}"#), false).contains("<｜Assistant｜><think>R1</think>A1"));
+        assert!(!render_with(&format!(r#"{{"messages":[{past}],"drop_thinking":true}}"#), false).contains("R1"));
+        let tools = r#""tools":[{"function":{"name":"X"}}]"#;
+        assert!(render(&format!(r#"{{"messages":[{past}],{tools}}}"#)).contains("<｜Assistant｜><think>R1</think>A1"));
+        // Tool results alone don't start a turn: the reasoning that led to the call stays, the turn before it does not.
+        let calling = r#",{"role":"assistant","reasoning_content":"R2","tool_calls":[{"function":{"name":"X","arguments":"{}"}}]},{"role":"tool","content":"T"}"#;
+        let t = render(&format!(r#"{{"messages":[{past}{calling}]}}"#));
+        assert!(!t.contains("R1") && t.contains("<think>R2</think>"), "{t}");
+    }
+
+    /// Compares with DeepSeek's own encoder; see tests/encoding_golden.py. Does nothing without DS41_GOLDEN.
+    #[test]
+    fn official_encoding_golden() {
+        let Ok(path) = std::env::var("DS41_GOLDEN") else { return };
+        let all = parse_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut wrong = 0;
+        for case in all.as_arr().unwrap() {
+            let get = |k: &str| case.get(k).and_then(JsonVal::as_str).unwrap();
+            let (ours, theirs) = (render(get("body")), get("text"));
+            println!("{} {}", if ours == theirs { "same " } else { "WRONG" }, get("name"));
+            if ours != theirs {
+                wrong += 1;
+                println!("  ours:   {ours:?}\n  theirs: {theirs:?}");
+            }
+        }
+        assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn cache_control_breakpoint_survives_dropped_reasoning() {
+        let root = parse_json(r#"{"messages":[{"role":"user","content":"Q1"},{"role":"assistant","reasoning_content":"R1","content":"A1"},
+            {"role":"user","content":"Q2"}]}"#).unwrap();
+        let msgs = parse_chat_messages(&root).unwrap();
+        let tok = default_fallback_tokenizer();
+        let opts = encoding1214::RenderOpts { drop_thinking: true, ..Default::default() };
+        let ids = tok.encode_prompt(&encoding1214::encode_messages_1214_with_prefill(&msgs, true, 75, false, opts).unwrap().0);
+        let bp = exact_anthropic_breakpoint_tok(tok, &msgs, 2, true, 75, opts, &ids) as usize;
+        let user = tok.special_token_id(encoding1214::USER_TOKEN).unwrap();
+        assert!(bp >= ids.iter().rposition(|&t| t == user).unwrap(), "bp {bp} of {}", ids.len());
     }
 
     #[test]

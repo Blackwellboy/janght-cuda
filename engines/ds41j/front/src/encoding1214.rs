@@ -147,19 +147,27 @@ pub fn encode_messages_1214(
     thinking_mode: bool,
     reasoning_effort: u32,
 ) -> Result<EncodedPrompt, String> {
-    encode_messages_1214_with_prefill(messages, thinking_mode, reasoning_effort, false)
+    encode_messages_1214_with_prefill(messages, thinking_mode, reasoning_effort, false, RenderOpts::default())
         .map(|(p, _)| p)
 }
 
-/// Encode 1214 messages with optional trailing assistant prefill (`prefix: true` / Anthropic assistant prefill).
-/// Returns `(encoded_prompt, output_starts_in_thinking)` where `output_starts_in_thinking` is `true` iff
-/// the prompt ends inside an open `<think>` block (so the response parser knows whether to expect `</think>`).
-pub fn encode_messages_1214_with_prefill(
-    messages: &[ChatMessage],
-    thinking_mode: bool,
-    reasoning_effort: u32,
-    trailing_assistant_prefill: bool,
-) -> Result<(EncodedPrompt, bool), String> {
+/// How the past is written into the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOpts {
+    /// As DeepSeek's encoder does by default: a conversation without tools forgets the reasoning of turns before the latest
+    /// user request. With tools declared everything is kept, whatever this says. Off here by default (see DS41_DROP_THINKING).
+    pub drop_thinking: bool,
+    /// Position of the latest user request, when `messages` is only the start of a longer conversation.
+    pub last_user: Option<isize>,
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        Self { drop_thinking: false, last_user: None }
+    }
+}
+
+fn normalize(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     // Merge consecutive leading `system`/`developer` messages into one leading `system`
     // message (avoiding duplicate `<｜System｜>`), and merge consecutive `tool` messages
     // into a `user` message containing ToolResult blocks (1214 spec).
@@ -198,6 +206,40 @@ pub fn encode_messages_1214_with_prefill(
             normalized.push(m.clone());
         }
     }
+    normalized
+}
+
+/// The latest message that starts a turn: a user message with more than tool results, or a system message after the start.
+fn last_user_of(normalized: &[ChatMessage]) -> isize {
+    normalized
+        .iter()
+        .enumerate()
+        .rposition(|(i, m)| match m.role.as_str() {
+            "user" => m.blocks.is_empty() || m.blocks.iter().any(|b| !matches!(b, ContentBlock::ToolResult { .. })),
+            "system" | "developer" => i > 0,
+            _ => false,
+        })
+        .map_or(-1, |i| i as isize)
+}
+
+pub fn last_user_index(messages: &[ChatMessage]) -> isize {
+    last_user_of(&normalize(messages))
+}
+
+/// Encode 1214 messages with optional trailing assistant prefill (`prefix: true` / Anthropic assistant prefill).
+/// Returns `(encoded_prompt, output_starts_in_thinking)` where `output_starts_in_thinking` is `true` iff
+/// the prompt ends inside an open `<think>` block (so the response parser knows whether to expect `</think>`).
+pub fn encode_messages_1214_with_prefill(
+    messages: &[ChatMessage],
+    thinking_mode: bool,
+    reasoning_effort: u32,
+    trailing_assistant_prefill: bool,
+    opts: RenderOpts,
+) -> Result<(EncodedPrompt, bool), String> {
+    let normalized = normalize(messages);
+    let has_tools = normalized.iter().any(|m| m.blocks.iter().any(|b| matches!(b, ContentBlock::Tools { .. })));
+    let last_user = opts.last_user.unwrap_or_else(|| last_user_of(&normalized));
+    let drop_old = opts.drop_thinking && !has_tools;
 
     let mut p = EncodedPrompt::new();
     p.push_special(BOS_TOKEN);
@@ -285,7 +327,7 @@ pub fn encode_messages_1214_with_prefill(
                     continue;
                 }
                 p.push_special(ASSISTANT_TOKEN);
-                if thinking_mode {
+                if thinking_mode && (!drop_old || idx as isize > last_user) {
                     p.push_special(THINK_START);
                     if let Some(rc) = &m.reasoning { p.push_assistant_content(rc); }
                 }
