@@ -231,6 +231,9 @@ public:
     // Decode-step control over RDMA (DS41J_CTRL_RDMA=0: TCP). Rank 0 announces a step with send_step, rank 1 takes the next operation,
     // from either link and in the order it was sent, with recv_op. bcast_step is bcast_ctrl for messages inside a step.
     bool send_step(uint32_t op);
+    void loading_tp4(bool loading);
+    void check_tp4_fault();
+    void orderly_shutdown(uint32_t opcode);
     void expect_close();   // a normal shutdown has begun: the other engine closing is no longer a fault
     bool recv_op(uint32_t* op);
     bool bcast_step(void* buf, size_t nbytes);

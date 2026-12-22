@@ -8,6 +8,7 @@
 #define DS41J_WITH_CUDA 1
 #include "ds41j_comm.h"
 #include "ds41j_config.h"
+#include "ds41j_tp4_guard.h"
 
 #include <arpa/inet.h>
 #include <cuda_runtime.h>
@@ -445,7 +446,8 @@ static bool send_exact(int fd, const void* buf, size_t n) {
 }
 
 // The control messages of a decode step arrive within a few ms: poll that long (DS41J_CTRL_SPIN_US, 0: off) before sleeping in recv.
-static bool recv_exact(int fd, void* buf, size_t n) {
+template<bool opcode=false>
+static bool recv_exact(int fd, void* buf, size_t n, Tp4Guard* guard=nullptr) {
     static const long spin_us = [] { const char* e = std::getenv("DS41J_CTRL_SPIN_US"); return e ? std::atol(e) : 60000L; }();
     bool spin = spin_us > 0;
     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
@@ -464,6 +466,15 @@ static bool recv_exact(int fd, void* buf, size_t n) {
         }
         p += r;
         n -= static_cast<size_t>(r);
+        if constexpr (opcode) {
+            if (n != 0) {
+                // Use the existing fast receive until the first partial read.
+                guard->begin(1);
+                if (!recv_exact<false>(fd,p,n)) return false;
+                guard->end();
+                return true;
+            }
+        }
     }
     return true;
 }
@@ -537,7 +548,7 @@ static void set_recv_timeout(int fd, int sec) {
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
-static bool tcp_star_connect(int rank, int world, const std::string& rank0_ip, int port, int* fds, std::string* err) {
+static bool tcp_star_connect(int rank, int world, const std::string& rank0_ip, int port, int* fds, Tp4Guard& guard, std::string* err) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStarWaitSec);
     const int one = 1;
     struct sockaddr_in addr{};
@@ -573,6 +584,7 @@ static bool tcp_star_connect(int rank, int world, const std::string& rank0_ip, i
             set_recv_timeout(fd, 0);
             ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             fds[h.rank] = fd;
+            guard.attach(h.rank, fd);
             --missing;
         }
         ::close(lfd);
@@ -600,6 +612,7 @@ static bool tcp_star_connect(int rank, int world, const std::string& rank0_ip, i
                 set_recv_timeout(fd, 0);
                 ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 fds[0] = fd;
+                guard.attach(0, fd);
                 return true;
             }
         }
@@ -1059,6 +1072,7 @@ struct Rail {
 } // namespace
 
 struct DirectComm::Impl {
+    Tp4Guard guard;
     int tcp_fd = -1;                             // TP=2: the peer
     int star_fd[kMaxWorld] = {-1, -1, -1, -1};   // TP=4: rank 0 holds one per worker, a worker holds star_fd[0]
     // Watches the control connection: if the other engine is gone and we are still running 2 s later, stop instead of sitting out the
@@ -1478,7 +1492,8 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 
     impl_ = new Impl();
     if (world_size_ > 2) {
-        if (!tcp_star_connect(rank_, world_size_, cfg.peer_ip, cfg.tcp_port, impl_->star_fd, err)) {
+        impl_->guard.start(rank_);
+        if (!tcp_star_connect(rank_, world_size_, cfg.peer_ip, cfg.tcp_port, impl_->star_fd, impl_->guard, err)) {
             destroy();
             return false;
         }
@@ -1547,6 +1562,7 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 #endif
                     if (!ok) {
                         __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE);
+                        if (world_size_ == 4) impl_->guard.fatal("proxy exchange failed");
                         break;
                     }
                     cur_seq = ready;
@@ -1581,19 +1597,46 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     stats_.roce_active = false;
     tcp_barrier();
 #endif
-    impl_->watch_peer(rank_);
+    if (world_size_ == 4) impl_->guard.ready();
+    else impl_->watch_peer(rank_);
     std::printf("[ds41j_comm] Rank %d/%d RoCEv2 READY (%d rails, dual>=%zuKiB, ring=%d, %zu MiB x %d)\n",
                 rank_, world_size_, num_rails_, static_cast<size_t>(16), (int)ring_active_, buf_bytes_ >> 20, kRoceSlots);
     std::fflush(stdout);
     return true;
 }
 
+void DirectComm::check_tp4_fault() {
+    if (world_size_ != 4 || is_pcie_p2p() || !impl_ || !h_ring_ctrl_) return;
+    auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
+    if (__atomic_load_n(&ctrl->fault,__ATOMIC_ACQUIRE)) impl_->guard.fatal("ring fault before reply");
+}
+
+void DirectComm::loading_tp4(bool loading) {
+    if (world_size_ != 4 || is_pcie_p2p() || !impl_) return;
+    if (loading) impl_->guard.load_phase();
+    else impl_->guard.ready();
+}
+
+void DirectComm::orderly_shutdown(uint32_t opcode) {
+    // Workers enter only after receiving Shutdown. Keep the watchdog armed
+    // until even the slowest worker has drained commands from its socket.
+    const bool mesh = world_size_ == 4 && !is_pcie_p2p();
+    if (!mesh) expect_close();
+    if (rank_ == 0) bcast_ctrl(&opcode, sizeof(opcode));
+    if (mesh) {
+        tcp_barrier();
+        expect_close();
+    }
+}
+
 void DirectComm::expect_close() {
+    if (impl_ && world_size_ == 4) impl_->guard.stop();
     if (impl_) impl_->stop_watch();
 }
 
 void DirectComm::destroy() {
     if (impl_) {
+        if (world_size_ == 4) impl_->guard.stop();
         impl_->stop_watch();
 #ifdef DS41J_HAS_IBVERBS
         impl_->proxy_stop.store(true, std::memory_order_release);
@@ -1646,12 +1689,41 @@ bool DirectComm::tcp_allgather(const void* send_buf, void* recv_all_buf, size_t 
     if (!impl_ || nbytes == 0) return impl_ != nullptr;
     auto* all = static_cast<uint8_t*>(recv_all_buf);
     const size_t W = static_cast<size_t>(world_size_);
+    auto& guard = impl_->guard;
+    guard.begin(rank_ ? 1u : 14u);
     if (rank_ != 0) {
-        return send_exact(impl_->star_fd[0], send_buf, nbytes) && recv_exact(impl_->star_fd[0], all, W * nbytes);
+        if (!send_exact(impl_->star_fd[0], send_buf, nbytes) ||
+            !recv_exact(impl_->star_fd[0], all, W * nbytes)) guard.fatal("gather head lost", 1);
+    } else {
+        // Consume each complete contribution once, in its own rank lane. Never
+        // block behind a partial earlier frame or read ahead into the next op.
+        std::memmove(all, send_buf, nbytes);
+        pollfd fds[kMaxWorld]{};
+        size_t used[kMaxWorld]{};
+        for (size_t r=1; r<W; ++r) fds[r] = {impl_->star_fd[r], POLLIN, 0};
+        unsigned spins=0;
+        for (size_t left=W-1; left;) {
+            int rc = ::poll(fds+1, W-1, ++spins < 128 ? 0 : -1);
+            if (rc==0) { cpu_relax(); continue; }
+            if (rc<0 && errno==EINTR) continue;
+            if (rc<0) guard.fatal("gather poll");
+            for (size_t r=1; r<W; ++r) {
+                if (!fds[r].revents) continue;
+                const auto n=::recv(fds[r].fd, all+r*nbytes+used[r], nbytes-used[r], MSG_DONTWAIT);
+                if (n<0 && (errno==EINTR || errno==EAGAIN)) continue;
+                if (n<=0) guard.fatal("gather read", 1u<<r);
+                used[r]+=static_cast<size_t>(n);
+                if (used[r]==nbytes) {
+                    fds[r].fd=-1;
+                    guard.received(r);
+                    --left;
+                }
+            }
+        }
+        for (size_t r=1; r<W; ++r)
+            if (!send_exact(impl_->star_fd[r], all, W*nbytes)) guard.fatal("gather write", 1u<<r);
     }
-    std::memmove(all, send_buf, nbytes);
-    for (size_t r = 1; r < W; ++r) if (!recv_exact(impl_->star_fd[r], all + r * nbytes, nbytes)) return false;
-    for (size_t r = 1; r < W; ++r) if (!send_exact(impl_->star_fd[r], all, W * nbytes)) return false;
+    guard.end();
     return true;
 }
 
@@ -1710,11 +1782,11 @@ bool DirectComm::allgather_small(const void* send_buf, void* recv_all_buf, size_
     if (world_size_ > 2) {
 #ifdef DS41J_HAS_IBVERBS
         if (impl_ && impl_->use_mesh && nbytes > 0 && nbytes <= kRoceSmallBytes) {
-            if (ring_active_ && !ring_wait_idle()) return false;
+            if (ring_active_ && !ring_wait_idle()) impl_->guard.fatal("small gather ring fault");
             const int sslot = small_slot_;
             small_slot_ ^= 1;
             std::memcpy(h_small_send_[sslot], send_buf, nbytes);
-            if (!impl_->mesh.exchange_small(sslot, nbytes)) return false;
+            if (!impl_->mesh.exchange_small(sslot, nbytes)) impl_->guard.fatal("small gather failed");
             std::memmove(dst + static_cast<size_t>(rank_) * nbytes, send_buf, nbytes);
             for (int k = 0; k < n_peers(); ++k) {
                 const size_t p = static_cast<size_t>(peer_rank(k));
@@ -1737,8 +1809,15 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     }
     if (world_size_ > 2) {
         if (!impl_) return false;
-        if (rank_ != 0) return recv_exact(impl_->star_fd[0], buf, nbytes);
-        for (int r = 1; r < world_size_; ++r) if (!send_exact(impl_->star_fd[r], buf, nbytes)) return false;
+        auto& guard=impl_->guard;
+        guard.begin(rank_ ? 1u : 14u);
+        if (rank_ != 0) {
+            if (!recv_exact(impl_->star_fd[0], buf, nbytes)) guard.fatal("control read",1);
+        } else {
+            for (int r=1; r<world_size_; ++r)
+                if (!send_exact(impl_->star_fd[r], buf, nbytes)) guard.fatal("control write",1u<<r);
+        }
+        guard.end();
         return true;
     }
     ++ctrl_tcp_;
@@ -1802,6 +1881,13 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
 bool DirectComm::send_step(uint32_t op) { return mbox_on() ? mbox_send(&op, sizeof(op)) : bcast_ctrl(&op, sizeof(op)); }
 
 bool DirectComm::recv_op(uint32_t* op) {
+    if (world_size_ == 4 && !is_pcie_p2p()) {
+        // An idle server may wait indefinitely for the first byte. A partial
+        // opcode, like every payload, must complete before its deadline.
+        if (!recv_exact<true>(impl_->star_fd[0],op,sizeof(*op),&impl_->guard))
+            impl_->guard.fatal("opcode read",1);
+        return true;
+    }
     if (!mbox_on()) return bcast_ctrl(op, sizeof(*op));
     const auto t0 = std::chrono::steady_clock::now();
     bool idle = false;
@@ -1847,7 +1933,7 @@ bool DirectComm::tcp_barrier() {
     if (world_size_ > 2) {
         uint32_t all[kMaxWorld]{};
         if (!tcp_allgather(&s, all, sizeof(s))) return false;
-        for (int q = 0; q < world_size_; ++q) if (all[q] != s) return false;
+        for (int q=0; q<world_size_; ++q) if (all[q]!=s) impl_->guard.fatal("barrier mismatch",1u<<q);
         return true;
     }
     const bool ok = (rank_ == 0)
@@ -1860,9 +1946,20 @@ bool DirectComm::ring_wait_idle() {
     if (!ring_active_ || !h_ring_ctrl_) return true;
     auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
     const uint64_t target = ring_expected_seq_;
-    while (__atomic_load_n(&ctrl->cpu_done_seq, __ATOMIC_ACQUIRE) < target) {
+    // The mesh wait limit cannot cover a submission that never reaches the
+    // proxy. Only arm during an actual wait. Progress restarts the deadline.
+    auto* guard = world_size_ == 4 && !is_pcie_p2p() && impl_ ? &impl_->guard : nullptr;
+    uint64_t last = target;
+    for (;;) {
+        const uint64_t done = __atomic_load_n(&ctrl->cpu_done_seq, __ATOMIC_ACQUIRE);
+        if (done >= target) break;
+        if (guard && done != last) {
+            guard->ring_progress();
+            last = done;
+        }
         uint32_t flt = __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE);
         if (flt != 0u) {
+            if (guard) guard->fatal("ring idle fault");
             std::fprintf(stderr, "[ds41j_comm r=%d] ring_wait_idle FAULT=%u target=%llu dev=%llu ready=%llu done=%llu\n",
                          rank_, flt, (unsigned long long)target, (unsigned long long)ctrl->dev_seq,
                          (unsigned long long)ctrl->gpu_ready_seq, (unsigned long long)ctrl->cpu_done_seq);
@@ -1870,6 +1967,7 @@ bool DirectComm::ring_wait_idle() {
         }
         cpu_relax();
     }
+    if (guard && last != target) guard->ring_drained();
     return __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE) == 0u;
 }
 
@@ -1883,8 +1981,9 @@ bool DirectComm::rdma_post_pinned(int slot, size_t nbytes, int root) {
             ? (tcp_send_all(h_send_[slot], nbytes) && tcp_recv_all(h_recv_[slot], nbytes))
             : (tcp_recv_all(h_recv_[slot], nbytes) && tcp_send_all(h_send_[slot], nbytes));
     }
-    if (ring_active_ && !ring_wait_idle()) return false;
-    return impl_->raw_post(num_rails_, slot, nbytes, root);
+    const bool ok = (!ring_active_ || ring_wait_idle()) && impl_->raw_post(num_rails_, slot, nbytes, root);
+    if (!ok && world_size_ == 4) impl_->guard.fatal("post failed");
+    return ok;
 #else
     return exchange_small(h_send_[slot], h_recv_[slot], nbytes);
 #endif
@@ -1896,7 +1995,9 @@ bool DirectComm::rdma_wait_pinned(int slot, size_t nbytes) {
     if (!impl_) return false;
 #ifdef DS41J_HAS_IBVERBS
     if (num_rails_ == 0) return true;
-    return impl_->raw_wait(num_rails_, nbytes);
+    const bool ok = impl_->raw_wait(num_rails_, nbytes);
+    if (!ok && world_size_ == 4) impl_->guard.fatal("wait failed");
+    return ok;
 #else
     return true;
 #endif
@@ -1909,8 +2010,9 @@ bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes, int root) {
 bool DirectComm::rdma_scatter_pinned(int slot, size_t seg_bytes) {
 #ifdef DS41J_HAS_IBVERBS
     if (!impl_ || !impl_->use_mesh) return false;
-    if (ring_active_ && !ring_wait_idle()) return false;
-    return impl_->mesh.post_scatter(slot, seg_bytes) && impl_->mesh.wait(seg_bytes);
+    if ((ring_active_ && !ring_wait_idle()) || !impl_->mesh.post_scatter(slot, seg_bytes) ||
+        !impl_->mesh.wait(seg_bytes)) impl_->guard.fatal("scatter failed");
+    return true;
 #else
     (void)slot; (void)seg_bytes;
     return false;

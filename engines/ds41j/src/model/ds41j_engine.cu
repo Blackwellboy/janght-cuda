@@ -385,6 +385,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         }
     }
 
+    if (cfg_.world_size == 4) comm_.loading_tp4(true);
     // 2. Load 4 KiB O_DIRECT rank weights into GDDR7 slab (+ cold-first zero-copy host offload if needed!)
     {
         const bool dcp_kv = comm_.is_pcie_p2p();
@@ -719,6 +720,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         if (agreed != mine) std::fprintf(stderr, "[ds41j] rank %d: short-prompt cutoff %d -> %d (agreed with peers)\n", weights_.rank, mine, agreed);
         short_prompt_most() = agreed;
         comm_.tcp_barrier();
+        if (weights_.world_size == 4) comm_.loading_tp4(false);
     }
 
     initialized_ = true;
@@ -741,8 +743,7 @@ void Engine::destroy() {
     if (initialized_) cudaSetDevice(device_id_);
     if (initialized_ && comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Shutdown);
-        comm_.expect_close();
-        comm_.bcast_ctrl(&op, sizeof(op));
+        comm_.orderly_shutdown(op);
     }
     if (stream_) cudaStreamSynchronize(stream_);
     if (stream_aux_) cudaStreamSynchronize(stream_aux_);
@@ -5789,7 +5790,9 @@ ds41_status_t Engine::step(ds41_step_token_t* out_tokens, size_t max_out, size_t
         uint32_t tcp_op = op;
         if (work) comm_.send_step(op); else comm_.bcast_ctrl(&tcp_op, sizeof(tcp_op));
     }
-    return step_impl(out_tokens, max_out, out_count);
+    auto status = step_impl(out_tokens, max_out, out_count);
+    if (weights_.world_size == 4) comm_.check_tp4_fault();
+    return status;
 }
 
 ds41_status_t Engine::prompt_logprobs_impl(
@@ -5936,7 +5939,7 @@ ds41_status_t Engine::run_worker_once() {
     }
     CtrlOp op = static_cast<CtrlOp>(op_u);
     if (op == CtrlOp::Shutdown) {
-        comm_.expect_close();
+        comm_.orderly_shutdown(op_u);
         std::printf("[ds41j_worker] Shutdown received; exiting cleanly.\n");
         std::fflush(stdout);
         return DS41_ERR_NOT_FOUND;

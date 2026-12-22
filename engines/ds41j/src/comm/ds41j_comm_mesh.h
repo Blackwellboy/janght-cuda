@@ -384,7 +384,7 @@ private:
                 if (p == rank_) continue;
                 --rail_[i].avail[p];
                 rail_[i].tag_head[p] = (rail_[i].tag_head[p] + 1) % kMeshTagQueue;
-                if (rail_[i].posted[p] <= 16 && !refill(rail_[i], p, 16)) return false;
+                if (rail_[i].posted[p] <= 16 && !refill(rail_[i], p, 16)) return fail();
             }
         }
         return true;
