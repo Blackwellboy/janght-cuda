@@ -1431,6 +1431,18 @@ fn below_memory_floor(floor_mib: Option<u64>, available_mib: Option<u64>) -> boo
     matches!((floor_mib, available_mib), (Some(f), Some(a)) if a < f)
 }
 
+/// Err(DS41_ERR_OOM_FLOOR) when DS41_MIN_FREE_MIB is set and memory is below it. Used by every route that starts new work.
+fn check_memory_floor() -> Result<(), i32> {
+    if let Some(floor) = memory_floor_mib() {
+        let available = mem_available_mib();
+        if below_memory_floor(Some(floor), available) {
+            eprintln!("ds41-serve: request refused, {} MiB of memory left, DS41_MIN_FREE_MIB={floor}", available.unwrap_or(0));
+            return Err(ffi::DS41_ERR_OOM_FLOOR);
+        }
+    }
+    Ok(())
+}
+
 fn memory_floor_mib() -> Option<u64> {
     static V: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DS41_MIN_FREE_MIB").ok()?.trim().parse().ok().filter(|&m| m > 0))
@@ -2098,13 +2110,7 @@ impl EngineDriver {
         opts: ffi::Ds41SubmitOpts,
         sampling_ext: ffi::Ds41SamplingExt,
     ) -> Result<(Receiver<StepResult>, u32), i32> {
-        if let Some(floor) = memory_floor_mib() {
-            let available = mem_available_mib();
-            if below_memory_floor(Some(floor), available) {
-                eprintln!("ds41-serve: request refused, {} MiB of memory left, DS41_MIN_FREE_MIB={floor}", available.unwrap_or(0));
-                return Err(ffi::DS41_ERR_OOM_FLOOR);
-            }
-        }
+        check_memory_floor()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
@@ -2140,6 +2146,8 @@ impl EngineDriver {
         &self,
         prompt_ids: Vec<i32>,
     ) -> Result<(Vec<f32>, i32, f32), i32> {
+        // Reading a whole prompt for its logprobs needs as much memory as a new chat: same floor.
+        check_memory_floor()?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
             let queue = &self.inbox;

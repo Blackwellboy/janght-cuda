@@ -3765,6 +3765,28 @@ ds41_status_t Engine::submit_impl(
     pool_protect_id_ = (best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) ? best_entry_id : 0;
     int dst = can_adopt ? best_src : allocate_slot(protect_slot);
     pool_protect_id_ = 0;
+    if (dst < 0 && protect_slot >= 0 && slots_[protect_slot].state == SlotState::Parked) {
+        // Only the donor's own slot is left (e.g. one slot, and exact turns skip the parked end): move the donor into the pool,
+        // which keeps its saved points, and read from there instead of refusing every retry.
+        const bool moved = demote_parked_slot_to_pool(protect_slot);
+        best_kind = MatchKind::None;
+        best_src = -1;
+        best_ckpt_idx = -1;
+        if (moved) {
+            const auto& pe = parked_pool_.back();
+            for (int ci = 0; ci < static_cast<int>(pe.checkpoints.size()); ++ci) {
+                if (pe.checkpoints[ci].seq_len == best_reuse_len && may_reuse(pe.checkpoints[ci].read_by, prompt_len)) {
+                    best_kind = MatchKind::PoolGpu;
+                    best_entry_id = pe.entry_id;
+                    best_ckpt_idx = ci;
+                }
+            }
+        }
+        if (best_kind == MatchKind::None) best_reuse_len = 0;
+        pool_protect_id_ = (best_kind == MatchKind::PoolGpu) ? best_entry_id : 0;
+        dst = allocate_slot(-1);
+        pool_protect_id_ = 0;
+    }
     if (dst < 0) return DS41_ERR_ADMISSION;
 
     auto& sl = slots_[dst];
