@@ -1973,6 +1973,12 @@ impl PromptMeter {
         (!self.reading.is_empty()).then(Instant::now)
     }
 
+    /// A prompt-logprobs job reads its whole prompt in one call, with nothing taken from the cache.
+    fn read_whole(&self, prompt: usize, start: Instant) {
+        self.totals.micros.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.totals.computed.fetch_add(prompt as u64, Ordering::Relaxed);
+    }
+
     fn step_done(&mut self, start: Option<Instant>, tokens: &[ffi::Ds41StepToken]) {
         let Some(start) = start else { return };
         self.totals.micros.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2381,7 +2387,11 @@ fn driver_loop(
                 let _ = lp_job.reply.send(Err(frc));
                 continue;
             }
+            let read_start = Instant::now();
             let res = engine.prompt_logprobs(&lp_job.prompt_ids);
+            if res.is_ok() {
+                prompt_meter.read_whole(lp_job.prompt_ids.len(), read_start);
+            }
             let _ = lp_job.reply.send(res);
             slot_membership_changed = true;
         }
@@ -8552,6 +8562,21 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let prompt = usage.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_f64()).unwrap() as u64;
         assert_eq!(sum, prompt, "{text}");
         assert!(text.contains("\nds41_prefill_seconds_total "), "{text}");
+    }
+
+    #[test]
+    fn prompt_metrics_count_prompt_logprobs_jobs() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 16).expect("load mock lib"));
+        let driver = EngineDriver::new(eng);
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+        let body = r#"{"prompt":"hello there, how are you","max_tokens":1,"echo":true,"logprobs":1}"#;
+        let req = format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let reply = handle_http_with_driver(&driver, &tok, &req);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let text = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        let computed: u64 = text.lines().find_map(|l| l.strip_prefix("ds41_prompt_tokens_total{kind=\"computed\"} "))
+            .unwrap().parse().unwrap();
+        assert!(computed > 0, "{text}");
     }
 
     #[test]
