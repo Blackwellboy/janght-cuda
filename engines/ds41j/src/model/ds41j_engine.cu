@@ -4031,7 +4031,27 @@ void Engine::trim_checkpoints() {
                 if (parked_pool_[i].last_used_tick < parked_pool_[bi].last_used_tick) bi = i;
             free_pool_entry(bi);
         } else {
-            break;  // at most two per slot
+            if (weights_.world_size != 4) break;
+            // Explicit limits smaller than two points per slot must still
+            // bound saved host snapshots. Prefer keeping one per conversation.
+            int requested = 0;
+            for (auto& x : slots_) {
+                if (x.checkpoints.empty()) continue;
+                if (!best || x.checkpoints.size() > best->size() ||
+                    (x.checkpoints.size() == best->size() && x.last_used_tick < oldest)) {
+                    best = &x.checkpoints;
+                    requested = x.cache_breakpoint;
+                    oldest = x.last_used_tick;
+                }
+            }
+            if (!best) break;
+            // For a one-point budget keep an explicit reusable prefix
+            // over the prompt end. An exact repeat must read a final token.
+            auto victim = std::min_element(best->begin(), best->end(),
+                [](const auto& a, const auto& b) { return a.seq_len < b.seq_len; });
+            if (most == 1 && best->size() == 2 && requested > 0 && victim->seq_len == requested)
+                victim = victim == best->begin() ? victim + 1 : best->begin();
+            best->erase(victim);
         }
         count_checkpoints();
     }

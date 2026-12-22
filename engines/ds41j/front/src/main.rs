@@ -1557,6 +1557,36 @@ fn parse_submit_opts(root: &JsonVal) -> Result<ffi::Ds41SubmitOpts, String> {
     })
 }
 
+// Save a reusable prefix on TP4. Always re-read at least the last token.
+// DS41_COMPLETION_TAIL=0 disables it. On TP1/2 retain the old default of no
+// automatic split. Explicit caller breakpoints and bypass take precedence.
+static COMPLETION_TAIL_CFG: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+fn completion_tail_cfg(world_size: u32) -> (usize, usize) {
+    let num = |key: &str, dflt: usize| {
+        std::env::var(key).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(dflt)
+    };
+    let tail = num("DS41_COMPLETION_TAIL", if world_size == 4 { 64 } else { 0 });
+    (tail, num("DS41_COMPLETION_TAIL_MIN", 1024))
+}
+
+fn completion_breakpoint_for(tail: usize, min_len: usize, opts: &ffi::Ds41SubmitOpts, prompt_len: usize) -> u32 {
+    if opts.bypass_cache != 0 || opts.cache_breakpoint != 0 || tail == 0 {
+        return opts.cache_breakpoint;
+    }
+    if prompt_len <= tail || prompt_len < min_len || prompt_len > u32::MAX as usize {
+        return 0;
+    }
+    // A multiple of 16: four Sparks read a piece fast only then, and a point in between would cost an extra short piece.
+    let cut = prompt_len - tail;
+    if cut >= 16 { (cut & !15) as u32 } else { cut as u32 }
+}
+
+fn completion_auto_breakpoint(opts: &ffi::Ds41SubmitOpts, prompt_len: usize) -> u32 {
+    let (tail, min_len) = COMPLETION_TAIL_CFG.get().copied().unwrap_or((0, 1024));
+    completion_breakpoint_for(tail, min_len, opts, prompt_len)
+}
+
 fn parse_completion_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
     let mut p = parse_chat_req_params(root, req_id)?;
     p.reasoning_effort = 0;
@@ -5458,6 +5488,8 @@ fn serve_parsed_openai_completions_live<B: EngineBackend>(
         }
     };
     let prompt_len = prompt_ids.len();
+    let mut opts = opts;
+    opts.cache_breakpoint = completion_auto_breakpoint(&opts, prompt_len);
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
         let resp = sampling_error("prompt", "No context left for completion", "context_length_exceeded");
@@ -7191,6 +7223,7 @@ fn main() {
         }
     };
 
+    let _ = COMPLETION_TAIL_CFG.set(completion_tail_cfg(cli.world_size));
     if let Some(ref key) = cli.api_key {
         let _ = API_KEY_OVERRIDE.set(Some(key.clone()));
     }
@@ -7393,6 +7426,23 @@ mod tests {
         encode_messages_1214, ChatMessage, ContentBlock, ASSISTANT_TOKEN, DSML_TOKEN, IMAGE_TOKEN,
         USER_TOKEN,
     };
+
+    #[test]
+    fn completion_breakpoint_sits_before_the_end_of_long_prompts_only() {
+        let plain = parse_submit_opts(&parse_json("{}").unwrap()).unwrap();
+        assert_eq!(completion_breakpoint_for(usize::MAX, 0, &plain, 1024), 0);
+        assert_eq!(completion_breakpoint_for(64, 1024, &plain, 32768), 32704);
+        assert_eq!(completion_breakpoint_for(64, 1024, &plain, 1024), 960);
+        assert_eq!(completion_breakpoint_for(64, 1024, &plain, 31380), 31312, "kept to a multiple of 16");
+        assert_eq!(completion_breakpoint_for(64, 1024, &plain, 1023), 0, "short prompts keep no extra point");
+        assert_eq!(completion_breakpoint_for(64, 0, &plain, 64), 0, "a point needs at least one token after it");
+        assert_eq!(completion_breakpoint_for(0, 1024, &plain, 32768), 0, "tail 0 turns it off");
+        let bypass = parse_submit_opts(&parse_json(r#"{"cache_prompt":false}"#).unwrap()).unwrap();
+        assert_eq!(completion_breakpoint_for(64, 1024, &bypass, 32768), 0, "cache_prompt:false saves nothing");
+        let mut explicit = plain;
+        explicit.cache_breakpoint = 500;
+        assert_eq!(completion_breakpoint_for(64, 1024, &explicit, 32768), 500, "a caller's own point wins");
+    }
 
     #[test]
     fn unicode_escapes_respect_utf8_boundaries_and_surrogate_pairs() {
