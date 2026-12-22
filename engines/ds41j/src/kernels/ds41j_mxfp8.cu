@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include "ds41j_kernels.h"
+#include "ds41j_mxfp8_layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -123,15 +124,6 @@ __device__ __forceinline__ uint8_t ceil_pow2_ue8m0(float val) {
     return static_cast<uint8_t>(biased);
 }
 
-__device__ __host__ __forceinline__ size_t swz128x4_offset(int r, int kb, int k_blk_pad) {
-    const size_t bm = static_cast<size_t>(r >> 7);
-    const size_t bk = static_cast<size_t>(kb >> 2);
-    const size_t kb4 = static_cast<size_t>(k_blk_pad >> 2);
-    return (bm * kb4 + bk) * 512ULL +
-           static_cast<size_t>(r & 31) * 16ULL +
-           static_cast<size_t>((r >> 5) & 3) * 4ULL +
-           static_cast<size_t>(kb & 3);
-}
 
 __global__ void k_swizzle_scales_128x4(
     const uint8_t* __restrict__ raw,
@@ -232,6 +224,20 @@ __global__ void __launch_bounds__(256, 4) k_quant_bf16_strided_to_mxfp8_128x4(
     __nv_fp8_e4m3 q8(fminf(fmaxf(v * inv_sc, -448.0f), 448.0f));
     out_fp8[dst_off] = *reinterpret_cast<const uint8_t*>(&q8);
     if (lane == 0) out_sc_swz[swz128x4_offset(r, kb, K_blk_pad)] = sc_u8;
+}
+
+// Rows [off, off+cur) of the fused attention output (already MXFP8, group-major, swizzled scales) into the linear
+// layout the 16-row wo_a fallback reads: fp8 [cur, K], scales [cur, K/32]. Copies bytes, so values are unchanged.
+__global__ void __launch_bounds__(256, 4) k_woa_prequant_rows_to_linear(
+    const uint8_t* __restrict__ pre_fp8, const uint8_t* __restrict__ pre_sc, WoaPrequant lay,
+    uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_sc_lin, int off, int cur, int K
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;   // one per 16 FP8 bytes
+    const int K16 = K >> 4;
+    if (idx >= static_cast<size_t>(cur) * K16) return;
+    const int r = static_cast<int>(idx / K16);
+    const int c = static_cast<int>(idx - static_cast<size_t>(r) * K16) << 4;
+    woa_prequant_copy16(pre_fp8, pre_sc, lay, out_fp8, out_sc_lin, off, r, c, K);
 }
 
 // ============================================================================
@@ -2416,7 +2422,15 @@ void mxfp8_grouped_woa(
                 const int cur = std::min(16, M - off);
                 const __nv_bfloat16* x_off = attn_out + static_cast<size_t>(off) * (G * 4096);
                 __nv_bfloat16* y_off = o_mid + static_cast<size_t>(off) * (G * 1024);
-                quantize_linear_act(x_off, ws, cur, G * 4096, s);
+                if (x_already_quantized) {
+                    // attn_out holds the fused epilogue's MXFP8 bytes, not BF16: take them as they are.
+                    const int K = G * 4096;
+                    const int n16 = cur * (K >> 4);
+                    k_woa_prequant_rows_to_linear<<<(n16 + 255) / 256, 256, 0, s>>>(
+                        pre_fp8_base, pre_sc_base, WoaPrequant{M, m_pad}, ws.d_x_fp8, ws.d_x_sc_lin, off, cur, K);
+                } else {
+                    quantize_linear_act(x_off, ws, cur, G * 4096, s);
+                }
                 const int N_tot = G * 1024;
                 const int ks = (ws.d_splitk != nullptr) ? choose_split_k(N_tot, 4096, 8192) : 1;
                 const dim3 gdim((N_tot + 31) / 32, ks, 1);

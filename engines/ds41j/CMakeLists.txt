@@ -107,6 +107,10 @@ if(DS41J_HAS_IBVERBS)
 endif()
 
 # Standalone io_uring 512B STATX_DIOALIGN Engram SSD benchmark & bit-exact test
+# CPU only: the wo_a fallback reads the fused attention output's MXFP8 layout correctly.
+add_executable(test_woa_fallback_layout tests/test_woa_fallback_layout.cpp)
+target_include_directories(test_woa_fallback_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 add_executable(test_engram_uring
   tests/test_engram_uring.cpp
   src/engram/ds41j_engram.cpp
