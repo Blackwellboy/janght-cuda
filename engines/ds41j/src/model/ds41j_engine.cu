@@ -2889,31 +2889,39 @@ void Engine::sample_rows_batch(
         return;
     }
 
-    // Two Sparks: top_k up to 64, or top_p / min_p that keep no more than that, from one exchange of each rank's likeliest words.
+    // Sparks: top_k up to 64, or top_p / min_p that keep no more than that, from one exchange of each rank's likeliest words.
     // Same rules, same draw and same word as the passes below, which take over when a row does not fit. DS41J_FILTER_FAST=0: always those.
     static const bool filter_fast = [] { const char* e = std::getenv("DS41J_FILTER_FAST"); return !e || std::atoi(e) != 0; }();
-    if (filter_fast && comm_.world_size() == 2 && !comm_.is_pcie_p2p() &&
-        static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow) <= comm_.slot_capacity()) {
+    if (filter_fast && comm_.world_size() >= 2 && !comm_.is_pcie_p2p() &&
+        static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow) <= comm_.exchange_capacity()) {
         const size_t bytes = static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow);
         kernels::sample_filter_rows(d_logits_, n_rows, v_local_, vocab_offset_, d_seeds_, d_steps_, d_temps_, d_topks_,
                                     reinterpret_cast<kernels::FilterRow*>(comm_.d_send_bf16(0)), stream_);
         CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
         CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
         if (!comm_.rdma_exchange_pinned(0, bytes)) die("sample_rows_batch filter exchange failed");
-        const auto* mine = reinterpret_cast<const kernels::FilterRow*>(comm_.send_buf(0));
-        const auto* peer = reinterpret_cast<const kernels::FilterRow*>(comm_.recv_buf(0));
-        const auto* r0 = weights_.rank == 0 ? mine : peer;   // rank order, so both ranks add up in the same order
-        const auto* r1 = weights_.rank == 0 ? peer : mine;
+        const int nr = comm_.world_size();
+        const kernels::FilterRow* by_rank[comm::kMaxWorld]{};   // rank order, so every rank adds up in the same order
+        by_rank[weights_.rank] = reinterpret_cast<const kernels::FilterRow*>(comm_.send_buf(0));
+        for (int k = 0; k < comm_.n_peers(); ++k)
+            by_rank[comm_.peer_rank(k)] = static_cast<const kernels::FilterRow*>(comm_.recv_from(0, comm_.peer_rank(k), bytes));
         bool all_ok = true;
         for (int i = 0; i < n_rows && all_ok; ++i) {
-            const auto &a = r0[i], &b = r1[i];
-            if (a.n < 1 || b.n < 1) { all_ok = false; break; }
+            for (int q = 0; q < nr; ++q) if (by_rank[q][i].n < 1) all_ok = false;
+            if (!all_ok) break;
             const kernels::ShardSampleCand* top[kernels::kFilterList];
             int n = 0;
-            for (int x = 0, y = 0; n < kernels::kFilterList && (x < a.n || y < b.n);) {
-                const bool from_a = y >= b.n || (x < a.n && (a.c[x].max_logit > b.c[y].max_logit ||
-                    (a.c[x].max_logit == b.c[y].max_logit && a.c[x].token_id < b.c[y].token_id)));
-                top[n++] = from_a ? &a.c[x++] : &b.c[y++];
+            for (int at[comm::kMaxWorld]{}; n < kernels::kFilterList;) {   // merge the ranks' sorted lists
+                int from = -1;
+                const kernels::ShardSampleCand* w = nullptr;
+                for (int q = 0; q < nr; ++q) {
+                    if (at[q] >= by_rank[q][i].n) continue;
+                    const auto* c = &by_rank[q][i].c[at[q]];
+                    if (!w || c->max_logit > w->max_logit || (c->max_logit == w->max_logit && c->token_id < w->token_id)) { w = c; from = q; }
+                }
+                if (!w) break;
+                ++at[from];
+                top[n++] = w;
             }
             if (temps[i] <= 1e-6f) { h_out_tokens[i] = top[0]->token_id; continue; }
             const double t = temps[i], gm = top[0]->max_logit;
@@ -2926,7 +2934,7 @@ void Engine::sample_rows_batch(
                 auto p_of = [&](int j) { return std::exp((static_cast<double>(top[j]->max_logit) - gm) / t); };
                 double z = 0.0, cum = 0.0;
                 if (has_k) for (int j = 0; j < keep; ++j) z += p_of(j);
-                else z = a.sum * std::exp((static_cast<double>(a.max_logit) - gm) / t) + b.sum * std::exp((static_cast<double>(b.max_logit) - gm) / t);
+                else for (int q = 0; q < nr; ++q) z += by_rank[q][i].sum * std::exp((static_cast<double>(by_rank[q][i].max_logit) - gm) / t);
                 for (int j = 0; j < keep; ++j) {
                     cum += p_of(j);
                     if (cum >= static_cast<double>(top_ps[i]) * z) { keep = j + 1; closed = true; break; }
@@ -4763,11 +4771,15 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     if (e && std::sscanf(e, "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]) != 4) v[0] = 0.0;
                     return v;
                 }();
+                // Four Sparks: each extra row costs less (experts split four ways). Measured 22 Dec, in turns, against the prices above:
+                // T=1 prose 88.2 to 90.8, code 180.2 to 184.5; T=0 prose 90.7 to 93.5, code 200.9 to 205.7; replies unchanged.
+                static constexpr std::array<double, 4> kRowMsFour{3.0, 2.8, 2.5, 2.2};
+                const std::array<double, 4>& rows = (row_env[0] > 0.0 || weights_.world_size <= 2) ? row_env : kRowMsFour;
                 auto price_ms = [&](double m) {
-                    if (row_env[0] <= 0.0) return row_ms(m);
+                    if (rows[0] <= 0.0) return row_ms(m);
                     if (m <= 2.0) return step_tm_.verify_ms(static_cast<int>(m));
                     double ms = step_tm_.verify_ms(2);
-                    for (int r = 0; m > 2.0 + r; ++r) ms += row_env[std::min(r, 3)] * std::min(1.0, m - 2.0 - r);
+                    for (int r = 0; m > 2.0 + r; ++r) ms += rows[std::min(r, 3)] * std::min(1.0, m - 2.0 - r);
                     return ms;
                 };
                 const double t_draft_paid = std::max(1.2, draft_ms_total);
