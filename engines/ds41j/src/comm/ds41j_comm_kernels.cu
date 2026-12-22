@@ -72,6 +72,72 @@ __global__ void __launch_bounds__(256, 4) k_reduce_f32_to_bf16_ordered(
     d_out[idx] = __float2bfloat16((rank == 0) ? (a + b) : (b + a));
 }
 
+// More than two ranks: d_recv holds rank r's part at r * stride (elements). Sums in rank order in FP32, rounds once,
+// so every rank computes the same bits. `local` may alias `dst`.
+__global__ void __launch_bounds__(256, 4) k_reduce_bf16_ranks(
+    __nv_bfloat16* dst, const __nv_bfloat16* local, const __nv_bfloat16* d_recv,
+    size_t stride, size_t count, int rank, int world
+) {
+    const size_t idx = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4ULL;
+    if (idx >= count) return;
+    if (idx + 4ULL <= count) {
+        float f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int r = 0; r < world; ++r) {
+            const uint2 u = (r == rank) ? *reinterpret_cast<const uint2*>(local + idx)
+                                        : __ldcv(reinterpret_cast<const uint2*>(d_recv + static_cast<size_t>(r) * stride + idx));
+            const float v[4] = {__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u),
+                                __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u)};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) f[q] = (r == 0) ? v[q] : f[q] + v[q];
+        }
+        const __nv_bfloat162 a = __floats2bfloat162_rn(f[0], f[1]), b = __floats2bfloat162_rn(f[2], f[3]);
+        *reinterpret_cast<uint2*>(dst + idx) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&a), *reinterpret_cast<const uint32_t*>(&b));
+    } else {
+        for (size_t i = idx; i < count; ++i) {
+            float f = 0.0f;
+            for (int r = 0; r < world; ++r) {
+                float v;
+                if (r == rank) {
+                    v = __bfloat162float(local[i]);
+                } else {
+                    const uint16_t raw = __ldcv(reinterpret_cast<const uint16_t*>(d_recv + static_cast<size_t>(r) * stride + i));
+                    v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
+                }
+                f = (r == 0) ? v : f + v;
+            }
+            dst[i] = __float2bfloat16(f);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_reduce_f32_ranks(
+    float* dst_f32, __nv_bfloat16* dst_bf16, const float* local, const float* d_recv,
+    size_t stride, size_t count, int rank, int world
+) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float f = 0.0f;
+    for (int r = 0; r < world; ++r) {
+        const float v = (r == rank) ? local[i] : __ldcv(d_recv + static_cast<size_t>(r) * stride + i);
+        f = (r == 0) ? v : f + v;
+    }
+    if (dst_f32 != nullptr) dst_f32[i] = f;
+    if (dst_bf16 != nullptr) dst_bf16[i] = __float2bfloat16(f);
+}
+
+static inline void reduce_bf16_from_slot(__nv_bfloat16* d_buf, const void* d_recv, size_t count, int rank, int world,
+                                         cudaStream_t stream) {
+    const int grid = static_cast<int>(((count + 3ULL) / 4ULL + 255ULL) / 256ULL);
+    if (world == 2) {
+        k_reduce_bf16_pair_ordered<<<grid, 256, 0, stream>>>(d_buf, static_cast<const __nv_bfloat16*>(d_recv), count, rank);
+    } else {
+        const size_t stride = roce_peer_stride(count * sizeof(__nv_bfloat16)) / sizeof(__nv_bfloat16);
+        k_reduce_bf16_ranks<<<grid, 256, 0, stream>>>(d_buf, d_buf, static_cast<const __nv_bfloat16*>(d_recv),
+                                                      stride, count, rank, world);
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) k_cast_f32_bf16(
     const float* __restrict__ d_in, __nv_bfloat16* __restrict__ d_out, size_t count
 ) {
@@ -194,7 +260,10 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
     size_t n_u4,
     CommRingCtrl* __restrict__ ctrl,
     uint32_t slot,
-    uint32_t nbytes
+    uint32_t nbytes,
+    int rank,
+    int n_peers,
+    size_t recv_stride_u4                // 0: one peer, its data starts at d_recv_src
 ) {
     if (d_send_dst != nullptr && d_src != nullptr) {
         uint4* sd = reinterpret_cast<uint4*>(d_send_dst);
@@ -246,9 +315,12 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
     }
     __syncthreads();
     if (d_peer_dst != nullptr && d_recv_src != nullptr) {
-        uint4* pd = reinterpret_cast<uint4*>(d_peer_dst);
-        const uint4* rs = reinterpret_cast<const uint4*>(d_recv_src);
-        for (size_t i = threadIdx.x; i < n_u4; i += blockDim.x) pd[i] = rs[i];
+        for (int k = 0; k < n_peers; ++k) {
+            const int p = k + (k >= rank ? 1 : 0);
+            uint4* pd = reinterpret_cast<uint4*>(d_peer_dst) + static_cast<size_t>(k) * n_u4;
+            const uint4* rs = reinterpret_cast<const uint4*>(d_recv_src) + static_cast<size_t>(p) * recv_stride_u4;
+            for (size_t i = threadIdx.x; i < n_u4; i += blockDim.x) pd[i] = rs[i];
+        }
     }
 }
 
@@ -308,9 +380,9 @@ void DirectComm::ring_wait_gpu(cudaStream_t stream) {
     k_comm_ring_wait<<<1, 1, 0, stream>>>(static_cast<CommRingCtrl*>(d_ring_ctrl_));
 }
 
-void DirectComm::ring_exchange_raw(const void* d_local, void* d_peer, size_t nbytes, cudaStream_t stream) {
+void DirectComm::ring_exchange_raw(const void* d_local, void* d_peers, size_t nbytes, cudaStream_t stream) {
     if (world_size_ <= 1 || nbytes == 0) return;
-    if (!ring_active_ || !d_ring_ctrl_ || (nbytes & 15ULL) != 0ULL || nbytes > buf_bytes_) {
+    if (!ring_active_ || !d_ring_ctrl_ || (nbytes & 15ULL) != 0ULL || nbytes > exchange_capacity()) {
         die("DirectComm::ring_exchange_raw requires active RoCE ring & 16B-aligned nbytes");
     }
     const int slot = next_slot_ & 1;
@@ -323,9 +395,10 @@ void DirectComm::ring_exchange_raw(const void* d_local, void* d_peer, size_t nby
     }
     const int n_th = (nbytes <= 512ULL) ? 32 : 256;
     k_comm_ring_xchg_raw_u4<<<1, n_th, 0, stream>>>(
-        d_send_[slot], d_local, d_peer, d_recv_[slot], nbytes >> 4,
+        d_send_[slot], d_local, d_peers, d_recv_[slot], nbytes >> 4,
         static_cast<CommRingCtrl*>(d_ring_ctrl_),
-        static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));
+        static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes),
+        rank_, n_peers(), (world_size_ > 2) ? (roce_peer_stride(nbytes) >> 4) : 0);
     stats_.allreduce_calls++;
     stats_.allreduce_bytes += nbytes;
 }
@@ -342,7 +415,7 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
     const size_t max_elems = buf_bytes_ / sizeof(__nv_bfloat16);
 
     // CUDA-Graph-safe GPU-Direct Host-Proxy RoCE Ring path for small decode/verify/DSpark buffers (<= 1 MiB)
-    if (ring_active_ && total_bytes <= (1ULL << 20) && total_bytes <= buf_bytes_) {
+    if (ring_active_ && total_bytes <= (1ULL << 20) && total_bytes <= exchange_capacity()) {
         const int slot = next_slot_ & 1;
         next_slot_ ^= 1;
         cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
@@ -371,11 +444,13 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
                 static_cast<CommRingCtrl*>(d_ring_ctrl_),
                 static_cast<uint32_t>(slot), static_cast<uint32_t>(total_bytes));
         }
-        const int grid = static_cast<int>(((count + 3ULL) / 4ULL + 255ULL) / 256ULL);
-        k_reduce_bf16_pair_ordered<<<grid, 256, 0, stream>>>(
-            d_buf, static_cast<const __nv_bfloat16*>(d_recv_[slot]), count, rank_);
+        reduce_bf16_from_slot(d_buf, d_recv_[slot], count, rank_, world_size_, stream);
         stats_.allreduce_calls++;
         stats_.allreduce_bytes += total_bytes;
+        return;
+    }
+    if (world_size_ > 2) {
+        allreduce_bf16_mesh_bulk(d_buf, count, stream);
         return;
     }
 
@@ -435,12 +510,97 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
     }
 }
 
+// More than two ranks, bulk: every rank sums one segment and sends the result to the others. Each link direction
+// carries 2 * (W - 1) / W of the buffer instead of the (W - 1) copies a plain all-to-all exchange would need.
+void DirectComm::allreduce_bf16_mesh_bulk(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream) {
+    const size_t W = static_cast<size_t>(world_size_);
+    const size_t me = static_cast<size_t>(rank_);
+    constexpr size_t kAlign = 128;   // elements: keeps segments on roce_peer_stride() boundaries
+    const size_t seg_max = exchange_capacity() / sizeof(__nv_bfloat16);
+    for (size_t off = 0; off < count; off += seg_max * W) {
+        const size_t cur = std::min(seg_max * W, count - off);
+        const size_t seg = ((cur + W - 1) / W + kAlign - 1) / kAlign * kAlign;
+        const size_t seg_bytes = seg * sizeof(__nv_bfloat16);
+        auto len_of = [&](size_t r) { return (r * seg >= cur) ? size_t{0} : std::min(seg, cur - r * seg); };
+        __nv_bfloat16* buf = d_buf + off;
+        const int s0 = next_slot_ & 1;
+        const int s1 = s0 ^ 1;     // two operations: next_slot_ is back where it was
+
+        stage_d2h_fast(d_send_[s0], h_send_[s0], buf, cur * sizeof(__nv_bfloat16), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_scatter_pinned(s0, seg_bytes)) die("DirectComm::allreduce_bf16 mesh scatter failed");
+        const size_t mine = len_of(me);
+        if (mine > 0) {
+            __nv_bfloat16* part = buf + me * seg;
+            const int grid = static_cast<int>(((mine + 3ULL) / 4ULL + 255ULL) / 256ULL);
+            k_reduce_bf16_ranks<<<grid, 256, 0, stream>>>(part, part, static_cast<const __nv_bfloat16*>(d_recv_[s0]),
+                                                          seg, mine, rank_, world_size_);
+            stage_d2h_fast(d_send_[s1], h_send_[s1], part, mine * sizeof(__nv_bfloat16), stream);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(s1, seg_bytes)) die("DirectComm::allreduce_bf16 mesh gather failed");
+        for (int k = 0; k < n_peers(); ++k) {
+            const int p = peer_rank(k);
+            const size_t len = len_of(static_cast<size_t>(p));
+            if (len > 0) stage_d2h_fast(buf + static_cast<size_t>(p) * seg, nullptr, d_recv_from(s1, p, seg_bytes),
+                                        len * sizeof(__nv_bfloat16), stream);
+        }
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += cur * sizeof(__nv_bfloat16);
+    }
+}
+
+void DirectComm::allreduce_f32_mesh(const float* d_in, float* d_out_f32, __nv_bfloat16* d_out_bf16, size_t count,
+                                    cudaStream_t stream) {
+    const size_t max_elems = exchange_capacity() / sizeof(float);
+    for (size_t off = 0; off < count; off += max_elems) {
+        const size_t cur = std::min(max_elems, count - off);
+        const size_t nbytes = cur * sizeof(float);
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        stage_d2h_fast(d_send_[slot], h_send_[slot], d_in + off, nbytes, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(slot, nbytes)) die("DirectComm::allreduce_f32 mesh exchange failed");
+        k_reduce_f32_ranks<<<static_cast<int>((cur + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_out_f32 ? d_out_f32 + off : nullptr, d_out_bf16 ? d_out_bf16 + off : nullptr, d_in + off,
+            static_cast<const float*>(d_recv_[slot]), roce_peer_stride(nbytes) / sizeof(float), cur, rank_, world_size_);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += nbytes;
+    }
+}
+
+void DirectComm::allgather_mesh(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream) {
+    const auto* in = static_cast<const uint8_t*>(d_in);
+    auto* out = static_cast<uint8_t*>(d_out_all);
+    uint8_t* own = out + static_cast<size_t>(rank_) * nbytes_per_rank;
+    if (own != in) CUDA_CHECK(cudaMemcpyAsync(own, in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+    const size_t cap = exchange_capacity();
+    for (size_t off = 0; off < nbytes_per_rank; off += cap) {
+        const size_t cur = std::min(cap, nbytes_per_rank - off);
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        stage_d2h_fast(d_send_[slot], h_send_[slot], in + off, cur, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (!rdma_exchange_pinned(slot, cur)) die("DirectComm::allgather mesh exchange failed");
+        for (int k = 0; k < n_peers(); ++k) {
+            const int p = peer_rank(k);
+            stage_d2h_fast(out + static_cast<size_t>(p) * nbytes_per_rank + off, nullptr, d_recv_from(slot, p, cur), cur, stream);
+        }
+    }
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += nbytes_per_rank;
+}
+
 void DirectComm::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream) {
     if (world_size_ <= 1 || count == 0) return;
     if (is_pcie_p2p()) {
         pcie_detail::allreduce_f32_inplace(*pcie_group_, rank_, d_buf, count, stream);
         stats_.allreduce_calls++;
         stats_.allreduce_bytes += count * sizeof(float);
+        return;
+    }
+    if (world_size_ > 2) {
+        allreduce_f32_mesh(d_buf, d_buf, nullptr, count, stream);
         return;
     }
     const size_t max_elems = buf_bytes_ / sizeof(float);
@@ -474,6 +634,10 @@ void DirectComm::allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, 
         pcie_detail::allreduce_f32_to_bf16(*pcie_group_, rank_, d_in, d_out, count, stream);
         stats_.allreduce_calls++;
         stats_.allreduce_bytes += count * sizeof(float);
+        return;
+    }
+    if (world_size_ > 2) {
+        allreduce_f32_mesh(d_in, nullptr, d_out, count, stream);
         return;
     }
     const size_t max_elems = buf_bytes_ / sizeof(float);
@@ -541,7 +705,10 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
         stats_.allgather_bytes += nbytes;
         return;
     }
-    if (ring_bulk_ok() && u4_aligned(d_in, d_out, nbytes) && !stream_capturing(stream)) {
+    if (world_size_ > 2) {
+        allgather_mesh(d_in, d_out, nbytes, stream);
+        return;
+    } else if (ring_bulk_ok() && u4_aligned(d_in, d_out, nbytes) && !stream_capturing(stream)) {
         uint8_t* out = reinterpret_cast<uint8_t*>(d_out);
         uint8_t* mine = out + static_cast<size_t>(rank_) * nbytes;
         if (static_cast<const void*>(mine) != static_cast<const void*>(d_in)) CUDA_CHECK(cudaMemcpyAsync(mine, d_in, nbytes, cudaMemcpyDeviceToDevice, stream));
@@ -582,7 +749,10 @@ void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t n
         stats_.allgather_bytes += nbytes_per_rank;
         return;
     }
-    if (ring_bulk_ok() && u4_aligned(d_in, d_out_all, nbytes_per_rank) && !stream_capturing(stream)) {
+    if (world_size_ > 2) {
+        allgather_mesh(d_in, d_out_all, nbytes_per_rank, stream);
+        return;
+    } else if (ring_bulk_ok() && u4_aligned(d_in, d_out_all, nbytes_per_rank) && !stream_capturing(stream)) {
         uint8_t* out = reinterpret_cast<uint8_t*>(d_out_all);
         uint8_t* mine = out + static_cast<size_t>(rank_) * nbytes_per_rank;
         if (static_cast<const void*>(mine) != static_cast<const void*>(d_in)) CUDA_CHECK(cudaMemcpyAsync(mine, d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
@@ -634,7 +804,7 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
             k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                 d_send_[slot], d_buf, total_bytes >> 4,
                 static_cast<CommRingCtrl*>(d_ring_ctrl_),
-                static_cast<uint32_t>(slot), static_cast<uint32_t>(total_bytes));
+                ring_slot_word(slot, 0), static_cast<uint32_t>(total_bytes));
         } else {
             if (rank_ == 0) {
                 if (copy_u4_ok) {
@@ -647,9 +817,9 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
             k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
                 nullptr, nullptr, 0,
                 static_cast<CommRingCtrl*>(d_ring_ctrl_),
-                static_cast<uint32_t>(slot), static_cast<uint32_t>(total_bytes));
+                ring_slot_word(slot, 0), static_cast<uint32_t>(total_bytes));
         }
-        if (rank_ == 1) {
+        if (rank_ != 0) {
             if (d_recv_[slot] != nullptr && (total_bytes & 15ULL) == 0ULL &&
                 (reinterpret_cast<uintptr_t>(d_buf) & 15ULL) == 0ULL) {
                 const size_t n_u4 = total_bytes >> 4;
@@ -670,10 +840,10 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
             stage_d2h_fast(d_send_[slot], h_send_[slot], d_buf + off, nbytes, stream);
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (!rdma_exchange_pinned(slot, nbytes)) {
+        if (!rdma_exchange_pinned(slot, nbytes, 0)) {
             die("DirectComm::bcast_bf16_from_r0 RDMA exchange failed");
         }
-        if (rank_ == 1) {
+        if (rank_ != 0) {
             if (d_recv_[slot] != nullptr && nbytes >= 65536ULL && (nbytes & 15ULL) == 0ULL &&
                 (reinterpret_cast<uintptr_t>(d_buf + off) & 15ULL) == 0ULL) {
                 const size_t n_u4 = nbytes >> 4;
@@ -766,9 +936,9 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
         stats_.allreduce_bytes += static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16);
         return;
     }
-    // RoCEv2 TP=2 fused path: GPU-Direct Host-Proxy RoCE Ring (100% CUDA-Graph safe!) or fallback host RDMA!
+    // RoCEv2 fused path: GPU-Direct Host-Proxy RoCE Ring (100% CUDA-Graph safe!) or fallback host RDMA!
     const size_t nbytes = static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16);
-    if (nbytes > buf_bytes_) {
+    if (nbytes > exchange_capacity()) {
         die("DirectComm::allreduce_bf16_mhc_post_collapse nbytes exceeds RoCE staging buffer");
     }
     const int slot = next_slot_ & 1;
@@ -781,7 +951,7 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
         } else {
             ++ring_expected_seq_;
         }
-        fused = kernels::mhc_can_exchange(M) && d_send_[slot] != nullptr && d_recv_[slot] != nullptr &&
+        fused = world_size_ == 2 && kernels::mhc_can_exchange(M) && d_send_[slot] != nullptr && d_recv_[slot] != nullptr &&
                 (reinterpret_cast<uintptr_t>(d_branch) & 15ULL) == 0ULL;
         if (fused) {
             // the launch below sends, waits and combines
@@ -820,7 +990,7 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
     }
     const __nv_bfloat16* peer_ptr = static_cast<const __nv_bfloat16*>(d_recv_[slot] ? d_recv_[slot] : h_recv_[slot]);
     kernels::mhc_post_collapse_roce(
-        d_branch, peer_ptr, rank_,
+        d_branch, peer_ptr, rank_, world_size_, roce_peer_stride(nbytes) / sizeof(__nv_bfloat16),
         d_h4_in, d_post, d_comb, d_h4_out, d_next_pre, d_norm_w,
         d_out_x, d_out_rsqrt_h, d_out_x_fp8, d_out_x_sc_lin,
         d_out_x_i8, d_out_x_i8_sc, d_out_x_i8_sum8, M, stream,

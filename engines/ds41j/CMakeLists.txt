@@ -67,6 +67,7 @@ target_link_libraries(ds41j PUBLIC
 )
 if(DS41J_HAS_IBVERBS)
   target_compile_definitions(ds41j PUBLIC DS41J_HAS_IBVERBS=1)
+  target_include_directories(ds41j PUBLIC ${IBVERBS_INCLUDE_DIR})
   target_link_libraries(ds41j PUBLIC ${IBVERBS_LIB})
 endif()
 
@@ -104,6 +105,31 @@ if(DS41J_HAS_IBVERBS)
   set_target_properties(test_comm_tp2 PROPERTIES CUDA_ARCHITECTURES "${DS41J_CUDA_ARCH}")
   target_compile_definitions(test_comm_tp2 PRIVATE DS41J_HAS_IBVERBS=1)
   target_link_libraries(test_comm_tp2 PRIVATE ds41j CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIB} Threads::Threads)
+endif()
+
+# Multi-rank RoCE transport test (2 or 4 Sparks). Without a network: configure with
+#   -DIBVERBS_LIB=pthread -DIBVERBS_INCLUDE_DIR=<this dir>/tests/mock_verbs   and run   test_comm_mesh --threads 4
+if(DS41J_HAS_IBVERBS)
+  add_executable(test_comm_mesh
+    tests/test_comm_mesh.cu
+  )
+  set_target_properties(test_comm_mesh PROPERTIES CUDA_ARCHITECTURES "${DS41J_CUDA_ARCH}")
+  target_link_libraries(test_comm_mesh PRIVATE ds41j CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIB} Threads::Threads)
+endif()
+
+# Message order of the multi-rank mesh under random delays; needs neither a GPU nor a network
+if(DS41J_HAS_IBVERBS)
+  add_executable(test_mesh_order tests/test_mesh_order.cpp)
+  set_target_properties(test_mesh_order PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(test_mesh_order BEFORE PRIVATE tests/mock_verbs include src/comm)
+  target_include_directories(test_mesh_order PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(test_mesh_order PRIVATE Threads::Threads)
+  # Ranks that are out of step must be reported, never served wrong bytes
+  add_executable(test_mesh_divergence tests/test_mesh_divergence.cpp)
+  set_target_properties(test_mesh_divergence PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(test_mesh_divergence BEFORE PRIVATE tests/mock_verbs include src/comm)
+  target_include_directories(test_mesh_divergence PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(test_mesh_divergence PRIVATE Threads::Threads)
 endif()
 
 # Standalone io_uring 512B STATX_DIOALIGN Engram SSD benchmark & bit-exact test

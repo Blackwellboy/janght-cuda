@@ -2,7 +2,7 @@
 // ds41j_comm.cpp — Unified Multi-GPU Transport
 //   - TP=1: zero-overhead no-op
 //   - TP=2 / TP=4 RTX PRO 6000: Single-process staged PCIe P2P (`PcieCommGroup`)
-//   - TP=2 DGX Spark: Direct ConnectX-7 200GbE / 400GbE RoCEv2 (`DS41J_HAS_IBVERBS`)
+//   - TP=2 / TP=4 DGX Spark: ConnectX-7 200GbE / 400GbE RoCEv2 (`DS41J_HAS_IBVERBS`)
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
@@ -23,6 +23,7 @@
 
 #ifdef DS41J_HAS_IBVERBS
 #include <infiniband/verbs.h>
+#include "ds41j_comm_mesh.h"
 #endif
 
 #include <algorithm>
@@ -425,7 +426,7 @@ bool PcieCommGroup::host_allgather_small(int rank, const void* send_buf, void* r
 }
 
 // ============================================================================
-// 2. ConnectX-7 RoCEv2 Transport (2x DGX Spark TP=2, preserved 100% intact)
+// 2. ConnectX-7 RoCEv2 Transport (2x DGX Spark: one peer; 4x DGX Spark: full mesh, ds41j_comm_mesh.h)
 // ============================================================================
 namespace {
 
@@ -520,7 +521,95 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
     return sock;
 }
 
-#ifdef DS41J_HAS_IBVERBS
+// More than two ranks: every worker keeps one control connection to rank 0. The hello names the rank, so workers may
+// arrive in any order and stray connections are dropped.
+struct StarHello {
+    uint32_t magic;
+    uint32_t rank;
+    uint32_t world;
+};
+inline constexpr uint32_t kStarMagic   = 0x54503448u;
+inline constexpr int      kStarWaitSec = 180;
+
+static void set_recv_timeout(int fd, int sec) {
+    struct timeval tv{};
+    tv.tv_sec = sec;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+static bool tcp_star_connect(int rank, int world, const std::string& rank0_ip, int port, int* fds, std::string* err) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kStarWaitSec);
+    const int one = 1;
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    if (rank == 0) {
+        const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) { if (err) *err = "socket() failed"; return false; }
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        addr.sin_addr.s_addr = INADDR_ANY;
+        if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 8) != 0) {
+            if (err) *err = "bind()/listen() failed on port " + std::to_string(port);
+            ::close(lfd);
+            return false;
+        }
+        int missing = world - 1;
+        while (missing > 0 && std::chrono::steady_clock::now() < deadline) {
+            struct pollfd pf{lfd, POLLIN, 0};
+            if (::poll(&pf, 1, 250) <= 0) continue;
+            const int fd = ::accept(lfd, nullptr, nullptr);
+            if (fd < 0) continue;
+            set_recv_timeout(fd, 5);
+            StarHello h{};
+            const bool ok = recv_exact(fd, &h, sizeof(h)) && h.magic == kStarMagic &&
+                            h.world == static_cast<uint32_t>(world) && h.rank >= 1u &&
+                            h.rank < static_cast<uint32_t>(world) && fds[h.rank] < 0 && send_exact(fd, &h, sizeof(h));
+            if (!ok) {
+                std::fprintf(stderr, "[ds41j_comm r=0] dropped a control connection (rank %u, world %u)\n", h.rank, h.world);
+                ::close(fd);
+                continue;
+            }
+            set_recv_timeout(fd, 0);
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            fds[h.rank] = fd;
+            --missing;
+        }
+        ::close(lfd);
+        if (missing == 0) return true;
+        if (err) {
+            *err = "no control connection from rank(s)";
+            for (int r = 1; r < world; ++r) if (fds[r] < 0) *err += " " + std::to_string(r);
+        }
+        return false;
+    }
+
+    if (::inet_pton(AF_INET, rank0_ip.c_str(), &addr.sin_addr) != 1) {
+        if (err) *err = "invalid rank 0 address: " + rank0_ip;
+        return false;
+    }
+    while (std::chrono::steady_clock::now() < deadline) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) { if (err) *err = "socket() failed"; return false; }
+        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+            set_recv_timeout(fd, 10);
+            const StarHello h{kStarMagic, static_cast<uint32_t>(rank), static_cast<uint32_t>(world)};
+            StarHello ack{};
+            if (send_exact(fd, &h, sizeof(h)) && recv_exact(fd, &ack, sizeof(ack)) &&
+                std::memcmp(&h, &ack, sizeof(h)) == 0) {
+                set_recv_timeout(fd, 0);
+                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                fds[0] = fd;
+                return true;
+            }
+        }
+        ::close(fd);
+        ::usleep(100000);
+    }
+    if (err) *err = "rank 0 at " + rank0_ip + ":" + std::to_string(port) + " did not accept rank " + std::to_string(rank);
+    return false;
+}
+
 inline constexpr size_t kRoceSmallBytes    = 65536ULL;
 // Upper half of small slot 1: mailbox for decode-step control messages (see bcast_step). exchange_small keeps to the lower half.
 inline constexpr size_t kMboxOff = 32768ULL, kMboxEntry = 256ULL, kMboxEntries = 64ULL;
@@ -531,6 +620,9 @@ static uint32_t mbox_sum(const MboxHead& m, const uint8_t* p) {
     for (uint32_t i = 0; i < m.len; ++i) { v ^= p[i]; v *= 1099511628211ULL; }
     return static_cast<uint32_t>(v ^ (v >> 32));
 }
+
+#ifdef DS41J_HAS_IBVERBS
+static_assert(kMeshSmallBytes == kRoceSmallBytes, "mesh and pair transports share the small staging slots");
 inline constexpr size_t kDualRailMinBytes  = 16384ULL; // Stripe ALL M >= 2 across both 200GbE ConnectX-7 rails!
 
 struct QpWireInfo {
@@ -967,7 +1059,8 @@ struct Rail {
 } // namespace
 
 struct DirectComm::Impl {
-    int tcp_fd = -1;
+    int tcp_fd = -1;                             // TP=2: the peer
+    int star_fd[kMaxWorld] = {-1, -1, -1, -1};   // TP=4: rank 0 holds one per worker, a worker holds star_fd[0]
     // Watches the control connection: if the other engine is gone and we are still running 2 s later, stop instead of sitting out the
     // 60 s network timeouts (DS41J_PEER_WATCH=0: off). Keepalive + TCP_USER_TIMEOUT cover a host that vanished without closing (~13 s).
     std::atomic<bool>       watch_stop{false};
@@ -976,18 +1069,23 @@ struct DirectComm::Impl {
     std::thread             watch_th;
     void watch_peer(int rank) {
         const char* e = std::getenv("DS41J_PEER_WATCH");
-        if (tcp_fd < 0 || (e != nullptr && std::atoi(e) == 0)) return;
+        std::vector<int> fds;
+        if (tcp_fd >= 0) fds.push_back(tcp_fd);
+        for (const int fd : star_fd) if (fd >= 0) fds.push_back(fd);
+        if (fds.empty() || (e != nullptr && std::atoi(e) == 0)) return;
         const int one = 1, idle = 3, every = 2, tries = 5;
-        ::setsockopt(tcp_fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
+        for (const int fd : fds) {
+            ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+            ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+            ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
 #ifdef TCP_USER_TIMEOUT
-        const unsigned int user_timeout_ms = static_cast<unsigned int>((idle + every * tries) * 1000);
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+            const unsigned int user_timeout_ms = static_cast<unsigned int>((idle + every * tries) * 1000);
+            ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
 #endif
+        }
         watch_stop.store(false, std::memory_order_release);
-        watch_th = std::thread([this, rank] {
+        watch_th = std::thread([this, rank, fds] {
             int gone = 0;   // checks in a row with the peer gone
             std::unique_lock<std::mutex> lk(watch_mu);
             while (!watch_stop.load(std::memory_order_acquire)) {
@@ -997,14 +1095,19 @@ struct DirectComm::Impl {
                 }
 #ifdef POLLRDHUP
                 constexpr short kGoneMask = POLLRDHUP | POLLHUP | POLLERR;
-                struct pollfd pf{tcp_fd, POLLRDHUP, 0};
+                constexpr short kAskMask = POLLRDHUP;
 #else
                 constexpr short kGoneMask = POLLHUP | POLLERR;
-                struct pollfd pf{tcp_fd, 0, 0};
+                constexpr short kAskMask = 0;
 #endif
-                gone = (::poll(&pf, 1, 0) > 0 && (pf.revents & kGoneMask)) ? gone + 1 : 0;
+                bool any_gone = false;
+                for (const int fd : fds) {
+                    struct pollfd pf{fd, kAskMask, 0};
+                    any_gone = any_gone || (::poll(&pf, 1, 0) > 0 && (pf.revents & kGoneMask));
+                }
+                gone = any_gone ? gone + 1 : 0;
                 if (gone < 8 || watch_stop.load(std::memory_order_acquire)) continue;
-                std::fprintf(stderr, "[ds41j FATAL] rank %d: the engine on the other Spark is gone, stopping\n", rank);
+                std::fprintf(stderr, "[ds41j FATAL] rank %d: the engine on another Spark is gone, stopping\n", rank);
                 std::fflush(stderr);
                 ::_exit(70);
             }
@@ -1020,10 +1123,13 @@ struct DirectComm::Impl {
     }
 #ifdef DS41J_HAS_IBVERBS
     Rail rails[kMaxRails];
+    RoceMesh mesh;            // more than two ranks
+    bool     use_mesh = false;
     std::atomic<bool> proxy_stop{false};
     std::thread       proxy_th;
 
-    bool raw_post(int num_rails, int slot, size_t nbytes) {
+    bool raw_post(int num_rails, int slot, size_t nbytes, int root = -1) {
+        if (use_mesh) return mesh.post_all(slot, nbytes, root);
         const uint32_t s = seq++;
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             const size_t half = (nbytes / 2) & ~63ULL;
@@ -1036,6 +1142,7 @@ struct DirectComm::Impl {
     }
 
     bool raw_wait(int num_rails, size_t nbytes) {
+        if (use_mesh) return mesh.wait(nbytes);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             uint64_t spins = 0;
             auto t0 = std::chrono::steady_clock::time_point{};
@@ -1077,98 +1184,9 @@ std::vector<std::string> detect_local_roce_devs() {
 
 DirectComm::~DirectComm() { destroy(); }
 
-bool DirectComm::init(const CommConfig& cfg, std::string* err) {
-    destroy();
-    rank_ = cfg.rank;
-    world_size_ = cfg.world_size;
-    if (world_size_ <= 1) {
-        world_size_ = 1;
-        rank_ = 0;
-        num_rails_ = 0;
-        transport_ = TransportKind::None;
-        return true;
-    }
-
-    // Mode A: Single-process multi-GPU PCIe P2P (2x / 4x RTX PRO 6000)
-    if (cfg.transport == TransportKind::PcieP2p || cfg.pcie_group != nullptr) {
-        if (!cfg.pcie_group || !cfg.pcie_group->initialized) {
-            if (err) *err = "DirectComm PcieP2p requires an initialized PcieCommGroup";
-            return false;
-        }
-        if (world_size_ != cfg.pcie_group->world_size || rank_ < 0 || rank_ >= world_size_) {
-            if (err) *err = "DirectComm PcieP2p rank/world_size mismatch";
-            return false;
-        }
-        transport_ = TransportKind::PcieP2p;
-        pcie_group_ = cfg.pcie_group;
-        stats_.pcie_p2p_active = true;
-        stats_.roce_active = false;
-        stats_.active_rails = 0;
-        return true;
-    }
-
-    // Mode B: Multi-process 2x DGX Spark ConnectX-7 RoCEv2 (or TCP fallback)
-    if (world_size_ != 2 || (rank_ != 0 && rank_ != 1)) {
-        if (err) *err = "RoCEv2 DirectComm supports world_size in {1, 2}; use PcieCommGroup for TP=4";
-        return false;
-    }
-    transport_ = TransportKind::RoceTp2;
-
-    buf_bytes_ = std::max<size_t>(cfg.max_buf_bytes, 4ULL << 20);
-    const size_t total_slab = buf_bytes_ * static_cast<size_t>(kRoceSlots);
-    void *h_send_slab = nullptr, *h_recv_slab = nullptr, *d_send_slab = nullptr, *d_recv_slab = nullptr;
-    if (cudaHostAlloc(&h_send_slab, total_slab, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostAlloc(&h_recv_slab, total_slab, cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer(&d_send_slab, h_send_slab, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer(&d_recv_slab, h_recv_slab, 0) != cudaSuccess ||
-        cudaHostAlloc(&h_ring_ctrl_, sizeof(CommRingCtrl), cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer(&d_ring_ctrl_, h_ring_ctrl_, 0) != cudaSuccess) {
-        if (h_send_slab) cudaFreeHost(h_send_slab);
-        if (h_recv_slab) cudaFreeHost(h_recv_slab);
-        if (h_ring_ctrl_) { cudaFreeHost(h_ring_ctrl_); h_ring_ctrl_ = nullptr; d_ring_ctrl_ = nullptr; }
-        if (err) *err = "cudaHostAlloc RoCE staging slab failed";
-        destroy();
-        return false;
-    }
-    std::memset(h_ring_ctrl_, 0, sizeof(CommRingCtrl));
-    ring_expected_seq_ = 0;
-    capture_ring_ops_  = 0;
-    ring_active_ = false;
-    for (int s = 0; s < kRoceSlots; ++s) {
-        const size_t off = static_cast<size_t>(s) * buf_bytes_;
-        h_send_[s] = static_cast<uint8_t*>(h_send_slab) + off;
-        h_recv_[s] = static_cast<uint8_t*>(h_recv_slab) + off;
-        d_send_[s] = static_cast<uint8_t*>(d_send_slab) + off;
-        d_recv_[s] = static_cast<uint8_t*>(d_recv_slab) + off;
-        std::memset(h_send_[s], 0, 4096);
-        std::memset(h_recv_[s], 0, 4096);
-        cudaEvent_t ev = nullptr;
-        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-            if (err) *err = "cudaEventCreateWithFlags failed";
-            destroy();
-            return false;
-        }
-        pipe_ev_[s] = ev;
-    }
-    for (int s = 0; s < kCommSlots; ++s) {
-        if (cudaHostAlloc(&h_small_send_[s], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostAlloc(&h_small_recv_[s], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess) {
-            if (err) *err = "cudaHostAlloc small staging failed";
-            destroy();
-            return false;
-        }
-        std::memset(h_small_send_[s], 0, kRoceSmallBytes);
-        std::memset(h_small_recv_[s], 0, kRoceSmallBytes);
-    }
-
-    impl_ = new Impl();
-    impl_->tcp_fd = tcp_bootstrap_connect(rank_, cfg.peer_ip, cfg.tcp_port, err);
-    if (impl_->tcp_fd < 0) {
-        destroy();
-        return false;
-    }
-
 #ifdef DS41J_HAS_IBVERBS
+// Two ranks: pair up to two rails with the one peer.
+bool DirectComm::init_roce_pair(const CommConfig& cfg, std::string* err) {
     std::vector<std::string> devs = cfg.ib_devs;
     if (devs.empty()) {
         // Automatic IPv4 /24 subnet pairing across ranks (handles crossed f0<->f1 ring cabling automatically!)
@@ -1274,9 +1292,209 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         }
     }
     tcp_barrier();
+    return true;
+}
 
-    // Decode-step control over RDMA only if both ranks want it (DS41J_CTRL_RDMA=0 on either one: TCP for both).
-    if (num_rails_ > 0) {
+// More than two ranks: agree on the rails, connect every rank to every other rank, then prove the data path.
+bool DirectComm::init_roce_mesh(const CommConfig& cfg, std::string* err) {
+    auto fail = [&](const std::string& why) {
+        if (err) *err = why;
+        destroy();
+        return false;
+    };
+    constexpr int kMaxWireDevs = 16;
+    struct DevList {
+        uint32_t    count;
+        uint32_t    named;   // --verbs given: use the devices in that order
+        RoceDevInfo items[kMaxWireDevs];
+    };
+    const int W = world_size_;
+    const auto found = enumerate_active_roce_devs();
+    DevList mine{};
+    if (cfg.ib_devs.empty()) {
+        for (const auto& d : found) if (mine.count < kMaxWireDevs) mine.items[mine.count++] = d;
+    } else {
+        mine.named = 1u;
+        for (const auto& name : cfg.ib_devs) {
+            if (mine.count >= static_cast<uint32_t>(kMaxRails)) break;
+            std::snprintf(mine.items[mine.count++].dev_name, sizeof(RoceDevInfo::dev_name), "%s", name.c_str());
+        }
+    }
+    std::vector<DevList> all(static_cast<size_t>(W));
+    if (!tcp_allgather(&mine, all.data(), sizeof(DevList))) return fail("RoCE device list exchange failed");
+
+    std::vector<std::string> devs;
+    for (const auto& l : all) if (l.named != mine.named) return fail("give --verbs on every rank or on none");
+    if (mine.named != 0u) {
+        uint32_t n = mine.count;
+        for (const auto& l : all) n = std::min(n, l.count);
+        for (uint32_t i = 0; i < n; ++i) devs.emplace_back(mine.items[i].dev_name);
+    } else {
+        // A rail is an IPv4 /24 subnet that every rank has an active port on (sorted, so all ranks pick the same ones).
+        for (uint32_t i = 0; i < mine.count && static_cast<int>(devs.size()) < kMaxRails; ++i) {
+            const uint32_t net = mine.items[i].ipv4_net24;
+            if (net == 0u || (i > 0 && mine.items[i - 1].ipv4_net24 == net)) continue;
+            bool everywhere = true;
+            for (const auto& l : all) {
+                bool has = false;
+                for (uint32_t j = 0; j < l.count && j < static_cast<uint32_t>(kMaxWireDevs); ++j) has = has || l.items[j].ipv4_net24 == net;
+                everywhere = everywhere && has;
+            }
+            if (everywhere) devs.emplace_back(mine.items[i].dev_name);
+        }
+    }
+
+    auto everyone = [&](bool ok) {
+        const uint32_t v = ok ? 1u : 0u;
+        uint32_t got[kMaxWorld]{};
+        if (!tcp_allgather(&v, got, sizeof(v))) return false;
+        for (int r = 0; r < W; ++r) if (got[r] != 1u) return false;
+        return true;
+    };
+    RoceMesh& mesh = impl_->mesh;
+    int rails = 0;
+    for (const auto& dev : devs) {
+        const bool opened = mesh.open_rail(dev, rank_, W, cfg.gid_index, select_rocev2_gid, h_send_, h_recv_, buf_bytes_,
+                                           h_small_send_, h_small_recv_);
+        if (!opened) std::fprintf(stderr, "[ds41j_comm r=%d] cannot use RoCE device %s\n", rank_, dev.c_str());
+        if (!everyone(opened)) { mesh.limit_rails(rails); break; }
+        std::vector<MeshRailWire> wires(static_cast<size_t>(W));
+        if (!tcp_allgather(&mesh.wire(rails), wires.data(), sizeof(MeshRailWire))) return fail("RoCE rail exchange failed");
+        if (!everyone(mesh.connect_rail(rails, wires.data(), cfg.traffic_class))) { mesh.limit_rails(rails); break; }
+        ++rails;
+    }
+    if (rails == 0) return fail("no RoCE rail is usable on all " + std::to_string(W) + " ranks");
+    impl_->use_mesh = true;
+    num_rails_ = rails;
+    stats_.active_rails = rails;
+    stats_.roce_active = true;
+    if (!tcp_barrier()) return fail("Pre-RDMA TCP barrier failed");
+
+    // One small and one striped exchange, contents checked.
+    for (const size_t nbytes : {size_t{64}, size_t{131072}}) {
+        const int slot = (nbytes == 64) ? 0 : 1;
+        auto* out = static_cast<uint32_t*>(h_send_[slot]);
+        const size_t n = nbytes / 4;
+        for (size_t i = 0; i < n; ++i) out[i] = (static_cast<uint32_t>(rank_ + 1) << 24) | static_cast<uint32_t>(i);
+        if (!rdma_exchange_pinned(slot, nbytes)) return fail("RoCE self-test exchange failed");
+        for (int k = 0; k < n_peers(); ++k) {
+            const int p = peer_rank(k);
+            const auto* in = static_cast<const uint32_t*>(recv_from(slot, p, nbytes));
+            for (size_t i = 0; i < n; ++i) {
+                if (in[i] != ((static_cast<uint32_t>(p + 1) << 24) | static_cast<uint32_t>(i)))
+                    return fail("RoCE self-test: wrong data from rank " + std::to_string(p));
+            }
+        }
+    }
+    if (!tcp_barrier()) return fail("Post-RDMA TCP barrier failed");
+    return true;
+}
+
+#endif // DS41J_HAS_IBVERBS
+
+bool DirectComm::init(const CommConfig& cfg, std::string* err) {
+    destroy();
+    rank_ = cfg.rank;
+    world_size_ = cfg.world_size;
+    if (world_size_ <= 1) {
+        world_size_ = 1;
+        rank_ = 0;
+        num_rails_ = 0;
+        transport_ = TransportKind::None;
+        return true;
+    }
+
+    // Mode A: Single-process multi-GPU PCIe P2P (2x / 4x RTX PRO 6000)
+    if (cfg.transport == TransportKind::PcieP2p || cfg.pcie_group != nullptr) {
+        if (!cfg.pcie_group || !cfg.pcie_group->initialized) {
+            if (err) *err = "DirectComm PcieP2p requires an initialized PcieCommGroup";
+            return false;
+        }
+        if (world_size_ != cfg.pcie_group->world_size || rank_ < 0 || rank_ >= world_size_) {
+            if (err) *err = "DirectComm PcieP2p rank/world_size mismatch";
+            return false;
+        }
+        transport_ = TransportKind::PcieP2p;
+        pcie_group_ = cfg.pcie_group;
+        stats_.pcie_p2p_active = true;
+        stats_.roce_active = false;
+        stats_.active_rails = 0;
+        return true;
+    }
+
+    // Mode B: Multi-process 2x / 4x DGX Spark ConnectX-7 RoCEv2 (TP=2 also has a TCP fallback)
+    if ((world_size_ != 2 && world_size_ != 4) || rank_ < 0 || rank_ >= world_size_) {
+        if (err) *err = "RoCEv2 DirectComm supports world_size in {1, 2, 4} with 0 <= rank < world_size";
+        return false;
+    }
+    transport_ = TransportKind::RoceTp2;
+
+    buf_bytes_ = std::max<size_t>(cfg.max_buf_bytes, 4ULL << 20);
+    const size_t total_slab = buf_bytes_ * static_cast<size_t>(kRoceSlots);
+    void *h_send_slab = nullptr, *h_recv_slab = nullptr, *d_send_slab = nullptr, *d_recv_slab = nullptr;
+    if (cudaHostAlloc(&h_send_slab, total_slab, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostAlloc(&h_recv_slab, total_slab, cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d_send_slab, h_send_slab, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d_recv_slab, h_recv_slab, 0) != cudaSuccess ||
+        cudaHostAlloc(&h_ring_ctrl_, sizeof(CommRingCtrl), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(&d_ring_ctrl_, h_ring_ctrl_, 0) != cudaSuccess) {
+        if (h_send_slab) cudaFreeHost(h_send_slab);
+        if (h_recv_slab) cudaFreeHost(h_recv_slab);
+        if (h_ring_ctrl_) { cudaFreeHost(h_ring_ctrl_); h_ring_ctrl_ = nullptr; d_ring_ctrl_ = nullptr; }
+        if (err) *err = "cudaHostAlloc RoCE staging slab failed";
+        destroy();
+        return false;
+    }
+    std::memset(h_ring_ctrl_, 0, sizeof(CommRingCtrl));
+    ring_expected_seq_ = 0;
+    capture_ring_ops_  = 0;
+    ring_active_ = false;
+    for (int s = 0; s < kRoceSlots; ++s) {
+        const size_t off = static_cast<size_t>(s) * buf_bytes_;
+        h_send_[s] = static_cast<uint8_t*>(h_send_slab) + off;
+        h_recv_[s] = static_cast<uint8_t*>(h_recv_slab) + off;
+        d_send_[s] = static_cast<uint8_t*>(d_send_slab) + off;
+        d_recv_[s] = static_cast<uint8_t*>(d_recv_slab) + off;
+        std::memset(h_send_[s], 0, 4096);
+        std::memset(h_recv_[s], 0, 4096);
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            if (err) *err = "cudaEventCreateWithFlags failed";
+            destroy();
+            return false;
+        }
+        pipe_ev_[s] = ev;
+    }
+    for (int s = 0; s < kCommSlots; ++s) {
+        if (cudaHostAlloc(&h_small_send_[s], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&h_small_recv_[s], kRoceSmallBytes * static_cast<size_t>(world_size_), cudaHostAllocMapped) != cudaSuccess) {
+            if (err) *err = "cudaHostAlloc small staging failed";
+            destroy();
+            return false;
+        }
+        std::memset(h_small_send_[s], 0, kRoceSmallBytes);
+        std::memset(h_small_recv_[s], 0, kRoceSmallBytes * static_cast<size_t>(world_size_));
+    }
+
+    impl_ = new Impl();
+    if (world_size_ > 2) {
+        if (!tcp_star_connect(rank_, world_size_, cfg.peer_ip, cfg.tcp_port, impl_->star_fd, err)) {
+            destroy();
+            return false;
+        }
+    } else {
+        impl_->tcp_fd = tcp_bootstrap_connect(rank_, cfg.peer_ip, cfg.tcp_port, err);
+        if (impl_->tcp_fd < 0) {
+            destroy();
+            return false;
+        }
+    }
+
+#ifdef DS41J_HAS_IBVERBS
+    if (!((world_size_ > 2) ? init_roce_mesh(cfg, err) : init_roce_pair(cfg, err))) return false;
+
+    // Decode-step control over RDMA only if both ranks want it (DS41J_CTRL_RDMA=0 on either one: TCP for both). Four ranks: TCP.
+    if (num_rails_ > 0 && world_size_ == 2) {
         const char* e = std::getenv("DS41J_CTRL_RDMA");
         uint32_t mine = (e == nullptr || std::atoi(e) != 0) ? 1u : 0u, theirs = 0u;
         if (!exchange_small(&mine, &theirs, sizeof(mine))) {
@@ -1318,9 +1536,11 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             while (!impl_->proxy_stop.load(std::memory_order_relaxed)) {
                 uint64_t ready = __atomic_load_n(&ctrl->gpu_ready_seq, __ATOMIC_ACQUIRE);
                 if (ready > cur_seq) {
-                    const uint32_t slot   = ctrl->gpu_slot;
+                    const uint32_t word   = ctrl->gpu_slot;   // ring_slot_word()
+                    const int      slot   = static_cast<int>(word & 0xffu);
+                    const int      root   = static_cast<int>(word >> 8) - 1;
                     const uint32_t nbytes = ctrl->gpu_nbytes;
-                    bool ok = impl_->raw_post(nr, static_cast<int>(slot), static_cast<size_t>(nbytes)) &&
+                    bool ok = impl_->raw_post(nr, slot, static_cast<size_t>(nbytes), root) &&
                               impl_->raw_wait(nr, static_cast<size_t>(nbytes));
 #if defined(__aarch64__)
                     asm volatile("dsb sy" ::: "memory");
@@ -1351,14 +1571,19 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         ring_active_ = true;
     }
 #else
+    if (world_size_ > 2) {
+        if (err) *err = "TP=4 over RoCE needs a build with libibverbs";
+        destroy();
+        return false;
+    }
     num_rails_ = 0;
     stats_.active_rails = 0;
     stats_.roce_active = false;
     tcp_barrier();
 #endif
     impl_->watch_peer(rank_);
-    std::printf("[ds41j_comm] Rank %d/2 RoCEv2 READY (%d rails, dual>=%zuKiB, ring=%d, %zu MiB x %d)\n",
-                rank_, num_rails_, static_cast<size_t>(16), (int)ring_active_, buf_bytes_ >> 20, kRoceSlots);
+    std::printf("[ds41j_comm] Rank %d/%d RoCEv2 READY (%d rails, dual>=%zuKiB, ring=%d, %zu MiB x %d)\n",
+                rank_, world_size_, num_rails_, static_cast<size_t>(16), (int)ring_active_, buf_bytes_ >> 20, kRoceSlots);
     std::fflush(stdout);
     return true;
 }
@@ -1377,7 +1602,9 @@ void DirectComm::destroy() {
         ring_expected_seq_ = 0;
         capture_ring_ops_  = 0;
         for (int r = 0; r < kMaxRails; ++r) impl_->rails[r].destroy();
+        impl_->mesh.destroy();
 #endif
+        for (int& fd : impl_->star_fd) if (fd >= 0) { ::close(fd); fd = -1; }
         if (impl_->tcp_fd >= 0) { ::close(impl_->tcp_fd); impl_->tcp_fd = -1; }
         delete impl_;
         impl_ = nullptr;
@@ -1414,6 +1641,28 @@ bool DirectComm::tcp_recv_all(void* buf, size_t nbytes) {
     return impl_ && impl_->tcp_fd >= 0 && recv_exact(impl_->tcp_fd, buf, nbytes);
 }
 
+// Through rank 0: workers send their part, rank 0 returns all parts.
+bool DirectComm::tcp_allgather(const void* send_buf, void* recv_all_buf, size_t nbytes) {
+    if (!impl_ || nbytes == 0) return impl_ != nullptr;
+    auto* all = static_cast<uint8_t*>(recv_all_buf);
+    const size_t W = static_cast<size_t>(world_size_);
+    if (rank_ != 0) {
+        return send_exact(impl_->star_fd[0], send_buf, nbytes) && recv_exact(impl_->star_fd[0], all, W * nbytes);
+    }
+    std::memmove(all, send_buf, nbytes);
+    for (size_t r = 1; r < W; ++r) if (!recv_exact(impl_->star_fd[r], all + r * nbytes, nbytes)) return false;
+    for (size_t r = 1; r < W; ++r) if (!send_exact(impl_->star_fd[r], all, W * nbytes)) return false;
+    return true;
+}
+
+uint64_t DirectComm::mesh_fences() const noexcept {
+#ifdef DS41J_HAS_IBVERBS
+    return impl_ ? impl_->mesh.fences() : 0;
+#else
+    return 0;
+#endif
+}
+
 bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nbytes) {
     if (world_size_ <= 1) {
         if (send_buf != recv_buf) std::memcpy(recv_buf, send_buf, nbytes);
@@ -1426,6 +1675,7 @@ bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nby
         std::memcpy(recv_buf, all.data() + static_cast<size_t>(peer) * nbytes, nbytes);
         return true;
     }
+    if (world_size_ > 2) return false;   // has more than one peer: use allgather_small
 #ifdef DS41J_HAS_IBVERBS
     if (num_rails_ > 0 && nbytes > 0 && nbytes <= kMboxOff) {
         if (ring_active_ && !ring_wait_idle()) return false;
@@ -1456,8 +1706,26 @@ bool DirectComm::allgather_small(const void* send_buf, void* recv_all_buf, size_
     if (is_pcie_p2p()) {
         return pcie_group_->host_allgather_small(rank_, send_buf, recv_all_buf, nbytes);
     }
-    // RoCEv2 TP=2 fallback
     uint8_t* dst = static_cast<uint8_t*>(recv_all_buf);
+    if (world_size_ > 2) {
+#ifdef DS41J_HAS_IBVERBS
+        if (impl_ && impl_->use_mesh && nbytes > 0 && nbytes <= kRoceSmallBytes) {
+            if (ring_active_ && !ring_wait_idle()) return false;
+            const int sslot = small_slot_;
+            small_slot_ ^= 1;
+            std::memcpy(h_small_send_[sslot], send_buf, nbytes);
+            if (!impl_->mesh.exchange_small(sslot, nbytes)) return false;
+            std::memmove(dst + static_cast<size_t>(rank_) * nbytes, send_buf, nbytes);
+            for (int k = 0; k < n_peers(); ++k) {
+                const size_t p = static_cast<size_t>(peer_rank(k));
+                std::memcpy(dst + p * nbytes, static_cast<const uint8_t*>(h_small_recv_[sslot]) + p * kRoceSmallBytes, nbytes);
+            }
+            return true;
+        }
+#endif
+        return tcp_allgather(send_buf, recv_all_buf, nbytes);
+    }
+    // RoCEv2 TP=2
     std::memcpy(dst + static_cast<size_t>(rank_) * nbytes, send_buf, nbytes);
     return exchange_small(send_buf, dst + static_cast<size_t>(rank_ ^ 1) * nbytes, nbytes);
 }
@@ -1466,6 +1734,12 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     if (world_size_ <= 1) return true;
     if (is_pcie_p2p()) {
         return pcie_group_->host_bcast_ctrl(rank_, buf, nbytes);
+    }
+    if (world_size_ > 2) {
+        if (!impl_) return false;
+        if (rank_ != 0) return recv_exact(impl_->star_fd[0], buf, nbytes);
+        for (int r = 1; r < world_size_; ++r) if (!send_exact(impl_->star_fd[r], buf, nbytes)) return false;
+        return true;
     }
     ++ctrl_tcp_;
     if (mbox_on()) {
@@ -1490,7 +1764,7 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
 
 bool DirectComm::mbox_on() const {
 #ifdef DS41J_HAS_IBVERBS
-    return ctrl_rdma_ && impl_ && num_rails_ > 0 && !is_pcie_p2p();   // agreed by both ranks at startup
+    return ctrl_rdma_ && world_size_ == 2 && impl_ && num_rails_ > 0 && !is_pcie_p2p();   // agreed by both ranks at startup; four ranks: plain TCP
 #else
     return false;
 #endif
@@ -1570,6 +1844,12 @@ bool DirectComm::tcp_barrier() {
         return true;
     }
     uint32_t s = 0x5A5A1214u, r = 0;
+    if (world_size_ > 2) {
+        uint32_t all[kMaxWorld]{};
+        if (!tcp_allgather(&s, all, sizeof(s))) return false;
+        for (int q = 0; q < world_size_; ++q) if (all[q] != s) return false;
+        return true;
+    }
     const bool ok = (rank_ == 0)
         ? (tcp_send_all(&s, sizeof(s)) && tcp_recv_all(&r, sizeof(r)))
         : (tcp_recv_all(&r, sizeof(r)) && tcp_send_all(&s, sizeof(s)));
@@ -1593,7 +1873,8 @@ bool DirectComm::ring_wait_idle() {
     return __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE) == 0u;
 }
 
-bool DirectComm::rdma_post_pinned(int slot, size_t nbytes) {
+bool DirectComm::rdma_post_pinned(int slot, size_t nbytes, int root) {
+    (void)root;   // the pair transport always exchanges both ways
     if (world_size_ <= 1) return true;
     if (!impl_) return false;
 #ifdef DS41J_HAS_IBVERBS
@@ -1603,7 +1884,7 @@ bool DirectComm::rdma_post_pinned(int slot, size_t nbytes) {
             : (tcp_recv_all(h_recv_[slot], nbytes) && tcp_send_all(h_send_[slot], nbytes));
     }
     if (ring_active_ && !ring_wait_idle()) return false;
-    return impl_->raw_post(num_rails_, slot, nbytes);
+    return impl_->raw_post(num_rails_, slot, nbytes, root);
 #else
     return exchange_small(h_send_[slot], h_recv_[slot], nbytes);
 #endif
@@ -1621,8 +1902,19 @@ bool DirectComm::rdma_wait_pinned(int slot, size_t nbytes) {
 #endif
 }
 
-bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes) {
-    return rdma_post_pinned(slot, nbytes) && rdma_wait_pinned(slot, nbytes);
+bool DirectComm::rdma_exchange_pinned(int slot, size_t nbytes, int root) {
+    return rdma_post_pinned(slot, nbytes, root) && rdma_wait_pinned(slot, nbytes);
+}
+
+bool DirectComm::rdma_scatter_pinned(int slot, size_t seg_bytes) {
+#ifdef DS41J_HAS_IBVERBS
+    if (!impl_ || !impl_->use_mesh) return false;
+    if (ring_active_ && !ring_wait_idle()) return false;
+    return impl_->mesh.post_scatter(slot, seg_bytes) && impl_->mesh.wait(seg_bytes);
+#else
+    (void)slot; (void)seg_bytes;
+    return false;
+#endif
 }
 
 } // namespace ds41j::comm

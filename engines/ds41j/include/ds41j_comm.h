@@ -29,8 +29,9 @@ namespace ds41j::comm {
 //     - Bulk (>256 KiB) staged Reduce-Scatter + AllGather over DMA Copy Engines
 //       (cudaMemcpyPeerAsync @ ~57 GB/s -> 2x less PCIe traffic on TP=4 prefill!).
 //     - Zero-duplication DCP=TP peer KV pool pointer registry (~900 MiB @ 1M total).
-//  3. Multi-Process ConnectX-7 RoCEv2 (2x DGX Spark GB10 sm_121a):
-//     - Preserved 100% intact for Spark 200GbE/400GbE dual-rail RDMA!
+//  3. Multi-Process ConnectX-7 RoCEv2 (2x or 4x DGX Spark GB10 sm_121a):
+//     - TP=2: direct cable or switch, one queue pair per rail.
+//     - TP=4: through a switch, full mesh with one queue pair per (rail, peer); see src/comm/ds41j_comm_mesh.h.
 // ============================================================================
 
 inline constexpr int    kMaxWorld          = 4;
@@ -45,7 +46,15 @@ inline constexpr size_t kP2pSmallMaxBytes  = 1024ULL * 1024ULL;         // 1 MiB
 inline constexpr size_t kP2pBulkSliceBytes = 11ULL * 1024ULL * 1024ULL; // 11 MiB per peer slice (fits 10 MiB 1024x5120 half in 1 strip!)
 inline constexpr size_t kDefaultBufBytes   = 44ULL * 1024ULL * 1024ULL; // 44 MiB/slot RoCE staging (fits M=4096x5120 BF16 = 41.94 MiB!)
 
-// Shared coherent control block for GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 only; 2 disjoint 128B cache lines!)
+// More than two RoCE ranks: rank r's message lands at `r * roce_peer_stride(nbytes)` inside the receive slot.
+inline constexpr size_t roce_peer_stride(size_t nbytes) noexcept { return (nbytes + 255ULL) & ~255ULL; }
+
+// Slot word handed to the host proxy: low byte = slot, next byte = sending rank + 1 (0 = every rank sends).
+inline constexpr uint32_t ring_slot_word(int slot, int root = -1) noexcept {
+    return static_cast<uint32_t>(slot) | (static_cast<uint32_t>(root + 1) << 8);
+}
+
+// Shared coherent control block for GPU-Direct Host-Proxy RoCE Ring (DGX Spark; 2 disjoint 128B cache lines!)
 struct alignas(128) CommRingCtrl {
     uint64_t dev_seq;             // GPU-only monotonic counter (makes CUDA Graph replay 100% exact!)
     volatile uint64_t gpu_ready_seq;
@@ -60,7 +69,7 @@ static_assert(sizeof(CommRingCtrl) == 256, "CommRingCtrl must occupy 2 disjoint 
 
 enum class TransportKind : uint8_t {
     None    = 0,  // TP=1
-    RoceTp2 = 1,  // 2x DGX Spark ConnectX-7 RoCEv2 (multi-process)
+    RoceTp2 = 1,  // 2x / 4x DGX Spark ConnectX-7 RoCEv2 (multi-process)
     PcieP2p = 2,  // 2x / 4x RTX PRO 6000 single-process PCIe P2P
 };
 
@@ -178,9 +187,9 @@ struct CommConfig {
     int world_size = 1;                  // 1, 2, or 4
     TransportKind transport = TransportKind::None;
     PcieCommGroup* pcie_group = nullptr; // Required when transport == PcieP2p
-    std::string peer_ip;                 // Peer IP for RoCEv2 TCP bootstrap (Spark TP=2)
+    std::string peer_ip;                 // RoCEv2 TCP bootstrap: the peer (TP=2) or rank 0 (TP=4)
     int tcp_port = 29620;
-    std::vector<std::string> ib_devs;    // Up to 2 RoCE HCAs (Spark TP=2)
+    std::vector<std::string> ib_devs;    // Up to 2 RoCE HCAs (Spark)
     int gid_index = -1;                  // -1 = auto-select RoCEv2 IPv4 GID
     int traffic_class = 0;
     size_t max_buf_bytes = kDefaultBufBytes;
@@ -231,13 +240,42 @@ public:
     bool allgather_small(const void* send_buf, void* recv_all_buf, size_t nbytes);
 
     // Raw RDMA P2P exchange (RoCEv2 mode only)
-    bool rdma_exchange_pinned(int slot, size_t nbytes);
-    bool rdma_post_pinned(int slot, size_t nbytes);
+    // `root >= 0`: only that rank's data is sent and it lands at offset 0 on the others.
+    bool rdma_exchange_pinned(int slot, size_t nbytes, int root = -1);
+    bool rdma_post_pinned(int slot, size_t nbytes, int root = -1);
     bool rdma_wait_pinned(int slot, size_t nbytes);
+    // More than two ranks: bytes [p * seg, (p + 1) * seg) of the send slot go to rank p.
+    bool rdma_scatter_pinned(int slot, size_t seg_bytes);
+    uint64_t mesh_fences() const noexcept;
 
-    // GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 only -> unlocks full 11-segment CUDA Graphs!)
+    // Peers in rank order, without this rank: peer_rank(0..n_peers()-1).
+    int n_peers() const noexcept { return world_size_ - 1; }
+    int peer_rank(int k) const noexcept { return k + (k >= rank_ ? 1 : 0); }
+    // Where rank `src`'s part of an `nbytes` exchange sits in the receive slot.
+    size_t recv_offset(int src, size_t nbytes) const noexcept {
+        return (world_size_ > 2) ? static_cast<size_t>(src) * roce_peer_stride(nbytes) : 0;
+    }
+    const void* recv_from(int slot, int src, size_t nbytes) const noexcept {
+        return static_cast<const uint8_t*>(h_recv_[slot]) + recv_offset(src, nbytes);
+    }
+    const void* d_recv_from(int slot, int src, size_t nbytes) const noexcept {
+        return static_cast<const uint8_t*>(d_recv_[slot]) + recv_offset(src, nbytes);
+    }
+    // Largest message every rank can send in one exchange.
+    size_t exchange_capacity() const noexcept {
+        return (world_size_ > 2) ? ((buf_bytes_ / static_cast<size_t>(world_size_)) & ~255ULL) : buf_bytes_;
+    }
+
+    // GPU-Direct Host-Proxy RoCE Ring (DGX Spark -> unlocks full 11-segment CUDA Graphs!)
     bool ring_active() const noexcept { return ring_active_; }
     void ring_note_submitted(uint64_t n_ops) noexcept { ring_expected_seq_ += n_ops; }
+    // Diagnostics: exchanges launched by the host, started on the GPU, and finished by the proxy thread.
+    void ring_progress(uint64_t& launched, uint64_t& started, uint64_t& finished) const noexcept {
+        const auto* c = static_cast<const CommRingCtrl*>(h_ring_ctrl_);
+        launched = ring_expected_seq_;
+        started  = c ? c->gpu_ready_seq : 0;
+        finished = c ? c->cpu_done_seq : 0;
+    }
     void reset_capture_ring_ops() noexcept { capture_ring_ops_ = 0; }
     uint64_t take_capture_ring_ops() noexcept { uint64_t v = capture_ring_ops_; capture_ring_ops_ = 0; return v; }
     bool ring_wait_idle();
@@ -258,8 +296,9 @@ public:
     void ring_signal_gpu(int slot, size_t nbytes, cudaStream_t stream);
     void ring_wait_gpu(cudaStream_t stream);
     // CUDA-Graph-safe raw byte exchange via GPU-Direct Host-Proxy RoCE Ring (nbytes % 16 == 0, <= 256 KiB).
-    // Copies `d_local` -> `d_send[slot]`, exchanges over RoCEv2, and copies `d_recv[slot]` -> `d_peer` with 0 host sync!
-    void ring_exchange_raw(const void* d_local, void* d_peer, size_t nbytes, cudaStream_t stream);
+    // Copies `d_local` -> `d_send[slot]`, exchanges over RoCEv2, and copies `d_recv[slot]` -> `d_peers` with 0 host sync!
+    // `d_peers` receives n_peers() blocks of `nbytes` in rank order (block 0 is rank 0's on every other rank).
+    void ring_exchange_raw(const void* d_local, void* d_peers, size_t nbytes, cudaStream_t stream);
     // Exact rank-ordered (r0 + r1 [+ r2 + r3] in FP32) BF16 AllReduce in-place on GPU buffer.
     void allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
 
@@ -315,6 +354,14 @@ public:
 
 private:
     struct Impl;
+    bool init_roce_pair(const CommConfig& cfg, std::string* err);
+    bool init_roce_mesh(const CommConfig& cfg, std::string* err);
+    bool tcp_allgather(const void* send_buf, void* recv_all_buf, size_t nbytes);
+#if defined(__CUDACC__) || defined(DS41J_WITH_CUDA)
+    void allreduce_bf16_mesh_bulk(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+    void allreduce_f32_mesh(const float* d_in, float* d_out_f32, __nv_bfloat16* d_out_bf16, size_t count, cudaStream_t stream);
+    void allgather_mesh(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
+#endif
     Impl* impl_ = nullptr;
     TransportKind transport_ = TransportKind::None;
     PcieCommGroup* pcie_group_ = nullptr;

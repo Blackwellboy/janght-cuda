@@ -370,8 +370,10 @@ void mhc_post_and_next_pre(
 // Fused RoCEv2 Reduce(branch + peer) + mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional FP8/INT8!
 void mhc_post_collapse_roce(
     const __nv_bfloat16* branch,
-    const __nv_bfloat16* branch_peer,
+    const __nv_bfloat16* branch_peer,   // world > 2: rank r's branch at r * peer_stride (elements)
     int rank,
+    int world,
+    size_t peer_stride,
     const __nv_bfloat16* h4_in,
     const float* prev_post,
     const float* prev_comb,

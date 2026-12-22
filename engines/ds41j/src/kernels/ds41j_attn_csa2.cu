@@ -380,11 +380,13 @@ __global__ void __launch_bounds__(512, 2) k_mhc_collapse_rsqrt(
 }
 
 // Fused Blackwell mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional MXFP8/INT8 + Optional RoCEv2 Peer Reduce!
+template <int WORLD>   // 2: at most one peer; 4: three peers, `peer_stride` elements apart by rank
 __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     const __nv_bfloat16* __restrict__ h4_in,       // [M, 4, 5120]
     const __nv_bfloat16* __restrict__ branch,      // [M, 5120]
     const __nv_bfloat16* __restrict__ branch_peer, // optional RoCEv2 peer [M, 5120] in pinned UMA RAM!
     int rank,
+    size_t peer_stride,
     const float* __restrict__ post,                // [M, 4]
     const float* __restrict__ comb,                // [M, 16]
     __nv_bfloat16* __restrict__ h4_out,            // [M, 4, 5120]
@@ -448,7 +450,25 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
             const uint4 v3 = __ldg(hi3 + i);
             uint4 vb = __ldg(br4 + i);
             uint32_t ub[4] = {vb.x, vb.y, vb.z, vb.w};
-            if (bp4 != nullptr) {
+            if constexpr (WORLD > 2) {
+                float fa[4], fb[4];
+#pragma unroll
+                for (int r = 0; r < WORLD; ++r) {
+                    const uint4 vr = (r == rank) ? vb : ld_cv_u4(bp4 + static_cast<size_t>(r) * (peer_stride >> 3) + i);
+                    const uint32_t ur[4] = {vr.x, vr.y, vr.z, vr.w};
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float a = __uint_as_float(ur[q] << 16), b = __uint_as_float(ur[q] & 0xffff0000u);
+                        fa[q] = (r == 0) ? a : fa[q] + a;
+                        fb[q] = (r == 0) ? b : fb[q] + b;
+                    }
+                }
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const __nv_bfloat162 s2 = __floats2bfloat162_rn(fa[q], fb[q]);
+                    ub[q] = *reinterpret_cast<const uint32_t*>(&s2);
+                }
+            } else if (bp4 != nullptr) {
                 const uint4 vp = ld_cv_u4(bp4 + i);
                 const uint32_t up[4] = {vp.x, vp.y, vp.z, vp.w};
 #pragma unroll
@@ -4485,8 +4505,8 @@ void mhc_post_and_next_pre(
         (M <= 32) ? out_x_i8_sc : nullptr,
         (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived, nullptr, nullptr, nullptr, 0u, 0u);
     } else {
-    k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
-        h4_in, branch, nullptr, 0, prev_post, prev_comb, h4_out,
+    k_mhc_post_combine_collapse_rsqrt<2><<<M, 512, 0, s>>>(
+        h4_in, branch, nullptr, 0, 0, prev_post, prev_comb, h4_out,
         next_prev_pre, next_norm_w, out_x, scr.d_rsqrt,
         (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
         (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
@@ -4508,6 +4528,8 @@ void mhc_post_collapse_roce(
     const __nv_bfloat16* branch,
     const __nv_bfloat16* branch_peer,
     int rank,
+    int world,
+    size_t peer_stride,
     const __nv_bfloat16* h4_in,
     const float* prev_post,
     const float* prev_comb,
@@ -4529,7 +4551,7 @@ void mhc_post_collapse_roce(
     uint32_t ring_nbytes
 ) {
     if (M <= 0) return;
-    if (const MhcSplit* sp = mhc_split(M)) {
+    if (const MhcSplit* sp = world == 2 ? mhc_split(M) : nullptr) {
     if (M * 8 <= current_device_sm_count())
     k_mhc_post_combine_collapse_split<1><<<dim3(M, 8, 1), 640, 0, s>>>(
         h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
@@ -4561,14 +4583,18 @@ void mhc_post_collapse_roce(
         (M <= 32) ? out_x_i8_sum8 : nullptr, M, sp->sums, sp->arrived,
         static_cast<uint4*>(ring_send), static_cast<comm::CommRingCtrl*>(ring_ctrl), sp->filled, ring_slot, ring_nbytes);
     } else {
-    k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
-        h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
-        next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
-        (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
-        (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
-        (M <= 32) ? out_x_i8 : nullptr,
-        (M <= 32) ? out_x_i8_sc : nullptr,
-        (M <= 32) ? out_x_i8_sum8 : nullptr, M);
+    auto launch = [&](auto kernel) {
+        kernel<<<M, 512, 0, s>>>(
+            h4_in, branch, branch_peer, rank, peer_stride, prev_post, prev_comb, h4_out,
+            next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
+            (M <= kMaxVerifyRows) ? out_x_fp8 : nullptr,
+            (M <= kMaxVerifyRows) ? out_x_sc_lin : nullptr,
+            (M <= 32) ? out_x_i8 : nullptr,
+            (M <= 32) ? out_x_i8_sc : nullptr,
+            (M <= 32) ? out_x_i8_sum8 : nullptr, M);
+    };
+    if (world == 2) launch(k_mhc_post_combine_collapse_rsqrt<2>);
+    else            launch(k_mhc_post_combine_collapse_rsqrt<4>);
     }
 }
 
