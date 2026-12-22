@@ -58,6 +58,12 @@ static int& short_prompt_most() {
 }
 static bool short_prompt(size_t len) { return len <= static_cast<size_t>(short_prompt_most()); }
 static bool may_reuse(int read_by, size_t len) { return read_by == 2 || read_by == (short_prompt(len) ? 1 : 0); }
+// Reading a long prompt fills layers 20-39 only near its end (forward_chunk's decoder pyramid). A prompt cancelled partway therefore has
+// nothing in them, and may only be carried on by a prompt whose own end is far enough away to fill them itself.
+static bool cut_ok(int clen, size_t prompt_len, int breakpoint) {
+    const int end = breakpoint > clen ? std::min(breakpoint, static_cast<int>(prompt_len)) : static_cast<int>(prompt_len);
+    return clen <= end - (kSwaWindow + 1) - (kNumLayers - 1 - kNumEncoderLayers) * (kSwaWindow - 1);
+}
 static double plan_rate() { return g_plan_tok / g_plan_ms; }
 // Several users: measured time of one shared pass. Every extra row costs about the same (4 rows 41 ms, 8 rows 62, 22 rows 118),
 // while step_tm_ charges later rows a third of that, so weak guesses looked worth sending. DS41J_MULTI_ROW_MS=0: old prices.
@@ -3491,6 +3497,7 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     attn::KvCheckpoint ck{};
     kv_pool_.capture_checkpoint(s, ck, stream_);
     ck.read_by = sl.read_by(ck.seq_len);
+    ck.cut = sl.cut;
     sl.checkpoints.push_back(std::move(ck));
 }
 
@@ -3659,6 +3666,7 @@ ds41_status_t Engine::submit_impl(
                 const int parked_len = kv_pool_.slot(i).seq_len;
                 // Prefer zero-copy `adopt_slot` strictly on ties (`>=`)!
                 if (parked_len > 0 && parked_len <= limit && may_reuse(ps.read_by(parked_len), prompt_len) &&
+                    (!ps.cut || cut_ok(parked_len, prompt_len, static_cast<int>(opts.cache_breakpoint))) &&
                     (parked_len > best_reuse_len ||
                      (parked_len == best_reuse_len && best_kind != MatchKind::LiveParkedAdopt))) {
                     best_kind = MatchKind::LiveParkedAdopt;
@@ -3670,7 +3678,8 @@ ds41_status_t Engine::submit_impl(
             // Check exact SWA+carry checkpoints (valid for Parked AND in-flight Decode/Prefill slots via COW!)
             for (int ci = 0; ci < static_cast<int>(ps.checkpoints.size()); ++ci) {
                 int clen = ps.checkpoints[ci].seq_len;
-                if (clen > 0 && clen <= limit && clen > best_reuse_len && may_reuse(ps.checkpoints[ci].read_by, prompt_len)) {
+                if (clen > 0 && clen <= limit && clen > best_reuse_len && may_reuse(ps.checkpoints[ci].read_by, prompt_len) &&
+                    (!ps.checkpoints[ci].cut || cut_ok(clen, prompt_len, static_cast<int>(opts.cache_breakpoint)))) {
                     best_kind = MatchKind::LiveSlotCkpt;
                     best_reuse_len = clen;
                     best_src = i;
@@ -3689,6 +3698,7 @@ ds41_status_t Engine::submit_impl(
             for (int ci = 0; ci < static_cast<int>(pe.checkpoints.size()); ++ci) {
                 int clen = pe.checkpoints[ci].seq_len;
                 if (clen <= 0 || clen > limit || !may_reuse(pe.checkpoints[ci].read_by, prompt_len)) continue;
+                if (pe.checkpoints[ci].cut && !cut_ok(clen, prompt_len, static_cast<int>(opts.cache_breakpoint))) continue;
                 bool better = (clen > best_reuse_len) ||
                               (clen == best_reuse_len && cand_kind == MatchKind::PoolGpu && best_kind == MatchKind::PoolHost);
                 if (better) {
@@ -3740,6 +3750,7 @@ ds41_status_t Engine::submit_impl(
     sl.prompt_len = static_cast<int>(prompt_len);
     sl.short_read = short_prompt(prompt_len);
     sl.mixed = from_mixed;
+    sl.cut = false;
     sl.prefill_done = 0;
     sl.generated = 0;
     sl.pending_tok = -1;
@@ -3880,7 +3891,7 @@ ds41_status_t Engine::submit_ex(
                 return 0ULL;
             };
             auto probe_cand = [&](const std::vector<int32_t>& ctoks, const std::vector<VlSpanMeta>& cvl,
-                                  int full_len, int full_by, const std::vector<attn::KvCheckpoint>& cks) {
+                                  int full_len, int full_by, bool full_cut, const std::vector<attn::KvCheckpoint>& cks) {
                 const int max_cmp = static_cast<int>(std::min<size_t>(ctoks.size(), prompt_len));
                 int match = 0;
                 while (match < max_cmp && ctoks[match] == prompt_tokens[match]) ++match;
@@ -3891,20 +3902,23 @@ ds41_status_t Engine::submit_ex(
                     }
                 }
                 const int limit = std::min(match, static_cast<int>(prompt_len) - 1);
-                if (full_len > 0 && full_len <= limit && full_len > expected_cached && may_reuse(full_by, prompt_len)) expected_cached = full_len;
+                const int bp = static_cast<int>(sopts.cache_breakpoint);
+                if (full_len > 0 && full_len <= limit && full_len > expected_cached && may_reuse(full_by, prompt_len) &&
+                    (!full_cut || cut_ok(full_len, prompt_len, bp))) expected_cached = full_len;
                 for (const auto& ck : cks) {
-                    if (ck.seq_len > 0 && ck.seq_len <= limit && ck.seq_len > expected_cached && may_reuse(ck.read_by, prompt_len)) expected_cached = ck.seq_len;
+                    if (ck.seq_len > 0 && ck.seq_len <= limit && ck.seq_len > expected_cached && may_reuse(ck.read_by, prompt_len) &&
+                        (!ck.cut || cut_ok(ck.seq_len, prompt_len, bp))) expected_cached = ck.seq_len;
                 }
             };
             for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
                 const auto& ps = slots_[i];
                 if (ps.state == SlotState::Free || ps.bypass_cache || ps.cache_salt_hash != sopts.cache_salt_hash) continue;
                 int full_len = (ps.state == SlotState::Parked) ? kv_pool_.slot(i).seq_len : 0;
-                probe_cand(ps.tokens, ps.vl_spans, full_len, ps.read_by(full_len), ps.checkpoints);
+                probe_cand(ps.tokens, ps.vl_spans, full_len, ps.read_by(full_len), ps.cut, ps.checkpoints);
             }
             for (const auto& pe : parked_pool_) {
                 if (pe.cache_salt_hash != sopts.cache_salt_hash) continue;
-                probe_cand(pe.tokens, pe.vl_spans, 0, 0, pe.checkpoints);
+                probe_cand(pe.tokens, pe.vl_spans, 0, 0, false, pe.checkpoints);
             }
         }
 
@@ -3956,6 +3970,7 @@ ds41_status_t Engine::cancel_impl(uint64_t request_id) {
                 engram_.wait_prefetch(0);
                 next_l1_prefetched_ = false;
             }
+            slots_[i].cut = slots_[i].state == SlotState::Prefill;
             park_or_free_slot(i, /*allow_park=*/true);
             return DS41_OK;
         }

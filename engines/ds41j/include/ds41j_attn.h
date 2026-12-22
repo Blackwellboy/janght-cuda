@@ -81,6 +81,7 @@ struct SlotKvState {
 struct KvCheckpoint {
     int seq_len = 0;
     int read_by = 0;            // 0: prompt read by the long routine, 1: by the short one, 2: holds written words too
+    bool cut = false;           // reading was stopped here: layers 20-39 hold nothing yet (see Engine::cut_ok)
     int comp_len[4] = {0, 0, 0, 0};
     int carry_valid[3] = {0, 0, 0};
     int carry_pos[3] = {-1, -1, -1};

@@ -98,6 +98,7 @@ private:
         bool bypass_cache = false;
         bool short_read = false;            // prompt short enough for the writing path's expert kernels (whole length, so caching cannot change it)
         bool mixed = false;                 // started from a saved point that holds written words
+        bool cut = false;                   // cancelled while its prompt was still being read
         int read_by(int seq_len) const { return (mixed || seq_len > prompt_len) ? 2 : (short_read ? 1 : 0); }
         int  cache_breakpoint = 0;          // optional explicit prompt checkpoint offset (Anthropic cache_control!)
         int  last_ckpt_gen = 0;             // generated count at last periodic decode checkpoint
