@@ -274,7 +274,6 @@ private:
     bool evict_one_gpu_prefix_entry(int protect_slot = -1, uint64_t protect_entry_id = 0);
     bool evict_one_host_prefix_entry(uint64_t protect_entry_id = 0);
     void free_pool_entry(size_t idx);
-    bool reading_settings_agree();
     bool ensure_kv_capacity(int slot_idx, int target_seq_len);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
@@ -319,6 +318,16 @@ private:
     cudaEvent_t  ev_ffn_rs_[2]   = {nullptr, nullptr};
     LoadedRankWeights weights_;
     uint8_t*     d_embed_full_slab_ = nullptr; // Startup-replicated full embed on 2x Spark RoCEv2 (0 B on 1x/RTX PRO)
+    // All 64 heads of the encoder layers' head-split attention weights (DS41J_SPARK_HEADS=1 on four Sparks; empty otherwise)
+    struct FullAttn { MxFp8Linear wq_b, wo_a, wo_b; const float* attn_sink = nullptr; };
+    std::vector<FullAttn> full_attn_;
+    uint8_t*     d_full_attn_slab_ = nullptr;
+    uint8_t*     d_full_attn_parts_ = nullptr;   // scratch, only during startup
+    size_t       full_attn_bytes_ = 0;
+    bool reading_settings_agree();
+    bool alloc_full_attn();
+    void drop_full_attn();
+    template <typename G> void gather_full_attn(G&& gather);
     AffineLinear embed_active_{};
     int          embed_vocab_off_ = 0;
     dspark::C1StepTimeModel step_tm_{};

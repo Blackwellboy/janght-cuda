@@ -300,6 +300,20 @@ static bool is_idx_src_layer(int l) {
 
 } // namespace
 
+// ============================================================================
+// Lifecycle: init / destroy / info / metrics
+// ============================================================================
+Engine::~Engine() { destroy(); }
+
+// The encoder layers' head-split attention weights for all 64 heads (DS41J_SPARK_HEADS=1). Per layer, each on a 256-byte border:
+// wq_b, wo_a, wo_b as weight + scales + scales in the prefill layout, then attn_sink.
+static size_t align256(size_t n) { return (n + 255ULL) & ~size_t{255}; }
+
+static size_t mxfp8_slab_bytes(int N, int K) {
+    const size_t w = static_cast<size_t>(N) * K;
+    return align256(w) + align256(w / 32) + align256(kernels::mxfp8_swizzled_scale_bytes(N, K));
+}
+
 // These settings decide which exchanges a prompt read makes. If one rank differs, the ranks wait for each other forever, so every
 // rank refuses to start instead. (The piece size comes from rank 0, and DS41J_SPARK_HEADS / _KV_TAIL turn off together.)
 bool Engine::reading_settings_agree() {
@@ -329,10 +343,106 @@ bool Engine::reading_settings_agree() {
     return same;
 }
 
-// ============================================================================
-// Lifecycle: init / destroy / info / metrics
-// ============================================================================
-Engine::~Engine() { destroy(); }
+// Free memory for new GPU buffers. A Spark's GPU and CPU share it, and cudaMemGetInfo counts the page cache left by loading the
+// pack as used, although the kernel hands it back on demand: MemAvailable includes it.
+static size_t reclaimable_free_bytes(bool uma) {
+    size_t vfree = 0, vtot = 0;
+    CUDA_CHECK(cudaMemGetInfo(&vfree, &vtot));
+    if (FILE* f = uma ? std::fopen("/proc/meminfo", "r") : nullptr) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+        }
+        std::fclose(f);
+        vfree = std::max<size_t>(vfree, kb * 1024ULL);
+    }
+    return vfree;
+}
+
+bool Engine::alloc_full_attn() {
+    const int W = weights_.world_size;
+    size_t tot = 0;
+    for (int l = 0; l < kNumEncoderLayers; ++l) {
+        const auto& lw = weights_.layers[l];
+        if (!lw.wq_b.valid() || !lw.wo_a.valid() || !lw.wo_b.valid() || !lw.attn_sink) {
+            std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS: layer %d has no attention weights to gather\n", weights_.rank, l);
+            return false;
+        }
+        tot += mxfp8_slab_bytes(lw.wq_b.N * W, lw.wq_b.K) + mxfp8_slab_bytes(lw.wo_a.N * W, lw.wo_a.K) +
+               mxfp8_slab_bytes(lw.wo_b.N, lw.wo_b.K * W) + align256(kNumHeads * sizeof(float));
+    }
+    // Leave room for what is still to be allocated and for the caches.
+    const size_t avail = reclaimable_free_bytes(weights_.is_uma);
+    const bool room = avail >= tot + (10ULL << 30);
+    // The gather's scratch too, before the Sparks agree: nothing may fail on one of them after that.
+    const auto& wo_b = weights_.layers[0].wo_b;
+    if (!room || cudaMalloc(&d_full_attn_slab_, tot) != cudaSuccess ||
+        cudaMalloc(&d_full_attn_parts_, static_cast<size_t>(W) * wo_b.N * wo_b.K) != cudaSuccess) {
+        drop_full_attn();
+        std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS: %s (needs %.1f GiB plus 10 spare, %.1f GiB free)\n", weights_.rank,
+                    room ? "allocation failed" : "not enough memory", tot / 1073741824.0, avail / 1073741824.0);
+        return false;
+    }
+    full_attn_bytes_ = tot;
+    return true;
+}
+
+void Engine::drop_full_attn() {
+    full_attn_.clear();
+    full_attn_bytes_ = 0;
+    if (d_full_attn_slab_) { cudaFree(d_full_attn_slab_); d_full_attn_slab_ = nullptr; }
+    if (d_full_attn_parts_) { cudaFree(d_full_attn_parts_); d_full_attn_parts_ = nullptr; }
+}
+
+template <typename G>
+void Engine::gather_full_attn(G&& gather) {
+    const size_t W = static_cast<size_t>(weights_.world_size);
+    uint8_t* at = d_full_attn_slab_;
+    auto take = [&](size_t n) { uint8_t* p = at; at += align256(n); return p; };
+
+    // wo_b is split by columns, so its parts arrive one after the other and are then laid side by side.
+    uint8_t* const d_parts = d_full_attn_parts_;
+    auto gather_cols = [&](const uint8_t* src, uint8_t* dst, size_t rows, size_t cols) {
+        gather(src, d_parts, rows * cols);
+        for (size_t p = 0; p < W; ++p) {
+            CUDA_CHECK(cudaMemcpy2DAsync(dst + p * cols, W * cols, d_parts + p * rows * cols, cols, cols, rows, cudaMemcpyDeviceToDevice, stream_));
+        }
+    };
+    auto full = [&](const MxFp8Linear& part, bool by_col) {
+        MxFp8Linear f;
+        f.N = by_col ? part.N : part.N * static_cast<int>(W);
+        f.K = by_col ? part.K * static_cast<int>(W) : part.K;
+        const size_t w = static_cast<size_t>(f.N) * f.K, rows = part.N, cols = part.K;
+        uint8_t* weight = take(w);
+        uint8_t* raw = take(w / 32);
+        uint8_t* swz = take(kernels::mxfp8_swizzled_scale_bytes(f.N, f.K));
+        if (by_col) {
+            gather_cols(part.weight, weight, rows, cols);
+            gather_cols(part.scales_raw, raw, rows, cols / 32);
+        } else {
+            gather(part.weight, weight, rows * cols);
+            gather(part.scales_raw, raw, rows * cols / 32);
+        }
+        kernels::mxfp8_swizzle_scales_gpu(raw, swz, f.N, f.K, stream_);
+        f.weight = weight; f.scales_raw = raw; f.scales_swz = swz;
+        return f;
+    };
+    full_attn_.resize(kNumEncoderLayers);
+    for (int l = 0; l < kNumEncoderLayers; ++l) {
+        const auto& lw = weights_.layers[l];
+        auto& fa = full_attn_[l];
+        fa.wq_b = full(lw.wq_b, false);
+        fa.wo_a = full(lw.wo_a, false);
+        fa.wo_b = full(lw.wo_b, true);
+        uint8_t* sink = take(kNumHeads * sizeof(float));
+        gather(lw.attn_sink, sink, kNumHeads / W * sizeof(float));
+        fa.attn_sink = reinterpret_cast<const float*>(sink);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cudaFree(d_full_attn_parts_);
+    d_full_attn_parts_ = nullptr;
+}
 
 ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::PcieCommGroup* pcie_group) {
     destroy();
@@ -608,6 +718,25 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
 
     // Startup-replicate full embed [129280, 5120] on multi-Spark RoCEv2 (~269 MiB per rank at TP=2) ->
     // eliminates embed AllReduce at the start of EVERY target & DSpark step! (0 B on 1x / RTX PRO!)
+    auto allgather_bytes = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
+        const int my_r = weights_.rank;
+        CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(my_r) * rank_b,
+                                   d_src, rank_b, cudaMemcpyDeviceToDevice, stream_));
+        const size_t cap = comm_.exchange_capacity();
+        for (size_t off = 0; off < rank_b; off += cap) {
+            const size_t cur = std::min(cap, rank_b - off);
+            CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(0),
+                                       static_cast<const uint8_t*>(d_src) + off,
+                                       cur, cudaMemcpyDeviceToDevice, stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (!comm_.rdma_exchange_pinned(0, cur)) die("Startup weight replication RDMA failed");
+            for (int k = 0; k < comm_.n_peers(); ++k) {
+                const int p = comm_.peer_rank(k);
+                CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(p) * rank_b + off,
+                                           comm_.d_recv_from(0, p, cur), cur, cudaMemcpyDeviceToDevice, stream_));
+            }
+        }
+    };
     embed_active_    = weights_.embed;
     embed_vocab_off_ = vocab_offset_;
     if (weights_.is_uma && comm_.is_distributed() && !comm_.is_pcie_p2p() && weights_.embed.valid()) {
@@ -618,26 +747,19 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         const size_t off_sc = (W * w_rank_b + 255ULL) & ~255ULL;
         const size_t off_bi = (off_sc + W * sb_rank_b + 255ULL) & ~255ULL;
         const size_t tot_b  = off_bi + W * sb_rank_b;
-        if (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) {
-            auto allgather_bytes = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
-                const int my_r = weights_.rank;
-                CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(my_r) * rank_b,
-                                           d_src, rank_b, cudaMemcpyDeviceToDevice, stream_));
-                const size_t cap = comm_.exchange_capacity();
-                for (size_t off = 0; off < rank_b; off += cap) {
-                    const size_t cur = std::min(cap, rank_b - off);
-                    CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(0),
-                                               static_cast<const uint8_t*>(d_src) + off,
-                                               cur, cudaMemcpyDeviceToDevice, stream_));
-                    CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    if (!comm_.rdma_exchange_pinned(0, cur)) die("Startup embed replication RDMA failed");
-                    for (int k = 0; k < comm_.n_peers(); ++k) {
-                        const int p = comm_.peer_rank(k);
-                        CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(p) * rank_b + off,
-                                                   comm_.d_recv_from(0, p, cur), cur, cudaMemcpyDeviceToDevice, stream_));
-                    }
-                }
-            };
+        // Every rank or none: a rank without the copy would go on summing embeddings with peers that no longer do.
+        int32_t have = (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) ? 1 : 0;
+        if (!have) d_embed_full_slab_ = nullptr;
+        bool replicate = have != 0;
+        if (W == 4) {
+            int32_t all[comm::kMaxWorld]{};
+            if (!comm_.allgather_small(&have, all, sizeof(int32_t))) die("Embedding copy: allgather failed");
+            replicate = std::count(all, all + W, 1) == 4;
+        }
+        if (!replicate) {
+            if (d_embed_full_slab_) { cudaFree(d_embed_full_slab_); d_embed_full_slab_ = nullptr; }
+            std::printf("[ds41j] Rank %d: no embedding copy on any rank (%s)\n", weights_.rank, have ? "a peer lacks the memory" : "not enough memory here");
+        } else {
             allgather_bytes(em.weight, d_embed_full_slab_,          w_rank_b);
             allgather_bytes(em.scales, d_embed_full_slab_ + off_sc, sb_rank_b);
             allgather_bytes(em.biases, d_embed_full_slab_ + off_bi, sb_rank_b);
@@ -654,6 +776,24 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             embed_vocab_off_     = 0;
             std::printf("[ds41j] Rank %d: Replicated full embed [V=%d, %.1f MiB] (0 embed AllReduce!)\n",
                         weights_.rank, embed_active_.N, tot_b / (1024.0 * 1024.0));
+        }
+    }
+
+    // DS41J_SPARK_HEADS=1 (four Sparks, with DS41J_SPARK_SHARD=1): while reading, each Spark runs all 64 heads for its own rows.
+    // The packs hold a quarter of the heads per Spark, so the encoder layers' head-split weights are gathered once here.
+    if (weights_.world_size == 4 && !comm_.is_pcie_p2p()) {
+        const char* env = std::getenv("DS41J_SPARK_HEADS");
+        const bool want = env != nullptr && std::atoi(env) != 0;
+        if (want && !comm_.ring_bulk_ok()) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS needs DS41J_SPARK_SHARD=1 and the RoCE ring\n", weights_.rank);
+        int32_t have = (want && comm_.ring_bulk_ok() && alloc_full_attn()) ? 1 : 0;
+        int32_t all[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&have, all, sizeof(int32_t))) die("Full attention weights: allgather failed");
+        if (std::count(all, all + weights_.world_size, 1) == weights_.world_size) {
+            gather_full_attn(allgather_bytes);
+            std::printf("[ds41j] Rank %d: all heads for %d layers (%.2f GiB)\n", weights_.rank, kNumEncoderLayers, full_attn_bytes_ / 1073741824.0);
+        } else {
+            drop_full_attn();
+            if (want) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS is off on all Sparks (the ones that could not turn it on say why above)\n", weights_.rank);
         }
     }
 
@@ -823,6 +963,7 @@ void Engine::destroy() {
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(d_ord_inv_freq_); freep(d_yarn_inv_freq_);
     freep(d_embed_full_slab_);
+    drop_full_attn();
     freep(d_tokens_); freep(d_img_mask_); freep(d_emb_); freep(d_h4_a_); freep(d_h4_b_);
     freep(d_pre_a_); freep(d_pre_b_); freep(d_post_); freep(d_comb_);
     freep(d_x_norm_); freep(d_qr_); freep(d_q_); freep(d_kv_win_);
@@ -1283,6 +1424,7 @@ void Engine::forward_chunk(
             const int ksrc  = kv_src_idx_for_layer(l);
             const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
             const bool is_kv_or_idx = is_kv_src_layer(l) || is_idx_src_layer(l);
+            const bool own_heads = !full_attn_.empty();   // all 64 heads for this Spark's rows, instead of its heads for all rows
 
             auto emit_qkv_half = [&](int h, const LayerWeights& tgt_lw, const double* tgt_inv_f) {
                 const int l0 = h * M_h_loc;
@@ -1298,13 +1440,15 @@ void Engine::forward_chunk(
                 CUDA_CHECK(cudaEventRecord(ev_qkv_[h], stream_));
             };
 
-            auto emit_ag_att_half = [&](int h, bool need_x) {
+            auto emit_ag_att_half = [&](int h, bool need_x, bool need_qr) {
                 const int l0 = h * M_h_loc;
                 const int g0 = h * M_h + rank * M_h_loc;
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_qkv_[h], 0));
-                comm_.allgather_bf16(d_qr_ + static_cast<size_t>(g0) * kQLoraRank,
-                                     d_qr_ + static_cast<size_t>(h * M_h) * kQLoraRank,
-                                     static_cast<size_t>(M_h_loc) * kQLoraRank, stream_comm_);
+                if (need_qr) {
+                    comm_.allgather_bf16(d_qr_ + static_cast<size_t>(g0) * kQLoraRank,
+                                         d_qr_ + static_cast<size_t>(h * M_h) * kQLoraRank,
+                                         static_cast<size_t>(M_h_loc) * kQLoraRank, stream_comm_);
+                }
                 comm_.allgather_bf16(d_kv_win_ + static_cast<size_t>(g0) * kHeadDim,
                                      d_kv_win_ + static_cast<size_t>(h * M_h) * kHeadDim,
                                      static_cast<size_t>(M_h_loc) * kHeadDim, stream_comm_);
@@ -1316,13 +1460,48 @@ void Engine::forward_chunk(
                 CUDA_CHECK(cudaEventRecord(ev_ag_att_[h], stream_comm_));
             };
 
+            // This Spark's rows of half h with all heads: queries, then attention + output into its rows of d_branch_ (nothing to sum).
+            auto own_queries = [&](int h) {
+                const int g0 = h * M_h + rank * M_h_loc;
+                kernels::mxfp8_linear(mws_, d_qr_ + static_cast<size_t>(g0) * kQLoraRank, full_attn_[l].wq_b, d_q_, M_h_loc, stream_);
+                kernels::rope_apply_pos(d_q_, start_pos + g0, inv_f, M_h_loc, kNumHeads, kHeadDim, stream_, false);
+            };
+            auto own_attention = [&](int h) {
+                const auto& fa = full_attn_[l];
+                const int g0 = h * M_h + rank * M_h_loc;
+                const __nv_bfloat16* kv0 = d_kv_win_ + static_cast<size_t>(g0) * kHeadDim;
+                // The window reaches 127 rows back, into rows whose queries other Sparks run: put them in the ring first.
+                const int back = std::min(g0, kSwaWindow);
+                if (back > 0) {
+                    attn::kv_commit_swa_ring(kv_pool_, slot_idx, l, kv0 - static_cast<size_t>(back) * kHeadDim, start_pos + g0 - back, back, stream_);
+                }
+                const size_t m_pad = static_cast<size_t>((M_h_loc + 127) & ~127);
+                const size_t fp8_b = static_cast<size_t>(kOGroups) * M_h_loc * 4096ULL;
+                const bool fuse_q = !kernels::exact_batch_mode() && fa.wo_a.scales_swz != nullptr &&
+                                    fp8_b + kOGroups * m_pad * 128ULL <=
+                                        static_cast<size_t>(max_prefill_chunk_) * heads_local_ * kHeadDim * sizeof(__nv_bfloat16);
+                uint8_t* fp8 = fuse_q ? reinterpret_cast<uint8_t*>(d_attn_out_) : nullptr;
+                attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
+                                             d_q_, kv0, fa.attn_sink, d_attn_out_,
+                                             start_pos + g0, M_h_loc, kNumHeads, stream_, inv_f,
+                                             fp8, fuse_q ? fp8 + fp8_b : nullptr,
+                                             /*fuse_commit_swa=*/false,
+                                             /*out_fp8_swz128x4=*/fuse_q,
+                                             /*topk_row_off=*/g0);
+                kernels::mxfp8_grouped_woa(mws_, d_attn_out_, fa.wo_a, d_o_mid_, M_h_loc, kOGroups, stream_,
+                                           /*x_already_quantized=*/fuse_q, /*quant_out_for_next=*/false);
+                kernels::mxfp8_linear(mws_, d_o_mid_, fa.wo_b, d_branch_ + static_cast<size_t>(g0) * kHiddenSize, M_h_loc, stream_, /*x_already_quantized=*/false);
+                // Leave the ring as the chunk's last rows, as the head-split path does.
+                if (h == 1) attn::kv_commit_swa_ring(kv_pool_, slot_idx, l, d_kv_win_, start_pos, M, stream_);
+            };
+
             // 1. Attention Prep + AllGather for Half 0 & Half 1
             if (!ce_prev_h0_prepared) {
                 kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, lw.hc_attn,
                                           static_cast<const __nv_bfloat16*>(lw.attn_norm),
                                           d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
                 emit_qkv_half(0, lw, inv_f);
-                emit_ag_att_half(0, is_kv_or_idx);
+                emit_ag_att_half(0, is_kv_or_idx, !own_heads || is_idx_src_layer(l));
 
                 kernels::mhc_pre_and_norm(d_h4_a_ + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
                                           d_pre_a_ + static_cast<size_t>(M_h_loc) * kHcMult, lw.hc_attn,
@@ -1332,7 +1511,7 @@ void Engine::forward_chunk(
                                           d_comb_  + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
                                           d_emb_   + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
                 emit_qkv_half(1, lw, inv_f);
-                emit_ag_att_half(1, is_kv_or_idx);
+                emit_ag_att_half(1, is_kv_or_idx, !own_heads || is_idx_src_layer(l));
             } else {
                 // Half 0 mHC + QKV + Attn AG(0) already launched at end of Layer l-1!
                 // Now wait FFN RS(1) and run Half 1 mHC + QKV (overlapped with Attn AG(0)!)
@@ -1350,15 +1529,18 @@ void Engine::forward_chunk(
                     d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
                     d_emb_    + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
                 emit_qkv_half(1, lw, inv_f);
-                emit_ag_att_half(1, is_kv_or_idx);
+                emit_ag_att_half(1, is_kv_or_idx, !own_heads || is_idx_src_layer(l));
                 ce_prev_h0_prepared     = false;
                 ce_prev_ffn_rs1_pending = false;
             }
 
             // 2. Half 0 wq_b + RoPE (overlaps with Attn AG(1)!)
+            if (own_heads) own_queries(0);   // needs only this Spark's rows, so it runs before the wait
             CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[0], 0));
-            kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M_h, stream_);
-            kernels::rope_apply_pos(d_q_, start_pos, inv_f, M_h, heads_local_, kHeadDim, stream_, false);
+            if (!own_heads) {
+                kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M_h, stream_);
+                kernels::rope_apply_pos(d_q_, start_pos, inv_f, M_h, heads_local_, kHeadDim, stream_, false);
+            }
 
             // 3. KV Compress + Indexer + DCP Staging ONCE on Full M (only Layers 2, 8, 14)
             if (is_kv_or_idx) {
@@ -1391,16 +1573,20 @@ void Engine::forward_chunk(
                                                          static_cast<size_t>(o_groups_local_) * M_h * 4096ULL) : nullptr;
 
             // 4. Half 0 FlashAttention + wo_a + wo_b -> d_branch_[0..M_h-1]
-            attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
-                                         d_q_, d_kv_win_, lw.attn_sink, d_attn_out_,
-                                         start_pos, M_h, heads_local_, stream_, inv_f,
-                                         att_fp8_dst_h, att_sc_dst_h,
-                                         /*fuse_commit_swa=*/true,
-                                         /*out_fp8_swz128x4=*/fuse_att_q_swz_h,
-                                         /*topk_row_off=*/0);
-            kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_h, o_groups_local_, stream_,
-                                       /*x_already_quantized=*/fuse_att_q_swz_h, /*quant_out_for_next=*/false);
-            kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M_h, stream_, /*x_already_quantized=*/false);
+            if (own_heads) {
+                own_attention(0);
+            } else {
+                attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
+                                             d_q_, d_kv_win_, lw.attn_sink, d_attn_out_,
+                                             start_pos, M_h, heads_local_, stream_, inv_f,
+                                             att_fp8_dst_h, att_sc_dst_h,
+                                             /*fuse_commit_swa=*/true,
+                                             /*out_fp8_swz128x4=*/fuse_att_q_swz_h,
+                                             /*topk_row_off=*/0);
+                kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_h, o_groups_local_, stream_,
+                                           /*x_already_quantized=*/fuse_att_q_swz_h, /*quant_out_for_next=*/false);
+                kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M_h, stream_, /*x_already_quantized=*/false);
+            }
             CUDA_CHECK(cudaEventRecord(ev_att_[0], stream_));
 
             // 5. Async Half 0: Attn RS(0) [stream_comm_] -> mHC+Router(0) [stream_aux_] -> FFN AG(0) [stream_comm_]
@@ -1412,7 +1598,7 @@ void Engine::forward_chunk(
                 float*   wts_loc0 = moe_ws_.d_topk_wts + static_cast<size_t>(g0) * kTopK;
 
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_att_[0], 0));
-                comm_.reduce_scatter_bf16(d_branch_, br_loc0, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                if (!own_heads) comm_.reduce_scatter_bf16(d_branch_, br_loc0, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
                 CUDA_CHECK(cudaEventRecord(ev_att_rs_[0], stream_comm_));
 
                 CUDA_CHECK(cudaStreamWaitEvent(stream_aux_, ev_att_rs_[0], 0));
@@ -1435,22 +1621,27 @@ void Engine::forward_chunk(
             }
 
             // 6. Half 1 wq_b + RoPE + FlashAttention + wo_a + wo_b -> d_branch_[M_h..2*M_h-1]
+            if (own_heads) own_queries(1);
             if (!is_kv_or_idx) {
                 CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[1], 0));
             }
-            kernels::mxfp8_linear(mws_, d_qr_ + static_cast<size_t>(M_h) * kQLoraRank, lw.wq_b, d_q_, M_h, stream_);
-            kernels::rope_apply_pos(d_q_, start_pos + M_h, inv_f, M_h, heads_local_, kHeadDim, stream_, false);
-            attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
-                                         d_q_, d_kv_win_ + static_cast<size_t>(M_h) * kHeadDim,
-                                         lw.attn_sink, d_attn_out_,
-                                         start_pos + M_h, M_h, heads_local_, stream_, inv_f,
-                                         att_fp8_dst_h, att_sc_dst_h,
-                                         /*fuse_commit_swa=*/true,
-                                         /*out_fp8_swz128x4=*/fuse_att_q_swz_h,
-                                         /*topk_row_off=*/M_h);
-            kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_h, o_groups_local_, stream_,
-                                       /*x_already_quantized=*/fuse_att_q_swz_h, /*quant_out_for_next=*/false);
-            kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_, /*x_already_quantized=*/false);
+            if (own_heads) {
+                own_attention(1);
+            } else {
+                kernels::mxfp8_linear(mws_, d_qr_ + static_cast<size_t>(M_h) * kQLoraRank, lw.wq_b, d_q_, M_h, stream_);
+                kernels::rope_apply_pos(d_q_, start_pos + M_h, inv_f, M_h, heads_local_, kHeadDim, stream_, false);
+                attn::csa2_sparse_flash_attn(kv_pool_, aws_, slot_idx, l, ksrc, ratio,
+                                             d_q_, d_kv_win_ + static_cast<size_t>(M_h) * kHeadDim,
+                                             lw.attn_sink, d_attn_out_,
+                                             start_pos + M_h, M_h, heads_local_, stream_, inv_f,
+                                             att_fp8_dst_h, att_sc_dst_h,
+                                             /*fuse_commit_swa=*/true,
+                                             /*out_fp8_swz128x4=*/fuse_att_q_swz_h,
+                                             /*topk_row_off=*/M_h);
+                kernels::mxfp8_grouped_woa(mws_, d_attn_out_, lw.wo_a, d_o_mid_, M_h, o_groups_local_, stream_,
+                                           /*x_already_quantized=*/fuse_att_q_swz_h, /*quant_out_for_next=*/false);
+                kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_, /*x_already_quantized=*/false);
+            }
             CUDA_CHECK(cudaEventRecord(ev_att_[1], stream_));
 
             // 7. Kick Attn RS(1) on `stream_comm_`; CONCURRENTLY run Shared Expert on Half 0!
@@ -1461,8 +1652,10 @@ void Engine::forward_chunk(
                 float*   wts_loc1 = moe_ws_.d_topk_wts + static_cast<size_t>(g1) * kTopK;
 
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_att_[1], 0));
-                comm_.reduce_scatter_bf16(d_branch_ + static_cast<size_t>(M_h) * kHiddenSize,
-                                          br_loc1, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                if (!own_heads) {
+                    comm_.reduce_scatter_bf16(d_branch_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                              br_loc1, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                }
                 CUDA_CHECK(cudaEventRecord(ev_att_rs_[1], stream_comm_));
 
                 // Wait Half 0 FFN AG (already completed during Attn(1)!) & run Shared(0) -> d_branch_[0..M_h-1]
@@ -1584,7 +1777,7 @@ void Engine::forward_chunk(
                                                static_cast<const __nv_bfloat16*>(nlw.attn_norm),
                                                d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
                 emit_qkv_half(0, nlw, ninv_f);
-                emit_ag_att_half(0, next_kv_or_idx);
+                emit_ag_att_half(0, next_kv_or_idx, !own_heads || is_idx_src_layer(nl));
                 ce_prev_h0_prepared     = true;
                 ce_prev_ffn_rs1_pending = true;
             } else {
