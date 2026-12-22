@@ -795,6 +795,15 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             drop_full_attn();
             if (want) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS is off on all Sparks (the ones that could not turn it on say why above)\n", weights_.rank);
         }
+        // DS41J_SPARK_KV_TAIL=1 (with DS41J_SPARK_HEADS): each Spark sends only the last 128 window-KV rows of its block,
+        // the only rows another Spark reads (its window start and the chunk's last rows). Idea and name from ds41-fast's
+        // boundary-only SWA gather (DS41_PREFILL_SWA_BOUNDARY_AG, github.com/knapcio/ds41-fast, MIT). Same bytes in the ring.
+        const char* tenv = std::getenv("DS41J_SPARK_KV_TAIL");
+        int32_t tail = (!full_attn_.empty() && tenv != nullptr && std::atoi(tenv) != 0) ? 1 : 0;
+        int32_t tails[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&tail, tails, sizeof(int32_t))) die("KV tail: allgather failed");
+        kv_tail_ = std::count(tails, tails + weights_.world_size, 1) == weights_.world_size;
+        if (tail && !kv_tail_) std::printf("[ds41j] Rank %d: DS41J_SPARK_KV_TAIL is off (every Spark needs it set)\n", weights_.rank);
     }
 
     if (!dspark_.init(weights_, static_cast<int>(cfg_.max_slots), aws_.split_kv_cap, d_ord_inv_freq_, &comm_, stream_,
@@ -826,6 +835,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     alloc(&d_qr_,        static_cast<size_t>(Mmax) * kQLoraRank);
     alloc(&d_q_,         static_cast<size_t>(Mmax) * heads_local_ * kHeadDim);
     alloc(&d_kv_win_,    static_cast<size_t>(Mmax) * kHeadDim);
+    if (kv_tail_) alloc(&d_kv_tail_, static_cast<size_t>(comm::kMaxWorld) * kSwaWindow * kHeadDim);
     alloc(&d_attn_out_,  static_cast<size_t>(Mmax) * heads_local_ * kHeadDim);
     alloc(&d_o_mid_,     static_cast<size_t>(Mmax) * o_groups_local_ * kOLoraRank);
     alloc(&d_branch_,    static_cast<size_t>(Mmax) * kHiddenSize);
@@ -966,7 +976,7 @@ void Engine::destroy() {
     drop_full_attn();
     freep(d_tokens_); freep(d_img_mask_); freep(d_emb_); freep(d_h4_a_); freep(d_h4_b_);
     freep(d_pre_a_); freep(d_pre_b_); freep(d_post_); freep(d_comb_);
-    freep(d_x_norm_); freep(d_qr_); freep(d_q_); freep(d_kv_win_);
+    freep(d_x_norm_); freep(d_qr_); freep(d_q_); freep(d_kv_win_); freep(d_kv_tail_);
     freep(d_attn_out_); freep(d_o_mid_); freep(d_branch_);
     d_engram_in_ = nullptr; // aliased onto d_q_
     if (!engram_kv_aliased_) freep(d_engram_kv_); else d_engram_kv_ = nullptr;
@@ -1449,9 +1459,21 @@ void Engine::forward_chunk(
                                          d_qr_ + static_cast<size_t>(h * M_h) * kQLoraRank,
                                          static_cast<size_t>(M_h_loc) * kQLoraRank, stream_comm_);
                 }
-                comm_.allgather_bf16(d_kv_win_ + static_cast<size_t>(g0) * kHeadDim,
-                                     d_kv_win_ + static_cast<size_t>(h * M_h) * kHeadDim,
-                                     static_cast<size_t>(M_h_loc) * kHeadDim, stream_comm_);
+                if (own_heads && kv_tail_ && M_h_loc >= kSwaWindow) {
+                    // Only the rows other Sparks read: the last 128 of each block (see DS41J_SPARK_KV_TAIL).
+                    const size_t tail_n = static_cast<size_t>(kSwaWindow) * kHeadDim;
+                    comm_.allgather_bf16(d_kv_win_ + static_cast<size_t>(g0 + M_h_loc - kSwaWindow) * kHeadDim, d_kv_tail_, tail_n, stream_comm_);
+                    for (int r = 0; r < W; ++r) {
+                        if (r == rank) continue;
+                        const size_t row = static_cast<size_t>(h * M_h + (r + 1) * M_h_loc - kSwaWindow);
+                        CUDA_CHECK(cudaMemcpyAsync(d_kv_win_ + row * kHeadDim, d_kv_tail_ + static_cast<size_t>(r) * tail_n,
+                                                   tail_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_comm_));
+                    }
+                } else {
+                    comm_.allgather_bf16(d_kv_win_ + static_cast<size_t>(g0) * kHeadDim,
+                                         d_kv_win_ + static_cast<size_t>(h * M_h) * kHeadDim,
+                                         static_cast<size_t>(M_h_loc) * kHeadDim, stream_comm_);
+                }
                 if (need_x) {
                     comm_.allgather_bf16(d_emb_ + static_cast<size_t>(l0) * kHiddenSize,
                                          d_x_norm_ + static_cast<size_t>(h * M_h) * kHiddenSize,

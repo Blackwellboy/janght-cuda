@@ -323,6 +323,8 @@ private:
     // All 64 heads of the encoder layers' head-split attention weights (DS41J_SPARK_HEADS=1 on four Sparks; empty otherwise)
     struct FullAttn { MxFp8Linear wq_b, wo_a, wo_b; const float* attn_sink = nullptr; };
     std::vector<FullAttn> full_attn_;
+    bool kv_tail_ = false;                     // DS41J_SPARK_KV_TAIL agreed on every Spark
+    __nv_bfloat16* d_kv_tail_ = nullptr;       // [kMaxWorld][kSwaWindow][kHeadDim]
     uint8_t*     d_full_attn_slab_ = nullptr;
     uint8_t*     d_full_attn_parts_ = nullptr;   // scratch, only during startup
     size_t       full_attn_bytes_ = 0;
