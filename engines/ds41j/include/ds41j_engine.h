@@ -159,6 +159,7 @@ private:
         PromptLogprobs = 5,
         Health = 6,
         Shutdown = 7,
+        StepAnswer = 8,   // a step that answers although a prompt is waiting to be read (rank 0 decides, see answer_next)
     };
 
     enum class LogitsMode : uint8_t {
@@ -204,7 +205,8 @@ private:
     );
     ds41_status_t cancel_impl(uint64_t request_id);
     ds41_status_t abort_all_impl();
-    ds41_status_t step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count);
+    ds41_status_t step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count, bool answer = false);
+    bool answer_next();
     ds41_status_t prompt_logprobs_impl(
         const int32_t* prompt_tokens,
         size_t prompt_len,
@@ -302,6 +304,7 @@ private:
     uint64_t tick_counter_ = 0;
     uint64_t startup_digest_ = 0;
     int next_decode_rr_ = 0;
+    int answers_since_read_ = 0;   // rank 0 only
 
     cudaStream_t stream_ = nullptr;
     cudaStream_t stream_aux_ = nullptr;

@@ -4591,7 +4591,27 @@ ds41_status_t Engine::abort_all() {
     return abort_all_impl();
 }
 
-ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count) {
+// DS41J_ANSWER_TURNS=N (0: off): while prompts wait to be read, take N answering steps after each piece that was read, so
+// users who are being answered do not stop until every waiting prompt is done. Only rank 0 decides; the others are told
+// through the step's opcode, so a different setting on one Spark cannot make them run different steps.
+bool Engine::answer_next() {
+    static const int turns = []() {
+        const char* e = std::getenv("DS41J_ANSWER_TURNS");
+        return e ? std::clamp(std::atoi(e), 0, 64) : 0;
+    }();
+    if (turns == 0) return false;
+    bool reading = false, answering = false;
+    for (const auto& sl : slots_) {
+        reading   = reading   || sl.state == SlotState::Prefill;
+        answering = answering || sl.state == SlotState::Decode;
+    }
+    if (!reading) { answers_since_read_ = turns; return false; }    // a new prompt gets its first piece at once
+    if (answering && answers_since_read_ < turns) { ++answers_since_read_; return true; }
+    answers_since_read_ = 0;
+    return false;
+}
+
+ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count, bool answer) {
     trim_checkpoints();
     if (out_count) *out_count = 0;
     size_t n_out = 0;
@@ -4606,7 +4626,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
 
     // 1. Prioritize any slot currently in Prefill (chunked up to max_prefill_chunk_ tokens!)
     int pf_slot = -1;
-    for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+    for (int i = 0; i < static_cast<int>(slots_.size()) && !answer; ++i) {   // `answer`: the answers' turn
         if (slots_[i].state == SlotState::Prefill) { pf_slot = i; break; }
     }
     if (pf_slot >= 0) {
@@ -6285,15 +6305,16 @@ ds41_status_t Engine::step(ds41_step_token_t* out_tokens, size_t max_out, size_t
         if (out_count) *out_count = 0;
         return run_worker_once();
     }
+    const bool answer = answer_next();
     if (comm_.is_distributed() && weights_.rank == 0) {
-        const uint32_t op = static_cast<uint32_t>(CtrlOp::Step);
+        const uint32_t op = static_cast<uint32_t>(answer ? CtrlOp::StepAnswer : CtrlOp::Step);
         // A step with no work never waits for rank 1, so it stays on TCP, which cannot overrun.
         bool work = false;
         for (const auto& sl : slots_) work = work || sl.state == SlotState::Prefill || sl.state == SlotState::Decode;
         uint32_t tcp_op = op;
         if (work) comm_.send_step(op); else comm_.bcast_ctrl(&tcp_op, sizeof(tcp_op));
     }
-    auto status = step_impl(out_tokens, max_out, out_count);
+    auto status = step_impl(out_tokens, max_out, out_count, answer);
     if (weights_.world_size == 4) comm_.check_tp4_fault();
     return status;
 }
@@ -6479,9 +6500,9 @@ ds41_status_t Engine::run_worker_once() {
         cancel_impl(rid);
     } else if (op == CtrlOp::AbortAll) {
         abort_all_impl();
-    } else if (op == CtrlOp::Step) {
+    } else if (op == CtrlOp::Step || op == CtrlOp::StepAnswer) {
         size_t cnt = 0;
-        step_impl(nullptr, 0, &cnt);
+        step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer);
     } else if (op == CtrlOp::PromptLogprobs) {
         uint64_t plen = 0;
         comm_.bcast_ctrl(&plen, sizeof(plen));
