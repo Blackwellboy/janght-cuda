@@ -662,7 +662,7 @@ private:
     SamSoftPriorTable*    h_sam_sp_pin_     = nullptr; // mapped-pinned 8 KiB SAM Soft Prior table!
     SamSoftPriorTable*    d_sam_sp_         = nullptr;
     void*                 d_uma_cand_local_ = nullptr; // [8] DsparkCand2Uma (256B) for in-graph RoCE ring!
-    void*                 d_uma_cand_peer_  = nullptr; // [8] DsparkCand2Uma (256B) for in-graph RoCE ring!
+    void*                 d_uma_cand_peer_  = nullptr; // [peers][8] DsparkCand2Uma for in-graph RoCE ring!
     void*                 h_cand2_pin_      = nullptr; // [16] DsparkCand2 mapped pinned
     void*                 d_cand2_pin_      = nullptr;
     bool           hfd_enabled_     = false;

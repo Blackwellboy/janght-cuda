@@ -2797,13 +2797,12 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_b1(
     const DsparkCand2Uma* __restrict__ local_c,
     const DsparkCand2Uma* __restrict__ peer_c,
     DsparkUmaMarkovState* __restrict__ st,
-    int j, int rank, int stop_min_j, float stop_conf_min, bool has_cf,
+    int j, int rank, int n_peers, int stop_min_j, float stop_conf_min, bool has_cf,
     int st_slot = 0
 ) {
     if (threadIdx.x != 0 || st->stopped[st_slot] != 0) return;
     DsparkCand2Uma win = local_c[0];
     if (peer_c != nullptr) {
-        const DsparkCand2Uma pc = peer_c[0];
         double  b1 = win.score, b2 = win.score2;
         int32_t i1 = win.id,    i2 = win.id2;
         auto merge_in = [&](double s, int32_t id) {
@@ -2811,11 +2810,13 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_b1(
             if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
             else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
         };
-        merge_in(pc.score,  pc.id);
-        merge_in(pc.score2, pc.id2);
+        for (int p = 0; p < n_peers; ++p) {
+            merge_in(peer_c[p].score,  peer_c[p].id);
+            merge_in(peer_c[p].score2, peer_c[p].id2);
+        }
         win.score  = b1; win.id  = i1;
         win.score2 = b2; win.id2 = i2;
-        if (rank == 1) win.conf = pc.conf;
+        if (rank != 0) win.conf = peer_c[0].conf;   // rank 0 decides
     }
     if (j < 8) {
         st->out_tok[st_slot][j]  = win.id;
@@ -3134,18 +3135,20 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_batch(
     const DsparkCandUma* __restrict__ local_c,
     const DsparkCandUma* __restrict__ peer_c,
     DsparkUmaMarkovState* __restrict__ st,
-    int B, int j, int rank, bool has_cf
+    int B, int j, int rank, int n_peers, bool has_cf
 ) {
     const int b = threadIdx.x;
     if (b >= B || st->stopped[b] != 0 || j >= st->k_req[b]) return;
     DsparkCandUma win = local_c[b];
     if (peer_c != nullptr) {
-        const DsparkCandUma pc = peer_c[b];
-        if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
-            win.score = pc.score;
-            win.id    = pc.id;
+        for (int p = 0; p < n_peers; ++p) {
+            const DsparkCandUma pc = peer_c[p * B + b];
+            if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
+                win.score = pc.score;
+                win.id    = pc.id;
+            }
         }
-        if (rank == 1) win.conf = pc.conf;
+        if (rank != 0) win.conf = peer_c[b].conf;   // rank 0 decides
     }
     st->out_tok[b][j]  = win.id;
     st->out_conf[b][j] = win.conf;
@@ -3518,7 +3521,7 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
         destroy();
         return false;
     }
-    // On RoCEv2 TP=2 (DGX Spark), replicate markov_embed (63 MiB total) once at boot ->
+    // On RoCEv2 (DGX Spark), replicate markov_embed (63 MiB total) once at boot ->
     // eliminates 5 blocking stream syncs + 5 RDMA me_vec round-trips on EVERY DSpark draft!
     if (comm != nullptr && comm->is_distributed() && !comm->is_pcie_p2p() && weights.dspark.markov_embed != nullptr) {
         const size_t per_rank_elems = static_cast<size_t>(v_local_) * kDsparkMarkovRank;
@@ -3538,7 +3541,7 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
             alloc(&d_blk_sc_uma_, 16ULL * 256ULL) &&
             alloc(&d_blk_id_uma_, 16ULL * 256ULL) &&
             cudaMalloc(&d_uma_cand_local_, 8ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
-            cudaMalloc(&d_uma_cand_peer_,  8ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
+            cudaMalloc(&d_uma_cand_peer_,  8ULL * (comm::kMaxWorld - 1) * sizeof(DsparkCand2Uma)) == cudaSuccess &&
             cudaHostAlloc(&h_b_slot_pin_, 16ULL * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_b_slot_uma_, h_b_slot_pin_, 0) == cudaSuccess &&
             cudaHostAlloc(&h_uma_mk_pin_, sizeof(DsparkUmaMarkovState), cudaHostAllocMapped) == cudaSuccess &&
@@ -5005,7 +5008,7 @@ int DsparkDrafter::draft_block_uma_v2(
                         comm.ring_exchange_raw(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
                     }
                     k_dspark_commit_uma_b1<<<1, 32, 0, stream>>>(
-                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, j, comm.rank(),
+                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, j, comm.rank(), comm.n_peers(),
                         stop_min_j, stop_conf_min, cf_w != nullptr);
                 }
             }
@@ -5130,7 +5133,6 @@ int DsparkDrafter::draft_block_uma_v2(
         DsparkCand2Uma win = *h_cand_loc;
         if (dist) {
             if (!comm.rdma_exchange_pinned(rslot, sizeof(DsparkCand2Uma))) die("DSpark Markov Top2 RDMA inline failed");
-            const DsparkCand2Uma peer_c = *reinterpret_cast<const DsparkCand2Uma*>(comm.recv_buf(rslot));
             double  b1 = win.score, b2 = win.score2;
             int32_t i1 = win.id,    i2 = win.id2;
             auto merge_in = [&](double s, int32_t id) {
@@ -5138,11 +5140,15 @@ int DsparkDrafter::draft_block_uma_v2(
                 if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
                 else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
             };
-            merge_in(peer_c.score,  peer_c.id);
-            merge_in(peer_c.score2, peer_c.id2);
+            for (int k = 0; k < comm.n_peers(); ++k) {
+                const int p = comm.peer_rank(k);
+                const auto& pc = *static_cast<const DsparkCand2Uma*>(comm.recv_from(rslot, p, sizeof(DsparkCand2Uma)));
+                merge_in(pc.score,  pc.id);
+                merge_in(pc.score2, pc.id2);
+                if (p == 0) win.conf = pc.conf;
+            }
             win.score  = b1; win.id  = i1;
             win.score2 = b2; win.id2 = i2;
-            if (comm.rank() == 1) win.conf = peer_c.conf;
         }
         return win;
     };
@@ -5300,7 +5306,7 @@ int DsparkDrafter::draft_block_uma_v2(
                     }
                     if (dist) comm.ring_exchange_raw(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
                     k_dspark_commit_uma_b1<<<1, 32, 0, stream>>>(
-                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, fj - 1, comm.rank(),
+                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, fj - 1, comm.rank(), comm.n_peers(),
                         /*stop_min_j=*/0, /*stop_conf_min=*/0.08f, cf_w != nullptr, f);
                 }
             }
@@ -5769,7 +5775,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
                     comm.ring_exchange_raw(loc_c, peer_c, static_cast<size_t>(B) * sizeof(DsparkCandUma), stream);
                 }
                 k_dspark_commit_uma_batch<<<1, 32, 0, stream>>>(
-                    loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, B, j, comm.rank(), cf_w != nullptr);
+                    loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, B, j, comm.rank(), comm.n_peers(), cf_w != nullptr);
             }
         }
     };
@@ -5879,24 +5885,25 @@ void DsparkDrafter::draft_block_batch_uma_v2(
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
 
-        const DsparkCandUma* peer_c = nullptr;
+        const size_t cand_bytes = static_cast<size_t>(B) * sizeof(DsparkCandUma);
         if (dist) {
-            if (!comm.rdma_exchange_pinned(rslot, static_cast<size_t>(B) * sizeof(DsparkCandUma))) {
+            if (!comm.rdma_exchange_pinned(rslot, cand_bytes)) {
                 die("Batched DSpark Markov RDMA inline failed");
             }
-            peer_c = reinterpret_cast<const DsparkCandUma*>(comm.recv_buf(rslot));
         }
 
         bool any_alive = false;
         for (int b = 0; b < B; ++b) {
             if (slot_done[b] || j >= K_req[b]) continue;
             DsparkCandUma win = h_cand_loc[b];
-            if (dist && peer_c) {
-                if (peer_c[b].score > win.score || (peer_c[b].score == win.score && peer_c[b].id < win.id)) {
-                    win.score = peer_c[b].score;
-                    win.id    = peer_c[b].id;
+            for (int k = 0; dist && k < comm.n_peers(); ++k) {
+                const int p = comm.peer_rank(k);
+                const auto& pc = static_cast<const DsparkCandUma*>(comm.recv_from(rslot, p, cand_bytes))[b];
+                if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
+                    win.score = pc.score;
+                    win.id    = pc.id;
                 }
-                if (comm.rank() == 1) win.conf = peer_c[b].conf;
+                if (p == 0) win.conf = pc.conf;
             }
             h_out_tokens[b][j] = win.id;
             if (h_out_conf) h_out_conf[b][j] = win.conf;

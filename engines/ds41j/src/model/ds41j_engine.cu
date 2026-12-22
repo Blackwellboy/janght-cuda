@@ -571,7 +571,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     CUDA_CHECK(cudaMalloc(&d_yarn_inv_freq_, 32ULL * sizeof(double)));
     kernels::rope_build_inv_freqs(d_ord_inv_freq_, d_yarn_inv_freq_, stream_);
 
-    // Startup-replicate full embed [129280, 5120] on 2x Spark RoCEv2 (~269 MiB/rank) ->
+    // Startup-replicate full embed [129280, 5120] on multi-Spark RoCEv2 (~269 MiB per rank at TP=2) ->
     // eliminates embed AllReduce at the start of EVERY target & DSpark step! (0 B on 1x / RTX PRO!)
     embed_active_    = weights_.embed;
     embed_vocab_off_ = vocab_offset_;
@@ -579,16 +579,16 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         const auto& em = weights_.embed;
         const size_t w_rank_b  = static_cast<size_t>(em.N) * ((static_cast<size_t>(em.K) * em.bits) >> 5) * sizeof(uint32_t);
         const size_t sb_rank_b = static_cast<size_t>(em.N) * (static_cast<size_t>(em.K) >> 6) * sizeof(uint16_t);
-        const size_t off_sc = (2ULL * w_rank_b + 255ULL) & ~255ULL;
-        const size_t off_bi = (off_sc + 2ULL * sb_rank_b + 255ULL) & ~255ULL;
-        const size_t tot_b  = off_bi + 2ULL * sb_rank_b;
+        const size_t W = static_cast<size_t>(weights_.world_size);
+        const size_t off_sc = (W * w_rank_b + 255ULL) & ~255ULL;
+        const size_t off_bi = (off_sc + W * sb_rank_b + 255ULL) & ~255ULL;
+        const size_t tot_b  = off_bi + W * sb_rank_b;
         if (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) {
             auto allgather_bytes = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
-                const int my_r   = weights_.rank;
-                const int peer_r = my_r ^ 1;
+                const int my_r = weights_.rank;
                 CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(my_r) * rank_b,
                                            d_src, rank_b, cudaMemcpyDeviceToDevice, stream_));
-                const size_t cap = comm_.slot_capacity();
+                const size_t cap = comm_.exchange_capacity();
                 for (size_t off = 0; off < rank_b; off += cap) {
                     const size_t cur = std::min(cap, rank_b - off);
                     CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(0),
@@ -596,8 +596,11 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                                                cur, cudaMemcpyDeviceToDevice, stream_));
                     CUDA_CHECK(cudaStreamSynchronize(stream_));
                     if (!comm_.rdma_exchange_pinned(0, cur)) die("Startup embed replication RDMA failed");
-                    CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(peer_r) * rank_b + off,
-                                               comm_.d_recv_bf16(0), cur, cudaMemcpyDeviceToDevice, stream_));
+                    for (int k = 0; k < comm_.n_peers(); ++k) {
+                        const int p = comm_.peer_rank(k);
+                        CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(p) * rank_b + off,
+                                                   comm_.d_recv_from(0, p, cur), cur, cudaMemcpyDeviceToDevice, stream_));
+                    }
                 }
             };
             allgather_bytes(em.weight, d_embed_full_slab_,          w_rank_b);
@@ -2839,7 +2842,7 @@ void Engine::sample_rows_batch(
     // Fast path (0 overhead when greedy or unfiltered T>0!)
     if (!any_filter) {
         if (comm_.is_distributed() && !comm_.is_pcie_p2p() &&
-            static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand) <= comm_.slot_capacity()) {
+            static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand) <= comm_.exchange_capacity()) {
             auto* d_send_c = reinterpret_cast<kernels::ShardSampleCand*>(comm_.d_send_bf16(0));
             kernels::sample_local_shard(d_logits_, n_rows, v_local_, vocab_offset_,
                                         d_seeds_, d_steps_, d_temps_, d_topps_, d_topks_,
@@ -2848,12 +2851,14 @@ void Engine::sample_rows_batch(
             CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
             const size_t cbytes = static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand);
             if (!comm_.rdma_exchange_pinned(0, cbytes)) die("sample_rows_batch RDMA inline failed");
-            const auto* loc_c  = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
-            const auto* peer_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.recv_buf(0));
+            const auto* loc_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
             for (int i = 0; i < n_rows; ++i) {
-                const bool pw = (peer_c[i].score > loc_c[i].score) ||
-                                (peer_c[i].score == loc_c[i].score && peer_c[i].token_id < loc_c[i].token_id);
-                h_out_tokens[i] = pw ? peer_c[i].token_id : loc_c[i].token_id;
+                kernels::ShardSampleCand best = loc_c[i];
+                for (int k = 0; k < comm_.n_peers(); ++k) {
+                    const auto& pc = static_cast<const kernels::ShardSampleCand*>(comm_.recv_from(0, comm_.peer_rank(k), cbytes))[i];
+                    if (pc.score > best.score || (pc.score == best.score && pc.token_id < best.token_id)) best = pc;
+                }
+                h_out_tokens[i] = best.token_id;
             }
             return;
         }
@@ -5988,7 +5993,7 @@ int Engine::run_worker_loop() {
 //  - 2x / 4x RTX PRO 6000 single-process PCIe P2P (`world_size in {2,4}`, rank=0,
 //    peers = NULL / "" / "local" / "pcie:0,1,2,3") — spawns worker threads inside
 //    `ds41_engine_t` automatically!
-//  - 2x DGX Spark multi-process RoCEv2 (`world_size == 2`, peers = "ip:port,...")
+//  - 2x / 4x DGX Spark multi-process RoCEv2 (`world_size in {2,4}`, peers = "ip:port,...")
 // ============================================================================
 struct ds41_engine_t {
     ds41j::Engine impl;

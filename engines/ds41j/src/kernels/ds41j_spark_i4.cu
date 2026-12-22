@@ -2607,7 +2607,7 @@ struct SparkCertHeadScratch {
     float*   d_x_l2     = nullptr; // [32]
     float*   d_dx_l2    = nullptr; // [32]
     float*   d_lb       = nullptr; // [32]
-    float*   d_lb_peer  = nullptr; // [32] (for 8-us global max-LB ring_exchange on TP=2!)
+    float*   d_lb_peer  = nullptr; // [peers][32] (for 8-us global max-LB ring_exchange!)
     int32_t* d_seed_id  = nullptr; // [32]
     int32_t* d_cand_cnt = nullptr; // [32]
     int32_t* d_cand_ids = nullptr; // [32 * kCertHeadMaxCands]
@@ -2623,7 +2623,7 @@ struct SparkCertHeadScratch {
         CUDA_CHECK(cudaMalloc(&d_x_l2,      32ULL * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_dx_l2,     32ULL * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_lb,        32ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_lb_peer,   32ULL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_lb_peer,   32ULL * (comm::kMaxWorld - 1) * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_seed_id,   32ULL * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_cand_cnt,  32ULL * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_cand_ids,  32ULL * kCertHeadMaxCands * sizeof(int32_t)));
@@ -2869,6 +2869,12 @@ __global__ void __launch_bounds__(256, 4) k_cert_head_seed_lb(
     }
 }
 
+__device__ __forceinline__ float best_lower_bound(const float* own, const float* peers, int n_peers, int stride, int m) {
+    float lb = own[m];
+    if (peers != nullptr) for (int p = 0; p < n_peers; ++p) lb = fmaxf(lb, peers[p * stride + m]);
+    return lb;
+}
+
 __global__ void __launch_bounds__(256, 4) k_cert_head_filter(
     const float* __restrict__ logits,
     const float* __restrict__ row_err_l2,
@@ -2877,6 +2883,7 @@ __global__ void __launch_bounds__(256, 4) k_cert_head_filter(
     const float* __restrict__ d_dx_l2,
     const float* __restrict__ d_lb,
     const float* __restrict__ d_lb_peer,
+    int n_peers, int lb_stride,
     const int32_t* __restrict__ d_seed_id,
     int32_t* __restrict__ d_cand_cnt,
     int32_t* __restrict__ d_cand_ids,
@@ -2886,7 +2893,7 @@ __global__ void __launch_bounds__(256, 4) k_cert_head_filter(
     if (m >= M) return;
     const float xl2   = d_x_l2[m];
     const float dxl2  = d_dx_l2[m];
-    const float lb    = (d_lb_peer != nullptr) ? fmaxf(d_lb[m], d_lb_peer[m]) : d_lb[m];
+    const float lb    = best_lower_bound(d_lb, d_lb_peer, n_peers, lb_stride, m);
     const int32_t sid = d_seed_id[m];
     const float* row  = logits + static_cast<size_t>(m) * N;
     int32_t* cids     = d_cand_ids + static_cast<size_t>(m) * kCertHeadMaxCands;
@@ -2916,6 +2923,7 @@ __global__ void __launch_bounds__(128, 4) k_cert_head_rescore(
     const float* __restrict__ d_dx_l2,
     const float* __restrict__ d_lb,
     const float* __restrict__ d_lb_peer,
+    int n_peers, int lb_stride,
     const int32_t* __restrict__ d_seed_id,
     const int32_t* __restrict__ d_cand_cnt,
     const int32_t* __restrict__ d_cand_ids,
@@ -2941,7 +2949,7 @@ __global__ void __launch_bounds__(128, 4) k_cert_head_rescore(
     } else {
         const float xl2   = d_x_l2[m];
         const float dxl2  = d_dx_l2[m];
-        const float lb    = (d_lb_peer != nullptr) ? fmaxf(d_lb[m], d_lb_peer[m]) : d_lb[m];
+        const float lb    = best_lower_bound(d_lb, d_lb_peer, n_peers, lb_stride, m);
         const int32_t sid = d_seed_id[m];
         for (int v = gw; v < N; v += n_warps) {
             if (v == sid) continue;
@@ -3151,18 +3159,20 @@ bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, c
         comm->ring_exchange_raw(scr.d_lb, scr.d_lb_peer, xchg_bytes, s);
     }
     const float* lb_peer_ptr = use_dist_lb ? scr.d_lb_peer : nullptr;
+    const int n_peers   = use_dist_lb ? comm->n_peers() : 0;
+    const int lb_stride = (M + 3) & ~3;   // ring_exchange_raw blocks are padded to 16 bytes
     k_cert_head_filter<<<dim3(64, M, 1), 256, 0, s>>>(
         out_logits, head.row_err_l2, head.row_w_l2, scr.d_x_l2, scr.d_dx_l2,
-        scr.d_lb, lb_peer_ptr, scr.d_seed_id, scr.d_cand_cnt, scr.d_cand_ids, M, head.N);
+        scr.d_lb, lb_peer_ptr, n_peers, lb_stride, scr.d_seed_id, scr.d_cand_cnt, scr.d_cand_ids, M, head.N);
     if (head.bits == 8) {
         k_cert_head_rescore<8><<<dim3(32, M, 1), 128, 0, s>>>(
             head.weight, sc, bi, x, out_logits, head.row_err_l2, head.row_w_l2,
-            scr.d_x_l2, scr.d_dx_l2, scr.d_lb, lb_peer_ptr, scr.d_seed_id, scr.d_cand_cnt, scr.d_cand_ids,
+            scr.d_x_l2, scr.d_dx_l2, scr.d_lb, lb_peer_ptr, n_peers, lb_stride, scr.d_seed_id, scr.d_cand_cnt, scr.d_cand_ids,
             M, head.N, head.K);
     } else {
         k_cert_head_rescore<6><<<dim3(32, M, 1), 128, 0, s>>>(
             head.weight, sc, bi, x, out_logits, head.row_err_l2, head.row_w_l2,
-            scr.d_x_l2, scr.d_dx_l2, scr.d_lb, lb_peer_ptr, scr.d_seed_id, scr.d_cand_cnt, scr.d_cand_ids,
+            scr.d_x_l2, scr.d_dx_l2, scr.d_lb, lb_peer_ptr, n_peers, lb_stride, scr.d_seed_id, scr.d_cand_cnt, scr.d_cand_ids,
             M, head.N, head.K);
     }
     return true;

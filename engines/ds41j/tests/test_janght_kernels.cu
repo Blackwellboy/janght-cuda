@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -535,13 +536,30 @@ static void test_mxfp8_and_affine() {
 
 } // namespace
 
+// Down units of the 3.0 bundle at the full one-GPU width: used when a 1.4 bundle takes some layers from 3.0
+static void test_mixed_tp1() {
+    test_moe_combo(2304, 2, ExpertScheme::Jangt, 6, true,  true);
+    test_moe_combo(2304, 2, ExpertScheme::Jangh, 3, false, false);
+    test_moe_combo(2304, 2, ExpertScheme::Jangh, 4, false, false);
+}
+
 int main() {
     printf("=== ds41j Blackwell sm_120a/sm_121a JANGHT Kernel Parity & Roofline Suite ===\n");
+    // TEST_COMBOS="I,gate_up_bits_x2,jt|jh,down_param,outliers,cs;..." runs only the listed combinations
+    if (const char* c = std::getenv("TEST_COMBOS")) {
+        int I, gu, dn, out, cs, used; char kind[3];
+        while (std::sscanf(c, " %d,%d,%2[a-z],%d,%d,%d%n", &I, &gu, kind, &dn, &out, &cs, &used) == 6) {
+            test_moe_combo(I, gu, kind[1] == 'h' ? ExpertScheme::Jangh : ExpertScheme::Jangt, dn, out != 0, cs != 0);
+            c += used; if (*c == ';') ++c;
+        }
+        return 0;
+    }
     // JANGHT1.4 (TP=1, I=2304): jt1 + jt1.5 (with cs/outliers), jt1.5 + jh2, jt1.5 + jt2.5
     test_moe_combo(2304, 2, ExpertScheme::Jangt, 3, false, true);
     test_moe_combo(2304, 2, ExpertScheme::Jangt, 3, true,  true);
     test_moe_combo(2304, 3, ExpertScheme::Jangh, 2, false, false);
     test_moe_combo(2304, 3, ExpertScheme::Jangt, 5, false, true);
+    test_mixed_tp1();
     // JANGHT3.0 (TP=2, I=1152): jt2.5 + jh4, jt3 + jh4, jt2.5 + jt3, jt2 + jh3
     test_moe_combo(1152, 5, ExpertScheme::Jangh, 4, false, false);
     test_moe_combo(1152, 6, ExpertScheme::Jangh, 4, false, false);
