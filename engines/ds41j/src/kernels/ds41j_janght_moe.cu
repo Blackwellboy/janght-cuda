@@ -4982,6 +4982,17 @@ void janght_moe_prep_ahead(MoeWorkspace& ws, const __nv_bfloat16* x, const Exper
     g_prep.ws = &ws; g_prep.x = x; g_prep.M = M;
 }
 
+bool janght_moe_one_input(const ExpertProjWeights& gate, const ExpertProjWeights& up) {
+    auto plain = [](const ExpertProjWeights& w) { return w.scheme == ExpertScheme::Jangt && w.jt_cs == nullptr && !(w.n_out > 0 && w.jt_ocol != nullptr); };
+    return plain(gate) && plain(up);
+}
+
+void janght_moe_rotate_rows(const __nv_bfloat16* x, const ExpertProjWeights& gate, uint8_t* out_fp8, float* out_sc, int M, cudaStream_t s) {
+    k_pf_prep_jangt_fp8<<<M, 256, 0, s>>>(
+        x, gate.jt_su, nullptr, nullptr, nullptr, nullptr, out_fp8, out_sc, gate.K, M, 0, 1,
+        /*per_sorted_route=*/false, /*x_is_sorted_in=*/false);
+}
+
 void janght_moe_routed_forward(
     MoeWorkspace& ws,
     const __nv_bfloat16* x,
@@ -4996,7 +5007,8 @@ void janght_moe_routed_forward(
     cudaStream_t s,
     cudaEvent_t wait_before_combine,
     cudaEvent_t half0_done_ev,
-    const float* row_cap
+    const float* row_cap,
+    bool x_rotated
 ) {
     if (M <= 0) return;
     const int routes = M * topk;
@@ -5277,16 +5289,16 @@ void janght_moe_routed_forward(
         ws.d_tile_meta, ws.d_num_tiles, ws.d_tile_ctr, routes, gate.E, PF_BM, gu_nb);
 
     // Prep input x -> H128 + FP8 (exact per-route handling whenever gate has outliers or jt_cs!)
-    if (gu_per_route) {
+    if (x_rotated && gu_per_route) die("Expert input arrived rotated, but this layer needs it per expert");
+    if (x_rotated) {
+        // d_pf_x_fp8 / d_pf_x_sc were filled by janght_moe_rotate_rows on the ranks that own the rows
+    } else if (gu_per_route) {
         k_pf_prep_jangt_fp8<<<routes, 256, 0, s>>>(
             x, gate.jt_su, gate.jt_cs, gate.jt_ocol, topk_ids, ws.d_sorted_slots,
             ws.d_pf_x_fp8, ws.d_pf_x_sc, gate.K, routes, gate.n_out, topk,
             /*per_sorted_route=*/true, /*x_is_sorted_in=*/false);
     } else {
-        k_pf_prep_jangt_fp8<<<M, 256, 0, s>>>(
-            x, gate.jt_su, nullptr, nullptr, nullptr, nullptr,
-            ws.d_pf_x_fp8, ws.d_pf_x_sc, gate.K, M, 0, 1,
-            /*per_sorted_route=*/false, /*x_is_sorted_in=*/false);
+        janght_moe_rotate_rows(x, gate, ws.d_pf_x_fp8, ws.d_pf_x_sc, M, s);
     }
 
     auto call_gu_pf = [&](const uint32_t* g_ov, int g_eb, const uint32_t* u_ov, int u_eb) {

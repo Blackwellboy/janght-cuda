@@ -293,8 +293,14 @@ void janght_moe_routed_forward(
     cudaStream_t s,
     cudaEvent_t wait_before_combine = nullptr,
     cudaEvent_t half0_done_ev = nullptr,
-    const float* row_cap = nullptr          // [M] own-row expert trim (writing steps on a Spark only); dropped ids become -1
+    const float* row_cap = nullptr,         // [M] own-row expert trim (writing steps on a Spark only); dropped ids become -1
+    bool x_rotated = false                  // reading only: ws.d_pf_x_fp8 / d_pf_x_sc already hold all rows (janght_moe_rotate_rows)
 );
+
+// Do all experts of this layer read one and the same rotated input (no per-expert scales or outlier columns)?
+bool janght_moe_one_input(const ExpertProjWeights& gate, const ExpertProjWeights& up);
+// The reading path's input step for some rows of such a layer: H128 rotation, then FP8 with one scale a row.
+void janght_moe_rotate_rows(const __nv_bfloat16* x, const ExpertProjWeights& gate, uint8_t* out_fp8, float* out_sc, int M, cudaStream_t s);
 
 // Standalone fused SwiGLU (limit=10.0) for shared expert: out = silu(min(g, lim)) * clamp(u, -lim, lim)
 void swiglu_limit_bf16(const __nv_bfloat16* g, const __nv_bfloat16* u, __nv_bfloat16* out,

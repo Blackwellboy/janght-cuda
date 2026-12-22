@@ -309,6 +309,14 @@ Engine::~Engine() { destroy(); }
 // wq_b, wo_a, wo_b as weight + scales + scales in the prefill layout, then attn_sink.
 static size_t align256(size_t n) { return (n + 255ULL) & ~size_t{255}; }
 
+// a += b, n BF16 values, n even.
+__global__ void __launch_bounds__(256, 4) k_add_rows_bf16(__nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, size_t n) {
+    const size_t i = 2 * (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    a[i]     = __float2bfloat16(__bfloat162float(a[i])     + __bfloat162float(b[i]));
+    a[i + 1] = __float2bfloat16(__bfloat162float(a[i + 1]) + __bfloat162float(b[i + 1]));
+}
+
 static size_t mxfp8_slab_bytes(int N, int K) {
     const size_t w = static_cast<size_t>(N) * K;
     return align256(w) + align256(w / 32) + align256(kernels::mxfp8_swizzled_scale_bytes(N, K));
@@ -360,7 +368,7 @@ static size_t reclaimable_free_bytes(bool uma) {
     return vfree;
 }
 
-bool Engine::alloc_full_attn() {
+bool Engine::alloc_full_attn(bool with_shared) {
     const int W = weights_.world_size;
     size_t tot = 0;
     for (int l = 0; l < kNumEncoderLayers; ++l) {
@@ -369,16 +377,26 @@ bool Engine::alloc_full_attn() {
             std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS: layer %d has no attention weights to gather\n", weights_.rank, l);
             return false;
         }
+        // The gather and its scratch assume these shapes on every layer and Spark.
+        if (lw.wq_b.N != kNumHeads * kHeadDim / W || lw.wq_b.K != kQLoraRank ||
+            lw.wo_a.N != kOGroups * kOLoraRank / W || lw.wo_a.K != kNumHeads * kHeadDim / kOGroups ||
+            lw.wo_b.N != kHiddenSize || lw.wo_b.K != kOGroups * kOLoraRank / W) {
+            std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS: layer %d has unexpected attention weight shapes\n", weights_.rank, l);
+            return false;
+        }
         tot += mxfp8_slab_bytes(lw.wq_b.N * W, lw.wq_b.K) + mxfp8_slab_bytes(lw.wo_a.N * W, lw.wo_a.K) +
                mxfp8_slab_bytes(lw.wo_b.N, lw.wo_b.K * W) + align256(kNumHeads * sizeof(float));
+        if (with_shared) tot += 2 * mxfp8_slab_bytes(kMoeInterSize, kHiddenSize) + mxfp8_slab_bytes(kHiddenSize, kMoeInterSize);
     }
-    // Leave room for what is still to be allocated and for the caches.
+    // Leave room for the caches and the rest of the system.
+    constexpr size_t kSpare = 10ULL << 30;
     const size_t avail = reclaimable_free_bytes(weights_.is_uma);
-    const bool room = avail >= tot + (10ULL << 30);
     // The gather's scratch too, before the Sparks agree: nothing may fail on one of them after that.
-    const auto& wo_b = weights_.layers[0].wo_b;
-    if (!room || cudaMalloc(&d_full_attn_slab_, tot) != cudaSuccess ||
-        cudaMalloc(&d_full_attn_parts_, static_cast<size_t>(W) * wo_b.N * wo_b.K) != cudaSuccess) {
+    const size_t parts = static_cast<size_t>(kHiddenSize) * kOGroups * kOLoraRank;
+    bool room = avail >= tot + parts + kSpare;
+    const bool got = room && cudaMalloc(&d_full_attn_slab_, tot) == cudaSuccess && cudaMalloc(&d_full_attn_parts_, parts) == cudaSuccess;
+    if (got) room = reclaimable_free_bytes(weights_.is_uma) >= kSpare;
+    if (!got || !room) {
         drop_full_attn();
         std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS: %s (needs %.1f GiB plus 10 spare, %.1f GiB free)\n", weights_.rank,
                     room ? "allocation failed" : "not enough memory", tot / 1073741824.0, avail / 1073741824.0);
@@ -391,12 +409,14 @@ bool Engine::alloc_full_attn() {
 void Engine::drop_full_attn() {
     full_attn_.clear();
     full_attn_bytes_ = 0;
+    own_shared_ = false;
+    fp8_x_layers_ = 0;
     if (d_full_attn_slab_) { cudaFree(d_full_attn_slab_); d_full_attn_slab_ = nullptr; }
     if (d_full_attn_parts_) { cudaFree(d_full_attn_parts_); d_full_attn_parts_ = nullptr; }
 }
 
 template <typename G>
-void Engine::gather_full_attn(G&& gather) {
+void Engine::gather_full_attn(bool with_shared, G&& gather) {
     const size_t W = static_cast<size_t>(weights_.world_size);
     uint8_t* at = d_full_attn_slab_;
     auto take = [&](size_t n) { uint8_t* p = at; at += align256(n); return p; };
@@ -428,6 +448,45 @@ void Engine::gather_full_attn(G&& gather) {
         f.weight = weight; f.scales_raw = raw; f.scales_swz = swz;
         return f;
     };
+    // The shared expert is cut 640/640/512/512. The gather sends equal parts, so each part goes out padded to the widest.
+    // Rows (w1, w3) or columns (w2); 5 parts of 640 x 5,120 bytes fit in the scratch sized for wo_b.
+    auto full_shared = [&](const MxFp8Linear& part, bool by_col) {
+        MxFp8Linear f;
+        f.N = by_col ? part.N : kMoeInterSize;
+        f.K = by_col ? kMoeInterSize : part.K;
+        const size_t w = static_cast<size_t>(f.N) * f.K;
+        uint8_t* weight = take(w);
+        uint8_t* raw = take(w / 32);
+        uint8_t* swz = take(kernels::mxfp8_swizzled_scale_bytes(f.N, f.K));
+        for (int sc = 0; sc < 2; ++sc) {
+            const size_t row_b = static_cast<size_t>(f.K) / (sc ? 32 : 1);   // bytes of one whole row
+            auto bytes_of = [&](size_t cut) { return by_col ? static_cast<size_t>(f.N) * (sc ? cut / 32 : cut) : cut * row_b; };
+            int start = 0, len = 0;
+            size_t widest = 0;
+            for (int p = 0; p < static_cast<int>(W); ++p) {
+                moe_inter_slice(p, static_cast<int>(W), start, len);
+                widest = std::max(widest, bytes_of(static_cast<size_t>(len)));
+            }
+            uint8_t* const mine = d_parts + W * widest;
+            uint8_t* const dst = sc ? raw : weight;
+            moe_inter_slice(weights_.rank, static_cast<int>(W), start, len);
+            CUDA_CHECK(cudaMemcpyAsync(mine, sc ? part.scales_raw : part.weight, bytes_of(static_cast<size_t>(len)), cudaMemcpyDeviceToDevice, stream_));
+            gather(mine, d_parts, widest);
+            for (int p = 0; p < static_cast<int>(W); ++p) {
+                moe_inter_slice(p, static_cast<int>(W), start, len);
+                const uint8_t* from = d_parts + static_cast<size_t>(p) * widest;
+                if (by_col) {
+                    const size_t at0 = static_cast<size_t>(sc ? start / 32 : start), cols = static_cast<size_t>(sc ? len / 32 : len);
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst + at0, row_b, from, cols, cols, static_cast<size_t>(f.N), cudaMemcpyDeviceToDevice, stream_));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(start) * row_b, from, static_cast<size_t>(len) * row_b, cudaMemcpyDeviceToDevice, stream_));
+                }
+            }
+        }
+        kernels::mxfp8_swizzle_scales_gpu(raw, swz, f.N, f.K, stream_);
+        f.weight = weight; f.scales_raw = raw; f.scales_swz = swz;
+        return f;
+    };
     full_attn_.resize(kNumEncoderLayers);
     for (int l = 0; l < kNumEncoderLayers; ++l) {
         const auto& lw = weights_.layers[l];
@@ -438,7 +497,13 @@ void Engine::gather_full_attn(G&& gather) {
         uint8_t* sink = take(kNumHeads * sizeof(float));
         gather(lw.attn_sink, sink, kNumHeads / W * sizeof(float));
         fa.attn_sink = reinterpret_cast<const float*>(sink);
+        if (with_shared) {
+            fa.shared_w1 = full_shared(lw.shared_w1, false);
+            fa.shared_w3 = full_shared(lw.shared_w3, false);
+            fa.shared_w2 = full_shared(lw.shared_w2, true);
+        }
     }
+    own_shared_ = with_shared;
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     cudaFree(d_full_attn_parts_);
     d_full_attn_parts_ = nullptr;
@@ -739,7 +804,8 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     };
     embed_active_    = weights_.embed;
     embed_vocab_off_ = vocab_offset_;
-    if (weights_.is_uma && comm_.is_distributed() && !comm_.is_pcie_p2p() && weights_.embed.valid()) {
+    if (comm_.is_distributed() && !comm_.is_pcie_p2p() &&
+        (weights_.world_size == 4 || (weights_.is_uma && weights_.embed.valid()))) {
         const auto& em = weights_.embed;
         const size_t w_rank_b  = static_cast<size_t>(em.N) * ((static_cast<size_t>(em.K) * em.bits) >> 5) * sizeof(uint32_t);
         const size_t sb_rank_b = static_cast<size_t>(em.N) * (static_cast<size_t>(em.K) >> 6) * sizeof(uint16_t);
@@ -747,8 +813,9 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         const size_t off_sc = (W * w_rank_b + 255ULL) & ~255ULL;
         const size_t off_bi = (off_sc + W * sb_rank_b + 255ULL) & ~255ULL;
         const size_t tot_b  = off_bi + W * sb_rank_b;
-        // Every rank or none: a rank without the copy would go on summing embeddings with peers that no longer do.
-        int32_t have = (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) ? 1 : 0;
+        // TP4 only. Every rank or none: a rank without the copy would go on summing embeddings with peers that no longer do.
+        const bool can = weights_.is_uma && em.valid();
+        int32_t have = (can && cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) ? 1 : 0;
         if (!have) d_embed_full_slab_ = nullptr;
         bool replicate = have != 0;
         if (W == 4) {
@@ -758,7 +825,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         }
         if (!replicate) {
             if (d_embed_full_slab_) { cudaFree(d_embed_full_slab_); d_embed_full_slab_ = nullptr; }
-            std::printf("[ds41j] Rank %d: no embedding copy on any rank (%s)\n", weights_.rank, have ? "a peer lacks the memory" : "not enough memory here");
+            std::printf("[ds41j] Rank %d: no embedding copy on any rank (%s)\n", weights_.rank, have ? "a peer has none" : can ? "not enough memory here" : "not a Spark, or no embedding here");
         } else {
             allgather_bytes(em.weight, d_embed_full_slab_,          w_rank_b);
             allgather_bytes(em.scales, d_embed_full_slab_ + off_sc, sb_rank_b);
@@ -777,33 +844,6 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             std::printf("[ds41j] Rank %d: Replicated full embed [V=%d, %.1f MiB] (0 embed AllReduce!)\n",
                         weights_.rank, embed_active_.N, tot_b / (1024.0 * 1024.0));
         }
-    }
-
-    // DS41J_SPARK_HEADS=1 (four Sparks, with DS41J_SPARK_SHARD=1): while reading, each Spark runs all 64 heads for its own rows.
-    // The packs hold a quarter of the heads per Spark, so the encoder layers' head-split weights are gathered once here.
-    if (weights_.world_size == 4 && !comm_.is_pcie_p2p()) {
-        const char* env = std::getenv("DS41J_SPARK_HEADS");
-        const bool want = env != nullptr && std::atoi(env) != 0;
-        if (want && !comm_.ring_bulk_ok()) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS needs DS41J_SPARK_SHARD=1 and the RoCE ring\n", weights_.rank);
-        int32_t have = (want && comm_.ring_bulk_ok() && alloc_full_attn()) ? 1 : 0;
-        int32_t all[comm::kMaxWorld]{};
-        if (!comm_.allgather_small(&have, all, sizeof(int32_t))) die("Full attention weights: allgather failed");
-        if (std::count(all, all + weights_.world_size, 1) == weights_.world_size) {
-            gather_full_attn(allgather_bytes);
-            std::printf("[ds41j] Rank %d: all heads for %d layers (%.2f GiB)\n", weights_.rank, kNumEncoderLayers, full_attn_bytes_ / 1073741824.0);
-        } else {
-            drop_full_attn();
-            if (want) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS is off on all Sparks (the ones that could not turn it on say why above)\n", weights_.rank);
-        }
-        // DS41J_SPARK_KV_TAIL=1 (with DS41J_SPARK_HEADS): each Spark sends only the last 128 window-KV rows of its block,
-        // the only rows another Spark reads (its window start and the chunk's last rows). Idea and name from ds41-fast's
-        // boundary-only SWA gather (DS41_PREFILL_SWA_BOUNDARY_AG, github.com/knapcio/ds41-fast, MIT). Same bytes in the ring.
-        const char* tenv = std::getenv("DS41J_SPARK_KV_TAIL");
-        int32_t tail = (!full_attn_.empty() && tenv != nullptr && std::atoi(tenv) != 0) ? 1 : 0;
-        int32_t tails[comm::kMaxWorld]{};
-        if (!comm_.allgather_small(&tail, tails, sizeof(int32_t))) die("KV tail: allgather failed");
-        kv_tail_ = std::count(tails, tails + weights_.world_size, 1) == weights_.world_size;
-        if (tail && !kv_tail_) std::printf("[ds41j] Rank %d: DS41J_SPARK_KV_TAIL is off (every Spark needs it set)\n", weights_.rank);
     }
 
     if (!dspark_.init(weights_, static_cast<int>(cfg_.max_slots), aws_.split_kv_cap, d_ord_inv_freq_, &comm_, stream_,
@@ -835,7 +875,6 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     alloc(&d_qr_,        static_cast<size_t>(Mmax) * kQLoraRank);
     alloc(&d_q_,         static_cast<size_t>(Mmax) * heads_local_ * kHeadDim);
     alloc(&d_kv_win_,    static_cast<size_t>(Mmax) * kHeadDim);
-    if (kv_tail_) alloc(&d_kv_tail_, static_cast<size_t>(comm::kMaxWorld) * kSwaWindow * kHeadDim);
     alloc(&d_attn_out_,  static_cast<size_t>(Mmax) * heads_local_ * kHeadDim);
     alloc(&d_o_mid_,     static_cast<size_t>(Mmax) * o_groups_local_ * kOLoraRank);
     alloc(&d_branch_,    static_cast<size_t>(Mmax) * kHiddenSize);
@@ -876,6 +915,59 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     CUDA_CHECK(cudaHostAlloc(&h_tokens_pin_, static_cast<size_t>(kMaxVerifyRows) * sizeof(int32_t), cudaHostAllocDefault));
     for (int t = 0; t < 4; ++t) {
         for (int m = 0; m <= kMaxVerifyRows; ++m) graph_plans_[t][m] = GraphPlan{};
+    }
+
+    // After every buffer the engine needs, so its memory check sees what is really left.
+    // DS41J_SPARK_HEADS=1 (four Sparks, with DS41J_SPARK_SHARD=1): while reading, each Spark runs all 64 heads for its own rows.
+    // The packs hold a quarter of the heads per Spark, so the encoder layers' head-split weights are gathered once here.
+    if (weights_.world_size == 4 && !comm_.is_pcie_p2p()) {
+        const char* env = std::getenv("DS41J_SPARK_HEADS");
+        bool want = env != nullptr && std::atoi(env) != 0;
+        if (want && (engram_mode_ == 2 || d_embed_full_slab_ == nullptr)) {   // the same on every Spark
+            std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS is off: rows are not split %s\n", weights_.rank,
+                        engram_mode_ == 2 ? "while Rank 0 sends Engram to the others" : "without the embedding copy");
+            want = false;
+        }
+        if (want && !comm_.ring_bulk_ok()) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS needs DS41J_SPARK_SHARD=1 and the RoCE ring\n", weights_.rank);
+        // DS41J_SPARK_SHARED=1, with DS41J_SPARK_HEADS: each Spark also runs the whole shared expert for its own rows. Then only the
+        // routed experts read other Sparks' rows, and those can travel as the 8-bit rotated input the experts use anyway.
+        // Both on every Spark or on none, so ask before taking memory. A layer's bit says that its input can travel that way.
+        const char* senv = std::getenv("DS41J_SPARK_SHARED");
+        int32_t shared = (want && senv != nullptr && std::atoi(senv) != 0) ? 1 << kNumEncoderLayers : 0;
+        for (int l = 0; shared != 0 && l < kNumEncoderLayers; ++l) {
+            const auto& lw = weights_.layers[l];
+            if (!lw.shared_w1.valid() || !lw.shared_w3.valid() || !lw.shared_w2.valid()) { shared = 0; break; }
+            if (kernels::janght_moe_one_input(lw.exp_gate, lw.exp_up)) shared |= 1 << l;
+        }
+        int32_t shareds[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&shared, shareds, sizeof(int32_t))) die("Shared expert setting: allgather failed");
+        int32_t shared_all = shareds[0];
+        for (int r = 1; r < weights_.world_size; ++r) shared_all &= shareds[r];
+        const bool with_shared = (shared_all >> kNumEncoderLayers) != 0;
+        if (shared != 0 && !with_shared) std::printf("[ds41j] Rank %d: DS41J_SPARK_SHARED is off (every Spark needs it set)\n", weights_.rank);
+        int32_t have = (want && comm_.ring_bulk_ok() && alloc_full_attn(with_shared)) ? 1 : 0;
+        int32_t all[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&have, all, sizeof(int32_t))) die("Full attention weights: allgather failed");
+        if (std::count(all, all + weights_.world_size, 1) == weights_.world_size) {
+            gather_full_attn(with_shared, allgather_bytes);
+            fp8_x_layers_ = with_shared ? static_cast<uint32_t>(shared_all) & ((1u << kNumEncoderLayers) - 1u) : 0u;
+            if (with_shared) std::printf("[ds41j] Rank %d: whole shared expert too; expert inputs in 8 bits on %d of %d layers\n",
+                                         weights_.rank, __builtin_popcount(fp8_x_layers_), kNumEncoderLayers);
+            std::printf("[ds41j] Rank %d: all heads for %d layers (%.2f GiB)\n", weights_.rank, kNumEncoderLayers, full_attn_bytes_ / 1073741824.0);
+        } else {
+            drop_full_attn();
+            if (want) std::printf("[ds41j] Rank %d: DS41J_SPARK_HEADS is off on all Sparks (the ones that could not turn it on say why above)\n", weights_.rank);
+        }
+        // DS41J_SPARK_KV_TAIL=1 (with DS41J_SPARK_HEADS): each Spark sends only the last 128 window-KV rows of its block,
+        // the only rows another Spark reads (its window start and the chunk's last rows). Idea and name from ds41-fast's
+        // boundary-only SWA gather (DS41_PREFILL_SWA_BOUNDARY_AG, github.com/knapcio/ds41-fast, MIT). Same bytes in the ring.
+        const char* tenv = std::getenv("DS41J_SPARK_KV_TAIL");
+        int32_t tail = (!full_attn_.empty() && tenv != nullptr && std::atoi(tenv) != 0) ? 1 : 0;
+        int32_t tails[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&tail, tails, sizeof(int32_t))) die("KV tail: allgather failed");
+        kv_tail_ = std::count(tails, tails + weights_.world_size, 1) == weights_.world_size;
+        if (tail && !kv_tail_) std::printf("[ds41j] Rank %d: DS41J_SPARK_KV_TAIL is off (every Spark needs it set)\n", weights_.rank);
+        if (kv_tail_) alloc(&d_kv_tail_, static_cast<size_t>(comm::kMaxWorld) * kSwaWindow * kHeadDim);
     }
 
     slots_.resize(cfg_.max_slots);
@@ -1435,6 +1527,45 @@ void Engine::forward_chunk(
             const double* inv_f = (ratio == 0) ? d_ord_inv_freq_ : d_yarn_inv_freq_;
             const bool is_kv_or_idx = is_kv_src_layer(l) || is_idx_src_layer(l);
             const bool own_heads = !full_attn_.empty();   // all 64 heads for this Spark's rows, instead of its heads for all rows
+            const bool own_shared = own_shared_;          // the same for the shared expert
+            const bool fp8_x = own_shared && ((fp8_x_layers_ >> l) & 1u) != 0u;
+
+            // Half h's expert input, from this Spark's rows in d_emb_ to all rows on every Spark.
+            // fp8_x: rotated and rounded to 8 bits here, exactly as every Spark would do for all rows; half the bytes.
+            const size_t xsc_b = (static_cast<size_t>(M_h_loc) * sizeof(float) + 15ULL) & ~size_t{15};
+            uint8_t* const own_scr = reinterpret_cast<uint8_t*>(moe_ws_.d_sh_out);   // [max_M, 5120] BF16, used only here
+            const size_t sh_g_n = static_cast<size_t>(M_loc) * kMoeInterSize;
+            __nv_bfloat16* const sh_own = moe_ws_.d_sh_out + 2 * sh_g_n;              // [M_loc, 5120], after two [M_loc, 2304]
+            uint8_t* const xsc_scr = own_scr + ((2 * sh_g_n + static_cast<size_t>(M_loc) * kHiddenSize) * sizeof(__nv_bfloat16) + 255ULL & ~size_t{255});
+            auto xsc_of = [&](int h) { return xsc_scr + static_cast<size_t>(h * W) * xsc_b; };
+            auto rotate_x_half = [&](int h, cudaStream_t s) {
+                if (!fp8_x) return;
+                const size_t g0 = static_cast<size_t>(h * M_h + rank * M_h_loc);
+                kernels::janght_moe_rotate_rows(d_emb_ + static_cast<size_t>(h * M_h_loc) * kHiddenSize, lw.exp_gate,
+                                                moe_ws_.d_pf_x_fp8 + g0 * kHiddenSize,
+                                                reinterpret_cast<float*>(xsc_of(h) + static_cast<size_t>(rank) * xsc_b), M_h_loc, s);
+            };
+            auto gather_x_half = [&](int h) {
+                if (!fp8_x) {
+                    comm_.allgather_bf16(d_emb_ + static_cast<size_t>(h * M_h_loc) * kHiddenSize, d_x_norm_ + static_cast<size_t>(h * M_h) * kHiddenSize,
+                                         static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                    return;
+                }
+                uint8_t* const all = moe_ws_.d_pf_x_fp8 + static_cast<size_t>(h * M_h) * kHiddenSize;
+                const size_t part = static_cast<size_t>(M_h_loc) * kHiddenSize;
+                comm_.allgather_bytes_gpu(all + static_cast<size_t>(rank) * part, all, part, stream_comm_, /*force_dma=*/true);
+                comm_.allgather_bytes_gpu(xsc_of(h) + static_cast<size_t>(rank) * xsc_b, xsc_of(h), xsc_b, stream_comm_, /*force_dma=*/true);
+                for (int p = 0; p < W; ++p) {
+                    CUDA_CHECK(cudaMemcpyAsync(moe_ws_.d_pf_x_sc + h * M_h + p * M_h_loc, xsc_of(h) + static_cast<size_t>(p) * xsc_b,
+                                               static_cast<size_t>(M_h_loc) * sizeof(float), cudaMemcpyDeviceToDevice, stream_comm_));
+                }
+            };
+            auto add_own_shared = [&](int h) {
+                if (!own_shared) return;
+                const size_t n = static_cast<size_t>(M_h_loc) * kHiddenSize;
+                k_add_rows_bf16<<<static_cast<int>((n / 2 + 255) / 256), 256, 0, stream_comm_>>>(
+                    d_branch_ + static_cast<size_t>(h * M_h + rank * M_h_loc) * kHiddenSize, sh_own + static_cast<size_t>(h) * n, n);
+            };
 
             auto emit_qkv_half = [&](int h, const LayerWeights& tgt_lw, const double* tgt_inv_f) {
                 const int l0 = h * M_h_loc;
@@ -1639,12 +1770,13 @@ void Engine::forward_chunk(
                     lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + g0) : nullptr,
                     ids_loc0, wts_loc0,
                     M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_aux_, mws_.lt_handle);
+                rotate_x_half(0, stream_aux_);
                 CUDA_CHECK(cudaEventRecord(ev_ffn_prep_[0], stream_aux_));
 
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_ffn_prep_[0], 0));
                 comm_.allgather_bytes_gpu(ids_loc0, moe_ws_.d_topk_ids, static_cast<size_t>(M_h_loc) * kTopK * sizeof(int32_t), stream_comm_, /*force_dma=*/true);
                 comm_.allgather_bytes_gpu(wts_loc0, moe_ws_.d_topk_wts, static_cast<size_t>(M_h_loc) * kTopK * sizeof(float), stream_comm_, /*force_dma=*/true);
-                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                gather_x_half(0);
                 CUDA_CHECK(cudaEventRecord(ev_ffn_ag_[0], stream_comm_));
             }
 
@@ -1687,12 +1819,14 @@ void Engine::forward_chunk(
                 CUDA_CHECK(cudaEventRecord(ev_att_rs_[1], stream_comm_));
 
                 // Wait Half 0 FFN AG (already completed during Attn(1)!) & run Shared(0) -> d_branch_[0..M_h-1]
-                CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_ag_[0], 0));
-                kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
-                                           moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_h, kSwiGluLimit, stream_,
-                                           /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
-                kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M_h, stream_,
-                                      /*x_already_quantized=*/false);
+                if (!own_shared) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_ag_[0], 0));
+                    kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
+                                               moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_h, kSwiGluLimit, stream_,
+                                               /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
+                    kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M_h, stream_,
+                                          /*x_already_quantized=*/false);
+                }
 
                 // Half 1 mHC + Router -> FFN AG(1)
                 CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_att_rs_[1], 0));
@@ -1713,6 +1847,7 @@ void Engine::forward_chunk(
                     lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + g1) : nullptr,
                     ids_loc1, wts_loc1,
                     M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                rotate_x_half(1, stream_);
                 CUDA_CHECK(cudaEventRecord(ev_ffn_prep_[1], stream_));
 
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_ffn_prep_[1], 0));
@@ -1720,27 +1855,38 @@ void Engine::forward_chunk(
                                           static_cast<size_t>(M_h_loc) * kTopK * sizeof(int32_t), stream_comm_, /*force_dma=*/true);
                 comm_.allgather_bytes_gpu(wts_loc1, moe_ws_.d_topk_wts + static_cast<size_t>(M_h) * kTopK,
                                           static_cast<size_t>(M_h_loc) * kTopK * sizeof(float), stream_comm_, /*force_dma=*/true);
-                comm_.allgather_bf16(d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
-                                     d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
-                                     static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                gather_x_half(1);
                 CUDA_CHECK(cudaEventRecord(ev_ffn_ag_[1], stream_comm_));
+
+                // Shared expert for this Spark's rows of both halves, while half 1 travels.
+                if (own_shared) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_prep_[0], 0));   // half 0's rows come from the side stream
+                    const auto& fa = full_attn_[l];
+                    __nv_bfloat16* const g = moe_ws_.d_sh_out;
+                    kernels::mxfp8_dual_swiglu(mws_, d_emb_, fa.shared_w1, fa.shared_w3, g, g + sh_g_n, M_loc, kSwiGluLimit, stream_,
+                                               /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
+                    kernels::mxfp8_linear(mws_, g, fa.shared_w2, sh_own, M_loc, stream_, /*x_already_quantized=*/false);
+                }
             }
 
             // 8. Shared(1) + UN-SPLIT Routed MoE on Full M (BM=128!) with 2-half combine trigger!
             CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_ag_[1], 0));
-            kernels::mxfp8_dual_swiglu(mws_, d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
-                                       lw.shared_w1, lw.shared_w3,
-                                       moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_h, kSwiGluLimit, stream_,
-                                       /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
-            kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2,
-                                  d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_,
-                                  /*x_already_quantized=*/false);
+            if (!own_shared) {
+                kernels::mxfp8_dual_swiglu(mws_, d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                           lw.shared_w1, lw.shared_w3,
+                                           moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_h, kSwiGluLimit, stream_,
+                                           /*x_already_quantized=*/false, /*quant_out_for_next=*/false);
+                kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2,
+                                      d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_,
+                                      /*x_already_quantized=*/false);
+            }
 
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
-                d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_,
-                /*wait_before_combine=*/nullptr, /*half0_done_ev=*/ev_moe_comb_[0]);
+                d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/!own_shared, stream_,
+                /*wait_before_combine=*/nullptr, /*half0_done_ev=*/ev_moe_comb_[0],
+                /*row_cap=*/nullptr, /*x_rotated=*/fp8_x);
             CUDA_CHECK(cudaEventRecord(ev_moe_comb_[1], stream_));
 
             // 9. Async FFN RS(0) [overlapped with Combine(1)] & FFN RS(1) [overlapped with Next-Layer Half-0!]
@@ -1748,12 +1894,14 @@ void Engine::forward_chunk(
             comm_.reduce_scatter_bf16(d_branch_,
                                       d_branch_ + static_cast<size_t>(rank * M_h_loc) * kHiddenSize,
                                       static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+            add_own_shared(0);
             CUDA_CHECK(cudaEventRecord(ev_ffn_rs_[0], stream_comm_));
 
             CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_moe_comb_[1], 0));
             comm_.reduce_scatter_bf16(d_branch_ + static_cast<size_t>(M_h) * kHiddenSize,
                                       d_branch_ + static_cast<size_t>(M_h + rank * M_h_loc) * kHiddenSize,
                                       static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+            add_own_shared(1);
             CUDA_CHECK(cudaEventRecord(ev_ffn_rs_[1], stream_comm_));
 
             if (l == kNumEncoderLayers - 1) {

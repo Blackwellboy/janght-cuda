@@ -321,7 +321,8 @@ private:
     LoadedRankWeights weights_;
     uint8_t*     d_embed_full_slab_ = nullptr; // Startup-replicated full embed on 2x Spark RoCEv2 (0 B on 1x/RTX PRO)
     // All 64 heads of the encoder layers' head-split attention weights (DS41J_SPARK_HEADS=1 on four Sparks; empty otherwise)
-    struct FullAttn { MxFp8Linear wq_b, wo_a, wo_b; const float* attn_sink = nullptr; };
+    // and, with DS41J_SPARK_SHARED=1, their whole shared expert.
+    struct FullAttn { MxFp8Linear wq_b, wo_a, wo_b; const float* attn_sink = nullptr; MxFp8Linear shared_w1, shared_w3, shared_w2; };
     std::vector<FullAttn> full_attn_;
     bool kv_tail_ = false;                     // DS41J_SPARK_KV_TAIL agreed on every Spark
     __nv_bfloat16* d_kv_tail_ = nullptr;       // [kMaxWorld][kSwaWindow][kHeadDim]
@@ -329,9 +330,11 @@ private:
     uint8_t*     d_full_attn_parts_ = nullptr;   // scratch, only during startup
     size_t       full_attn_bytes_ = 0;
     bool reading_settings_agree();
-    bool alloc_full_attn();
+    bool         own_shared_ = false;
+    uint32_t     fp8_x_layers_ = 0;            // bit l: layer l's expert input travels in 8 bits
+    bool alloc_full_attn(bool with_shared);
     void drop_full_attn();
-    template <typename G> void gather_full_attn(G&& gather);
+    template <typename G> void gather_full_attn(bool with_shared, G&& gather);
     AffineLinear embed_active_{};
     int          embed_vocab_off_ = 0;
     dspark::C1StepTimeModel step_tm_{};
