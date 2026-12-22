@@ -160,7 +160,6 @@ typedef struct ds41_metrics_t {
     uint32_t kv_used_tokens;
     uint64_t emitted_tokens_total;
     uint64_t spec_slot_steps_total;
-    uint64_t saved_chat_bytes;       // host memory held by finished chats' checkpoints
 } ds41_metrics_t;
 
 // Engine lifecycle
@@ -287,6 +286,9 @@ ds41_status_t ds41_engine_step(
 // Liveness & telemetry
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms);
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics);
+// Memory held by finished chats' saved checkpoints, in bytes. A separate call so that ds41_metrics_t keeps its size and a
+// ds41-serve built against an older header stays safe with a newer library. Optional for the server: look it up with dlsym.
+uint64_t      ds41_engine_saved_chat_bytes(const ds41_engine_t* engine);
 
 #ifdef __cplusplus
 }

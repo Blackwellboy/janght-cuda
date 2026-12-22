@@ -873,8 +873,11 @@ ds41_status_t Engine::metrics(ds41_metrics_t* out) const {
     }
     out->active_slots = act;
     out->kv_used_tokens = static_cast<uint32_t>(kv_pool_.used_tokens_approx());
-    out->saved_chat_bytes = saved_points_.load() * (static_cast<uint64_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(uint16_t));
     return DS41_OK;
+}
+
+uint64_t Engine::saved_chat_bytes() const {
+    return saved_points_.load() * (static_cast<uint64_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(uint16_t));
 }
 
 // ============================================================================
@@ -6195,6 +6198,10 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeou
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     return engine->impl.metrics(out_metrics);
+}
+
+uint64_t ds41_engine_saved_chat_bytes(const ds41_engine_t* engine) {
+    return engine ? engine->impl.saved_chat_bytes() : 0;
 }
 
 int ds41j_run_worker(const ds41_init_cfg_t* cfg) {

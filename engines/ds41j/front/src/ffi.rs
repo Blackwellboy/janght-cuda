@@ -208,6 +208,7 @@ pub struct Ds41Metrics {
     pub kv_used_tokens: u32,
     pub emitted_tokens_total: u64,
     pub spec_slot_steps_total: u64,
+    /// Not part of the C struct (which keeps its size): filled from the optional ds41_engine_saved_chat_bytes().
     pub saved_chat_bytes: u64,
 }
 
@@ -273,6 +274,7 @@ type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
+type FnSavedChatBytes = unsafe extern "C" fn(*const c_void) -> u64;
 
 #[derive(Clone, Debug)]
 pub struct EngineLoadConfig {
@@ -336,6 +338,7 @@ pub struct LoadedEngine {
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
+    fn_saved_chat_bytes: Option<FnSavedChatBytes>,
     // Keep CString buffers alive across the entire lifetime of `eng` since C/CUDA engines copy Ds41InitCfg by value.
     _pack_path: Option<CString>,
     _peers: Option<CString>,
@@ -446,6 +449,8 @@ impl LoadedEngine {
             let fn_step: FnStep = std::mem::transmute(sym("ds41_engine_step")?);
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
+            let fn_saved_chat_bytes: Option<FnSavedChatBytes> =
+                opt_sym("ds41_engine_saved_chat_bytes").map(|p| std::mem::transmute(p));
 
             let cfg = Ds41InitCfg {
                 abi_version: DS41_ABI_VERSION,
@@ -522,6 +527,7 @@ impl LoadedEngine {
                 fn_step,
                 fn_health,
                 fn_metrics,
+                fn_saved_chat_bytes,
                 _pack_path: c_pack,
                 _peers: c_peers,
                 _verbs: c_verbs,
@@ -702,6 +708,7 @@ impl LoadedEngine {
         unsafe {
             let mut m = Ds41Metrics::default();
             (self.fn_metrics)(self.eng, &mut m);
+            m.saved_chat_bytes = self.fn_saved_chat_bytes.map_or(0, |f| f(self.eng));
             m
         }
     }

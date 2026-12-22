@@ -67,6 +67,7 @@ public:
     ds41_status_t step(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count);
     ds41_status_t health_generate(uint32_t timeout_ms);
     ds41_status_t metrics(ds41_metrics_t* out_metrics) const;
+    uint64_t saved_chat_bytes() const;
 
     // Lockstep worker step (for ds41-serve --worker) & blocking worker loop (for ds41j_worker / PCIe threads)
     ds41_status_t run_worker_once();
