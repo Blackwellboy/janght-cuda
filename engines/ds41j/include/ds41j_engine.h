@@ -285,7 +285,9 @@ private:
     bool initialized_ = false;
     bool disable_spec_ = false;
     bool disable_graphs_ = false;
+    static constexpr int kMaxPrefillChunk = 16384;
     int max_prefill_chunk_ = 2048;
+    int prefill_piece(int start_pos, int end) const;
     int heads_local_ = 64;
     int o_groups_local_ = 8;
     int i_rank_ = 2304;

@@ -476,7 +476,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     }
     if (const char* env = std::getenv("DS41J_PREFILL_CHUNK")) {
         int c = std::atoi(env);
-        if (c >= 64 && c <= 8192) max_prefill_chunk_ = c;
+        if (c >= 64 && c <= kMaxPrefillChunk) max_prefill_chunk_ = c;   // over 8192 only when asked for: about 2.5 GiB more a Spark
     }
 
     CUDA_CHECK(cudaSetDevice(device_id_));
@@ -652,7 +652,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             cfg_.max_model_len  = sync_cfg[0];
             cfg_.kv_pool_tokens = sync_cfg[1];
             cfg_.max_slots      = sync_cfg[2];
-            chunk_explicit = (sync_cfg[3] >= 64u && sync_cfg[3] <= 8192u);
+            chunk_explicit = (sync_cfg[3] >= 64u && sync_cfg[3] <= static_cast<uint32_t>(kMaxPrefillChunk));
             if (chunk_explicit) {
                 max_prefill_chunk_ = static_cast<int>(sync_cfg[3]);
             }
@@ -803,8 +803,8 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         std::fprintf(stderr, "[ds41j] Warning: DSpark init failed, continuing without DSpark\n");
     }
     step_tm_.init_priors(weights_.world_size);
-    // Pre-size mHC rsqrt scratch to kMaxVerifyRows so its pointer never reallocates during CUDA Graph capture!
-    (void)kernels::mhc_ensure_rsqrt_ptr(kMaxVerifyRows);
+    // Pre-size mHC rsqrt scratch to the largest chunk so its pointer never reallocates during CUDA Graph capture!
+    (void)kernels::mhc_ensure_rsqrt_ptr(std::max(Mmax, kMaxVerifyRows));
     if (comm_.is_pcie_p2p()) {
         comm_.pcie_group()->register_dspark_me(weights_.rank, weights_.dspark.markov_embed);
     }
@@ -1092,7 +1092,7 @@ void Engine::forward_chunk(
     // Sparks take the row-shard path only with the overlapped halves below, which hide the exchanges behind the next half's work.
     auto spark_shards = [&](int m) {
         return comm_.ring_bulk_ok() && !disable_ce_overlap && d_embed_full_slab_ != nullptr && engram_mode_ != 2 &&
-               stream_comm_ != nullptr && stream_aux_ != nullptr && m >= 512 && (m % 8) == 0;
+               stream_comm_ != nullptr && stream_aux_ != nullptr && m >= 512 && (m % (4 * W)) == 0;   // 2 * W shares of an even row count: whole 16-byte words of expert picks
     };
     // Four Sparks reading a share of the rows each: fetch only this Spark's Engram rows, packed as [half 0, half 1].
     auto own_engram = [&](int m) { return W == 4 && engram_mode_ == 1 && !disable_row_shard && spark_shards(m); };
@@ -1501,7 +1501,7 @@ void Engine::forward_chunk(
                                           static_cast<const __nv_bfloat16*>(lw.attn_norm),
                                           d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
                 emit_qkv_half(0, lw, inv_f);
-                emit_ag_att_half(0, is_kv_or_idx, !own_heads || is_idx_src_layer(l));
+                emit_ag_att_half(0, is_kv_or_idx, !own_heads);
 
                 kernels::mhc_pre_and_norm(d_h4_a_ + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
                                           d_pre_a_ + static_cast<size_t>(M_h_loc) * kHcMult, lw.hc_attn,
@@ -1511,7 +1511,7 @@ void Engine::forward_chunk(
                                           d_comb_  + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
                                           d_emb_   + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
                 emit_qkv_half(1, lw, inv_f);
-                emit_ag_att_half(1, is_kv_or_idx, !own_heads || is_idx_src_layer(l));
+                emit_ag_att_half(1, is_kv_or_idx, !own_heads);
             } else {
                 // Half 0 mHC + QKV + Attn AG(0) already launched at end of Layer l-1!
                 // Now wait FFN RS(1) and run Half 1 mHC + QKV (overlapped with Attn AG(0)!)
@@ -1529,7 +1529,7 @@ void Engine::forward_chunk(
                     d_comb_   + static_cast<size_t>(M_h_loc) * kHcMult * kHcMult,
                     d_emb_    + static_cast<size_t>(M_h_loc) * kHiddenSize, M_h_loc, stream_);
                 emit_qkv_half(1, lw, inv_f);
-                emit_ag_att_half(1, is_kv_or_idx, !own_heads || is_idx_src_layer(l));
+                emit_ag_att_half(1, is_kv_or_idx, !own_heads);
                 ce_prev_h0_prepared     = false;
                 ce_prev_ffn_rs1_pending = false;
             }
@@ -1552,9 +1552,15 @@ void Engine::forward_chunk(
                 }
                 if (is_idx_src_layer(l)) {
                     last_idx_row_off = 0;
-                    attn::csa2_run_indexer(kv_pool_, aws_, mws_, slot_idx, l, ksrc, ratio,
-                                           d_x_norm_, d_qr_, lw, d_yarn_inv_freq_,
-                                           start_pos, M, stream_, &comm_);
+                    // With all heads for its own rows, a Spark needs only those rows' search results (rows g0.. of d_topk_comp).
+                    for (int h = 0; h < (own_heads ? 2 : 1); ++h) {
+                        const int g0 = own_heads ? h * M_h + rank * M_h_loc : 0;
+                        attn::csa2_run_indexer(kv_pool_, aws_, mws_, slot_idx, l, ksrc, ratio,
+                                               d_x_norm_ + static_cast<size_t>(g0) * kHiddenSize,
+                                               d_qr_ + static_cast<size_t>(g0) * kQLoraRank, lw, d_yarn_inv_freq_,
+                                               start_pos + g0, own_heads ? M_h_loc : M, stream_, &comm_,
+                                               /*topk_row_off=*/g0);
+                    }
                     if (kv_pool_.kv_world_size() > 1) {
                         attn::csa2_stage_dcp_topk_kv(kv_pool_, aws_, slot_idx, ksrc, ratio,
                                                      nullptr, start_pos, M, stream_, &comm_);
@@ -1777,7 +1783,7 @@ void Engine::forward_chunk(
                                                static_cast<const __nv_bfloat16*>(nlw.attn_norm),
                                                d_pre_b_, d_post_, d_comb_, d_emb_, M_h_loc, stream_);
                 emit_qkv_half(0, nlw, ninv_f);
-                emit_ag_att_half(0, next_kv_or_idx, !own_heads || is_idx_src_layer(nl));
+                emit_ag_att_half(0, next_kv_or_idx, !own_heads);
                 ce_prev_h0_prepared     = true;
                 ce_prev_ffn_rs1_pending = true;
             } else {
@@ -1859,7 +1865,8 @@ void Engine::forward_chunk(
             x_att_slice_off = off20;
             if (use_ce_overlap) {
                 // Reassemble 2-half row-sharded state into contiguous global [0..M-1], then compact [off20..M)!
-                for (int h = 0; h < 2; ++h) {
+                const int h0 = (off20 >= M_h) ? 1 : 0;   // rows before off20 are dropped below, so do not send them
+                for (int h = h0; h < 2; ++h) {
                     comm_.allgather_bf16(d_h4_a_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHiddenSize,
                                          d_h4_b_ + static_cast<size_t>(h * M_h) * kHcMult * kHiddenSize,
                                          static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize, stream_);
@@ -1868,7 +1875,7 @@ void Engine::forward_chunk(
                                            d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
                                            static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
                                            cudaMemcpyDeviceToDevice, stream_));
-                for (int h = 0; h < 2; ++h) {
+                for (int h = h0; h < 2; ++h) {
                     comm_.allgather_bytes_gpu(d_pre_b_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
                                               d_pre_a_ + static_cast<size_t>(h * M_h) * kHcMult,
                                               static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
@@ -1876,7 +1883,7 @@ void Engine::forward_chunk(
                 CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
                                            static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
                                            cudaMemcpyDeviceToDevice, stream_));
-                for (int h = 0; h < 2; ++h) {
+                for (int h = h0; h < 2; ++h) {
                     comm_.allgather_bytes_gpu(d_post_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
                                               reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult,
                                               static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
@@ -1884,7 +1891,7 @@ void Engine::forward_chunk(
                 CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
                                            static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
                                            cudaMemcpyDeviceToDevice, stream_));
-                for (int h = 0; h < 2; ++h) {
+                for (int h = h0; h < 2; ++h) {
                     comm_.allgather_bytes_gpu(d_comb_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHcMult,
                                               reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult * kHcMult,
                                               static_cast<size_t>(M_h_loc) * kHcMult * kHcMult * sizeof(float), stream_);
@@ -3747,6 +3754,14 @@ int Engine::allocate_slot(int protect_slot) {
     return best;
 }
 
+// How many tokens of [start_pos, end) to read next. Four Sparks share the rows of a piece only when it is a multiple of 16, so
+// the last piece of a prompt gives up its last 1-15 tokens: they follow as a piece of their own instead of slowing all of it.
+int Engine::prefill_piece(int start_pos, int end) const {
+    const int left = end - start_pos;
+    const int piece = std::min(left, max_prefill_chunk_);
+    return (weights_.world_size == 4 && piece >= 2048 && comm_.ring_bulk_ok()) ? (piece & ~15) : piece;
+}
+
 bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
     while (!kv_pool_.ensure_capacity(slot_idx, target_seq_len, stream_, &comm_)) {
         if (!evict_one_gpu_prefix_entry(slot_idx, 0ULL)) return false;
@@ -4365,7 +4380,9 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         const int start_pos = sl.prefill_done;
         const bool before_bp = (sl.cache_breakpoint > start_pos && sl.cache_breakpoint < sl.prompt_len);
         const int target_end = before_bp ? sl.cache_breakpoint : sl.prompt_len;
-        const int chunk = std::min(target_end - start_pos, max_prefill_chunk_);
+        const int chunk = prefill_piece(start_pos, target_end);
+        // The last few words were split off below: this piece ends like a whole prompt, so they find every window filled.
+        const bool before_tail = start_pos + chunk < target_end && target_end - start_pos <= max_prefill_chunk_;
         const bool is_bp_chunk    = before_bp && (start_pos + chunk == sl.cache_breakpoint);
         const bool is_final_chunk = (start_pos + chunk == sl.prompt_len);
 
@@ -4381,7 +4398,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             if (ov_lo < ov_hi && sp.d_embeds != nullptr) { has_vl_here = true; break; }
         }
 
-        const bool want_taps = is_final_chunk && !disable_spec_ && dspark_.available();
+        const bool want_taps = (is_final_chunk || (before_tail && !before_bp)) && !disable_spec_ && dspark_.available();
         if (is_final_chunk && chunk == 1 && !has_vl_here && sl.read_by(start_pos) == 2) {
             // Instant CUDA-Graph 1-token prefix-cache hit fast-path! Only after written words: one last word of a plain prompt
             // is read like the rest of it, so the reply is the same as after a fresh read.
@@ -4404,7 +4421,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 nxt_pos = start_pos + chunk;
                 const int nxt_end = (sl.cache_breakpoint > nxt_pos && sl.cache_breakpoint < sl.prompt_len)
                                         ? sl.cache_breakpoint : sl.prompt_len;
-                nxt_M   = std::min(nxt_end - nxt_pos, max_prefill_chunk_);
+                nxt_M   = prefill_piece(nxt_pos, nxt_end);
                 nxt_tok = sl.tokens.data() + nxt_pos;
                 for (int k = 1; k <= 3; ++k) {
                     if (nxt_pos - k >= 0) nxt_prev3[3 - k] = sl.tokens[nxt_pos - k];
@@ -4414,7 +4431,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                           &sl.vl_spans, /*capture_taps=*/want_taps,
                           is_final_chunk ? LogitsMode::LastOnly : LogitsMode::None,
                           nxt_tok, nxt_prev3, nxt_pos, nxt_M,
-                          /*prompt_total_len=*/target_end);
+                          /*prompt_total_len=*/before_tail ? start_pos + chunk : target_end);
         }
         sl.prefill_done += chunk;
         if (weights_.is_uma && dspark_.hfd_active()) {
@@ -4425,6 +4442,10 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         // (i.e. `is_bp_chunk` where `target_end == cache_breakpoint`, or `is_final_chunk` where `target_end == prompt_len`).
         // Never capture mid-pyramid chunks where causal decoder layers 20..39 were intentionally skipped!
         if (!is_final_chunk) {
+            if (want_taps) {
+                const int cap_c = std::min(chunk, kSwaWindow);
+                dspark_.seed_from_taps(pf_slot, d_taps_, start_pos + chunk - cap_c, cap_c, mws_, stream_);
+            }
             if (!sl.bypass_cache && cfg_.reuse_exact && is_bp_chunk) {
                 maybe_capture_checkpoint(pf_slot, /*force=*/true);
             }
