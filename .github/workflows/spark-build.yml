@@ -1,0 +1,76 @@
+name: DGX Spark binaries
+
+# Builds bin/dgx-spark (libds41j.so, ds41j_worker, ds41j_pack, ds41-serve) for sm_121a the same way
+# `./janght-spark install` does, on GitHub's arm64 Ubuntu 24.04 runner with CUDA 13.0, and uploads them as an
+# artifact. No GPU is needed to compile. A pull request that breaks the CUDA build fails here before merge.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "engines/ds41j/**"
+      - "janght-spark"
+      - ".github/workflows/spark-build.yml"
+  pull_request:
+    paths:
+      - "engines/ds41j/**"
+      - "janght-spark"
+      - ".github/workflows/spark-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spark-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install CUDA 13.0 (sbsa), libibverbs, cmake
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0 cuda-cccl-13-0 cuda-cuobjdump-13-0 libcublas-dev-13-0 \
+            libibverbs-dev cmake
+          echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build (same steps as ./janght-spark install)
+        run: |
+          nvcc --version | tail -2
+          ./janght-spark install --build-dir build
+
+      - name: Stage binaries
+        run: |
+          mkdir -p dgx-spark
+          cp build/libds41j.so build/ds41j_worker build/ds41j_pack build/ds41-serve dgx-spark/
+          strip --strip-unneeded dgx-spark/*
+          ( cd dgx-spark && sha256sum * > SHA256SUMS && echo "${GITHUB_SHA}" > COMMIT )
+          readelf -d dgx-spark/libds41j.so | grep NEEDED
+          cat dgx-spark/SHA256SUMS
+          for f in dgx-spark/libds41j.so dgx-spark/ds41j_worker dgx-spark/ds41j_pack dgx-spark/ds41-serve; do
+            echo "::notice title=$(basename $f)::$(stat -c %s $f) bytes, sha256 $(sha256sum < $f | cut -c1-16), $(cuobjdump --list-elf $f 2>/dev/null | grep -c sm_121a) sm_121a cubins"
+          done
+
+      # upload-artifact zips files without their permission bits, so the executables go in a tar inside the artifact.
+      - name: Pack (keeps the executable bit)
+        run: |
+          tar -czf dgx-spark.tar.gz dgx-spark
+          echo "::notice title=dgx-spark.tar.gz::$(tar -tvzf dgx-spark.tar.gz | awk '{print $1, $6}' | paste -sd' ')"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: dgx-spark-${{ github.sha }}
+          path: |
+            dgx-spark.tar.gz
+            dgx-spark/SHA256SUMS
+          retention-days: 30
