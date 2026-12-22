@@ -322,30 +322,80 @@ static size_t mxfp8_slab_bytes(int N, int K) {
     return align256(w) + align256(w / 32) + align256(kernels::mxfp8_swizzled_scale_bytes(N, K));
 }
 
-// These settings decide which exchanges a prompt read makes. If one rank differs, the ranks wait for each other forever, so every
-// rank refuses to start instead. (The piece size comes from rank 0, and DS41J_SPARK_HEADS / _KV_TAIL turn off together.)
+// Compare the same byte count that decides whether to spill a saved prompt.
+static int64_t prefix_budget_bytes() {
+    const char* e = std::getenv("DS41J_RAM_PREFIX_GIB");
+    const double bytes = e ? std::atof(e) * (1ULL << 30) : 0;
+    return bytes > 0 && bytes < static_cast<double>(INT64_MAX) ? static_cast<int64_t>(bytes) : 0;
+}
+
+// These settings decide which exchanges a step makes, or how much of a prompt a rank finds in its cache and so how many rows it
+// reads. If one rank differs, the ranks wait for each other forever, so every rank refuses to start instead. (The piece size
+// comes from rank 0, and DS41J_SPARK_HEADS / _SHARED / _KV_TAIL turn off together.)
 bool Engine::reading_settings_agree() {
     if (weights_.world_size != 4 || !comm_.is_distributed()) return true;
-    const char* const names[] = {"DS41J_SPARK_SHARD (with a working RoCE ring)", "DS41J_DISABLE_ROW_SHARD", "DS41J_DISABLE_CE_OVERLAP", "DS41J_DISABLE_DEC_PYRAMID"};
-    constexpr int kN = static_cast<int>(std::size(names));
-    auto on = [](const char* name) { const char* e = std::getenv(name); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; };
-    const int32_t mine[kN] = {comm_.ring_bulk_ok() ? 1 : 0, on(names[1]), on(names[2]), on(names[3])};
-    int32_t all[comm::kMaxWorld * kN]{};
-    if (!comm_.allgather_small(mine, all, sizeof(mine))) {
-        std::fprintf(stderr, "[ds41j] Reading settings: allgather failed on rank %d\n", weights_.rank);
+    auto number = [](const char* name, int64_t unset) -> int64_t { const char* e = std::getenv(name); return e != nullptr ? std::atoi(e) : unset; };
+    auto on = [&](const char* name) -> int64_t { return number(name, 0) != 0; };
+    // The draft continuation thresholds are read locally as floats.
+    auto threshold = [](const char* name, float fallback) -> int64_t {
+        const char* e = std::getenv(name);
+        const float f = (e && *e) ? static_cast<float>(std::atof(e)) : fallback;
+        uint32_t bits;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return bits;
+    };
+    const char* cap = std::getenv("DS41J_UMA_BATCH_CAP");
+    const int v = cap && *cap ? std::atoi(cap) : 24;
+    const struct { const char* name; int64_t value; } mine[] = {
+        {"DS41J_SPARK_SHARD (with a working RoCE ring)", comm_.ring_bulk_ok()},
+        {"DS41J_DISABLE_ROW_SHARD", on("DS41J_DISABLE_ROW_SHARD")},
+        {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
+        {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
+        // From here on only four Sparks refuse: two are left as they were.
+        {"DS41J_EXACT_TURNS", exact_turns()},
+        {"DS41J_CKPT_MAX", static_cast<int64_t>(ckpt_max(weights_.is_uma))},
+        {"DS41J_RAM_PREFIX_GIB (bytes)", prefix_budget_bytes()},
+        {"cache reuse (reuse_exact)", cfg_.reuse_exact != 0},
+        {"DS41J_DISABLE_SPEC", on("DS41J_DISABLE_SPEC")},
+        {"DS41J_DISABLE_GRAPHS", on("DS41J_DISABLE_GRAPHS")},
+        {"DS41J_MESH_SPLIT", number("DS41J_MESH_SPLIT", 0)},
+        // These can change which workers expect the planner broadcast or its size.
+        {"DS41J_CONF_PLAN", number("DS41J_CONF_PLAN", 1) != 0},
+        {"DS41J_FORCE_K", number("DS41J_FORCE_K", -1)},
+        {"DS41J_MULTI_COPY", on("DS41J_MULTI_COPY")},
+        {"DS41J_DSPARK_ITER_BLOCKS", on("DS41J_DSPARK_ITER_BLOCKS")},
+        {"DS41J_UMA_BATCH_CAP (0 = automatic)", cap ? (v >= 16 && v <= 32 ? v : 24) : 0},
+        // Only the on/off test affects the local row budget. Prices are rank 0's.
+        {"DS41J_MULTI_ROW_MS > 0", multi_row_ms() > 0},
+        {"enable_skeleton_sam", cfg_.enable_skeleton_sam != 0},
+        {"DS41J_CHAIN_OFF", chain_off()},
+        {"DS41J_CHAIN_MIN_MATCH", chain_min_match()},
+        {"DS41J_YTREE_FORK", number("DS41J_YTREE_FORK", 1) != 0},
+        {"DS41J_CHAIN_MIN_REACH (float bits)", threshold("DS41J_CHAIN_MIN_REACH", 0.2f)},
+        {"DS41J_ITER_REACH5 (float bits)", threshold("DS41J_ITER_REACH5", 0.28f)},
+        {"DS41J_ITER_REACH10 (float bits)", threshold("DS41J_ITER_REACH10", 0.22f)},
+        {"DS41J_ITER_REACH15 (float bits)", threshold("DS41J_ITER_REACH15", 0.18f)},
+        {"DS41J_FORK_GAP (float bits)", threshold("DS41J_FORK_GAP", 2.8f)},
+    };
+    constexpr int kN = static_cast<int>(std::size(mine));
+    constexpr int n = kN, stride = kN;
+    int64_t send[kN], all[comm::kMaxWorld * kN]{};
+    for (int i = 0; i < kN; ++i) send[i] = mine[i].value;
+    if (!comm_.allgather_small(send, all, stride * sizeof(send[0]))) {
+        std::fprintf(stderr, "[ds41j] Startup settings: allgather failed on rank %d\n", weights_.rank);
         return false;
     }
     bool same = true;
-    for (int i = 0; i < kN; ++i) {
+    for (int i = 0; i < n; ++i) {
         std::string seen;
         bool differs = false;
         for (int p = 0; p < weights_.world_size; ++p) {
-            differs = differs || all[p * kN + i] != all[i];
-            seen += " rank " + std::to_string(p) + (all[p * kN + i] ? "=on" : "=off");
+            differs = differs || all[p * stride + i] != all[i];
+            seen += " rank " + std::to_string(p) + "=" + std::to_string(all[p * stride + i]);
         }
         if (differs) {
             same = false;
-            std::fprintf(stderr, "[ds41j] Refusing to start: %s must be the same everywhere, but it is%s\n", names[i], seen.c_str());
+            std::fprintf(stderr, "[ds41j] Refusing to start: %s must be the same everywhere, but it is%s\n", mine[i].name, seen.c_str());
         }
     }
     return same;
@@ -541,7 +591,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     }
     if (const char* env = std::getenv("DS41J_PREFILL_CHUNK")) {
         int c = std::atoi(env);
-        if (c >= 64 && c <= kMaxPrefillChunk) max_prefill_chunk_ = c;   // over 8192 only when asked for: about 2.5 GiB more a Spark
+        if (c >= 64 && c <= (cfg_.world_size == 4 ? kMaxPrefillChunk : 8192)) max_prefill_chunk_ = c;   // over 8192 only when asked for: about 2.5 GiB more a Spark
     }
 
     CUDA_CHECK(cudaSetDevice(device_id_));
@@ -974,13 +1024,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     parked_pool_.clear();
     pool_id_counter_ = 0;
     ram_prefix_used_bytes_ = 0;
-    ram_prefix_budget_bytes_ = 0;
-    if (const char* r_env = std::getenv("DS41J_RAM_PREFIX_GIB")) {
-        double gib = std::atof(r_env);
-        if (gib > 0.0) {
-            ram_prefix_budget_bytes_ = static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
-        }
-    }
+    ram_prefix_budget_bytes_ = static_cast<size_t>(prefix_budget_bytes());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (comm_.is_distributed()) {
         // Every rank uses the smallest short-prompt cutoff, so cache reuse (and with it each prefill's rows) matches.
