@@ -61,8 +61,16 @@ jobs:
             echo "::notice title=$(basename $f)::$(stat -c %s $f) bytes, sha256 $(sha256sum < $f | cut -c1-16), $(cuobjdump --list-elf $f 2>/dev/null | grep -c sm_121a) sm_121a cubins"
           done
 
+      # upload-artifact zips files without their permission bits, so the executables go in a tar inside the artifact.
+      - name: Pack (keeps the executable bit)
+        run: |
+          tar -czf dgx-spark.tar.gz dgx-spark
+          echo "::notice title=dgx-spark.tar.gz::$(tar -tvzf dgx-spark.tar.gz | awk '{print $1, $6}' | paste -sd' ')"
+
       - uses: actions/upload-artifact@v5
         with:
           name: dgx-spark-${{ github.sha }}
-          path: dgx-spark/
+          path: |
+            dgx-spark.tar.gz
+            dgx-spark/SHA256SUMS
           retention-days: 30
