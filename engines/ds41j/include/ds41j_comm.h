@@ -54,6 +54,9 @@ inline constexpr uint32_t ring_slot_word(int slot, int root = -1) noexcept {
     return static_cast<uint32_t>(slot) | (static_cast<uint32_t>(root + 1) << 8);
 }
 
+// Flag in the slot word, more than two ranks: gpu_nbytes is one segment, and peer p gets segment p of the send slot.
+inline constexpr uint32_t kRingScatter = 1u << 16;
+
 // Shared coherent control block for GPU-Direct Host-Proxy RoCE Ring (DGX Spark; 2 disjoint 128B cache lines!)
 struct alignas(128) CommRingCtrl {
     uint64_t dev_seq;             // GPU-only monotonic counter (makes CUDA Graph replay 100% exact!)
@@ -282,8 +285,8 @@ public:
     void reset_capture_ring_ops() noexcept { capture_ring_ops_ = 0; }
     uint64_t take_capture_ring_ops() noexcept { uint64_t v = capture_ring_ops_; capture_ring_ops_ = 0; return v; }
     bool ring_wait_idle();
-    // Two Sparks: can bulk exchanges be queued on a stream (nothing waits on the host)? Needed to read prompts with each Spark
-    // holding half the rows. DS41J_SPARK_SHARD=0: off.
+    // Can bulk exchanges be queued on a stream (nothing waits on the host)? Needed to read prompts with each Spark holding
+    // its share of the rows. Two Sparks: on, DS41J_SPARK_SHARD=0 turns it off. Four Sparks: off, DS41J_SPARK_SHARD=1 turns it on.
     bool ring_bulk_ok() const;
 
     void* send_buf(int slot) const noexcept { return h_send_[slot]; }
@@ -325,6 +328,8 @@ public:
     // Input `d_in` has `world_size * elems_per_rank` BF16 elems; rank `r` receives reduced slice `r` in `d_out_shard`
     // (`d_out_shard` may safely alias `d_in + rank * elems_per_rank`!).
     template <typename F> void ring_bulk(const void* d_src, size_t nbytes, cudaStream_t stream, F consume);
+    void ring_allgather_mesh(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream);
+    void ring_reduce_scatter_mesh(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream);
     void reduce_scatter_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream);
 
     // Fast P2P Scatter from Rank 0 (`d_src_all_r0 [W * nbytes_per_rank]`) -> rank `r`'s `d_dst_local [nbytes_per_rank]`

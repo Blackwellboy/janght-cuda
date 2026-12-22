@@ -1553,9 +1553,11 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                 if (ready > cur_seq) {
                     const uint32_t word   = ctrl->gpu_slot;   // ring_slot_word()
                     const int      slot   = static_cast<int>(word & 0xffu);
-                    const int      root   = static_cast<int>(word >> 8) - 1;
+                    const int      root   = static_cast<int>((word >> 8) & 0xffu) - 1;
                     const uint32_t nbytes = ctrl->gpu_nbytes;
-                    bool ok = impl_->raw_post(nr, slot, static_cast<size_t>(nbytes), root) &&
+                    const bool scatter    = (word & kRingScatter) != 0u;   // one segment per peer, mesh only
+                    bool ok = (scatter ? impl_->use_mesh && impl_->mesh.post_scatter(slot, static_cast<size_t>(nbytes))
+                                       : impl_->raw_post(nr, slot, static_cast<size_t>(nbytes), root)) &&
                               impl_->raw_wait(nr, static_cast<size_t>(nbytes));
 #if defined(__aarch64__)
                     asm volatile("dsb sy" ::: "memory");

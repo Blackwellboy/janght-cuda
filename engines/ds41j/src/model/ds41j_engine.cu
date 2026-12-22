@@ -300,6 +300,35 @@ static bool is_idx_src_layer(int l) {
 
 } // namespace
 
+// These settings decide which exchanges a prompt read makes. If one rank differs, the ranks wait for each other forever, so every
+// rank refuses to start instead. (The piece size comes from rank 0, and DS41J_SPARK_HEADS / _KV_TAIL turn off together.)
+bool Engine::reading_settings_agree() {
+    if (weights_.world_size != 4 || !comm_.is_distributed()) return true;
+    const char* const names[] = {"DS41J_SPARK_SHARD (with a working RoCE ring)", "DS41J_DISABLE_ROW_SHARD", "DS41J_DISABLE_CE_OVERLAP", "DS41J_DISABLE_DEC_PYRAMID"};
+    constexpr int kN = static_cast<int>(std::size(names));
+    auto on = [](const char* name) { const char* e = std::getenv(name); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; };
+    const int32_t mine[kN] = {comm_.ring_bulk_ok() ? 1 : 0, on(names[1]), on(names[2]), on(names[3])};
+    int32_t all[comm::kMaxWorld * kN]{};
+    if (!comm_.allgather_small(mine, all, sizeof(mine))) {
+        std::fprintf(stderr, "[ds41j] Reading settings: allgather failed on rank %d\n", weights_.rank);
+        return false;
+    }
+    bool same = true;
+    for (int i = 0; i < kN; ++i) {
+        std::string seen;
+        bool differs = false;
+        for (int p = 0; p < weights_.world_size; ++p) {
+            differs = differs || all[p * kN + i] != all[i];
+            seen += " rank " + std::to_string(p) + (all[p * kN + i] ? "=on" : "=off");
+        }
+        if (differs) {
+            same = false;
+            std::fprintf(stderr, "[ds41j] Refusing to start: %s must be the same everywhere, but it is%s\n", names[i], seen.c_str());
+        }
+    }
+    return same;
+}
+
 // ============================================================================
 // Lifecycle: init / destroy / info / metrics
 // ============================================================================
@@ -474,6 +503,11 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                                           : (engram_mode_ == 2 ? "Rank0 NVMe + P2P/RoCE raw-FP8 bcast" : "disabled"),
                         (int)est.io_uring_active, est.dio_align_bytes, (int)est.resident_scales, est.cache_budget_mib);
         }
+    }
+
+    if (!reading_settings_agree()) {
+        destroy();
+        return DS41_ERR_INVALID_ARG;
     }
 
     // 4. Sync KV pool / slot config from Rank 0 & auto-size prefill chunk based on minimum free VRAM across ranks:
@@ -908,6 +942,32 @@ void Engine::forward_chunk(
     }
 
     const bool fetch_engram_here = (engram_mode_ == 1) || (engram_mode_ == 2 && weights_.rank == 0);
+    static const bool disable_row_shard =
+        (std::getenv("DS41J_DISABLE_ROW_SHARD") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_ROW_SHARD")) != 0);
+    static const bool disable_ce_overlap =
+        (std::getenv("DS41J_DISABLE_CE_OVERLAP") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_CE_OVERLAP")) != 0);
+    const int W = weights_.world_size;
+    const int rank = weights_.rank;
+    // Sparks take the row-shard path only with the overlapped halves below, which hide the exchanges behind the next half's work.
+    auto spark_shards = [&](int m) {
+        return comm_.ring_bulk_ok() && !disable_ce_overlap && d_embed_full_slab_ != nullptr && engram_mode_ != 2 &&
+               stream_comm_ != nullptr && stream_aux_ != nullptr && m >= 512 && (m % 8) == 0;
+    };
+    // Four Sparks reading a share of the rows each: fetch only this Spark's Engram rows, packed as [half 0, half 1].
+    auto own_engram = [&](int m) { return W == 4 && engram_mode_ == 1 && !disable_row_shard && spark_shards(m); };
+    auto begin_engram = [&](int eslot, std::vector<int64_t>& rows, int m, uint8_t* dst) {
+        if (own_engram(m)) {
+            const size_t n = static_cast<size_t>(m / (2 * W)) * kEngramRowsPerTok;
+            // In place: each half's source lies at or after its destination, and half 0 is moved first.
+            for (int h = 0; h < 2; ++h) {
+                const auto from = rows.begin() + static_cast<std::ptrdiff_t>((static_cast<size_t>(h) * W + rank) * n);
+                const auto to = rows.begin() + static_cast<std::ptrdiff_t>(h * n);
+                if (from != to) std::copy(from, from + static_cast<std::ptrdiff_t>(n), to);
+            }
+            m /= W;
+        }
+        engram_.begin_prefetch_packed_fp8(eslot, rows.data(), m, dst);
+    };
     if (fetch_engram_here) {
         const bool l1_hit = next_l1_prefetched_ &&
                             next_l1_slot_ == slot_idx &&
@@ -924,21 +984,13 @@ void Engine::forward_chunk(
                 engram_h2d_pending_[0] = false;
             }
             engram_.hash_span(h_prev3, h_tokens, M, h_rows_l1_.data(), h_rows_l14_.data());
-            engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), M, h_engram_l1_);
+            begin_engram(0, h_rows_l1_, M, h_engram_l1_);
         }
     }
 
     // Optional per-stage GPU profiler (`DS41J_PROFILE=1`) — zero overhead when off!
     static const bool prof_on = (std::getenv("DS41J_PROFILE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE")) != 0);
-    static const bool disable_row_shard =
-        (std::getenv("DS41J_DISABLE_ROW_SHARD") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_ROW_SHARD")) != 0);
-    static const bool disable_ce_overlap =
-        (std::getenv("DS41J_DISABLE_CE_OVERLAP") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_CE_OVERLAP")) != 0);
-    const int W = weights_.world_size;
-    const int rank = weights_.rank;
-    // Two Sparks take this path only with the overlapped halves below, which hide the exchanges behind the next half's work.
-    const bool spark_shard = comm_.ring_bulk_ok() && !disable_ce_overlap && d_embed_full_slab_ != nullptr && engram_mode_ != 2 &&
-                             stream_comm_ != nullptr && stream_aux_ != nullptr && M >= 512 && (M % 8) == 0;
+    const bool spark_shard = spark_shards(M);
     const bool use_row_shard = (!disable_row_shard && (comm_.is_pcie_p2p() || spark_shard) && W > 1 && M >= 256 && (M % W) == 0);
     // Wave 5A-4 Phase 2: 2-Half Copy-Engine `stream_comm_` Overlap across Encoder Layers 0..19!
     // Overlaps PCIe DMA collectives (Attn AG, Attn RS, FFN AG, FFN RS) behind Attention, Shared, Combine & QKV!
@@ -975,7 +1027,7 @@ void Engine::forward_chunk(
     kernels::affine_embed_lookup(embed_active_, d_tokens_, d_emb_, M, embed_vocab_off_, stream_);
     __nv_bfloat16* d_emb_active = d_emb_;
     if (use_ce_overlap && spark_shard) {
-        // Both Sparks hold the whole embedding: each just takes its own rows.
+        // Every Spark holds the whole embedding: each just takes its own rows.
         for (int h = 0; h < 2; ++h) {
             CUDA_CHECK(cudaMemcpyAsync(d_branch_ + static_cast<size_t>(h * M_h_loc) * kHiddenSize,
                                        d_emb_ + static_cast<size_t>(h * M_h + rank * M_h_loc) * kHiddenSize,
@@ -1104,7 +1156,7 @@ void Engine::forward_chunk(
             }
         }
         engram_.hash_span(next_prev3, next_tokens, next_M, h_rows_l1_.data(), nullptr);
-        engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), next_M, h_engram_l1_);
+        begin_engram(0, h_rows_l1_, next_M, h_engram_l1_);
         next_l1_prefetched_ = true;
         next_l1_slot_       = slot_idx;
         next_l1_pos_        = next_start_pos;
@@ -1145,7 +1197,10 @@ void Engine::forward_chunk(
             if (fetch_engram_here) {
                 engram_.wait_prefetch(eslot);
                 const uint8_t* h_src = (eslot == 0) ? h_engram_l1_ : h_engram_l14_;
-                if (ce_active && engram_mode_ == 1) {
+                if (ce_active && own_engram(M)) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_src, static_cast<size_t>(M_loc) * engram::kEngramPackedTokBytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                } else if (ce_active && engram_mode_ == 1) {
                     uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
                     const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
                     CUDA_CHECK(cudaMemcpyAsync(d_eb, h_src + static_cast<size_t>(rank * M_h_loc) * engram::kEngramPackedTokBytes,
@@ -1170,7 +1225,7 @@ void Engine::forward_chunk(
                         CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[1]));
                         engram_h2d_pending_[1] = false;
                     }
-                    engram_.begin_prefetch_packed_fp8(1, h_rows_l14_.data(), M, h_engram_l14_);
+                    begin_engram(1, h_rows_l14_, M, h_engram_l14_);
                     if (next_tokens != nullptr && next_M > 0) {
                         need_kick_next_l1 = true;
                     }

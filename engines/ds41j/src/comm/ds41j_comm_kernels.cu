@@ -675,10 +675,11 @@ void DirectComm::allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, 
 }
 
 // Queues a bulk exchange on `stream`: copy to the send slot, signal + wait on the ring, then consume(received, offset, bytes).
-// The host never waits. Only one stream at a time may have ring operations in flight, in the same order on both Sparks.
+// The host never waits. Only one stream at a time may have ring operations in flight, in the same order on every Spark.
+// More than two ranks: consume() finds rank p's part at d_recv_from(slot, p, bytes).
 template <typename F>
 void DirectComm::ring_bulk(const void* d_src, size_t nbytes, cudaStream_t stream, F consume) {
-    const size_t cap = buf_bytes_ & ~size_t{255};
+    const size_t cap = (world_size_ > 2 ? exchange_capacity() : buf_bytes_) & ~size_t{255};
     for (size_t off = 0; off < nbytes; off += cap) {
         const size_t cur = std::min(cap, nbytes - off);
         const int slot = next_slot_ & 1;
@@ -692,9 +693,55 @@ void DirectComm::ring_bulk(const void* d_src, size_t nbytes, cudaStream_t stream
     }
 }
 
+// The same for more than two ranks, all-gather: this rank's part goes to every peer, the peers' parts land in d_out_all.
+void DirectComm::ring_allgather_mesh(const void* d_in, void* d_out_all, size_t nbytes_per_rank, cudaStream_t stream) {
+    auto* out = static_cast<uint8_t*>(d_out_all);
+    uint8_t* own = out + static_cast<size_t>(rank_) * nbytes_per_rank;
+    if (static_cast<const void*>(own) != d_in) CUDA_CHECK(cudaMemcpyAsync(own, d_in, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+    ring_bulk(d_in, nbytes_per_rank, stream, [&](const void* got, size_t off, size_t cur) {
+        const size_t n_u4 = cur >> 4;
+        for (int k = 0; k < n_peers(); ++k) {
+            const size_t p = static_cast<size_t>(peer_rank(k));
+            k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                out + p * nbytes_per_rank + off, static_cast<const uint8_t*>(got) + p * roce_peer_stride(cur), n_u4);
+        }
+    });
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += nbytes_per_rank;
+}
+
+// More than two ranks, reduce-scatter: every peer gets its own segment, and this rank sums the segments it receives.
+void DirectComm::ring_reduce_scatter_mesh(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream) {
+    const size_t nbytes = elems_per_rank * sizeof(__nv_bfloat16);
+    const size_t cap = exchange_capacity() & ~size_t{255};
+    const auto* in = reinterpret_cast<const uint8_t*>(d_in);
+    for (size_t off = 0; off < nbytes; off += cap) {
+        const size_t cur = std::min(cap, nbytes - off);
+        const size_t n_u4 = cur >> 4;
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        ++ring_expected_seq_;
+        for (int k = 0; k < n_peers(); ++k) {
+            const size_t p = static_cast<size_t>(peer_rank(k));
+            k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                static_cast<uint8_t*>(d_send_[slot]) + p * cur, in + p * nbytes + off, n_u4);
+        }
+        k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                                                  static_cast<uint32_t>(slot) | kRingScatter, static_cast<uint32_t>(cur));
+        const size_t cnt = cur / sizeof(__nv_bfloat16), at = off / sizeof(__nv_bfloat16);
+        k_reduce_bf16_ranks<<<static_cast<int>(((cnt + 3ULL) / 4ULL + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_out_shard + at, d_in + static_cast<size_t>(rank_) * elems_per_rank + at, static_cast<const __nv_bfloat16*>(d_recv_[slot]),
+            roce_peer_stride(cur) / sizeof(__nv_bfloat16), cnt, rank_, world_size_);
+    }
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += nbytes;
+}
+
 bool DirectComm::ring_bulk_ok() const {
-    static const bool on = [] { const char* e = std::getenv("DS41J_SPARK_SHARD"); return e == nullptr || std::atoi(e) != 0; }();
-    return on && world_size_ == 2 && !is_pcie_p2p() && ring_active_ && d_ring_ctrl_ && d_send_[0] && d_send_[1] && d_recv_[0] && d_recv_[1];
+    // On by default with two Sparks. With four it is new and has to be asked for: DS41J_SPARK_SHARD=1.
+    static const int set = [] { const char* e = std::getenv("DS41J_SPARK_SHARD"); return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0); }();
+    const bool on = (world_size_ == 2 && set != 0) || (world_size_ == 4 && set == 1);
+    return on && !is_pcie_p2p() && ring_active_ && d_ring_ctrl_ && d_send_[0] && d_send_[1] && d_recv_[0] && d_recv_[1];
 }
 
 static inline bool u4_aligned(const void* a, const void* b, size_t nbytes) {
@@ -720,7 +767,8 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
         return;
     }
     if (world_size_ > 2) {
-        allgather_mesh(d_in, d_out, nbytes, stream);
+        if (ring_bulk_ok() && u4_aligned(d_in, d_out, nbytes) && !stream_capturing(stream)) ring_allgather_mesh(d_in, d_out, nbytes, stream);
+        else allgather_mesh(d_in, d_out, nbytes, stream);
         return;
     } else if (ring_bulk_ok() && u4_aligned(d_in, d_out, nbytes) && !stream_capturing(stream)) {
         uint8_t* out = reinterpret_cast<uint8_t*>(d_out);
@@ -764,7 +812,8 @@ void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t n
         return;
     }
     if (world_size_ > 2) {
-        allgather_mesh(d_in, d_out_all, nbytes_per_rank, stream);
+        if (ring_bulk_ok() && u4_aligned(d_in, d_out_all, nbytes_per_rank) && !stream_capturing(stream)) ring_allgather_mesh(d_in, d_out_all, nbytes_per_rank, stream);
+        else allgather_mesh(d_in, d_out_all, nbytes_per_rank, stream);
         return;
     } else if (ring_bulk_ok() && u4_aligned(d_in, d_out_all, nbytes_per_rank) && !stream_capturing(stream)) {
         uint8_t* out = reinterpret_cast<uint8_t*>(d_out_all);
@@ -886,7 +935,11 @@ void DirectComm::reduce_scatter_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d
         return;
     }
     const size_t nbytes = elems_per_rank * sizeof(__nv_bfloat16);
-    if (ring_bulk_ok() && u4_aligned(d_in, d_out_shard, nbytes)) {
+    if (world_size_ > 2 && ring_bulk_ok() && u4_aligned(d_in, d_out_shard, nbytes)) {
+        ring_reduce_scatter_mesh(d_in, d_out_shard, elems_per_rank, stream);
+        return;
+    }
+    if (world_size_ == 2 && ring_bulk_ok() && u4_aligned(d_in, d_out_shard, nbytes)) {
         const __nv_bfloat16* mine = d_in + static_cast<size_t>(rank_) * elems_per_rank;
         if (d_out_shard != mine) CUDA_CHECK(cudaMemcpyAsync(d_out_shard, mine, nbytes, cudaMemcpyDeviceToDevice, stream));
         ring_bulk(d_in + static_cast<size_t>(rank_ ^ 1) * elems_per_rank, nbytes, stream, [&](const void* got, size_t off, size_t cur) {

@@ -139,6 +139,35 @@ int run_rank(const CommConfig& cfg, bool bench) {
         }
         cudaFree(in); cudaFree(out);
     }
+    // Reading prompts with the rows split (DS41J_SPARK_SHARD=1 with four ranks): both exchanges queued on a stream, in turns.
+    if (!comm.ring_bulk_ok() && R == 0) std::printf("  skipped: queued bulk exchanges need DS41J_SPARK_SHARD=1\n");
+    if (comm.ring_bulk_ok()) for (size_t n : {size_t{64} * 16, size_t{320} * 5120, size_t{1024} * 5120, size_t{1300} * 5120}) {
+        const size_t all = n * static_cast<size_t>(W);
+        auto* in = to_dev(bf16_in(R, all, 65));
+        __nv_bfloat16 *seg = nullptr, *out = nullptr;
+        CUDA_CHECK(cudaMalloc(&seg, n * 2)); CUDA_CHECK(cudaMalloc(&out, all * 2));
+        ready();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int turn = 0; turn < 3; ++turn) {
+            comm.reduce_scatter_bf16(in, seg, n, st);
+            comm.allgather_bf16(seg, out, n, st);
+        }
+        const auto h = to_host(out, all, st);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3.0;
+        size_t bad = 0;
+        for (size_t i = 0; i < all; ++i) bad += bits(h[i]) != bits(__float2bfloat16(sum_ref(i, 65)));
+        check(bad == 0, "queued reduce_scatter + allgather", n, bad);
+        if (R == 0) std::printf("     %.2f ms a pair\n", ms);
+        // In place, as the engine does it: the shard is written over this rank's part of the input.
+        ready();
+        comm.reduce_scatter_bf16(in, in + static_cast<size_t>(R) * n, n, st);
+        comm.allgather_bf16(in + static_cast<size_t>(R) * n, in, n, st);
+        const auto hi = to_host(in, all, st);
+        bad = 0;
+        for (size_t i = 0; i < all; ++i) bad += bits(hi[i]) != bits(__float2bfloat16(sum_ref(i, 65)));
+        check(bad == 0, "the same in place", n, bad);
+        cudaFree(in); cudaFree(seg); cudaFree(out);
+    }
     for (size_t n : {size_t{3174}, size_t{100000}, size_t{26000001}}) {
         auto* d = to_dev(bf16_in(R, n, 70));
         ready();

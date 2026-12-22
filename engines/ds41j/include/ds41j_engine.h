@@ -274,6 +274,7 @@ private:
     bool evict_one_gpu_prefix_entry(int protect_slot = -1, uint64_t protect_entry_id = 0);
     bool evict_one_host_prefix_entry(uint64_t protect_entry_id = 0);
     void free_pool_entry(size_t idx);
+    bool reading_settings_agree();
     bool ensure_kv_capacity(int slot_idx, int target_seq_len);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
