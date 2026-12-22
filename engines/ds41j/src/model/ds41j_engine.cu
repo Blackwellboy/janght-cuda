@@ -110,14 +110,17 @@ static std::string find_engram_dir(const std::string& pack_path) {
     return "";
 }
 
-static uint64_t hash_f32_patches(const float* p, size_t n) {
+static uint64_t hash_f32_patches(const float* p, size_t n, uint32_t height, uint32_t width) {
     uint64_t h = 14695981039346656037ULL;
+    // Equal patch bytes can encode different 2D RoPE positions and 3x3 groups.
+    h = (h ^ height) * 1099511628211ULL;
+    h = (h ^ width) * 1099511628211ULL;
     const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
     for (size_t i = 0; i < n; ++i) {
         h ^= static_cast<uint64_t>(u[i]);
         h *= 1099511628211ULL;
     }
-    return h;
+    return h ? h : 1ULL; // zero means no image in the prefix matcher
 }
 
 static std::vector<std::string> split_csv(const char* s) {
@@ -3864,7 +3867,8 @@ ds41_status_t Engine::submit_ex(
             const auto& im = images[i];
             vl_metas[i].span_start = im.span_start;
             vl_metas[i].span_len   = im.span_len;
-            vl_metas[i].content_hash = hash_f32_patches(im.patches_f32, static_cast<size_t>(im.n_vit_h) * im.n_vit_w * kVisionPatchDim);
+            vl_metas[i].content_hash = hash_f32_patches(im.patches_f32, static_cast<size_t>(im.n_vit_h) * im.n_vit_w * kVisionPatchDim,
+                                                        im.n_vit_h, im.n_vit_w);
             vl_metas[i].d_embeds = nullptr;
         }
 
