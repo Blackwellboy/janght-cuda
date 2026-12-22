@@ -1948,6 +1948,55 @@ impl IncrementalSseDecoder {
     }
 }
 
+/// Prompt reading, counted by the driver when a request's first token comes out. Requests cancelled before that are left out.
+#[derive(Default)]
+struct PromptTotals {
+    computed: AtomicU64,
+    cached: AtomicU64,
+    micros: AtomicU64,
+}
+
+/// The driver's own view: requests submitted but without a first token yet, as (prompt tokens, cached tokens).
+struct PromptMeter {
+    totals: Arc<PromptTotals>,
+    reading: HashMap<u64, (u64, u64)>,
+}
+
+impl PromptMeter {
+    fn submitted(&mut self, req_id: u64, prompt: usize, cached: u32) {
+        let prompt = prompt as u64;
+        self.reading.insert(req_id, (prompt, u64::from(cached).min(prompt)));
+    }
+
+    /// The engine reads prompts before it writes for anyone, so a step taken while a prompt is waiting is time spent reading.
+    fn step_start(&self) -> Option<Instant> {
+        (!self.reading.is_empty()).then(Instant::now)
+    }
+
+    fn step_done(&mut self, start: Option<Instant>, tokens: &[ffi::Ds41StepToken]) {
+        let Some(start) = start else { return };
+        self.totals.micros.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        for t in tokens {
+            if let Some((prompt, cached)) = self.reading.remove(&t.request_id) {
+                self.totals.computed.fetch_add(prompt - cached, Ordering::Relaxed);
+                self.totals.cached.fetch_add(cached, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn format_prompt_metrics(t: &PromptTotals) -> String {
+    format!(
+        "# TYPE ds41_prompt_tokens_total counter\n\
+         ds41_prompt_tokens_total{{kind=\"computed\"}} {}\n\
+         ds41_prompt_tokens_total{{kind=\"cached\"}} {}\n\
+         # TYPE ds41_prefill_seconds_total counter\nds41_prefill_seconds_total {:.6}\n",
+        t.computed.load(Ordering::Relaxed),
+        t.cached.load(Ordering::Relaxed),
+        t.micros.load(Ordering::Relaxed) as f64 / 1e6,
+    )
+}
+
 /// Dedicated single-thread continuous-batching engine driver.
 ///
 /// Owns all calls to `engine.submit()`, `engine.cancel()`, `engine.step()`, and `engine.metrics()`
@@ -1962,6 +2011,7 @@ struct EngineDriver {
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
+    prompts: Arc<PromptTotals>,
     faulted: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -1986,6 +2036,8 @@ impl EngineDriver {
         let metrics_bg = Arc::clone(&cached_metrics);
         let metrics_req_bg = Arc::clone(&metrics_requested);
         let queued_bg = Arc::clone(&queued_submits);
+        let prompts = Arc::new(PromptTotals::default());
+        let prompts_bg = Arc::clone(&prompts);
         let faulted_bg = Arc::clone(&faulted);
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
@@ -1996,6 +2048,7 @@ impl EngineDriver {
                     metrics_bg,
                     metrics_req_bg,
                     queued_bg,
+                    prompts_bg,
                     faulted_bg,
                     coalesce_us,
                 )
@@ -2009,6 +2062,7 @@ impl EngineDriver {
             cached_metrics,
             metrics_requested,
             queued_submits,
+            prompts,
             faulted,
             worker: Mutex::new(Some(handle)),
         }
@@ -2210,6 +2264,7 @@ fn driver_loop(
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
+    prompts: Arc<PromptTotals>,
     faulted: Arc<AtomicBool>,
     coalesce_us: u64,
 ) {
@@ -2217,6 +2272,7 @@ fn driver_loop(
     let mut draining_cancels: HashSet<u64> = HashSet::new();
     let mut out_buf = vec![ffi::Ds41StepToken::default(); 2048];
     let mut zero_drain_streak: usize = 0;
+    let mut prompt_meter = PromptMeter { totals: prompts, reading: HashMap::new() };
     let mut faulted_rc: Option<i32> = None;
     let burst_cap_us = default_driver_burst_cap_us();
     let mut trace: Option<C1Trace> = None;
@@ -2309,6 +2365,7 @@ fn driver_loop(
         // 1. Drain ALL queued cancels first
         let mut slot_membership_changed = false;
         for req_id in pending.cancels {
+            prompt_meter.reading.remove(&req_id);
             if active_senders.remove(&req_id).is_some() {
                 slot_membership_changed = true;
             }
@@ -2355,7 +2412,8 @@ fn driver_loop(
                     .collect();
                 engine.submit_ext(&job.params, &job.prompt_ids, &c_imgs, &job.opts, &job.sampling_ext)
             };
-            if res.is_ok() {
+            if let Ok(cached) = res {
+                prompt_meter.submitted(req_id, job.prompt_ids.len(), cached);
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
                 slot_membership_changed = true;
@@ -2376,8 +2434,10 @@ fn driver_loop(
         }
 
         let step_start = trace.as_ref().map(|_| Instant::now());
+        let reading_start = prompt_meter.step_start();
         match engine.step(&mut out_buf) {
             Ok(n) => {
+                prompt_meter.step_done(reading_start, &out_buf[..n]);
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
                     t.observe(start, Instant::now(), n);
                 }
@@ -2639,6 +2699,9 @@ trait EngineBackend {
         }
     }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
+    fn prompt_metrics(&self) -> String {
+        String::new()
+    }
     fn queue_depth(&self) -> u64 {
         0
     }
@@ -2746,6 +2809,9 @@ impl EngineBackend for EngineDriver {
         ))
     }
 
+    fn prompt_metrics(&self) -> String {
+        format_prompt_metrics(&self.prompts)
+    }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
         self.metrics()
     }
@@ -6533,7 +6599,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             let body = format_prometheus_with_queue(
                 &backend.metrics_snapshot(),
                 backend.queue_depth(),
-            );
+            ) + &backend.prompt_metrics();
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -8446,6 +8512,46 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // Production engine name with non-scaffold library path passes without --allow-scaffold.
         let prod_info = make_info("ds41-fast-sm121a-v0.6");
         assert!(check_live_serving_allowed(&prod_info, "/opt/libds41_fast.so", false).is_ok());
+    }
+
+    #[test]
+    fn prompt_metrics_split_computed_and_cached() {
+        let totals = Arc::new(PromptTotals::default());
+        let mut meter = PromptMeter { totals: Arc::clone(&totals), reading: HashMap::new() };
+        assert!(meter.step_start().is_none());
+        meter.submitted(1, 1000, 900);
+        meter.submitted(2, 50, 0);
+        meter.submitted(3, 70, 0);
+        meter.reading.remove(&3); // cancelled while being read
+        let tok = |id| ffi::Ds41StepToken { request_id: id, ..Default::default() };
+        let start = meter.step_start();
+        meter.step_done(start, &[]); // a middle chunk: no token yet
+        assert_eq!(totals.computed.load(Ordering::Relaxed), 0);
+        let start = meter.step_start();
+        meter.step_done(start, &[tok(1), tok(1), tok(2)]);
+        assert!(meter.step_start().is_none());
+        let text = format_prompt_metrics(&totals);
+        assert!(text.contains("ds41_prompt_tokens_total{kind=\"computed\"} 150\n"), "{text}");
+        assert!(text.contains("ds41_prompt_tokens_total{kind=\"cached\"} 900\n"), "{text}");
+        assert_eq!(text.matches("# TYPE").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn prompt_metrics_count_a_real_request() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 16).expect("load mock lib"));
+        let driver = EngineDriver::new(eng);
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+        let body = r#"{"messages":[{"role":"user","content":"hello there"}],"max_tokens":4}"#;
+        let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let reply = handle_http_with_driver(&driver, &tok, &req);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let text = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        let sum: u64 = text.lines().filter(|l| l.starts_with("ds41_prompt_tokens_total{"))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap()).sum();
+        let usage = parse_json(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let prompt = usage.get("usage").and_then(|u| u.get("prompt_tokens")).and_then(|v| v.as_f64()).unwrap() as u64;
+        assert_eq!(sum, prompt, "{text}");
+        assert!(text.contains("\nds41_prefill_seconds_total "), "{text}");
     }
 
     #[test]
