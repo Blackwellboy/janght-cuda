@@ -1415,6 +1415,27 @@ fn anthropic_invalid_error(message: &str) -> String {
     http_json_error("400 Bad Request", &body)
 }
 
+/// Memory the system can still hand out, in MiB. None where /proc/meminfo has no such line.
+fn mem_available_mib() -> Option<u64> {
+    parse_mem_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn parse_mem_available_mib(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    line.split_whitespace().next()?.parse::<u64>().ok().map(|kib| kib / 1024)
+}
+
+/// DS41_MIN_FREE_MIB, when set: below it new requests get a 503 instead of pushing the machine out of memory. Running ones go on.
+/// Read on the head only, so both ranks still see the same requests.
+fn below_memory_floor(floor_mib: Option<u64>, available_mib: Option<u64>) -> bool {
+    matches!((floor_mib, available_mib), (Some(f), Some(a)) if a < f)
+}
+
+fn memory_floor_mib() -> Option<u64> {
+    static V: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS41_MIN_FREE_MIB").ok()?.trim().parse().ok().filter(|&m| m > 0))
+}
+
 // Validate before tokenization and admission, regardless of the response transport.
 fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
     let invalid = |key: &str, message: &str| sampling_error(key, message, "invalid_parameter");
@@ -2077,6 +2098,13 @@ impl EngineDriver {
         opts: ffi::Ds41SubmitOpts,
         sampling_ext: ffi::Ds41SamplingExt,
     ) -> Result<(Receiver<StepResult>, u32), i32> {
+        if let Some(floor) = memory_floor_mib() {
+            let available = mem_available_mib();
+            if below_memory_floor(Some(floor), available) {
+                eprintln!("ds41-serve: request refused, {} MiB of memory left, DS41_MIN_FREE_MIB={floor}", available.unwrap_or(0));
+                return Err(ffi::DS41_ERR_OOM_FLOOR);
+            }
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
@@ -4192,7 +4220,9 @@ fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> Strin
          # TYPE ds41_avg_emitted_tokens_per_step gauge\nds41_avg_emitted_tokens_per_step {:.6}\n\
          # TYPE ds41_active_slots gauge\nds41_active_slots {}\n\
          # TYPE ds41_queue_depth gauge\nds41_queue_depth {}\n\
-         # TYPE ds41_kv_used_tokens gauge\nds41_kv_used_tokens {}\n",
+         # TYPE ds41_kv_used_tokens gauge\nds41_kv_used_tokens {}\n\
+         # TYPE ds41_saved_chat_bytes gauge\nds41_saved_chat_bytes {}\n\
+         # TYPE ds41_mem_available_mib gauge\nds41_mem_available_mib {}\n",
         m.steps_total,
         m.draft_tokens_total,
         m.accepted_tokens_total,
@@ -4206,6 +4236,8 @@ fn format_prometheus_with_queue(m: &ffi::Ds41Metrics, queue_depth: u64) -> Strin
         m.active_slots,
         queue_depth,
         m.kv_used_tokens,
+        m.saved_chat_bytes,
+        mem_available_mib().unwrap_or(0),
     )
 }
 
@@ -6508,7 +6540,7 @@ fn handle_http_with_backend<B: EngineBackend>(
                     disconnected,
                 ).is_ok_and(|g| g.completion_tokens > 0),
                 // A full scheduler can reject a probe while serving healthy traffic.
-                Err(ffi::DS41_ERR_ADMISSION) => backend.is_healthy(),
+                Err(ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR) => backend.is_healthy(),
                 Err(_) => false,
             };
             let body = if ok { "{\"status\":\"ok\"}" } else { "{\"status\":\"unhealthy\"}" };
@@ -8449,6 +8481,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn memory_floor_refuses_only_below_it() {
+        let info = "MemTotal:       127535000 kB\nMemFree:          900000 kB\nMemAvailable:    4194304 kB\n";
+        assert_eq!(parse_mem_available_mib(info), Some(4096));
+        assert_eq!(parse_mem_available_mib("MemTotal: 1 kB\n"), None);
+        assert!(below_memory_floor(Some(4097), Some(4096)));
+        assert!(!below_memory_floor(Some(4096), Some(4096)));
+        assert!(!below_memory_floor(None, Some(1)));
+        assert!(!below_memory_floor(Some(1024), None));
+    }
+
+    #[test]
     fn test_pass5c_top_p_top_k_rejection_and_prometheus_metrics() {
         let lib = default_lib_path();
         let eng = ffi::LoadedEngine::load(lib, 16).expect("load mock lib");
@@ -8486,11 +8529,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             kv_used_tokens: 256,
             emitted_tokens_total: 40,
             spec_slot_steps_total: 10,
+            saved_chat_bytes: 5_242_880,
         };
         let prom = format_prometheus(&sample_m);
         assert!(prom.contains("ds41_accepted_tokens_total 30\n"), "prom={prom}");
         assert!(prom.contains("ds41_emitted_tokens_total 40\n"), "prom={prom}");
         assert!(prom.contains("ds41_prefix_cache_hits 4\n"), "prom={prom}");
+        assert!(prom.contains("ds41_saved_chat_bytes 5242880\n"), "prom={prom}");
         assert!(prom.contains("ds41_avg_accepted_drafts_per_step 3.000000\n"), "prom={prom}");
         assert!(prom.contains("ds41_avg_emitted_tokens_per_step 4.000000\n"), "prom={prom}");
     }
@@ -8934,6 +8979,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             kv_used_tokens: 512,
             emitted_tokens_total: 84,
             spec_slot_steps_total: 20,
+            saved_chat_bytes: 0,
         };
         let prom_q = format_prometheus_with_queue(&sample_m, 7);
         assert!(prom_q.contains("# TYPE ds41_queue_depth gauge\nds41_queue_depth 7\n"), "prom_q={prom_q}");

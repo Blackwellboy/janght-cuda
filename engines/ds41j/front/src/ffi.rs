@@ -208,6 +208,7 @@ pub struct Ds41Metrics {
     pub kv_used_tokens: u32,
     pub emitted_tokens_total: u64,
     pub spec_slot_steps_total: u64,
+    pub saved_chat_bytes: u64,
 }
 
 extern "C" {

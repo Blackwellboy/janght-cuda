@@ -160,6 +160,7 @@ typedef struct ds41_metrics_t {
     uint32_t kv_used_tokens;
     uint64_t emitted_tokens_total;
     uint64_t spec_slot_steps_total;
+    uint64_t saved_chat_bytes;       // host memory held by finished chats' checkpoints
 } ds41_metrics_t;
 
 // Engine lifecycle

@@ -61,6 +61,12 @@ static bool short_prompt(size_t len) { return len <= static_cast<size_t>(short_p
 // when the trim is on). It starts from the last saved prompt and reads the stored reply again, as a fresh read would. 0: old behaviour.
 static bool exact_turns() { static const bool v = [] { const char* e = std::getenv("DS41J_EXACT_TURNS"); return !e || std::atoi(e) != 0; }(); return v; }
 static bool may_reuse(int read_by, size_t len) { return (read_by == 2 && !exact_turns()) || read_by == (short_prompt(len) ? 1 : 0); }
+// DS41J_CKPT_MAX: checkpoints kept over all chats, ~5 MiB of host memory each (on a Spark also the GPU's memory). Default 160
+// (~0.8 GiB) on Sparks, no limit elsewhere; 0: no limit. Must be the same on both ranks, which hold the same checkpoints.
+static size_t ckpt_max(bool uma) {
+    static const long v = [] { const char* e = std::getenv("DS41J_CKPT_MAX"); return (e && *e) ? std::atol(e) : -1L; }();
+    return v > 0 ? static_cast<size_t>(v) : (v < 0 && uma ? 160 : SIZE_MAX);
+}
 static double plan_rate() { return g_plan_tok / g_plan_ms; }
 // Several users: measured time of one shared pass. Every extra row costs about the same (4 rows 41 ms, 8 rows 62, 22 rows 118),
 // while step_tm_ charges later rows a third of that, so weak guesses looked worth sending. DS41J_MULTI_ROW_MS=0: old prices.
@@ -867,6 +873,7 @@ ds41_status_t Engine::metrics(ds41_metrics_t* out) const {
     }
     out->active_slots = act;
     out->kv_used_tokens = static_cast<uint32_t>(kv_pool_.used_tokens_approx());
+    out->saved_chat_bytes = saved_points_.load() * (static_cast<uint64_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(uint16_t));
     return DS41_OK;
 }
 
@@ -3341,7 +3348,7 @@ bool Engine::demote_parked_slot_to_pool(int slot_idx) {
         sl.request_id = 0;
         return false;
     }
-    // Ensure a checkpoint at exact `seq_len` exists before detaching GPU SWA ring!
+    // Ensure a checkpoint at exact `seq_len` exists before detaching GPU SWA ring (none is taken where it could not be reused)!
     maybe_capture_checkpoint(slot_idx, /*force=*/false);
     // A stored prompt keeps ~5 MiB of host memory per checkpoint, which on a Spark is the GPU's memory too: at most 160 (~0.8 GiB)
     // across the pool, oldest prompts first out. Both ranks hold the same entries, so both drop the same ones.
@@ -3486,6 +3493,8 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     auto& sl = slots_[s];
     const int cur_len = kv_pool_.slot(s).seq_len;
     if (cur_len <= 0) return;
+    // With exact turns, points that hold written words are never read back (may_reuse): don't spend memory on them.
+    if (exact_turns() && sl.read_by(cur_len) == 2) return;
     if (!force && !sl.checkpoints.empty() && sl.checkpoints.back().seq_len == cur_len) return;
     // Bound checkpoints per slot to <= 24 (~120 MiB host RAM max) by thinning intermediate ones
     if (sl.checkpoints.size() >= 24) {
@@ -3497,9 +3506,47 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     sl.checkpoints.push_back(std::move(ck));
 }
 
+void Engine::count_checkpoints() {
+    size_t n = 0;
+    for (const auto& x : slots_) n += x.checkpoints.size();
+    for (const auto& e : parked_pool_) n += e.checkpoints.size();
+    saved_points_.store(n);
+}
+
+// Keep all chats together under ckpt_max. Never called while a request is being matched: submit_impl holds checkpoint indices.
+// Uses only state both ranks share, so both drop the same ones. A dropped checkpoint costs a longer read later, never a different reply.
+void Engine::trim_checkpoints() {
+    const size_t most = ckpt_max(weights_.is_uma);
+    count_checkpoints();
+    while (saved_points_.load() > most) {
+        // 1. Oldest chat with points between its first and its newest: drop the earliest of those.
+        std::vector<attn::KvCheckpoint>* best = nullptr;
+        uint64_t oldest = UINT64_MAX;
+        auto look = [&](std::vector<attn::KvCheckpoint>& c, uint64_t tick) {
+            if (c.size() > 2 && tick < oldest) { oldest = tick; best = &c; }
+        };
+        for (auto& e : parked_pool_) look(e.checkpoints, e.last_used_tick);
+        for (auto& x : slots_) look(x.checkpoints, x.last_used_tick);
+        if (best) {
+            std::sort(best->begin(), best->end(), [](const auto& a, const auto& b) { return a.seq_len < b.seq_len; });
+            best->erase(best->begin() + 1);
+        } else if (!parked_pool_.empty()) {
+            // 2. Every chat is down to two: let the oldest stored chat go.
+            size_t bi = 0;
+            for (size_t i = 1; i < parked_pool_.size(); ++i)
+                if (parked_pool_[i].last_used_tick < parked_pool_[bi].last_used_tick) bi = i;
+            free_pool_entry(bi);
+        } else {
+            break;  // at most two per slot
+        }
+        count_checkpoints();
+    }
+}
+
 void Engine::park_or_free_slot(int s, bool allow_park) {
     auto& sl = slots_[s];
     sl.free_vl_gpu();
+    sl.sam.release();  // the next request in this slot builds its own from its whole prompt
     if (allow_park && !sl.bypass_cache && cfg_.reuse_exact && kv_pool_.slot(s).seq_len > 0) {
         maybe_capture_checkpoint(s, /*force=*/true);
         sl.state = SlotState::Parked;
@@ -3592,6 +3639,7 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
         sl.state = SlotState::Free;
         sl.request_id = 0;
     }
+    trim_checkpoints();
 }
 
 // ============================================================================
@@ -4008,6 +4056,7 @@ ds41_status_t Engine::abort_all() {
 }
 
 ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count) {
+    trim_checkpoints();
     if (out_count) *out_count = 0;
     size_t n_out = 0;
     auto push_out = [&](uint64_t req_id, int32_t tok, bool fin, uint8_t reason, bool from_sam) {

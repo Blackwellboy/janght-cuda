@@ -276,6 +276,8 @@ private:
     bool ensure_kv_capacity(int slot_idx, int target_seq_len);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
+    void trim_checkpoints();
+    void count_checkpoints();
 
     ds41_init_cfg_t cfg_{};
     int device_id_ = 0;
@@ -344,6 +346,7 @@ private:
     std::atomic<uint64_t> prefix_cache_misses_{0};
     std::atomic<uint64_t> emitted_tokens_total_{0};
     std::atomic<uint64_t> spec_slot_steps_total_{0};
+    std::atomic<uint64_t> saved_points_{0};   // chat checkpoints in host memory, all slots and the pool
 
     // Compact 512-byte RoPE inv_freq arrays [32] F64 (saves 537 MiB/GPU vs lookup tables!)
     double* d_ord_inv_freq_  = nullptr;
