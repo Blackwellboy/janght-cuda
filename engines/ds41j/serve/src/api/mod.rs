@@ -46,26 +46,6 @@ impl ServerState {
         api_key: Option<String>,
         cli_model_name: Option<String>,
     ) -> Arc<Self> {
-        Self::new_with_world(
-            driver,
-            tokenizer,
-            vision_enabled,
-            allow_remote_bind,
-            api_key,
-            cli_model_name,
-            1,
-        )
-    }
-
-    pub fn new_with_world(
-        driver: Arc<EngineDriver>,
-        tokenizer: Arc<ModelTokenizer>,
-        vision_enabled: bool,
-        allow_remote_bind: bool,
-        api_key: Option<String>,
-        cli_model_name: Option<String>,
-        world_size: u32,
-    ) -> Arc<Self> {
         let req_timeout_s = env_u32_first(&["JANGHT_REQ_TIMEOUT_SECS", "DS41_REQ_TIMEOUT_SECS"], 900);
         let stream_timeout_s =
             env_u32_first(&["JANGHT_STREAM_TIMEOUT_SECS", "DS41_STREAM_TIMEOUT_SECS"], 1800);
@@ -78,7 +58,7 @@ impl ServerState {
             cli_model_name,
             req_timeout: Duration::from_secs(req_timeout_s.max(1) as u64),
             stream_timeout: Duration::from_secs(stream_timeout_s.max(1) as u64),
-            completion_tail: completion_tail_cfg(world_size),
+            completion_tail: completion_tail_cfg(),
         })
     }
 

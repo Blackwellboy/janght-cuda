@@ -385,16 +385,17 @@ pub fn parse_render_opts(root: &Map<String, Value>) -> RenderOpts {
     parse_render_opts_with(root, dflt)
 }
 
-/// PR #53 (credit @Blackwellboy): automatic repeat-prompt cache breakpoint before the end of long `/v1/completions` prompts.
-pub fn completion_tail_cfg(world_size: u32) -> (usize, usize) {
+/// PR #53 (credit @Blackwellboy): optional repeat-prompt cache breakpoint before the end of long `/v1/completions` prompts.
+pub fn completion_tail_cfg() -> (usize, usize) {
     let num = |key: &str, dflt: usize| {
         std::env::var(key)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(dflt)
     };
-    let tail = num("DS41_COMPLETION_TAIL", if world_size == 4 { 64 } else { 0 });
-    (tail, num("DS41_COMPLETION_TAIL_MIN", 1024))
+    // Off by default: the cut splits the last long prefill chunk, and up to 2,047 tokens then run without the 4x row split.
+    // DS41_COMPLETION_TAIL=64 suits servers that get the same long prompt again and again.
+    (num("DS41_COMPLETION_TAIL", 0), num("DS41_COMPLETION_TAIL_MIN", 1024))
 }
 
 pub fn completion_breakpoint_for(
