@@ -762,6 +762,13 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                                           : (engram_mode_ == 2 ? "Rank0 NVMe + P2P/RoCE raw-FP8 bcast" : "disabled"),
                         (int)est.io_uring_active, est.dio_align_bytes, (int)est.resident_scales, est.cache_budget_mib);
         }
+        // Every rank with the tables says how it reads them: one slow rank holds up the others.
+        if (engram_.available()) {
+            const auto est = engram_.stats();
+            std::printf("[ds41j] Rank %d: Engram io_uring on %d of %d workers%s%s\n", weights_.rank, est.io_uring_workers, est.workers,
+                        est.io_uring_workers < est.workers ? ", the rest use slow single reads: " : "",
+                        est.io_uring_workers < est.workers ? std::strerror(est.io_uring_errno) : "");
+        }
     }
 
     // 4. Sync KV pool / slot config from Rank 0 & auto-size prefill chunk based on minimum free VRAM across ranks:
