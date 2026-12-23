@@ -73,6 +73,14 @@ static size_t ckpt_max(bool uma) {
     static const long v = [] { const char* e = std::getenv("DS41J_CKPT_MAX"); return (e && *e) ? std::atol(e) : -1L; }();
     return v > 0 ? static_cast<size_t>(v) : (v < 0 && uma ? 160 : SIZE_MAX);
 }
+static int prefill_align() {
+    static const int v = [] {
+        const char* e = std::getenv("DS41J_PF_ALIGN");
+        const int n = (e && *e) ? std::atoi(e) : 2048;
+        return (n >= 16 && n <= 2048 && (n & (n - 1)) == 0) ? n : 2048;
+    }();
+    return v;
+}
 static int64_t prefix_budget_bytes() {
     const char* e = std::getenv("DS41J_RAM_PREFIX_GIB");
     const double bytes = e ? std::atof(e) * (1ULL << 30) : 0.0;
@@ -1166,6 +1174,7 @@ bool Engine::reading_settings_agree() {
         {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
         {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
         {"DS41J_ENGRAM_HEAD_CHUNK", number("DS41J_ENGRAM_HEAD_CHUNK", 10240)},
+        {"DS41J_PF_ALIGN", prefill_align()},
         {"DS41J_EXACT_TURNS", exact_turns() ? 1 : 0},
         {"DS41J_CKPT_MAX", static_cast<int64_t>(ckpt_max(weights_.is_uma))},
         {"DS41J_RAM_PREFIX_GIB (bytes)", prefix_budget_bytes()},
@@ -4925,8 +4934,11 @@ int Engine::prefill_piece(int start_pos, int end) const {
         if (head_chunk >= 2048 && left >= head_chunk + 8192) return head_chunk;
     }
     const int piece = std::min(left, max_prefill_chunk_);
-    return ((weights_.world_size == 4 || weights_.world_size == 2) && piece >= 2048 && comm_.ring_bulk_ok())
-        ? (piece & ~2047) : piece;
+    // DS41J_PF_ALIGN=16: end the last long piece at a multiple of 16 instead of 2048. Whatever is left after it (up to 2,047 tokens)
+    // is read without the row split, and the last 2,541 rows go through layers 20 to 39 once more. Must match across ranks.
+    const int align = prefill_align();
+    return ((weights_.world_size == 4 || weights_.world_size == 2) && piece >= std::max(512, align) && comm_.ring_bulk_ok())
+        ? (piece & ~(align - 1)) : piece;
 }
 
 bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
