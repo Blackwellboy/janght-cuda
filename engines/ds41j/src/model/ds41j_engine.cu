@@ -1112,7 +1112,11 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             destroy();
             return JANGHT_ERR_BAD_ARG;
         }
-        comm_.tcp_barrier();
+        if (!comm_.tcp_barrier() && weights_.world_size == 2) {
+            std::fprintf(stderr, "[ds41j] rank %d failed the final startup check. Stopping.\n", weights_.rank);
+            destroy();
+            return JANGHT_ERR_INTERNAL;
+        }
         if (weights_.world_size == 4) comm_.loading_tp4(false);
     }
 

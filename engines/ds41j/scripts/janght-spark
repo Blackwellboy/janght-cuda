@@ -41,7 +41,9 @@ PEER_FILE="${STATE_DIR}/.last_peer"
 PORT_FILE="${DS41J_STATE_PORT_FILE:-${STATE_DIR}/.last_port}"
 HOST_FILE="${DS41J_STATE_HOST_FILE:-${STATE_DIR}/.last_probe_host}"
 ARGS_FILE="${DS41J_STATE_ARGS_FILE:-${STATE_DIR}/.last_start_args}"
-REMOTE_PID_FILE="/tmp/ds41j_worker_r1.pid"
+# Worker PID file on its Spark. Each launch has its own, so a retried stop
+# cannot reach another launch's worker. Older launchers used the plain name.
+remote_pid_file() { echo "/tmp/ds41j_worker_r${1}${2:+.$2}.pid"; }
 
 usage() {
     cat <<'EOF'
@@ -223,6 +225,9 @@ cmd_pack() {
     LD_LIBRARY_PATH="${bdir}:${LD_LIBRARY_PATH:-}" "${packer}" --model "${model}" --out "${out}" --tp "${tp}" "${extra[@]}"
 }
 
+# Same Linux/Python 3.9+ process checks locally and over SSH.
+PID_GUARD="$SCRIPT_DIR/spark_pid.py"
+
 cmd_stop() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -232,53 +237,64 @@ cmd_stop() {
         esac
     done
 
-    # 1. Gracefully SIGTERM local Rank-0 janght-serve (drains HTTP & broadcasts CtrlOp::Shutdown to Rank 1!)
-    if [[ -f "${PID_FILE}" ]]; then
-        local pid
-        pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
-        if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-            echo "[janght-spark] Stopping local janght-serve (PID ${pid}) gracefully..."
-            kill -TERM "${pid}" 2>/dev/null || true
-            for _ in $(seq 1 30); do
-                kill -0 "${pid}" 2>/dev/null || break
-                sleep 0.5
-            done
-            if kill -0 "${pid}" 2>/dev/null; then
-                echo "[janght-spark] Force-stopping unresponsive PID ${pid}..."
-                kill -KILL "${pid}" 2>/dev/null || true
-            fi
-        fi
-        rm -f "${PID_FILE}"
-    fi
+    local bdir
+    bdir="$(resolve_bin_dir)"
+    python3 "$PID_GUARD" stop "$PID_FILE" 0 "$(resolve_serve_bin "$bdir")" || return 1
 
-    # 2. Verify remote Rank-1..3 worker(s) exited cleanly via CtrlOp::Shutdown; SIGTERM -> SIGKILL fallback
-    if [[ -f "${PEER_FILE}" ]]; then
-        local peer_line peer rank_i
-        rank_i=1
-        while IFS= read -r peer_line; do
-            peer="$(trim_ws "${peer_line}")"
-            [[ -z "${peer}" ]] && continue
-            local rpid="/tmp/ds41j_worker_r${rank_i}.pid"
-            echo "[janght-spark] Verifying remote Rank-${rank_i} worker shutdown on ${peer}..."
-            ssh -n -o BatchMode=yes -o ConnectTimeout=3 "${peer}" "
-                if [ -f '${rpid}' ]; then
-                    wpid=\$(cat '${rpid}' 2>/dev/null || true)
-                    if [ -n \"\$wpid\" ] && kill -0 \"\$wpid\" 2>/dev/null; then
-                        kill -TERM \"\$wpid\" 2>/dev/null || true
-                        for _ in 1 2 3 4 5 6 7 8 9 10; do
-                            kill -0 \"\$wpid\" 2>/dev/null || break
-                            sleep 0.5
-                        done
-                        kill -0 \"\$wpid\" 2>/dev/null && kill -KILL \"\$wpid\" 2>/dev/null || true
-                    fi
-                    rm -f '${rpid}'
-                fi
-            " || true
-            rank_i=$((rank_i + 1))
-        done < "${PEER_FILE}"
-        rm -f "${PEER_FILE}"
-    fi
+    stop_workers "$bdir" || return 1
     echo "[janght-spark] Stopped."
+}
+
+# The worker record has one line per worker: host, rank and launch id, separated
+# by tabs. Older launchers wrote only the host, one line per rank from 1 up.
+# Stops every listed worker it can confirm, keeps the lines of those it could
+# not, and fails if any remain, so the next `stop` can retry them.
+stop_workers() {
+    local bdir="$1" want_run="${2:-}" saved line host rank run_id rpid n=0 left=()
+    local hosts=() ranks=() runs=() lines=()
+    [[ -f "$PEER_FILE" ]] || return 0
+    saved="$(cat "$PEER_FILE")" || return 1
+    while IFS= read -r line; do
+        [[ -z "$(trim_ws "$line")" ]] && continue
+        n=$((n + 1))
+        if [[ "$line" == *$'\t'* ]]; then
+            IFS=$'\t' read -r host rank run_id <<< "$line"
+        else
+            host="$(trim_ws "$line")"; rank="$n"; run_id=""
+        fi
+        hosts+=("$host"); ranks+=("$rank"); runs+=("$run_id"); lines+=("$line")
+    done <<< "$saved"
+    # A rollback after a failed start touches only the record this launch wrote.
+    if [[ -n "$want_run" ]]; then
+        for run_id in "${runs[@]}"; do
+            if [[ "$run_id" != "$want_run" ]]; then
+                echo "ERROR: Worker record changed during startup. Leaving it alone." >&2
+                return 1
+            fi
+        done
+    fi
+    for n in "${!lines[@]}"; do
+        host="${hosts[$n]}"; rank="${ranks[$n]}"; run_id="${runs[$n]}"
+        if [[ -z "$host" || "$host" == -* || "$host" == *[[:space:]]* || ! "$rank" =~ ^[1-9][0-9]?$ ]] \
+            || [[ -n "$run_id" && ! "$run_id" =~ ^[0-9a-f-]{36}$ ]]; then
+            echo "ERROR: Unreadable worker record line: ${lines[$n]}" >&2
+            left+=("${lines[$n]}"); continue
+        fi
+        rpid="$(remote_pid_file "$rank" "$run_id")"
+        echo "[janght-spark] Stopping Rank-${rank} worker on ${host}..."
+        if ! ssh -o BatchMode=yes -o ConnectTimeout=3 "$host" \
+            "python3 - stop $(printf '%q' "$rpid") $rank $(printf '%q' "$bdir/ds41j_worker")" < "$PID_GUARD"; then
+            echo "ERROR: Rank-${rank} worker stop on ${host} unconfirmed." >&2
+            left+=("${lines[$n]}")
+        fi
+    done
+    [[ "$(cat "$PEER_FILE")" == "$saved" ]] || { echo "ERROR: Worker record changed while stopping." >&2; return 1; }
+    if [[ "${#left[@]}" -gt 0 ]]; then
+        printf '%s\n' "${left[@]}" > "$PEER_FILE"
+        echo "ERROR: ${#left[@]} worker(s) not confirmed stopped. Run stop again before starting." >&2
+        return 1
+    fi
+    rm -f "$PEER_FILE"
 }
 
 # Host to probe /health on: the bind host, or loopback for wildcard binds.
@@ -486,8 +502,13 @@ cmd_start() {
     fi
 
     # Gracefully stop any existing managed instance before starting
-    if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
-        cmd_stop --pid-file "${PID_FILE}" || true
+    # Gracefully stop only a verified managed instance.
+    if [[ -f "$PID_FILE" ]] && python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin" >/dev/null; then
+        cmd_stop --pid-file "${PID_FILE}" || return 1
+    fi
+    if [[ -e "$PEER_FILE" ]]; then
+        echo "ERROR: Previous worker record still present. Run stop first." >&2
+        return 1
     fi
 
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${ARGS_FILE}")"
@@ -519,8 +540,13 @@ cmd_start() {
     [[ -d "${engram_dir}" ]] && env_prefix+=("DS41J_ENGRAM_DIR=${engram_dir}")
     [[ "${no_dspark}" -eq 1 ]] && env_prefix+=("DS41J_DISABLE_SPEC=1")
 
-    if [[ "${world_size}" -eq 4 ]]; then
+    local run_id=""
+    if [[ "${world_size}" -ge 2 ]]; then
+        read -r run_id < /proc/sys/kernel/random/uuid
+        [[ "$run_id" =~ ^[0-9a-f-]{36}$ ]] || return 1
         : > "${PEER_FILE}"
+    fi
+    if [[ "${world_size}" -eq 4 ]]; then
         local worker_bin="${bdir}/ds41j_worker"
         local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
         [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=${engram_dir}"
@@ -533,12 +559,31 @@ cmd_start() {
         for r in 1 2 3; do
             local rhost="${tp4_hosts[$((r - 1))]}"
             local rpack="${pack/rank0.ds41j/rank${r}.ds41j}"
-            echo "${rhost}" >> "${PEER_FILE}"
+            if [[ -z "$rhost" || "$rhost" == -* || "$rhost" == *[[:space:]]* ]]; then
+                echo "ERROR: Bad host for rank ${r}: '${rhost}'" >&2
+                stop_workers "$bdir" "$run_id" || true
+                return 1
+            fi
+            # Record the worker before starting it, so a failed launch can still be stopped.
+            printf '%s\t%s\t%s\n' "$rhost" "$r" "$run_id" >> "${PEER_FILE}"
             echo "[janght-spark] Launching Rank ${r} worker on ${rhost} (pack=${rpack}, peers=${peers_arg})..."
-            ssh -n -o BatchMode=yes "${rhost}" "nohup env ${w_env} ${worker_bin} --pack ${rpack} --rank ${r} --world-size 4 --peers ${peers_arg} --kv-tokens ${kv_tokens} --max-slots ${max_slots} >/tmp/ds41j_worker_r${r}.log 2>&1 < /dev/null & echo \$! > '/tmp/ds41j_worker_r${r}.pid'"
+            local worker_cmd
+            printf -v worker_cmd '%q ' python3 - start "$(remote_pid_file "$r" "$run_id")" "$r" "/tmp/ds41j_worker_r${r}.log" \
+                "$worker_bin" --pack "$rpack" --rank "$r" --world-size 4 --peers "$peers_arg" \
+                --kv-tokens "$kv_tokens" --max-slots "$max_slots"
+            if ! ssh -o BatchMode=yes "$rhost" "env $w_env $worker_cmd" < "$PID_GUARD" >/dev/null; then
+                echo "ERROR: Rank ${r} worker did not start on ${rhost}." >&2
+                stop_workers "$bdir" "$run_id" || true
+                return 1
+            fi
         done
     elif [[ "${world_size}" -eq 2 ]]; then
-        echo "${peer}" > "${PEER_FILE}"
+        if [[ -z "$peer" || "$peer" == -* || "$peer" == *[[:space:]]* ]]; then
+            echo "ERROR: Bad peer host: '${peer}'" >&2
+            rm -f "$PEER_FILE"
+            return 1
+        fi
+        printf '%s\t%s\t%s\n' "$peer" 1 "$run_id" > "${PEER_FILE}"
         local worker_bin="${bdir}/ds41j_worker"
         echo "[janght-spark] Launching Rank 1 worker on ${peer} (verbs=${peer_verbs:-auto}, peers=${peers_arg})..."
         local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
@@ -550,9 +595,16 @@ cmd_start() {
             [[ "${w_env}" == *" ${kv%%=*}="* || "${w_env}" == "${kv%%=*}="* ]] && continue
             w_env="${w_env} $(printf '%q' "${kv}")"
         done < <(env | grep -E '^DS41J?_[A-Z0-9_]+=' | grep -vE '^DS41J?_(SERVED_MODEL_NAME|MIN_FREE_MIB|API_KEY)=' || true)
-        local verbs_flag=""
-        [[ -n "${peer_verbs}" ]] && verbs_flag="--verbs ${peer_verbs}"
-        ssh -n -o BatchMode=yes "${peer}" "nohup env ${w_env} ${worker_bin} --pack ${peer_pack} --rank 1 --world-size 2 --peers ${peers_arg} --kv-tokens ${kv_tokens} --max-slots ${max_slots} ${verbs_flag} >/tmp/ds41j_worker_r1.log 2>&1 < /dev/null & echo \$! > '${REMOTE_PID_FILE}'"
+        local verbs_flag=() worker_cmd
+        [[ -n "$peer_verbs" ]] && verbs_flag=(--verbs "$peer_verbs")
+        printf -v worker_cmd '%q ' python3 - start "$(remote_pid_file 1 "$run_id")" 1 /tmp/ds41j_worker_r1.log \
+            "$worker_bin" --pack "$peer_pack" --rank 1 --world-size 2 --peers "$peers_arg" \
+            --kv-tokens "$kv_tokens" --max-slots "$max_slots" "${verbs_flag[@]}"
+        if ! ssh -o BatchMode=yes "$peer" "env $w_env $worker_cmd" < "$PID_GUARD" >/dev/null; then
+            echo "ERROR: Rank 1 worker did not start on ${peer}." >&2
+            stop_workers "$bdir" "$run_id" || true
+            return 1
+        fi
     fi
 
     local serve_args=(
@@ -581,9 +633,12 @@ cmd_start() {
     if [[ "${fg}" -eq 1 ]]; then
         exec env "${env_prefix[@]}" "${serve_bin}" "${serve_args[@]}"
     fi
-    nohup env "${env_prefix[@]}" "${serve_bin}" "${serve_args[@]}" >"${LOG_FILE}" 2>&1 < /dev/null &
-    local pid=$!
-    echo "${pid}" > "${PID_FILE}"
+    local pid
+    if ! pid="$(env "${env_prefix[@]}" python3 "$PID_GUARD" start "$PID_FILE" 0 "$LOG_FILE" \
+        "$serve_bin" "${serve_args[@]}")"; then
+        [[ "$world_size" -ge 2 ]] && { stop_workers "$bdir" "$run_id" || true; }
+        return 1
+    fi
 
     if [[ "${no_wait}" -eq 0 ]]; then
         local probe_host
@@ -598,14 +653,21 @@ cmd_start() {
                 grep -E "Auto-paired|RoCEv2|Engine READY|Engram mode|KvPool" "${LOG_FILE}" || true
                 return 0
             fi
-            if ! kill -0 "${pid}" 2>/dev/null; then
-                echo "ERROR: janght-serve exited prematurely. Last log lines:" >&2
+            if [[ "$(python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin")" != "$pid" ]]; then
+                echo "ERROR: janght-serve exited or changed during startup. Last log lines:" >&2
+                [[ "$world_size" -ge 2 ]] && { stop_workers "$bdir" "$run_id" || true; }
                 tail -n 30 "${LOG_FILE}" >&2
                 exit 1
             fi
             sleep 1
         done
         echo "ERROR: Timed out waiting for http://${probe_host}:${port}/health." >&2
+        if [[ "$world_size" -ge 2 ]]; then
+            if [[ "$(python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin")" == "$pid" ]]; then
+                python3 "$PID_GUARD" stop "$PID_FILE" 0 "$serve_bin" || true
+            fi
+            stop_workers "$bdir" "$run_id" || true
+        fi
         exit 1
     fi
 }
@@ -629,8 +691,9 @@ cmd_status() {
         host="$(cat "${HOST_FILE}")"
     fi
     print_gpu_telemetry
-    if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
-        echo "[janght-spark] Server RUNNING (PID $(cat "${PID_FILE}"), port ${port})"
+    local pid
+    if pid="$(python3 "$PID_GUARD" status "$PID_FILE" 0 "$(resolve_serve_bin "$(resolve_bin_dir)")")"; then
+        echo "[janght-spark] Server RUNNING (PID $pid, port $port)"
     else
         echo "[janght-spark] Server STOPPED"
     fi
