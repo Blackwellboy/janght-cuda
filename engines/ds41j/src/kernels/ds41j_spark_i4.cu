@@ -1081,9 +1081,9 @@ k_int4_grouped_woa_tc_m16n8k32(
     }
 }
 
-// Wave-9.11/9.13d/D4/3B/3D/3J: Fused Blackwell m16n8k32.s8.s8 TC wq_a (1280) + wkv (512) for ALL M = 1..64!
-template <int M_TILES, bool SWIZZLED_W = false, int SPLIT_K = 4, int N_WARPS = 4, bool HALF_M = false>
-__global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2) ? 16 : (HALF_M ? 8 : 6)) : ((M_TILES <= 2) ? ((N_WARPS == 2) ? 8 : 4) : ((M_TILES >= 5) ? 2 : 4))) k_int4_g32_tc_fused_qkv_a(
+// Wave-9.11/9.13d/D4/3B/3D/3J/4E: Fused Blackwell m16n8k32.s8.s8 TC wq_a (1280) + wkv (512) for ALL M = 1..96 (+ N_TILES=2 16 cols/CTA!)
+template <int M_TILES, bool SWIZZLED_W = false, int SPLIT_K = 4, int N_WARPS = 4, bool HALF_M = false, int N_TILES = 1>
+__global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2) ? 16 : (HALF_M ? 8 : 6)) : ((M_TILES <= 2) ? ((N_WARPS == 2) ? 8 : ((N_TILES >= 2) ? 3 : 4)) : ((M_TILES >= 5 || (N_TILES >= 2 && M_TILES >= 4)) ? 2 : ((N_TILES >= 2) ? 3 : 4)))) k_int4_g32_tc_fused_qkv_a(
     const int8_t* __restrict__ x_i8,
     const float* __restrict__ x_sc,
     const int32_t* __restrict__ x_sum8,
@@ -1098,7 +1098,7 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
     const int lane = threadIdx.x & 31;
     const int g    = lane >> 2;
     const int t    = lane & 3;
-    const int gb_row = blockIdx.x * 8;
+    const int gb_row = blockIdx.x * (N_TILES * 8);
     if (gb_row >= Nq + Nk) return;
 
     const bool is_q = (gb_row < Nq);
@@ -1111,72 +1111,96 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
 
     const int K_blk  = K >> 5;
     const int K_tile = K_blk >> 2;
-    const int tile_n = loc_base >> 3;
-    const int my_row = loc_base + g;
-    const bool r_ok  = SWIZZLED_W ? (loc_base < N_cur) : (my_row < N_cur);
     const uint4* w_tile4 = reinterpret_cast<const uint4*>(w_cur);
-    const uint4* w_row4  = reinterpret_cast<const uint4*>(w_cur + static_cast<size_t>(r_ok ? my_row : 0) * (K >> 3));
-    const uint8_t* sc_row = s_cur + static_cast<size_t>(r_ok ? my_row : 0) * K_blk;
     const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_i8);
 
-    float facc[M_TILES][ACC_LEN];
+    int tile_n[N_TILES];
+    bool r_ok[N_TILES];
+    const uint4* w_row4[N_TILES];
+    const uint8_t* sc_row[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int lb = loc_base + nt * 8;
+        tile_n[nt] = lb >> 3;
+        const int my_row = lb + g;
+        r_ok[nt] = SWIZZLED_W ? (lb < N_cur) : (my_row < N_cur);
+        w_row4[nt] = reinterpret_cast<const uint4*>(w_cur + static_cast<size_t>(r_ok[nt] ? my_row : 0) * (K >> 3));
+        sc_row[nt] = s_cur + static_cast<size_t>(r_ok[nt] ? my_row : 0) * K_blk;
+    }
+
+    float facc[M_TILES][N_TILES][ACC_LEN];
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
-        facc[mt][0] = 0.0f; facc[mt][1] = 0.0f;
-        if constexpr (!HALF_M) { facc[mt][2] = 0.0f; facc[mt][3] = 0.0f; }
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            facc[mt][nt][0] = 0.0f; facc[mt][nt][1] = 0.0f;
+            if constexpr (!HALF_M) { facc[mt][nt][2] = 0.0f; facc[mt][nt][3] = 0.0f; }
+        }
     }
     constexpr bool DO_PF = SWIZZLED_W && (M_TILES <= 1);
-    uint4 pf_w{};
-    uint2 pf_s{};
+    uint4 pf_w[N_TILES]{};
+    uint2 pf_s[N_TILES]{};
     if constexpr (DO_PF) {
         if (sk * 4 < K_blk) {
-            const size_t tidx0 = static_cast<size_t>(tile_n) * K_tile + sk;
-            pf_w = r_ok ? ld_stream_u4(w_tile4 + tidx0 * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-            pf_s = r_ok ? __ldg(reinterpret_cast<const uint2*>(s_cur + tidx0 * 32) + t) : make_uint2(0u, 0u);
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const size_t tidx0 = static_cast<size_t>(tile_n[nt]) * K_tile + sk;
+                pf_w[nt] = r_ok[nt] ? ld_stream_u4(w_tile4 + tidx0 * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                pf_s[nt] = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(s_cur + tidx0 * 32) + t) : make_uint2(0u, 0u);
+            }
         }
     }
     for (int kb = sk * 4; kb < K_blk; kb += SPLIT_K * 4) {
-        uint32_t bw[4];
-        float wsc_lane = 0.0f;
-        float swz_sc0[4], swz_sc1[4];
-        if constexpr (SWIZZLED_W) {
-            uint4 wv{}; uint2 sv{};
-            if constexpr (DO_PF) {
-                const int kb_nxt = kb + SPLIT_K * 4;
-                uint4 nxt_w{}; uint2 nxt_s{};
-                if (kb_nxt < K_blk) {
-                    const size_t tidxn = static_cast<size_t>(tile_n) * K_tile + (kb_nxt >> 2);
-                    nxt_w = r_ok ? ld_stream_u4(w_tile4 + tidxn * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                    nxt_s = r_ok ? __ldg(reinterpret_cast<const uint2*>(s_cur + tidxn * 32) + t) : make_uint2(0u, 0u);
+        uint32_t bw[N_TILES][4];
+        float wsc_lane[N_TILES];
+        float swz_sc0[N_TILES][4], swz_sc1[N_TILES][4];
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            wsc_lane[nt] = 0.0f;
+            if constexpr (SWIZZLED_W) {
+                uint4 wv{}; uint2 sv{};
+                if constexpr (DO_PF) {
+                    const int kb_nxt = kb + SPLIT_K * 4;
+                    uint4 nxt_w{}; uint2 nxt_s{};
+                    if (kb_nxt < K_blk) {
+                        const size_t tidxn = static_cast<size_t>(tile_n[nt]) * K_tile + (kb_nxt >> 2);
+                        nxt_w = r_ok[nt] ? ld_stream_u4(w_tile4 + tidxn * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                        nxt_s = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(s_cur + tidxn * 32) + t) : make_uint2(0u, 0u);
+                    }
+                    wv = pf_w[nt]; sv = pf_s[nt];
+                    pf_w[nt] = nxt_w; pf_s[nt] = nxt_s;
+                } else {
+                    const size_t tidx = static_cast<size_t>(tile_n[nt]) * K_tile + (kb >> 2);
+                    wv = r_ok[nt] ? ld_stream_u4(w_tile4 + tidx * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                    sv = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(s_cur + tidx * 32) + t) : make_uint2(0u, 0u);
                 }
-                wv = pf_w; sv = pf_s;
-                pf_w = nxt_w; pf_s = nxt_s;
+                bw[nt][0] = wv.x; bw[nt][1] = wv.y; bw[nt][2] = wv.z; bw[nt][3] = wv.w;
+                swz_sc0[nt][0] = static_cast<float>( sv.x        & 0xFFu);
+                swz_sc1[nt][0] = static_cast<float>((sv.x >>  8) & 0xFFu);
+                swz_sc0[nt][1] = static_cast<float>((sv.x >> 16) & 0xFFu);
+                swz_sc1[nt][1] = static_cast<float>( sv.x >> 24         );
+                swz_sc0[nt][2] = static_cast<float>( sv.y        & 0xFFu);
+                swz_sc1[nt][2] = static_cast<float>((sv.y >>  8) & 0xFFu);
+                swz_sc0[nt][3] = static_cast<float>((sv.y >> 16) & 0xFFu);
+                swz_sc1[nt][3] = static_cast<float>( sv.y >> 24         );
             } else {
-                const size_t tidx = static_cast<size_t>(tile_n) * K_tile + (kb >> 2);
-                wv = r_ok ? ld_stream_u4(w_tile4 + tidx * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                sv = r_ok ? __ldg(reinterpret_cast<const uint2*>(s_cur + tidx * 32) + t) : make_uint2(0u, 0u);
+                const uint4 w4 = r_ok[nt] ? ld_stream_u4(w_row4[nt] + kb + t) : make_uint4(0u, 0u, 0u, 0u);
+                wsc_lane[nt] = r_ok[nt] ? static_cast<float>(__ldg(sc_row[nt] + kb + t)) : 0.0f;
+                quad_transpose_4x4(w4, t, bw[nt][0], bw[nt][1], bw[nt][2], bw[nt][3]);
             }
-            bw[0] = wv.x; bw[1] = wv.y; bw[2] = wv.z; bw[3] = wv.w;
-            swz_sc0[0] = static_cast<float>( sv.x        & 0xFFu);
-            swz_sc1[0] = static_cast<float>((sv.x >>  8) & 0xFFu);
-            swz_sc0[1] = static_cast<float>((sv.x >> 16) & 0xFFu);
-            swz_sc1[1] = static_cast<float>( sv.x >> 24         );
-            swz_sc0[2] = static_cast<float>( sv.y        & 0xFFu);
-            swz_sc1[2] = static_cast<float>((sv.y >>  8) & 0xFFu);
-            swz_sc0[3] = static_cast<float>((sv.y >> 16) & 0xFFu);
-            swz_sc1[3] = static_cast<float>( sv.y >> 24         );
-        } else {
-            const uint4 w4 = r_ok ? ld_stream_u4(w_row4 + kb + t) : make_uint4(0u, 0u, 0u, 0u);
-            wsc_lane = r_ok ? static_cast<float>(__ldg(sc_row + kb + t)) : 0.0f;
-            quad_transpose_4x4(w4, t, bw[0], bw[1], bw[2], bw[3]);
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int kbs = kb + s;
-            const uint32_t b0 =  bw[s]       & 0x0F0F0F0Fu;
-            const uint32_t b1 = (bw[s] >> 4) & 0x0F0F0F0Fu;
-            const float wsc0 = SWIZZLED_W ? swz_sc0[s] : __shfl_sync(0xffffffffu, wsc_lane, t * 8 + s);
-            const float wsc1 = SWIZZLED_W ? swz_sc1[s] : __shfl_sync(0xffffffffu, wsc_lane, t * 8 + 4 + s);
+            uint32_t b0[N_TILES], b1[N_TILES];
+            float wsc0[N_TILES], wsc1[N_TILES];
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                b0[nt] =  bw[nt][s]       & 0x0F0F0F0Fu;
+                b1[nt] = (bw[nt][s] >> 4) & 0x0F0F0F0Fu;
+                wsc0[nt] = SWIZZLED_W ? swz_sc0[nt][s] : __shfl_sync(0xffffffffu, wsc_lane[nt], t * 8 + s);
+                wsc1[nt] = SWIZZLED_W ? swz_sc1[nt][s] : __shfl_sync(0xffffffffu, wsc_lane[nt], t * 8 + 4 + s);
+            }
 #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
                 const int m0 = mt * 16 + g, m1 = mt * 16 + g + 8;
@@ -1195,49 +1219,69 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
                         xsc1 = __ldg(x_sc + mb1); s81 = __ldg(x_sum8 + mb1);
                     }
                 }
-                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                mma_m16n8k32_s8_s8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-                if (m0 < M) {
-                    facc[mt][0] = fmaf(wsc0 * xsc0, static_cast<float>(d0 - s80), facc[mt][0]);
-                    facc[mt][1] = fmaf(wsc1 * xsc0, static_cast<float>(d1 - s80), facc[mt][1]);
+                int32_t dm[N_TILES][4];
+#pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    dm[nt][0] = 0; dm[nt][1] = 0; dm[nt][2] = 0; dm[nt][3] = 0;
+                    mma_m16n8k32_s8_s8(dm[nt][0], dm[nt][1], dm[nt][2], dm[nt][3], a0, a1, a2, a3, b0[nt], b1[nt]);
                 }
-                if constexpr (!HALF_M) {
-                    if (m1 < M) {
-                        facc[mt][2] = fmaf(wsc0 * xsc1, static_cast<float>(d2 - s81), facc[mt][2]);
-                        facc[mt][3] = fmaf(wsc1 * xsc1, static_cast<float>(d3 - s81), facc[mt][3]);
+#pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    if (m0 < M) {
+                        facc[mt][nt][0] = fmaf(wsc0[nt] * xsc0, static_cast<float>(dm[nt][0] - s80), facc[mt][nt][0]);
+                        facc[mt][nt][1] = fmaf(wsc1[nt] * xsc0, static_cast<float>(dm[nt][1] - s80), facc[mt][nt][1]);
+                    }
+                    if constexpr (!HALF_M) {
+                        if (m1 < M) {
+                            facc[mt][nt][2] = fmaf(wsc0[nt] * xsc1, static_cast<float>(dm[nt][2] - s81), facc[mt][nt][2]);
+                            facc[mt][nt][3] = fmaf(wsc1[nt] * xsc1, static_cast<float>(dm[nt][3] - s81), facc[mt][nt][3]);
+                        }
                     }
                 }
             }
         }
     }
-    // Wave 3J: 2 KiB tiled s_red (4x smaller SMEM -> preserves full L1 cache at M=32..64!)
-    __shared__ float s_red[SPLIT_K][HALF_M ? 8 : 16][8];
-    const int c0 = loc_base + 2 * t, c1 = c0 + 1;
-    const float rs0 = (c0 < N_cur) ? __ldg(r_cur + c0) : 0.0f;
-    const float rs1 = (c1 < N_cur) ? __ldg(r_cur + c1) : 0.0f;
+    // Wave 3J/4E: 2-4 KiB tiled s_red (preserves full L1 cache!)
+    __shared__ float s_red[SPLIT_K][HALF_M ? 8 : 16][N_TILES * 8];
+    float rs0[N_TILES], rs1[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int c0 = loc_base + nt * 8 + 2 * t, c1 = c0 + 1;
+        rs0[nt] = (c0 < N_cur) ? __ldg(r_cur + c0) : 0.0f;
+        rs1[nt] = (c1 < N_cur) ? __ldg(r_cur + c1) : 0.0f;
+    }
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
-        s_red[sk][g][2 * t + 0] = facc[mt][0]; s_red[sk][g][2 * t + 1] = facc[mt][1];
-        if constexpr (!HALF_M) {
-            s_red[sk][g + 8][2 * t + 0] = facc[mt][2]; s_red[sk][g + 8][2 * t + 1] = facc[mt][3];
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            s_red[sk][g][nt * 8 + 2 * t + 0] = facc[mt][nt][0];
+            s_red[sk][g][nt * 8 + 2 * t + 1] = facc[mt][nt][1];
+            if constexpr (!HALF_M) {
+                s_red[sk][g + 8][nt * 8 + 2 * t + 0] = facc[mt][nt][2];
+                s_red[sk][g + 8][nt * 8 + 2 * t + 1] = facc[mt][nt][3];
+            }
         }
         __syncthreads();
         if (sk == 0) {
             const int m0 = mt * 16 + g, m1 = mt * 16 + g + 8;
-            if (m0 < M) {
-                float v0 = 0.0f, v1 = 0.0f;
 #pragma unroll
-                for (int w = 0; w < SPLIT_K; ++w) { v0 += s_red[w][g][2 * t + 0]; v1 += s_red[w][g][2 * t + 1]; }
-                if (c0 < N_cur) y_cur[static_cast<size_t>(m0) * N_cur + c0] = __float2bfloat16(v0 * rs0);
-                if (c1 < N_cur) y_cur[static_cast<size_t>(m0) * N_cur + c1] = __float2bfloat16(v1 * rs1);
-            }
-            if constexpr (!HALF_M) {
-                if (m1 < M) {
-                    float v2 = 0.0f, v3 = 0.0f;
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const int c0 = loc_base + nt * 8 + 2 * t, c1 = c0 + 1;
+                if (m0 < M) {
+                    float v0 = 0.0f, v1 = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < SPLIT_K; ++w) { v2 += s_red[w][g + 8][2 * t + 0]; v3 += s_red[w][g + 8][2 * t + 1]; }
-                    if (c0 < N_cur) y_cur[static_cast<size_t>(m1) * N_cur + c0] = __float2bfloat16(v2 * rs0);
-                    if (c1 < N_cur) y_cur[static_cast<size_t>(m1) * N_cur + c1] = __float2bfloat16(v3 * rs1);
+                    for (int w = 0; w < SPLIT_K; ++w) { v0 += s_red[w][g][nt * 8 + 2 * t + 0]; v1 += s_red[w][g][nt * 8 + 2 * t + 1]; }
+                    if (c0 < N_cur) y_cur[static_cast<size_t>(m0) * N_cur + c0] = __float2bfloat16(v0 * rs0[nt]);
+                    if (c1 < N_cur) y_cur[static_cast<size_t>(m0) * N_cur + c1] = __float2bfloat16(v1 * rs1[nt]);
+                }
+                if constexpr (!HALF_M) {
+                    if (m1 < M) {
+                        float v2 = 0.0f, v3 = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < SPLIT_K; ++w) { v2 += s_red[w][g + 8][nt * 8 + 2 * t + 0]; v3 += s_red[w][g + 8][nt * 8 + 2 * t + 1]; }
+                        if (c0 < N_cur) y_cur[static_cast<size_t>(m1) * N_cur + c0] = __float2bfloat16(v2 * rs0[nt]);
+                        if (c1 < N_cur) y_cur[static_cast<size_t>(m1) * N_cur + c1] = __float2bfloat16(v3 * rs1[nt]);
+                    }
                 }
             }
         }
@@ -1245,9 +1289,9 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
     }
 }
 
-// Wave-9.11/9.13d/D4/3B/3D/3J: Fused Blackwell m16n8k32.s8.s8 TC shared_w1 + shared_w3 + SwiGLU(limit) for ALL M = 1..64!
-template <int M_TILES, bool SWIZZLED_W = false, int SPLIT_K = 4, int N_WARPS = 4, bool HALF_M = false>
-__global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2) ? 12 : (HALF_M ? 8 : 6)) : ((M_TILES >= 6) ? 1 : 2)) k_int4_g32_tc_fused_gu_swiglu(
+// Wave-9.11/9.13d/D4/3B/3D/3J/4E: Fused Blackwell m16n8k32.s8.s8 TC shared_w1 + shared_w3 + SwiGLU(limit) for ALL M = 1..96 (+ back-to-back Gate+Up MMA + N_TILES=2!)
+template <int M_TILES, bool SWIZZLED_W = false, int SPLIT_K = 4, int N_WARPS = 4, bool HALF_M = false, int N_TILES = 1>
+__global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2) ? 12 : (HALF_M ? 8 : 6)) : ((M_TILES >= 6 || (N_TILES >= 2 && M_TILES >= 3)) ? 1 : 2)) k_int4_g32_tc_fused_gu_swiglu(
     const int8_t* __restrict__ x_i8,
     const float* __restrict__ x_sc,
     const int32_t* __restrict__ x_sum8,
@@ -1262,105 +1306,131 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
     const int g    = lane >> 2;
     const int t    = lane & 3;
     const int sk   = (SPLIT_K == 1) ? 0 : warp;
-    const int row_base = (SPLIT_K == 1) ? (blockIdx.x * (N_WARPS * 8) + warp * 8) : (blockIdx.x * 8);
+    const int row_base = (SPLIT_K == 1) ? (blockIdx.x * (N_WARPS * N_TILES * 8) + warp * (N_TILES * 8)) : (blockIdx.x * (N_TILES * 8));
     if (row_base >= N) return;
 
     const int K_blk  = K >> 5;
     const int K_tile = K_blk >> 2;
-    const int tile_n = row_base >> 3;
-    const int my_row = row_base + g;
-    const bool r_ok  = SWIZZLED_W ? (row_base < N) : (my_row < N);
-    const size_t w_off = static_cast<size_t>(r_ok ? my_row : 0) * (K >> 3);
-    const size_t s_off = static_cast<size_t>(r_ok ? my_row : 0) * K_blk;
     const uint4* wg_tile4 = reinterpret_cast<const uint4*>(wg_i4);
     const uint4* wu_tile4 = reinterpret_cast<const uint4*>(wu_i4);
-    const uint4* wg_row4 = reinterpret_cast<const uint4*>(wg_i4 + w_off);
-    const uint4* wu_row4 = reinterpret_cast<const uint4*>(wu_i4 + w_off);
-    const uint8_t* sg_row = sg_i4 + s_off;
-    const uint8_t* su_row = su_i4 + s_off;
     const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x_i8);
 
-    float fg[M_TILES][ACC_LEN];
-    float fu[M_TILES][ACC_LEN];
+    int tile_n[N_TILES];
+    bool r_ok[N_TILES];
+    const uint4* wg_row4[N_TILES];
+    const uint4* wu_row4[N_TILES];
+    const uint8_t* sg_row[N_TILES];
+    const uint8_t* su_row[N_TILES];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES; ++nt) {
+        const int rb = row_base + nt * 8;
+        tile_n[nt] = rb >> 3;
+        const int my_row = rb + g;
+        r_ok[nt] = SWIZZLED_W ? (rb < N) : (my_row < N);
+        const size_t w_off = static_cast<size_t>(r_ok[nt] ? my_row : 0) * (K >> 3);
+        const size_t s_off = static_cast<size_t>(r_ok[nt] ? my_row : 0) * K_blk;
+        wg_row4[nt] = reinterpret_cast<const uint4*>(wg_i4 + w_off);
+        wu_row4[nt] = reinterpret_cast<const uint4*>(wu_i4 + w_off);
+        sg_row[nt]  = sg_i4 + s_off;
+        su_row[nt]  = su_i4 + s_off;
+    }
+
+    float fg[M_TILES][N_TILES][ACC_LEN];
+    float fu[M_TILES][N_TILES][ACC_LEN];
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
-        fg[mt][0] = 0.0f; fg[mt][1] = 0.0f;
-        fu[mt][0] = 0.0f; fu[mt][1] = 0.0f;
-        if constexpr (!HALF_M) {
-            fg[mt][2] = 0.0f; fg[mt][3] = 0.0f;
-            fu[mt][2] = 0.0f; fu[mt][3] = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            fg[mt][nt][0] = 0.0f; fg[mt][nt][1] = 0.0f;
+            fu[mt][nt][0] = 0.0f; fu[mt][nt][1] = 0.0f;
+            if constexpr (!HALF_M) {
+                fg[mt][nt][2] = 0.0f; fg[mt][nt][3] = 0.0f;
+                fu[mt][nt][2] = 0.0f; fu[mt][nt][3] = 0.0f;
+            }
         }
     }
 
     constexpr bool DO_PF = SWIZZLED_W && (M_TILES <= 1);
-    uint4 pf_wg{}, pf_wu{};
-    uint2 pf_sg{}, pf_su{};
+    uint4 pf_wg[N_TILES]{}, pf_wu[N_TILES]{};
+    uint2 pf_sg[N_TILES]{}, pf_su[N_TILES]{};
     if constexpr (DO_PF) {
         if (sk * 4 < K_blk) {
-            const size_t tidx0 = static_cast<size_t>(tile_n) * K_tile + sk;
-            pf_wg = r_ok ? ld_stream_u4(wg_tile4 + tidx0 * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-            pf_wu = r_ok ? ld_stream_u4(wu_tile4 + tidx0 * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-            pf_sg = r_ok ? __ldg(reinterpret_cast<const uint2*>(sg_i4 + tidx0 * 32) + t) : make_uint2(0u, 0u);
-            pf_su = r_ok ? __ldg(reinterpret_cast<const uint2*>(su_i4 + tidx0 * 32) + t) : make_uint2(0u, 0u);
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                const size_t tidx0 = static_cast<size_t>(tile_n[nt]) * K_tile + sk;
+                pf_wg[nt] = r_ok[nt] ? ld_stream_u4(wg_tile4 + tidx0 * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                pf_wu[nt] = r_ok[nt] ? ld_stream_u4(wu_tile4 + tidx0 * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                pf_sg[nt] = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(sg_i4 + tidx0 * 32) + t) : make_uint2(0u, 0u);
+                pf_su[nt] = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(su_i4 + tidx0 * 32) + t) : make_uint2(0u, 0u);
+            }
         }
     }
 
     for (int kb = sk * 4; kb < K_blk; kb += SPLIT_K * 4) {
-        uint32_t bwg[4], bwu[4];
-        float wsg = 0.0f, wsu = 0.0f;
-        float swg0[4], swg1[4], swu0[4], swu1[4];
-        if constexpr (SWIZZLED_W) {
-            uint4 wgv{}, wuv{};
-            uint2 sgv{}, suv{};
-            if constexpr (DO_PF) {
-                const int kb_nxt = kb + SPLIT_K * 4;
-                uint4 nxt_wg{}, nxt_wu{};
-                uint2 nxt_sg{}, nxt_su{};
-                if (kb_nxt < K_blk) {
-                    const size_t tidxn = static_cast<size_t>(tile_n) * K_tile + (kb_nxt >> 2);
-                    nxt_wg = r_ok ? ld_stream_u4(wg_tile4 + tidxn * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                    nxt_wu = r_ok ? ld_stream_u4(wu_tile4 + tidxn * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                    nxt_sg = r_ok ? __ldg(reinterpret_cast<const uint2*>(sg_i4 + tidxn * 32) + t) : make_uint2(0u, 0u);
-                    nxt_su = r_ok ? __ldg(reinterpret_cast<const uint2*>(su_i4 + tidxn * 32) + t) : make_uint2(0u, 0u);
+        uint32_t bwg[N_TILES][4], bwu[N_TILES][4];
+        float wsg[N_TILES], wsu[N_TILES];
+        float swg0[N_TILES][4], swg1[N_TILES][4], swu0[N_TILES][4], swu1[N_TILES][4];
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            wsg[nt] = 0.0f; wsu[nt] = 0.0f;
+            if constexpr (SWIZZLED_W) {
+                uint4 wgv{}, wuv{};
+                uint2 sgv{}, suv{};
+                if constexpr (DO_PF) {
+                    const int kb_nxt = kb + SPLIT_K * 4;
+                    uint4 nxt_wg{}, nxt_wu{};
+                    uint2 nxt_sg{}, nxt_su{};
+                    if (kb_nxt < K_blk) {
+                        const size_t tidxn = static_cast<size_t>(tile_n[nt]) * K_tile + (kb_nxt >> 2);
+                        nxt_wg = r_ok[nt] ? ld_stream_u4(wg_tile4 + tidxn * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                        nxt_wu = r_ok[nt] ? ld_stream_u4(wu_tile4 + tidxn * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                        nxt_sg = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(sg_i4 + tidxn * 32) + t) : make_uint2(0u, 0u);
+                        nxt_su = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(su_i4 + tidxn * 32) + t) : make_uint2(0u, 0u);
+                    }
+                    wgv = pf_wg[nt]; wuv = pf_wu[nt]; sgv = pf_sg[nt]; suv = pf_su[nt];
+                    pf_wg[nt] = nxt_wg; pf_wu[nt] = nxt_wu; pf_sg[nt] = nxt_sg; pf_su[nt] = nxt_su;
+                } else {
+                    const size_t tidx = static_cast<size_t>(tile_n[nt]) * K_tile + (kb >> 2);
+                    wgv = r_ok[nt] ? ld_stream_u4(wg_tile4 + tidx * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                    wuv = r_ok[nt] ? ld_stream_u4(wu_tile4 + tidx * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
+                    sgv = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(sg_i4 + tidx * 32) + t) : make_uint2(0u, 0u);
+                    suv = r_ok[nt] ? __ldg(reinterpret_cast<const uint2*>(su_i4 + tidx * 32) + t) : make_uint2(0u, 0u);
                 }
-                wgv = pf_wg; wuv = pf_wu; sgv = pf_sg; suv = pf_su;
-                pf_wg = nxt_wg; pf_wu = nxt_wu; pf_sg = nxt_sg; pf_su = nxt_su;
+                bwg[nt][0] = wgv.x; bwg[nt][1] = wgv.y; bwg[nt][2] = wgv.z; bwg[nt][3] = wgv.w;
+                bwu[nt][0] = wuv.x; bwu[nt][1] = wuv.y; bwu[nt][2] = wuv.z; bwu[nt][3] = wuv.w;
+                swg0[nt][0] = static_cast<float>( sgv.x        & 0xFFu); swg1[nt][0] = static_cast<float>((sgv.x >>  8) & 0xFFu);
+                swg0[nt][1] = static_cast<float>((sgv.x >> 16) & 0xFFu); swg1[nt][1] = static_cast<float>( sgv.x >> 24         );
+                swg0[nt][2] = static_cast<float>( sgv.y        & 0xFFu); swg1[nt][2] = static_cast<float>((sgv.y >>  8) & 0xFFu);
+                swg0[nt][3] = static_cast<float>((sgv.y >> 16) & 0xFFu); swg1[nt][3] = static_cast<float>( sgv.y >> 24         );
+                swu0[nt][0] = static_cast<float>( suv.x        & 0xFFu); swu1[nt][0] = static_cast<float>((suv.x >>  8) & 0xFFu);
+                swu0[nt][1] = static_cast<float>((suv.x >> 16) & 0xFFu); swu1[nt][1] = static_cast<float>( suv.x >> 24         );
+                swu0[nt][2] = static_cast<float>( suv.y        & 0xFFu); swu1[nt][2] = static_cast<float>((suv.y >>  8) & 0xFFu);
+                swu0[nt][3] = static_cast<float>((suv.y >> 16) & 0xFFu); swu1[nt][3] = static_cast<float>( suv.y >> 24         );
             } else {
-                const size_t tidx = static_cast<size_t>(tile_n) * K_tile + (kb >> 2);
-                wgv = r_ok ? ld_stream_u4(wg_tile4 + tidx * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                wuv = r_ok ? ld_stream_u4(wu_tile4 + tidx * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
-                sgv = r_ok ? __ldg(reinterpret_cast<const uint2*>(sg_i4 + tidx * 32) + t) : make_uint2(0u, 0u);
-                suv = r_ok ? __ldg(reinterpret_cast<const uint2*>(su_i4 + tidx * 32) + t) : make_uint2(0u, 0u);
+                const uint4 wg4 = r_ok[nt] ? ld_stream_u4(wg_row4[nt] + kb + t) : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 wu4 = r_ok[nt] ? ld_stream_u4(wu_row4[nt] + kb + t) : make_uint4(0u, 0u, 0u, 0u);
+                wsg[nt] = r_ok[nt] ? static_cast<float>(__ldg(sg_row[nt] + kb + t)) : 0.0f;
+                wsu[nt] = r_ok[nt] ? static_cast<float>(__ldg(su_row[nt] + kb + t)) : 0.0f;
+                quad_transpose_4x4(wg4, t, bwg[nt][0], bwg[nt][1], bwg[nt][2], bwg[nt][3]);
+                quad_transpose_4x4(wu4, t, bwu[nt][0], bwu[nt][1], bwu[nt][2], bwu[nt][3]);
             }
-            bwg[0] = wgv.x; bwg[1] = wgv.y; bwg[2] = wgv.z; bwg[3] = wgv.w;
-            bwu[0] = wuv.x; bwu[1] = wuv.y; bwu[2] = wuv.z; bwu[3] = wuv.w;
-            swg0[0] = static_cast<float>( sgv.x        & 0xFFu); swg1[0] = static_cast<float>((sgv.x >>  8) & 0xFFu);
-            swg0[1] = static_cast<float>((sgv.x >> 16) & 0xFFu); swg1[1] = static_cast<float>( sgv.x >> 24         );
-            swg0[2] = static_cast<float>( sgv.y        & 0xFFu); swg1[2] = static_cast<float>((sgv.y >>  8) & 0xFFu);
-            swg0[3] = static_cast<float>((sgv.y >> 16) & 0xFFu); swg1[3] = static_cast<float>( sgv.y >> 24         );
-            swu0[0] = static_cast<float>( suv.x        & 0xFFu); swu1[0] = static_cast<float>((suv.x >>  8) & 0xFFu);
-            swu0[1] = static_cast<float>((suv.x >> 16) & 0xFFu); swu1[1] = static_cast<float>( suv.x >> 24         );
-            swu0[2] = static_cast<float>( suv.y        & 0xFFu); swu1[2] = static_cast<float>((suv.y >>  8) & 0xFFu);
-            swu0[3] = static_cast<float>((suv.y >> 16) & 0xFFu); swu1[3] = static_cast<float>( suv.y >> 24         );
-        } else {
-            const uint4 wg4 = r_ok ? ld_stream_u4(wg_row4 + kb + t) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 wu4 = r_ok ? ld_stream_u4(wu_row4 + kb + t) : make_uint4(0u, 0u, 0u, 0u);
-            wsg = r_ok ? static_cast<float>(__ldg(sg_row + kb + t)) : 0.0f;
-            wsu = r_ok ? static_cast<float>(__ldg(su_row + kb + t)) : 0.0f;
-            quad_transpose_4x4(wg4, t, bwg[0], bwg[1], bwg[2], bwg[3]);
-            quad_transpose_4x4(wu4, t, bwu[0], bwu[1], bwu[2], bwu[3]);
         }
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int kbs = kb + s;
-            const uint32_t bg0 =  bwg[s]       & 0x0F0F0F0Fu;
-            const uint32_t bg1 = (bwg[s] >> 4) & 0x0F0F0F0Fu;
-            const float wg0 = SWIZZLED_W ? swg0[s] : __shfl_sync(0xffffffffu, wsg, t * 8 + s);
-            const float wg1 = SWIZZLED_W ? swg1[s] : __shfl_sync(0xffffffffu, wsg, t * 8 + 4 + s);
-            const uint32_t bu0 =  bwu[s]       & 0x0F0F0F0Fu;
-            const uint32_t bu1 = (bwu[s] >> 4) & 0x0F0F0F0Fu;
-            const float wu0 = SWIZZLED_W ? swu0[s] : __shfl_sync(0xffffffffu, wsu, t * 8 + s);
-            const float wu1 = SWIZZLED_W ? swu1[s] : __shfl_sync(0xffffffffu, wsu, t * 8 + 4 + s);
+            uint32_t bg0[N_TILES], bg1[N_TILES], bu0[N_TILES], bu1[N_TILES];
+            float wg0[N_TILES], wg1[N_TILES], wu0[N_TILES], wu1[N_TILES];
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                bg0[nt] =  bwg[nt][s]       & 0x0F0F0F0Fu;
+                bg1[nt] = (bwg[nt][s] >> 4) & 0x0F0F0F0Fu;
+                wg0[nt] = SWIZZLED_W ? swg0[nt][s] : __shfl_sync(0xffffffffu, wsg[nt], t * 8 + s);
+                wg1[nt] = SWIZZLED_W ? swg1[nt][s] : __shfl_sync(0xffffffffu, wsg[nt], t * 8 + 4 + s);
+                bu0[nt] =  bwu[nt][s]       & 0x0F0F0F0Fu;
+                bu1[nt] = (bwu[nt][s] >> 4) & 0x0F0F0F0Fu;
+                wu0[nt] = SWIZZLED_W ? swu0[nt][s] : __shfl_sync(0xffffffffu, wsu[nt], t * 8 + s);
+                wu1[nt] = SWIZZLED_W ? swu1[nt][s] : __shfl_sync(0xffffffffu, wsu[nt], t * 8 + 4 + s);
+            }
 #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
                 const int m0 = mt * 16 + g, m1 = mt * 16 + g + 8;
@@ -1379,20 +1449,30 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
                         xsc1 = __ldg(x_sc + mb1); s81 = __ldg(x_sum8 + mb1);
                     }
                 }
-                {
-                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                    mma_m16n8k32_s8_s8(d0, d1, d2, d3, a0, a1, a2, a3, bg0, bg1);
-                    if (m0 < M) { fg[mt][0] = fmaf(wg0 * xsc0, static_cast<float>(d0 - s80), fg[mt][0]); fg[mt][1] = fmaf(wg1 * xsc0, static_cast<float>(d1 - s80), fg[mt][1]); }
-                    if constexpr (!HALF_M) {
-                        if (m1 < M) { fg[mt][2] = fmaf(wg0 * xsc1, static_cast<float>(d2 - s81), fg[mt][2]); fg[mt][3] = fmaf(wg1 * xsc1, static_cast<float>(d3 - s81), fg[mt][3]); }
-                    }
+                // Wave 4E: Back-to-back Gate + Up MMAs before fmaf to hide 20-cycle TC latency (0-ULP exact!)
+                int32_t dg[N_TILES][4], du[N_TILES][4];
+#pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    dg[nt][0] = 0; dg[nt][1] = 0; dg[nt][2] = 0; dg[nt][3] = 0;
+                    du[nt][0] = 0; du[nt][1] = 0; du[nt][2] = 0; du[nt][3] = 0;
+                    mma_m16n8k32_s8_s8(dg[nt][0], dg[nt][1], dg[nt][2], dg[nt][3], a0, a1, a2, a3, bg0[nt], bg1[nt]);
+                    mma_m16n8k32_s8_s8(du[nt][0], du[nt][1], du[nt][2], du[nt][3], a0, a1, a2, a3, bu0[nt], bu1[nt]);
                 }
-                {
-                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                    mma_m16n8k32_s8_s8(d0, d1, d2, d3, a0, a1, a2, a3, bu0, bu1);
-                    if (m0 < M) { fu[mt][0] = fmaf(wu0 * xsc0, static_cast<float>(d0 - s80), fu[mt][0]); fu[mt][1] = fmaf(wu1 * xsc0, static_cast<float>(d1 - s80), fu[mt][1]); }
+#pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    if (m0 < M) {
+                        fg[mt][nt][0] = fmaf(wg0[nt] * xsc0, static_cast<float>(dg[nt][0] - s80), fg[mt][nt][0]);
+                        fg[mt][nt][1] = fmaf(wg1[nt] * xsc0, static_cast<float>(dg[nt][1] - s80), fg[mt][nt][1]);
+                        fu[mt][nt][0] = fmaf(wu0[nt] * xsc0, static_cast<float>(du[nt][0] - s80), fu[mt][nt][0]);
+                        fu[mt][nt][1] = fmaf(wu1[nt] * xsc0, static_cast<float>(du[nt][1] - s80), fu[mt][nt][1]);
+                    }
                     if constexpr (!HALF_M) {
-                        if (m1 < M) { fu[mt][2] = fmaf(wu0 * xsc1, static_cast<float>(d2 - s81), fu[mt][2]); fu[mt][3] = fmaf(wu1 * xsc1, static_cast<float>(d3 - s81), fu[mt][3]); }
+                        if (m1 < M) {
+                            fg[mt][nt][2] = fmaf(wg0[nt] * xsc1, static_cast<float>(dg[nt][2] - s81), fg[mt][nt][2]);
+                            fg[mt][nt][3] = fmaf(wg1[nt] * xsc1, static_cast<float>(dg[nt][3] - s81), fg[mt][nt][3]);
+                            fu[mt][nt][2] = fmaf(wu0[nt] * xsc1, static_cast<float>(du[nt][2] - s81), fu[mt][nt][2]);
+                            fu[mt][nt][3] = fmaf(wu1[nt] * xsc1, static_cast<float>(du[nt][3] - s81), fu[mt][nt][3]);
+                        }
                     }
                 }
             }
@@ -1410,65 +1490,79 @@ __global__ void __launch_bounds__(N_WARPS * 32, (M_TILES == 1) ? ((N_WARPS == 2)
     };
 
     if constexpr (SPLIT_K == 1) {
-        const int c0 = row_base + 2 * t, c1 = c0 + 1;
-        const float rg0 = (c0 < N) ? __ldg(rg_i4 + c0) : 0.0f;
-        const float rg1 = (c1 < N) ? __ldg(rg_i4 + c1) : 0.0f;
-        const float ru0 = (c0 < N) ? __ldg(ru_i4 + c0) : 0.0f;
-        const float ru1 = (c1 < N) ? __ldg(ru_i4 + c1) : 0.0f;
 #pragma unroll
-        for (int mt = 0; mt < M_TILES; ++mt) {
-            const int m0 = mt * 16 + g, m1 = mt * 16 + g + 8;
-            if (m0 < M) {
-                if (c0 < N) out_mid[static_cast<size_t>(m0)*N + c0] = swiglu_lim(fg[mt][0] * rg0, fu[mt][0] * ru0);
-                if (c1 < N) out_mid[static_cast<size_t>(m0)*N + c1] = swiglu_lim(fg[mt][1] * rg1, fu[mt][1] * ru1);
-            }
-            if constexpr (!HALF_M) {
-                if (m1 < M) {
-                    if (c0 < N) out_mid[static_cast<size_t>(m1)*N + c0] = swiglu_lim(fg[mt][2] * rg0, fu[mt][2] * ru0);
-                    if (c1 < N) out_mid[static_cast<size_t>(m1)*N + c1] = swiglu_lim(fg[mt][3] * rg1, fu[mt][3] * ru1);
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int c0 = row_base + nt * 8 + 2 * t, c1 = c0 + 1;
+            const float rg0 = (c0 < N) ? __ldg(rg_i4 + c0) : 0.0f;
+            const float rg1 = (c1 < N) ? __ldg(rg_i4 + c1) : 0.0f;
+            const float ru0 = (c0 < N) ? __ldg(ru_i4 + c0) : 0.0f;
+            const float ru1 = (c1 < N) ? __ldg(ru_i4 + c1) : 0.0f;
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const int m0 = mt * 16 + g, m1 = mt * 16 + g + 8;
+                if (m0 < M) {
+                    if (c0 < N) out_mid[static_cast<size_t>(m0)*N + c0] = swiglu_lim(fg[mt][nt][0] * rg0, fu[mt][nt][0] * ru0);
+                    if (c1 < N) out_mid[static_cast<size_t>(m0)*N + c1] = swiglu_lim(fg[mt][nt][1] * rg1, fu[mt][nt][1] * ru1);
+                }
+                if constexpr (!HALF_M) {
+                    if (m1 < M) {
+                        if (c0 < N) out_mid[static_cast<size_t>(m1)*N + c0] = swiglu_lim(fg[mt][nt][2] * rg0, fu[mt][nt][2] * ru0);
+                        if (c1 < N) out_mid[static_cast<size_t>(m1)*N + c1] = swiglu_lim(fg[mt][nt][3] * rg1, fu[mt][nt][3] * ru1);
+                    }
                 }
             }
         }
     } else {
-        // Wave 3J: 4 KiB tiled s_g + s_u (4x smaller SMEM -> preserves full L1 cache at M=32..64!)
-        __shared__ float s_g[SPLIT_K][HALF_M ? 8 : 16][8];
-        __shared__ float s_u[SPLIT_K][HALF_M ? 8 : 16][8];
-        const int c0 = row_base + 2 * t, c1 = c0 + 1;
-        const float rg0 = (c0 < N) ? __ldg(rg_i4 + c0) : 0.0f;
-        const float rg1 = (c1 < N) ? __ldg(rg_i4 + c1) : 0.0f;
-        const float ru0 = (c0 < N) ? __ldg(ru_i4 + c0) : 0.0f;
-        const float ru1 = (c1 < N) ? __ldg(ru_i4 + c1) : 0.0f;
+        // Wave 3J/4E: 4-8 KiB tiled s_g + s_u (preserves full L1 cache!)
+        __shared__ float s_g[SPLIT_K][HALF_M ? 8 : 16][N_TILES * 8];
+        __shared__ float s_u[SPLIT_K][HALF_M ? 8 : 16][N_TILES * 8];
+        float rg0[N_TILES], rg1[N_TILES], ru0[N_TILES], ru1[N_TILES];
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int c0 = row_base + nt * 8 + 2 * t, c1 = c0 + 1;
+            rg0[nt] = (c0 < N) ? __ldg(rg_i4 + c0) : 0.0f;
+            rg1[nt] = (c1 < N) ? __ldg(rg_i4 + c1) : 0.0f;
+            ru0[nt] = (c0 < N) ? __ldg(ru_i4 + c0) : 0.0f;
+            ru1[nt] = (c1 < N) ? __ldg(ru_i4 + c1) : 0.0f;
+        }
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
-            s_g[sk][g][2 * t + 0] = fg[mt][0]; s_g[sk][g][2 * t + 1] = fg[mt][1];
-            s_u[sk][g][2 * t + 0] = fu[mt][0]; s_u[sk][g][2 * t + 1] = fu[mt][1];
-            if constexpr (!HALF_M) {
-                s_g[sk][g + 8][2 * t + 0] = fg[mt][2]; s_g[sk][g + 8][2 * t + 1] = fg[mt][3];
-                s_u[sk][g + 8][2 * t + 0] = fu[mt][2]; s_u[sk][g + 8][2 * t + 1] = fu[mt][3];
+#pragma unroll
+            for (int nt = 0; nt < N_TILES; ++nt) {
+                s_g[sk][g][nt * 8 + 2 * t + 0] = fg[mt][nt][0]; s_g[sk][g][nt * 8 + 2 * t + 1] = fg[mt][nt][1];
+                s_u[sk][g][nt * 8 + 2 * t + 0] = fu[mt][nt][0]; s_u[sk][g][nt * 8 + 2 * t + 1] = fu[mt][nt][1];
+                if constexpr (!HALF_M) {
+                    s_g[sk][g + 8][nt * 8 + 2 * t + 0] = fg[mt][nt][2]; s_g[sk][g + 8][nt * 8 + 2 * t + 1] = fg[mt][nt][3];
+                    s_u[sk][g + 8][nt * 8 + 2 * t + 0] = fu[mt][nt][2]; s_u[sk][g + 8][nt * 8 + 2 * t + 1] = fu[mt][nt][3];
+                }
             }
             __syncthreads();
             if (sk == 0) {
                 const int m0 = mt * 16 + g, m1 = mt * 16 + g + 8;
-                if (m0 < M) {
-                    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
 #pragma unroll
-                    for (int w = 0; w < SPLIT_K; ++w) {
-                        g0 += s_g[w][g][2 * t + 0]; u0 += s_u[w][g][2 * t + 0];
-                        g1 += s_g[w][g][2 * t + 1]; u1 += s_u[w][g][2 * t + 1];
-                    }
-                    if (c0 < N) out_mid[static_cast<size_t>(m0)*N + c0] = swiglu_lim(g0 * rg0, u0 * ru0);
-                    if (c1 < N) out_mid[static_cast<size_t>(m0)*N + c1] = swiglu_lim(g1 * rg1, u1 * ru1);
-                }
-                if constexpr (!HALF_M) {
-                    if (m1 < M) {
-                        float g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    const int c0 = row_base + nt * 8 + 2 * t, c1 = c0 + 1;
+                    if (m0 < M) {
+                        float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
 #pragma unroll
                         for (int w = 0; w < SPLIT_K; ++w) {
-                            g2 += s_g[w][g + 8][2 * t + 0]; u2 += s_u[w][g + 8][2 * t + 0];
-                            g3 += s_g[w][g + 8][2 * t + 1]; u3 += s_u[w][g + 8][2 * t + 1];
+                            g0 += s_g[w][g][nt * 8 + 2 * t + 0]; u0 += s_u[w][g][nt * 8 + 2 * t + 0];
+                            g1 += s_g[w][g][nt * 8 + 2 * t + 1]; u1 += s_u[w][g][nt * 8 + 2 * t + 1];
                         }
-                        if (c0 < N) out_mid[static_cast<size_t>(m1)*N + c0] = swiglu_lim(g2 * rg0, u2 * ru0);
-                        if (c1 < N) out_mid[static_cast<size_t>(m1)*N + c1] = swiglu_lim(g3 * rg1, u3 * ru1);
+                        if (c0 < N) out_mid[static_cast<size_t>(m0)*N + c0] = swiglu_lim(g0 * rg0[nt], u0 * ru0[nt]);
+                        if (c1 < N) out_mid[static_cast<size_t>(m0)*N + c1] = swiglu_lim(g1 * rg1[nt], u1 * ru1[nt]);
+                    }
+                    if constexpr (!HALF_M) {
+                        if (m1 < M) {
+                            float g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
+#pragma unroll
+                            for (int w = 0; w < SPLIT_K; ++w) {
+                                g2 += s_g[w][g + 8][nt * 8 + 2 * t + 0]; u2 += s_u[w][g + 8][nt * 8 + 2 * t + 0];
+                                g3 += s_g[w][g + 8][nt * 8 + 2 * t + 1]; u3 += s_u[w][g + 8][nt * 8 + 2 * t + 1];
+                            }
+                            if (c0 < N) out_mid[static_cast<size_t>(m1)*N + c0] = swiglu_lim(g2 * rg0[nt], u2 * ru0[nt]);
+                            if (c1 < N) out_mid[static_cast<size_t>(m1)*N + c1] = swiglu_lim(g3 * rg1[nt], u3 * ru1[nt]);
+                        }
                     }
                 }
             }
@@ -3850,7 +3944,6 @@ k_int8_g32_lm_head_tc(
         const float2 sc0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
         const float2 sc1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
         const int kb0 = kt * 2;
-        const int kb1 = kb0 + 1;
 
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
@@ -3858,58 +3951,38 @@ k_int8_g32_lm_head_tc(
             const int m1 = mt * 16 + g + 8;
             const bool m0_ok = (m0 < M);
             const bool m1_ok = (!HALF_M) && (m1 < M);
-            // Sub-block s = 0
-            {
-                uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-                float xsc0 = 0.0f, xsc1 = 0.0f;
-                if (m0_ok) {
-                    const size_t mb0 = static_cast<size_t>(m0) * K_blk + kb0;
-                    a0 = __ldg(x_u32 + mb0 * 8 + t); a2 = __ldg(x_u32 + mb0 * 8 + 4 + t);
-                    xsc0 = __ldg(x_sc + mb0);
-                }
-                if (m1_ok) {
-                    const size_t mb1 = static_cast<size_t>(m1) * K_blk + kb0;
-                    a1 = __ldg(x_u32 + mb1 * 8 + t); a3 = __ldg(x_u32 + mb1 * 8 + 4 + t);
-                    xsc1 = __ldg(x_sc + mb1);
-                }
-                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                mma_m16n8k32_s8_s8(d0, d1, d2, d3, a0, a1, a2, a3, wv.x, wv.y);
-                if (m0_ok) {
-                    facc[mt][0] = fmaf(sc0.x * xsc0, static_cast<float>(d0), facc[mt][0]);
-                    facc[mt][1] = fmaf(sc0.y * xsc0, static_cast<float>(d1), facc[mt][1]);
-                }
-                if constexpr (!HALF_M) {
-                    if (m1_ok) {
-                        facc[mt][2] = fmaf(sc0.x * xsc1, static_cast<float>(d2), facc[mt][2]);
-                        facc[mt][3] = fmaf(sc0.y * xsc1, static_cast<float>(d3), facc[mt][3]);
-                    }
-                }
+            // Wave 4E: Issue s=0 and s=1 MMAs back-to-back before fmaf to hide 20-cycle TC stall (0-ULP exact!)
+            uint32_t a0_0 = 0u, a1_0 = 0u, a2_0 = 0u, a3_0 = 0u;
+            uint32_t a0_1 = 0u, a1_1 = 0u, a2_1 = 0u, a3_1 = 0u;
+            float xsc0_0 = 0.0f, xsc1_0 = 0.0f, xsc0_1 = 0.0f, xsc1_1 = 0.0f;
+            if (m0_ok) {
+                const size_t mb0 = static_cast<size_t>(m0) * K_blk + kb0;
+                a0_0 = __ldg(x_u32 + mb0 * 8 + t);       a2_0 = __ldg(x_u32 + mb0 * 8 + 4 + t);
+                a0_1 = __ldg(x_u32 + (mb0 + 1) * 8 + t); a2_1 = __ldg(x_u32 + (mb0 + 1) * 8 + 4 + t);
+                xsc0_0 = __ldg(x_sc + mb0);              xsc0_1 = __ldg(x_sc + mb0 + 1);
             }
-            // Sub-block s = 1
-            {
-                uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-                float xsc0 = 0.0f, xsc1 = 0.0f;
-                if (m0_ok) {
-                    const size_t mb0 = static_cast<size_t>(m0) * K_blk + kb1;
-                    a0 = __ldg(x_u32 + mb0 * 8 + t); a2 = __ldg(x_u32 + mb0 * 8 + 4 + t);
-                    xsc0 = __ldg(x_sc + mb0);
-                }
+            if (m1_ok) {
+                const size_t mb1 = static_cast<size_t>(m1) * K_blk + kb0;
+                a1_0 = __ldg(x_u32 + mb1 * 8 + t);       a3_0 = __ldg(x_u32 + mb1 * 8 + 4 + t);
+                a1_1 = __ldg(x_u32 + (mb1 + 1) * 8 + t); a3_1 = __ldg(x_u32 + (mb1 + 1) * 8 + 4 + t);
+                xsc1_0 = __ldg(x_sc + mb1);              xsc1_1 = __ldg(x_sc + mb1 + 1);
+            }
+            int32_t d0_0 = 0, d1_0 = 0, d2_0 = 0, d3_0 = 0;
+            int32_t d0_1 = 0, d1_1 = 0, d2_1 = 0, d3_1 = 0;
+            mma_m16n8k32_s8_s8(d0_0, d1_0, d2_0, d3_0, a0_0, a1_0, a2_0, a3_0, wv.x, wv.y);
+            mma_m16n8k32_s8_s8(d0_1, d1_1, d2_1, d3_1, a0_1, a1_1, a2_1, a3_1, wv.z, wv.w);
+            if (m0_ok) {
+                facc[mt][0] = fmaf(sc0.x * xsc0_0, static_cast<float>(d0_0), facc[mt][0]);
+                facc[mt][1] = fmaf(sc0.y * xsc0_0, static_cast<float>(d1_0), facc[mt][1]);
+                facc[mt][0] = fmaf(sc1.x * xsc0_1, static_cast<float>(d0_1), facc[mt][0]);
+                facc[mt][1] = fmaf(sc1.y * xsc0_1, static_cast<float>(d1_1), facc[mt][1]);
+            }
+            if constexpr (!HALF_M) {
                 if (m1_ok) {
-                    const size_t mb1 = static_cast<size_t>(m1) * K_blk + kb1;
-                    a1 = __ldg(x_u32 + mb1 * 8 + t); a3 = __ldg(x_u32 + mb1 * 8 + 4 + t);
-                    xsc1 = __ldg(x_sc + mb1);
-                }
-                int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                mma_m16n8k32_s8_s8(d0, d1, d2, d3, a0, a1, a2, a3, wv.z, wv.w);
-                if (m0_ok) {
-                    facc[mt][0] = fmaf(sc1.x * xsc0, static_cast<float>(d0), facc[mt][0]);
-                    facc[mt][1] = fmaf(sc1.y * xsc0, static_cast<float>(d1), facc[mt][1]);
-                }
-                if constexpr (!HALF_M) {
-                    if (m1_ok) {
-                        facc[mt][2] = fmaf(sc1.x * xsc1, static_cast<float>(d2), facc[mt][2]);
-                        facc[mt][3] = fmaf(sc1.y * xsc1, static_cast<float>(d3), facc[mt][3]);
-                    }
+                    facc[mt][2] = fmaf(sc0.x * xsc1_0, static_cast<float>(d2_0), facc[mt][2]);
+                    facc[mt][3] = fmaf(sc0.y * xsc1_0, static_cast<float>(d3_0), facc[mt][3]);
+                    facc[mt][2] = fmaf(sc1.x * xsc1_1, static_cast<float>(d2_1), facc[mt][2]);
+                    facc[mt][3] = fmaf(sc1.y * xsc1_1, static_cast<float>(d3_1), facc[mt][3]);
                 }
             }
         }
@@ -5332,8 +5405,10 @@ bool spark_i4_dual_linear(MxFp8Workspace& ws, const __nv_bfloat16* x,
     const auto* s1 = static_cast<const uint8_t*>(w1.s_i4);
     const int K_blk = w0.K >> 5;
     if (M >= int4_tc_min_m_impl() && ((K_blk & 3) == 0) && ((w0.N & 7) == 0) && (w0.N + w1.N <= 4096)) {
-        const int grid = (w0.N + w1.N + 7) / 8;
+        const int grid8  = (w0.N + w1.N + 7) / 8;
+        const int grid16 = (w0.N + w1.N + 15) / 16;
         const bool swz = int4_tc_swizzle_enabled() && ((w1.N & 7) == 0);
+        const bool nt2_ok = swz && ((w0.N & 15) == 0) && ((w1.N & 15) == 0);
         for (int off = 0; off < M; off += 96) {
             const int cur = std::min(96, M - off);
             const int8_t*  xi = ws.d_x_i8      + static_cast<size_t>(off) * w0.K;
@@ -5342,21 +5417,30 @@ bool spark_i4_dual_linear(MxFp8Workspace& ws, const __nv_bfloat16* x,
             __nv_bfloat16* o0 = y0 + static_cast<size_t>(off) * w0.N;
             __nv_bfloat16* o1 = y1 + static_cast<size_t>(off) * w1.N;
             if (swz) {
-                if (cur <= 8)       k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, true> <<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 16) k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 32) k_int4_g32_tc_fused_qkv_a<2, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 48) k_int4_g32_tc_fused_qkv_a<3, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 64) k_int4_g32_tc_fused_qkv_a<4, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 80) k_int4_g32_tc_fused_qkv_a<5, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else                k_int4_g32_tc_fused_qkv_a<6, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                if (cur <= 8)       k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, true,  1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 16) k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 32) {
+                    if (nt2_ok)     k_int4_g32_tc_fused_qkv_a<2, true,  4, 4, false, 2><<<grid16, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                    else            k_int4_g32_tc_fused_qkv_a<2, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                } else if (cur <= 48) {
+                    if (nt2_ok)     k_int4_g32_tc_fused_qkv_a<3, true,  4, 4, false, 2><<<grid16, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                    else            k_int4_g32_tc_fused_qkv_a<3, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                } else if (cur <= 64) {
+                    if (nt2_ok)     k_int4_g32_tc_fused_qkv_a<4, true,  4, 4, false, 2><<<grid16, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                    else            k_int4_g32_tc_fused_qkv_a<4, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                } else if (cur <= 80) {
+                    k_int4_g32_tc_fused_qkv_a<5, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                } else {
+                    k_int4_g32_tc_fused_qkv_a<6, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                }
             } else {
-                if (cur <= 8)       k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, true> <<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 16) k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 32) k_int4_g32_tc_fused_qkv_a<2, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 48) k_int4_g32_tc_fused_qkv_a<3, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 64) k_int4_g32_tc_fused_qkv_a<4, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else if (cur <= 80) k_int4_g32_tc_fused_qkv_a<5, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
-                else                k_int4_g32_tc_fused_qkv_a<6, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                if (cur <= 8)       k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, true,  1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 16) k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 32) k_int4_g32_tc_fused_qkv_a<2, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 48) k_int4_g32_tc_fused_qkv_a<3, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 64) k_int4_g32_tc_fused_qkv_a<4, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 80) k_int4_g32_tc_fused_qkv_a<5, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else                k_int4_g32_tc_fused_qkv_a<6, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
             }
         }
         return true;
@@ -5501,9 +5585,11 @@ bool spark_i4_dual_swiglu(MxFp8Workspace& ws, const __nv_bfloat16* x,
     const auto* su = static_cast<const uint8_t*>(w_up.s_i4);
     const int K_blk = w_gate.K >> 5;
     if (M >= int4_tc_min_m_impl() && ((K_blk & 3) == 0)) {
-        const int grid = (w_gate.N + 7) / 8;
+        const int grid8  = (w_gate.N + 7) / 8;
+        const int grid16 = (w_gate.N + 15) / 16;
         const bool swz = int4_tc_swizzle_enabled() && ((w_gate.N & 7) == 0);
-        // Wave 4D: Single-pass M<=96 (swizzled) / M<=80 (unswizzled, 0 spills!) eliminates M=65..96 double weight read of shared_w1+w3!
+        const bool nt2_ok = swz && ((w_gate.N & 15) == 0) && (w_gate.N >= 1152);
+        // Wave 4D/4E: Single-pass M<=96 (swizzled) / M<=80 (unswizzled, 0 spills!) + N_TILES=2 for 1x/2x M=17..48!
         const int step_m = swz ? 96 : 80;
         for (int off = 0; off < M; off += step_m) {
             const int cur_c = std::min(step_m, M - off);
@@ -5512,20 +5598,28 @@ bool spark_i4_dual_swiglu(MxFp8Workspace& ws, const __nv_bfloat16* x,
             const int32_t* x8 = ws.d_x_i8_sum8 + static_cast<size_t>(off) * K_blk;
             __nv_bfloat16* yo = y_out + static_cast<size_t>(off) * w_gate.N;
             if (swz) {
-                if (cur_c <= 8)       k_int4_g32_tc_fused_gu_swiglu<1, true,  4, 4, true> <<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 16) k_int4_g32_tc_fused_gu_swiglu<1, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 32) k_int4_g32_tc_fused_gu_swiglu<2, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 48) k_int4_g32_tc_fused_gu_swiglu<3, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 64) k_int4_g32_tc_fused_gu_swiglu<4, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 80) k_int4_g32_tc_fused_gu_swiglu<5, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else                  k_int4_g32_tc_fused_gu_swiglu<6, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                if (cur_c <= 8)       k_int4_g32_tc_fused_gu_swiglu<1, true,  4, 4, true,  1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else if (cur_c <= 16) k_int4_g32_tc_fused_gu_swiglu<1, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else if (cur_c <= 32) {
+                    if (nt2_ok)       k_int4_g32_tc_fused_gu_swiglu<2, true,  4, 4, false, 2><<<grid16, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                    else              k_int4_g32_tc_fused_gu_swiglu<2, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                } else if (cur_c <= 48) {
+                    if (nt2_ok)       k_int4_g32_tc_fused_gu_swiglu<3, true,  4, 4, false, 2><<<grid16, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                    else              k_int4_g32_tc_fused_gu_swiglu<3, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                } else if (cur_c <= 64) {
+                    k_int4_g32_tc_fused_gu_swiglu<4, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                } else if (cur_c <= 80) {
+                    k_int4_g32_tc_fused_gu_swiglu<5, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                } else {
+                    k_int4_g32_tc_fused_gu_swiglu<6, true,  4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                }
             } else {
-                if (cur_c <= 8)       k_int4_g32_tc_fused_gu_swiglu<1, false, 4, 4, true> <<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 16) k_int4_g32_tc_fused_gu_swiglu<1, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 32) k_int4_g32_tc_fused_gu_swiglu<2, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 48) k_int4_g32_tc_fused_gu_swiglu<3, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else if (cur_c <= 64) k_int4_g32_tc_fused_gu_swiglu<4, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
-                else                  k_int4_g32_tc_fused_gu_swiglu<5, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                if (cur_c <= 8)       k_int4_g32_tc_fused_gu_swiglu<1, false, 4, 4, true,  1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else if (cur_c <= 16) k_int4_g32_tc_fused_gu_swiglu<1, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else if (cur_c <= 32) k_int4_g32_tc_fused_gu_swiglu<2, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else if (cur_c <= 48) k_int4_g32_tc_fused_gu_swiglu<3, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else if (cur_c <= 64) k_int4_g32_tc_fused_gu_swiglu<4, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
+                else                  k_int4_g32_tc_fused_gu_swiglu<5, false, 4, 4, false, 1><<<grid8,  128, 0, s>>>(xi, xs, x8, w_gate.w_i4, sg, w_gate.r_i4, w_up.w_i4, su, w_up.r_i4, yo, cur_c, w_gate.N, w_gate.K, limit);
             }
         }
         ws.last_x_is_i8 = false;

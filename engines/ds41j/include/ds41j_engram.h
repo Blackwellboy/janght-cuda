@@ -46,6 +46,9 @@ struct EngramStats {
     uint64_t ssd_bytes_read    = 0;
     uint32_t dio_align_bytes   = 512;
     bool     io_uring_active   = false;
+    int      workers           = 0;
+    int      io_uring_workers  = 0;         // workers with their own ring; the rest read one row at a time with pread
+    int      io_uring_errno    = 0;         // why the first missing ring could not be opened
     bool     resident_scales   = false;
     size_t   cache_budget_mib  = 0;
 };

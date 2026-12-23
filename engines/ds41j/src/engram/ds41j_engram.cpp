@@ -253,6 +253,7 @@ struct RawIoUring {
     }
 
     void destroy() {
+        const int saved = errno;   // PR #61 (credit @Blackwellboy): init() cleans up here, and the caller reports why it failed
         if (ring_fd >= 0 && registered) {
             ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
             registered = false;
@@ -266,6 +267,7 @@ struct RawIoUring {
         if (sq_ptr) { ::munmap(sq_ptr, sq_sz); }
         sq_ptr = cq_ptr = nullptr;
         if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
+        errno = saved;
     }
 
     struct ReadReq {
@@ -559,6 +561,8 @@ struct EngramStore::Impl {
     uint32_t slot_stride = 1024u;
     bool using_dio = false;
     bool using_uring = false;
+    int uring_workers = 0;
+    int uring_errno = 0;
     bool scales_resident = false;
     size_t cache_budget_bytes = 0;
 
@@ -1456,24 +1460,24 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
     int uring_ok = 0;
     for (int w = 0; w < nw; ++w) {
         impl->workers[w].miss_buckets.resize(nw);
-        if (impl->workers[w].ring.init(ring_buf_sz)) ++uring_ok;
-    }
-    impl->using_uring = (uring_ok == nw);
-    // The mode is shared. A single failed ring puts *every* worker on pread.
-    if (!impl->using_uring) {
-        for (auto& worker : impl->workers) worker.ring.destroy();
-        for (auto& worker : impl->workers) {
-            worker.fallback_sz = impl->slot_stride * 2u;
+        if (impl->workers[w].ring.init(ring_buf_sz)) {
+            ++uring_ok;
+        } else {
+            // PR #57 + PR #61 (credit @Blackwellboy): keep healthy worker rings; allocate OOM-checked pread buffer only for workers without a ring.
+            if (impl->uring_errno == 0) impl->uring_errno = errno;
+            impl->workers[w].fallback_sz = impl->slot_stride * 2u;
             void* buffer = nullptr;
-            if (::posix_memalign(&buffer, 4096, worker.fallback_sz) != 0) {
+            if (::posix_memalign(&buffer, 4096, impl->workers[w].fallback_sz) != 0) {
                 if (err) *err = "Not enough memory for Engram read buffers";
                 impl_ = impl;
                 destroy();
                 return false;
             }
-            worker.fallback_buf = static_cast<uint8_t*>(buffer);
+            impl->workers[w].fallback_buf = static_cast<uint8_t*>(buffer);
         }
     }
+    impl->using_uring = (uring_ok > 0);
+    impl->uring_workers = uring_ok;
     for (int w = 0; w < nw; ++w) {
         impl->workers[w].th = std::thread([impl, w]() { impl->worker_loop(w); });
     }
@@ -1550,6 +1554,9 @@ EngramStats EngramStore::stats() const noexcept {
     s.ssd_bytes_read    = impl_->stat_ssd_bytes.load(std::memory_order_relaxed);
     s.dio_align_bytes   = impl_->dio_align;
     s.io_uring_active   = impl_->using_uring;
+    s.workers           = static_cast<int>(impl_->workers.size());
+    s.io_uring_workers  = impl_->uring_workers;
+    s.io_uring_errno    = impl_->uring_errno;
     s.resident_scales   = impl_->scales_resident;
     s.cache_budget_mib  = impl_->cache_budget_bytes >> 20;
     return s;

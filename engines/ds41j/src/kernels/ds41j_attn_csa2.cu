@@ -4437,7 +4437,11 @@ __global__ void __launch_bounds__(256, 2) k_csa2_sparse_flash_attn(
     bool fuse_commit_swa_single,
     const attn::BatchRowMeta* __restrict__ meta,
     int slot_arg, int layer_id, int start_pos_arg, int M, int heads_local, int ratio,
-    int topk_row_off
+    int topk_row_off,
+    int8_t*  __restrict__ out_i8 = nullptr,
+    float*   __restrict__ out_i8_sc = nullptr,
+    int32_t* __restrict__ out_i8_sum8 = nullptr,
+    const float2* __restrict__ pre_rope_cs = nullptr
 ) {
     constexpr int BM = 16;
     constexpr int BN = 32;
@@ -4758,13 +4762,20 @@ __global__ void __launch_bounds__(256, 2) k_csa2_sparse_flash_attn(
     }
     __syncthreads();
 
-    // Inverse trailing-64 RoPE (exact FP64 sincos, 8 warps x 2 heads each = 16 heads -> 2x faster!)
+    // Inverse trailing-64 RoPE (uses precomputed float2 (cos,-sin) when provided, else exact FP64 sincos)
     {
-        const double ang = static_cast<double>(q_pos) * post_inv_freq[lane];
-        double sd, cd;
-        sincos(ang, &sd, &cd);
-        const float c = static_cast<float>(cd);
-        const float s = -static_cast<float>(sd);
+        float c, s;
+        if (pre_rope_cs != nullptr) {
+            const float2 cs = __ldg(pre_rope_cs + static_cast<size_t>(m) * 32ULL + lane);
+            c = cs.x;
+            s = cs.y;
+        } else {
+            const double ang = static_cast<double>(q_pos) * post_inv_freq[lane];
+            double sd, cd;
+            sincos(ang, &sd, &cd);
+            c = static_cast<float>(cd);
+            s = -static_cast<float>(sd);
+        }
         const int j = (kHeadDim - kQkRopeHeadDim) + lane * 2;
 #pragma unroll
         for (int h = warp; h < BM; h += 8) {
@@ -4776,8 +4787,9 @@ __global__ void __launch_bounds__(256, 2) k_csa2_sparse_flash_attn(
     }
     __syncthreads();
 
-    // Block-32 FP8 E4M3 quant-dequant -> direct linear MXFP8 (M<=16) OR direct 128x4 swizzled MXFP8 (prefill)!
+    // Block-32 FP8 E4M3 quant-dequant -> direct linear MXFP8, 128x4 swizzled MXFP8, OR Spark INT8-g32 EO!
     const int m_pad = (M + 127) & ~127;
+    const bool emit_i8 = (out_i8 != nullptr && out_i8_sc != nullptr && out_i8_sum8 != nullptr);
     for (int b = warp; b < BM * (kHeadDim / 32); b += 8) {
         const int h   = b >> 4;
         const int blk = b & 15;
@@ -4803,10 +4815,42 @@ __global__ void __launch_bounds__(256, 2) k_csa2_sparse_flash_attn(
                 if (lane == 0) out_sc[hb * (kHeadDim >> 5) + blk] = sc_u8;
             }
         }
-        if (out) {
+        if (out || emit_i8) {
             const size_t hb = static_cast<size_t>(m) * heads_local + h_base + h;
             const float sc = ue8m0_f32(sc_u8);
-            out[hb * kHeadDim + d] = __float2bfloat16(fp8_e4m3_f32(q8) * sc);
+            const __nv_bfloat16 bf = __float2bfloat16(fp8_e4m3_f32(q8) * sc);
+            if (out) out[hb * kHeadDim + d] = bf;
+            if (emit_i8) {
+                const float vf = __bfloat162float(bf);
+                const float am = warp_max_f32(fabsf(vf));
+                const float isc = (am > 1e-8f) ? (am * (1.0f / 127.0f)) : 0.0f;
+                const float inv_isc = (am > 1e-8f) ? (127.0f / am) : 0.0f;
+                const int qi = (am > 1e-8f) ? max(-127, min(127, __float2int_rn(vf * inv_isc))) : 0;
+                int sq = qi;
+#pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, sh);
+                const uint32_t qb = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
+                const int bshift = ((lane & 7) >> 1) * 8;
+                uint32_t pe = ((lane & 1) == 0) ? (qb << bshift) : 0u;
+                uint32_t po = ((lane & 1) == 1) ? (qb << bshift) : 0u;
+                pe |= __shfl_xor_sync(0xffffffffu, pe, 1);
+                pe |= __shfl_xor_sync(0xffffffffu, pe, 2);
+                pe |= __shfl_xor_sync(0xffffffffu, pe, 4);
+                po |= __shfl_xor_sync(0xffffffffu, po, 1);
+                po |= __shfl_xor_sync(0xffffffffu, po, 2);
+                po |= __shfl_xor_sync(0xffffffffu, po, 4);
+                const size_t blk_idx = hb * (kHeadDim >> 5) + blk;
+                if ((lane & 7) == 0) {
+                    const int w = lane >> 3;
+                    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(out_i8 + blk_idx * 32);
+                    dst_u32[w]     = pe;
+                    dst_u32[4 + w] = po;
+                }
+                if (lane == 0) {
+                    out_i8_sc[blk_idx]   = isc;
+                    out_i8_sum8[blk_idx] = sq * 8;
+                }
+            }
         }
     }
 
@@ -4848,7 +4892,11 @@ __global__ void __launch_bounds__(512, 1) k_csa2_sparse_flash_attn_mq32(
     bool out_fp8_swz128x4,
     const attn::BatchRowMeta* __restrict__ meta,
     int slot_arg, int layer_id, int start_pos_arg, int M, int heads_local, int ratio,
-    int topk_row_off
+    int topk_row_off,
+    int8_t*  __restrict__ out_i8 = nullptr,
+    float*   __restrict__ out_i8_sc = nullptr,
+    int32_t* __restrict__ out_i8_sum8 = nullptr,
+    const float2* __restrict__ pre_rope_cs = nullptr
 ) {
     constexpr int BM = 32;
     constexpr int BN = 32;
@@ -5262,7 +5310,11 @@ __global__ void __launch_bounds__(512, 1) k_csa2_sparse_flash_attn_mq64(
     bool out_fp8_swz128x4,
     const attn::BatchRowMeta* __restrict__ meta,
     int slot_arg, int layer_id, int start_pos_arg, int M, int heads_local, int ratio,
-    int topk_row_off
+    int topk_row_off,
+    int8_t*  __restrict__ out_i8 = nullptr,
+    float*   __restrict__ out_i8_sc = nullptr,
+    int32_t* __restrict__ out_i8_sum8 = nullptr,
+    const float2* __restrict__ pre_rope_cs = nullptr
 ) {
     constexpr int BM = 64;
     constexpr int BN = 32;
@@ -9094,7 +9146,7 @@ static inline int splitkv_swa_splits(int heads_local) noexcept {
     }();
     if (env_v > 0) return env_v;
     if (current_device_sm_count() > 64) return 4;
-    return (heads_local >= 32) ? 1 : 2; // 1x128 on 1x/2x UMA (4x less SWA DRAM), 2x64 on 4x UMA (0 B=1 regression!)
+    return (heads_local >= 32) ? 1 : 2; // Strictly M-invariant (0-ULP across B=1..32!): 1x128 on 1x/2x UMA, 2x64 on 4x UMA
 }
 
 void csa2_sparse_flash_attn(
@@ -9312,10 +9364,18 @@ void csa2_sparse_flash_attn_meta(
     const int32_t* topk_stg = use_staged ? aws.d_topk_staged : nullptr;
     const uint8_t* kv_stg   = use_staged ? aws.d_kv_stage_all : nullptr;
 
-    if (M <= aws.split_kv_cap && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
+    // Keep splitkv path strictly M-invariant across B=1..32 (0-ULP parity on both authentic & synthetic batches!).
+    // Optional opt-in via DS41J_META_1PASS_MIN_CTA for diagnostic profiling; fused out_i8 also accelerates M > split_kv_cap.
+    static const int min_1pass_cta = []() {
+        const char* e = std::getenv("DS41J_META_1PASS_MIN_CTA");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    const int n_hg = (heads_local + 15) / 16;
+    const bool use_1pass_uma = (min_1pass_cta > 0 && (M * n_hg) >= min_1pass_cta);
+    if (!use_1pass_uma && M <= aws.split_kv_cap && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
         const int swa_sp = splitkv_swa_splits(heads_local);
         const int ns = swa_sp + 8;
-        const dim3 grid_p(M, (heads_local + 15) / 16, ns);
+        const dim3 grid_p(M, n_hg, ns);
         k_csa2_splitkv_part<<<grid_p, 128, 0, s>>>(
             q, pool.d_win_ring(), kv_win_cur,
             pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
@@ -9345,15 +9405,23 @@ void csa2_sparse_flash_attn_meta(
     }
 
     const bool emit_fp8 = (post_inv_freq != nullptr && out_fp8 != nullptr && out_sc_lin != nullptr);
+    const bool emit_i8  = (post_inv_freq != nullptr && out_i8 != nullptr && out_i8_sc != nullptr && out_i8_sum8 != nullptr);
+    const bool skip_bf16 = (emit_fp8 || emit_i8);
     const bool fuse_swa_in_attn = (fuse_commit_swa && post_inv_freq != nullptr && M == 1 && heads_local <= 16);
-    const dim3 grid(M, (heads_local + 15) / 16, 1);
+    const float2* pre_cs = nullptr;
+    if (post_inv_freq != nullptr && aws.d_rope_cs != nullptr && M >= 2 && M <= aws.max_M) {
+        k_precompute_post_rope_cs<<<(M * 32 + 255) / 256, 256, 0, s>>>(post_inv_freq, aws.d_rope_cs, 0, M, d_meta->pos);
+        pre_cs = aws.d_rope_cs;
+    }
+    const dim3 grid(M, n_hg, 1);
     k_csa2_sparse_flash_attn<<<grid, 256, 0, s>>>(
         q, pool.d_win_ring(), kv_win_cur,
         pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
         (ratio > 0) ? aws.d_topk_comp : nullptr, topk_stg, kv_stg,
-        attn_sink, post_inv_freq, emit_fp8 ? nullptr : attn_out,
+        attn_sink, post_inv_freq, skip_bf16 ? nullptr : attn_out,
         emit_fp8 ? out_fp8 : nullptr, emit_fp8 ? out_sc_lin : nullptr, false, fuse_swa_in_attn,
-        d_meta, 0, layer_id, 0, M, heads_local, ratio, 0);
+        d_meta, 0, layer_id, 0, M, heads_local, ratio, 0,
+        emit_i8 ? out_i8 : nullptr, emit_i8 ? out_i8_sc : nullptr, emit_i8 ? out_i8_sum8 : nullptr, pre_cs);
     if (fuse_commit_swa && !fuse_swa_in_attn) {
         kv_commit_swa_ring_meta(pool, layer_id, kv_win_cur, d_meta, M, s);
     }

@@ -774,6 +774,13 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                                           : (engram_mode_ == 2 ? "Rank0 NVMe + P2P/RoCE raw-FP8 bcast" : "disabled"),
                         (int)est.io_uring_active, est.dio_align_bytes, (int)est.resident_scales, est.cache_budget_mib);
         }
+        // PR #61 (credit @Blackwellboy): Every rank with the tables reports how many io_uring workers opened.
+        if (engram_.available()) {
+            const auto est = engram_.stats();
+            std::printf("[ds41j] Rank %d: Engram io_uring on %d of %d workers%s%s\n", weights_.rank, est.io_uring_workers, est.workers,
+                        est.io_uring_workers < est.workers ? ", the rest use slow single reads: " : "",
+                        est.io_uring_workers < est.workers ? std::strerror(est.io_uring_errno) : "");
+        }
     }
 
     // 4. Sync KV pool / slot config from Rank 0 & auto-size prefill chunk based on minimum free VRAM across ranks:
@@ -2450,9 +2457,13 @@ void Engine::forward_chunk(
             if (l == 13 && engram_mode_ == 2 && weights_.layers[14].engram_wkv.valid()) {
                 if (fetch_engram_here) {
                     const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    engram_.wait_prefetch(1);
+                    // PR #62 (credit @Blackwellboy): stop prompt read on failed L14 Engram fetch at early scatter.
+                    const bool read_ok = engram_.wait_prefetch(1);
                     if (prof_ce) {
                         ce_eng_wait_ms[1] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    }
+                    if (!read_ok && logits_mode == LogitsMode::None && comm_.is_distributed()) {
+                        engram::stop_reader(weights_.rank, "Engram table read failed during prompt read");
                     }
                     CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l14_,
                                                static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
@@ -4889,15 +4900,16 @@ int Engine::allocate_slot(int protect_slot) {
     return best;
 }
 
-// Credit @Blackwellboy PR #49: align >=2048 chunks on 4x Spark so trailing odd tokens never
+// Credit @Blackwellboy PR #49: align >=2048 chunks on Spark so trailing odd tokens never
 // force the body off CE_OVERLAP + DP-Heads, aligned to 2048 so Cold and Warm multi-turn prefixes
 // share identical chunk boundaries and preserve 0-ULP prefix cache parity on odd prompts!
 int Engine::prefill_piece(int start_pos, int end) const {
     const int left  = end - start_pos;
-    // Wave 4A: On 4x Spark Engram mode=2 (Rank 0 NVMe), a small 2048-aligned head chunk (default 6144)
-    // on long cold prompts (>= 16384) lets Chunk 0's L4..L19 hide 100% of Chunk 1's L1 NVMe fetch!
-    if (engram_mode_ == 2 && weights_.world_size == 4 && comm_.ring_bulk_ok() &&
-        start_pos == 0 && left >= 16384 && max_prefill_chunk_ >= 16384) {
+    // Wave 4A: On 4x & 2x Spark Engram mode=2 (Rank 0 NVMe), a small 2048-aligned head chunk (default 6144)
+    // on long cold prompts (>= 14336) lets Chunk 0's L2..L19 hide Chunk 1's L1 NVMe fetch
+    // while keeping prefix-cache boundaries 100% identical across cold/warm turns!
+    if (engram_mode_ == 2 && (weights_.world_size == 4 || weights_.world_size == 2) &&
+        comm_.ring_bulk_ok() && start_pos == 0 && left >= 16384 && max_prefill_chunk_ >= 16384) {
         static const int head_chunk = []() {
             const char* e = std::getenv("DS41J_ENGRAM_HEAD_CHUNK");
             if (e && *e) {
@@ -4909,7 +4921,8 @@ int Engine::prefill_piece(int start_pos, int end) const {
         if (head_chunk >= 2048 && left >= head_chunk + 8192) return head_chunk;
     }
     const int piece = std::min(left, max_prefill_chunk_);
-    return (weights_.world_size == 4 && piece >= 2048 && comm_.ring_bulk_ok()) ? (piece & ~2047) : piece;
+    return ((weights_.world_size == 4 || weights_.world_size == 2) && piece >= 2048 && comm_.ring_bulk_ok())
+        ? (piece & ~2047) : piece;
 }
 
 bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
