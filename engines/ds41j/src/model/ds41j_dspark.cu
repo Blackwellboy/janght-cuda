@@ -3596,7 +3596,30 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
                          const AffineLinear* embed_full,
                          cublasLtHandle_t lt_handle) {
     destroy();
-    if (!weights.dspark.valid) {
+    const bool vote = (weights.world_size == 2 || weights.world_size == 4) && comm && comm->is_distributed() && !comm->is_pcie_p2p();
+    // All network ranks vote once, even on early failure. UMA indexes Markov by global
+    // token ID, so a local shard cannot replace the full table on this path.
+    enum : uint8_t { Ready, Missing, Scratch, Table };
+    auto agree = [&](uint8_t state) {
+        if (state == Scratch || state == Table) (void)cudaGetLastError();
+        uint8_t states[4]{};
+        if (!comm->allgather_small(&state, states, sizeof(state))) die("DSpark startup agreement failed");
+        for (int r = 0; r < weights.world_size; ++r) {
+            if (states[r] == Ready) continue;
+            if (weights.rank == 0) {
+                const char* why = states[r] == Table ? "no full Markov table" :
+                                  states[r] == Scratch ? "no draft workspace" : "missing draft weights";
+                std::fprintf(stderr, "[ds41j] DSpark off on %s: rank %d has %s\n",
+                             weights.world_size == 4 ? "all four ranks" : "both ranks", r, why);
+            }
+            destroy();
+            max_slots_ = 0;  // reset_slot and rollback_slot can run without window vectors.
+            return false;
+        }
+        return true;
+    };
+    if (!weights.dspark.valid || (vote && (!weights.dspark.markov_embed || !weights.dspark.markov_head))) {
+        if (vote) agree(Missing);
         available_ = false;
         return true;
     }
@@ -3648,23 +3671,17 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
         cudaHostAlloc(&h_pos_pin_, static_cast<size_t>(max_k_) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc(&h_ids_pin_, static_cast<size_t>(max_k_) * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc(&h_cand_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(DsparkPinnedCand), cudaHostAllocDefault) != cudaSuccess) {
+        if (vote) {
+            agree(Scratch);
+            return true;
+        }
         destroy();
         return false;
     }
-    // On RoCEv2 TP=2 (DGX Spark), replicate markov_embed (63 MiB total) once at boot ->
-    // eliminates 5 blocking stream syncs + 5 RDMA me_vec round-trips on EVERY DSpark draft!
-    if (comm != nullptr && comm->is_distributed() && !comm->is_pcie_p2p() && weights.dspark.markov_embed != nullptr) {
-        const size_t per_rank_elems = static_cast<size_t>(v_local_) * kDsparkMarkovRank;
-        const size_t tot_elems = per_rank_elems * static_cast<size_t>(weights.world_size);
-        if (alloc(&d_me_full_, tot_elems)) {
-            comm->allgather_bf16(static_cast<const __nv_bfloat16*>(weights.dspark.markov_embed),
-                                 d_me_full_, per_rank_elems, stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-        }
-    }
-    // On Spark UMA (GB10), initialize INT8 __dp4a Markov, HFD-1214 Lite, and optional Rank-256 SVD LM Head (0 B on RTX PRO!)
-    if (weights.is_uma) {
-        if (alloc(&d_mh_i8_, static_cast<size_t>(v_local_) * kDsparkMarkovRank) &&
+    // On the network path reserve mandatory UMA buffers before voting. A partial setup
+    // must not leave one rank skipping Markov exchanges during decoding.
+    auto alloc_uma = [&]() {
+        return alloc(&d_mh_i8_, static_cast<size_t>(v_local_) * kDsparkMarkovRank) &&
             alloc(&d_mh_sc_, static_cast<size_t>(v_local_)) &&
             alloc(&d_mh_l2_, static_cast<size_t>(v_local_)) &&
             alloc(&d_base_top2_uma_, static_cast<size_t>(kMaxVerifyRows)) &&
@@ -3681,7 +3698,27 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
             cudaHostAlloc(&h_cur_toks_pin_, 16ULL * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_cur_toks_uma_, h_cur_toks_pin_, 0) == cudaSuccess &&
             cudaHostAlloc(&h_cand2_pin_, 16ULL * sizeof(DsparkCand2Uma), cudaHostAllocMapped) == cudaSuccess &&
-            cudaHostGetDevicePointer(&d_cand2_pin_, h_cand2_pin_, 0) == cudaSuccess) {
+            cudaHostGetDevicePointer(&d_cand2_pin_, h_cand2_pin_, 0) == cudaSuccess;
+    };
+    // On RoCEv2 TP=2 (DGX Spark), replicate markov_embed (63 MiB total) once at boot ->
+    // eliminates 5 blocking stream syncs + 5 RDMA me_vec round-trips on EVERY DSpark draft!
+    if (comm != nullptr && comm->is_distributed() && !comm->is_pcie_p2p() && weights.dspark.markov_embed != nullptr) {
+        const size_t per_rank_elems = static_cast<size_t>(v_local_) * kDsparkMarkovRank;
+        const size_t tot_elems = per_rank_elems * static_cast<size_t>(weights.world_size);
+        const bool copy = alloc(&d_me_full_, tot_elems);
+        if (vote) {
+            const bool ready = copy && (!weights.is_uma || alloc_uma());
+            if (!agree(!copy ? Table : ready ? Ready : Scratch)) return true;
+        }
+        if (copy) {
+            comm->allgather_bf16(static_cast<const __nv_bfloat16*>(weights.dspark.markov_embed),
+                                 d_me_full_, per_rank_elems, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
+    // On Spark UMA (GB10), initialize INT8 __dp4a Markov, HFD-1214 Lite, and optional Rank-256 SVD LM Head (0 B on RTX PRO!)
+    if (weights.is_uma) {
+        if (vote || alloc_uma()) {
             if (weights.dspark.markov_head != nullptr) {
                 k_quant_bf16_256_to_i8<<<(v_local_ + 7) / 8, 256, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(weights.dspark.markov_head), d_mh_i8_, d_mh_sc_, d_mh_l2_, v_local_);
