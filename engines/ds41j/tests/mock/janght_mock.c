@@ -469,3 +469,14 @@ janght_rc_t janght_engine_read_telemetry(const janght_engine_t* engine, janght_t
     pthread_mutex_unlock((pthread_mutex_t*)&engine->lock);
     return JANGHT_OK;
 }
+
+uint64_t janght_engine_saved_chat_bytes(const janght_engine_t* engine) {
+    if (!engine) return 0;
+    pthread_mutex_lock((pthread_mutex_t*)&engine->lock);
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < MOCK_CACHE_CAP; ++i) {
+        if (engine->prefixes[i].occupied) bytes += (uint64_t)engine->prefixes[i].len * sizeof(int32_t);
+    }
+    pthread_mutex_unlock((pthread_mutex_t*)&engine->lock);
+    return bytes;
+}

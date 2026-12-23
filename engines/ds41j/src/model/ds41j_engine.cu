@@ -57,7 +57,26 @@ static int& short_prompt_most() {
     return most;
 }
 static bool short_prompt(size_t len) { return len <= static_cast<size_t>(short_prompt_most()); }
-static bool may_reuse(int read_by, size_t len) { return read_by == 2 || read_by == (short_prompt(len) ? 1 : 0); }
+// PR #37 (credit @Blackwellboy): DS41J_EXACT_TURNS (default 1) starts a new turn from the last prompt checkpoint
+// and re-reads the stored reply instead of reusing decode-rounded rows. 0: old behaviour.
+static bool exact_turns() {
+    static const bool v = [] { const char* e = std::getenv("DS41J_EXACT_TURNS"); return !e || std::atoi(e) != 0; }();
+    return v;
+}
+static bool may_reuse(int read_by, size_t len) {
+    return (read_by == 2 && !exact_turns()) || read_by == (short_prompt(len) ? 1 : 0);
+}
+// PR #38 (credit @Blackwellboy): DS41J_CKPT_MAX bounds host checkpoints across all chats (~5 MiB each).
+// Default 160 (~0.8 GiB) on Sparks, unlimited elsewhere; 0 = unlimited. Must match across ranks.
+static size_t ckpt_max(bool uma) {
+    static const long v = [] { const char* e = std::getenv("DS41J_CKPT_MAX"); return (e && *e) ? std::atol(e) : -1L; }();
+    return v > 0 ? static_cast<size_t>(v) : (v < 0 && uma ? 160 : SIZE_MAX);
+}
+static int64_t prefix_budget_bytes() {
+    const char* e = std::getenv("DS41J_RAM_PREFIX_GIB");
+    const double bytes = e ? std::atof(e) * (1ULL << 30) : 0.0;
+    return (bytes > 0.0 && bytes < static_cast<double>(INT64_MAX)) ? static_cast<int64_t>(bytes) : 0;
+}
 static double plan_rate() { return g_plan_tok / g_plan_ms; }
 // Several users: measured time of one shared pass. Every extra row costs about the same (4 rows 41 ms, 8 rows 62, 22 rows 118),
 // while step_tm_ charges later rows a third of that, so weak guesses looked worth sending. DS41J_MULTI_ROW_MS=0: old prices.
@@ -110,14 +129,17 @@ static std::string find_engram_dir(const std::string& pack_path) {
     return "";
 }
 
-static uint64_t hash_f32_patches(const float* p, size_t n) {
+// PR #41 (credit @Blackwellboy): include 2D grid dimensions (height, width) & never return 0 (reserved for no-image).
+static uint64_t hash_f32_patches(const float* p, size_t n, uint32_t height, uint32_t width) {
     uint64_t h = 14695981039346656037ULL;
+    h = (h ^ height) * 1099511628211ULL;
+    h = (h ^ width)  * 1099511628211ULL;
     const uint32_t* u = reinterpret_cast<const uint32_t*>(p);
     for (size_t i = 0; i < n; ++i) {
         h ^= static_cast<uint64_t>(u[i]);
         h *= 1099511628211ULL;
     }
-    return h;
+    return h ? h : 1ULL;
 }
 
 static std::vector<std::string> split_csv(const char* s) {
@@ -651,6 +673,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         }
     }
 
+    if (cfg_.world_size == 4) comm_.loading_tp4(true);
     // 2. Load 4 KiB O_DIRECT rank weights into GDDR7 slab (+ cold-first zero-copy host offload if needed!)
     {
         const bool dcp_kv = comm_.is_pcie_p2p();
@@ -1058,13 +1081,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     parked_pool_.clear();
     pool_id_counter_ = 0;
     ram_prefix_used_bytes_ = 0;
-    ram_prefix_budget_bytes_ = 0;
-    if (const char* r_env = std::getenv("DS41J_RAM_PREFIX_GIB")) {
-        double gib = std::atof(r_env);
-        if (gib > 0.0) {
-            ram_prefix_budget_bytes_ = static_cast<size_t>(gib * 1024.0 * 1024.0 * 1024.0);
-        }
-    }
+    ram_prefix_budget_bytes_ = static_cast<size_t>(prefix_budget_bytes());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (comm_.is_distributed()) {
         // Every rank uses the smallest short-prompt cutoff, so cache reuse (and with it each prefill's rows) matches.
@@ -1079,7 +1096,12 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         for (int r = 0; r < weights_.world_size; ++r) agreed = std::min(agreed, all[r]);
         if (agreed != mine) std::fprintf(stderr, "[ds41j] rank %d: short-prompt cutoff %d -> %d (agreed with peers)\n", weights_.rank, mine, agreed);
         short_prompt_most() = agreed;
+        if (!reading_settings_agree()) {
+            destroy();
+            return JANGHT_ERR_BAD_ARG;
+        }
         comm_.tcp_barrier();
+        if (weights_.world_size == 4) comm_.loading_tp4(false);
     }
 
     initialized_ = true;
@@ -1098,12 +1120,79 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     return JANGHT_OK;
 }
 
+// PR #52 (credit @Blackwellboy): Refuse to start 4x Spark when step/cache/drafting/planner settings diverge across ranks.
+bool Engine::reading_settings_agree() {
+    if (weights_.world_size != 4 || !comm_.is_distributed()) return true;
+    auto number = [](const char* name, int64_t unset) -> int64_t {
+        const char* e = std::getenv(name);
+        return (e != nullptr && *e) ? static_cast<int64_t>(std::atoi(e)) : unset;
+    };
+    auto on = [&](const char* name) -> int64_t { return number(name, 0) != 0 ? 1 : 0; };
+    auto threshold = [](const char* name, float fallback) -> int64_t {
+        const char* e = std::getenv(name);
+        const float f = (e && *e) ? static_cast<float>(std::atof(e)) : fallback;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return static_cast<int64_t>(bits);
+    };
+    const char* cap = std::getenv("DS41J_UMA_BATCH_CAP");
+    const int cap_v = (cap && *cap) ? std::atoi(cap) : 0;
+    const struct { const char* name; int64_t value; } mine[] = {
+        {"DS41J_SPARK_SHARD (with active RoCE ring)", comm_.ring_bulk_ok() ? 1 : 0},
+        {"DS41J_DISABLE_ROW_SHARD", on("DS41J_DISABLE_ROW_SHARD")},
+        {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
+        {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
+        {"DS41J_EXACT_TURNS", exact_turns() ? 1 : 0},
+        {"DS41J_CKPT_MAX", static_cast<int64_t>(ckpt_max(weights_.is_uma))},
+        {"DS41J_RAM_PREFIX_GIB (bytes)", prefix_budget_bytes()},
+        {"cache reuse (enable_prefix_reuse)", cfg_.enable_prefix_reuse != 0 ? 1 : 0},
+        {"DS41J_DISABLE_SPEC", disable_spec_ ? 1 : 0},
+        {"DS41J_DISABLE_GRAPHS", disable_graphs_ ? 1 : 0},
+        {"DS41J_CONF_PLAN", number("DS41J_CONF_PLAN", 1) != 0 ? 1 : 0},
+        {"DS41J_FORCE_K", number("DS41J_FORCE_K", -1)},
+        {"DS41J_MULTI_COPY", on("DS41J_MULTI_COPY")},
+        {"DS41J_DSPARK_ITER_BLOCKS", on("DS41J_DSPARK_ITER_BLOCKS")},
+        {"DS41J_UMA_BATCH_CAP", (cap_v >= 16 && cap_v <= kMaxVerifyRows) ? cap_v : 0},
+        {"DS41J_MULTI_ROW_MS > 0", multi_row_ms() > 0.0 ? 1 : 0},
+        {"enable_sam_draft", cfg_.enable_sam_draft != 0 ? 1 : 0},
+        {"DS41J_CHAIN_OFF", chain_off() ? 1 : 0},
+        {"DS41J_CHAIN_MIN_MATCH", chain_min_match()},
+        {"DS41J_YTREE_FORK", number("DS41J_YTREE_FORK", 1) != 0 ? 1 : 0},
+        {"DS41J_CHAIN_MIN_REACH (float bits)", threshold("DS41J_CHAIN_MIN_REACH", 0.2f)},
+        {"DS41J_ITER_REACH5 (float bits)", threshold("DS41J_ITER_REACH5", 0.28f)},
+        {"DS41J_ITER_REACH10 (float bits)", threshold("DS41J_ITER_REACH10", 0.22f)},
+        {"DS41J_ITER_REACH15 (float bits)", threshold("DS41J_ITER_REACH15", 0.18f)},
+        {"DS41J_FORK_GAP (float bits)", threshold("DS41J_FORK_GAP", 2.8f)},
+    };
+    constexpr int kN = static_cast<int>(std::size(mine));
+    int64_t send[kN]{}, all[comm::kMaxWorld * kN]{};
+    for (int i = 0; i < kN; ++i) send[i] = mine[i].value;
+    if (!comm_.allgather_small(send, all, sizeof(send))) {
+        std::fprintf(stderr, "[ds41j] Startup settings: allgather failed on rank %d\n", weights_.rank);
+        return false;
+    }
+    bool same = true;
+    for (int i = 0; i < kN; ++i) {
+        std::string seen;
+        bool differs = false;
+        for (int p = 0; p < weights_.world_size; ++p) {
+            differs = differs || (all[p * kN + i] != all[i]);
+            seen += " rank " + std::to_string(p) + "=" + std::to_string(all[p * kN + i]);
+        }
+        if (differs) {
+            same = false;
+            std::fprintf(stderr, "[ds41j] Refusing to start: %s must match across all 4 ranks, got%s\n",
+                         mine[i].name, seen.c_str());
+        }
+    }
+    return same;
+}
+
 void Engine::destroy() {
     if (initialized_) cudaSetDevice(device_id_);
     if (initialized_ && comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Shutdown);
-        comm_.expect_close();
-        comm_.bcast_ctrl(&op, sizeof(op));
+        comm_.orderly_shutdown(op);
     }
     if (stream_) cudaStreamSynchronize(stream_);
     if (stream_aux_) cudaStreamSynchronize(stream_aux_);
@@ -1240,6 +1329,10 @@ janght_rc_t Engine::metrics(janght_telemetry_t* out) const {
     out->active_slots = act;
     out->kv_used_tokens = static_cast<uint32_t>(kv_pool_.used_tokens_approx());
     return JANGHT_OK;
+}
+
+uint64_t Engine::saved_chat_bytes() const {
+    return saved_points_.load() * (static_cast<uint64_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(uint16_t));
 }
 
 // ============================================================================
@@ -3863,10 +3956,9 @@ void Engine::sample_rows_batch(
         return;
     }
 
-    // Two Sparks: top_k up to 64, or top_p / min_p that keep no more than that, from one exchange of each rank's likeliest words.
-    // Same rules, same draw and same word as the passes below, which take over when a row does not fit. DS41J_FILTER_FAST=0: always those.
+    // PR #45 (credit @Blackwellboy): 2x & 4x Spark single-exchange top_k/top_p/min_p sampling when <= 64 candidates suffice.
     static const bool filter_fast = [] { const char* e = std::getenv("DS41J_FILTER_FAST"); return !e || std::atoi(e) != 0; }();
-    if (filter_fast && comm_.world_size() == 2 && !comm_.is_pcie_p2p() &&
+    if (filter_fast && comm_.world_size() >= 2 && !comm_.is_pcie_p2p() &&
         static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow) <= comm_.slot_capacity()) {
         const size_t bytes = static_cast<size_t>(n_rows) * sizeof(kernels::FilterRow);
         kernels::sample_filter_rows(d_logits_, n_rows, v_local_, vocab_offset_, d_seeds_, d_steps_, d_temps_, d_topks_,
@@ -3874,33 +3966,44 @@ void Engine::sample_rows_batch(
         CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
         CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
         if (!comm_.rdma_exchange_pinned(0, bytes)) die("sample_rows_batch filter exchange failed");
-        const auto* mine = reinterpret_cast<const kernels::FilterRow*>(comm_.send_buf(0));
-        const auto* peer = reinterpret_cast<const kernels::FilterRow*>(comm_.recv_buf(0));
-        const auto* r0 = weights_.rank == 0 ? mine : peer;   // rank order, so both ranks add up in the same order
-        const auto* r1 = weights_.rank == 0 ? peer : mine;
+        const int nr = comm_.world_size();
+        const kernels::FilterRow* by_rank[comm::kMaxWorld]{}; // rank order so all ranks sum identically
+        for (int q = 0; q < nr; ++q) {
+            by_rank[q] = static_cast<const kernels::FilterRow*>(comm_.peer_recv_buf(0, q));
+        }
         bool all_ok = true;
         for (int i = 0; i < n_rows && all_ok; ++i) {
-            const auto &a = r0[i], &b = r1[i];
-            if (a.n < 1 || b.n < 1) { all_ok = false; break; }
+            for (int q = 0; q < nr; ++q) if (by_rank[q][i].n < 1) all_ok = false;
+            if (!all_ok) break;
             const kernels::ShardSampleCand* top[kernels::kFilterList];
             int n = 0;
-            for (int x = 0, y = 0; n < kernels::kFilterList && (x < a.n || y < b.n);) {
-                const bool from_a = y >= b.n || (x < a.n && (a.c[x].max_logit > b.c[y].max_logit ||
-                    (a.c[x].max_logit == b.c[y].max_logit && a.c[x].token_id < b.c[y].token_id)));
-                top[n++] = from_a ? &a.c[x++] : &b.c[y++];
+            for (int at[comm::kMaxWorld]{}; n < kernels::kFilterList;) {
+                int from = -1;
+                const kernels::ShardSampleCand* w = nullptr;
+                for (int q = 0; q < nr; ++q) {
+                    if (at[q] >= by_rank[q][i].n) continue;
+                    const auto* c = &by_rank[q][i].c[at[q]];
+                    if (!w || c->max_logit > w->max_logit || (c->max_logit == w->max_logit && c->token_id < w->token_id)) {
+                        w = c;
+                        from = q;
+                    }
+                }
+                if (!w) break;
+                ++at[from];
+                top[n++] = w;
             }
             if (temps[i] <= 1e-6f) { h_out_tokens[i] = top[0]->token_id; continue; }
             const double t = temps[i], gm = top[0]->max_logit;
             const bool has_k = top_ks[i] > 0 && top_ks[i] < kVocabSize;
-            const bool whole = n < kernels::kFilterList;     // nothing that could matter is missing from the list
+            const bool whole = n < kernels::kFilterList;
             if (has_k && top_ks[i] > n && !whole) { all_ok = false; break; }
             int keep = has_k ? std::min<int>(top_ks[i], n) : n;
-            bool closed = has_k || whole;                    // is the kept set known to end inside the list?
+            bool closed = has_k || whole;
             if (top_ps[i] > 0.0f && top_ps[i] < 1.0f) {
                 auto p_of = [&](int j) { return std::exp((static_cast<double>(top[j]->max_logit) - gm) / t); };
                 double z = 0.0, cum = 0.0;
                 if (has_k) for (int j = 0; j < keep; ++j) z += p_of(j);
-                else z = a.sum * std::exp((static_cast<double>(a.max_logit) - gm) / t) + b.sum * std::exp((static_cast<double>(b.max_logit) - gm) / t);
+                else for (int q = 0; q < nr; ++q) z += by_rank[q][i].sum * std::exp((static_cast<double>(by_rank[q][i].max_logit) - gm) / t);
                 for (int j = 0; j < keep; ++j) {
                     cum += p_of(j);
                     if (cum >= static_cast<double>(top_ps[i]) * z) { keep = j + 1; closed = true; break; }
@@ -4484,6 +4587,8 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     auto& sl = slots_[s];
     const int cur_len = kv_pool_.slot(s).seq_len;
     if (cur_len <= 0) return;
+    // PR #37/#38 (credit @Blackwellboy): with exact turns, written-word points are never read back.
+    if (exact_turns() && sl.read_by(cur_len) == 2) return;
     if (!force && !sl.checkpoints.empty() && sl.checkpoints.back().seq_len == cur_len) return;
     // Bound checkpoints per slot to <= 24 (~120 MiB host RAM max) by thinning intermediate ones
     if (sl.checkpoints.size() >= 24) {
@@ -4495,9 +4600,61 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     sl.checkpoints.push_back(std::move(ck));
 }
 
+void Engine::count_checkpoints() {
+    size_t n = 0;
+    for (const auto& x : slots_) n += x.checkpoints.size();
+    for (const auto& e : parked_pool_) n += e.checkpoints.size();
+    saved_points_.store(n);
+}
+
+// PR #38 + PR #53 (credit @Blackwellboy): Keep total host checkpoints under ckpt_max across all chats.
+void Engine::trim_checkpoints() {
+    const size_t most = ckpt_max(weights_.is_uma);
+    count_checkpoints();
+    while (saved_points_.load() > most) {
+        std::vector<attn::KvCheckpoint>* best = nullptr;
+        uint64_t oldest = UINT64_MAX;
+        auto look = [&](std::vector<attn::KvCheckpoint>& c, uint64_t tick) {
+            if (c.size() > 2 && tick < oldest) { oldest = tick; best = &c; }
+        };
+        for (auto& e : parked_pool_) look(e.checkpoints, e.last_used_tick);
+        for (auto& x : slots_) look(x.checkpoints, x.last_used_tick);
+        if (best) {
+            std::sort(best->begin(), best->end(), [](const auto& a, const auto& b) { return a.seq_len < b.seq_len; });
+            best->erase(best->begin() + 1);
+        } else if (!parked_pool_.empty()) {
+            size_t bi = 0;
+            for (size_t i = 1; i < parked_pool_.size(); ++i)
+                if (parked_pool_[i].last_used_tick < parked_pool_[bi].last_used_tick) bi = i;
+            free_pool_entry(bi);
+        } else {
+            if (weights_.world_size != 4) break;
+            int requested = 0;
+            for (auto& x : slots_) {
+                if (x.checkpoints.empty()) continue;
+                if (!best || x.checkpoints.size() > best->size() ||
+                    (x.checkpoints.size() == best->size() && x.last_used_tick < oldest)) {
+                    best = &x.checkpoints;
+                    requested = x.cache_breakpoint;
+                    oldest = x.last_used_tick;
+                }
+            }
+            if (!best) break;
+            auto victim = std::min_element(best->begin(), best->end(),
+                [](const auto& a, const auto& b) { return a.seq_len < b.seq_len; });
+            if (most == 1 && best->size() == 2 && requested > 0 && victim->seq_len == requested) {
+                victim = (victim == best->begin()) ? (victim + 1) : best->begin();
+            }
+            best->erase(victim);
+        }
+        count_checkpoints();
+    }
+}
+
 void Engine::park_or_free_slot(int s, bool allow_park) {
     auto& sl = slots_[s];
     sl.free_vl_gpu();
+    sl.sam.release(); // PR #38 (credit @Blackwellboy): free hash-table storage on finish
     if (allow_park && !sl.bypass_cache && cfg_.enable_prefix_reuse && kv_pool_.slot(s).seq_len > 0) {
         maybe_capture_checkpoint(s, /*force=*/true);
         sl.state = SlotState::Parked;
@@ -4590,6 +4747,7 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
         sl.state = SlotState::Free;
         sl.request_id = 0;
     }
+    trim_checkpoints();
 }
 
 // ============================================================================
@@ -4712,6 +4870,27 @@ janght_rc_t Engine::submit_impl(
     pool_protect_id_ = (best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) ? best_entry_id : 0;
     int dst = can_adopt ? best_src : allocate_slot(protect_slot);
     pool_protect_id_ = 0;
+    if (dst < 0 && protect_slot >= 0 && slots_[protect_slot].state == SlotState::Parked) {
+        // PR #38 (credit @Blackwellboy): demote donor slot into pool when only donor's slot is left (e.g. max_slots=1 + exact turns).
+        const bool moved = demote_parked_slot_to_pool(protect_slot);
+        best_kind = MatchKind::None;
+        best_src = -1;
+        best_ckpt_idx = -1;
+        if (moved) {
+            const auto& pe = parked_pool_.back();
+            for (int ci = 0; ci < static_cast<int>(pe.checkpoints.size()); ++ci) {
+                if (pe.checkpoints[ci].seq_len == best_reuse_len && may_reuse(pe.checkpoints[ci].read_by, prompt_len)) {
+                    best_kind = MatchKind::PoolGpu;
+                    best_entry_id = pe.entry_id;
+                    best_ckpt_idx = ci;
+                }
+            }
+        }
+        if (best_kind == MatchKind::None) best_reuse_len = 0;
+        pool_protect_id_ = (best_kind == MatchKind::PoolGpu) ? best_entry_id : 0;
+        dst = allocate_slot(-1);
+        pool_protect_id_ = 0;
+    }
     if (dst < 0) return JANGHT_ERR_BUSY;
 
     auto& sl = slots_[dst];
@@ -4892,7 +5071,8 @@ janght_rc_t Engine::submit_ex(
             const auto& im = images[i];
             vl_metas[i].span_start = im.span_start;
             vl_metas[i].span_len   = im.span_len;
-            vl_metas[i].content_hash = hash_f32_patches(im.patches_f32, static_cast<size_t>(im.vit_h) * im.vit_w * kVisionPatchDim);
+            vl_metas[i].content_hash = hash_f32_patches(im.patches_f32, static_cast<size_t>(im.vit_h) * im.vit_w * kVisionPatchDim,
+                                                        im.vit_h, im.vit_w);
             vl_metas[i].d_embeds = nullptr;
         }
 
@@ -5032,7 +5212,26 @@ janght_rc_t Engine::abort_all() {
     return abort_all_impl();
 }
 
-janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count) {
+// PR #54 (credit @Blackwellboy): DS41J_ANSWER_TURNS=N (0: off) interleaves N decode steps between prompt chunks.
+bool Engine::answer_next() {
+    static const int turns = []() {
+        const char* e = std::getenv("DS41J_ANSWER_TURNS");
+        return e ? std::clamp(std::atoi(e), 0, 64) : 0;
+    }();
+    if (turns == 0) return false;
+    bool reading = false, answering = false;
+    for (const auto& sl : slots_) {
+        reading   = reading   || sl.state == SlotState::Prefill;
+        answering = answering || sl.state == SlotState::Decode;
+    }
+    if (!reading) { answers_since_read_ = turns; return false; }
+    if (answering && answers_since_read_ < turns) { ++answers_since_read_; return true; }
+    answers_since_read_ = 0;
+    return false;
+}
+
+janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count, bool answer) {
+    trim_checkpoints();
     if (out_count) *out_count = 0;
     size_t n_out = 0;
     auto push_out = [&](uint64_t req_id, int32_t tok, bool fin, uint8_t reason, bool from_sam) {
@@ -5044,9 +5243,9 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         emitted_tokens_total_.fetch_add(1);
     };
 
-    // 1. Prioritize any slot currently in Prefill (chunked up to max_prefill_chunk_ tokens!)
+    // 1. Prioritize any slot currently in Prefill (chunked up to max_prefill_chunk_ tokens!) unless `answer` interleaves decode
     int pf_slot = -1;
-    for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+    for (int i = 0; i < static_cast<int>(slots_.size()) && !answer; ++i) {
         if (slots_[i].state == SlotState::Prefill) { pf_slot = i; break; }
     }
     if (pf_slot >= 0) {
@@ -6751,15 +6950,18 @@ janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_
         if (out_count) *out_count = 0;
         return run_worker_once();
     }
+    const bool answer = answer_next();
     if (comm_.is_distributed() && weights_.rank == 0) {
-        const uint32_t op = static_cast<uint32_t>(CtrlOp::Step);
+        const uint32_t op = static_cast<uint32_t>(answer ? CtrlOp::StepAnswer : CtrlOp::Step);
         // A step with no work never waits for rank 1, so it stays on TCP, which cannot overrun.
         bool work = false;
         for (const auto& sl : slots_) work = work || sl.state == SlotState::Prefill || sl.state == SlotState::Decode;
         uint32_t tcp_op = op;
         if (work) comm_.send_step(op); else comm_.bcast_ctrl(&tcp_op, sizeof(tcp_op));
     }
-    return step_impl(out_tokens, max_out, out_count);
+    auto status = step_impl(out_tokens, max_out, out_count, answer);
+    if (weights_.world_size == 4) comm_.check_tp4_fault();
+    return status;
 }
 
 janght_rc_t Engine::prompt_logprobs_impl(
@@ -6906,7 +7108,7 @@ janght_rc_t Engine::run_worker_once() {
     }
     CtrlOp op = static_cast<CtrlOp>(op_u);
     if (op == CtrlOp::Shutdown) {
-        comm_.expect_close();
+        comm_.orderly_shutdown(op_u);
         std::printf("[ds41j_worker] Shutdown received; exiting cleanly.\n");
         std::fflush(stdout);
         return JANGHT_ERR_MISSING;
@@ -6943,9 +7145,9 @@ janght_rc_t Engine::run_worker_once() {
         cancel_impl(rid);
     } else if (op == CtrlOp::AbortAll) {
         abort_all_impl();
-    } else if (op == CtrlOp::Step) {
+    } else if (op == CtrlOp::Step || op == CtrlOp::StepAnswer) {
         size_t cnt = 0;
-        step_impl(nullptr, 0, &cnt);
+        step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer);
     } else if (op == CtrlOp::PromptLogprobs) {
         uint64_t plen = 0;
         comm_.bcast_ctrl(&plen, sizeof(plen));
@@ -7150,6 +7352,10 @@ janght_rc_t janght_engine_health_probe(janght_engine_t* engine, uint32_t timeout
 janght_rc_t janght_engine_read_telemetry(const janght_engine_t* engine, janght_telemetry_t* out_telemetry) {
     if (!engine) return JANGHT_ERR_BAD_ARG;
     return engine->impl.metrics(out_telemetry);
+}
+
+uint64_t janght_engine_saved_chat_bytes(const janght_engine_t* engine) {
+    return engine ? engine->impl.saved_chat_bytes() : 0;
 }
 
 int ds41j_run_worker(const janght_config_t* cfg) {

@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include "ds41j_kernels.h"
+#include "ds41j_mxfp8_layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -123,16 +125,6 @@ __device__ __forceinline__ uint8_t ceil_pow2_ue8m0(float val) {
     return static_cast<uint8_t>(biased);
 }
 
-__device__ __host__ __forceinline__ size_t swz128x4_offset(int r, int kb, int k_blk_pad) {
-    const size_t bm = static_cast<size_t>(r >> 7);
-    const size_t bk = static_cast<size_t>(kb >> 2);
-    const size_t kb4 = static_cast<size_t>(k_blk_pad >> 2);
-    return (bm * kb4 + bk) * 512ULL +
-           static_cast<size_t>(r & 31) * 16ULL +
-           static_cast<size_t>((r >> 5) & 3) * 4ULL +
-           static_cast<size_t>(kb & 3);
-}
-
 __global__ void k_swizzle_scales_128x4(
     const uint8_t* __restrict__ raw,
     uint8_t* __restrict__ swz,
@@ -191,6 +183,20 @@ __global__ void __launch_bounds__(256, 4) k_quant_bf16_to_mxfp8_linear_vec(
              (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
     *reinterpret_cast<uint2*>(out_fp8 + base) = out2;
     if (sub == 0) out_sc_lin[static_cast<size_t>(r) * K_blk + kb] = sc_u8;
+}
+
+// PR #42 (credit @Blackwellboy): Repack rows [off, off+cur) of fused attention MXFP8 output
+// (group-major FP8 + 128x4 swizzled scales) into linear layout for the 16-row wo_a fallback.
+__global__ void __launch_bounds__(256, 4) k_woa_prequant_rows_to_linear(
+    const uint8_t* __restrict__ pre_fp8, const uint8_t* __restrict__ pre_sc, WoaPrequant lay,
+    uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_sc_lin, int off, int cur, int K
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int K16 = K >> 4;
+    if (idx >= static_cast<size_t>(cur) * K16) return;
+    const int r = static_cast<int>(idx / K16);
+    const int c = static_cast<int>(idx - static_cast<size_t>(r) * K16) << 4;
+    woa_prequant_copy16(pre_fp8, pre_sc, lay, out_fp8, out_sc_lin, off, r, c, K);
 }
 
 // Fast linear FP8 + UE8M0 quantization for M <= 16 Blackwell MMA TC!
@@ -1787,7 +1793,7 @@ struct Bf16LtKeyHash {
 };
 static std::unordered_map<Bf16LtKey, LtAlgoEntry, Bf16LtKeyHash> g_bf16_lt_cache;
 
-static void run_cublaslt_bf16_cached(
+static bool run_cublaslt_bf16_cached(
     cublasLtHandle_t lt,
     const __nv_bfloat16* x,
     const __nv_bfloat16* w,
@@ -1851,12 +1857,13 @@ static void run_cublaslt_bf16_cached(
     cublasStatus_t st = cublasLtMatmul(lt, opDesc, &alpha, w, aDesc, x, bDesc, &beta, y, cDesc, y, cDesc,
                                        entry.valid ? &entry.algo : nullptr, ws, ws_bytes, s);
     if (st != CUBLAS_STATUS_SUCCESS) {
-        cublasLtMatmul(lt, opDesc, &alpha, w, aDesc, x, bDesc, &beta, y, cDesc, y, cDesc, nullptr, ws, ws_bytes, s);
+        st = cublasLtMatmul(lt, opDesc, &alpha, w, aDesc, x, bDesc, &beta, y, cDesc, y, cDesc, nullptr, ws, ws_bytes, s);
     }
     cublasLtMatrixLayoutDestroy(cDesc);
     cublasLtMatrixLayoutDestroy(bDesc);
     cublasLtMatrixLayoutDestroy(aDesc);
     cublasLtMatmulDescDestroy(opDesc);
+    return st == CUBLAS_STATUS_SUCCESS;
 }
 
 static bool run_cublaslt_mxfp8(
@@ -2669,7 +2676,9 @@ void mxfp8_quantize_act(const __nv_bfloat16* x, uint8_t* out_fp8, uint8_t* out_s
     k_quant_bf16_to_mxfp8_128x4<<<grid, 256, 0, s>>>(x, out_fp8, out_sc_swz, M, K, m_pad, k_blk, kb_pad);
 }
 
-void mxfp8_linear(
+// PR #42 (credit @Blackwellboy): Returns whether ws still holds all of x quantized for this path,
+// so a second weight on the same x may pass x_already_quantized=true (16-row fallbacks overwrite ws).
+static bool mxfp8_linear_keeps_x(
     MxFp8Workspace& ws,
     const __nv_bfloat16* x,
     const MxFp8Linear& w,
@@ -2678,9 +2687,9 @@ void mxfp8_linear(
     cudaStream_t s,
     bool x_already_quantized
 ) {
-    if (M <= 0 || !w.valid()) return;
+    if (M <= 0 || !w.valid()) return x_already_quantized;
     if (exact_batch_mode() && w.w_i4 != nullptr && M <= kMaxVerifyRows && spark_i4_linear(ws, x, w, y, M, s, x_already_quantized)) {
-        return;
+        return true;
     }
 
     // Blackwell mma.m16n8k32.e4m3 + LDG.128.NA + single-weight-read BM=16/32/48 for decode & exact batch!
@@ -2688,7 +2697,7 @@ void mxfp8_linear(
     if (exact_batch_mode() && M <= ws.max_lin_M) {
         if (!x_already_quantized) quantize_linear_act(x, ws, M, w.K, s);
         launch_mxfp8_mma_quantized(ws, w, y, M, s);
-        return;
+        return true;
     }
     if (exact_batch_mode()) {
         for (int off = 0; off < M; off += ws.max_lin_M) {
@@ -2696,7 +2705,7 @@ void mxfp8_linear(
             quantize_linear_act(x + static_cast<size_t>(off) * w.K, ws, cur, w.K, s);
             launch_mxfp8_mma_quantized(ws, w, y + static_cast<size_t>(off) * w.N, cur, s);
         }
-        return;
+        return false;
     }
 
     // Blackwell 345-TFLOPS cuBLASLt NVFP4 (VEC16_UE4M3) Prefill GEMM on DGX Spark UMA!
@@ -2708,7 +2717,7 @@ void mxfp8_linear(
         if (run_cublaslt_nvfp4(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
                                ws.d_x_nvfp4, ws.d_x_nvfp4_sc, w.w_nvfp4, w.s_nvfp4,
                                y, M, w.N, w.K, w.K, w.N, kNvfp4ActGScale * w.nvfp4_gscale, s)) {
-            return;
+            return true;
         }
     }
 
@@ -2720,7 +2729,7 @@ void mxfp8_linear(
         if (run_cublaslt_mxfp8(ws.lt_handle, ws.d_cublas_ws, ws.cublas_ws_bytes,
                                ws.d_x_fp8, ws.d_x_sc_swz, w.weight, w.scales_swz,
                                y, M, w.N, w.K, w.K, w.N, s)) {
-            return;
+            return true;
         }
     }
 
@@ -2729,6 +2738,19 @@ void mxfp8_linear(
         quantize_linear_act(x + static_cast<size_t>(off) * w.K, ws, cur, w.K, s);
         launch_mxfp8_mma_quantized(ws, w, y + static_cast<size_t>(off) * w.N, cur, s);
     }
+    return false;
+}
+
+void mxfp8_linear(
+    MxFp8Workspace& ws,
+    const __nv_bfloat16* x,
+    const MxFp8Linear& w,
+    __nv_bfloat16* y,
+    int M,
+    cudaStream_t s,
+    bool x_already_quantized
+) {
+    mxfp8_linear_keeps_x(ws, x, w, y, M, s, x_already_quantized);
 }
 
 __device__ __forceinline__ float engram_e4m3_f32(uint8_t b) {
@@ -2951,8 +2973,8 @@ void mxfp8_dual_linear(
         }
         return;
     }
-    mxfp8_linear(ws, x, w0, y0, M, s, /*x_already_quantized=*/x_already_quantized);
-    mxfp8_linear(ws, x, w1, y1, M, s, /*x_already_quantized=*/true);
+    const bool kept = mxfp8_linear_keeps_x(ws, x, w0, y0, M, s, /*x_already_quantized=*/x_already_quantized);
+    mxfp8_linear(ws, x, w1, y1, M, s, /*x_already_quantized=*/kept);
 }
 
 void mxfp8_qkv_fused_decode(
@@ -3152,8 +3174,8 @@ void mxfp8_dual_swiglu(
             // Note: caller populated ws.d_x_nvfp4_sc before calling if using ext_x_fp8!
             ws.d_x_nvfp4 = const_cast<uint8_t*>(ext_x_fp8);
         }
-        mxfp8_linear(ws, x, w_gate, y_out, M, s, /*x_already_quantized=*/q_ready);
-        mxfp8_linear(ws, x, w_up,   scratch_u, M, s, /*x_already_quantized=*/true);
+        const bool kept = mxfp8_linear_keeps_x(ws, x, w_gate, y_out, M, s, /*x_already_quantized=*/q_ready);
+        mxfp8_linear(ws, x, w_up,   scratch_u, M, s, /*x_already_quantized=*/kept);
         ws.d_x_nvfp4 = saved_nv4;
         if (quant_out_for_next && (w_gate.N & 31) == 0 &&
             static_cast<size_t>(M) <= ws.max_M && static_cast<size_t>(w_gate.N) <= ws.max_K) {
@@ -3182,8 +3204,8 @@ void mxfp8_dual_swiglu(
     if (x_already_quantized && ext_x_fp8 != nullptr) {
         ws.d_x_fp8 = const_cast<uint8_t*>(ext_x_fp8);
     }
-    mxfp8_linear(ws, x, w_gate, y_out, M, s, /*x_already_quantized=*/x_already_quantized);
-    mxfp8_linear(ws, x, w_up,   scratch_u, M, s, /*x_already_quantized=*/true);
+    const bool kept = mxfp8_linear_keeps_x(ws, x, w_gate, y_out, M, s, /*x_already_quantized=*/x_already_quantized);
+    mxfp8_linear(ws, x, w_up,   scratch_u, M, s, /*x_already_quantized=*/kept);
     ws.d_x_fp8 = saved_fp8;
     if (quant_out_for_next && (w_gate.N & 31) == 0 &&
         static_cast<size_t>(M) <= ws.max_M && static_cast<size_t>(w_gate.N) <= ws.max_K) {
@@ -3289,7 +3311,10 @@ void mxfp8_grouped_woa(
             }
         }
         if (all_ok) return;
-        if (x_already_quantized) return;
+        if (x_already_quantized) {
+            std::fprintf(stderr, "[ds41j] cuBLASLt NVFP4 refused prequantized grouped wo_a (M=%d G=%d)\n", M, G);
+            std::abort();
+        }
     }
 
     const size_t w_g_bytes = 1024ULL * 4096ULL;
@@ -3331,7 +3356,15 @@ void mxfp8_grouped_woa(
                 const int cur = std::min(16, M - off);
                 const __nv_bfloat16* x_off = attn_out + static_cast<size_t>(off) * (G * 4096);
                 __nv_bfloat16* y_off = o_mid + static_cast<size_t>(off) * (G * 1024);
-                quantize_linear_act(x_off, ws, cur, G * 4096, s);
+                if (x_already_quantized) {
+                    // PR #42 (credit @Blackwellboy): attn_out holds fused epilogue MXFP8 bytes, not BF16.
+                    const int K = G * 4096;
+                    const int n16 = cur * (K >> 4);
+                    k_woa_prequant_rows_to_linear<<<(n16 + 255) / 256, 256, 0, s>>>(
+                        pre_fp8_base, pre_sc_base, WoaPrequant{M, m_pad}, ws.d_x_fp8, ws.d_x_sc_lin, off, cur, K);
+                } else {
+                    quantize_linear_act(x_off, ws, cur, G * 4096, s);
+                }
                 const int N_tot = G * 1024;
                 const int ks = (ws.d_splitk != nullptr) ? choose_split_k(N_tot, 4096, 8192) : 1;
                 const dim3 gdim((N_tot + 31) / 32, ks, 1);
@@ -3489,7 +3522,23 @@ void bf16_linear(
     const __nv_bfloat16* bias
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if ((exact_batch_mode() || lt == nullptr) && (K & 7) == 0) {
+    const bool use_det = (exact_batch_mode() || lt == nullptr) && (K & 7) == 0;
+    if (!use_det) {
+        if (run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/false, M, N, K, s)) {
+            if (bias != nullptr) {
+                const size_t tot = static_cast<size_t>(M) * N;
+                k_add_bias_bf16<<<static_cast<int>((tot + 255) / 256), 256, 0, s>>>(y, bias, M, N);
+            }
+            return;
+        }
+        // PR #42 (credit @Blackwellboy): cuBLASLt refused even without cached algo; fall back cleanly.
+        if ((K & 7) != 0) {
+            std::fprintf(stderr, "[ds41j] cuBLASLt refused a BF16 multiply (M=%d N=%d K=%d) and K is not a multiple of 8\n", M, N, K);
+            std::abort();
+        }
+        std::fprintf(stderr, "[ds41j] cuBLASLt refused a BF16 multiply (M=%d N=%d K=%d); using the 16-row kernel\n", M, N, K);
+    }
+    {
         const bool use_coop = (N <= 512 && K >= 2048);
         const int grid = (N + 3) / 4;
         for (int off = 0; off < M; off += 16) {
@@ -3510,12 +3559,6 @@ void bf16_linear(
                 else               k_bf16_linear_det_mr<16><<<grid, 128, 0, s>>>(xm, w, ym, bias, cur, N, K);
             }
         }
-        return;
-    }
-    run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/false, M, N, K, s);
-    if (bias != nullptr) {
-        const size_t tot = static_cast<size_t>(M) * N;
-        k_add_bias_bf16<<<static_cast<int>((tot + 255) / 256), 256, 0, s>>>(y, bias, M, N);
     }
 }
 
@@ -3528,7 +3571,10 @@ void bf16_linear_f32(
     cudaStream_t s
 ) {
     if (M <= 0 || N <= 0 || K <= 0 || !lt) return;
-    run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/true, M, N, K, s);
+    if (!run_cublaslt_bf16_cached(lt, x, w, y, /*out_f32=*/true, M, N, K, s)) {
+        std::fprintf(stderr, "[ds41j] cuBLASLt refused a BF16->FP32 multiply (M=%d N=%d K=%d)\n", M, N, K);
+        std::abort();
+    }
 }
 
 } // namespace ds41j::kernels

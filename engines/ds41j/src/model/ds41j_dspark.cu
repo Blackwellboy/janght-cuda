@@ -79,6 +79,11 @@ void SkeletonSam::reset() {
     index_lit2_.clear();
 }
 
+void SkeletonSam::release() {
+    SkeletonSam empty;
+    std::swap(*this, empty);
+}
+
 void SkeletonSam::feed(const int32_t* tokens, int count) {
     if (!tokens || count <= 0) return;
     hist_.reserve(hist_.size() + static_cast<size_t>(count));

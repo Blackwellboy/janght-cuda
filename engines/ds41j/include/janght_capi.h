@@ -204,6 +204,8 @@ janght_rc_t janght_engine_step(
 /* Health and telemetry */
 janght_rc_t janght_engine_health_probe(janght_engine_t* engine, uint32_t timeout_ms);
 janght_rc_t janght_engine_read_telemetry(const janght_engine_t* engine, janght_telemetry_t* out_telemetry);
+/* Memory held by finished chats' saved checkpoints, in bytes (optional symbol; PR #38, credit @Blackwellboy). */
+uint64_t    janght_engine_saved_chat_bytes(const janght_engine_t* engine);
 
 #ifdef __cplusplus
 }

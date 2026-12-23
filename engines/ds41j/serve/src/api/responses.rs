@@ -15,10 +15,10 @@ use crate::http::{
 use crate::params::{
     auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, default_openai_max_tokens,
     parse_bool_field, parse_cache_controls, parse_explicit_max_tokens, parse_json_strict,
-    parse_openai_stops, parse_responses_input, parse_sampling, parse_tool_choice, parse_tools,
-    resolve_openai_thinking,
+    parse_openai_stops, parse_render_opts, parse_responses_input, parse_sampling,
+    parse_tool_choice, parse_tools, resolve_openai_thinking,
 };
-use crate::template::encode_messages_1214;
+use crate::template::encode_messages_1214_with_opts;
 use crate::tokenizer::StreamingUtf8Decoder;
 use crate::vision::{prepare_request_images, VisionError};
 use serde_json::{json, Value};
@@ -141,13 +141,14 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         }
     };
 
-    let encoded = match encode_messages_1214(
+    let encoded = match encode_messages_1214_with_opts(
         &messages,
         &tools,
         &tool_choice,
         thinking_enabled,
         reasoning_effort,
         false,
+        parse_render_opts(root),
     ) {
         Ok(e) => e,
         Err(e) => {

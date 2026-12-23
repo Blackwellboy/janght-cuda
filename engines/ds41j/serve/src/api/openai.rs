@@ -19,12 +19,12 @@ use crate::http::{
     PeerDisconnectCheck, PEER_CHECK_INTERVAL,
 };
 use crate::params::{
-    auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, default_openai_max_tokens,
-    parse_bool_field, parse_cache_controls, parse_chat_conversation, parse_explicit_max_tokens,
-    parse_json_strict, parse_openai_stops, parse_sampling, parse_tool_choice, parse_tools,
-    resolve_openai_thinking, ApiParamError,
+    auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, completion_breakpoint_for,
+    default_openai_max_tokens, parse_bool_field, parse_cache_controls, parse_chat_conversation,
+    parse_explicit_max_tokens, parse_json_strict, parse_openai_stops, parse_render_opts,
+    parse_sampling, parse_tool_choice, parse_tools, resolve_openai_thinking, ApiParamError,
 };
-use crate::template::encode_messages_1214;
+use crate::template::encode_messages_1214_with_opts;
 use crate::tokenizer::StreamingUtf8Decoder;
 use crate::vision::{prepare_request_images, VisionError};
 use serde_json::{json, Value};
@@ -159,13 +159,14 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         }
     };
 
-    let encoded = match encode_messages_1214(
+    let encoded = match encode_messages_1214_with_opts(
         &conv.messages,
         &tools,
         &tool_choice,
         thinking_enabled,
         reasoning_effort,
         conv.openai_trailing_prefill,
+        parse_render_opts(root),
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -205,12 +206,16 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         }
     };
 
-    let cache_breakpoint = auto_shared_prefix_breakpoint(
-        &prompt_ids,
-        &state.tokenizer,
-        !prepared_images.is_empty(),
-        cache_ctrl.bypass_cache,
-    );
+    let cache_breakpoint = if cache_ctrl.cache_breakpoint > 0 {
+        cache_ctrl.cache_breakpoint
+    } else {
+        auto_shared_prefix_breakpoint(
+            &prompt_ids,
+            &state.tokenizer,
+            !prepared_images.is_empty(),
+            cache_ctrl.bypass_cache,
+        )
+    };
 
     let spec = SubmitSpec {
         request_id: 0,
@@ -949,6 +954,14 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         }
     };
 
+    let (tail, min_len) = state.completion_tail;
+    let completion_bp = completion_breakpoint_for(
+        tail,
+        min_len,
+        cache_ctrl.bypass_cache,
+        cache_ctrl.cache_breakpoint,
+        prompt_len,
+    );
     let spec = SubmitSpec {
         request_id: 0,
         seed: sampling.seed,
@@ -965,7 +978,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         cache_salt_hash: cache_ctrl.cache_salt_hash,
         ignore_eos: cache_ctrl.ignore_eos,
         bypass_cache: cache_ctrl.bypass_cache,
-        cache_breakpoint: 0,
+        cache_breakpoint: completion_bp,
     };
 
     let ack = match state.driver.submit(spec, prompt_ids, Vec::new()) {

@@ -17,10 +17,11 @@ use crate::http::{
 };
 use crate::params::{
     clamp_max_tokens_to_context, parse_anthropic_stops, parse_bool_field, parse_cache_controls,
-    parse_chat_conversation, parse_explicit_max_tokens, parse_json_strict, parse_sampling,
-    parse_tool_choice, parse_tools, resolve_anthropic_cache_breakpoint, resolve_anthropic_thinking,
+    parse_chat_conversation, parse_explicit_max_tokens, parse_json_strict, parse_render_opts,
+    parse_sampling, parse_tool_choice, parse_tools, resolve_anthropic_cache_breakpoint,
+    resolve_anthropic_thinking,
 };
-use crate::template::encode_messages_1214;
+use crate::template::encode_messages_1214_with_opts;
 use crate::tokenizer::StreamingUtf8Decoder;
 use crate::vision::{prepare_request_images, VisionError};
 use serde_json::{json, Map, Value};
@@ -187,13 +188,15 @@ pub async fn handle_count_tokens<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    let encoded = match encode_messages_1214(
+    let render_opts = parse_render_opts(root);
+    let encoded = match encode_messages_1214_with_opts(
         &conv.messages,
         &tools,
         &tool_choice,
         thinking_enabled,
         reasoning_effort,
         true,
+        render_opts,
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -369,13 +372,15 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         }
     };
 
-    let encoded = match encode_messages_1214(
+    let render_opts = parse_render_opts(root);
+    let encoded = match encode_messages_1214_with_opts(
         &conv.messages,
         &tools,
         &tool_choice,
         thinking_enabled,
         reasoning_effort,
         true, // Anthropic automatically enables trailing assistant prefill
+        render_opts,
     ) {
         Ok(e) => e,
         Err(e) => {
@@ -442,6 +447,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         &tool_choice,
         thinking_enabled,
         reasoning_effort,
+        render_opts,
         &prompt_ids,
         &state.tokenizer,
         cache_ctrl.bypass_cache,

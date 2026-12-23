@@ -7,16 +7,114 @@
 use crate::cli::{parse_driver_burst_cap_us, parse_driver_coalesce_us};
 use crate::ffi::{
     DynamicEngine, JanghtCapsC, JanghtImageC, JanghtTelemetryC, JanghtTokenEventC,
-    JANGHT_ERR_INTERNAL, JANGHT_STOP_CANCELLED,
+    JANGHT_ERR_INTERNAL, JANGHT_ERR_MEMORY_FLOOR, JANGHT_STOP_CANCELLED,
 };
 use crate::vision::PreparedImage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
+
+/// PR #38 (credit @Blackwellboy): available system RAM in MiB from /proc/meminfo (Linux).
+pub fn parse_mem_available_mib(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    line.split_whitespace().next()?.parse::<u64>().ok().map(|kib| kib / 1024)
+}
+
+pub fn mem_available_mib() -> Option<u64> {
+    parse_mem_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+pub fn below_memory_floor(floor_mib: Option<u64>, available_mib: Option<u64>) -> bool {
+    matches!((floor_mib, available_mib), (Some(f), Some(a)) if a < f)
+}
+
+fn memory_floor_mib() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("JANGHT_MIN_FREE_MIB")
+            .ok()
+            .or_else(|| std::env::var("DS41_MIN_FREE_MIB").ok())?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&m| m > 0)
+    })
+}
+
+pub fn check_memory_floor() -> Result<(), i32> {
+    if let Some(floor) = memory_floor_mib() {
+        let available = mem_available_mib();
+        if below_memory_floor(Some(floor), available) {
+            eprintln!(
+                "janght-serve: request refused, {} MiB of memory left, DS41_MIN_FREE_MIB={floor}",
+                available.unwrap_or(0)
+            );
+            return Err(JANGHT_ERR_MEMORY_FLOOR);
+        }
+    }
+    Ok(())
+}
+
+/// PR #39 (credit @Blackwellboy): prompt reading counters exposed on /metrics.
+#[derive(Default)]
+pub struct PromptTotals {
+    pub computed: AtomicU64,
+    pub cached: AtomicU64,
+    pub micros: AtomicU64,
+}
+
+pub struct PromptMeter {
+    pub totals: Arc<PromptTotals>,
+    pub reading: HashMap<u64, (u64, u64)>,
+}
+
+impl PromptMeter {
+    pub fn submitted(&mut self, req_id: u64, prompt: usize, cached: u32) {
+        let prompt = prompt as u64;
+        self.reading.insert(req_id, (prompt, u64::from(cached).min(prompt)));
+    }
+
+    pub fn step_start(&self) -> Option<Instant> {
+        (!self.reading.is_empty()).then(Instant::now)
+    }
+
+    pub fn read_whole(&self, prompt: usize, start: Instant) {
+        self.totals
+            .micros
+            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        self.totals.computed.fetch_add(prompt as u64, Ordering::Relaxed);
+    }
+
+    pub fn step_done(&mut self, start: Option<Instant>, events: &[JanghtTokenEventC]) {
+        let Some(start) = start else { return };
+        self.totals
+            .micros
+            .fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+        for ev in events {
+            if let Some((prompt, cached)) = self.reading.remove(&ev.request_id) {
+                self.totals.computed.fetch_add(prompt - cached, Ordering::Relaxed);
+                self.totals.cached.fetch_add(cached, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+pub fn format_prompt_metrics(t: &PromptTotals) -> String {
+    format!(
+        "# TYPE ds41_prompt_tokens_total counter\n\
+         ds41_prompt_tokens_total{{kind=\"computed\"}} {}\n\
+         ds41_prompt_tokens_total{{kind=\"cached\"}} {}\n\
+         # TYPE ds41_prefill_seconds_total counter\n\
+         ds41_prefill_seconds_total {:.6}\n",
+        t.computed.load(Ordering::Relaxed),
+        t.cached.load(Ordering::Relaxed),
+        t.micros.load(Ordering::Relaxed) as f64 / 1e6,
+    )
+}
 
 pub const MAX_PENDING_BATCHES: usize = 256;
 const STEP_EVENT_BUF_CAP: usize = 2048;
@@ -80,6 +178,9 @@ pub trait EngineBackend: Send + Sync + 'static {
     fn abort_all(&self) -> Result<(), i32>;
     fn step(&self, buf: &mut [JanghtTokenEventC]) -> Result<usize, i32>;
     fn read_telemetry(&self) -> Result<JanghtTelemetryC, i32>;
+    fn saved_chat_bytes(&self) -> u64 {
+        0
+    }
 }
 
 impl EngineBackend for DynamicEngine {
@@ -108,6 +209,9 @@ impl EngineBackend for DynamicEngine {
     }
     fn read_telemetry(&self) -> Result<JanghtTelemetryC, i32> {
         DynamicEngine::read_telemetry(self)
+    }
+    fn saved_chat_bytes(&self) -> u64 {
+        DynamicEngine::saved_chat_bytes(self)
     }
 }
 
@@ -141,6 +245,8 @@ pub struct SubmitAck {
 pub struct TelemetrySnapshot {
     pub engine: JanghtTelemetryC,
     pub queue_depth: u64,
+    pub saved_chat_bytes: u64,
+    pub prompt_metrics: String,
 }
 
 pub struct EngineDriver {
@@ -151,6 +257,8 @@ pub struct EngineDriver {
     shutting_down: Arc<AtomicBool>,
     queue_depth: Arc<AtomicUsize>,
     cached_telemetry: Arc<Mutex<JanghtTelemetryC>>,
+    saved_chat_bytes: Arc<AtomicU64>,
+    prompt_totals: Arc<PromptTotals>,
     cmd_pair: Arc<(Mutex<QueueState>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -195,6 +303,8 @@ impl EngineDriver {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let queue_depth = Arc::new(AtomicUsize::new(0));
         let cached_telemetry = Arc::new(Mutex::new(init_tel));
+        let saved_chat_bytes = Arc::new(AtomicU64::new(backend.saved_chat_bytes()));
+        let prompt_totals = Arc::new(PromptTotals::default());
         let cmd_pair = Arc::new((
             Mutex::new(QueueState {
                 submits: Vec::new(),
@@ -210,6 +320,8 @@ impl EngineDriver {
         let t_fault_rc = Arc::clone(&fault_rc);
         let t_qdepth = Arc::clone(&queue_depth);
         let t_tel = Arc::clone(&cached_telemetry);
+        let t_saved = Arc::clone(&saved_chat_bytes);
+        let t_prompts = Arc::clone(&prompt_totals);
         let t_pair = Arc::clone(&cmd_pair);
 
         let handle = thread::Builder::new()
@@ -222,6 +334,8 @@ impl EngineDriver {
                     t_fault_rc,
                     t_qdepth,
                     t_tel,
+                    t_saved,
+                    t_prompts,
                     coalesce_us,
                     burst_cap_us,
                 );
@@ -236,6 +350,8 @@ impl EngineDriver {
             shutting_down,
             queue_depth,
             cached_telemetry,
+            saved_chat_bytes,
+            prompt_totals,
             cmd_pair,
             worker: Mutex::new(Some(handle)),
         })
@@ -266,6 +382,7 @@ impl EngineDriver {
         prompt_tokens: Vec<i32>,
         images: Vec<PreparedImage>,
     ) -> Result<SubmitAck, i32> {
+        check_memory_floor()?;
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(JANGHT_ERR_INTERNAL);
         }
@@ -299,6 +416,7 @@ impl EngineDriver {
         &self,
         prompt_tokens: Vec<i32>,
     ) -> Result<(Vec<f32>, i32, f32), i32> {
+        check_memory_floor()?;
         if self.shutting_down.load(Ordering::Acquire) || self.faulted.load(Ordering::Acquire) {
             return Err(JANGHT_ERR_INTERNAL);
         }
@@ -346,6 +464,8 @@ impl EngineDriver {
         TelemetrySnapshot {
             engine,
             queue_depth: self.queue_depth.load(Ordering::Relaxed) as u64,
+            saved_chat_bytes: self.saved_chat_bytes.load(Ordering::Relaxed),
+            prompt_metrics: format_prompt_metrics(&self.prompt_totals),
         }
     }
 
@@ -392,10 +512,16 @@ fn driver_loop<B: EngineBackend>(
     fault_rc: Arc<Mutex<i32>>,
     queue_depth: Arc<AtomicUsize>,
     cached_telemetry: Arc<Mutex<JanghtTelemetryC>>,
+    saved_chat_bytes: Arc<AtomicU64>,
+    prompt_totals: Arc<PromptTotals>,
     coalesce_us: u64,
     burst_cap_us: u64,
 ) {
     let mut active: HashMap<u64, ActiveStream> = HashMap::new();
+    let mut prompt_meter = PromptMeter {
+        totals: prompt_totals,
+        reading: HashMap::new(),
+    };
     let mut step_buf = vec![JanghtTokenEventC::default(); STEP_EVENT_BUF_CAP];
     let mut last_metrics_refresh = Instant::now();
     let profile_step = std::env::var("DS41_PROFILE_STEP")
@@ -404,12 +530,13 @@ fn driver_loop<B: EngineBackend>(
         .unwrap_or(0)
         != 0;
 
-    let refresh_metrics = |backend: &Arc<B>, cached: &Arc<Mutex<JanghtTelemetryC>>| {
+    let refresh_metrics = |backend: &Arc<B>, cached: &Arc<Mutex<JanghtTelemetryC>>, saved: &Arc<AtomicU64>| {
         if let Ok(tel) = backend.read_telemetry() {
             if let Ok(mut g) = cached.lock() {
                 *g = tel;
             }
         }
+        saved.store(backend.saved_chat_bytes(), Ordering::Relaxed);
     };
 
     loop {
@@ -472,6 +599,7 @@ fn driver_loop<B: EngineBackend>(
 
         // 1. Drain all cancels first
         for rid in cancels {
+            prompt_meter.reading.remove(&rid);
             if let Some(st) = active.get_mut(&rid) {
                 st.tx = None;
                 st.draining = true;
@@ -482,7 +610,11 @@ fn driver_loop<B: EngineBackend>(
 
         // 2. Drain prompt_logprobs
         for lp in logprobs {
+            let read_start = Instant::now();
             let res = backend.prompt_logprobs(&lp.prompt_tokens);
+            if res.is_ok() {
+                prompt_meter.read_whole(lp.prompt_tokens.len(), read_start);
+            }
             let _ = lp.reply.send(res);
         }
 
@@ -510,6 +642,7 @@ fn driver_loop<B: EngineBackend>(
             let rid = sub.spec.request_id;
             match backend.submit(&sub.spec, &sub.prompt_tokens, &c_imgs) {
                 Ok(cached_tokens) => {
+                    prompt_meter.submitted(rid, sub.prompt_tokens.len(), cached_tokens);
                     let (tx, rx) = tokio_mpsc::channel(MAX_PENDING_BATCHES);
                     active.insert(
                         rid,
@@ -539,15 +672,18 @@ fn driver_loop<B: EngineBackend>(
                 let _ = backend.cancel(rid);
             }
             let _ = backend.abort_all();
-            refresh_metrics(&backend, &cached_telemetry);
+            refresh_metrics(&backend, &cached_telemetry, &saved_chat_bytes);
             break;
         }
 
         // 4. Execute one lockstep engine step if any slot is active
         if !active.is_empty() {
             let t_step = Instant::now();
+            let reading_start = prompt_meter.step_start();
             match backend.step(&mut step_buf) {
                 Ok(count) => {
+                    let n_ev = count.min(step_buf.len());
+                    prompt_meter.step_done(reading_start, &step_buf[..n_ev]);
                     if profile_step {
                         eprintln!(
                             "[janght_prof] step active={} emitted={} elapsed_us={}",
@@ -557,7 +693,7 @@ fn driver_loop<B: EngineBackend>(
                         );
                     }
                     let mut grouped: Vec<(u64, TokenBatch, bool)> = Vec::new();
-                    for ev in &step_buf[..count.min(step_buf.len())] {
+                    for ev in &step_buf[..n_ev] {
                         let fin = ev.finished != 0 || ev.stop_reason == JANGHT_STOP_CANCELLED;
                         if let Some((_, batch, gfin)) =
                             grouped.iter_mut().find(|(id, _, _)| *id == ev.request_id)
@@ -589,6 +725,7 @@ fn driver_loop<B: EngineBackend>(
                             }
                         }
                         if drop_and_cancel && !fin {
+                            prompt_meter.reading.remove(&rid);
                             let _ = backend.cancel(rid);
                             need_metrics_update = true;
                         }
@@ -603,6 +740,7 @@ fn driver_loop<B: EngineBackend>(
                         *g = rc;
                     }
                     faulted.store(true, Ordering::Release);
+                    prompt_meter.reading.clear();
                     for (rid, mut st) in active.drain() {
                         if let Some(tx) = st.tx.take() {
                             let _ = tx.try_send(Err(rc));
@@ -610,7 +748,7 @@ fn driver_loop<B: EngineBackend>(
                         let _ = backend.cancel(rid);
                     }
                     let _ = backend.abort_all();
-                    refresh_metrics(&backend, &cached_telemetry);
+                    refresh_metrics(&backend, &cached_telemetry, &saved_chat_bytes);
                     last_metrics_refresh = Instant::now();
                     continue;
                 }
@@ -618,7 +756,7 @@ fn driver_loop<B: EngineBackend>(
         }
 
         if need_metrics_update || last_metrics_refresh.elapsed() >= METRICS_REFRESH_PERIOD {
-            refresh_metrics(&backend, &cached_telemetry);
+            refresh_metrics(&backend, &cached_telemetry, &saved_chat_bytes);
             last_metrics_refresh = Instant::now();
         }
     }

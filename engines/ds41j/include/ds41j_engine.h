@@ -95,6 +95,7 @@ public:
     janght_rc_t step(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count);
     janght_rc_t health_generate(uint32_t timeout_ms);
     janght_rc_t metrics(janght_telemetry_t* out_metrics) const;
+    uint64_t saved_chat_bytes() const;
 
     // Lockstep worker step (for janght-serve --worker) & blocking worker loop (for ds41j_worker / PCIe threads)
     janght_rc_t run_worker_once();
@@ -177,7 +178,7 @@ private:
         attn::HostSpilledPages host_spill;      // Rank-local Host RAM L2 blob (when in_host_ram)
     };
 
-    // Control plane opcodes broadcast from Rank 0 -> Rank 1 on TP=2
+    // Control plane opcodes broadcast from Rank 0 -> peer ranks
     enum class CtrlOp : uint32_t {
         Submit = 1,
         Cancel = 2,
@@ -186,6 +187,7 @@ private:
         PromptLogprobs = 5,
         Health = 6,
         Shutdown = 7,
+        StepAnswer = 8, // PR #54 (credit @Blackwellboy): decode step interleaved while prompts wait
     };
 
     enum class LogitsMode : uint8_t {
@@ -231,7 +233,9 @@ private:
     );
     janght_rc_t cancel_impl(uint64_t request_id);
     janght_rc_t abort_all_impl();
-    janght_rc_t step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count);
+    janght_rc_t step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count, bool answer = false);
+    bool answer_next();
+    bool reading_settings_agree();
     janght_rc_t prompt_logprobs_impl(
         const int32_t* prompt_tokens,
         size_t prompt_len,
@@ -304,6 +308,8 @@ private:
     bool ensure_kv_capacity(int slot_idx, int target_seq_len);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
+    void trim_checkpoints();
+    void count_checkpoints();
 
     janght_config_t cfg_{};
     int device_id_ = 0;
@@ -326,6 +332,7 @@ private:
     uint64_t tick_counter_ = 0;
     uint64_t startup_digest_ = 0;
     int next_decode_rr_ = 0;
+    int answers_since_read_ = 0; // rank 0 only (PR #54, credit @Blackwellboy)
 
     cudaStream_t stream_ = nullptr;
     cudaStream_t stream_aux_ = nullptr;
@@ -390,6 +397,7 @@ private:
     std::atomic<uint64_t> prefix_cache_misses_{0};
     std::atomic<uint64_t> emitted_tokens_total_{0};
     std::atomic<uint64_t> spec_slot_steps_total_{0};
+    std::atomic<uint64_t> saved_points_{0}; // chat checkpoints in host memory across all slots + pool (PR #38)
 
     // Compact 512-byte RoPE inv_freq arrays [32] F64 (saves 537 MiB/GPU vs lookup tables!)
     double* d_ord_inv_freq_  = nullptr;

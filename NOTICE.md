@@ -52,19 +52,39 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
   (`(d, d + 32)` half-split matching DeepSeek-V4.1's reference `vision.py`),
   restoring verbatim OCR and fine spatial detail in native 1214 Vision inference.
 - **`@Blackwellboy`** *(co-authored with Claude Opus 5.5)* —
-  [PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged):
-  20-PR DGX Spark & `ds41j` performance, parity, and feature series covering
-  short-prompt decode-path MoE (#13), 8192-token 2× Spark prefill chunks (#14),
-  1-token prompt-cache parity fix (#15), Spark UMA 160-checkpoint pool cap (#16),
-  TCP control spin-poll (#17), RDMA decode-step control mailbox (#18), 8-block
-  fused-exchange mHC combine (#19), 2× Spark RoCE row-sharded prefill (#20),
-  L2 dense weight prefetch (#21), side-stream attention/drafter overlap (#22),
-  side-stream expert input rotation (#23), drafter main-chain early stop (#24),
-  measured single-user verify-row pricing (#25), CopyJudge adaptive lookup
-  trust (#26) and chain tuning knobs (#27), Y-tree free-slot preservation (#28),
-  deterministic seeded speculation at `temperature > 0` for 1–8 users (#29, #31),
-  single-exchange 2× Spark `top_k`/`top_p`/`min_p` sampling (#30), and opt-in
-  own-row expert trimming (#32).
+  [PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged)
+  and **PRs #35–#54** (reviewed, adapted onto our clean-room `janght-serve` &
+  `ds41j` runtime, and verified on real silicon):
+  - **PRs #13–#32:** short-prompt decode-path MoE (#13), 8192-token 2× Spark
+    prefill chunks (#14), 1-token prompt-cache parity fix (#15), Spark UMA
+    160-checkpoint pool cap (#16), TCP control spin-poll (#17), RDMA decode-step
+    control mailbox (#18), 8-block fused-exchange mHC combine (#19), 2× Spark
+    RoCE row-sharded prefill (#20), L2 dense weight prefetch (#21), side-stream
+    attention/drafter overlap (#22), side-stream expert input rotation (#23),
+    drafter main-chain early stop (#24), measured single-user verify-row pricing
+    (#25), CopyJudge adaptive lookup trust (#26) and chain tuning knobs (#27),
+    Y-tree free-slot preservation (#28), deterministic seeded speculation at
+    `temperature > 0` for 1–8 users (#29, #31), single-exchange 2× Spark
+    `top_k`/`top_p`/`min_p` sampling (#30), and opt-in own-row expert trimming
+    (#32).
+  - **PRs #35–#54:** `DS41_DEFAULT_TOP_P`/`DS41_DEFAULT_TOP_K` server defaults
+    (#35), arm64 CUDA 13.0 `spark-build.yml` CI workflow (#36), `DS41J_EXACT_TURNS`
+    exact multi-turn replay (#37), `DS41J_CKPT_MAX` global checkpoint cap +
+    `SkeletonSam::release()` + donor-to-pool demotion + `DS41_MIN_FREE_MIB`
+    memory floor & `/metrics` memory gauges (#38), `/metrics` prompt computed /
+    cached tokens & prefill seconds (#39), `drop_thinking` / `DS41_DROP_THINKING`
+    prompt option & `encoding_golden.py` (#40), image-grid dimensions & non-zero
+    guard in `hash_f32_patches` (#41), cuBLASLt refusal fallbacks +
+    `ds41j_mxfp8_layout.h` + `test_woa_fallback_layout.cpp` (#42), 4× DGX Spark
+    multi-node architecture & prefill designs — RoCEv2 TP=4 (#43, #44), single-
+    exchange 4× `top_k`/`top_p`/`min_p` sampling (#45), `Tp4Guard` bounded
+    startup/transfers/shutdown (#46), row-sharded prefill (#47), all-head
+    data-parallel encoder attention (#48), 16K prefill pieces, pre-sized router
+    scratch & odd-tail piece splitting (#49), boundary-only window-KV tail (#50),
+    whole shared expert on own rows (#51), expanded 4× startup settings
+    consensus check (#52), `DS41_COMPLETION_TAIL` repeat-prompt auto cache
+    breakpoint & 1-point trim (#53), and `DS41J_ANSWER_TURNS` decode
+    interleaving during long prefill (#54).
 
 ---
 

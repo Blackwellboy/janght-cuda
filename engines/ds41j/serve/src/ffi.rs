@@ -271,6 +271,7 @@ type FnAbortAll = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void, *mut JanghtTokenEventC, usize, *mut usize) -> i32;
 type FnHealthProbe = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnReadTelemetry = unsafe extern "C" fn(*const c_void, *mut JanghtTelemetryC) -> i32;
+type FnSavedChatBytes = unsafe extern "C" fn(*const c_void) -> u64;
 
 pub struct DynamicEngine {
     // Keep C strings alive for the entire engine lifetime.
@@ -285,6 +286,7 @@ pub struct DynamicEngine {
     fn_step: FnStep,
     fn_health_probe: FnHealthProbe,
     fn_read_telemetry: FnReadTelemetry,
+    fn_saved_chat_bytes: Option<FnSavedChatBytes>,
     // Dropped last so `fn_close` runs before the shared library unloads.
     _lib: Library,
 }
@@ -362,6 +364,7 @@ impl DynamicEngine {
             fn_step,
             fn_health_probe,
             fn_read_telemetry,
+            fn_saved_chat_bytes,
         ) = unsafe {
             let load_req = |name: &[u8]| -> Result<*const c_void, String> {
                 let sym: Symbol<*const c_void> = lib
@@ -388,6 +391,8 @@ impl DynamicEngine {
                 std::mem::transmute(load_req(b"janght_engine_health_probe\0")?);
             let fn_read_telemetry: FnReadTelemetry =
                 std::mem::transmute(load_req(b"janght_engine_read_telemetry\0")?);
+            let fn_saved_chat_bytes: Option<FnSavedChatBytes> =
+                load_opt(b"janght_engine_saved_chat_bytes\0").map(|p| std::mem::transmute(p));
             (
                 fn_open,
                 fn_close,
@@ -399,6 +404,7 @@ impl DynamicEngine {
                 fn_step,
                 fn_health_probe,
                 fn_read_telemetry,
+                fn_saved_chat_bytes,
             )
         };
 
@@ -499,6 +505,7 @@ impl DynamicEngine {
             fn_step,
             fn_health_probe,
             fn_read_telemetry,
+            fn_saved_chat_bytes,
             _lib: lib,
         })
     }
@@ -621,6 +628,11 @@ impl DynamicEngine {
         } else {
             Err(rc)
         }
+    }
+
+    pub fn saved_chat_bytes(&self) -> u64 {
+        self.fn_saved_chat_bytes
+            .map_or(0, |f| unsafe { f(self.handle) })
     }
 }
 

@@ -2,13 +2,14 @@
 //! budget scaling, prefix-cache salt/breakpoint computation, and message/tool parsing.
 
 use crate::template::{
-    encode_messages_1214, strip_billing_headers, ChatMessage, ChatRole, ContentBlock,
-    ToolCallSpec, ToolChoiceMode, ToolDef, USER_TOKEN,
+    encode_messages_1214_with_opts, last_user_index, strip_billing_headers, ChatMessage, ChatRole,
+    ContentBlock, RenderOpts, ToolCallSpec, ToolChoiceMode, ToolDef, USER_TOKEN,
 };
 use crate::tokenizer::ModelTokenizer;
 use crate::vision::RawImageSource;
 use rand::Rng as _;
 use serde_json::{Map, Value};
+use std::sync::OnceLock;
 
 pub const MAX_JSON_DEPTH: usize = 64;
 
@@ -340,7 +341,81 @@ fn parse_finite_f32(
     Ok((f32v, Some(f)))
 }
 
+/// PR #35 (credit @Blackwellboy): DS41_DEFAULT_TOP_P / DS41_DEFAULT_TOP_K defaults when requests omit them.
+pub fn parse_default_sampling(top_p: Option<&str>, top_k: Option<&str>) -> (f64, i32) {
+    let p = top_p
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|p| (*p as f32) > 0.0 && *p <= 1.0 && p.is_finite());
+    let k = top_k
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|k| *k >= 0);
+    (p.unwrap_or(1.0), k.unwrap_or(0))
+}
+
+pub fn default_sampling() -> (f64, i32) {
+    static V: OnceLock<(f64, i32)> = OnceLock::new();
+    *V.get_or_init(|| {
+        parse_default_sampling(
+            std::env::var("DS41_DEFAULT_TOP_P").ok().as_deref(),
+            std::env::var("DS41_DEFAULT_TOP_K").ok().as_deref(),
+        )
+    })
+}
+
+/// PR #40 (credit @Blackwellboy): `drop_thinking` (request or `chat_template_kwargs`), default from `DS41_DROP_THINKING`.
+pub fn parse_render_opts_with(root: &Map<String, Value>, drop_default: bool) -> RenderOpts {
+    let kwargs = root.get("chat_template_kwargs").and_then(|v| v.as_object());
+    let drop_thinking = root
+        .get("drop_thinking")
+        .or_else(|| kwargs.and_then(|k| k.get("drop_thinking")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(drop_default);
+    RenderOpts {
+        drop_thinking,
+        last_user: None,
+    }
+}
+
+pub fn parse_render_opts(root: &Map<String, Value>) -> RenderOpts {
+    static DROP: OnceLock<bool> = OnceLock::new();
+    let dflt = *DROP.get_or_init(|| {
+        std::env::var("DS41_DROP_THINKING")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    });
+    parse_render_opts_with(root, dflt)
+}
+
+/// PR #53 (credit @Blackwellboy): automatic repeat-prompt cache breakpoint before the end of long `/v1/completions` prompts.
+pub fn completion_tail_cfg(world_size: u32) -> (usize, usize) {
+    let num = |key: &str, dflt: usize| {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(dflt)
+    };
+    let tail = num("DS41_COMPLETION_TAIL", if world_size == 4 { 64 } else { 0 });
+    (tail, num("DS41_COMPLETION_TAIL_MIN", 1024))
+}
+
+pub fn completion_breakpoint_for(
+    tail: usize,
+    min_len: usize,
+    bypass_cache: bool,
+    explicit_bp: u32,
+    prompt_len: usize,
+) -> u32 {
+    if bypass_cache || explicit_bp != 0 || tail == 0 {
+        return explicit_bp;
+    }
+    if prompt_len <= tail || prompt_len < min_len || prompt_len > u32::MAX as usize {
+        return 0;
+    }
+    let cut = prompt_len - tail;
+    if cut >= 16 { (cut & !15) as u32 } else { cut as u32 }
+}
+
 pub fn parse_sampling(root: &Map<String, Value>) -> Result<ParsedSampling, ApiParamError> {
+    let (def_top_p, def_top_k) = default_sampling();
     let (temperature, temp_raw) = parse_finite_f32(root, "temperature", 1.0)?;
     if temperature < 0.0 {
         return Err(ApiParamError::invalid_param(
@@ -357,7 +432,7 @@ pub fn parse_sampling(root: &Map<String, Value>) -> Result<ParsedSampling, ApiPa
         }
     }
 
-    let (top_p, top_p_raw) = parse_finite_f32(root, "top_p", 1.0)?;
+    let (top_p, top_p_raw) = parse_finite_f32(root, "top_p", def_top_p as f32)?;
     if top_p <= 0.0 || top_p > 1.0 || top_p_raw.map_or(false, |r| r <= 0.0 || r > 1.0) {
         return Err(ApiParamError::invalid_param(
             "top_p",
@@ -366,7 +441,7 @@ pub fn parse_sampling(root: &Map<String, Value>) -> Result<ParsedSampling, ApiPa
     }
 
     let top_k = match root.get("top_k") {
-        None | Some(Value::Null) => 0,
+        None | Some(Value::Null) => def_top_k,
         Some(Value::Number(n)) => {
             let Some(i) = n.as_i64() else {
                 return Err(ApiParamError::invalid_param(
@@ -519,12 +594,31 @@ pub struct ParsedCacheControls {
     pub cache_salt_hash: u64,
     pub ignore_eos: bool,
     pub bypass_cache: bool,
+    pub cache_breakpoint: u32,
 }
 
 pub fn parse_cache_controls(root: &Map<String, Value>) -> Result<ParsedCacheControls, ApiParamError> {
     let ignore_eos = parse_bool_field(root, "ignore_eos", false)?;
     let cache_prompt = parse_bool_field(root, "cache_prompt", true)?;
     let bypass_cache = !cache_prompt;
+    let cache_breakpoint = match root.get("cache_breakpoint") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => {
+            let Some(u) = n.as_u64().filter(|&v| v <= u32::MAX as u64) else {
+                return Err(ApiParamError::invalid_param(
+                    "cache_breakpoint",
+                    "cache_breakpoint must be a non-negative 32-bit integer",
+                ));
+            };
+            u as u32
+        }
+        _ => {
+            return Err(ApiParamError::invalid_param(
+                "cache_breakpoint",
+                "cache_breakpoint must be an integer",
+            ))
+        }
+    };
 
     let salt_val = root
         .get("cache_salt")
@@ -557,6 +651,7 @@ pub fn parse_cache_controls(root: &Map<String, Value>) -> Result<ParsedCacheCont
         cache_salt_hash,
         ignore_eos,
         bypass_cache,
+        cache_breakpoint,
     })
 }
 
@@ -1253,6 +1348,7 @@ pub fn resolve_anthropic_cache_breakpoint(
     tool_choice: &ToolChoiceMode,
     thinking_mode: bool,
     reasoning_effort: i32,
+    opts: RenderOpts,
     prompt_ids: &[i32],
     tok: &ModelTokenizer,
     bypass_cache: bool,
@@ -1290,13 +1386,17 @@ pub fn resolve_anthropic_cache_breakpoint(
                     bp = pos as u32;
                 }
             }
-        } else if let Ok(enc) = encode_messages_1214(
+        } else if let Ok(enc) = encode_messages_1214_with_opts(
             &conv.messages[..bp_msg_count],
             tools,
             tool_choice,
             thinking_mode,
             reasoning_effort,
             false,
+            RenderOpts {
+                last_user: Some(last_user_index(&conv.messages)),
+                ..opts
+            },
         ) {
             if let Ok(sub_ids) = tok.encode_prompt(&enc.prompt) {
                 let lcp = sub_ids

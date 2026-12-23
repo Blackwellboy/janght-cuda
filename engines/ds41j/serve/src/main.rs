@@ -166,13 +166,14 @@ fn main() {
     let api_key = resolve_api_key(cli.api_key.as_deref());
     let engine_arc = Arc::new(engine);
     let driver = EngineDriver::spawn(Arc::clone(&engine_arc));
-    let state = ServerState::new(
+    let state = ServerState::new_with_world(
         Arc::clone(&driver),
         tokenizer,
         cli.enable_vision,
         cli.allow_remote_bind,
         api_key,
         cli.model_name.clone(),
+        cli.world_size,
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()

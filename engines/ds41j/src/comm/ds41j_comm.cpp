@@ -8,6 +8,7 @@
 #define DS41J_WITH_CUDA 1
 #include "ds41j_comm.h"
 #include "ds41j_config.h"
+#include "ds41j_tp4_guard.h"
 
 #include <arpa/inet.h>
 #include <cuda_runtime.h>
@@ -444,7 +445,8 @@ static bool send_exact(int fd, const void* buf, size_t n) {
 }
 
 // The control messages of a decode step arrive within a few ms: poll that long (DS41J_CTRL_SPIN_US, 0: off) before sleeping in recv.
-static bool recv_exact(int fd, void* buf, size_t n) {
+template<bool Opcode = false>
+static bool recv_exact(int fd, void* buf, size_t n, Tp4Guard* guard = nullptr) {
     static const long spin_us = [] { const char* e = std::getenv("DS41J_CTRL_SPIN_US"); return e ? std::atol(e) : 60000L; }();
     bool spin = spin_us > 0;
     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
@@ -463,6 +465,14 @@ static bool recv_exact(int fd, void* buf, size_t n) {
         }
         p += r;
         n -= static_cast<size_t>(r);
+        if constexpr (Opcode) {
+            if (n != 0 && guard != nullptr) {
+                guard->begin(1u);
+                if (!recv_exact<false>(fd, p, n)) return false;
+                guard->end();
+                return true;
+            }
+        }
     }
     return true;
 }
@@ -521,7 +531,7 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
 }
 
 static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
-                              int out_fds[kMaxWorld], std::string* err) {
+                              int out_fds[kMaxWorld], Tp4Guard& guard, std::string* err) {
     for (int i = 0; i < kMaxWorld; ++i) out_fds[i] = -1;
     constexpr uint32_t kHelloMagic = 0x44533431u;
     if (rank == 0) {
@@ -572,6 +582,7 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
                 return false;
             }
             out_fds[peer_rank] = cfd;
+            guard.attach(static_cast<int>(peer_rank), cfd);
             ++accepted;
         }
         ::close(lfd);
@@ -610,6 +621,7 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
             return false;
         }
         out_fds[0] = sock;
+        guard.attach(0, sock);
         return true;
     }
 }
@@ -1469,6 +1481,7 @@ struct Tp4Rail {
 } // namespace
 
 struct DirectComm::Impl {
+    Tp4Guard guard;
     int tcp_fd = -1;
     int tp4_fds[kMaxWorld] = {-1, -1, -1, -1}; // TP=4 star control: rank 0 uses [1..3], ranks 1..3 use [0]
     // Watches the control connection(s): if any peer engine is gone and we are still running 2 s later, stop instead of sitting out
@@ -2165,7 +2178,8 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 
         const std::string r0_ip = !cfg.all_peer_ips.empty() ? cfg.all_peer_ips[0] : cfg.peer_ip;
         impl_ = new Impl();
-        if (!tcp_bootstrap_tp4(rank_, r0_ip, cfg.tcp_port, impl_->tp4_fds, err)) {
+        impl_->guard.start(rank_);
+        if (!tcp_bootstrap_tp4(rank_, r0_ip, cfg.tcp_port, impl_->tp4_fds, impl_->guard, err)) {
             destroy();
             return false;
         }
@@ -2360,6 +2374,7 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 #endif
                     if (!ok) {
                         __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE);
+                        impl_->guard.fatal("tp4 proxy exchange failed");
                         break;
                     }
                     cur_seq = ready;
@@ -2385,7 +2400,7 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         destroy();
         return false;
 #endif
-        impl_->watch_peer(rank_, true);
+        impl_->guard.ready();
         std::printf("[ds41j_comm] Rank %d/4 RoceTp4 Switchless 2-Hop Ring READY (CW=%d + CCW=%d rails = %d00Gbps, ring=%d, %zu MiB x %d)\n",
                     rank_, impl_->tp4_cw_n, impl_->tp4_ccw_n, (impl_->tp4_cw_n + impl_->tp4_ccw_n) * 2,
                     (int)ring_active_, buf_bytes_ >> 20, kTp4Slots);
@@ -2649,12 +2664,36 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     return true;
 }
 
+void DirectComm::check_tp4_fault() {
+    if (!is_roce_tp4() || !impl_ || !h_ring_ctrl_) return;
+    auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
+    if (__atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE)) impl_->guard.fatal("ring fault before reply");
+}
+
+void DirectComm::loading_tp4(bool loading) {
+    if (!is_roce_tp4() || !impl_) return;
+    if (loading) impl_->guard.load_phase();
+    else impl_->guard.ready();
+}
+
+void DirectComm::orderly_shutdown(uint32_t opcode) {
+    const bool tp4 = is_roce_tp4();
+    if (!tp4) expect_close();
+    if (rank_ == 0) bcast_ctrl(&opcode, sizeof(opcode));
+    if (tp4) {
+        tcp_barrier();
+        expect_close();
+    }
+}
+
 void DirectComm::expect_close() {
+    if (impl_ && is_roce_tp4()) impl_->guard.stop();
     if (impl_) impl_->stop_watch();
 }
 
 void DirectComm::destroy() {
     if (impl_) {
+        if (is_roce_tp4()) impl_->guard.stop();
         impl_->stop_watch();
 #ifdef DS41J_HAS_IBVERBS
         impl_->proxy_stop.store(true, std::memory_order_release);
@@ -2777,21 +2816,45 @@ bool DirectComm::allgather_small(const void* send_buf, void* recv_all_buf, size_
             return true;
         }
 #endif
-        // Bootstrap / >64 KiB TCP star gather -> broadcast
+        // Bootstrap / >64 KiB TCP star gather -> broadcast (bounded by Tp4Guard, PR #46)
         if (!impl_) return false;
+        auto& guard = impl_->guard;
+        guard.begin(rank_ ? 1u : 14u);
         if (rank_ == 0) {
-            std::memcpy(dst, send_buf, nbytes);
-            for (int r = 1; r < 4; ++r) {
-                if (!recv_exact(impl_->tp4_fds[r], dst + static_cast<size_t>(r) * nbytes, nbytes)) return false;
+            std::memmove(dst, send_buf, nbytes);
+            pollfd fds[kMaxWorld]{};
+            size_t used[kMaxWorld]{};
+            for (int r = 1; r < 4; ++r) fds[r] = {impl_->tp4_fds[r], POLLIN, 0};
+            unsigned spins = 0;
+            for (int left = 3; left > 0;) {
+                int rc = ::poll(fds + 1, 3, ++spins < 128 ? 0 : -1);
+                if (rc == 0) { cpu_relax(); continue; }
+                if (rc < 0 && errno == EINTR) continue;
+                if (rc < 0) guard.fatal("gather poll");
+                for (int r = 1; r < 4; ++r) {
+                    if (!fds[r].revents) continue;
+                    const ssize_t n = ::recv(fds[r].fd, dst + static_cast<size_t>(r) * nbytes + used[r], nbytes - used[r], MSG_DONTWAIT);
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+                    if (n <= 0) guard.fatal("gather read", 1u << r);
+                    used[r] += static_cast<size_t>(n);
+                    if (used[r] == nbytes) {
+                        fds[r].fd = -1;
+                        guard.received(r);
+                        --left;
+                    }
+                }
             }
             for (int r = 1; r < 4; ++r) {
-                if (!send_exact(impl_->tp4_fds[r], dst, 4ULL * nbytes)) return false;
+                if (!send_exact(impl_->tp4_fds[r], dst, 4ULL * nbytes)) guard.fatal("gather write", 1u << r);
             }
-            return true;
         } else {
-            return send_exact(impl_->tp4_fds[0], send_buf, nbytes) &&
-                   recv_exact(impl_->tp4_fds[0], dst, 4ULL * nbytes);
+            if (!send_exact(impl_->tp4_fds[0], send_buf, nbytes) ||
+                !recv_exact(impl_->tp4_fds[0], dst, 4ULL * nbytes)) {
+                guard.fatal("gather head lost", 1u);
+            }
         }
+        guard.end();
+        return true;
     }
     // RoCEv2 TP=2 fallback
     uint8_t* dst = static_cast<uint8_t*>(recv_all_buf);
@@ -2807,32 +2870,40 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     if (is_roce_tp4()) {
         if (!impl_) return false;
         ++ctrl_tcp_;
+        auto& guard = impl_->guard;
+        guard.begin(rank_ ? 1u : 14u);
         if (mbox_on()) {
             if (rank_ == 0) {
                 const uint64_t w = mbox_seq_;
                 for (int r = 1; r < 4; ++r) {
                     if (!send_exact(impl_->tp4_fds[r], &w, sizeof(w)) ||
-                        !send_exact(impl_->tp4_fds[r], buf, nbytes)) return false;
+                        !send_exact(impl_->tp4_fds[r], buf, nbytes)) guard.fatal("control write", 1u << r);
                 }
+                guard.end();
                 return true;
             }
             uint64_t w = 0;
             if (wm_pending_) { w = wm_; wm_pending_ = false; }
-            else if (!recv_exact(impl_->tp4_fds[0], &w, sizeof(w))) return false;
+            else if (!recv_exact(impl_->tp4_fds[0], &w, sizeof(w))) guard.fatal("control read", 1u);
             if (w != mbox_seq_) {
                 std::fprintf(stderr, "[ds41j_comm r=%d] tp4 control order lost: TCP message after mailbox %llu, at %llu here\n",
                              rank_, (unsigned long long)w, (unsigned long long)mbox_seq_);
-                return false;
+                guard.fatal("control order lost", 1u);
             }
-            return recv_exact(impl_->tp4_fds[0], buf, nbytes);
+            if (!recv_exact(impl_->tp4_fds[0], buf, nbytes)) guard.fatal("control read", 1u);
+            guard.end();
+            return true;
         }
         if (rank_ == 0) {
             for (int r = 1; r < 4; ++r) {
-                if (!send_exact(impl_->tp4_fds[r], buf, nbytes)) return false;
+                if (!send_exact(impl_->tp4_fds[r], buf, nbytes)) guard.fatal("control write", 1u << r);
             }
+            guard.end();
             return true;
         }
-        return recv_exact(impl_->tp4_fds[0], buf, nbytes);
+        if (!recv_exact(impl_->tp4_fds[0], buf, nbytes)) guard.fatal("control read", 1u);
+        guard.end();
+        return true;
     }
     ++ctrl_tcp_;
     if (mbox_on()) {
@@ -2918,7 +2989,15 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
 bool DirectComm::send_step(uint32_t op) { return mbox_on() ? mbox_send(&op, sizeof(op)) : bcast_ctrl(&op, sizeof(op)); }
 
 bool DirectComm::recv_op(uint32_t* op) {
-    if (!mbox_on()) return bcast_ctrl(op, sizeof(*op));
+    if (!mbox_on()) {
+        if (is_roce_tp4() && impl_) {
+            if (!recv_exact<true>(impl_->tp4_fds[0], op, sizeof(*op), &impl_->guard)) {
+                impl_->guard.fatal("opcode read", 1u);
+            }
+            return true;
+        }
+        return bcast_ctrl(op, sizeof(*op));
+    }
     const int ctrl_fd = is_roce_tp4() ? impl_->tp4_fds[0] : impl_->tcp_fd;
     const auto t0 = std::chrono::steady_clock::now();
     bool idle = false;
@@ -2930,7 +3009,11 @@ bool DirectComm::recv_op(uint32_t* op) {
             // Busy for 60 ms after the last operation, then look once a millisecond.
             struct pollfd pf{ctrl_fd, POLLIN, 0};
             if (::poll(&pf, 1, idle ? 1 : 0) > 0) {
-                if (!recv_exact(ctrl_fd, &wm_, sizeof(wm_))) return false;
+                if (is_roce_tp4() && impl_) {
+                    if (!recv_exact<true>(ctrl_fd, &wm_, sizeof(wm_), &impl_->guard)) return false;
+                } else {
+                    if (!recv_exact(ctrl_fd, &wm_, sizeof(wm_))) return false;
+                }
                 wm_pending_ = true;
                 continue;
             }
@@ -2963,20 +3046,26 @@ bool DirectComm::tcp_barrier() {
     if (is_roce_tp4()) {
         if (!impl_) return false;
         uint32_t s = 0x5A5A1214u;
+        auto& guard = impl_->guard;
+        guard.begin(rank_ ? 1u : 14u);
         if (rank_ == 0) {
             for (int r = 1; r < 4; ++r) {
                 uint32_t v = 0;
-                if (!recv_exact(impl_->tp4_fds[r], &v, sizeof(v)) || v != s) return false;
+                if (!recv_exact(impl_->tp4_fds[r], &v, sizeof(v)) || v != s) guard.fatal("barrier mismatch", 1u << r);
+                guard.received(r);
             }
             for (int r = 1; r < 4; ++r) {
-                if (!send_exact(impl_->tp4_fds[r], &s, sizeof(s))) return false;
+                if (!send_exact(impl_->tp4_fds[r], &s, sizeof(s))) guard.fatal("barrier write", 1u << r);
             }
-            return true;
         } else {
             uint32_t v = 0;
-            return send_exact(impl_->tp4_fds[0], &s, sizeof(s)) &&
-                   recv_exact(impl_->tp4_fds[0], &v, sizeof(v)) && v == s;
+            if (!send_exact(impl_->tp4_fds[0], &s, sizeof(s)) ||
+                !recv_exact(impl_->tp4_fds[0], &v, sizeof(v)) || v != s) {
+                guard.fatal("barrier head lost", 1u);
+            }
         }
+        guard.end();
+        return true;
     }
     uint32_t s = 0x5A5A1214u, r = 0;
     const bool ok = (rank_ == 0)
@@ -2989,9 +3078,18 @@ bool DirectComm::ring_wait_idle() {
     if (!ring_active_ || !h_ring_ctrl_) return true;
     auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
     const uint64_t target = ring_expected_seq_;
-    while (__atomic_load_n(&ctrl->cpu_done_seq, __ATOMIC_ACQUIRE) < target) {
+    auto* guard = (is_roce_tp4() && impl_) ? &impl_->guard : nullptr;
+    uint64_t last = target;
+    for (;;) {
+        const uint64_t done = __atomic_load_n(&ctrl->cpu_done_seq, __ATOMIC_ACQUIRE);
+        if (done >= target) break;
+        if (guard && done != last) {
+            guard->ring_progress();
+            last = done;
+        }
         uint32_t flt = __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE);
         if (flt != 0u) {
+            if (guard) guard->fatal("ring idle fault");
             std::fprintf(stderr, "[ds41j_comm r=%d] ring_wait_idle FAULT=%u target=%llu dev=%llu ready=%llu done=%llu\n",
                          rank_, flt, (unsigned long long)target, (unsigned long long)ctrl->dev_seq,
                          (unsigned long long)ctrl->gpu_ready_seq, (unsigned long long)ctrl->cpu_done_seq);
@@ -2999,6 +3097,7 @@ bool DirectComm::ring_wait_idle() {
         }
         cpu_relax();
     }
+    if (guard && last != target) guard->ring_drained();
     return __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE) == 0u;
 }
 

@@ -936,6 +936,7 @@ async fn test_failed_sse_timeout_and_write_deadline_abort_without_done() {
         cli_model_name: None,
         req_timeout: Duration::from_millis(120),
         stream_timeout: Duration::from_millis(120),
+        completion_tail: (0, 1024),
     });
 
     let (c, hdr, body) = post_json(&st, "/v1/chat/completions", &json!({

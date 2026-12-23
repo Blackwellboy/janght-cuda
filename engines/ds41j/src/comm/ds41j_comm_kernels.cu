@@ -460,7 +460,8 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
     }
 }
 
-// Wave-10C: 1-Kernel Zero-Host-Sync Raw Byte Exchange for In-Graph DSpark Markov (32B..256B, 0 CPU sync!)
+// Wave-10C + PR #46 (credit @Blackwellboy): 1-Kernel Zero-Host-Sync Raw Byte Exchange for In-Graph DSpark Markov
+template <bool GuardFault>
 __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
     void* __restrict__ d_send_dst,
     const void* __restrict__ d_src,
@@ -485,6 +486,7 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
         }
     }
     __syncthreads();
+    int fault = 0;
     if (threadIdx.x == 0) {
         const uint64_t next = ctrl->dev_seq + 1ULL;
         ctrl->dev_seq    = next;
@@ -519,17 +521,22 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
 #else
                 flt = ctrl->fault;
 #endif
-                if (flt != 0u) break;
+                if (flt != 0u) { fault = 1; break; }
             }
             if (++spins >= 120000000u) {
                 atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u);
                 __threadfence_system();
+                fault = 1;
                 break;
             }
             if (spins > 8192u) __nanosleep(32u);
         }
     }
-    __syncthreads();
+    if constexpr (GuardFault) {
+        if (__syncthreads_or(fault)) return;
+    } else {
+        __syncthreads();
+    }
     if (d_peer_dst != nullptr && d_recv_src != nullptr) {
         uint4* pd = reinterpret_cast<uint4*>(d_peer_dst);
         const uint4* rs = reinterpret_cast<const uint4*>(d_recv_src);
@@ -616,10 +623,17 @@ void DirectComm::ring_exchange_raw(const void* d_local, void* d_peer, size_t nby
         ++ring_expected_seq_;
     }
     const int n_th = (nbytes <= 512ULL) ? 32 : 256;
-    k_comm_ring_xchg_raw_u4<<<1, n_th, 0, stream>>>(
-        d_send_[slot], d_local, d_peer, d_recv_[slot], nbytes >> 4,
-        static_cast<CommRingCtrl*>(d_ring_ctrl_),
-        static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));
+    if (world_size_ == 4) {
+        k_comm_ring_xchg_raw_u4<true><<<1, n_th, 0, stream>>>(
+            d_send_[slot], d_local, d_peer, d_recv_[slot], nbytes >> 4,
+            static_cast<CommRingCtrl*>(d_ring_ctrl_),
+            static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));
+    } else {
+        k_comm_ring_xchg_raw_u4<false><<<1, n_th, 0, stream>>>(
+            d_send_[slot], d_local, d_peer, d_recv_[slot], nbytes >> 4,
+            static_cast<CommRingCtrl*>(d_ring_ctrl_),
+            static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));
+    }
     stats_.allreduce_calls++;
     stats_.allreduce_bytes += nbytes;
 }

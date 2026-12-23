@@ -34,6 +34,7 @@ struct SamSoftPriorTable {
 class SkeletonSam {
 public:
     void reset();
+    void release();   // reset and release hash table storage (PR #38, credit @Blackwellboy)
     void feed(const int32_t* tokens, int count);
     void feed_one(int32_t tok, bool index_gap = true);
     // Attempts to draft up to `max_k` tokens continuing the current tail.

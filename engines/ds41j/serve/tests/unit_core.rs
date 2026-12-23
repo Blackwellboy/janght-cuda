@@ -632,3 +632,133 @@ fn test_post_think_stop_filter_overlapping_and_think_immunity() {
     assert_eq!(unclosed.reasoning, "still thinking without close");
     assert!(unclosed.content.is_empty());
 }
+
+#[test]
+fn test_pr35_default_sampling_env_parsing() {
+    use janght_serve::params::parse_default_sampling;
+    assert_eq!(parse_default_sampling(None, None), (1.0, 0));
+    assert_eq!(parse_default_sampling(Some("0.95"), Some("20")), (0.95, 20));
+    assert_eq!(parse_default_sampling(Some("0"), Some("-1")), (1.0, 0));
+    assert_eq!(parse_default_sampling(Some("1.5"), Some("x")), (1.0, 0));
+    assert_eq!(parse_default_sampling(Some("NaN"), Some("")), (1.0, 0));
+}
+
+#[test]
+fn test_pr38_memory_floor_helpers() {
+    use janght_serve::driver::{below_memory_floor, parse_mem_available_mib};
+    let info = "MemTotal:       127535000 kB\nMemFree:          900000 kB\nMemAvailable:    4194304 kB\n";
+    assert_eq!(parse_mem_available_mib(info), Some(4096));
+    assert_eq!(parse_mem_available_mib("MemTotal: 1 kB\n"), None);
+    assert!(below_memory_floor(Some(4097), Some(4096)));
+    assert!(!below_memory_floor(Some(4096), Some(4096)));
+    assert!(!below_memory_floor(None, Some(1)));
+    assert!(!below_memory_floor(Some(1024), None));
+}
+
+#[test]
+fn test_pr39_prompt_metrics_accounting() {
+    use janght_serve::driver::{format_prompt_metrics, PromptMeter, PromptTotals};
+    use janght_serve::ffi::JanghtTokenEventC;
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let totals = Arc::new(PromptTotals::default());
+    let mut meter = PromptMeter {
+        totals: Arc::clone(&totals),
+        reading: HashMap::new(),
+    };
+    assert!(meter.step_start().is_none());
+    meter.submitted(1, 1000, 900);
+    meter.submitted(2, 50, 0);
+    meter.submitted(3, 70, 0);
+    meter.reading.remove(&3); // cancelled before first token
+    let ev = |id| JanghtTokenEventC { request_id: id, ..Default::default() };
+    let st0 = meter.step_start();
+    meter.step_done(st0, &[]); // middle prefill chunk
+    assert_eq!(totals.computed.load(Ordering::Relaxed), 0);
+    let st1 = meter.step_start();
+    meter.step_done(st1, &[ev(1), ev(1), ev(2)]);
+    assert!(meter.step_start().is_none());
+    let text = format_prompt_metrics(&totals);
+    assert!(text.contains("ds41_prompt_tokens_total{kind=\"computed\"} 150\n"), "{text}");
+    assert!(text.contains("ds41_prompt_tokens_total{kind=\"cached\"} 900\n"), "{text}");
+    assert_eq!(text.matches("# TYPE").count(), 2, "{text}");
+}
+
+#[test]
+fn test_pr40_drop_thinking_and_anthropic_breakpoint() {
+    use janght_serve::params::{
+        parse_render_opts_with, resolve_anthropic_cache_breakpoint, resolve_openai_thinking,
+    };
+    use janght_serve::template::{encode_messages_1214_with_opts, RenderOpts};
+    use janght_serve::tokenizer::ModelTokenizer;
+
+    let render_with = |body: &str, drop_default: bool| -> String {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let root = v.as_object().unwrap();
+        let (think, eff) = resolve_openai_thinking(root).unwrap();
+        let tools = parse_tools(root).unwrap();
+        let tc = parse_tool_choice(root).unwrap();
+        let conv = parse_chat_conversation(root, false, true).unwrap();
+        let opts = parse_render_opts_with(root, drop_default);
+        encode_messages_1214_with_opts(&conv.messages, &tools, &tc, think, eff, false, opts)
+            .unwrap()
+            .prompt
+            .text
+    };
+
+    let past = r#"{"role":"user","content":"Q1"},{"role":"assistant","reasoning_content":"R1","content":"A1"},{"role":"user","content":"Q2"}"#;
+    let dropped = render_with(&format!(r#"{{"messages":[{past}]}}"#), true);
+    assert!(dropped.contains("<｜User｜>Q1<｜Assistant｜></think>A1<｜end▁of▁sentence｜><｜User｜>Q2<｜Assistant｜><think>"), "{dropped}");
+    assert!(render_with(&format!(r#"{{"messages":[{past}],"chat_template_kwargs":{{"drop_thinking":false}}}}"#), true)
+        .contains("<｜Assistant｜><think>R1</think>A1"));
+    assert!(render_with(&format!(r#"{{"messages":[{past}]}}"#), false)
+        .contains("<｜Assistant｜><think>R1</think>A1"));
+    assert!(!render_with(&format!(r#"{{"messages":[{past}],"drop_thinking":true}}"#), false)
+        .contains("R1"));
+    // Tools declared: never drop reasoning
+    let tools = r#""tools":[{"type":"function","function":{"name":"X","parameters":{}}}]"#;
+    assert!(render_with(&format!(r#"{{"messages":[{past}],{tools}}}"#), true)
+        .contains("<｜Assistant｜><think>R1</think>A1"));
+    // Tool results alone don't start a new user turn: R2 stays, R1 drops
+    let calling = r#",{"role":"assistant","reasoning_content":"R2","tool_calls":[{"id":"c1","type":"function","function":{"name":"X","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"T"}"#;
+    let t = render_with(&format!(r#"{{"messages":[{past}{calling}]}}"#), true);
+    assert!(!t.contains("R1") && t.contains("<think>R2</think>"), "{t}");
+
+    // Anthropic cache_control breakpoint survives dropped reasoning
+    let anth = serde_json::json!({
+        "messages": [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "R1"},
+                {"type": "text", "text": "A1", "cache_control": {"type": "ephemeral"}}
+            ]},
+            {"role": "user", "content": "Q2"}
+        ]
+    });
+    let root = anth.as_object().unwrap();
+    let conv = parse_chat_conversation(root, false, true).unwrap();
+    let tok = ModelTokenizer::builtin_fallback();
+    let opts = RenderOpts { drop_thinking: true, last_user: None };
+    let enc = encode_messages_1214_with_opts(&conv.messages, &[], &ToolChoiceMode::Auto, true, 75, false, opts).unwrap();
+    let ids = tok.encode_prompt(&enc.prompt).unwrap();
+    let (has_cc, bp) = resolve_anthropic_cache_breakpoint(root, &conv, &[], &ToolChoiceMode::Auto, true, 75, opts, &ids, &tok, false);
+    assert!(has_cc);
+    let user_id = tok.special_token_id(USER_TOKEN).unwrap();
+    assert!((bp as usize) >= ids.iter().rposition(|&x| x == user_id).unwrap(), "bp={bp} len={}", ids.len());
+}
+
+#[test]
+fn test_pr53_completion_auto_breakpoint() {
+    use janght_serve::params::completion_breakpoint_for;
+    assert_eq!(completion_breakpoint_for(usize::MAX, 0, false, 0, 1024), 0);
+    assert_eq!(completion_breakpoint_for(64, 1024, false, 0, 32768), 32704);
+    assert_eq!(completion_breakpoint_for(64, 1024, false, 0, 1024), 960);
+    assert_eq!(completion_breakpoint_for(64, 1024, false, 0, 31380), 31312);
+    assert_eq!(completion_breakpoint_for(64, 1024, false, 0, 1023), 0);
+    assert_eq!(completion_breakpoint_for(64, 0, false, 0, 64), 0);
+    assert_eq!(completion_breakpoint_for(0, 1024, false, 0, 32768), 0);
+    assert_eq!(completion_breakpoint_for(64, 1024, true, 0, 32768), 0);
+    assert_eq!(completion_breakpoint_for(64, 1024, false, 500, 32768), 500);
+}

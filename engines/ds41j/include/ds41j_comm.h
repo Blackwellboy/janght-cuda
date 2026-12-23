@@ -250,6 +250,10 @@ public:
     // Decode-step control over RDMA (DS41J_CTRL_RDMA=0: TCP). Rank 0 announces a step with send_step, rank 1 takes the next operation,
     // from either link and in the order it was sent, with recv_op. bcast_step is bcast_ctrl for messages inside a step.
     bool send_step(uint32_t op);
+    // PR #46 (credit @Blackwellboy): bounded TP=4 startup, transfers, fault propagation & orderly shutdown.
+    void loading_tp4(bool loading);
+    void check_tp4_fault();
+    void orderly_shutdown(uint32_t opcode);
     void expect_close();   // a normal shutdown has begun: the other engine closing is no longer a fault
     bool recv_op(uint32_t* op);
     bool bcast_step(void* buf, size_t nbytes);
@@ -275,6 +279,17 @@ public:
 
     void* send_buf(int slot) const noexcept { return h_send_[slot]; }
     void* recv_buf(int slot) const noexcept { return h_recv_[slot]; }
+    // PR #45 (credit @Blackwellboy): per-rank received view after rdma_exchange_pinned (TP=2 & TP=4).
+    const void* peer_recv_buf(int slot, int peer_rank) const noexcept {
+        if (is_roce_tp4()) {
+            const int d = (peer_rank - rank_ + 4) & 3;
+            if (d == 1) return h_tp4_recv_[slot & 1][0];
+            if (d == 3) return h_tp4_recv_[slot & 1][1];
+            if (d == 2) return h_tp4_recv_[slot & 1][2];
+            return h_send_[slot & 1];
+        }
+        return (peer_rank == rank_) ? h_send_[slot] : h_recv_[slot];
+    }
     size_t slot_capacity() const noexcept { return buf_bytes_; }
 
     CommStats stats() const noexcept { return stats_; }

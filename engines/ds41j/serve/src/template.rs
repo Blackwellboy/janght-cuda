@@ -454,6 +454,36 @@ fn normalize_messages(raw: &[ChatMessage]) -> Vec<ChatMessage> {
     merged
 }
 
+/// PR #40 (credit @Blackwellboy): Controls how past reasoning turns are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderOpts {
+    /// When true (and no tools are active), drops `<think>...</think>` reasoning of turns before the latest user turn.
+    pub drop_thinking: bool,
+    /// Optional explicit index of the latest user turn when rendering a prefix slice for breakpoint calculation.
+    pub last_user: Option<isize>,
+}
+
+fn last_user_of(normalized: &[ChatMessage]) -> isize {
+    normalized
+        .iter()
+        .enumerate()
+        .rposition(|(i, m)| match m.role {
+            ChatRole::User => {
+                m.blocks.is_empty()
+                    || m.blocks
+                        .iter()
+                        .any(|b| !matches!(b, ContentBlock::ToolResult(_)))
+            }
+            ChatRole::System => i > 0,
+            _ => false,
+        })
+        .map_or(-1, |i| i as isize)
+}
+
+pub fn last_user_index(messages: &[ChatMessage]) -> isize {
+    last_user_of(&normalize_messages(messages))
+}
+
 pub struct EncodeOutcome {
     pub prompt: EncodedPrompt,
     pub output_starts_in_thinking: bool,
@@ -469,6 +499,26 @@ pub fn encode_messages_1214(
     thinking_mode: bool,
     reasoning_effort: i32,
     allow_assistant_prefill: bool,
+) -> Result<EncodeOutcome, String> {
+    encode_messages_1214_with_opts(
+        messages,
+        tools,
+        tool_choice,
+        thinking_mode,
+        reasoning_effort,
+        allow_assistant_prefill,
+        RenderOpts::default(),
+    )
+}
+
+pub fn encode_messages_1214_with_opts(
+    messages: &[ChatMessage],
+    tools: &[ToolDef],
+    tool_choice: &ToolChoiceMode,
+    thinking_mode: bool,
+    reasoning_effort: i32,
+    allow_assistant_prefill: bool,
+    opts: RenderOpts,
 ) -> Result<EncodeOutcome, String> {
     if messages.is_empty() {
         return Err("messages must not be empty".to_string());
@@ -493,6 +543,8 @@ pub fn encode_messages_1214(
     };
 
     let mut msgs = normalize_messages(messages);
+    let last_user = opts.last_user.unwrap_or_else(|| last_user_of(&msgs));
+    let drop_old = opts.drop_thinking && !tools_active;
 
     // If tools are active and message 0 is not System, prepend a synthetic leading System message
     if tools_active && msgs.first().map(|m| &m.role) != Some(&ChatRole::System) {
@@ -585,7 +637,7 @@ pub fn encode_messages_1214(
                         output_starts_in_thinking = false;
                     }
                 } else {
-                    if thinking_mode {
+                    if thinking_mode && (!drop_old || (idx as isize) > last_user) {
                         out.push_special(THINK_OPEN);
                         if let Some(rc) = &msg.reasoning {
                             out.push_assistant_text(rc);

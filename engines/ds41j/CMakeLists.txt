@@ -106,6 +106,10 @@ if(DS41J_HAS_IBVERBS)
   target_link_libraries(test_comm_tp2 PRIVATE ds41j CUDA::cudart CUDA::cuda_driver ${IBVERBS_LIB} Threads::Threads)
 endif()
 
+# CPU only: verify wo_a fallback reads fused attention MXFP8 layout accurately (PR #42, credit @Blackwellboy)
+add_executable(test_woa_fallback_layout tests/test_woa_fallback_layout.cpp)
+target_include_directories(test_woa_fallback_layout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 # Standalone io_uring 512B STATX_DIOALIGN Engram SSD benchmark & bit-exact test
 add_executable(test_engram_uring
   tests/test_engram_uring.cpp

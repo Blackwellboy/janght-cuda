@@ -10583,6 +10583,7 @@ bool MoeWorkspace::init(int max_m, int i_rank) {
     destroy();
     max_M = max_m;
     I_rank = i_rank;
+    ensure_router_scratch(static_cast<size_t>(max_M) * E_max); // PR #49 (credit @Blackwellboy): pre-size before CUDA Graph capture
     {
         const char* e = std::getenv("DS41J_WHOLE_TILE");
         int v[2] = {1, 1};

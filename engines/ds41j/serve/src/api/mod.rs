@@ -5,7 +5,7 @@ pub mod openai;
 pub mod responses;
 
 use crate::cli::{env_u32_first, resolve_served_model_name};
-use crate::driver::{compute_wait_step_cap, EngineDriver, SubmitAck};
+use crate::driver::{compute_wait_step_cap, mem_available_mib, EngineDriver, SubmitAck};
 use crate::dsml::PostThinkStopFilter;
 use crate::ffi::{
     SubmitSpec, JANGHT_ERR_BAD_ARG, JANGHT_ERR_BUSY, JANGHT_ERR_MEMORY_FLOOR, JANGHT_STOP_CANCELLED,
@@ -16,6 +16,7 @@ use crate::http::{
     write_simple_error, write_text_response, ParsedHttpRequest, PeerDisconnectCheck,
     PEER_CHECK_INTERVAL,
 };
+use crate::params::completion_tail_cfg;
 use crate::tokenizer::{ModelTokenizer, StreamingUtf8Decoder};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +34,7 @@ pub struct ServerState {
     pub cli_model_name: Option<String>,
     pub req_timeout: Duration,
     pub stream_timeout: Duration,
+    pub completion_tail: (usize, usize),
 }
 
 impl ServerState {
@@ -43,6 +45,26 @@ impl ServerState {
         allow_remote_bind: bool,
         api_key: Option<String>,
         cli_model_name: Option<String>,
+    ) -> Arc<Self> {
+        Self::new_with_world(
+            driver,
+            tokenizer,
+            vision_enabled,
+            allow_remote_bind,
+            api_key,
+            cli_model_name,
+            1,
+        )
+    }
+
+    pub fn new_with_world(
+        driver: Arc<EngineDriver>,
+        tokenizer: Arc<ModelTokenizer>,
+        vision_enabled: bool,
+        allow_remote_bind: bool,
+        api_key: Option<String>,
+        cli_model_name: Option<String>,
+        world_size: u32,
     ) -> Arc<Self> {
         let req_timeout_s = env_u32_first(&["JANGHT_REQ_TIMEOUT_SECS", "DS41_REQ_TIMEOUT_SECS"], 900);
         let stream_timeout_s =
@@ -56,6 +78,7 @@ impl ServerState {
             cli_model_name,
             req_timeout: Duration::from_secs(req_timeout_s.max(1) as u64),
             stream_timeout: Duration::from_secs(stream_timeout_s.max(1) as u64),
+            completion_tail: completion_tail_cfg(world_size),
         })
     }
 
@@ -290,6 +313,10 @@ pub fn format_prometheus_metrics(state: &ServerState) -> String {
             "ds41_queue_depth {}\n",
             "# TYPE ds41_kv_used_tokens gauge\n",
             "ds41_kv_used_tokens {}\n",
+            "# TYPE ds41_saved_chat_bytes gauge\n",
+            "ds41_saved_chat_bytes {}\n",
+            "# TYPE ds41_mem_available_mib gauge\n",
+            "ds41_mem_available_mib {}\n",
         ),
         e.steps_total,
         e.draft_tokens_total,
@@ -304,7 +331,9 @@ pub fn format_prometheus_metrics(state: &ServerState) -> String {
         e.active_slots,
         snap.queue_depth,
         e.kv_used_tokens,
-    )
+        snap.saved_chat_bytes,
+        mem_available_mib().unwrap_or(0),
+    ) + &snap.prompt_metrics
 }
 
 /// Top-level request router enforcing CORS, POST `Host` guard, auth, and all endpoints.
@@ -473,7 +502,7 @@ async fn handle_health_generate<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 }
             }
         }
-        Err(JANGHT_ERR_BUSY) if state.driver.is_healthy() => {
+        Err(JANGHT_ERR_BUSY | JANGHT_ERR_MEMORY_FLOOR) if state.driver.is_healthy() => {
             let _ = write_json_response(stream, 200, "{\"status\":\"ok\"}").await;
         }
         Err(_) => {
