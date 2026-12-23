@@ -829,6 +829,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         if (!chunk_explicit) {
             // The 10 GiB step assumes the default 1M-token KV pool; a bigger pool (890 B/token, all on each rank over
             // RoCE) is allocated after this, so it comes off the free memory before the 8192/16384 step is chosen.
+            // Four Sparks: 16384 from 16 GiB. With 17.3-17.9 GiB free here, 81K prompts and 8 users never went under 13 GiB.
             const int kv_split = comm_.is_pcie_p2p() ? std::max(1, weights_.world_size) : 1;
             const size_t kv_extra = (cfg_.kv_pool_tokens > (1u << 20))
                 ? static_cast<size_t>(cfg_.kv_pool_tokens - (1u << 20)) * 890u / static_cast<size_t>(kv_split) : 0;
@@ -836,7 +837,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             int32_t tier = weights_.is_uma
                 ? ((vfree >= (4500ULL << 20))
                     ? ((weights_.world_size >= 2 && vfree_after_kv >= (24ULL << 30)) ? 32768
-                       : ((weights_.world_size >= 2 && vfree_after_kv >= (20ULL << 30)) ? 16384
+                       : ((weights_.world_size >= 2 && vfree_after_kv >= ((weights_.world_size == 4 ? 16ULL : 20ULL) << 30)) ? 16384
                           : ((weights_.world_size == 1 && vfree_after_kv >= (8500ULL << 20)) ? 12288
                              : (vfree_after_kv >= ((weights_.world_size >= 2) ? (10ULL << 30) : (6500ULL << 20)) ? 8192
                                 : (vfree_after_kv >= (4500ULL << 20) ? 4096 : 2048)))))
