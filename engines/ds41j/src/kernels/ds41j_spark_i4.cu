@@ -17,6 +17,7 @@
 #include "ds41j_comm.h"
 
 #include <cuda_bf16.h>
+#include <math_constants.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -3315,6 +3316,13 @@ __device__ __forceinline__ float spark_rtr_sqrt_softplus(float x) {
     return sqrtf(fmaxf(sp, 0.0f));
 }
 
+// Same guard as router_choice in ds41j_janght_moe.cu: a non-finite score can never win.
+__device__ __forceinline__ float spark_rtr_choice(float logit, float bias, float& weight) {
+    weight = spark_rtr_sqrt_softplus(logit);
+    const float value = weight + bias;
+    return isfinite(logit) && isfinite(value) ? value : -CUDART_INF_F;
+}
+
 // Wave-10C / D3 / 3D: Exact Integer Split-K=4 INT8 TC Router (`ld_stream_u4` + 2x prefetch + HALF_M + M<=64!)
 template <int M_TILES, bool FUSE_TOPK = false, bool HALF_M = false, int SPLIT_K = 8>
 __global__ void __launch_bounds__(64, (M_TILES <= 2) ? 8 : 4) k_moe_router_tc_i8_sk4(
@@ -3476,10 +3484,9 @@ __global__ void __launch_bounds__(64, (M_TILES <= 2) ? 8 : 4) k_moe_router_tc_i8
                                     + spark_ld_cg_i32(irow + stride_sk + e)
                                     + spark_ld_cg_i32(irow + 2 * stride_sk + e)
                                     + spark_ld_cg_i32(irow + 3 * stride_sk + e);
-                    sc  = spark_rtr_sqrt_softplus(static_cast<float>(s) * (gs * xs_m));
-                    sel = sc + (active_bias ? __ldg(active_bias + e) : 0.0f);
+                    sel = spark_rtr_choice(static_cast<float>(s) * (gs * xs_m), active_bias ? __ldg(active_bias + e) : 0.0f, sc);
                 } else {
-                    sc = 0.0f; sel = -1e38f;
+                    sc = 0.0f; sel = -CUDART_INF_F;
                 }
             };
             float sc0, sel0, sc1, sel1, sc2, sel2, sc3, sel3, sc4, sel4, sc5, sel5;
@@ -3517,14 +3524,14 @@ __global__ void __launch_bounds__(64, (M_TILES <= 2) ? 8 : 4) k_moe_router_tc_i8
                 if (s_wv[buf][1] > gv || (s_wv[buf][1] == gv && s_we[buf][1] < ge)) {
                     gv = s_wv[buf][1]; ge = s_we[buf][1]; gsc = s_wsc[buf][1];
                 }
-                if (e0 == ge) sel0 = -1e38f;
-                if (e1 == ge) sel1 = -1e38f;
-                if (e2 == ge) sel2 = -1e38f;
-                if (e3 == ge) sel3 = -1e38f;
-                if (e4 == ge) sel4 = -1e38f;
-                if (e5 == ge) sel5 = -1e38f;
+                if (e0 == ge) sel0 = -CUDART_INF_F;
+                if (e1 == ge) sel1 = -CUDART_INF_F;
+                if (e2 == ge) sel2 = -CUDART_INF_F;
+                if (e3 == ge) sel3 = -CUDART_INF_F;
+                if (e4 == ge) sel4 = -CUDART_INF_F;
+                if (e5 == ge) sel5 = -CUDART_INF_F;
                 if (tid == 0) {
-                    s_win_ids[k] = ge;
+                    s_win_ids[k] = isfinite(gv) ? ge : E;
                     s_win_wts[k] = gsc;
                 }
             }
@@ -3539,10 +3546,12 @@ __global__ void __launch_bounds__(64, (M_TILES <= 2) ? 8 : 4) k_moe_router_tc_i8
                         }
                     }
                 }
+                // Missing winners sort last. Keep topk distinct, in-range slots with no contribution.
+                const bool complete = s_win_ids[topk - 1] < E && isfinite(wsum);
                 const float inv = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
                 for (int k = 0; k < topk; ++k) {
-                    out_ids[static_cast<size_t>(m) * topk + k] = s_win_ids[k];
-                    out_wts[static_cast<size_t>(m) * topk + k] = s_win_wts[k] * inv;
+                    out_ids[static_cast<size_t>(m) * topk + k] = complete ? s_win_ids[k] : k;
+                    out_wts[static_cast<size_t>(m) * topk + k] = complete ? s_win_wts[k] * inv : 0.0f;
                 }
             }
             if (m + 1 < M) __syncthreads();
