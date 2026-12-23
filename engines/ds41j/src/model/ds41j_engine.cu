@@ -4856,6 +4856,11 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     // PR #37/#38 (credit @Blackwellboy): with exact turns, written-word points are never read back.
     if (exact_turns() && sl.read_by(cur_len) == 2) return;
     if (!force && !sl.checkpoints.empty() && sl.checkpoints.back().seq_len == cur_len) return;
+    // A parked slot can inherit shorter prefixes after its own endpoint.
+    if (!force && sl.state == SlotState::Parked) {
+        for (const auto& ck : sl.checkpoints)
+            if (ck.seq_len == cur_len && ck.read_by == sl.read_by(cur_len)) return;
+    }
     // Bound checkpoints per slot to <= 24 (~120 MiB host RAM max) by thinning intermediate ones
     if (sl.checkpoints.size() >= 24) {
         sl.checkpoints.erase(sl.checkpoints.begin() + 1);
@@ -4922,7 +4927,9 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
     sl.free_vl_gpu();
     sl.sam.release(); // PR #38 (credit @Blackwellboy): free hash-table storage on finish
     if (allow_park && !sl.bypass_cache && cfg_.enable_prefix_reuse && kv_pool_.slot(s).seq_len > 0) {
-        maybe_capture_checkpoint(s, /*force=*/true);
+        // Prefill saved the prompt end. The first output is still pending in KV.
+        const bool first_pending = sl.generated == 1 && kv_pool_.slot(s).seq_len == sl.prompt_len;
+        maybe_capture_checkpoint(s, /*force=*/!first_pending);
         sl.state = SlotState::Parked;
         sl.last_used_tick = ++tick_counter_;
         sl.request_id = 0;
