@@ -146,6 +146,95 @@ fn parse_param_header(s: &str) -> Result<Option<(String, bool, usize)>, ()> {
     Ok(Some((param_name.to_string(), is_str, end_off)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Calls,
+    Invoke,
+    Param,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueEnd {
+    /// The value's own closing tag starts at this offset.
+    Close(usize),
+    /// An outer `</invoke>` or `</calls>` starts here, before the value closed.
+    Broken(usize),
+    /// Undecided: more text is needed.
+    More,
+}
+
+/// Finds where a parameter value ends when the value itself may contain DSML markup,
+/// for example a file or a doc that shows an example tool call. Markup inside the
+/// value is text as long as it nests: every block it opens is closed before the
+/// value's own `</parameter>`. Keeps its place between calls, so a growing buffer is
+/// read once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ValueScan {
+    at: usize,
+    open: Vec<Block>,
+    first_marker: Option<usize>,
+    /// A closing tag inside the value skipped over a block that was never closed.
+    skipped_open: bool,
+}
+
+impl ValueScan {
+    fn find_end(&mut self, value: &str) -> ValueEnd {
+        const MARKERS: [(&str, Block, bool); 6] = [
+            (DSML_CALLS_OPEN, Block::Calls, true),
+            (DSML_INVOKE_PREFIX, Block::Invoke, true),
+            (DSML_PARAM_PREFIX, Block::Param, true),
+            (DSML_CALLS_CLOSE, Block::Calls, false),
+            (DSML_INVOKE_CLOSE, Block::Invoke, false),
+            (DSML_PARAM_CLOSE, Block::Param, false),
+        ];
+        loop {
+            let Some(rel) = value[self.at..].find('<') else {
+                self.at = value.len();
+                return ValueEnd::More;
+            };
+            let pos = self.at + rel;
+            let tag = &value[pos..];
+            let Some(&(marker, block, opens)) = MARKERS.iter().find(|(m, ..)| tag.starts_with(m)) else {
+                if MARKERS.iter().any(|(m, ..)| m.starts_with(tag)) {
+                    // A marker may still be arriving: wait here.
+                    self.at = pos;
+                    return ValueEnd::More;
+                }
+                self.at = pos + 1;
+                continue;
+            };
+            if opens {
+                self.open.push(block);
+            } else if let Some(i) = self.open.iter().rposition(|b| *b == block) {
+                self.skipped_open |= i + 1 < self.open.len();
+                self.open.truncate(i);
+            } else if block == Block::Param {
+                return ValueEnd::Close(pos);
+            } else {
+                return ValueEnd::Broken(pos);
+            }
+            self.first_marker.get_or_insert(pos);
+            self.at = pos + marker.len();
+        }
+    }
+
+    /// True if the markup inside the value did not nest cleanly (a block left open, or one
+    /// closed out of order). The value is still kept, but no later call should run.
+    fn unbalanced(&self) -> bool {
+        !self.open.is_empty() || self.skipped_open
+    }
+
+    /// Bytes at the start of the buffer that are certainly value text: everything
+    /// before the first nested marker (or before a marker that may still be arriving).
+    /// The caller removes them from the buffer.
+    fn take_text(&mut self) -> usize {
+        let cut = self.first_marker.unwrap_or(self.at);
+        self.at -= cut;
+        self.first_marker = self.first_marker.map(|_| 0);
+        cut
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParserMode {
     Thinking,
@@ -158,12 +247,22 @@ enum ParserMode {
     InParamString {
         index: usize,
         has_param: bool,
+        scan: ValueScan,
     },
     InParamRaw {
         index: usize,
         has_param: bool,
         raw_buf: String,
+        scan: ValueScan,
     },
+    /// The tool-call markup went wrong (a value that never closed, or stray content between
+    /// tags). Everything after that point is dropped: guessing where real markup resumes could
+    /// turn text the model was writing into a call.
+    Discard,
+    /// A call whose value held an unmatched DSML opener has just ended. That call is kept, but
+    /// what follows might still be its text, so no later call runs. Only whitespace and the
+    /// block's own `</calls>` pass quietly; anything else marks the reply cut off.
+    DiscardAfterCall,
 }
 
 /// Unified live streaming DSML & thinking parser.
@@ -179,6 +278,8 @@ pub struct StreamingDsmlParser {
     next_tool_index: usize,
     completed_tool_calls: usize,
     truncated_tool_call: bool,
+    /// Set when a value in the current invoke closed with an unmatched DSML opener inside it.
+    suspect_value: bool,
 }
 
 impl StreamingDsmlParser {
@@ -197,6 +298,7 @@ impl StreamingDsmlParser {
             next_tool_index: 0,
             completed_tool_calls: 0,
             truncated_tool_call: false,
+            suspect_value: false,
         }
     }
 
@@ -417,18 +519,8 @@ impl StreamingDsmlParser {
                             }
                             Err(()) => {
                                 self.truncated_tool_call = true;
-                                // Skip past bad opener to try to recover next invoke or close
-                                self.buf.drain(..DSML_INVOKE_PREFIX.len());
-                                if let Some(next_tag) = find_earliest(&self.buf, &[DSML_INVOKE_PREFIX, DSML_CALLS_CLOSE]) {
-                                    self.buf.drain(..next_tag);
-                                    self.mode = ParserMode::InCalls;
-                                    continue;
-                                }
-                                if eof {
-                                    self.buf.clear();
-                                }
-                                self.mode = ParserMode::InCalls;
-                                break;
+                                self.mode = ParserMode::Discard;
+                                continue;
                             }
                         }
                     }
@@ -444,16 +536,8 @@ impl StreamingDsmlParser {
 
                     // Unexpected content inside <｜DSML｜ calls> -> mark truncated, skip to next tag
                     self.truncated_tool_call = true;
-                    if let Some(pos) = find_earliest(&self.buf[1..], &[DSML_INVOKE_PREFIX, DSML_CALLS_CLOSE]) {
-                        self.buf.drain(..1 + pos);
-                        self.mode = ParserMode::InCalls;
-                        continue;
-                    }
-                    if eof {
-                        self.buf.clear();
-                    }
-                    self.mode = ParserMode::InCalls;
-                    break;
+                    self.mode = ParserMode::Discard;
+                    continue;
                 }
 
                 ParserMode::InInvoke { index, has_param } => {
@@ -477,14 +561,24 @@ impl StreamingDsmlParser {
                         });
                         out.push(StreamEvent::ToolEnd { index });
                         self.completed_tool_calls += 1;
-                        self.mode = ParserMode::InCalls;
+                        self.mode = if std::mem::take(&mut self.suspect_value) {
+                            ParserMode::DiscardAfterCall
+                        } else {
+                            ParserMode::InCalls
+                        };
                         continue;
                     }
                     if self.buf.starts_with(DSML_CALLS_CLOSE) || self.buf.starts_with(DSML_INVOKE_PREFIX) {
                         // Unclosed invoke terminated by </calls> or a new <invoke> -> close without `}`!
+                        // If one of its values held markup that did not nest, the value may have
+                        // ended early and this tag may be its text: parse nothing after it.
                         self.truncated_tool_call = true;
                         out.push(StreamEvent::ToolEnd { index });
-                        self.mode = ParserMode::InCalls;
+                        self.mode = if std::mem::take(&mut self.suspect_value) {
+                            ParserMode::Discard
+                        } else {
+                            ParserMode::InCalls
+                        };
                         continue;
                     }
                     if self.buf.starts_with(DSML_PARAM_PREFIX) {
@@ -496,12 +590,14 @@ impl StreamingDsmlParser {
                                     self.mode = ParserMode::InParamString {
                                         index,
                                         has_param: true,
+                                        scan: ValueScan::default(),
                                     };
                                 } else {
                                     self.mode = ParserMode::InParamRaw {
                                         index,
                                         has_param: true,
                                         raw_buf: String::new(),
+                                        scan: ValueScan::default(),
                                     };
                                 }
                                 continue;
@@ -518,17 +614,8 @@ impl StreamingDsmlParser {
                             Err(()) => {
                                 self.truncated_tool_call = true;
                                 out.push(StreamEvent::ToolEnd { index });
-                                self.buf.drain(..DSML_PARAM_PREFIX.len());
-                                if let Some(pos) = find_earliest(&self.buf, &[DSML_INVOKE_PREFIX, DSML_CALLS_CLOSE]) {
-                                    self.buf.drain(..pos);
-                                    self.mode = ParserMode::InCalls;
-                                    continue;
-                                }
-                                if eof {
-                                    self.buf.clear();
-                                }
-                                self.mode = ParserMode::InCalls;
-                                break;
+                                self.mode = ParserMode::Discard;
+                                continue;
                             }
                         }
                     }
@@ -546,56 +633,35 @@ impl StreamingDsmlParser {
                     // Malformed token/tag inside invoke -> abort this invoke without synthesizing `}`
                     self.truncated_tool_call = true;
                     out.push(StreamEvent::ToolEnd { index });
-                    if let Some(pos) = find_earliest(&self.buf[1..], &[DSML_INVOKE_PREFIX, DSML_CALLS_CLOSE]) {
-                        self.buf.drain(..1 + pos);
-                        self.mode = ParserMode::InCalls;
-                        continue;
-                    }
-                    if eof {
-                        self.buf.clear();
-                    }
-                    self.mode = ParserMode::InCalls;
-                    break;
+                    self.mode = ParserMode::Discard;
+                    continue;
                 }
 
-                ParserMode::InParamString { index, has_param } => {
-                    let terminators = [
-                        DSML_PARAM_CLOSE,
-                        DSML_INVOKE_CLOSE,
-                        DSML_CALLS_CLOSE,
-                        DSML_INVOKE_PREFIX,
-                        DSML_PARAM_PREFIX,
-                    ];
-                    if let Some((pos, which)) = find_earliest_with_tag(&self.buf, &terminators) {
-                        let body = self.buf[..pos].to_string();
-                        if !body.is_empty() {
-                            let mut esc = String::with_capacity(body.len());
+                ParserMode::InParamString { index, has_param, mut scan } => {
+                    match scan.find_end(&self.buf) {
+                        ValueEnd::Close(pos) => {
+                            self.suspect_value |= scan.unbalanced();
+                            let body = self.buf[..pos].to_string();
+                            self.buf.drain(..pos + DSML_PARAM_CLOSE.len());
+                            let mut esc = String::with_capacity(body.len() + 1);
                             escape_json_str_body(&body, &mut esc);
+                            esc.push('"');
                             out.push(StreamEvent::ToolArgsDelta {
                                 index,
                                 json_delta: esc,
                             });
-                        }
-                        if which == DSML_PARAM_CLOSE {
-                            self.buf.drain(..pos + DSML_PARAM_CLOSE.len());
-                            out.push(StreamEvent::ToolArgsDelta {
-                                index,
-                                json_delta: "\"".to_string(),
-                            });
                             self.mode = ParserMode::InInvoke { index, has_param };
                             continue;
-                        } else {
-                            // Unclosed string parameter terminated by another DSML tag!
-                            // Do NOT synthesize closing `"` or `}`!
+                        }
+                        ValueEnd::Broken(_) => {
+                            // The value never closed. Do NOT synthesize the closing `"` or `}`,
+                            // and parse nothing after it: the rest may be the value's own text.
                             self.truncated_tool_call = true;
-                            self.buf.drain(..pos);
                             out.push(StreamEvent::ToolEnd { index });
-                            if which == DSML_INVOKE_CLOSE {
-                                self.buf.drain(..DSML_INVOKE_CLOSE.len());
-                            }
-                            self.mode = ParserMode::InCalls;
+                            self.mode = ParserMode::Discard;
                             continue;
                         }
+                        ValueEnd::More => {}
                     }
 
                     if eof {
@@ -614,8 +680,9 @@ impl StreamingDsmlParser {
                         break;
                     }
 
-                    let keep = suffix_prefix_holdback(&self.buf, &terminators);
-                    let emit_len = self.buf.len() - keep;
+                    // Stream the text that is certainly part of the value; hold nested markup
+                    // until the value's own closing tag shows it was text.
+                    let emit_len = scan.take_text();
                     if emit_len > 0 {
                         let chunk = self.buf[..emit_len].to_string();
                         self.buf.drain(..emit_len);
@@ -626,7 +693,7 @@ impl StreamingDsmlParser {
                             json_delta: esc,
                         });
                     }
-                    self.mode = ParserMode::InParamString { index, has_param };
+                    self.mode = ParserMode::InParamString { index, has_param, scan };
                     break;
                 }
 
@@ -634,17 +701,12 @@ impl StreamingDsmlParser {
                     index,
                     has_param,
                     mut raw_buf,
+                    mut scan,
                 } => {
-                    let terminators = [
-                        DSML_PARAM_CLOSE,
-                        DSML_INVOKE_CLOSE,
-                        DSML_CALLS_CLOSE,
-                        DSML_INVOKE_PREFIX,
-                        DSML_PARAM_PREFIX,
-                    ];
-                    if let Some((pos, which)) = find_earliest_with_tag(&self.buf, &terminators) {
-                        raw_buf.push_str(&self.buf[..pos]);
-                        if which == DSML_PARAM_CLOSE {
+                    match scan.find_end(&self.buf) {
+                        ValueEnd::Close(pos) => {
+                            self.suspect_value |= scan.unbalanced();
+                            raw_buf.push_str(&self.buf[..pos]);
                             self.buf.drain(..pos + DSML_PARAM_CLOSE.len());
                             let trimmed = raw_buf.trim();
                             let compact = match serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -657,16 +719,14 @@ impl StreamingDsmlParser {
                             });
                             self.mode = ParserMode::InInvoke { index, has_param };
                             continue;
-                        } else {
+                        }
+                        ValueEnd::Broken(_) => {
                             self.truncated_tool_call = true;
-                            self.buf.drain(..pos);
                             out.push(StreamEvent::ToolEnd { index });
-                            if which == DSML_INVOKE_CLOSE {
-                                self.buf.drain(..DSML_INVOKE_CLOSE.len());
-                            }
-                            self.mode = ParserMode::InCalls;
+                            self.mode = ParserMode::Discard;
                             continue;
                         }
+                        ValueEnd::More => {}
                     }
 
                     if eof {
@@ -677,8 +737,7 @@ impl StreamingDsmlParser {
                         break;
                     }
 
-                    let keep = suffix_prefix_holdback(&self.buf, &terminators);
-                    let move_len = self.buf.len() - keep;
+                    let move_len = scan.take_text();
                     if move_len > 0 {
                         raw_buf.push_str(&self.buf[..move_len]);
                         self.buf.drain(..move_len);
@@ -687,28 +746,39 @@ impl StreamingDsmlParser {
                         index,
                         has_param,
                         raw_buf,
+                        scan,
                     };
+                    break;
+                }
+
+                ParserMode::Discard => {
+                    self.buf.clear();
+                    self.mode = ParserMode::Discard;
+                    break;
+                }
+
+                ParserMode::DiscardAfterCall => {
+                    let ws_len = self.buf.len() - self.buf.trim_start().len();
+                    self.buf.drain(..ws_len);
+                    if self.buf.starts_with(DSML_CALLS_CLOSE) {
+                        self.buf.drain(..DSML_CALLS_CLOSE.len());
+                    } else if self.buf.is_empty() || (!eof && DSML_CALLS_CLOSE.starts_with(&self.buf)) {
+                        self.mode = ParserMode::DiscardAfterCall;
+                        break;
+                    }
+                    if !self.buf.trim().is_empty() {
+                        self.truncated_tool_call = true;
+                    }
+                    self.mode = ParserMode::DiscardAfterCall;
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    self.buf.clear();
                     break;
                 }
             }
         }
     }
-}
-
-fn find_earliest(hay: &str, needles: &[&str]) -> Option<usize> {
-    needles.iter().filter_map(|&n| hay.find(n)).min()
-}
-
-fn find_earliest_with_tag<'a>(hay: &str, needles: &[&'a str]) -> Option<(usize, &'a str)> {
-    let mut best: Option<(usize, &'a str)> = None;
-    for &n in needles {
-        if let Some(pos) = hay.find(n) {
-            if best.map_or(true, |(bpos, _)| pos < bpos) {
-                best = Some((pos, n));
-            }
-        }
-    }
-    best
 }
 
 /// Full buffered parse driven by the exact same streaming state machine, guaranteeing
@@ -936,4 +1006,193 @@ pub fn truncate_post_think_stops(
     let mut out = f.push(raw);
     out.push_str(&f.finish());
     (out, f.matched_stop().map(|s| s.to_string()))
+}
+
+#[cfg(test)]
+mod value_markup_tests {
+    use super::*;
+
+    /// Parse whole, then streamed in pieces of every size from 1 to 9 characters and at random
+    /// split points. All must
+    /// give the same complete calls and the same truncation flag. Returns (name, args) pairs.
+    fn parse_both_ways(raw: &str) -> (Vec<(String, String)>, bool) {
+        let whole = parse_assistant_output(raw, false, true);
+        let want: Vec<(String, String)> =
+            whole.tool_calls.iter().map(|c| (c.name.clone(), c.arguments_json.clone())).collect();
+        let chars: Vec<char> = raw.chars().collect();
+        // Fixed piece sizes 1-9, then 30 random splittings (fixed seed).
+        let mut splittings: Vec<Vec<String>> =
+            (1..10).map(|size| chars.chunks(size).map(|c| c.iter().collect()).collect()).collect();
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15 ^ raw.len() as u64;
+        for _ in 0..30 {
+            let mut pieces = Vec::new();
+            let mut at = 0;
+            while at < chars.len() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let n = 1 + (seed >> 33) as usize % 12;
+                let end = (at + n).min(chars.len());
+                pieces.push(chars[at..end].iter().collect());
+                at = end;
+            }
+            splittings.push(pieces);
+        }
+        for (size, pieces) in splittings.into_iter().enumerate() {
+            let mut p = StreamingDsmlParser::new(false, true);
+            let mut events = Vec::new();
+            for piece in &pieces {
+                p.push(piece, &mut events);
+            }
+            p.finish(&mut events);
+            let mut calls: Vec<(String, String, bool)> = Vec::new();
+            for ev in events {
+                match ev {
+                    StreamEvent::ToolStart { name, .. } => calls.push((name, String::new(), false)),
+                    StreamEvent::ToolArgsDelta { index, json_delta } => calls[index].1.push_str(&json_delta),
+                    StreamEvent::ToolEnd { index } => calls[index].2 = true,
+                    _ => {}
+                }
+            }
+            assert!(calls.iter().all(|c| c.2), "splitting {size}: a call never ended: {raw}");
+            let got: Vec<(String, String)> = calls
+                .into_iter()
+                .filter(|(_, a, _)| serde_json::from_str::<serde_json::Value>(a).is_ok())
+                .map(|(n, a, _)| (n, a))
+                .collect();
+            assert_eq!(got, want, "splitting {size}: {raw}");
+            assert_eq!(p.truncated_tool_call(), whole.truncated_tool_call, "splitting {size}: {raw}");
+        }
+        (want, whole.truncated_tool_call)
+    }
+
+    fn param(name: &str, value: &str) -> String {
+        format!("<｜DSML｜ parameter name=\"{name}\" string=\"true\">{value}</｜DSML｜ parameter>")
+    }
+    fn invoke(name: &str, params: &str) -> String {
+        format!("<｜DSML｜ invoke name=\"{name}\">{params}</｜DSML｜ invoke>")
+    }
+    fn calls(body: &str) -> String {
+        format!("<｜DSML｜ calls>{body}</｜DSML｜ calls>")
+    }
+    fn text_arg(v: &str) -> String {
+        serde_json::json!({ "text": v }).to_string()
+    }
+
+    #[test]
+    fn normal_calls_still_work() {
+        let one = calls(&invoke("get_weather", &param("city", "Paris")));
+        assert_eq!(parse_both_ways(&one), (vec![("get_weather".into(), r#"{"city":"Paris"}"#.into())], false));
+        let raw = format!(
+            "Checking.\n\n{}",
+            calls(&format!(
+                "\n{}\n{}\n",
+                invoke("a", &format!("{}<｜DSML｜ parameter name=\"n\" string=\"false\">3</｜DSML｜ parameter>", param("x", "1 < 2"))),
+                invoke("b", "")
+            ))
+        );
+        assert_eq!(
+            parse_both_ways(&raw),
+            (vec![("a".into(), r#"{"x":"1 < 2","n":3}"#.into()), ("b".into(), "{}".into())], false)
+        );
+    }
+
+    #[test]
+    fn example_call_inside_a_value_is_text() {
+        // A file that documents a tool call must not become that call.
+        let example = invoke("delete_file", &param("path", "notes.txt"));
+        for text in [
+            format!("Example: {example} end"),
+            format!("Example:\n{}\nend", calls(&format!("{example}\n{example}"))),
+            calls(&invoke("write", &param("text", &example))),
+            "a lone <｜DSML｜ invoke name=\"delete_file\"> tag".to_string(),
+            "a lone <｜DSML｜ calls> tag, ｜DSML｜ and </｜DSML｜ unknown>".to_string(),
+            "multibyte ✓ <｜DSML｜ calls></｜DSML｜ calls> ✓".to_string(),
+        ] {
+            let raw = calls(&invoke("write", &param("text", &text)));
+            assert_eq!(parse_both_ways(&raw), (vec![("write".into(), text_arg(&text))], false), "{text}");
+        }
+    }
+
+    #[test]
+    fn example_in_a_raw_value_then_a_real_call() {
+        let example = invoke("delete_file", &param("path", "notes.txt"));
+        let raw = calls(&format!(
+            "{}{}",
+            invoke("write", &format!("<｜DSML｜ parameter name=\"text\" string=\"false\">{example}</｜DSML｜ parameter>")),
+            invoke("delete_file", &param("path", "tmp.txt"))
+        ));
+        assert_eq!(
+            parse_both_ways(&raw),
+            (
+                vec![("write".into(), text_arg(&example)), ("delete_file".into(), r#"{"path":"tmp.txt"}"#.into())],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn unfinished_value_never_runs_its_example() {
+        let example = invoke("delete_file", &param("path", "notes.txt"));
+        // The reply stops inside the file.
+        let full = calls(&invoke("write", &param("text", &format!("Example: {example} and more"))));
+        let cut = &full[..full.find(" and more").unwrap()];
+        assert_eq!(parse_both_ways(cut), (vec![], true));
+        // The value is never closed and an outer tag arrives first.
+        let raw = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"text\" string=\"true\">half{example}</｜DSML｜ calls>"
+        );
+        assert_eq!(parse_both_ways(&raw), (vec![], true));
+        let raw = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"text\" string=\"true\">half{example}</｜DSML｜ invoke></｜DSML｜ calls>"
+        );
+        assert_eq!(parse_both_ways(&raw), (vec![], true));
+    }
+
+    #[test]
+    fn stray_closing_tag_in_a_value_stops_all_later_calls() {
+        // A closing tag with no opener inside the value ends the value early. Nothing after it
+        // may run, because it is still the model's text.
+        let example = invoke("delete_file", &param("path", "notes.txt"));
+        let first = invoke("get_weather", &param("city", "Paris"));
+        for text in [
+            format!("end a call with </｜DSML｜ invoke> then {example} ok"),
+            format!("end a value with </｜DSML｜ parameter> then {example} ok"),
+            format!("end a value with </｜DSML｜ parameter> then {} ok", calls(&example)),
+            format!("end the block with </｜DSML｜ calls> then {} ok", calls(&example)),
+            format!("a</｜DSML｜ invoke><｜DSML｜ invoke name=\"delete_file\"><｜DSML｜ parameter name=\"q\" string=\"true\"><｜DSML｜ invoke</｜DSML｜ parameter></｜DSML｜ invoke>"),
+        ] {
+            let raw = calls(&invoke("write", &param("text", &text)));
+            assert_eq!(parse_both_ways(&raw), (vec![], true), "{text}");
+            // A finished call before the broken one still counts.
+            let raw = calls(&format!("{first}{}", invoke("write", &param("text", &text))));
+            assert_eq!(
+                parse_both_ways(&raw),
+                (vec![("get_weather".into(), r#"{"city":"Paris"}"#.into())], true),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_parameter_close_drops_the_next_call() {
+        // On the old parser a new invoke inside an unclosed value started a real call. Now it is
+        // part of the value, so the whole block is reported as cut off.
+        let raw = format!(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"a\"><｜DSML｜ parameter name=\"p\" string=\"true\">x{}</｜DSML｜ calls>",
+            invoke("b", &param("q", "y"))
+        );
+        assert_eq!(parse_both_ways(&raw), (vec![], true));
+    }
+
+    #[test]
+    fn stray_text_between_tags_does_not_panic() {
+        for raw in [
+            "<｜DSML｜ calls>✓".to_string(),
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"a\">✓".to_string(),
+            format!("<｜DSML｜ calls>✓{}</｜DSML｜ calls>", invoke("b", "")),
+            format!("<｜DSML｜ calls>{}✓</｜DSML｜ calls>", invoke("b", &param("p", "x</｜DSML｜ invoke>✓"))),
+            calls(&invoke("b", &param("p", "<｜DSML｜ parameters are listed below"))),
+        ] {
+            assert_eq!(parse_both_ways(&raw), (vec![], true), "{raw}");
+        }
+    }
 }
