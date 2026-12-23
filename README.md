@@ -6,8 +6,9 @@ Unified, frontier-speed CUDA & Blackwell inference runtime for **JANGHT** (`JANG
 
 | Topology | Model | Engine | Transport / Speculative / Context |
 |---|---|---|---|
-| **1× DGX Spark** (`TP=1`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4` | `engines/ds41j` | Single GB10 UMA (`12.0 s` load, `13.1 GiB` free), Certified INT4+FP8/FP16 Hybrid Decode, Adaptive Iterative DSpark + Baker-Renaming SAM + HFD-1214 Lite, Native 1214 VL, **1M Context (`905.8 MiB` paged FP4 KV)**, NVMe `io_uring` Engram |
-| **2× DGX Spark** (`TP=2`, RoCEv2) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Auto-detected & auto-paired dual-rail ConnectX-7 200GbE/400GbE RoCEv2 (`12.3 s` load, `10.5 GiB` free/rank), Adaptive Iterative DSpark + Y-Tree + SAM + HFD-1214 Lite, Native 1214 VL, **1M Context (`905.8 MiB` paged FP4 KV)**, Rank-0 NVMe `io_uring` + RoCE Engram |
+| **1× DGX Spark** (`TP=1`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4` | `engines/ds41j` | Single GB10 UMA (`12.0 s` load, `13.1 GiB` free), Certified INT4+FP8/FP16 Hybrid Decode, Adaptive Iterative DSpark + Baker-Renaming SAM + HFD-1214 Lite, Native 1214 VL, **1M Context (`901.6–905.8 MiB` paged FP4 KV)**, NVMe `io_uring` Engram |
+| **2× DGX Spark** (`TP=2`, RoCEv2) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` / `JANGHT1.4` | `engines/ds41j` | Auto-detected & auto-paired dual-rail ConnectX-7 200GbE/400GbE RoCEv2 (`6.6–12.3 s` load), Adaptive Iterative DSpark + Y-Tree + SAM + HFD-1214 Lite, Native 1214 VL, **1M Context (`901.6–905.8 MiB` paged FP4 KV)**, Rank-0 NVMe `io_uring` + RoCE Engram |
+| **4× DGX Spark** (`TP=4`, Switchless 2-Hop RoCEv2) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED` *(Native `MXFP4` + `MXFP8` + `BF16`)* | `engines/ds41j` | Clean-room auto-paired 4-node switchless dual-rail ConnectX-7 2-hop RoCEv2 ring (`800 Gbps`/node, `13.9 us` Graph AR), native Blackwell `MXFP4` MoE TC + `FP8` prefill AG + 16K/32K chunks (`12.5 s` load, `17.2 GiB` free/rank), Adaptive DSpark + SAM, Native 1214 VL, **1M Context (`901.6 MiB` paged FP4 KV)**, Rank-0 NVMe `io_uring` + RoCE Engram |
 | **4× DGX Spark** (`TP=4`, RoCEv2) | `dealignai/Ergo-UNCENSORED-JANGHT3.0` / `Kimi-K3.1-Pro-CYBER-JANGT` | `engines/ergo`, `engines/kimi` | `ergospark` (512B INT4-g32 TC + Top-256 LM Head + Ref-Counted Agentic Cache 2.0 + 8/8-warp FP8 Attn + `K ≤ 24` DSpark + 1M Anchor-Tracked Baker `SkeletonSam`) / `k3spark` (Zero-Prep `W8A16-BF16` TC + Top-256 LM Head + Fused GLU/FP8-wire Prefill + GPU D2D Agentic Cache 2.0 + `K ≤ 8` DFlash2 + 1M Anchor-Tracked Baker `SkeletonSam`) |
 | **4× RTX PRO 6000** (`TP=4, DCP=4`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Staged PCIe Gen5 P2P + 1-shot AR+mHC + CE-overlapped prefill, Blackwell TC DSpark + `COPY=32` SAM, Native 1214 VL, **1M Context (`903.0 MiB` cluster / `225.7 MiB/GPU`)**, 0 HostMapped |
 | **2× RTX PRO 6000** (`TP=2, DCP=2`) | `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0` | `engines/ds41j` | Staged PCIe Gen5 P2P + cold-first tiered HostMapped (`5/40` MoE layers), 1M Context (`450.4 MiB/GPU`), VL + DSpark |
@@ -18,12 +19,16 @@ Unified, frontier-speed CUDA & Blackwell inference runtime for **JANGHT** (`JANG
 
 Measured end-to-end via live `janght-serve` HTTP streaming (`DS41J_PROFILE=0`, 3-run medians after warmup) on **NVIDIA DGX Spark (`GB10`, 48 SMs, 273 GB/s LPDDR5X UMA, 121 GiB)** with full 1M KV pool (`905.8 MiB` paged FP4 = `906 B/tok`), SSD-resident NVMe `io_uring` Engram (`O_DIRECT` 512 B aligned), and **100% 0-ULP greedy exact parity** (`AR full == AR certified == Speculative == Batch4`). On `2×` Spark, dual-rail ConnectX-7 200GbE RoCEv2 links are auto-paired at startup with `--verbs` omitted.
 
-### Decode, Cold Prefill & Concurrent Batching (`1×` & `2×` DGX Spark)
+### Decode, Cold Prefill & Concurrent Batching (`1×`, `2×` & `4×` DGX Spark)
 
-| Profile | Load / Free RAM | Pure AR (`B=1`) | DSpark+SAM Decode (`Prose / Code Py / Code REST / JSON API / JSON Structured`) | Cold Prefill (`16K / 32K / 64K`) | Concurrent Batching (`×2 / ×3 / ×4` Agg) |
-|---|---|---:|---|---:|---:|
-| **`2x-3.0`** (`2×` Spark, RoCEv2) | `12.34 s` / `10.51 GiB` | **`45.03 tok/s`** | **`61.32 / 102.43 / 108.75 / 100.93 / 155.26`** tok/s *(peak `160.4`)* | **`3,683 / 3,979 / 4,081`** pp/s | **`93.45 / 108.94 / 120.38`** tok/s *(cold wall `90.5 / 106.5 / 117.4`)* |
-| **`1x-1.4`** (`1×` Spark, UMA) | `12.00 s` / `13.10 GiB` | **`32.20 tok/s`** | **`43.30 / 78.56 / 74.64 / 82.46 / 122.69`** tok/s | **`2,487 / 2,667 / 2,747`** pp/s | **`65.37 / 80.03 / 96.24`** tok/s *(cold wall)* |
+| Profile | Load / Free RAM | Pure AR (`B=1`) | DSpark+SAM Decode (`Prose / Code / JSON / Reason / SAM`) | Cold Prefill (`8K / 32K / 131K`) | `32K` Warm TTFT / Multi-Turn HTTP | Continuous Batching |
+|---|---|---:|---|---:|---|---|
+| **`4x-native`** (`4×` Spark, 2-Hop RoCEv2, Native `MXFP4`/`MXFP8`/`BF16`) | `12.47 s` / `17.16 GiB` *(w/ VL)* | **`63.83 tok/s`** *(peak `65.34`)* | **`95.5 / 103.2 / 106.4 / 83.1 / 240.3`** tok/s *(peak `250.0`)* | **`6,183 / 8,178 / 8,871`** pp/s *(`9,134` @ `chunk=32K`)* | **`205.9 ms`** (`20.4×`) · Live HTTP `~30K`: **`8,184 pp/s`** cold, **`203.9 ms`** warm, **`129.4 tok/s`** | `B=4/8/16`: **`145.4 / 200.4 / 213.9`** tok/s |
+| **`2x-1.4`** (`2×` Spark, RoCEv2, `JANGHT1.4`) | `6.60 s` / `54.39 GiB` | **`61.04 tok/s`** | **`90.3 / 100.8 / 114.5 / 104.0 / 298.5`** tok/s *(32K/131K: `137.5 / 134.6`)* | **`4,909 / 5,661 / 5,682`** pp/s | **`161.8 ms`** (`35.9×`) | `B=4/8/16`: **`194.7 / 247.1 / 263.0`** tok/s |
+| **`2x-3.0`** (`2×` Spark, RoCEv2, `JANGHT3.0`, live HTTP) | `12.34 s` / `10.51 GiB` | **`45.03 tok/s`** | **`61.3 / 102.4–108.8 / 100.9–155.3`** tok/s *(peak `160.4`)* | **`3,683 / 3,979 / 4,081`** pp/s *(16K/32K/64K)* | **`185.0 ms`** (`40.1×`) | `B=2/3/4`: **`93.5 / 108.9 / 120.4`** tok/s |
+| **`1x-1.4`** (`1×` Spark, UMA, `JANGHT1.4`) | `12.03 s` / `9.08–13.10 GiB` | **`36.39 tok/s`** *(HTTP `32.2`)* | **`53.3 / 63.2 / 71.7 / 58.0 / 221.7`** tok/s *(HTTP JSON `122.7`)* | **`3,039 / 3,490 / 3,444`** pp/s *(HTTP `2.75K`)* | **`258.4 ms`** (`37.9×`, HTTP `219.6 ms`) | `B=4/8/16`: **`113.0 / 160.8 / 160.7`** tok/s |
+
+> **Hardware roofline note (`4x-native` on GB10):** Each DGX Spark (`GB10`, 48 SMs, 273 GB/s UMA) peaks at `122.9 TFLOPS` on mixed `FP8×FP4` (`mma.m16n8k32.e4m3.e2m1`). At `M=16384`, 20 native Encoder layers + sparse FlashAttention + mHC + Indexer require `~1.25 s` of pure serial GPU compute (`~12.5–13K pp/s` silicon floor before interconnect). Achieving **`8,871–9,134 pp/s`** end-to-end (including full NVMe Engram and switchless 2-hop RoCEv2) sustains **`>70%`** of GB10's absolute silicon ceiling with 100% 0-ULP bit-exactness, **0 register spills** across `1,194` compiled `sm_120a;sm_121a` kernel variants, and all 6 routed experts active.
 
 ### Long-Context Scaling to `1,000,000+` Tokens, NIAH & 0-ULP Prefix Caching (`1×` & `2×` DGX Spark)
 
@@ -84,12 +89,15 @@ Prebuilt `aarch64` DGX Spark binaries are included in `bin/dgx-spark/` (or rebui
 # 2. (Optional) Build from source for sm_121a (or pass --cuda-arch "120a;121a" for dual-arch)
 ./janght-spark install
 
-# 3. Pack HuggingFace weights once (--tp 1 for JANGHT1.4 on 1x Spark, --tp 2 for JANGHT3.0 on 2x Spark)
+# 3. Pack HuggingFace weights once (--tp 1 for JANGHT1.4 on 1x Spark, --tp 2 for JANGHT3.0 on 2x Spark,
+#    or --tp 4 / --profile 4x-native for native MXFP4/MXFP8/BF16 DeepSeek-V4.1-Flash-1214 on 4x Spark)
 ./janght-spark pack --model /path/to/DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0 --out ~/models/janght-packs/1214-janght30-tp2 --tp 2
+# ./janght-spark pack --profile 4x-native --model /path/to/DeepSeek-V4.1-Flash-1214-UNCENSORED --out ~/models/ds41-native-tp4
 
 # 4. Start unified server (auto-selects 2x-3.0 when a CX7 peer is paired, or 1x-1.4 standalone;
-#    also supports --profile 4x-ergo and --profile 4x-kimi)
+#    also supports --profile 4x-native, --profile 4x-ergo, and --profile 4x-kimi)
 ./janght-spark start --profile auto --port 8080 --engram-dir ~/models/engram
+# ./janght-spark start --profile 4x-native --peers 10.10.100.1:29620,10.10.100.2:29620,10.10.100.3:29620,10.10.100.4:29620 --engram-dir ~/models/engram --vision
 ./janght-spark status
 ./janght-spark logs 50
 ./janght-spark restart
@@ -122,8 +130,8 @@ Prebuilt `aarch64` DGX Spark binaries are included in `bin/dgx-spark/` (or rebui
 ## Architecture Highlights (`engines/ds41j`)
 
 - **DGX Spark GB10 UMA Frontier Stack (`sm_121a`, strictly guarded by `is_uma` / `sms <= 64`)**:
-  - **Auto-Paired Dual-Rail ConnectX-7 RoCEv2**: Automatic `/24` subnet HCA pairing (`DirectComm` + `scripts/discover_sparks.sh`), GPU-driven ring AllReduce (`<= 16 KiB` single-rail low-latency / `>= 16 KiB` dual-rail striped), startup full-embed replication (0 embed AllReduce), TP=2 row-sharded `engram_wkv`, and 11-segment CUDA-Graph capture over RoCEv2.
-  - **Bandwidth-Optimal UMA Decode**: INT4-g32 dense decode shadow (`ds41j_spark_i4.cu`), Certified INT4 LM Head with exact Cauchy-Schwarz fallback (`100%` 0-ULP greedy parity), register-shaved 128-reg 0-spill 4-CTA/SM grouped Blackwell JANGT/JANGH MoE (`k_jangh_down_grouped`, `M <= 48`), and `8.5 GB/s` single-slab UMA weight load (`12.0–12.3 s`).
+  - **Auto-Paired Dual-Rail ConnectX-7 RoCEv2 (`TP=2` & Clean-Room Switchless `TP=4` 2-Hop Ring)**: Automatic `/24` subnet HCA pairing (`DirectComm` + `scripts/discover_sparks.sh`), GPU-driven ring AllReduce (`<= 16 KiB` TP2 / `<= 128 KiB` TP4 single-rail low-latency -> `13.9 us` 4-node Graph AR; relay-first `P=4` dual-rail pipelined bulk `AllGather`/`ReduceScatter` across 4×200GbE = `800 Gbps`/node), RDMA 2-hop control mailbox (`~30 us` DSpark prep), startup full-embed replication (0 embed AllReduce), `TP=2/4` row-sharded `engram_wkv`, 4× query-sharded prefill indexer, FP8 pre-AllGather `FFN AG` (`2×` lower RoCEv2 wire traffic), and 11-segment CUDA-Graph capture over RoCEv2.
+  - **Bandwidth-Optimal UMA Decode & Native Blackwell `MXFP4` MoE**: Native `MXFP4` routed expert decode (`246.7 GB/s` = `90.4%` of GB10 DRAM peak) & XOR-swizzled `ldmatrix` TC prefill with fused 0-ULP BF16→MXFP8 SwiGLU epilogue (`ds41j_janght_moe.cu`), INT4-g32 dense decode shadow (`ds41j_spark_i4.cu`), Union-Mask single-pass Certified INT4 LM Head with exact Cauchy-Schwarz fallback (`12.9×` faster at `M=5..7`, `100%` 0-ULP greedy parity), register-shaved 128-reg 0-spill 4-CTA/SM grouped Blackwell JANGT/JANGH MoE (`k_jangh_down_grouped`, `M <= 48`), and `8.5–9.1 GB/s` single-slab UMA weight load (`12.0–12.5 s`).
   - **Frontier Adaptive Speculative Decoding**: Iterative multi-block DSpark with Platt-calibrated `mtp_2_confidence_head` renewal planner (`B=1` + `B=2..8` knapsack), Zero-Duplicate Y-Tree fork inside CUDA Graphs, Baker-renaming & diff-verified Skeleton SAM with in-kernel contradiction-gated 2/3/4-gram soft prior, and exact quantized Cauchy-Schwarz HFD-1214 Lite — zero hard draft-depth caps.
 - **Cold Prefill Turbo (`4.08K pp/s` on `2×` Spark, `2.75K` on `1×` Spark; `24.9K` on `4×` RTX PRO, `15.5K` on `2×-1.4`, `10.8K` on `2×-3.0`, `6.5K` on `1×`)**:
   - Exact 0-ULP Causal Decoder Pyramid (`Layers 20..39`), fused FP8-QDQ `128×4` swizzled FlashAttention epilogue, FP8 `mma.m16n8k32` `k_jangt_pf_e4m3_tc` (`BM=64/128`), 2-half Copy-Engine overlapped Encoder on PCIe P2P, and chained cross-chunk NVMe `io_uring` Engram prefetching (`O_DIRECT` 512 B aligned, flat FP8 LRU cache).
@@ -169,6 +177,13 @@ cd engines/ds41j/serve && cargo test --release --locked
 ```
 
 CI runs the same steps on Linux x86_64, Linux arm64 and macOS (`.github/workflows/frontend-tests.yml`).
+
+## Community Contributors
+
+Big thanks to the community contributors whose PRs have been verified on DGX Spark hardware and merged into `janght-cuda` (see [`NOTICE.md`](NOTICE.md) for full details):
+
+- **[@ilonalumina](https://github.com/ilonalumina)** ([Issue #33](https://github.com/jjang-ai/janght-cuda/issues/33) / [PR #34](https://github.com/jjang-ai/janght-cuda/pull/34)) — 2D axial RoPE pairing fix in `ds41j_vision.cu`, restoring exact OCR and fine spatial detail in native 1214 Vision inference.
+- **[@Blackwellboy](https://github.com/Blackwellboy)** ([PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged)) — 20-PR DGX Spark & `ds41j` optimization series (short-prompt decode-path MoE, 8192 prefill chunks, 1-token prompt-cache parity fix, 160-checkpoint UMA cap, TCP spin-poll & RDMA control mailbox, 8-block fused-exchange mHC combine, 2× Spark RoCE row-sharded prefill, L2 dense weight prefetch, side-stream attention/drafter overlap & expert rotation, drafter chain early-stop, measured verify-row pricing, CopyJudge adaptive lookup trust & chain knobs, Y-tree free-slot preservation, seeded `temperature > 0` speculation for 1–8 users, single-exchange `top_k`/`top_p`/`min_p` sampling, and opt-in own-row expert trimming).
 
 ## License & Attribution
 

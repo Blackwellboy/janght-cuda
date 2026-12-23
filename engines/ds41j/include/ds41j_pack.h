@@ -30,7 +30,11 @@ enum class ExpertScheme : uint8_t {
     None   = 0,
     Jangt  = 1,    // JANGT v1 trellis + H128
     Jangh  = 2,    // JANGH v2 OddCubicV2 + H32
+    Mxfp4  = 3,    // Native OCP MXFP4 (E2M1 x2 + 1x32 UE8M0)
 };
+
+// PackHeader::pad0 flag bits (backward-compatible: 0 on all existing JANGHT packs)
+inline constexpr uint32_t kPackFlagBalancedInter = 1u << 0; // I_rank = 2304 / world_size (576 on TP=4!)
 
 enum class PackSection : uint32_t {
     EmbedHead   = 0,
@@ -86,25 +90,39 @@ struct MxFp8Linear {
     int K = 0;
     // Optional DGX Spark UMA (273 GB/s LPDDR5X) INT4-g32 decode shadow (nullptr / 0 B on RTX PRO!)
     const uint32_t* w_i4 = nullptr;         // [N, K/8] biased-unsigned 4-bit nibbles
-    const void*     s_i4 = nullptr;         // [N, K/32] FP16 scales
+    const void*     s_i4 = nullptr;         // [N, K/32] uint8_t relative group-32 scales (0..255)
+    const float*    r_i4 = nullptr;         // [N] FP32 per-row scale multiplier (applied once at epilogue!)
+    // Optional DGX Spark UMA Blackwell 345-TFLOPS NVFP4 (VEC16_UE4M3) prefill shadow (nullptr / 0 B on RTX PRO!)
+    const uint8_t*  w_nvfp4 = nullptr;      // [N, K/2] packed E2M1 nibbles (lo=even k, hi=odd k)
+    const uint8_t*  s_nvfp4 = nullptr;      // [N_pad, K/16_pad] 128x4 swizzled E4M3 scales
+    float           nvfp4_gscale = 0.0f;    // Global FP32 scale factor for cuBLASLt NVFP4
     bool valid() const noexcept { return weight != nullptr && scales_raw != nullptr && N > 0 && K > 0; }
 };
 
 struct AffineLinear {
-    const uint32_t* weight = nullptr;       // [N, K*bits/32]
+    const uint32_t* weight = nullptr;       // [N, K*bits/32] (when bits in {6, 8})
     const void*     scales = nullptr;       // BF16 [N, K/64]
     const void*     biases = nullptr;       // BF16 [N, K/64]
+    const void*     bf16_weight = nullptr;  // BF16 [N, K] (when bits == 16, native unquantized checkpoint)
     const void*     add_bias = nullptr;     // optional BF16 [N] (vision/aligner)
     int N = 0;
     int K = 0;
-    int bits = 0;                           // 6 or 8
+    int bits = 0;                           // 6, 8, or 16 (native BF16)
     int group_size = 64;
     // Optional DGX Spark UMA INT4-g32 DSpark proposal LM head shadow (nullptr on RTX PRO!)
     const uint32_t* w_i4 = nullptr;         // [N, K/8]
-    const void*     s_i4 = nullptr;         // [N, K/32] FP16
-    const float*    row_err_l2 = nullptr;   // optional [N]
-    const float*    row_w_l2   = nullptr;   // optional [N]
-    bool valid() const noexcept { return weight != nullptr && scales != nullptr && biases != nullptr; }
+    const void*     s_i4 = nullptr;         // [N, K/32] FP16 group-32 scales (tight Cauchy-Schwarz bounds!)
+    const void*     row_err_l2 = nullptr;   // optional [N, 8] FP16 (8-chunk Cauchy-Schwarz err norms, rounded UP!)
+    const void*     row_w_l2   = nullptr;   // optional [N, 8] FP16 (8-chunk Cauchy-Schwarz w_hat norms, rounded UP!)
+    // Optional DGX Spark UMA Certified INT8-g32 Target LM head shadow for BF16 head (bits == 16; 18x tighter bounds -> ~0.68 ms!)
+    const int8_t*   w_i8          = nullptr; // [N/8, K/64, 32, 16] pre-swizzled even/odd signed INT8
+    const void*     s_i8          = nullptr; // [N/8, K/64, 16] FP16 group-32 scales (pre-swizzled for m16n8k32)
+    const void*     row_err_l2_i8 = nullptr; // [N, 8] FP16 (8-chunk Cauchy-Schwarz err norms, rounded UP!)
+    const void*     row_w_l2_i8   = nullptr; // [N, 8] FP16 (8-chunk Cauchy-Schwarz w_hat norms, rounded UP!)
+    bool valid() const noexcept {
+        if (bits == 16) return bf16_weight != nullptr && N > 0 && K > 0;
+        return weight != nullptr && scales != nullptr && biases != nullptr;
+    }
 };
 
 struct ExpertProjWeights {
@@ -126,11 +144,15 @@ struct ExpertProjWeights {
     int jh_bits = 0;                        // 2, 3, 4
     const uint32_t* tq2_packed = nullptr;   // [E, N, K*bits/32]
     const void*     tq2_scales = nullptr;   // F16 [E, N]
+    // Native MXFP4 (OCP E2M1 x2 + 1x32 UE8M0) fields
+    const uint8_t*  mxfp4_weight = nullptr; // [E, N, K/2] packed e2m1x2 (lo nibble = even k, hi nibble = odd k)
+    const uint8_t*  mxfp4_scales = nullptr; // [E, N, K/32] row-major UE8M0 scales
     bool is_host_mapped = false;            // true if packed weights live in pinned zero-copy HostMapped RAM
 };
 
 struct HcWeights {
     const float*  fn       = nullptr;       // [24, 20480] F32
+    const void*   fn_bf16  = nullptr;       // Optional prefill BF16 [24, 20480] shadow (exact __floats2bfloat162_rn of fn, 0-ULP!)
     const int8_t* fn_i8    = nullptr;       // Optional Spark UMA per-row INT8 [24, 20480] decode shadow
     const float*  fn_i8_sc = nullptr;       // [24] F32 per-row scales
     const float*  scale    = nullptr;       // [3] F32
@@ -260,6 +282,8 @@ struct LoadedRankWeights {
     size_t   d_swz_bytes = 0;
     uint8_t* d_int4_slab = nullptr;         // Optional Spark UMA INT4/INT8 decode shadow slab (nullptr on RTX PRO)
     size_t   d_int4_bytes = 0;
+    uint8_t* d_nvfp4_slab = nullptr;        // Optional Spark UMA NVFP4 prefill dense shadow slab (nullptr on RTX PRO)
+    size_t   d_nvfp4_bytes = 0;
     bool     is_uma = false;                // true on unified-memory GPUs (DGX Spark GB10)
     int      offloaded_moe_layers = 0;
 

@@ -311,6 +311,7 @@ private:
     bool disable_spec_ = false;
     bool disable_graphs_ = false;
     int max_prefill_chunk_ = 2048;
+    int prefill_piece(int start_pos, int end) const;
     int heads_local_ = 64;
     int o_groups_local_ = 8;
     int i_rank_ = 2304;
@@ -342,7 +343,24 @@ private:
     cudaEvent_t  ev_moe_comb_[2] = {nullptr, nullptr};
     cudaEvent_t  ev_ffn_rs_[2]   = {nullptr, nullptr};
     LoadedRankWeights weights_;
-    uint8_t*     d_embed_full_slab_ = nullptr; // Startup-replicated full embed on 2x Spark RoCEv2 (0 B on 1x/RTX PRO)
+    uint8_t*     d_embed_full_slab_ = nullptr; // Startup-replicated full embed on 2x/4x Spark RoCEv2 (0 B on 1x/RTX PRO)
+    // Wave 2B (credit @Blackwellboy PRs #48/#50/#51 + NVFP4): Data-Parallel all-64-head encoder attention
+    // + whole shared expert on each Spark's own M/4 rows + 128-row boundary SWA KV tail!
+    struct FullAttn {
+        MxFp8Linear wq_b, wo_a, wo_b;
+        const float* attn_sink = nullptr;
+        MxFp8Linear shared_w1, shared_w3, shared_w2;
+    };
+    std::vector<FullAttn> full_attn_;
+    bool           kv_tail_          = false;
+    bool           own_shared_       = false;
+    __nv_bfloat16* d_kv_tail_        = nullptr; // [kMaxWorld][kSwaWindow][kHeadDim]
+    uint8_t*       d_full_attn_slab_ = nullptr;
+    uint8_t*       d_full_attn_parts_= nullptr; // startup gather scratch (freed after gather)
+    size_t         full_attn_bytes_  = 0;
+    bool alloc_full_attn(bool with_shared, bool with_nvfp4);
+    void drop_full_attn();
+    template <typename G> void gather_full_attn(bool with_shared, bool with_nvfp4, G&& gather);
     AffineLinear embed_active_{};
     int          embed_vocab_off_ = 0;
     dspark::C1StepTimeModel step_tm_{};

@@ -91,21 +91,29 @@ struct C1StepTimeModel {
     int    draft_obs            = 0;
 
     void init_priors(int world_size) noexcept {
-        if (world_size >= 2) {
-            verify_base_ms       = 22.5;
-            verify_prior_base_ms = 22.5;
-            verify_slope_ms      = 3.9;
-            verify_batch_slot_ms = 2.0;
-            draft_base_ms        = 1.5;
-            draft_per_k_ms       = 0.06;
+        if (world_size >= 4) {
+            verify_base_ms       = 13.0;
+            verify_prior_base_ms = 13.0;
+            verify_slope_ms      = 2.65;
+            verify_batch_slot_ms = 0.65;
+            draft_base_ms        = 2.05;
+            draft_per_k_ms       = 0.12;
+            draft_b_slope        = 0.18;
+        } else if (world_size >= 2) {
+            verify_base_ms       = 17.5;
+            verify_prior_base_ms = 17.5;
+            verify_slope_ms      = 3.25;
+            verify_batch_slot_ms = 1.6;
+            draft_base_ms        = 1.45;
+            draft_per_k_ms       = 0.05;
             draft_b_slope        = 0.22;
         } else {
-            verify_base_ms       = 29.5;
-            verify_prior_base_ms = 29.5;
-            verify_slope_ms      = 5.2;
-            verify_batch_slot_ms = 2.5;
-            draft_base_ms        = 2.1;
-            draft_per_k_ms       = 0.09;
+            verify_base_ms       = 27.6;
+            verify_prior_base_ms = 27.6;
+            verify_slope_ms      = 5.10;
+            verify_batch_slot_ms = 2.2;
+            draft_base_ms        = 2.05;
+            draft_per_k_ms       = 0.08;
             draft_b_slope        = 0.25;
         }
         m1_obs     = 0;
@@ -115,18 +123,24 @@ struct C1StepTimeModel {
 
     static double eff_dm_fn_f(double M, int B = 1) noexcept {
         if (M <= 1.0) return 0.0;
-        const double sb = (B <= 1) ? 1.0 : (1.0 + 0.04 * static_cast<double>(B - 1));
+        const double sb = (B <= 1) ? 1.0 : (1.0 + 0.015 * static_cast<double>(std::min(B - 1, 15)));
         const double b1 = 3.0 * sb;
         const double b2 = 4.0 * sb;
         const double b3 = 8.0 * sb;
+        const double b4 = 16.0;
+        const double b5 = 32.0;
         const double dm = M - 1.0;
         const double d1 = (dm < b1) ? dm : b1;
         const double r1 = (dm > b1) ? (dm - b1) : 0.0;
         const double d2 = (r1 < b2) ? r1 : b2;
         const double r2 = (r1 > b2) ? (r1 - b2) : 0.0;
         const double d3 = (r2 < b3) ? r2 : b3;
-        const double d4 = (r2 > b3) ? (r2 - b3) : 0.0;
-        return d1 + 0.65 * d2 + 0.45 * d3 + 0.34 * d4;
+        const double r3 = (r2 > b3) ? (r2 - b3) : 0.0;
+        const double d4 = (r3 < b4) ? r3 : b4;
+        const double r4 = (r3 > b4) ? (r3 - b4) : 0.0;
+        const double d5 = (r4 < b5) ? r4 : b5;
+        const double r5 = (r4 > b5) ? (r4 - b5) : 0.0;
+        return d1 + 0.68 * d2 + 0.50 * d3 + 0.24 * d4 + 0.14 * d5 + 0.09 * r5;
     }
 
     static double eff_dm_fn(int M, int B = 1) noexcept {
@@ -144,7 +158,7 @@ struct C1StepTimeModel {
         }
         if (M == 1) {
             const double alpha = (m1_obs < 4) ? 0.35 : 0.15;
-            verify_base_ms = std::max(10.0, std::min(80.0, (1.0 - alpha) * verify_base_ms + alpha * ms));
+            verify_base_ms = std::max(4.0, std::min(80.0, (1.0 - alpha) * verify_base_ms + alpha * ms));
             ++m1_obs;
         } else {
             const double alpha = (verify_obs < 8) ? 0.20 : 0.10;
@@ -152,16 +166,16 @@ struct C1StepTimeModel {
             const double pred = verify_base_ms + verify_slope_ms * eff_dm;
             const double err  = ms - pred;
             if (m1_obs == 0) {
-                const double lo_b = std::max(10.0, 0.85 * verify_prior_base_ms);
+                const double lo_b = std::max(4.0, 0.85 * verify_prior_base_ms);
                 const double hi_b = std::min(80.0, 1.04 * verify_prior_base_ms);
                 verify_base_ms = std::max(lo_b, std::min(hi_b, verify_base_ms + 0.25 * alpha * err));
             }
             if (m1_obs > 0 || M >= 4) {
                 const double obs_slope = (ms - verify_base_ms) / std::max(1.0, eff_dm);
                 const double max_sl = (verify_base_ms < 28.0) ? 6.2 : 8.5;
-                const double clamped_slope = std::max(1.8, std::min(max_sl, obs_slope));
+                const double clamped_slope = std::max(0.6, std::min(max_sl, obs_slope));
                 const double s_alpha = (M >= 4) ? alpha : (0.20 * alpha);
-                verify_slope_ms = std::max(1.8, std::min(max_sl, (1.0 - s_alpha) * verify_slope_ms + s_alpha * clamped_slope));
+                verify_slope_ms = std::max(0.6, std::min(max_sl, (1.0 - s_alpha) * verify_slope_ms + s_alpha * clamped_slope));
             }
         }
         ++verify_obs;
@@ -237,7 +251,9 @@ struct YTreeForkOut {
 struct CopyJudge {
     static constexpr int kClasses = 7;
     float ok[kClasses]{}, bad[kClasses]{};
-    void reset() noexcept {
+    int   world_size_ = 1;
+    void reset(int world_size = 1) noexcept {
+        world_size_ = world_size;
         static constexpr float kPrior[kClasses] = {0.512f, 0.480f, 0.543f, 0.732f, 0.9605f, 0.978f, 0.984f};
         for (int c = 0; c < kClasses; ++c) { ok[c] = 20.0f * kPrior[c]; bad[c] = 20.0f - ok[c]; }
     }
@@ -264,10 +280,13 @@ struct CopyJudge {
         }
         return best_k;
     }
-    // Measured step time of a copy on two Sparks, by rows checked.
-    static double row_ms(int rows) noexcept {
-        static constexpr int    kM[]  = {3, 7, 12, 17, 22, 32};
-        static constexpr double kMs[] = {31.5, 49.2, 71.0, 90.0, 105.5, 149.0};
+    // Measured graphed step time on 1x, 2x, and 4x DGX Spark, by rows checked.
+    double row_ms(int rows) const noexcept {
+        static constexpr int    kM[]     = {3, 7, 12, 17, 22, 32};
+        static constexpr double kMs4x[]  = {20.0, 29.0, 39.5, 48.0, 56.0, 68.0};
+        static constexpr double kMs2x[]  = {24.8, 30.5, 44.5, 53.0, 59.5, 76.0};
+        static constexpr double kMs1x[]  = {38.8, 46.5, 73.5, 86.0, 96.5, 125.0};
+        const double* kMs = (world_size_ >= 4) ? kMs4x : ((world_size_ >= 2) ? kMs2x : kMs1x);
         if (rows <= kM[0]) return kMs[0];
         for (int i = 1; i < 6; ++i)
             if (rows <= kM[i]) return kMs[i - 1] + (kMs[i] - kMs[i - 1]) * (rows - kM[i - 1]) / (kM[i] - kM[i - 1]);
@@ -325,18 +344,18 @@ struct AdaptiveDepthController {
         zero_streak      = 0;
         cooldown_steps   = 0;
         skip_streak      = 0;
-        copies.reset();
+        copies.reset(world_size);
         if (is_uma) {
             if (world_size >= 2) {
-                draft_base_ms    = 1.50f;
-                draft_per_tok_ms = 0.06f;
-                ver_base_ms      = 22.5f;
-                ver_per_tok_ms   = 3.90f;
+                draft_base_ms    = 1.45f;
+                draft_per_tok_ms = 0.05f;
+                ver_base_ms      = 17.5f;
+                ver_per_tok_ms   = 3.25f;
             } else {
-                draft_base_ms    = 2.10f;
-                draft_per_tok_ms = 0.09f;
-                ver_base_ms      = 29.5f;
-                ver_per_tok_ms   = 5.20f;
+                draft_base_ms    = 2.05f;
+                draft_per_tok_ms = 0.08f;
+                ver_base_ms      = 27.6f;
+                ver_per_tok_ms   = 5.10f;
             }
         } else if (world_size >= 4) {
             draft_base_ms    = 0.65f;
@@ -409,12 +428,12 @@ struct alignas(16) DsparkBaseTop2Uma {
 };
 
 struct alignas(16) DsparkUmaMarkovState {
-    int32_t cur_tok[8];
-    int32_t stopped[8];
-    int32_t out_emitted[8];
-    int32_t k_req[8];
-    int32_t out_tok[8][8];
-    float   out_conf[8][8];
+    int32_t cur_tok[16];
+    int32_t stopped[16];
+    int32_t out_emitted[16];
+    int32_t k_req[16];
+    int32_t out_tok[16][8];
+    float   out_conf[16][8];
     int32_t alt_id[8];
     float   alt_gap[8];
     int32_t sp_ctx[4][4];    // [slot 0..3][0..3] live trailing 4-token context for in-graph SAM Soft Prior

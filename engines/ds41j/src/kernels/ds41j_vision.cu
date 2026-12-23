@@ -245,6 +245,11 @@ bool encode_image_1214(
                          static_cast<const __nv_bfloat16*>(vw.patch_bias));
 
     auto run_aff_linear = [&](const __nv_bfloat16* x_in, const AffineLinear& w, __nv_bfloat16* y_out, int rows) {
+        if (w.bits == 16 && w.bf16_weight != nullptr) {
+            kernels::bf16_linear(lt, x_in, static_cast<const __nv_bfloat16*>(w.bf16_weight), y_out, rows, w.N, w.K, s,
+                                 static_cast<const __nv_bfloat16*>(w.add_bias));
+            return;
+        }
         kernels::affine_dequant_to_bf16(w, d_wtmp, s);
         kernels::bf16_linear(lt, x_in, d_wtmp, y_out, rows, w.N, w.K, s,
                              static_cast<const __nv_bfloat16*>(w.add_bias));

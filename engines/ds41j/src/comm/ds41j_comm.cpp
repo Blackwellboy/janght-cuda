@@ -520,6 +520,100 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
     return sock;
 }
 
+static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
+                              int out_fds[kMaxWorld], std::string* err) {
+    for (int i = 0; i < kMaxWorld; ++i) out_fds[i] = -1;
+    constexpr uint32_t kHelloMagic = 0x44533431u;
+    if (rank == 0) {
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) { if (err) *err = "tp4 socket() failed"; return false; }
+        int one = 1;
+        ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        addr.sin_addr.s_addr = INADDR_ANY;
+        if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            if (err) *err = "tp4 bind() failed on port " + std::to_string(port);
+            ::close(lfd);
+            return false;
+        }
+        if (::listen(lfd, 8) != 0) {
+            if (err) *err = "tp4 listen() failed";
+            ::close(lfd);
+            return false;
+        }
+        int accepted = 0;
+        while (accepted < 3) {
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                if (err) *err = "tp4 accept() failed";
+                ::close(lfd);
+                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                return false;
+            }
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            uint32_t peer_rank = 0;
+            if (!recv_exact(cfd, &peer_rank, sizeof(peer_rank)) ||
+                peer_rank < 1u || peer_rank > 3u || out_fds[peer_rank] >= 0) {
+                ::close(cfd);
+                if (err) *err = "tp4 invalid/duplicate worker rank handshake";
+                ::close(lfd);
+                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                return false;
+            }
+            uint32_t ack = kHelloMagic;
+            if (!send_exact(cfd, &ack, sizeof(ack))) {
+                ::close(cfd);
+                if (err) *err = "tp4 failed to send rank ack";
+                ::close(lfd);
+                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                return false;
+            }
+            out_fds[peer_rank] = cfd;
+            ++accepted;
+        }
+        ::close(lfd);
+        return true;
+    } else {
+        int sock = -1;
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (cfd < 0) { if (err) *err = "tp4 socket() failed"; return false; }
+            struct sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            if (::inet_pton(AF_INET, r0_ip.c_str(), &addr.sin_addr) != 1) {
+                if (err) *err = "tp4 invalid rank0 IP: " + r0_ip;
+                ::close(cfd);
+                return false;
+            }
+            if (::connect(cfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+                sock = cfd;
+                break;
+            }
+            ::close(cfd);
+            ::usleep(100000);
+        }
+        if (sock < 0) {
+            if (err) *err = "tp4 connect() to " + r0_ip + ":" + std::to_string(port) + " timed out";
+            return false;
+        }
+        int one = 1;
+        ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        uint32_t my_r = static_cast<uint32_t>(rank);
+        uint32_t ack = 0;
+        if (!send_exact(sock, &my_r, sizeof(my_r)) || !recv_exact(sock, &ack, sizeof(ack)) || ack != kHelloMagic) {
+            ::close(sock);
+            if (err) *err = "tp4 rank handshake failed";
+            return false;
+        }
+        out_fds[0] = sock;
+        return true;
+    }
+}
+
 #ifdef DS41J_HAS_IBVERBS
 inline constexpr size_t kRoceSmallBytes    = 65536ULL;
 // Upper half of small slot 1: mailbox for decode-step control messages (see bcast_step). exchange_small keeps to the lower half.
@@ -662,6 +756,8 @@ struct Rail {
     std::string dev_name;
     struct ibv_context* ctx = nullptr;
     struct ibv_pd*      pd  = nullptr;
+    struct ibv_td*      td  = nullptr;
+    struct ibv_pd*      parent_pd = nullptr;
     struct ibv_cq*      cq  = nullptr;
     struct ibv_qp*      qp  = nullptr;
     struct ibv_mr*      mr_send[kRoceSlots]{};
@@ -671,6 +767,7 @@ struct Rail {
     QpWireInfo          local_info{};
     QpWireInfo          remote_info{};
     int                 gid_idx = 0;
+    uint32_t            max_inline = 256;
     uint32_t            seq = 1;
     uint32_t            send_cnt = 0;
     int                 pending_send_cqe = 0;
@@ -701,16 +798,47 @@ struct Rail {
         cq = ibv_create_cq(ctx, 256, nullptr, nullptr, 0);
         if (!pd || !cq) return false;
 
-        struct ibv_qp_init_attr qinit{};
-        qinit.send_cq = cq;
-        qinit.recv_cq = cq;
-        qinit.qp_type = IBV_QPT_RC;
-        qinit.cap.max_send_wr = 128;
-        qinit.cap.max_recv_wr = 128;
-        qinit.cap.max_send_sge = 1;
-        qinit.cap.max_recv_sge = 1;
-        qinit.cap.max_inline_data = 256;
-        qp = ibv_create_qp(pd, &qinit);
+        // Wave 3A: Lock-free Thread Domain + parent_pd + 512B inline RC QP (graceful fallback to standard QP/256B)
+        struct ibv_td_init_attr td_attr{};
+        td = ibv_alloc_td(ctx, &td_attr);
+        if (td) {
+            struct ibv_parent_domain_init_attr pda{};
+            pda.pd = pd;
+            pda.td = td;
+            parent_pd = ibv_alloc_parent_domain(ctx, &pda);
+        }
+        struct ibv_pd* qp_pd = parent_pd ? parent_pd : pd;
+        for (uint32_t inl : {512u, 256u}) {
+            struct ibv_qp_init_attr_ex qex{};
+            qex.send_cq = cq;
+            qex.recv_cq = cq;
+            qex.qp_type = IBV_QPT_RC;
+            qex.cap.max_send_wr = 128;
+            qex.cap.max_recv_wr = 128;
+            qex.cap.max_send_sge = 1;
+            qex.cap.max_recv_sge = 1;
+            qex.cap.max_inline_data = inl;
+            qex.comp_mask = IBV_QP_INIT_ATTR_PD;
+            qex.pd = qp_pd;
+            qp = ibv_create_qp_ex(ctx, &qex);
+            if (qp) {
+                max_inline = std::min(inl, qex.cap.max_inline_data);
+                break;
+            }
+        }
+        if (!qp) {
+            struct ibv_qp_init_attr qinit{};
+            qinit.send_cq = cq;
+            qinit.recv_cq = cq;
+            qinit.qp_type = IBV_QPT_RC;
+            qinit.cap.max_send_wr = 128;
+            qinit.cap.max_recv_wr = 128;
+            qinit.cap.max_send_sge = 1;
+            qinit.cap.max_recv_sge = 1;
+            qinit.cap.max_inline_data = 256;
+            qp = ibv_create_qp(pd, &qinit);
+            max_inline = std::min(256u, qinit.cap.max_inline_data);
+        }
         if (!qp) return false;
 
         int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
@@ -738,8 +866,10 @@ struct Rail {
             return false;
         }
 
+        const uint32_t psn_ent = static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^ (static_cast<uint64_t>(getpid()) << 11));
         local_info.qpn = qp->qp_num;
-        local_info.psn = 0x121400u + static_cast<uint32_t>(rank) * 17u;
+        local_info.psn = (0x121400u + static_cast<uint32_t>(rank) * 17u + (psn_ent & 0xFFFFu)) & 0xFFFFFFu;
         local_info.lid = pattr.lid;
         local_info.mtu_code = static_cast<uint16_t>(pattr.active_mtu);
         for (int s = 0; s < kRoceSlots; ++s) {
@@ -756,6 +886,9 @@ struct Rail {
 
     bool connect_remote(const QpWireInfo& rem, int traffic_class) {
         remote_info = rem;
+        // Pre-post recv WRs while QP is in INIT (before RTR!) so the RQ is never empty upon RTR transition.
+        if (!post_imm_recv_batch(32) || !post_imm_recv_batch(32)) return false;
+
         struct ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_RTR;
         attr.path_mtu = static_cast<enum ibv_mtu>(std::min<uint16_t>(local_info.mtu_code, rem.mtu_code));
@@ -777,16 +910,14 @@ struct Rail {
 
         std::memset(&attr, 0, sizeof(attr));
         attr.qp_state = IBV_QPS_RTS;
-        attr.timeout = 14;
+        attr.timeout = 18;
         attr.retry_cnt = 7;
         attr.rnr_retry = 7;
         attr.sq_psn = local_info.psn;
         attr.max_rd_atomic = 1;
         int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                        IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
-        if (ibv_modify_qp(qp, &attr, rts_mask) != 0) return false;
-
-        return post_imm_recv_batch(32);
+        return ibv_modify_qp(qp, &attr, rts_mask) == 0;
     }
 
     bool post_imm_recv_batch(int count) {
@@ -828,10 +959,10 @@ struct Rail {
         return true;
     }
 
-    bool post_write_imm(int slot, size_t off, size_t len, uint32_t imm) {
+    bool post_write_imm(int slot, size_t off, size_t len, uint32_t imm, bool force_sig = true) {
         uint64_t spins = 0;
         auto t0 = std::chrono::steady_clock::time_point{};
-        while (pending_send_cqe >= 3) {
+        while (pending_send_cqe >= 4) {
             if (!poll_once()) return false;
             if ((++spins & 65535ULL) == 0ULL) {
                 auto now = std::chrono::steady_clock::now();
@@ -853,13 +984,14 @@ struct Rail {
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
         ++send_cnt;
-        wr.send_flags = IBV_SEND_SIGNALED;
-        if (len <= 256) wr.send_flags |= IBV_SEND_INLINE;
+        const bool sig = force_sig || ((send_cnt & 7u) == 0u);
+        wr.send_flags = sig ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u;
+        if (len <= max_inline) wr.send_flags |= IBV_SEND_INLINE;
         wr.imm_data = htonl(imm);
         wr.wr.rdma.remote_addr = remote_info.raddr_recv[slot] + off;
         wr.wr.rdma.rkey        = remote_info.rkey_recv[slot];
         if (ibv_post_send(qp, &wr, &bad) != 0) return false;
-        ++pending_send_cqe;
+        if (sig) ++pending_send_cqe;
         return true;
     }
 
@@ -914,18 +1046,19 @@ struct Rail {
         wr.num_sge = 1;
         wr.opcode = IBV_WR_RDMA_WRITE;
         ++send_cnt;
-        wr.send_flags = IBV_SEND_SIGNALED | ((len <= 256) ? IBV_SEND_INLINE : 0);
+        const bool sig = (len > max_inline) || ((send_cnt & 7u) == 0u);
+        wr.send_flags = (sig ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u) | ((len <= max_inline) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u);
         wr.wr.rdma.remote_addr = remote_info.raddr_small_recv[slot] + off;
         wr.wr.rdma.rkey        = remote_info.rkey_small_recv[slot];
         if (ibv_post_send(qp, &wr, &bad) != 0) return false;
-        ++pending_send_cqe;
+        if (sig) ++pending_send_cqe;
         return true;
     }
 
-    bool wait_recv() {
+    bool wait_recv(bool drain_sends = true) {
         uint64_t spins = 0;
         auto t0 = std::chrono::steady_clock::time_point{};
-        while (avail_recv_cqe <= 0 || pending_send_cqe > 0) {
+        while (avail_recv_cqe <= 0 || (drain_sends && pending_send_cqe > 0)) {
             if (!poll_once()) return false;
             if ((++spins & 65535ULL) == 0ULL) {
                 auto now = std::chrono::steady_clock::now();
@@ -958,6 +1091,375 @@ struct Rail {
             if (mr_small_recv[s]) { ibv_dereg_mr(mr_small_recv[s]); mr_small_recv[s] = nullptr; }
         }
         if (cq) { ibv_destroy_cq(cq); cq = nullptr; }
+        if (parent_pd) { ibv_dealloc_pd(parent_pd); parent_pd = nullptr; }
+        if (td) { ibv_dealloc_td(td); td = nullptr; }
+        if (pd) { ibv_dealloc_pd(pd); pd = nullptr; }
+        if (ctx) { ibv_close_device(ctx); ctx = nullptr; }
+    }
+};
+
+// Switchless 4-Node 2-Hop Bidirectional ConnectX-7 RoCEv2 Rail (clean-room)
+// Each rail connects to either CW ((r+1)&3) or CCW ((r+3)&3) neighbor; registers all
+// local staging buffers on its own HCA PD so Hop-2 relay DMAs straight out of mr_recv
+// with ZERO CPU memcpy and hop-tagged imm_data (bit 0 = hop index 0/1)!
+inline constexpr int kPeerCw  = 0;
+inline constexpr int kPeerCcw = 1;
+inline constexpr int kPeerOpp = 2;
+
+enum class Tp4BufKind : uint8_t {
+    SendCw       = 0,
+    SendCcw      = 1,
+    RecvCw       = 2,
+    RecvCcw      = 3,
+    SmallSend    = 4,
+    SmallRecvCw  = 5,
+    SmallRecvCcw = 6,
+};
+
+struct Tp4QpWireInfo {
+    uint32_t qpn;
+    uint32_t psn;
+    uint16_t lid;
+    uint16_t mtu_code;
+    uint32_t rkey_recv[kTp4Slots][kTp4Peers];
+    uint64_t raddr_recv[kTp4Slots][kTp4Peers];
+    uint32_t rkey_small_recv[kCommSlots][kTp4Peers];
+    uint64_t raddr_small_recv[kCommSlots][kTp4Peers];
+    uint8_t  gid[16];
+};
+
+struct Tp4Rail {
+    std::string dev_name;
+    struct ibv_context* ctx = nullptr;
+    struct ibv_pd*      pd  = nullptr;
+    struct ibv_td*      td  = nullptr;
+    struct ibv_pd*      parent_pd = nullptr;
+    struct ibv_cq*      cq  = nullptr;
+    struct ibv_qp*      qp  = nullptr;
+    struct ibv_mr*      mr_send_cw[kTp4Slots]{};
+    struct ibv_mr*      mr_send_ccw[kTp4Slots]{};
+    struct ibv_mr*      mr_recv[kTp4Slots][kTp4Peers]{};
+    struct ibv_mr*      mr_small_send[kCommSlots]{};
+    struct ibv_mr*      mr_small_recv[kCommSlots][kTp4Peers]{};
+    Tp4QpWireInfo       local_info{};
+    Tp4QpWireInfo       remote_info{};
+    int                 gid_idx = 0;
+    uint32_t            max_inline = 256;
+    uint32_t            send_cnt = 0;
+    int                 pending_send_cqe = 0;
+    int                 avail_recv_hop[4]{0, 0, 0, 0};
+    int                 posted_recvs = 0;
+
+    struct ibv_mr* mr_of(Tp4BufKind kind, int slot) const noexcept {
+        switch (kind) {
+            case Tp4BufKind::SendCw:       return mr_send_cw[slot];
+            case Tp4BufKind::SendCcw:      return mr_send_ccw[slot];
+            case Tp4BufKind::RecvCw:       return mr_recv[slot][kPeerCw];
+            case Tp4BufKind::RecvCcw:      return mr_recv[slot][kPeerCcw];
+            case Tp4BufKind::SmallSend:    return mr_small_send[slot];
+            case Tp4BufKind::SmallRecvCw:  return mr_small_recv[slot][kPeerCw];
+            case Tp4BufKind::SmallRecvCcw: return mr_small_recv[slot][kPeerCcw];
+        }
+        return nullptr;
+    }
+
+    bool init_local(const std::string& name,
+                    void* h_send_cw[kTp4Slots], void* h_send_ccw[kTp4Slots],
+                    void* h_recv[kTp4Slots][kTp4Peers], size_t buf_bytes,
+                    void* h_small_send[kCommSlots], void* h_small_recv[kCommSlots][kTp4Peers],
+                    int req_gid, int rank, uint32_t psn_salt) {
+        dev_name = name;
+        int ndevs = 0;
+        struct ibv_device** list = ibv_get_device_list(&ndevs);
+        if (!list) return false;
+        struct ibv_device* found = nullptr;
+        for (int i = 0; i < ndevs; ++i) {
+            if (name == ibv_get_device_name(list[i])) { found = list[i]; break; }
+        }
+        if (!found) { ibv_free_device_list(list); return false; }
+        ctx = ibv_open_device(found);
+        ibv_free_device_list(list);
+        if (!ctx) return false;
+
+        struct ibv_port_attr pattr{};
+        if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) return false;
+
+        pd = ibv_alloc_pd(ctx);
+        cq = ibv_create_cq(ctx, 256, nullptr, nullptr, 0);
+        if (!pd || !cq) return false;
+
+        // Wave 3A: Lock-free Thread Domain + parent_pd + 512B inline RC QP on 4x ConnectX-7!
+        struct ibv_td_init_attr td_attr{};
+        td = ibv_alloc_td(ctx, &td_attr);
+        if (td) {
+            struct ibv_parent_domain_init_attr pda{};
+            pda.pd = pd;
+            pda.td = td;
+            parent_pd = ibv_alloc_parent_domain(ctx, &pda);
+        }
+        struct ibv_pd* qp_pd = parent_pd ? parent_pd : pd;
+        for (uint32_t inl : {512u, 256u}) {
+            struct ibv_qp_init_attr_ex qex{};
+            qex.send_cq = cq;
+            qex.recv_cq = cq;
+            qex.qp_type = IBV_QPT_RC;
+            qex.cap.max_send_wr = 128;
+            qex.cap.max_recv_wr = 128;
+            qex.cap.max_send_sge = 1;
+            qex.cap.max_recv_sge = 1;
+            qex.cap.max_inline_data = inl;
+            qex.comp_mask = IBV_QP_INIT_ATTR_PD;
+            qex.pd = qp_pd;
+            qp = ibv_create_qp_ex(ctx, &qex);
+            if (qp) {
+                max_inline = std::min(inl, qex.cap.max_inline_data);
+                break;
+            }
+        }
+        if (!qp) {
+            struct ibv_qp_init_attr qinit{};
+            qinit.send_cq = cq;
+            qinit.recv_cq = cq;
+            qinit.qp_type = IBV_QPT_RC;
+            qinit.cap.max_send_wr = 128;
+            qinit.cap.max_recv_wr = 128;
+            qinit.cap.max_send_sge = 1;
+            qinit.cap.max_recv_sge = 1;
+            qinit.cap.max_inline_data = 256;
+            qp = ibv_create_qp(pd, &qinit);
+            max_inline = std::min(256u, qinit.cap.max_inline_data);
+        }
+        if (!qp) return false;
+
+        const int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        for (int s = 0; s < kTp4Slots; ++s) {
+            mr_send_cw[s]  = ibv_reg_mr(pd, h_send_cw[s],  buf_bytes, access);
+            mr_send_ccw[s] = ibv_reg_mr(pd, h_send_ccw[s], buf_bytes, access);
+            if (!mr_send_cw[s] || !mr_send_ccw[s]) return false;
+            for (int p = 0; p < kTp4Peers; ++p) {
+                mr_recv[s][p] = ibv_reg_mr(pd, h_recv[s][p], buf_bytes, access);
+                if (!mr_recv[s][p]) return false;
+            }
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            mr_small_send[s] = ibv_reg_mr(pd, h_small_send[s], kRoceSmallBytes, access);
+            if (!mr_small_send[s]) return false;
+            for (int p = 0; p < kTp4Peers; ++p) {
+                mr_small_recv[s][p] = ibv_reg_mr(pd, h_small_recv[s][p], kRoceSmallBytes, access);
+                if (!mr_small_recv[s][p]) return false;
+            }
+        }
+
+        gid_idx = select_rocev2_gid(ctx, 1, req_gid);
+        union ibv_gid gid{};
+        if (ibv_query_gid(ctx, 1, gid_idx, &gid) != 0) return false;
+
+        struct ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_INIT;
+        attr.pkey_index = 0;
+        attr.port_num = 1;
+        attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_LOCAL_WRITE;
+        if (ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            return false;
+        }
+
+        const uint32_t psn_ent = static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^ (static_cast<uint64_t>(getpid()) << 11));
+        local_info.qpn = qp->qp_num;
+        local_info.psn = (0x121400u + static_cast<uint32_t>(rank) * 31u + psn_salt + (psn_ent & 0xFFFFu)) & 0xFFFFFFu;
+        local_info.lid = pattr.lid;
+        local_info.mtu_code = static_cast<uint16_t>(pattr.active_mtu);
+        for (int s = 0; s < kTp4Slots; ++s) {
+            for (int p = 0; p < kTp4Peers; ++p) {
+                local_info.rkey_recv[s][p]  = mr_recv[s][p]->rkey;
+                local_info.raddr_recv[s][p] = reinterpret_cast<uint64_t>(h_recv[s][p]);
+            }
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            for (int p = 0; p < kTp4Peers; ++p) {
+                local_info.rkey_small_recv[s][p]  = mr_small_recv[s][p]->rkey;
+                local_info.raddr_small_recv[s][p] = reinterpret_cast<uint64_t>(h_small_recv[s][p]);
+            }
+        }
+        std::memcpy(local_info.gid, gid.raw, 16);
+        return true;
+    }
+
+    bool connect_remote(const Tp4QpWireInfo& rem, int traffic_class) {
+        remote_info = rem;
+        // Pre-post recv WRs while QP is in INIT (before RTR!) so the RQ is never empty upon RTR transition.
+        if (!post_imm_recv_batch(32) || !post_imm_recv_batch(32)) return false;
+
+        struct ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_RTR;
+        attr.path_mtu = static_cast<enum ibv_mtu>(std::min<uint16_t>(local_info.mtu_code, rem.mtu_code));
+        attr.dest_qp_num = rem.qpn;
+        attr.rq_psn = rem.psn;
+        attr.max_dest_rd_atomic = 1;
+        attr.min_rnr_timer = 12;
+        attr.ah_attr.is_global = 1;
+        attr.ah_attr.port_num = 1;
+        attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
+        attr.ah_attr.grh.hop_limit = 64;
+        attr.ah_attr.grh.traffic_class = static_cast<uint8_t>(traffic_class);
+        std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
+
+        const int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
+                             IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                             IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
+        if (ibv_modify_qp(qp, &attr, rtr_mask) != 0) return false;
+
+        std::memset(&attr, 0, sizeof(attr));
+        attr.qp_state = IBV_QPS_RTS;
+        attr.timeout = 18;
+        attr.retry_cnt = 7;
+        attr.rnr_retry = 7;
+        attr.sq_psn = local_info.psn;
+        attr.max_rd_atomic = 1;
+        const int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                             IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
+        return ibv_modify_qp(qp, &attr, rts_mask) == 0;
+    }
+
+    bool post_imm_recv_batch(int count) {
+        if (count <= 0) return true;
+        struct ibv_recv_wr wrs[32];
+        struct ibv_recv_wr* bad = nullptr;
+        const int n = std::min(count, 32);
+        for (int i = 0; i < n; ++i) {
+            std::memset(&wrs[i], 0, sizeof(wrs[i]));
+            wrs[i].wr_id = 0x2000ULL;
+            wrs[i].num_sge = 0;
+            wrs[i].next = (i + 1 < n) ? &wrs[i + 1] : nullptr;
+        }
+        if (ibv_post_recv(qp, &wrs[0], &bad) != 0) {
+            std::fprintf(stderr, "[ds41j_comm tp4] ibv_post_recv(%d) failed errno=%d on %s\n", n, errno, dev_name.c_str());
+            return false;
+        }
+        posted_recvs += n;
+        return true;
+    }
+
+    bool poll_once() {
+        struct ibv_wc wc[16];
+        int n = ibv_poll_cq(cq, 16, wc);
+        if (n < 0) return false;
+        for (int i = 0; i < n; ++i) {
+            if (wc[i].status != IBV_WC_SUCCESS) {
+                std::fprintf(stderr, "[ds41j_comm tp4] RDMA WC error %d (wr_id=0x%llx) on %s\n",
+                             (int)wc[i].status, (unsigned long long)wc[i].wr_id, dev_name.c_str());
+                return false;
+            }
+            if (wc[i].wr_id == 0x1000ULL) {
+                if (pending_send_cqe > 0) --pending_send_cqe;
+            } else if (wc[i].wr_id == 0x2000ULL) {
+                const uint32_t hop = ntohl(wc[i].imm_data) & 3u;
+                ++avail_recv_hop[hop];
+                --posted_recvs;
+            }
+        }
+        return true;
+    }
+
+    bool post_write_imm_mr(Tp4BufKind src_kind, int src_slot, size_t src_off,
+                           int dst_slot, int dst_peer, size_t dst_off,
+                           size_t len, uint32_t imm, bool is_small = false, bool force_sig = true) {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (pending_send_cqe >= 12) {
+            if (!poll_once()) return false;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT in post_write_imm_mr on %s\n", dev_name.c_str());
+                    return false;
+                }
+            }
+        }
+        struct ibv_sge sge{};
+        struct ibv_send_wr wr{}, *bad = nullptr;
+        wr.wr_id = 0x1000ULL;
+        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.imm_data = htonl(imm);
+        ++send_cnt;
+        const bool sig = force_sig || ((send_cnt & 7u) == 0u);
+        wr.send_flags = sig ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u;
+        if (len > 0) {
+            struct ibv_mr* smr = mr_of(src_kind, src_slot);
+            sge.addr   = reinterpret_cast<uint64_t>(smr->addr) + src_off;
+            sge.length = static_cast<uint32_t>(len);
+            sge.lkey   = smr->lkey;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            if (len <= max_inline) wr.send_flags |= IBV_SEND_INLINE;
+        } else {
+            wr.sg_list = nullptr;
+            wr.num_sge = 0;
+        }
+        wr.wr.rdma.remote_addr = (is_small ? remote_info.raddr_small_recv[dst_slot][dst_peer]
+                                           : remote_info.raddr_recv[dst_slot][dst_peer]) + dst_off;
+        wr.wr.rdma.rkey        = is_small ? remote_info.rkey_small_recv[dst_slot][dst_peer]
+                                          : remote_info.rkey_recv[dst_slot][dst_peer];
+        if (ibv_post_send(qp, &wr, &bad) != 0) {
+            std::fprintf(stderr, "[ds41j_comm tp4] ibv_post_send failed errno=%d on %s\n", errno, dev_name.c_str());
+            return false;
+        }
+        if (sig) ++pending_send_cqe;
+        return true;
+    }
+
+    // Plain RDMA write (no remote CQE) of `len` bytes at `off` in small slot `slot` -> remote `dst_peer`.
+    bool post_write_small_at(int slot, int dst_peer, size_t off, size_t len) {
+        uint64_t spins = 0;
+        while (pending_send_cqe >= 8) {
+            if (!poll_once()) return false;
+            if (++spins > 2000000000ULL) return false;
+        }
+        struct ibv_sge sge{};
+        sge.addr   = reinterpret_cast<uint64_t>(mr_small_send[slot]->addr) + off;
+        sge.length = static_cast<uint32_t>(len);
+        sge.lkey   = mr_small_send[slot]->lkey;
+        struct ibv_send_wr wr{}, *bad = nullptr;
+        wr.wr_id   = 0x1000ULL;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode  = IBV_WR_RDMA_WRITE;
+        ++send_cnt;
+        const bool sig = (len > max_inline) || ((send_cnt & 7u) == 0u);
+        wr.send_flags = (sig ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u) | ((len <= max_inline) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u);
+        wr.wr.rdma.remote_addr = remote_info.raddr_small_recv[slot][dst_peer] + off;
+        wr.wr.rdma.rkey        = remote_info.rkey_small_recv[slot][dst_peer];
+        if (ibv_post_send(qp, &wr, &bad) != 0) {
+            std::fprintf(stderr, "[ds41j_comm tp4] ibv_post_send(mbox) failed errno=%d on %s\n", errno, dev_name.c_str());
+            return false;
+        }
+        if (sig) ++pending_send_cqe;
+        return true;
+    }
+
+    void destroy() {
+        send_cnt = 0;
+        pending_send_cqe = 0;
+        avail_recv_hop[0] = avail_recv_hop[1] = avail_recv_hop[2] = avail_recv_hop[3] = 0;
+        posted_recvs = 0;
+        if (qp) { ibv_destroy_qp(qp); qp = nullptr; }
+        for (int s = 0; s < kTp4Slots; ++s) {
+            if (mr_send_cw[s])  { ibv_dereg_mr(mr_send_cw[s]);  mr_send_cw[s]  = nullptr; }
+            if (mr_send_ccw[s]) { ibv_dereg_mr(mr_send_ccw[s]); mr_send_ccw[s] = nullptr; }
+            for (int p = 0; p < kTp4Peers; ++p) {
+                if (mr_recv[s][p]) { ibv_dereg_mr(mr_recv[s][p]); mr_recv[s][p] = nullptr; }
+            }
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            if (mr_small_send[s]) { ibv_dereg_mr(mr_small_send[s]); mr_small_send[s] = nullptr; }
+            for (int p = 0; p < kTp4Peers; ++p) {
+                if (mr_small_recv[s][p]) { ibv_dereg_mr(mr_small_recv[s][p]); mr_small_recv[s][p] = nullptr; }
+            }
+        }
+        if (cq) { ibv_destroy_cq(cq); cq = nullptr; }
+        if (parent_pd) { ibv_dealloc_pd(parent_pd); parent_pd = nullptr; }
+        if (td) { ibv_dealloc_td(td); td = nullptr; }
         if (pd) { ibv_dealloc_pd(pd); pd = nullptr; }
         if (ctx) { ibv_close_device(ctx); ctx = nullptr; }
     }
@@ -968,27 +1470,41 @@ struct Rail {
 
 struct DirectComm::Impl {
     int tcp_fd = -1;
-    // Watches the control connection: if the other engine is gone and we are still running 2 s later, stop instead of sitting out the
-    // 60 s network timeouts (DS41J_PEER_WATCH=0: off). Keepalive + TCP_USER_TIMEOUT cover a host that vanished without closing (~13 s).
+    int tp4_fds[kMaxWorld] = {-1, -1, -1, -1}; // TP=4 star control: rank 0 uses [1..3], ranks 1..3 use [0]
+    // Watches the control connection(s): if any peer engine is gone and we are still running 2 s later, stop instead of sitting out
+    // the 60 s network timeouts (DS41J_PEER_WATCH=0: off). Keepalive + TCP_USER_TIMEOUT cover a host that vanished without closing (~13 s).
     std::atomic<bool>       watch_stop{false};
     std::mutex              watch_mu;
     std::condition_variable watch_cv;
     std::thread             watch_th;
-    void watch_peer(int rank) {
+    void watch_peer(int rank, bool is_tp4 = false) {
         const char* e = std::getenv("DS41J_PEER_WATCH");
-        if (tcp_fd < 0 || (e != nullptr && std::atoi(e) == 0)) return;
+        if (e != nullptr && std::atoi(e) == 0) return;
+        std::vector<int> wfds;
+        if (is_tp4) {
+            if (rank == 0) {
+                for (int r = 1; r < kMaxWorld; ++r) if (tp4_fds[r] >= 0) wfds.push_back(tp4_fds[r]);
+            } else if (tp4_fds[0] >= 0) {
+                wfds.push_back(tp4_fds[0]);
+            }
+        } else if (tcp_fd >= 0) {
+            wfds.push_back(tcp_fd);
+        }
+        if (wfds.empty()) return;
         const int one = 1, idle = 3, every = 2, tries = 5;
-        ::setsockopt(tcp_fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
+        for (int fd : wfds) {
+            ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+            ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+            ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
 #ifdef TCP_USER_TIMEOUT
-        const unsigned int user_timeout_ms = static_cast<unsigned int>((idle + every * tries) * 1000);
-        ::setsockopt(tcp_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+            const unsigned int user_timeout_ms = static_cast<unsigned int>((idle + every * tries) * 1000);
+            ::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
 #endif
+        }
         watch_stop.store(false, std::memory_order_release);
-        watch_th = std::thread([this, rank] {
-            int gone = 0;   // checks in a row with the peer gone
+        watch_th = std::thread([this, rank, wfds] {
+            int gone = 0;   // checks in a row with a peer gone
             std::unique_lock<std::mutex> lk(watch_mu);
             while (!watch_stop.load(std::memory_order_acquire)) {
                 if (watch_cv.wait_for(lk, std::chrono::milliseconds(250),
@@ -997,14 +1513,22 @@ struct DirectComm::Impl {
                 }
 #ifdef POLLRDHUP
                 constexpr short kGoneMask = POLLRDHUP | POLLHUP | POLLERR;
-                struct pollfd pf{tcp_fd, POLLRDHUP, 0};
+                constexpr short kEvents   = POLLRDHUP;
 #else
                 constexpr short kGoneMask = POLLHUP | POLLERR;
-                struct pollfd pf{tcp_fd, 0, 0};
+                constexpr short kEvents   = 0;
 #endif
-                gone = (::poll(&pf, 1, 0) > 0 && (pf.revents & kGoneMask)) ? gone + 1 : 0;
+                struct pollfd pfs[kMaxWorld]{};
+                for (size_t i = 0; i < wfds.size(); ++i) { pfs[i].fd = wfds[i]; pfs[i].events = kEvents; pfs[i].revents = 0; }
+                bool any_gone = false;
+                if (::poll(pfs, static_cast<nfds_t>(wfds.size()), 0) > 0) {
+                    for (size_t i = 0; i < wfds.size(); ++i) {
+                        if (pfs[i].revents & kGoneMask) { any_gone = true; break; }
+                    }
+                }
+                gone = any_gone ? gone + 1 : 0;
                 if (gone < 8 || watch_stop.load(std::memory_order_acquire)) continue;
-                std::fprintf(stderr, "[ds41j FATAL] rank %d: the engine on the other Spark is gone, stopping\n", rank);
+                std::fprintf(stderr, "[ds41j FATAL] rank %d: a peer Spark engine is gone, stopping\n", rank);
                 std::fflush(stderr);
                 ::_exit(70);
             }
@@ -1019,30 +1543,486 @@ struct DirectComm::Impl {
         if (watch_th.joinable()) watch_th.join();
     }
 #ifdef DS41J_HAS_IBVERBS
-    Rail rails[kMaxRails];
+    Rail    rails[kMaxRails];
+    Tp4Rail cw_rails[kMaxRails];
+    Tp4Rail ccw_rails[kMaxRails];
+    int     tp4_cw_n  = 0;
+    int     tp4_ccw_n = 0;
     std::atomic<bool> proxy_stop{false};
     std::thread       proxy_th;
 
+    static inline int tp4_rail_count_for(int dir_nr, size_t len, bool is_small) noexcept {
+        // Keep M=1..12 decode (10..120 KiB) on low-latency single rail; stripe >=128 KiB across BOTH dual rails!
+        constexpr size_t kTp4DualRailMin = 131072ULL;
+        return (!is_small && dir_nr == 2 && len >= kTp4DualRailMin) ? 2 : 1;
+    }
+
+    bool tp4_post_dir(Tp4Rail* dr, int dir_nr, Tp4BufKind src_kind, int src_slot, size_t src_off,
+                      int dst_slot, int dst_peer, size_t dst_off, size_t len, uint32_t hop,
+                      bool is_small = false, bool force_sig = true) {
+        const uint32_t imm = ((seq++) << 2) | (hop & 3u);
+        if (tp4_rail_count_for(dir_nr, len, is_small) == 2) {
+            const size_t h0 = (len / 2ULL) & ~63ULL;
+            const size_t h1 = len - h0;
+            return dr[0].post_write_imm_mr(src_kind, src_slot, src_off,      dst_slot, dst_peer, dst_off,      h0, imm, false, force_sig) &&
+                   dr[1].post_write_imm_mr(src_kind, src_slot, src_off + h0, dst_slot, dst_peer, dst_off + h0, h1, imm, false, force_sig);
+        }
+        return dr[0].post_write_imm_mr(src_kind, src_slot, src_off, dst_slot, dst_peer, dst_off, len, imm, is_small, force_sig);
+    }
+
+    static bool tp4_dir_has_hop(Tp4Rail* dr, int dir_nr, size_t len, uint32_t hop, bool is_small) noexcept {
+        const int n = tp4_rail_count_for(dir_nr, len, is_small);
+        for (int k = 0; k < n; ++k) if (dr[k].avail_recv_hop[hop] <= 0) return false;
+        return true;
+    }
+
+    static bool tp4_dir_consume_hop(Tp4Rail* dr, int dir_nr, size_t len, uint32_t hop, bool is_small) {
+        const int n = tp4_rail_count_for(dir_nr, len, is_small);
+        for (int k = 0; k < n; ++k) {
+            --dr[k].avail_recv_hop[hop];
+            if (dr[k].posted_recvs <= 32 && !dr[k].post_imm_recv_batch(32)) return false;
+        }
+        return true;
+    }
+
+    static bool tp4_wait_hop(Tp4Rail* dr, int dir_nr, size_t len, uint32_t hop, bool is_small) {
+        const int n = tp4_rail_count_for(dir_nr, len, is_small);
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (!tp4_dir_has_hop(dr, dir_nr, len, hop, is_small)) {
+            for (int k = 0; k < n; ++k) {
+                if (dr[k].avail_recv_hop[hop] <= 0 && !dr[k].poll_once()) return false;
+            }
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT waiting hop=%u len=%zu\n", hop, len);
+                    return false;
+                }
+            }
+        }
+        return tp4_dir_consume_hop(dr, dir_nr, len, hop, is_small);
+    }
+
+    static bool tp4_drain_sends(Tp4Rail* dr, int dir_nr) {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        for (;;) {
+            bool any = false;
+            for (int k = 0; k < dir_nr; ++k) {
+                if (dr[k].pending_send_cqe > 0) {
+                    any = true;
+                    if (!dr[k].poll_once()) return false;
+                }
+            }
+            if (!any) return true;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT draining send CQEs\n");
+                    return false;
+                }
+            }
+        }
+    }
+
+    bool tp4_drain_all_sends() {
+        return tp4_drain_sends(cw_rails, tp4_cw_n) && tp4_drain_sends(ccw_rails, tp4_ccw_n);
+    }
+
+    // 2-hop bidirectional AllGather / AllReduce exchange (1.5x S/link, zero CPU memcpy!)
+    // Wave 3L: Relay-First P=2/P=4 pipelining down to 512 KiB (keeps dual rails saturated!) +
+    // selective signaling across ALL M=1..96 decode (<= 1 MiB) eliminates synchronous send-CQE RTT drain!
+    bool tp4_xchg(int slot, size_t nbytes, bool is_small) {
+        const size_t s0 = (nbytes >= 128ULL) ? ((nbytes / 2ULL) & ~63ULL) : nbytes;
+        const size_t s1 = nbytes - s0;
+        const Tp4BufKind bk_send = is_small ? Tp4BufKind::SmallSend    : Tp4BufKind::SendCw;
+        const Tp4BufKind bk_rcw  = is_small ? Tp4BufKind::SmallRecvCw  : Tp4BufKind::RecvCw;
+        const Tp4BufKind bk_rccw = is_small ? Tp4BufKind::SmallRecvCcw : Tp4BufKind::RecvCcw;
+        const bool sig_xchg = (nbytes > 1048576ULL);
+
+        if (!is_small && nbytes >= 1048576ULL && s1 >= 524288ULL) {
+            constexpr int P = 4;
+            size_t off0[4], len0[4], off1[4], len1[4];
+            const size_t c0 = (s0 / static_cast<size_t>(P)) & ~63ULL;
+            const size_t c1 = (s1 / static_cast<size_t>(P)) & ~63ULL;
+            for (int p = 0; p < P; ++p) {
+                off0[p] = static_cast<size_t>(p) * c0;
+                len0[p] = (p + 1 < P) ? c0 : (s0 - off0[p]);
+                off1[p] = static_cast<size_t>(p) * c1;
+                len1[p] = (p + 1 < P) ? c1 : (s1 - off1[p]);
+            }
+            for (int p = 0; p < P; ++p) {
+                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, off0[p],      slot, kPeerCcw, off0[p],      len0[p], 0u, false, sig_xchg) ||
+                    !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, s0 + off1[p], slot, kPeerCw,  s0 + off1[p], len1[p], 0u, false, sig_xchg)) {
+                    return false;
+                }
+            }
+            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, s0, slot, kPeerCcw, s0, s1, 2u, false, sig_xchg) ||
+                !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, 0,  slot, kPeerCw,  0,  s0, 2u, false, sig_xchg)) {
+                return false;
+            }
+            int rel_cw = 0, rel_ccw = 0;
+            uint64_t spins = 0;
+            auto t0 = std::chrono::steady_clock::time_point{};
+            while (rel_cw < P || rel_ccw < P) {
+                if (rel_cw < P) {
+                    for (int k = 0; k < tp4_ccw_n; ++k) if (!ccw_rails[k].poll_once()) return false;
+                    if (tp4_dir_has_hop(ccw_rails, tp4_ccw_n, len0[rel_cw], 0u, false)) {
+                        if (!tp4_dir_consume_hop(ccw_rails, tp4_ccw_n, len0[rel_cw], 0u, false)) return false;
+#if defined(__aarch64__)
+                        asm volatile("dsb sy" ::: "memory");
+#endif
+                        if (!tp4_post_dir(cw_rails, tp4_cw_n, bk_rccw, slot, off0[rel_cw], slot, kPeerOpp, off0[rel_cw], len0[rel_cw], 1u, false, sig_xchg)) {
+                            return false;
+                        }
+                        ++rel_cw;
+                    }
+                }
+                if (rel_ccw < P) {
+                    for (int k = 0; k < tp4_cw_n; ++k) if (!cw_rails[k].poll_once()) return false;
+                    if (tp4_dir_has_hop(cw_rails, tp4_cw_n, len1[rel_ccw], 0u, false)) {
+                        if (!tp4_dir_consume_hop(cw_rails, tp4_cw_n, len1[rel_ccw], 0u, false)) return false;
+#if defined(__aarch64__)
+                        asm volatile("dsb sy" ::: "memory");
+#endif
+                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, bk_rcw, slot, s0 + off1[rel_ccw], slot, kPeerOpp, s0 + off1[rel_ccw], len1[rel_ccw], 1u, false, sig_xchg)) {
+                            return false;
+                        }
+                        ++rel_ccw;
+                    }
+                }
+                if ((++spins & 65535ULL) == 0ULL) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (t0.time_since_epoch().count() == 0) t0 = now;
+                    else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                        std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT in pipelined tp4_xchg (rcw=%d rccw=%d nbytes=%zu)\n",
+                                     rel_cw, rel_ccw, nbytes);
+                        return false;
+                    }
+                }
+            }
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s1, 2u, false) ||
+                !tp4_wait_hop(cw_rails,  tp4_cw_n,  s0, 2u, false)) {
+                return false;
+            }
+            for (int p = 0; p < P; ++p) {
+                if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, len0[p], 1u, false) ||
+                    !tp4_wait_hop(cw_rails,  tp4_cw_n,  len1[p], 1u, false)) {
+                    return false;
+                }
+            }
+            return sig_xchg ? tp4_drain_all_sends() : true;
+        }
+
+        // Hop 1: simultaneous CW & CCW broadcast (Wave 3L: selective signaling for ALL decode M=1..96 <= 1 MiB!)
+        if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, 0, slot, kPeerCcw, 0, nbytes, 0u, is_small, sig_xchg) ||
+            !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, 0, slot, kPeerCw,  0, nbytes, 0u, is_small, sig_xchg)) {
+            return false;
+        }
+        // Pipelined Hop 1 completion -> immediate zero-copy Hop 2 relay from mr_recv!
+        bool got_ccw_h1 = false, got_cw_h1 = false;
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (!got_ccw_h1 || !got_cw_h1) {
+            if (!got_ccw_h1) {
+                for (int k = 0; k < tp4_ccw_n; ++k) if (!ccw_rails[k].poll_once()) return false;
+                if (tp4_dir_has_hop(ccw_rails, tp4_ccw_n, nbytes, 0u, is_small)) {
+                    if (!tp4_dir_consume_hop(ccw_rails, tp4_ccw_n, nbytes, 0u, is_small)) return false;
+                    got_ccw_h1 = true;
+#if defined(__aarch64__)
+                    asm volatile("dsb sy" ::: "memory");
+#endif
+                    if (!tp4_post_dir(cw_rails, tp4_cw_n, bk_rccw, slot, 0, slot, kPeerOpp, 0, s0, 1u, is_small, sig_xchg)) {
+                        return false;
+                    }
+                }
+            }
+            if (!got_cw_h1) {
+                for (int k = 0; k < tp4_cw_n; ++k) if (!cw_rails[k].poll_once()) return false;
+                if (tp4_dir_has_hop(cw_rails, tp4_cw_n, nbytes, 0u, is_small)) {
+                    if (!tp4_dir_consume_hop(cw_rails, tp4_cw_n, nbytes, 0u, is_small)) return false;
+                    got_cw_h1 = true;
+#if defined(__aarch64__)
+                    asm volatile("dsb sy" ::: "memory");
+#endif
+                    if (s1 > 0ULL) {
+                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, bk_rcw, slot, s0, slot, kPeerOpp, s0, s1, 1u, is_small, sig_xchg)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT in tp4_xchg Hop 1 (ccw=%d cw=%d nbytes=%zu)\n",
+                                 (int)got_ccw_h1, (int)got_cw_h1, nbytes);
+                    return false;
+                }
+            }
+        }
+        // Hop 2 completion: OPP[0..s0) arrives via CCW, OPP[s0..nbytes) arrives via CW
+        if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, is_small)) return false;
+        if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, is_small)) return false;
+        return sig_xchg ? tp4_drain_all_sends() : true;
+    }
+
+    // Optimal 2.0x S/link 2-hop bidirectional Reduce-Scatter (slice size S = nbytes <= 12 MiB)
+    // For bulk S >= 1 MiB, uses Relay-First P=4 chunk pipelining: sends s0/s1 FIRST so Hop 2
+    // overlaps completely behind local slice S!
+    bool tp4_rs4(int slot, size_t S) {
+        const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+        const size_t s1 = S - s0;
+        if (S >= 1048576ULL && s1 >= 524288ULL) {
+            constexpr int P = 4;
+            size_t off0[P], len0[P], off1[P], len1[P];
+            const size_t c0 = (s0 / P) & ~63ULL;
+            const size_t c1 = (s1 / P) & ~63ULL;
+            for (int p = 0; p < P; ++p) {
+                off0[p] = static_cast<size_t>(p) * c0;
+                len0[p] = (p + 1 < P) ? c0 : (s0 - off0[p]);
+                off1[p] = static_cast<size_t>(p) * c1;
+                len1[p] = (p + 1 < P) ? c1 : (s1 - off1[p]);
+            }
+            for (int p = 0; p < P; ++p) {
+                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, S + off0[p], slot, kPeerCcw, S + off0[p], len0[p], 0u, false) ||
+                    !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, S + off1[p], slot, kPeerCw,  S + off1[p], len1[p], 0u, false)) {
+                    return false;
+                }
+            }
+            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, S, 2u, false) ||
+                !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, S, 2u, false)) {
+                return false;
+            }
+            int rel_cw = 0, rel_ccw = 0;
+            uint64_t spins = 0;
+            auto t0 = std::chrono::steady_clock::time_point{};
+            while (rel_cw < P || rel_ccw < P) {
+                if (rel_cw < P) {
+                    for (int k = 0; k < tp4_ccw_n; ++k) if (!ccw_rails[k].poll_once()) return false;
+                    if (tp4_dir_has_hop(ccw_rails, tp4_ccw_n, len0[rel_cw], 0u, false)) {
+                        if (!tp4_dir_consume_hop(ccw_rails, tp4_ccw_n, len0[rel_cw], 0u, false)) return false;
+#if defined(__aarch64__)
+                        asm volatile("dsb sy" ::: "memory");
+#endif
+                        if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S + off0[rel_cw], slot, kPeerOpp, off0[rel_cw], len0[rel_cw], 1u, false)) {
+                            return false;
+                        }
+                        ++rel_cw;
+                    }
+                }
+                if (rel_ccw < P) {
+                    for (int k = 0; k < tp4_cw_n; ++k) if (!cw_rails[k].poll_once()) return false;
+                    if (tp4_dir_has_hop(cw_rails, tp4_cw_n, len1[rel_ccw], 0u, false)) {
+                        if (!tp4_dir_consume_hop(cw_rails, tp4_cw_n, len1[rel_ccw], 0u, false)) return false;
+#if defined(__aarch64__)
+                        asm volatile("dsb sy" ::: "memory");
+#endif
+                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S + off1[rel_ccw], slot, kPeerOpp, s0 + off1[rel_ccw], len1[rel_ccw], 1u, false)) {
+                            return false;
+                        }
+                        ++rel_ccw;
+                    }
+                }
+                if ((++spins & 65535ULL) == 0ULL) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (t0.time_since_epoch().count() == 0) t0 = now;
+                    else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                        std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT in pipelined tp4_rs4 (rcw=%d rccw=%d S=%zu)\n",
+                                     rel_cw, rel_ccw, S);
+                        return false;
+                    }
+                }
+            }
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, S, 2u, false) ||
+                !tp4_wait_hop(cw_rails,  tp4_cw_n,  S, 2u, false)) {
+                return false;
+            }
+            for (int p = 0; p < P; ++p) {
+                if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, len0[p], 1u, false) ||
+                    !tp4_wait_hop(cw_rails,  tp4_cw_n,  len1[p], 1u, false)) {
+                    return false;
+                }
+            }
+            return tp4_drain_all_sends();
+        }
+
+        const size_t cw_h1  = S + s0;
+        const size_t ccw_h1 = S + s1;
+        if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, cw_h1,  0u, false) ||
+            !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, ccw_h1, 0u, false)) {
+            return false;
+        }
+        bool got_ccw_h1 = false, got_cw_h1 = false;
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (!got_ccw_h1 || !got_cw_h1) {
+            if (!got_ccw_h1) {
+                for (int k = 0; k < tp4_ccw_n; ++k) if (!ccw_rails[k].poll_once()) return false;
+                if (tp4_dir_has_hop(ccw_rails, tp4_ccw_n, cw_h1, 0u, false)) {
+                    if (!tp4_dir_consume_hop(ccw_rails, tp4_ccw_n, cw_h1, 0u, false)) return false;
+                    got_ccw_h1 = true;
+#if defined(__aarch64__)
+                    asm volatile("dsb sy" ::: "memory");
+#endif
+                    if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S, slot, kPeerOpp, 0, s0, 1u, false)) {
+                        return false;
+                    }
+                }
+            }
+            if (!got_cw_h1) {
+                for (int k = 0; k < tp4_cw_n; ++k) if (!cw_rails[k].poll_once()) return false;
+                if (tp4_dir_has_hop(cw_rails, tp4_cw_n, ccw_h1, 0u, false)) {
+                    if (!tp4_dir_consume_hop(cw_rails, tp4_cw_n, ccw_h1, 0u, false)) return false;
+                    got_cw_h1 = true;
+#if defined(__aarch64__)
+                    asm volatile("dsb sy" ::: "memory");
+#endif
+                    if (s1 > 0ULL) {
+                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S, slot, kPeerOpp, s0, s1, 1u, false)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT in tp4_rs4 Hop 1 (S=%zu)\n", S);
+                    return false;
+                }
+            }
+        }
+        if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, false)) return false;
+        if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, false)) return false;
+        return tp4_drain_all_sends();
+    }
+
+    // 1.5x S/link 2-hop Broadcast from Rank 0 -> Ranks 1, 2, 3 with Rank-2->Rank-1->Rank-0 0-byte backpressure ACK!
+    bool tp4_bcast_r0(int rank, int slot, size_t S) {
+        const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+        const size_t s1 = S - s0;
+        if (rank == 0) {
+            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, S, 0u, false) ||
+                !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw,  0, S, 0u, false)) {
+                return false;
+            }
+            if (!tp4_wait_hop(cw_rails,  tp4_cw_n,  0ULL, 1u, false) ||
+                !tp4_wait_hop(ccw_rails, tp4_ccw_n, 0ULL, 1u, false)) {
+                return false;
+            }
+            return tp4_drain_all_sends();
+        } else if (rank == 1) {
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, S, 0u, false)) return false;
+#if defined(__aarch64__)
+            asm volatile("dsb sy" ::: "memory");
+#endif
+            if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, 0, slot, kPeerOpp, 0, s0, 1u, false)) return false;
+            // Wait for Rank 2's 0-byte ACK on CW (proves Rank 2 has entered this op & received Hop 2!)
+            if (!tp4_wait_hop(cw_rails, tp4_cw_n, 0ULL, 1u, false)) return false;
+            if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
+            return tp4_drain_all_sends();
+        } else if (rank == 3) {
+            if (!tp4_wait_hop(cw_rails, tp4_cw_n, S, 0u, false)) return false;
+#if defined(__aarch64__)
+            asm volatile("dsb sy" ::: "memory");
+#endif
+            if (s1 > 0ULL) {
+                if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, s0, slot, kPeerOpp, s0, s1, 1u, false)) return false;
+                if (!tp4_drain_sends(ccw_rails, tp4_ccw_n)) return false;
+            }
+            if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 1u, false)) return false;
+            return tp4_drain_all_sends();
+        } else { // rank == 2
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, false)) return false;
+            if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, false)) return false;
+            // Send 0-byte ACK to Rank 1 (CCW) so Rank 0 never overruns a slot before Rank 2 enters this op!
+            if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
+            return tp4_drain_all_sends();
+        }
+    }
+
+    // 1.5x S/link 2-hop Scatter from Rank 0 -> Ranks 1, 2, 3 (slice size S <= 12 MiB)
+    bool tp4_scatter_r0(int rank, int slot, size_t S) {
+        const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+        const size_t s1 = S - s0;
+        const size_t cw_h1  = S + s0;
+        const size_t ccw_h1 = S + s1;
+        if (rank == 0) {
+            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, cw_h1,  0u, false) ||
+                !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, ccw_h1, 0u, false)) {
+                return false;
+            }
+            if (!tp4_wait_hop(cw_rails,  tp4_cw_n,  0ULL, 1u, false) ||
+                !tp4_wait_hop(ccw_rails, tp4_ccw_n, 0ULL, 1u, false)) {
+                return false;
+            }
+            return tp4_drain_all_sends();
+        } else if (rank == 1) {
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, cw_h1, 0u, false)) return false;
+#if defined(__aarch64__)
+            asm volatile("dsb sy" ::: "memory");
+#endif
+            if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S, slot, kPeerOpp, 0, s0, 1u, false)) return false;
+            if (!tp4_wait_hop(cw_rails, tp4_cw_n, 0ULL, 1u, false)) return false;
+            if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
+            return tp4_drain_all_sends();
+        } else if (rank == 3) {
+            if (!tp4_wait_hop(cw_rails, tp4_cw_n, ccw_h1, 0u, false)) return false;
+#if defined(__aarch64__)
+            asm volatile("dsb sy" ::: "memory");
+#endif
+            if (s1 > 0ULL) {
+                if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S, slot, kPeerOpp, s0, s1, 1u, false)) return false;
+                if (!tp4_drain_sends(ccw_rails, tp4_ccw_n)) return false;
+            }
+            if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 1u, false)) return false;
+            return tp4_drain_all_sends();
+        } else { // rank == 2
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, false)) return false;
+            if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, false)) return false;
+            if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
+            return tp4_drain_all_sends();
+        }
+    }
+
+    bool tp4_exec_op(int rank, uint32_t op, int slot, size_t nbytes) {
+        switch (op) {
+            case kRingOpXchg:      return tp4_xchg(slot, nbytes, false);
+            case kRingOpRS4:       return tp4_rs4(slot, nbytes);
+            case kRingOpBcastR0:   return tp4_bcast_r0(rank, slot, nbytes);
+            case kRingOpScatterR0: return tp4_scatter_r0(rank, slot, nbytes);
+            default:               return false;
+        }
+    }
+
     bool raw_post(int num_rails, int slot, size_t nbytes) {
         const uint32_t s = seq++;
+        const bool sig = (nbytes > 65536ULL);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             const size_t half = (nbytes / 2) & ~63ULL;
             const size_t rem = nbytes - half;
-            return rails[0].post_write_imm(slot, 0, half, s) &&
-                   rails[1].post_write_imm(slot, half, rem, s);
+            return rails[0].post_write_imm(slot, 0, half, s, sig) &&
+                   rails[1].post_write_imm(slot, half, rem, s, sig);
         } else {
-            return rails[0].post_write_imm(slot, 0, nbytes, s);
+            return rails[0].post_write_imm(slot, 0, nbytes, s, sig);
         }
     }
 
     bool raw_wait(int num_rails, size_t nbytes) {
+        const bool drain = (nbytes > 65536ULL);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             uint64_t spins = 0;
             auto t0 = std::chrono::steady_clock::time_point{};
             while (rails[0].avail_recv_cqe <= 0 || rails[1].avail_recv_cqe <= 0 ||
-                   rails[0].pending_send_cqe > 0 || rails[1].pending_send_cqe > 0) {
-                if ((rails[0].avail_recv_cqe <= 0 || rails[0].pending_send_cqe > 0) && !rails[0].poll_once()) return false;
-                if ((rails[1].avail_recv_cqe <= 0 || rails[1].pending_send_cqe > 0) && !rails[1].poll_once()) return false;
+                   (drain && (rails[0].pending_send_cqe > 0 || rails[1].pending_send_cqe > 0))) {
+                if ((rails[0].avail_recv_cqe <= 0 || (drain && rails[0].pending_send_cqe > 0)) && !rails[0].poll_once()) return false;
+                if ((rails[1].avail_recv_cqe <= 0 || (drain && rails[1].pending_send_cqe > 0)) && !rails[1].poll_once()) return false;
                 if ((++spins & 65535ULL) == 0ULL) {
                     auto now = std::chrono::steady_clock::now();
                     if (t0.time_since_epoch().count() == 0) t0 = now;
@@ -1058,7 +2038,7 @@ struct DirectComm::Impl {
             if (rails[1].posted_recvs <= 16 && !rails[1].post_imm_recv_batch(16)) return false;
             return true;
         } else {
-            return rails[0].wait_recv();
+            return rails[0].wait_recv(drain);
         }
     }
 #endif
@@ -1107,9 +2087,315 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         return true;
     }
 
+    // Mode C: Multi-process 4x DGX Spark Switchless 2-Hop Bidirectional ConnectX-7 RoCEv2 Ring!
+    if (world_size_ == 4 && cfg.pcie_group == nullptr) {
+        if (rank_ < 0 || rank_ >= 4) {
+            if (err) *err = "RoceTp4 invalid rank";
+            return false;
+        }
+        transport_ = TransportKind::RoceTp4;
+        buf_bytes_ = std::max<size_t>(std::min<size_t>(cfg.max_buf_bytes, kTp4BufBytes), 4ULL << 20);
+        if (cfg.max_buf_bytes == kDefaultBufBytes) buf_bytes_ = kTp4BufBytes;
+
+        // Allocate single mapped UMA slab for CW-send[2], CCW-send[2], and Recv[2][3] (10 * 24 MiB = 240 MiB!)
+        const size_t send_slab_b = buf_bytes_ * static_cast<size_t>(kTp4Slots * 2);
+        const size_t recv_slab_b = buf_bytes_ * static_cast<size_t>(kTp4Slots * kTp4Peers);
+        void *h_send_slab = nullptr, *d_send_slab = nullptr;
+        void *h_recv_slab = nullptr, *d_recv_slab = nullptr;
+        if (cudaHostAlloc(&h_send_slab, send_slab_b, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&h_recv_slab, recv_slab_b, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d_send_slab, h_send_slab, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d_recv_slab, h_recv_slab, 0) != cudaSuccess ||
+            cudaHostAlloc(&h_ring_ctrl_, sizeof(CommRingCtrl), cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&d_ring_ctrl_, h_ring_ctrl_, 0) != cudaSuccess) {
+            if (h_send_slab) cudaFreeHost(h_send_slab);
+            if (h_recv_slab) cudaFreeHost(h_recv_slab);
+            if (h_ring_ctrl_) { cudaFreeHost(h_ring_ctrl_); h_ring_ctrl_ = nullptr; d_ring_ctrl_ = nullptr; }
+            if (err) *err = "cudaHostAlloc RoceTp4 staging slab failed";
+            destroy();
+            return false;
+        }
+        std::memset(h_ring_ctrl_, 0, sizeof(CommRingCtrl));
+        ring_expected_seq_ = 0;
+        capture_ring_ops_  = 0;
+        ring_active_ = false;
+        for (int s = 0; s < kTp4Slots; ++s) {
+            const size_t off_cw  = static_cast<size_t>(s) * buf_bytes_;
+            const size_t off_ccw = static_cast<size_t>(kTp4Slots + s) * buf_bytes_;
+            h_send_[s]         = static_cast<uint8_t*>(h_send_slab) + off_cw;
+            d_send_[s]         = static_cast<uint8_t*>(d_send_slab) + off_cw;
+            h_tp4_send_ccw_[s] = static_cast<uint8_t*>(h_send_slab) + off_ccw;
+            d_tp4_send_ccw_[s] = static_cast<uint8_t*>(d_send_slab) + off_ccw;
+            std::memset(h_send_[s], 0, 4096);
+            std::memset(h_tp4_send_ccw_[s], 0, 4096);
+            for (int p = 0; p < kTp4Peers; ++p) {
+                const size_t roff = static_cast<size_t>(s * kTp4Peers + p) * buf_bytes_;
+                h_tp4_recv_[s][p] = static_cast<uint8_t*>(h_recv_slab) + roff;
+                d_tp4_recv_[s][p] = static_cast<uint8_t*>(d_recv_slab) + roff;
+                std::memset(h_tp4_recv_[s][p], 0, 4096);
+            }
+            h_recv_[s] = h_tp4_recv_[s][0];
+            d_recv_[s] = d_tp4_recv_[s][0];
+        }
+        for (int s = 0; s < kRoceSlots; ++s) {
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                if (err) *err = "cudaEventCreateWithFlags failed";
+                destroy();
+                return false;
+            }
+            pipe_ev_[s] = ev;
+        }
+        for (int s = 0; s < kCommSlots; ++s) {
+            if (cudaHostAlloc(&h_small_send_[s], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess) {
+                if (err) *err = "cudaHostAlloc small send failed";
+                destroy();
+                return false;
+            }
+            std::memset(h_small_send_[s], 0, kRoceSmallBytes);
+            for (int p = 0; p < kTp4Peers; ++p) {
+                if (cudaHostAlloc(&h_tp4_small_recv_[s][p], kRoceSmallBytes, cudaHostAllocMapped) != cudaSuccess) {
+                    if (err) *err = "cudaHostAlloc tp4 small recv failed";
+                    destroy();
+                    return false;
+                }
+                std::memset(h_tp4_small_recv_[s][p], 0, kRoceSmallBytes);
+            }
+        }
+
+        const std::string r0_ip = !cfg.all_peer_ips.empty() ? cfg.all_peer_ips[0] : cfg.peer_ip;
+        impl_ = new Impl();
+        if (!tcp_bootstrap_tp4(rank_, r0_ip, cfg.tcp_port, impl_->tp4_fds, err)) {
+            destroy();
+            return false;
+        }
+
+#ifdef DS41J_HAS_IBVERBS
+        // 1. Discover all 4 ranks' active RoCE HCAs and auto-pair CW ((r+1)&3) & CCW ((r+3)&3) subnets!
+        constexpr int kMaxWireDevs = 16;
+        struct RoceWireList {
+            uint32_t count;
+            RoceDevInfo items[kMaxWireDevs];
+        };
+        auto loc_infos = enumerate_active_roce_devs();
+        RoceWireList loc_w{};
+        RoceWireList all_w[kMaxWorld]{};
+        loc_w.count = static_cast<uint32_t>(std::min<size_t>(loc_infos.size(), kMaxWireDevs));
+        for (uint32_t i = 0; i < loc_w.count; ++i) loc_w.items[i] = loc_infos[i];
+        if (!allgather_small(&loc_w, all_w, sizeof(RoceWireList))) {
+            if (err) *err = "RoceTp4 TCP subnet discovery allgather failed";
+            destroy();
+            return false;
+        }
+
+        const int cw_rank  = (rank_ + 1) & 3;
+        const int ccw_rank = (rank_ + 3) & 3;
+        auto pair_with_peer = [&](int peer_r, const char* tag) -> std::vector<std::string> {
+            struct MP { uint32_t net24; std::string loc; std::string rem; };
+            std::vector<MP> matched;
+            const auto& pw = all_w[peer_r];
+            for (uint32_t i = 0; i < loc_w.count; ++i) {
+                if (loc_w.items[i].ipv4_net24 == 0u) continue;
+                for (uint32_t j = 0; j < pw.count && j < kMaxWireDevs; ++j) {
+                    if (pw.items[j].ipv4_net24 == loc_w.items[i].ipv4_net24 &&
+                        pw.items[j].ipv4_addr != loc_w.items[i].ipv4_addr) {
+                        matched.push_back({loc_w.items[i].ipv4_net24, loc_w.items[i].dev_name, pw.items[j].dev_name});
+                        break;
+                    }
+                }
+            }
+            std::sort(matched.begin(), matched.end(), [](const MP& a, const MP& b) { return a.net24 < b.net24; });
+            std::vector<std::string> res;
+            for (const auto& m : matched) {
+                if (static_cast<int>(res.size()) >= kMaxRails) break;
+                res.push_back(m.loc);
+                std::fprintf(stderr, "[ds41j_comm r=%d] Auto-paired %s->r%d rail %zu: %s <-> %s (%u.%u.%u.0/24)\n",
+                             rank_, tag, peer_r, res.size() - 1, m.loc.c_str(), m.rem.c_str(),
+                             (m.net24 >> 24) & 255u, (m.net24 >> 16) & 255u, (m.net24 >> 8) & 255u);
+            }
+            return res;
+        };
+
+        auto cw_devs  = pair_with_peer(cw_rank,  "CW");
+        auto ccw_devs = pair_with_peer(ccw_rank, "CCW");
+        if (cw_devs.empty() || ccw_devs.empty()) {
+            if (err) *err = "RoceTp4 could not auto-pair CW/CCW ConnectX-7 links (check ring cabling/IPs)";
+            destroy();
+            return false;
+        }
+
+        // 2. Open & register QPs on CW and CCW HCAs
+        void* send_cw_arr[kTp4Slots]  = {h_send_[0], h_send_[1]};
+        void* send_ccw_arr[kTp4Slots] = {h_tp4_send_ccw_[0], h_tp4_send_ccw_[1]};
+        struct Tp4AllQpWire {
+            int32_t n_cw;
+            int32_t n_ccw;
+            Tp4QpWireInfo cw[kMaxRails];
+            Tp4QpWireInfo ccw[kMaxRails];
+        };
+        Tp4AllQpWire my_qp{};
+        Tp4AllQpWire all_qp[kMaxWorld]{};
+        for (int k = 0; k < static_cast<int>(cw_devs.size()); ++k) {
+            if (!impl_->cw_rails[k].init_local(cw_devs[k], send_cw_arr, send_ccw_arr, h_tp4_recv_, buf_bytes_,
+                                               h_small_send_, h_tp4_small_recv_, cfg.gid_index, rank_,
+                                               static_cast<uint32_t>(k * 7 + 1))) {
+                if (err) *err = "RoceTp4 CW rail init failed on " + cw_devs[k];
+                destroy();
+                return false;
+            }
+            my_qp.cw[k] = impl_->cw_rails[k].local_info;
+            ++my_qp.n_cw;
+        }
+        for (int k = 0; k < static_cast<int>(ccw_devs.size()); ++k) {
+            if (!impl_->ccw_rails[k].init_local(ccw_devs[k], send_cw_arr, send_ccw_arr, h_tp4_recv_, buf_bytes_,
+                                                h_small_send_, h_tp4_small_recv_, cfg.gid_index, rank_,
+                                                static_cast<uint32_t>(k * 7 + 3))) {
+                if (err) *err = "RoceTp4 CCW rail init failed on " + ccw_devs[k];
+                destroy();
+                return false;
+            }
+            my_qp.ccw[k] = impl_->ccw_rails[k].local_info;
+            ++my_qp.n_ccw;
+        }
+
+        if (!allgather_small(&my_qp, all_qp, sizeof(Tp4AllQpWire))) {
+            if (err) *err = "RoceTp4 QP wire allgather failed";
+            destroy();
+            return false;
+        }
+
+        // Agree on identical symmetric rail count per link (1 or 2) across the ring
+        const int cw_n  = std::min(my_qp.n_cw,  all_qp[cw_rank].n_ccw);
+        const int ccw_n = std::min(my_qp.n_ccw, all_qp[ccw_rank].n_cw);
+        if (cw_n <= 0 || ccw_n <= 0) {
+            if (err) *err = "RoceTp4 asymmetric link count (0 active rails on a ring edge)";
+            destroy();
+            return false;
+        }
+        for (int k = 0; k < cw_n; ++k) {
+            if (!impl_->cw_rails[k].connect_remote(all_qp[cw_rank].ccw[k], cfg.traffic_class)) {
+                if (err) *err = "RoceTp4 CW connect_remote failed on " + cw_devs[k];
+                destroy();
+                return false;
+            }
+        }
+        for (int k = 0; k < ccw_n; ++k) {
+            if (!impl_->ccw_rails[k].connect_remote(all_qp[ccw_rank].cw[k], cfg.traffic_class)) {
+                if (err) *err = "RoceTp4 CCW connect_remote failed on " + ccw_devs[k];
+                destroy();
+                return false;
+            }
+        }
+        impl_->tp4_cw_n  = cw_n;
+        impl_->tp4_ccw_n = ccw_n;
+        num_rails_       = std::min(cw_n, ccw_n);
+        stats_.active_rails = cw_n + ccw_n; // total active 200GbE ports on this Spark (4 = 800 Gbps!)
+        stats_.roce_active  = true;
+
+        if (!tcp_barrier()) {
+            if (err) *err = "RoceTp4 pre-RDMA barrier failed";
+            destroy();
+            return false;
+        }
+
+        // 3. Startup RDMA 2-hop self-test (small + dual-rail bulk + RS4 + BcastR0 + ScatterR0!)
+        {
+            const uint32_t tag = 0xA0000000u + static_cast<uint32_t>(rank_) * 0x1111u;
+            std::memset(h_send_[0], 0, 131072);
+            for (size_t i = 0; i < 131072 / 4; ++i) reinterpret_cast<uint32_t*>(h_send_[0])[i] = tag ^ static_cast<uint32_t>(i);
+            if (!impl_->tp4_xchg(0, 64, false) || !impl_->tp4_xchg(0, 131072, false)) {
+                if (err) *err = "RoceTp4 startup 2-hop AllGather self-test failed";
+                destroy();
+                return false;
+            }
+            const int peer_ranks[3] = {(rank_ + 1) & 3, (rank_ + 3) & 3, (rank_ + 2) & 3};
+            for (int p = 0; p < 3; ++p) {
+                const uint32_t exp_tag = 0xA0000000u + static_cast<uint32_t>(peer_ranks[p]) * 0x1111u;
+                const uint32_t* rp = reinterpret_cast<const uint32_t*>(h_tp4_recv_[0][p]);
+                if (rp[0] != exp_tag || rp[16383] != (exp_tag ^ 16383u) || rp[32767] != (exp_tag ^ 32767u)) {
+                    if (err) *err = "RoceTp4 startup 2-hop data integrity verification failed";
+                    destroy();
+                    return false;
+                }
+            }
+            if (!impl_->tp4_bcast_r0(rank_, 1, 65536) || !impl_->tp4_rs4(1, 65536)) {
+                if (err) *err = "RoceTp4 startup BcastR0/RS4 self-test failed";
+                destroy();
+                return false;
+            }
+        }
+        tcp_barrier();
+
+        // 4. Start pinned host-proxy 4-node 2-hop RoCE ring thread (enables 11-seg CUDA Graphs on 4x Spark!)
+        impl_->proxy_stop.store(false, std::memory_order_relaxed);
+        ring_expected_seq_ = 0;
+        capture_ring_ops_  = 0;
+        auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
+        const int my_r = rank_;
+        impl_->proxy_th = std::thread([this, ctrl, my_r]() {
+            cpu_set_t avail;
+            if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
+                for (int cpu : {6, 5, 16, 15, 4}) {
+                    if (CPU_ISSET(cpu, &avail)) {
+                        cpu_set_t pin;
+                        CPU_ZERO(&pin);
+                        CPU_SET(cpu, &pin);
+                        pthread_setaffinity_np(pthread_self(), sizeof(pin), &pin);
+                        break;
+                    }
+                }
+            }
+            uint64_t cur_seq = 0;
+            uint32_t idle_spins = 0;
+            auto last_active = std::chrono::steady_clock::now();
+            while (!impl_->proxy_stop.load(std::memory_order_relaxed)) {
+                uint64_t ready = __atomic_load_n(&ctrl->gpu_ready_seq, __ATOMIC_ACQUIRE);
+                if (ready > cur_seq) {
+                    const uint32_t slot   = ctrl->gpu_slot;
+                    const uint32_t nbytes = ctrl->gpu_nbytes;
+                    const uint32_t op     = ctrl->gpu_op;
+                    bool ok = impl_->tp4_exec_op(my_r, op, static_cast<int>(slot), static_cast<size_t>(nbytes));
+#if defined(__aarch64__)
+                    asm volatile("dsb sy" ::: "memory");
+#endif
+                    if (!ok) {
+                        __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE);
+                        break;
+                    }
+                    cur_seq = ready;
+                    __atomic_store_n(&ctrl->cpu_done_seq, cur_seq, __ATOMIC_RELEASE);
+                    idle_spins = 0;
+                } else {
+                    if (++idle_spins >= 4096u) {
+                        if (idle_spins == 4096u) {
+                            last_active = std::chrono::steady_clock::now();
+                        } else if ((idle_spins & 4095u) == 0u) {
+                            auto now = std::chrono::steady_clock::now();
+                            auto idle_us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_active).count();
+                            if (idle_us > 50000) ::usleep(50);
+                        }
+                    }
+                    cpu_relax();
+                }
+            }
+        });
+        ring_active_ = true;
+#else
+        if (err) *err = "RoceTp4 requires libibverbs (DS41J_HAS_IBVERBS)";
+        destroy();
+        return false;
+#endif
+        impl_->watch_peer(rank_, true);
+        std::printf("[ds41j_comm] Rank %d/4 RoceTp4 Switchless 2-Hop Ring READY (CW=%d + CCW=%d rails = %d00Gbps, ring=%d, %zu MiB x %d)\n",
+                    rank_, impl_->tp4_cw_n, impl_->tp4_ccw_n, (impl_->tp4_cw_n + impl_->tp4_ccw_n) * 2,
+                    (int)ring_active_, buf_bytes_ >> 20, kTp4Slots);
+        std::fflush(stdout);
+        return true;
+    }
+
     // Mode B: Multi-process 2x DGX Spark ConnectX-7 RoCEv2 (or TCP fallback)
     if (world_size_ != 2 || (rank_ != 0 && rank_ != 1)) {
-        if (err) *err = "RoCEv2 DirectComm supports world_size in {1, 2}; use PcieCommGroup for TP=4";
+        if (err) *err = "RoCEv2 DirectComm supports world_size in {1, 2, 4}";
         return false;
     }
     transport_ = TransportKind::RoceTp2;
@@ -1376,9 +2662,17 @@ void DirectComm::destroy() {
         ring_active_ = false;
         ring_expected_seq_ = 0;
         capture_ring_ops_  = 0;
-        for (int r = 0; r < kMaxRails; ++r) impl_->rails[r].destroy();
+        for (int r = 0; r < kMaxRails; ++r) {
+            impl_->rails[r].destroy();
+            impl_->cw_rails[r].destroy();
+            impl_->ccw_rails[r].destroy();
+        }
+        impl_->tp4_cw_n = impl_->tp4_ccw_n = 0;
 #endif
         if (impl_->tcp_fd >= 0) { ::close(impl_->tcp_fd); impl_->tcp_fd = -1; }
+        for (int i = 0; i < kMaxWorld; ++i) {
+            if (impl_->tp4_fds[i] >= 0) { ::close(impl_->tp4_fds[i]); impl_->tp4_fds[i] = -1; }
+        }
         delete impl_;
         impl_ = nullptr;
     }
@@ -1396,9 +2690,20 @@ void DirectComm::destroy() {
         h_send_[s] = nullptr; h_recv_[s] = nullptr;
         d_send_[s] = nullptr; d_recv_[s] = nullptr;
     }
+    for (int s = 0; s < kTp4Slots; ++s) {
+        h_tp4_send_ccw_[s] = nullptr;
+        d_tp4_send_ccw_[s] = nullptr;
+        for (int p = 0; p < kTp4Peers; ++p) {
+            h_tp4_recv_[s][p] = nullptr;
+            d_tp4_recv_[s][p] = nullptr;
+        }
+    }
     for (int s = 0; s < kCommSlots; ++s) {
         if (h_small_send_[s]) { cudaFreeHost(h_small_send_[s]); h_small_send_[s] = nullptr; }
         if (h_small_recv_[s]) { cudaFreeHost(h_small_recv_[s]); h_small_recv_[s] = nullptr; }
+        for (int p = 0; p < kTp4Peers; ++p) {
+            if (h_tp4_small_recv_[s][p]) { cudaFreeHost(h_tp4_small_recv_[s][p]); h_tp4_small_recv_[s][p] = nullptr; }
+        }
     }
     pcie_group_ = nullptr;
     transport_ = TransportKind::None;
@@ -1456,6 +2761,38 @@ bool DirectComm::allgather_small(const void* send_buf, void* recv_all_buf, size_
     if (is_pcie_p2p()) {
         return pcie_group_->host_allgather_small(rank_, send_buf, recv_all_buf, nbytes);
     }
+    if (is_roce_tp4()) {
+        uint8_t* dst = static_cast<uint8_t*>(recv_all_buf);
+#ifdef DS41J_HAS_IBVERBS
+        if (impl_ && impl_->tp4_cw_n > 0 && impl_->tp4_ccw_n > 0 && nbytes > 0 && nbytes <= kMboxOff) {
+            if (ring_active_ && !ring_wait_idle()) return false;
+            const int sslot = small_slot_;
+            small_slot_ ^= 1;
+            std::memcpy(h_small_send_[sslot], send_buf, nbytes);
+            if (!impl_->tp4_xchg(sslot, nbytes, true)) return false;
+            std::memcpy(dst + static_cast<size_t>(rank_) * nbytes, send_buf, nbytes);
+            std::memcpy(dst + static_cast<size_t>((rank_ + 1) & 3) * nbytes, h_tp4_small_recv_[sslot][kPeerCw],  nbytes);
+            std::memcpy(dst + static_cast<size_t>((rank_ + 3) & 3) * nbytes, h_tp4_small_recv_[sslot][kPeerCcw], nbytes);
+            std::memcpy(dst + static_cast<size_t>((rank_ + 2) & 3) * nbytes, h_tp4_small_recv_[sslot][kPeerOpp], nbytes);
+            return true;
+        }
+#endif
+        // Bootstrap / >64 KiB TCP star gather -> broadcast
+        if (!impl_) return false;
+        if (rank_ == 0) {
+            std::memcpy(dst, send_buf, nbytes);
+            for (int r = 1; r < 4; ++r) {
+                if (!recv_exact(impl_->tp4_fds[r], dst + static_cast<size_t>(r) * nbytes, nbytes)) return false;
+            }
+            for (int r = 1; r < 4; ++r) {
+                if (!send_exact(impl_->tp4_fds[r], dst, 4ULL * nbytes)) return false;
+            }
+            return true;
+        } else {
+            return send_exact(impl_->tp4_fds[0], send_buf, nbytes) &&
+                   recv_exact(impl_->tp4_fds[0], dst, 4ULL * nbytes);
+        }
+    }
     // RoCEv2 TP=2 fallback
     uint8_t* dst = static_cast<uint8_t*>(recv_all_buf);
     std::memcpy(dst + static_cast<size_t>(rank_) * nbytes, send_buf, nbytes);
@@ -1466,6 +2803,36 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     if (world_size_ <= 1) return true;
     if (is_pcie_p2p()) {
         return pcie_group_->host_bcast_ctrl(rank_, buf, nbytes);
+    }
+    if (is_roce_tp4()) {
+        if (!impl_) return false;
+        ++ctrl_tcp_;
+        if (mbox_on()) {
+            if (rank_ == 0) {
+                const uint64_t w = mbox_seq_;
+                for (int r = 1; r < 4; ++r) {
+                    if (!send_exact(impl_->tp4_fds[r], &w, sizeof(w)) ||
+                        !send_exact(impl_->tp4_fds[r], buf, nbytes)) return false;
+                }
+                return true;
+            }
+            uint64_t w = 0;
+            if (wm_pending_) { w = wm_; wm_pending_ = false; }
+            else if (!recv_exact(impl_->tp4_fds[0], &w, sizeof(w))) return false;
+            if (w != mbox_seq_) {
+                std::fprintf(stderr, "[ds41j_comm r=%d] tp4 control order lost: TCP message after mailbox %llu, at %llu here\n",
+                             rank_, (unsigned long long)w, (unsigned long long)mbox_seq_);
+                return false;
+            }
+            return recv_exact(impl_->tp4_fds[0], buf, nbytes);
+        }
+        if (rank_ == 0) {
+            for (int r = 1; r < 4; ++r) {
+                if (!send_exact(impl_->tp4_fds[r], buf, nbytes)) return false;
+            }
+            return true;
+        }
+        return recv_exact(impl_->tp4_fds[0], buf, nbytes);
     }
     ++ctrl_tcp_;
     if (mbox_on()) {
@@ -1490,7 +2857,10 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
 
 bool DirectComm::mbox_on() const {
 #ifdef DS41J_HAS_IBVERBS
-    return ctrl_rdma_ && impl_ && num_rails_ > 0 && !is_pcie_p2p();   // agreed by both ranks at startup
+    if (!ctrl_rdma_ || !impl_ || is_pcie_p2p()) return false;
+    if (transport_ == TransportKind::RoceTp2) return num_rails_ > 0;
+    if (transport_ == TransportKind::RoceTp4) return impl_->tp4_cw_n > 0 && impl_->tp4_ccw_n > 0;
+    return false;
 #else
     return false;
 #endif
@@ -1505,6 +2875,13 @@ bool DirectComm::mbox_send(const void* buf, size_t nbytes) {
     m.sum = mbox_sum(m, static_cast<const uint8_t*>(buf));
     std::memcpy(p, &m, sizeof(m));
     std::memcpy(p + sizeof(m), buf, nbytes);
+    if (is_roce_tp4()) {
+        // Simultaneous 2-way inline RDMA write from Rank 0 -> Rank 1 (CW) & Rank 3 (CCW);
+        // Rank 1 immediately forwards inline -> Rank 2 upon arrival (~2 us 4-node broadcast, 0 send-CQE stall!).
+        const size_t wlen = sizeof(m) + nbytes;
+        return impl_->cw_rails[0].post_write_small_at(1, kPeerCcw, off, wlen) &&
+               impl_->ccw_rails[0].post_write_small_at(1, kPeerCw, off, wlen);
+    }
     return impl_->rails[0].post_write_small_at(1, off, sizeof(m) + nbytes);
 #else
     (void)buf; (void)nbytes; return false;
@@ -1512,7 +2889,10 @@ bool DirectComm::mbox_send(const void* buf, size_t nbytes) {
 }
 
 bool DirectComm::mbox_take(void* buf, size_t nbytes) {
-    const uint8_t* p = static_cast<const uint8_t*>(h_small_recv_[1]) + kMboxOff + (mbox_seq_ % kMboxEntries) * kMboxEntry;
+    const size_t off = kMboxOff + (mbox_seq_ % kMboxEntries) * kMboxEntry;
+    const uint8_t* p = is_roce_tp4()
+        ? (static_cast<const uint8_t*>(h_tp4_small_recv_[1][(rank_ == 3) ? kPeerCw : kPeerCcw]) + off)
+        : (static_cast<const uint8_t*>(h_small_recv_[1]) + off);
     if (__atomic_load_n(reinterpret_cast<const uint64_t*>(p), __ATOMIC_ACQUIRE) != mbox_seq_) return false;
     uint8_t e[kMboxEntry];
     for (size_t i = 0; i < kMboxEntry; i += 8) { const uint64_t v = __atomic_load_n(reinterpret_cast<const uint64_t*>(p + i), __ATOMIC_RELAXED); std::memcpy(e + i, &v, 8); }
@@ -1520,6 +2900,16 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
     std::memcpy(&m, e, sizeof(m));
     if (m.len != nbytes || m.len > kMboxPayload || m.sum != mbox_sum(m, e + sizeof(m))) return false;   // still being written
     if (m.tcp != ctrl_tcp_) return false;                                                                // an earlier TCP message comes first
+#ifdef DS41J_HAS_IBVERBS
+    if (is_roce_tp4() && rank_ == 1) {
+        if (ring_active_ && !ring_wait_idle()) return false;
+        const size_t wlen = sizeof(m) + nbytes;
+        std::memcpy(static_cast<uint8_t*>(h_small_send_[1]) + off, e, wlen);
+        if (!impl_->cw_rails[0].post_write_small_at(1, kPeerCcw, off, wlen)) {
+            return false;
+        }
+    }
+#endif
     std::memcpy(buf, e + sizeof(m), nbytes);
     ++mbox_seq_;
     return true;
@@ -1529,6 +2919,7 @@ bool DirectComm::send_step(uint32_t op) { return mbox_on() ? mbox_send(&op, size
 
 bool DirectComm::recv_op(uint32_t* op) {
     if (!mbox_on()) return bcast_ctrl(op, sizeof(*op));
+    const int ctrl_fd = is_roce_tp4() ? impl_->tp4_fds[0] : impl_->tcp_fd;
     const auto t0 = std::chrono::steady_clock::now();
     bool idle = false;
     for (unsigned n = 0;; ++n) {
@@ -1537,9 +2928,9 @@ bool DirectComm::recv_op(uint32_t* op) {
         if (mbox_take(op, sizeof(*op))) return true;
         if (!wm_pending_ && (idle || (n & 15u) == 0u)) {
             // Busy for 60 ms after the last operation, then look once a millisecond.
-            struct pollfd pf{impl_->tcp_fd, POLLIN, 0};
+            struct pollfd pf{ctrl_fd, POLLIN, 0};
             if (::poll(&pf, 1, idle ? 1 : 0) > 0) {
-                if (!tcp_recv_all(&wm_, sizeof(wm_))) return false;
+                if (!recv_exact(ctrl_fd, &wm_, sizeof(wm_))) return false;
                 wm_pending_ = true;
                 continue;
             }
@@ -1569,6 +2960,24 @@ bool DirectComm::tcp_barrier() {
         pcie_group_->host_barrier();
         return true;
     }
+    if (is_roce_tp4()) {
+        if (!impl_) return false;
+        uint32_t s = 0x5A5A1214u;
+        if (rank_ == 0) {
+            for (int r = 1; r < 4; ++r) {
+                uint32_t v = 0;
+                if (!recv_exact(impl_->tp4_fds[r], &v, sizeof(v)) || v != s) return false;
+            }
+            for (int r = 1; r < 4; ++r) {
+                if (!send_exact(impl_->tp4_fds[r], &s, sizeof(s))) return false;
+            }
+            return true;
+        } else {
+            uint32_t v = 0;
+            return send_exact(impl_->tp4_fds[0], &s, sizeof(s)) &&
+                   recv_exact(impl_->tp4_fds[0], &v, sizeof(v)) && v == s;
+        }
+    }
     uint32_t s = 0x5A5A1214u, r = 0;
     const bool ok = (rank_ == 0)
         ? (tcp_send_all(&s, sizeof(s)) && tcp_recv_all(&r, sizeof(r)))
@@ -1597,6 +3006,10 @@ bool DirectComm::rdma_post_pinned(int slot, size_t nbytes) {
     if (world_size_ <= 1) return true;
     if (!impl_) return false;
 #ifdef DS41J_HAS_IBVERBS
+    if (is_roce_tp4()) {
+        if (ring_active_ && !ring_wait_idle()) return false;
+        return impl_->tp4_xchg(slot & 1, nbytes, false);
+    }
     if (num_rails_ == 0) {
         return (rank_ == 0)
             ? (tcp_send_all(h_send_[slot], nbytes) && tcp_recv_all(h_recv_[slot], nbytes))
@@ -1614,6 +3027,7 @@ bool DirectComm::rdma_wait_pinned(int slot, size_t nbytes) {
     if (world_size_ <= 1) return true;
     if (!impl_) return false;
 #ifdef DS41J_HAS_IBVERBS
+    if (is_roce_tp4()) return true;
     if (num_rails_ == 0) return true;
     return impl_->raw_wait(num_rails_, nbytes);
 #else

@@ -156,7 +156,7 @@ static TensorDType parse_st_dtype(const std::string& dt, uint32_t& eb) {
     if (dt == "F32")  { eb = 4; return TensorDType::F32; }
     if (dt == "BF16") { eb = 2; return TensorDType::BF16; }
     if (dt == "F16")  { eb = 2; return TensorDType::F16; }
-    if (dt == "U8" || dt == "F8_E4M3" || dt == "F8_E8M0") { eb = 1; return TensorDType::U8; }
+    if (dt == "U8" || dt == "I8" || dt == "F8_E4M3" || dt == "F8_E8M0") { eb = 1; return TensorDType::U8; }
     if (dt == "I32")  { eb = 4; return TensorDType::I32; }
     if (dt == "U32")  { eb = 4; return TensorDType::U32; }
     if (dt == "I64")  { eb = 8; return TensorDType::I64; }
@@ -216,6 +216,7 @@ static void shard_tensor(
     const StTensorMeta& tm,
     const std::vector<uint8_t>& raw,
     int rank, int tp,
+    bool balanced_inter,
     std::vector<uint64_t>& out_shape,
     uint32_t& out_flags,
     std::vector<uint8_t>& out_bytes
@@ -229,7 +230,12 @@ static void shard_tensor(
     }
 
     int i_start = 0, i_len = kMoeInterSize;
-    moe_inter_slice(rank, tp, i_start, i_len);
+    if (balanced_inter) {
+        i_len   = kMoeInterSize / tp;
+        i_start = rank * i_len;
+    } else {
+        moe_inter_slice(rank, tp, i_start, i_len);
+    }
 
     // Helpers for 1D/2D/3D range slicing
     auto slice_dim0_range = [&](uint64_t total_d0, uint64_t d0_start, uint64_t d0_len, size_t stride_bytes) {
@@ -415,6 +421,36 @@ static void shard_tensor(
     out_bytes = raw;
 }
 
+static bool ends_with(const std::string& s, const char* suf) {
+    const size_t sl = std::strlen(suf);
+    return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+}
+
+// Parse native per-expert tensor name: "{pfx}.ffn.experts.{e}.{w1|w2|w3}.{weight|scale}"
+static bool parse_native_expert_key(const std::string& name, std::string& pfx, int& exp_id,
+                                    std::string& wtag, std::string& kind) {
+    const std::string marker = ".ffn.experts.";
+    size_t pos = name.find(marker);
+    if (pos == std::string::npos) return false;
+    size_t p = pos + marker.size();
+    if (p >= name.size() || name[p] < '0' || name[p] > '9') return false;
+    int eid = 0;
+    while (p < name.size() && name[p] >= '0' && name[p] <= '9') {
+        eid = eid * 10 + (name[p] - '0');
+        ++p;
+    }
+    if (p >= name.size() || name[p] != '.') return false;
+    ++p;
+    size_t dot = name.find('.', p);
+    if (dot == std::string::npos) return false;
+    wtag = name.substr(p, dot - p);
+    kind = name.substr(dot + 1);
+    if ((wtag != "w1" && wtag != "w2" && wtag != "w3") || (kind != "weight" && kind != "scale")) return false;
+    pfx = name.substr(0, pos);
+    exp_id = eid;
+    return true;
+}
+
 static void write_all(int fd, const void* buf, size_t n) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     while (n > 0) {
@@ -428,7 +464,7 @@ static void write_all(int fd, const void* buf, size_t n) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir, out_dir;
+    std::string model_dir, out_dir, engram_aux_arg;
     int tp = 1;
     int only_rank = -1; // -1 = all ranks
 
@@ -437,6 +473,7 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
         else if (a == "--tp" && i + 1 < argc) tp = std::atoi(argv[++i]);
+        else if (a == "--engram-aux" && i + 1 < argc) engram_aux_arg = argv[++i];
         else if (a == "--rank" && i + 1 < argc) {
             std::string rv = argv[++i];
             only_rank = (rv == "all") ? -1 : std::atoi(rv.c_str());
@@ -444,7 +481,7 @@ int main(int argc, char** argv) {
     }
     if (model_dir.empty() || out_dir.empty() || (tp != 1 && tp != 2 && tp != 4) ||
         (only_rank >= tp)) {
-        std::fprintf(stderr, "Usage: %s --model <hf_dir> --out <pack_dir> --tp <1|2|4> [--rank <0..tp-1|all>]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s --model <hf_dir> --out <pack_dir> --tp <1|2|4> [--rank <0..tp-1|all>] [--engram-aux <path>]\n", argv[0]);
         return 1;
     }
 
@@ -479,38 +516,76 @@ int main(int argc, char** argv) {
         }
     }
 
-    bool has_dspark = false;
+    bool has_dspark = (all_tensors.count("mtp.0.main_proj.weight") > 0);
     std::string dspark_path = model_dir + "/dspark/dspark.safetensors";
-    if (::access(dspark_path.c_str(), R_OK) == 0) {
+    if (!has_dspark && ::access(dspark_path.c_str(), R_OK) == 0) {
         std::printf("[ds41j_pack] Including DSpark drafter: %s\n", dspark_path.c_str());
         scan_safetensors(dspark_path, all_tensors);
         has_dspark = true;
     }
 
-    std::string engram_aux_path = model_dir + "/engram/engram_aux.safetensors";
-    if (::access(engram_aux_path.c_str(), R_OK) == 0) {
+    std::string engram_aux_path = engram_aux_arg;
+    if (engram_aux_path.empty()) {
+        std::string c1 = model_dir + "/engram/engram_aux.safetensors";
+        if (::access(c1.c_str(), R_OK) == 0) engram_aux_path = c1;
+        else if (const char* env_ed = std::getenv("DS41J_ENGRAM_DIR")) {
+            std::string c2 = std::string(env_ed) + "/engram_aux.safetensors";
+            if (::access(c2.c_str(), R_OK) == 0) engram_aux_path = c2;
+        }
+    }
+    if (!engram_aux_path.empty() && ::access(engram_aux_path.c_str(), R_OK) == 0) {
         std::printf("[ds41j_pack] Including Engram hash metadata: %s\n", engram_aux_path.c_str());
         scan_safetensors(engram_aux_path, all_tensors, "engram_aux.");
     }
 
-    // Detect embed/head affine bits and vision presence
+    // Detect native MXFP4/MXFP8(32x32)/BF16 checkpoint vs JANGHT checkpoint
+    const bool is_native_mxfp4 = (all_tensors.count("layers.0.ffn.experts.0.w1.weight") > 0);
+    const bool balanced_inter  = is_native_mxfp4; // Balanced 576/576/576/576 on TP=4 for native MXFP4!
+
+    // Detect embed/head bits (16 for native BF16, 6 or 8 for Affine) and vision presence
     uint32_t embed_bits = 6u, head_bits = 6u;
     if (all_tensors.count("embed.weight")) {
-        uint64_t w = all_tensors["embed.weight"].shape[1];
-        embed_bits = static_cast<uint32_t>((w * 32ULL) / kHiddenSize);
+        const auto& em = all_tensors["embed.weight"];
+        embed_bits = (em.dtype == TensorDType::BF16) ? 16u : static_cast<uint32_t>((em.shape[1] * 32ULL) / kHiddenSize);
     }
     if (all_tensors.count("head.weight")) {
-        uint64_t w = all_tensors["head.weight"].shape[1];
-        head_bits = static_cast<uint32_t>((w * 32ULL) / kHiddenSize);
+        const auto& hm = all_tensors["head.weight"];
+        head_bits = (hm.dtype == TensorDType::BF16) ? 16u : static_cast<uint32_t>((hm.shape[1] * 32ULL) / kHiddenSize);
     }
     bool has_vision = (all_tensors.count("vision.patch_embed.proj.weight") > 0);
-    std::printf("[ds41j_pack] Resolved %zu tensors | tp=%d | embed=%ub head=%ub | dspark=%d vision=%d | noise_id=%u\n",
-                all_tensors.size(), tp, embed_bits, head_bits, (int)has_dspark, (int)has_vision, dspark_noise_id);
+    std::printf("[ds41j_pack] Resolved %zu tensors | format=%s | tp=%d (I_rank=%d) | embed=%ub head=%ub | dspark=%d vision=%d | noise_id=%u\n",
+                all_tensors.size(), is_native_mxfp4 ? "NATIVE-MXFP4+MXFP8(32x32)+BF16" : "JANGHT",
+                tp, balanced_inter ? (kMoeInterSize / tp) : ((tp == 4) ? 640 : (kMoeInterSize / tp)),
+                embed_bits, head_bits, (int)has_dspark, (int)has_vision, dspark_noise_id);
 
-    // Group tensors by source shard file so each safetensors file is read ONCE sequentially!
+    // Partition native per-expert tensors (packed sequentially into contiguous [E, N_rank, K_rank] slabs)
+    // vs regular non-expert tensors (grouped by shard file for single-pass sequential reads!)
+    struct NativeExpGroup {
+        std::string pfx;  // e.g. "layers.0" or "mtp.0"
+        std::string wtag; // "w1" -> gate_proj, "w3" -> up_proj, "w2" -> down_proj
+        std::string kind; // "weight" -> mxfp4_weight, "scale" -> mxfp4_scales
+        int E = 0;
+        std::vector<std::string> keys; // indexed by expert id 0..E-1
+    };
+    std::map<std::string, NativeExpGroup> native_exp_groups;
     std::map<std::string, std::vector<std::string>> by_file;
     for (const auto& kv : all_tensors) {
         if (kv.first.find(".engram.embed.") != std::string::npos) continue;
+        if (is_native_mxfp4) {
+            std::string pfx, wtag, kind;
+            int eid = -1;
+            if (parse_native_expert_key(kv.first, pfx, eid, wtag, kind)) {
+                const std::string gkey = pfx + "|" + wtag + "|" + kind;
+                auto& g = native_exp_groups[gkey];
+                if (g.pfx.empty()) { g.pfx = pfx; g.wtag = wtag; g.kind = kind; }
+                if (eid + 1 > g.E) {
+                    g.E = eid + 1;
+                    g.keys.resize(static_cast<size_t>(g.E));
+                }
+                g.keys[eid] = kv.first;
+                continue;
+            }
+        }
         by_file[kv.second.file].push_back(kv.first);
     }
     for (auto& kv : by_file) {
@@ -533,7 +608,9 @@ int main(int argc, char** argv) {
         std::vector<PackEntry> entries;
     };
     std::vector<RankWriter> writers(ranks_to_write.size());
-    const uint64_t max_entries = all_tensors.size() + 16;
+    size_t non_exp_cnt = 0;
+    for (const auto& fkv : by_file) non_exp_cnt += fkv.second.size();
+    const uint64_t max_entries = non_exp_cnt + native_exp_groups.size() + 32;
     const uint64_t toc_offset = sizeof(PackHeader);
     const uint64_t data_offset = (toc_offset + max_entries * sizeof(PackEntry) + kPackPageAlign - 1ULL) & ~(kPackPageAlign - 1ULL);
 
@@ -551,9 +628,9 @@ int main(int argc, char** argv) {
         if (::lseek(rw.fd, static_cast<off_t>(data_offset), SEEK_SET) < 0) die("lseek failed");
     }
 
-    // Stream through every shard file once, sharding & writing 256B-aligned tensors!
+    // Stream through every shard file once for all dense/attn/shared/embed/head/vision/engram_aux tensors!
     size_t files_done = 0;
-    std::vector<uint8_t> raw_buf, sharded_buf;
+    std::vector<uint8_t> raw_buf, expanded_buf, sharded_buf;
     for (const auto& fkv : by_file) {
         int sfd = ::open(fkv.first.c_str(), O_RDONLY);
         if (sfd < 0) die("Cannot open %s", fkv.first.c_str());
@@ -568,17 +645,45 @@ int main(int argc, char** argv) {
                 got += static_cast<size_t>(r);
             }
 
+            // Native 1214 dense MXFP8 32x32 block scales (`*.scale` [N/32, K/32]) ->
+            // losslessly expand 32x along N to canonical `[N, K/32]` stored as `*.scales`!
+            std::string canon_name = tname;
+            StTensorMeta eff_tm = tm;
+            const std::vector<uint8_t>* eff_raw = &raw_buf;
+            if (is_native_mxfp4 && ends_with(tname, ".scale") && tm.shape.size() == 2) {
+                const std::string pfx = tname.substr(0, tname.size() - 6);
+                auto wit = all_tensors.find(pfx + ".weight");
+                if (wit != all_tensors.end() && wit->second.shape.size() == 2 &&
+                    tm.shape[0] * 32ULL == wit->second.shape[0]) {
+                    const uint64_t nb_n = tm.shape[0];
+                    const uint64_t nb_k = tm.shape[1];
+                    const uint64_t full_n = nb_n * 32ULL;
+                    expanded_buf.resize(static_cast<size_t>(full_n * nb_k));
+                    for (uint64_t rb = 0; rb < nb_n; ++rb) {
+                        const uint8_t* src_row = raw_buf.data() + static_cast<size_t>(rb * nb_k);
+                        for (uint64_t sub = 0; sub < 32ULL; ++sub) {
+                            std::memcpy(expanded_buf.data() + static_cast<size_t>((rb * 32ULL + sub) * nb_k),
+                                        src_row, static_cast<size_t>(nb_k));
+                        }
+                    }
+                    canon_name = pfx + ".scales";
+                    eff_tm.shape[0] = full_n;
+                    eff_tm.nbytes   = expanded_buf.size();
+                    eff_raw = &expanded_buf;
+                }
+            }
+
             for (auto& rw : writers) {
                 // Vision weights live only on Rank 0!
                 if (sec == PackSection::VisionVit && rw.rank != 0) continue;
 
                 std::vector<uint64_t> oshape;
                 uint32_t oflags = 0u;
-                shard_tensor(tname, tm, raw_buf, rw.rank, tp, oshape, oflags, sharded_buf);
+                shard_tensor(canon_name, eff_tm, *eff_raw, rw.rank, tp, balanced_inter, oshape, oflags, sharded_buf);
 
                 PackEntry pe{};
-                std::strncpy(pe.name, tname.c_str(), sizeof(pe.name) - 1);
-                pe.dtype   = static_cast<uint32_t>(tm.dtype);
+                std::strncpy(pe.name, canon_name.c_str(), sizeof(pe.name) - 1);
+                pe.dtype   = static_cast<uint32_t>(eff_tm.dtype);
                 pe.section = static_cast<uint32_t>(sec);
                 pe.ndim    = static_cast<uint32_t>(oshape.size());
                 pe.flags   = oflags;
@@ -598,10 +703,113 @@ int main(int argc, char** argv) {
         ::close(sfd);
         ++files_done;
         if (files_done % 10 == 0 || files_done == by_file.size()) {
-            std::printf("[ds41j_pack] Processed %zu / %zu shard files (rank0 payload=%.2f GiB)\n",
+            std::printf("[ds41j_pack] Processed %zu / %zu dense/control shard files (rank0 payload=%.2f GiB)\n",
                         files_done, by_file.size(), writers[0].cur_off / (1024.0 * 1024.0 * 1024.0));
             std::fflush(stdout);
         }
+    }
+
+    // Stream-stack native per-expert MXFP4 tensors into contiguous [E, N_rank, K_rank] slabs (peak RAM ~6 MB!)
+    if (!native_exp_groups.empty()) {
+        std::unordered_map<std::string, int> fd_cache;
+        auto get_fd = [&](const std::string& path) -> int {
+            auto it = fd_cache.find(path);
+            if (it != fd_cache.end()) return it->second;
+            int fd = ::open(path.c_str(), O_RDONLY);
+            if (fd < 0) die("Cannot open %s", path.c_str());
+            fd_cache[path] = fd;
+            return fd;
+        };
+
+        const int i_len = kMoeInterSize / tp;
+        size_t groups_done = 0;
+        for (const auto& gkv : native_exp_groups) {
+            const auto& g = gkv.second;
+            const bool is_down   = (g.wtag == "w2");
+            const bool is_weight = (g.kind == "weight");
+            const std::string proj_name = (g.wtag == "w1") ? "gate_proj"
+                                        : ((g.wtag == "w3") ? "up_proj" : "down_proj");
+            const std::string suff      = is_weight ? "mxfp4_weight" : "mxfp4_scales";
+            const std::string canon     = g.pfx + ".ffn.experts." + proj_name + "." + suff;
+            const PackSection sec       = (g.pfx.rfind("mtp.", 0) == 0) ? PackSection::DsparkMtp : PackSection::MoeExperts;
+
+            const auto& tm0 = all_tensors.at(g.keys[0]);
+            const uint64_t full_N = tm0.shape[0];
+            const uint64_t full_C = tm0.shape[1];
+            const uint64_t out_N  = is_down ? full_N : static_cast<uint64_t>(i_len);
+            const uint64_t out_C  = is_down ? (full_C / static_cast<uint64_t>(tp)) : full_C;
+            const size_t exp_rank_bytes = static_cast<size_t>(out_N * out_C);
+
+            std::vector<uint64_t> start_offs(writers.size());
+            for (size_t wi = 0; wi < writers.size(); ++wi) start_offs[wi] = writers[wi].cur_off;
+
+            for (int e = 0; e < g.E; ++e) {
+                if (g.keys[e].empty()) die("Missing expert %d in group %s", e, canon.c_str());
+                const auto& tme = all_tensors.at(g.keys[e]);
+                if (tme.shape[0] != full_N || tme.shape[1] != full_C) {
+                    die("Expert shape mismatch on %s", g.keys[e].c_str());
+                }
+                raw_buf.resize(tme.nbytes);
+                int sfd = get_fd(tme.file);
+                size_t got = 0;
+                while (got < tme.nbytes) {
+                    ssize_t r = ::pread(sfd, raw_buf.data() + got, tme.nbytes - got, static_cast<off_t>(tme.abs_offset + got));
+                    if (r <= 0) die("pread failed on expert %s", g.keys[e].c_str());
+                    got += static_cast<size_t>(r);
+                }
+                for (auto& rw : writers) {
+                    if (!is_down) {
+                        // Row-sharded [2304 -> i_len, full_C]
+                        const size_t row_off = static_cast<size_t>(rw.rank) * static_cast<size_t>(i_len);
+                        write_all(rw.fd, raw_buf.data() + row_off * static_cast<size_t>(full_C), exp_rank_bytes);
+                    } else if (tp == 1) {
+                        write_all(rw.fd, raw_buf.data(), exp_rank_bytes);
+                    } else {
+                        // Col-sharded [5120, full_C -> out_C]
+                        sharded_buf.resize(exp_rank_bytes);
+                        const size_t c_off = static_cast<size_t>(rw.rank) * static_cast<size_t>(out_C);
+                        for (uint64_t r = 0; r < full_N; ++r) {
+                            std::memcpy(sharded_buf.data() + r * static_cast<size_t>(out_C),
+                                        raw_buf.data() + r * static_cast<size_t>(full_C) + c_off,
+                                        static_cast<size_t>(out_C));
+                        }
+                        write_all(rw.fd, sharded_buf.data(), exp_rank_bytes);
+                    }
+                    rw.cur_off += exp_rank_bytes;
+                }
+            }
+
+            // Record one contiguous PackEntry [E, out_N, out_C] + 256B tail pad per rank
+            for (size_t wi = 0; wi < writers.size(); ++wi) {
+                auto& rw = writers[wi];
+                const uint64_t total_nb = rw.cur_off - start_offs[wi];
+                PackEntry pe{};
+                std::strncpy(pe.name, canon.c_str(), sizeof(pe.name) - 1);
+                pe.dtype   = static_cast<uint32_t>(TensorDType::U8);
+                pe.section = static_cast<uint32_t>(sec);
+                pe.ndim    = 3u;
+                pe.flags   = 0u;
+                pe.shape[0] = static_cast<uint64_t>(g.E);
+                pe.shape[1] = out_N;
+                pe.shape[2] = out_C;
+                pe.offset   = start_offs[wi];
+                pe.nbytes   = total_nb;
+                rw.entries.push_back(pe);
+
+                uint64_t padded = (total_nb + kPackTensorAlign - 1ULL) & ~(kPackTensorAlign - 1ULL);
+                if (padded > total_nb) {
+                    write_all(rw.fd, zeros.data(), padded - total_nb);
+                    rw.cur_off += (padded - total_nb);
+                }
+            }
+            ++groups_done;
+            if (groups_done % 24 == 0 || groups_done == native_exp_groups.size()) {
+                std::printf("[ds41j_pack] Stacked %zu / %zu MXFP4 expert slabs (rank0 payload=%.2f GiB)\n",
+                            groups_done, native_exp_groups.size(), writers[0].cur_off / (1024.0 * 1024.0 * 1024.0));
+                std::fflush(stdout);
+            }
+        }
+        for (auto& kv : fd_cache) ::close(kv.second);
     }
 
     // Pad payload end to 4 KiB O_DIRECT boundary and write final PackHeader + TOC
@@ -622,6 +830,7 @@ int main(int argc, char** argv) {
         hdr.has_dspark       = has_dspark ? 1u : 0u;
         hdr.has_vision       = (has_vision && rw.rank == 0) ? 1u : 0u;
         hdr.dspark_noise_id  = dspark_noise_id;
+        hdr.pad0             = balanced_inter ? kPackFlagBalancedInter : 0u;
         hdr.toc_offset       = toc_offset;
         hdr.data_offset      = rw.data_offset;
         hdr.data_bytes       = rw.cur_off;

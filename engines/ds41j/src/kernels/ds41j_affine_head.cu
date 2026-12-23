@@ -22,6 +22,26 @@ __device__ __forceinline__ uint4 aff_ld_stream_u4(const void* p) {
 }
 
 // ============================================================================
+// Native BF16 (bits == 16) Embed Lookup
+// ============================================================================
+__global__ void __launch_bounds__(256, 4) k_bf16_embed_lookup(
+    const __nv_bfloat16* __restrict__ w,    // [V_local, K]
+    const int32_t* __restrict__ ids,        // [M]
+    __nv_bfloat16* __restrict__ out,        // [M, K]
+    int M, int K, int V_local, int vocab_offset
+) {
+    const int m = blockIdx.y;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M || k >= K) return;
+    const int tok = ids[m] - vocab_offset;
+    if (tok < 0 || tok >= V_local) {
+        out[static_cast<size_t>(m) * K + k] = __float2bfloat16(0.0f);
+        return;
+    }
+    out[static_cast<size_t>(m) * K + k] = __ldg(w + static_cast<size_t>(tok) * K + k);
+}
+
+// ============================================================================
 // Affine6 / Affine8 (group_size = 64) Embed Lookup
 // ============================================================================
 template <int BITS>
@@ -138,10 +158,10 @@ __global__ void __launch_bounds__(256, (MAX_M <= 8 && PASSES == 1) ? 4 : 2) k_af
     const int row  = blockIdx.x * 8 + warp;
 
     const int groups    = K >> 6;           // 80 for K=5120
-    const int row_words = (K * BITS) >> 5;  // 960 (6b) or 1280 (8b)
+    const int row_words = (K * BITS) >> 5;  // 960 (6b), 1280 (8b), or 2560 (16b BF16)
     const uint32_t* wr = w + static_cast<size_t>(min(row, N - 1)) * row_words;
-    const __nv_bfloat16* scr = sc + static_cast<size_t>(min(row, N - 1)) * groups;
-    const __nv_bfloat16* bir = bi + static_cast<size_t>(min(row, N - 1)) * groups;
+    const __nv_bfloat16* scr = (BITS < 16) ? (sc + static_cast<size_t>(min(row, N - 1)) * groups) : nullptr;
+    const __nv_bfloat16* bir = (BITS < 16) ? (bi + static_cast<size_t>(min(row, N - 1)) * groups) : nullptr;
 
     // Bank-conflict-free SMEM: lane-major innermost dim [32] guarantees 0 conflicts on LDS.128!
     __shared__ alignas(16) float4   s_xf[(PASSES == 1) ? TOT_M : 1][4][32];
@@ -177,55 +197,68 @@ __global__ void __launch_bounds__(256, (MAX_M <= 8 && PASSES == 1) ? 4 : 2) k_af
         __syncthreads();
 
         if (row < N) {
-            const int g_abs = (k0 >> 6) + g_in_tile;
-            const float s = __bfloat162float(__ldg(scr + g_abs));
-            const float b = __bfloat162float(__ldg(bir + g_abs));
-
             float qv[16];
-            if constexpr (BITS == 8) {
-                // 32 lanes x 1 uint4 = 512 bytes PERFECTLY COALESCED per warp!
-                const uint4* wp4 = reinterpret_cast<const uint4*>(wr + (k0 >> 2));
-                const uint4 v = aff_ld_stream_u4(wp4 + lane);
-                const uint32_t uu[4] = {v.x, v.y, v.z, v.w};
+            if constexpr (BITS == 16) {
+                // 32 lanes x 2 uint4 = 1024 bytes PERFECTLY COALESCED per warp (16 BF16s/lane)!
+                const uint4* wp4 = reinterpret_cast<const uint4*>(wr + (k0 >> 1));
+                const uint4 va = aff_ld_stream_u4(wp4 + lane * 2 + 0);
+                const uint4 vb = aff_ld_stream_u4(wp4 + lane * 2 + 1);
+                qv[ 0] = __uint_as_float(va.x << 16);         qv[ 1] = __uint_as_float(va.x & 0xffff0000u);
+                qv[ 2] = __uint_as_float(va.y << 16);         qv[ 3] = __uint_as_float(va.y & 0xffff0000u);
+                qv[ 4] = __uint_as_float(va.z << 16);         qv[ 5] = __uint_as_float(va.z & 0xffff0000u);
+                qv[ 6] = __uint_as_float(va.w << 16);         qv[ 7] = __uint_as_float(va.w & 0xffff0000u);
+                qv[ 8] = __uint_as_float(vb.x << 16);         qv[ 9] = __uint_as_float(vb.x & 0xffff0000u);
+                qv[10] = __uint_as_float(vb.y << 16);         qv[11] = __uint_as_float(vb.y & 0xffff0000u);
+                qv[12] = __uint_as_float(vb.z << 16);         qv[13] = __uint_as_float(vb.z & 0xffff0000u);
+                qv[14] = __uint_as_float(vb.w << 16);         qv[15] = __uint_as_float(vb.w & 0xffff0000u);
+            } else {
+                const int g_abs = (k0 >> 6) + g_in_tile;
+                const float s = __bfloat162float(__ldg(scr + g_abs));
+                const float b = __bfloat162float(__ldg(bir + g_abs));
+                if constexpr (BITS == 8) {
+                    // 32 lanes x 1 uint4 = 512 bytes PERFECTLY COALESCED per warp!
+                    const uint4* wp4 = reinterpret_cast<const uint4*>(wr + (k0 >> 2));
+                    const uint4 v = aff_ld_stream_u4(wp4 + lane);
+                    const uint32_t uu[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    qv[i * 4 + 0] = static_cast<float>( uu[i]        & 0xFFu);
-                    qv[i * 4 + 1] = static_cast<float>((uu[i] >>  8) & 0xFFu);
-                    qv[i * 4 + 2] = static_cast<float>((uu[i] >> 16) & 0xFFu);
-                    qv[i * 4 + 3] = static_cast<float>((uu[i] >> 24) & 0xFFu);
+                    for (int i = 0; i < 4; ++i) {
+                        qv[i * 4 + 0] = static_cast<float>( uu[i]        & 0xFFu);
+                        qv[i * 4 + 1] = static_cast<float>((uu[i] >>  8) & 0xFFu);
+                        qv[i * 4 + 2] = static_cast<float>((uu[i] >> 16) & 0xFFu);
+                        qv[i * 4 + 3] = static_cast<float>((uu[i] >> 24) & 0xFFu);
+                    }
+                } else if constexpr (BITS == 6) {
+                    // 96 u32 words = 24 x 128-bit streaming uint4 loads (384B, 16B-aligned!) into s_w6[warp]!
+                    const uint32_t* wtile = wr + (k0 >> 6) * 12;
+                    if (lane < 24) {
+                        reinterpret_cast<uint4*>(s_w6[warp])[lane] =
+                            aff_ld_stream_u4(reinterpret_cast<const uint4*>(wtile) + lane);
+                    }
+                    __syncwarp();
+                    const uint32_t w0 = s_w6[warp][lane * 3 + 0];
+                    const uint32_t w1 = s_w6[warp][lane * 3 + 1];
+                    const uint32_t w2 = s_w6[warp][lane * 3 + 2];
+                    qv[ 0] = static_cast<float>( w0        & 63u);
+                    qv[ 1] = static_cast<float>((w0 >>  6) & 63u);
+                    qv[ 2] = static_cast<float>((w0 >> 12) & 63u);
+                    qv[ 3] = static_cast<float>((w0 >> 18) & 63u);
+                    qv[ 4] = static_cast<float>((w0 >> 24) & 63u);
+                    qv[ 5] = static_cast<float>(((w0 >> 30) | (w1 << 2)) & 63u);
+                    qv[ 6] = static_cast<float>((w1 >>  4) & 63u);
+                    qv[ 7] = static_cast<float>((w1 >> 10) & 63u);
+                    qv[ 8] = static_cast<float>((w1 >> 16) & 63u);
+                    qv[ 9] = static_cast<float>((w1 >> 22) & 63u);
+                    qv[10] = static_cast<float>(((w1 >> 28) | (w2 << 4)) & 63u);
+                    qv[11] = static_cast<float>((w2 >>  2) & 63u);
+                    qv[12] = static_cast<float>((w2 >>  8) & 63u);
+                    qv[13] = static_cast<float>((w2 >> 14) & 63u);
+                    qv[14] = static_cast<float>((w2 >> 20) & 63u);
+                    qv[15] = static_cast<float>((w2 >> 26) & 63u);
                 }
-            } else if constexpr (BITS == 6) {
-                // 96 u32 words = 24 x 128-bit streaming uint4 loads (384B, 16B-aligned!) into s_w6[warp]!
-                const uint32_t* wtile = wr + (k0 >> 6) * 12;
-                if (lane < 24) {
-                    reinterpret_cast<uint4*>(s_w6[warp])[lane] =
-                        aff_ld_stream_u4(reinterpret_cast<const uint4*>(wtile) + lane);
-                }
-                __syncwarp();
-                const uint32_t w0 = s_w6[warp][lane * 3 + 0];
-                const uint32_t w1 = s_w6[warp][lane * 3 + 1];
-                const uint32_t w2 = s_w6[warp][lane * 3 + 2];
-                qv[ 0] = static_cast<float>( w0        & 63u);
-                qv[ 1] = static_cast<float>((w0 >>  6) & 63u);
-                qv[ 2] = static_cast<float>((w0 >> 12) & 63u);
-                qv[ 3] = static_cast<float>((w0 >> 18) & 63u);
-                qv[ 4] = static_cast<float>((w0 >> 24) & 63u);
-                qv[ 5] = static_cast<float>(((w0 >> 30) | (w1 << 2)) & 63u);
-                qv[ 6] = static_cast<float>((w1 >>  4) & 63u);
-                qv[ 7] = static_cast<float>((w1 >> 10) & 63u);
-                qv[ 8] = static_cast<float>((w1 >> 16) & 63u);
-                qv[ 9] = static_cast<float>((w1 >> 22) & 63u);
-                qv[10] = static_cast<float>(((w1 >> 28) | (w2 << 4)) & 63u);
-                qv[11] = static_cast<float>((w2 >>  2) & 63u);
-                qv[12] = static_cast<float>((w2 >>  8) & 63u);
-                qv[13] = static_cast<float>((w2 >> 14) & 63u);
-                qv[14] = static_cast<float>((w2 >> 20) & 63u);
-                qv[15] = static_cast<float>((w2 >> 26) & 63u);
+                // Fuse scale/bias directly into 16 dequantized weights ONCE -> reuse across ALL M rows!
+#pragma unroll
+                for (int i = 0; i < 16; ++i) qv[i] = fmaf(qv[i], s, b);
             }
-
-            // Fuse scale/bias directly into 16 dequantized weights ONCE -> reuse across ALL M rows!
-#pragma unroll
-            for (int i = 0; i < 16; ++i) qv[i] = fmaf(qv[i], s, b);
 
 #pragma unroll
             for (int m = 0; m < TOT_M; ++m) {
@@ -436,7 +469,10 @@ __global__ void __launch_bounds__(256, 4) k_apply_penalties_shard(
     *p = lv;
 }
 
-__global__ void __launch_bounds__(256, 4) k_sample_radix_hist(
+// Wave D2: 32-CTA/row parallel Radix Histogram & Prob Stat (28x faster on 48-SM GB10: 3.39 ms -> ~0.12 ms!)
+constexpr int kRadixTiles = 32;
+
+__global__ void __launch_bounds__(256, 4) k_sample_radix_hist_p1(
     const float* __restrict__ logits,
     int M, int V_local,
     const uint8_t*  __restrict__ active,
@@ -445,10 +481,11 @@ __global__ void __launch_bounds__(256, 4) k_sample_radix_hist(
     int shift,
     const float* __restrict__ gmax,
     const float* __restrict__ temps,
-    RadixBin* __restrict__ bins_out // [M, 256]
+    RadixBin* __restrict__ part_out // [M, kRadixTiles, 256]
 ) {
-    const int m = blockIdx.x;
-    if (m >= M || (active && active[m] == 0)) return;
+    const int tile = blockIdx.x;
+    const int m    = blockIdx.y;
+    if (m >= M || tile >= kRadixTiles || (active && active[m] == 0)) return;
     const int tid = threadIdx.x;
     __shared__ uint32_t s_cnt[256];
     __shared__ double   s_prob[256];
@@ -464,7 +501,11 @@ __global__ void __launch_bounds__(256, 4) k_sample_radix_hist(
     const bool need_p    = (temp > 1e-6f);
     const double inv_t   = need_p ? (1.0 / static_cast<double>(temp)) : 0.0;
 
-    for (int i = tid; i < V_local; i += 256) {
+    const int chunk = (V_local + kRadixTiles - 1) / kRadixTiles;
+    const int lo = tile * chunk;
+    const int hi = min(V_local, lo + chunk);
+
+    for (int i = lo + tid; i < hi; i += 256) {
         const float lv = __ldg(row + i);
         const uint32_t ord = float_to_ord_dev(lv);
         if (ord < min_o) continue;
@@ -481,19 +522,45 @@ __global__ void __launch_bounds__(256, 4) k_sample_radix_hist(
     out.count    = s_cnt[tid];
     out.pad      = 0u;
     out.prob_sum = s_prob[tid];
-    bins_out[static_cast<size_t>(m) * 256 + tid] = out;
+    part_out[(static_cast<size_t>(m) * kRadixTiles + tile) * 256 + tid] = out;
 }
 
-__global__ void __launch_bounds__(256, 4) k_sample_prob_stat(
+__global__ void __launch_bounds__(256, 4) k_sample_radix_hist_p2(
+    const RadixBin* __restrict__ part_in,
+    const uint8_t*  __restrict__ active,
+    RadixBin* __restrict__ bins_out, // [M, 256]
+    int M
+) {
+    const int m = blockIdx.x;
+    if (m >= M || (active && active[m] == 0)) return;
+    const int b = threadIdx.x; // 0..255
+    uint32_t c = 0u;
+    double   p = 0.0;
+    const RadixBin* base = part_in + static_cast<size_t>(m) * (kRadixTiles * 256);
+#pragma unroll 4
+    for (int t = 0; t < kRadixTiles; ++t) {
+        const RadixBin rb = base[t * 256 + b];
+        c += rb.count;
+        p += rb.prob_sum;
+    }
+    RadixBin out{};
+    out.count    = c;
+    out.pad      = 0u;
+    out.prob_sum = p;
+    bins_out[static_cast<size_t>(m) * 256 + b] = out;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sample_prob_stat_p1(
     const float* __restrict__ logits,
     int M, int V_local,
     const uint32_t* __restrict__ tau_ord,
     const float* __restrict__ gmax,
     const float* __restrict__ temps,
-    FilterProbStat* __restrict__ out
+    FilterProbStat* __restrict__ part_out // [M, kRadixTiles]
 ) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
+    const int tile = blockIdx.x;
+    const int m    = blockIdx.y;
+    if (m >= M || tile >= kRadixTiles) return;
     const int tid = threadIdx.x;
     const float* row = logits + static_cast<size_t>(m) * V_local;
     const uint32_t tau_o = tau_ord[m];
@@ -501,10 +568,14 @@ __global__ void __launch_bounds__(256, 4) k_sample_prob_stat(
     const float temp     = temps[m];
     const double inv_t   = (temp > 1e-6f) ? (1.0 / static_cast<double>(temp)) : 0.0;
 
+    const int chunk = (V_local + kRadixTiles - 1) / kRadixTiles;
+    const int lo = tile * chunk;
+    const int hi = min(V_local, lo + chunk);
+
     double sum_gt = 0.0;
     double p_eq_one = 0.0;
     uint32_t c_gt = 0u, c_eq = 0u;
-    for (int i = tid; i < V_local; i += 256) {
+    for (int i = lo + tid; i < hi; i += 256) {
         const float lv = __ldg(row + i);
         const uint32_t ord = float_to_ord_dev(lv);
         if (ord > tau_o) {
@@ -534,10 +605,46 @@ __global__ void __launch_bounds__(256, 4) k_sample_prob_stat(
         __syncthreads();
     }
     if (tid == 0) {
-        out[m].sum_gt  = sm_s[0];
-        out[m].prob_eq = sm_eq[0] * static_cast<double>(sm_ce[0]);
-        out[m].cnt_gt  = sm_gt[0];
-        out[m].cnt_eq  = sm_ce[0];
+        auto& dst = part_out[static_cast<size_t>(m) * kRadixTiles + tile];
+        dst.sum_gt  = sm_s[0];
+        dst.prob_eq = sm_eq[0]; // single-item prob (multiplied by total cnt_eq in p2!)
+        dst.cnt_gt  = sm_gt[0];
+        dst.cnt_eq  = sm_ce[0];
+    }
+}
+
+__global__ void __launch_bounds__(32, 8) k_sample_prob_stat_p2(
+    const FilterProbStat* __restrict__ part_in,
+    FilterProbStat* __restrict__ out,
+    int M
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int lane = threadIdx.x; // 0..31 == kRadixTiles
+    const auto st = part_in[static_cast<size_t>(m) * kRadixTiles + lane];
+    __shared__ double   s_gt[kRadixTiles];
+    __shared__ double   s_eq[kRadixTiles];
+    __shared__ uint32_t s_cgt[kRadixTiles];
+    __shared__ uint32_t s_ceq[kRadixTiles];
+    s_gt[lane]  = st.sum_gt;
+    s_eq[lane]  = st.prob_eq;
+    s_cgt[lane] = st.cnt_gt;
+    s_ceq[lane] = st.cnt_eq;
+    __syncwarp();
+    if (lane == 0) {
+        double tot_gt = 0.0, eq_one = 0.0;
+        uint32_t c_gt = 0u, c_eq = 0u;
+#pragma unroll
+        for (int t = 0; t < kRadixTiles; ++t) {
+            tot_gt += s_gt[t];
+            c_gt   += s_cgt[t];
+            c_eq   += s_ceq[t];
+            if (eq_one == 0.0) eq_one = s_eq[t];
+        }
+        out[m].sum_gt  = tot_gt;
+        out[m].prob_eq = eq_one * static_cast<double>(c_eq);
+        out[m].cnt_gt  = c_gt;
+        out[m].cnt_eq  = c_eq;
     }
 }
 
@@ -668,13 +775,24 @@ __global__ void __launch_bounds__(256, 4) k_sample_local_shard_masked_p1(
 
 struct SamplePartScratch {
     ShardSampleCand* d_part = nullptr;
+    RadixBin*        d_radix_part = nullptr;
+    FilterProbStat*  d_prob_part  = nullptr;
     int cap_M = 0;
+    int cap_radix_M = 0;
     ShardSampleCand* ensure(int M) {
         if (M <= cap_M && d_part) return d_part;
         if (d_part) cudaFree(d_part);
         cap_M = std::max(M, 128);
         CUDA_CHECK(cudaMalloc(&d_part, static_cast<size_t>(cap_M) * kSampleTiles * sizeof(ShardSampleCand)));
         return d_part;
+    }
+    void ensure_radix(int M) {
+        if (M <= cap_radix_M && d_radix_part && d_prob_part) return;
+        if (d_radix_part) cudaFree(d_radix_part);
+        if (d_prob_part)  cudaFree(d_prob_part);
+        cap_radix_M = std::max(M, 32);
+        CUDA_CHECK(cudaMalloc(&d_radix_part, static_cast<size_t>(cap_radix_M) * kRadixTiles * 256ULL * sizeof(RadixBin)));
+        CUDA_CHECK(cudaMalloc(&d_prob_part,  static_cast<size_t>(cap_radix_M) * kRadixTiles * sizeof(FilterProbStat)));
     }
 };
 static SamplePartScratch g_sample_scratch[16];
@@ -690,7 +808,11 @@ void affine_embed_lookup(
 ) {
     if (M <= 0 || !emb.valid()) return;
     dim3 grid((emb.K + 255) / 256, M, 1);
-    if (emb.bits == 6) {
+    if (emb.bits == 16) {
+        k_bf16_embed_lookup<<<grid, 256, 0, s>>>(
+            static_cast<const __nv_bfloat16*>(emb.bf16_weight),
+            d_token_ids, d_out, M, emb.K, emb.N, vocab_offset);
+    } else if (emb.bits == 6) {
         k_affine_embed_lookup<6><<<grid, 256, 0, s>>>(
             emb.weight, static_cast<const __nv_bfloat16*>(emb.scales),
             static_cast<const __nv_bfloat16*>(emb.biases),
@@ -707,6 +829,12 @@ void affine_embed_lookup(
 
 void affine_dequant_rows_to_bf16(const AffineLinear& w, int row_off, int n_rows, __nv_bfloat16* out_bf16, cudaStream_t s) {
     if (!w.valid() || n_rows <= 0 || row_off < 0 || row_off + n_rows > w.N) return;
+    if (w.bits == 16) {
+        const auto* src = static_cast<const __nv_bfloat16*>(w.bf16_weight) + static_cast<size_t>(row_off) * w.K;
+        CUDA_CHECK(cudaMemcpyAsync(out_bf16, src, static_cast<size_t>(n_rows) * w.K * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToDevice, s));
+        return;
+    }
     const size_t tot = static_cast<size_t>(n_rows) * w.K;
     const int grid = static_cast<int>((tot + 255) / 256);
     if (w.bits == 6) {
@@ -737,11 +865,19 @@ void affine_lm_head(
     const int grid = (head.N + 7) / 8;
     const auto* sc = static_cast<const __nv_bfloat16*>(head.scales);
     const auto* bi = static_cast<const __nv_bfloat16*>(head.biases);
+    const uint32_t* w16 = (head.bits == 16) ? reinterpret_cast<const uint32_t*>(head.bf16_weight) : head.weight;
     for (int off = 0; off < M; off += 32) {
         const int cur = std::min(32, M - off);
         const __nv_bfloat16* xm = x + static_cast<size_t>(off) * head.K;
         float* ym = out_logits + static_cast<size_t>(off) * head.N;
-        if (head.bits == 6) {
+        if (head.bits == 16) {
+            if (cur == 1)       k_affine_lm_head_mr<16, 1,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 2)  k_affine_lm_head_mr<16, 2,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 4)  k_affine_lm_head_mr<16, 4,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 8)  k_affine_lm_head_mr<16, 8,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 16) k_affine_lm_head_mr<16, 16, 1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else                k_affine_lm_head_mr<16, 16, 2><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+        } else if (head.bits == 6) {
             if (cur == 1)       k_affine_lm_head_mr<6, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
             else if (cur <= 2)  k_affine_lm_head_mr<6, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
             else if (cur <= 4)  k_affine_lm_head_mr<6, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
@@ -910,8 +1046,15 @@ void sample_local_radix_hist(
     cudaStream_t s
 ) {
     if (M <= 0) return;
-    k_sample_radix_hist<<<M, 256, 0, s>>>(
-        d_logits, M, V_local, d_active, d_min_ord, d_prefix, shift, d_gmax, d_temps, d_bins);
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 16) dev = 0;
+    g_sample_scratch[dev].ensure_radix(M);
+    k_sample_radix_hist_p1<<<dim3(kRadixTiles, M, 1), 256, 0, s>>>(
+        d_logits, M, V_local, d_active, d_min_ord, d_prefix, shift, d_gmax, d_temps,
+        g_sample_scratch[dev].d_radix_part);
+    k_sample_radix_hist_p2<<<M, 256, 0, s>>>(
+        g_sample_scratch[dev].d_radix_part, d_active, d_bins, M);
 }
 
 void sample_local_prob_stat(
@@ -924,7 +1067,14 @@ void sample_local_prob_stat(
     cudaStream_t s
 ) {
     if (M <= 0) return;
-    k_sample_prob_stat<<<M, 256, 0, s>>>(d_logits, M, V_local, d_tau_ord, d_gmax, d_temps, d_out);
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 16) dev = 0;
+    g_sample_scratch[dev].ensure_radix(M);
+    k_sample_prob_stat_p1<<<dim3(kRadixTiles, M, 1), 256, 0, s>>>(
+        d_logits, M, V_local, d_tau_ord, d_gmax, d_temps, g_sample_scratch[dev].d_prob_part);
+    k_sample_prob_stat_p2<<<M, kRadixTiles, 0, s>>>(
+        g_sample_scratch[dev].d_prob_part, d_out, M);
 }
 
 void sample_find_nth_tie_gid(

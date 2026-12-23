@@ -61,6 +61,7 @@ void LoadedRankWeights::destroy() {
     if (device_id >= 0) {
         cudaSetDevice(device_id);
     }
+    if (d_nvfp4_slab) { cudaFree(d_nvfp4_slab); d_nvfp4_slab = nullptr; d_nvfp4_bytes = 0; }
     if (d_int4_slab)  { cudaFree(d_int4_slab);  d_int4_slab = nullptr;  d_int4_bytes = 0; }
     if (d_swz_scales) { cudaFree(d_swz_scales); d_swz_scales = nullptr; d_swz_bytes = 0; }
     if (d_slab)       { cudaFree(d_slab);       d_slab = nullptr;       d_slab_bytes = 0; }
@@ -103,7 +104,12 @@ bool LoadedRankWeights::load_from_pack(
 
     rank = static_cast<int>(hdr.rank);
     world_size = static_cast<int>(hdr.world_size);
-    moe_inter_slice(rank, world_size, i_start, i_rank);
+    if ((hdr.pad0 & kPackFlagBalancedInter) != 0u && world_size > 0 && (kMoeInterSize % world_size) == 0) {
+        i_rank  = kMoeInterSize / world_size;
+        i_start = rank * i_rank;
+    } else {
+        moe_inter_slice(rank, world_size, i_start, i_rank);
+    }
     if (i_rank <= 0) {
         ::close(fd_hdr);
         if (err) *err = "Unsupported world_size=" + std::to_string(world_size) + " in " + pack_path;
@@ -249,6 +255,7 @@ bool LoadedRankWeights::load_from_pack(
                         std::strstr(entries[i].name, proj_order[pi]) != nullptr &&
                         (std::strstr(entries[i].name, ".jt_packed") != nullptr ||
                          std::strstr(entries[i].name, ".tq2_packed") != nullptr ||
+                         std::strstr(entries[i].name, ".mxfp4_weight") != nullptr ||
                          std::strstr(entries[i].name, ".jt_wout") != nullptr)) {
                         place[i] = 1u;
                         gpu_bytes -= align256(entries[i].nbytes);
@@ -495,9 +502,19 @@ bool LoadedRankWeights::load_from_pack(
     auto bind_affine = [&](AffineLinear& dst, const std::string& pfx, int default_bits) {
         size_t iw = 0, is = 0, ib = 0;
         const PackEntry* ew = meta_of(pfx + ".weight", &iw);
+        if (!ew) return;
+        if (ew->dtype == static_cast<uint32_t>(TensorDType::BF16)) {
+            dst.bf16_weight = ptr_of_idx(iw);
+            dst.add_bias    = ptr_of(pfx + ".bias");
+            dst.N           = static_cast<int>(ew->shape[0]);
+            dst.K           = static_cast<int>(ew->shape[1]);
+            dst.bits        = 16;
+            dst.group_size  = 0;
+            return;
+        }
         const PackEntry* es = meta_of(pfx + ".scales", &is);
         const PackEntry* eb = meta_of(pfx + ".biases", &ib);
-        if (!ew || !es || !eb) return;
+        if (!es || !eb) return;
         dst.weight = reinterpret_cast<const uint32_t*>(ptr_of_idx(iw));
         dst.scales = ptr_of_idx(is);
         dst.biases = ptr_of_idx(ib);
@@ -571,6 +588,14 @@ bool LoadedRankWeights::load_from_pack(
             dst.tq2_packed = reinterpret_cast<const uint32_t*>(ptr_of_idx(ij));
             dst.is_host_mapped = (place[ij] == 1u);
             dst.tq2_scales = ptr_of(pfx + ".tq2_scales");
+        } else if (const PackEntry* mx = meta_of(pfx + ".mxfp4_weight", &ij)) {
+            dst.scheme = ExpertScheme::Mxfp4;
+            dst.E = static_cast<int>(mx->shape[0]);
+            dst.N = static_cast<int>(mx->shape[1]);
+            dst.K = expected_K;
+            dst.mxfp4_weight = ptr_of_idx(ij);
+            dst.mxfp4_scales = ptr_of(pfx + ".mxfp4_scales");
+            dst.is_host_mapped = (place[ij] == 1u);
         }
     };
 
@@ -749,17 +774,35 @@ bool LoadedRankWeights::load_from_pack(
             }
         }
         const bool build_head_i4 = head.valid() && ((head.K & 31) == 0);
-        constexpr size_t kHcI8Bytes = 24ULL * kHcMult * kHiddenSize;
-        constexpr size_t kHcScBytes = 24ULL * sizeof(float);
+        const char* hi8_env = std::getenv("DS41J_CERT_HEAD_I8");
+        const bool want_head_i8 = (hi8_env != nullptr) ? (std::atoi(hi8_env) != 0) : is_uma;
+        size_t vf_hi8 = 0, vt_hi8 = 0;
+        if (want_head_i8) cudaMemGetInfo(&vf_hi8, &vt_hi8);
+        const bool build_head_i8 = want_head_i8 && head.valid() && head.bits == 16 &&
+                                   ((head.K & 63) == 0) && ((head.N & 7) == 0) &&
+                                   (vf_hi8 > kernels::affine_head_int8_shadow_w_bytes(head.N, head.K) + (4ULL << 30));
+        constexpr size_t kHcI8Bytes   = 24ULL * kHcMult * kHiddenSize;
+        constexpr size_t kHcBf16Bytes = 24ULL * kHcMult * kHiddenSize * 2ULL;
+        constexpr size_t kHcScBytes   = 24ULL * sizeof(float);
+        std::vector<HcWeights*> pf_hc_bf16;
+        pf_hc_bf16.reserve(kNumLayers * 2);
+        for (int l = 0; l < kNumLayers; ++l) {
+            if (layers[l].hc_attn.fn) pf_hc_bf16.push_back(&layers[l].hc_attn);
+            if (layers[l].hc_ffn.fn)  pf_hc_bf16.push_back(&layers[l].hc_ffn);
+        }
 
         size_t i4_tot = 0;
         for (auto* p : dec_int4) {
             i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_w_bytes(p->N, p->K);
             i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_s_bytes(p->N, p->K);
+            i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_r_bytes(p->N);
         }
         for (size_t i = 0; i < dec_hc8.size(); ++i) {
             i4_tot = align256(i4_tot) + kHcI8Bytes;
             i4_tot = align256(i4_tot) + kHcScBytes;
+        }
+        for (size_t i = 0; i < pf_hc_bf16.size(); ++i) {
+            i4_tot = align256(i4_tot) + kHcBf16Bytes;
         }
         for (const auto& r : dec_rtr) {
             i4_tot = align256(i4_tot) + static_cast<size_t>(r.E) * kHiddenSize;
@@ -767,9 +810,15 @@ bool LoadedRankWeights::load_from_pack(
         }
         if (build_head_i4) {
             i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_w_bytes(head.N, head.K);
-            i4_tot = align256(i4_tot) + kernels::mxfp8_int4_shadow_s_bytes(head.N, head.K);
-            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * sizeof(float);
-            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * sizeof(float);
+            i4_tot = align256(i4_tot) + kernels::affine_head_int4_shadow_s_bytes(head.N, head.K);
+            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
+            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
+        }
+        if (build_head_i8) {
+            i4_tot = align256(i4_tot) + kernels::affine_head_int8_shadow_w_bytes(head.N, head.K);
+            i4_tot = align256(i4_tot) + kernels::affine_head_int8_shadow_s_bytes(head.N, head.K);
+            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
+            i4_tot = align256(i4_tot) + static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
         }
 
         if (i4_tot > 0 && cudaMalloc(&d_int4_slab, i4_tot) == cudaSuccess) {
@@ -782,9 +831,13 @@ bool LoadedRankWeights::load_from_pack(
                 cur = align256(cur);
                 void* ds = d_int4_slab + cur;
                 cur += kernels::mxfp8_int4_shadow_s_bytes(p->N, p->K);
-                kernels::mxfp8_build_int4_shadow_gpu(p->weight, p->scales_raw, dw, ds, p->N, p->K, 0);
+                cur = align256(cur);
+                auto* dr = reinterpret_cast<float*>(d_int4_slab + cur);
+                cur += kernels::mxfp8_int4_shadow_r_bytes(p->N);
+                kernels::mxfp8_build_int4_shadow_gpu(p->weight, p->scales_raw, dw, ds, dr, p->N, p->K, 0);
                 p->w_i4 = dw;
                 p->s_i4 = ds;
+                p->r_i4 = dr;
             }
             for (auto* hc : dec_hc8) {
                 cur = align256(cur);
@@ -796,6 +849,13 @@ bool LoadedRankWeights::load_from_pack(
                 kernels::hc_build_i8_shadow_gpu(hc->fn, di8, dsc, 0);
                 hc->fn_i8    = di8;
                 hc->fn_i8_sc = dsc;
+            }
+            for (auto* hc : pf_hc_bf16) {
+                cur = align256(cur);
+                void* dbf = d_int4_slab + cur;
+                cur += kHcBf16Bytes;
+                kernels::hc_build_bf16_shadow_gpu(hc->fn, dbf, 0);
+                hc->fn_bf16 = dbf;
             }
             for (const auto& r : dec_rtr) {
                 cur = align256(cur);
@@ -814,18 +874,37 @@ bool LoadedRankWeights::load_from_pack(
                 cur += kernels::mxfp8_int4_shadow_w_bytes(head.N, head.K);
                 cur = align256(cur);
                 void* ds = d_int4_slab + cur;
-                cur += kernels::mxfp8_int4_shadow_s_bytes(head.N, head.K);
+                cur += kernels::affine_head_int4_shadow_s_bytes(head.N, head.K);
                 cur = align256(cur);
-                auto* derr = reinterpret_cast<float*>(d_int4_slab + cur);
-                cur += static_cast<size_t>(head.N) * sizeof(float);
+                void* derr = d_int4_slab + cur;
+                cur += static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
                 cur = align256(cur);
-                auto* dwl2 = reinterpret_cast<float*>(d_int4_slab + cur);
-                cur += static_cast<size_t>(head.N) * sizeof(float);
+                void* dwl2 = d_int4_slab + cur;
+                cur += static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
                 kernels::affine_head_build_i4_shadow_gpu(head, dw, ds, 0, derr, dwl2);
                 head.w_i4       = dw;
                 head.s_i4       = ds;
                 head.row_err_l2 = derr;
                 head.row_w_l2   = dwl2;
+            }
+            if (build_head_i8) {
+                cur = align256(cur);
+                auto* dw8 = reinterpret_cast<int8_t*>(d_int4_slab + cur);
+                cur += kernels::affine_head_int8_shadow_w_bytes(head.N, head.K);
+                cur = align256(cur);
+                void* ds8 = d_int4_slab + cur;
+                cur += kernels::affine_head_int8_shadow_s_bytes(head.N, head.K);
+                cur = align256(cur);
+                void* derr8 = d_int4_slab + cur;
+                cur += static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
+                cur = align256(cur);
+                void* dwl28 = d_int4_slab + cur;
+                cur += static_cast<size_t>(head.N) * 8ULL * sizeof(uint16_t);
+                kernels::affine_head_build_i8_shadow_gpu(head, dw8, ds8, 0, derr8, dwl28);
+                head.w_i8          = dw8;
+                head.s_i8          = ds8;
+                head.row_err_l2_i8 = derr8;
+                head.row_w_l2_i8   = dwl28;
             }
             CUDA_CHECK(cudaDeviceSynchronize());
         } else {
@@ -835,15 +914,66 @@ bool LoadedRankWeights::load_from_pack(
         }
     }
 
+    // Optional DGX Spark UMA Blackwell 345-TFLOPS NVFP4 (VEC16_UE4M3) dense prefill shadow (~0.04s on GPU):
+    // Auto-enabled ONLY on unified-memory GPUs (GB10, is_uma==true) unless DS41J_PF_DENSE_NVFP4=0.
+    // Zero VRAM & zero overhead on discrete GDDR7 GPUs (RTX PRO 6000).
+    const char* nvf4_env = std::getenv("DS41J_PF_DENSE_NVFP4");
+    const bool build_nvfp4_pf = (nvf4_env != nullptr) ? (std::atoi(nvf4_env) != 0) : is_uma;
+    if (build_nvfp4_pf) {
+        std::vector<MxFp8Linear*> pf_nvf4;
+        pf_nvf4.reserve(40 * 9);
+        for (int l = 0; l < kNumLayers; ++l) {
+            auto& lw = layers[l];
+            for (MxFp8Linear* p : {&lw.wq_a, &lw.wq_b, &lw.wkv, &lw.wo_a, &lw.wo_b,
+                                   &lw.engram_wkv, &lw.shared_w1, &lw.shared_w3, &lw.shared_w2}) {
+                // Skip tiny-K shapes (e.g. TP=4 shared_w2 K=576) where MXFP8 is faster than NVFP4
+                if (p->valid() && p->K >= 1024 && (p->K & 63) == 0 && (p->N & 15) == 0) {
+                    pf_nvf4.push_back(p);
+                }
+            }
+        }
+        size_t nvf4_tot = 0;
+        for (auto* p : pf_nvf4) {
+            nvf4_tot = align256(nvf4_tot) + kernels::mxfp8_nvfp4_w_bytes(p->N, p->K);
+            nvf4_tot = align256(nvf4_tot) + kernels::mxfp8_nvfp4_s_bytes(p->N, p->K);
+        }
+        size_t vf_now = 0, vt_now = 0;
+        cudaMemGetInfo(&vf_now, &vt_now);
+        if (nvf4_tot > 0 && vf_now > nvf4_tot + (4ULL << 30) &&
+            cudaMalloc(&d_nvfp4_slab, nvf4_tot) == cudaSuccess) {
+            d_nvfp4_bytes = nvf4_tot;
+            size_t cur = 0;
+            for (auto* p : pf_nvf4) {
+                cur = align256(cur);
+                uint8_t* dw = d_nvfp4_slab + cur;
+                cur += kernels::mxfp8_nvfp4_w_bytes(p->N, p->K);
+                cur = align256(cur);
+                uint8_t* ds = d_nvfp4_slab + cur;
+                cur += kernels::mxfp8_nvfp4_s_bytes(p->N, p->K);
+                const float gsc = kernels::mxfp8_build_nvfp4_shadow_gpu(
+                    p->weight, p->scales_raw, dw, ds, p->N, p->K, 0);
+                p->w_nvfp4      = dw;
+                p->s_nvfp4      = ds;
+                p->nvfp4_gscale = gsc;
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+        } else {
+            (void)cudaGetLastError();
+            d_nvfp4_slab = nullptr;
+            d_nvfp4_bytes = 0;
+        }
+    }
+
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     size_t vram_free_after = 0, vram_tot_after = 0;
     cudaMemGetInfo(&vram_free_after, &vram_tot_after);
-    std::printf("[ds41j_loader] Rank %d/%d (GPU %d, I=%d) loaded %.2f GiB GPU + %.2f GiB HostMapped (+ %.1f MiB swz + %.2f GiB i4-dec) in %.2f s (%.2f GB/s) | vram_free=%.2f GiB | offloaded_moe=%d | dspark=%d vision=%d engram_meta=%d\n",
+    std::printf("[ds41j_loader] Rank %d/%d (GPU %d, I=%d) loaded %.2f GiB GPU + %.2f GiB HostMapped (+ %.1f MiB swz + %.2f GiB i4-dec + %.2f GiB nvf4-pf) in %.2f s (%.2f GB/s) | vram_free=%.2f GiB | offloaded_moe=%d | dspark=%d vision=%d engram_meta=%d\n",
                 rank, world_size, device_id, i_rank,
                 d_slab_bytes / (1024.0 * 1024.0 * 1024.0),
                 h_slab_bytes / (1024.0 * 1024.0 * 1024.0),
                 d_swz_bytes / (1024.0 * 1024.0),
                 d_int4_bytes / (1024.0 * 1024.0 * 1024.0),
+                d_nvfp4_bytes / (1024.0 * 1024.0 * 1024.0),
                 load_seconds,
                 ((d_slab_bytes + h_slab_bytes) / 1e9) / std::max(load_seconds, 1e-3),
                 vram_free_after / (1024.0 * 1024.0 * 1024.0),

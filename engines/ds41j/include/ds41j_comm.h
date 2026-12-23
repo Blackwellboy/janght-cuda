@@ -44,14 +44,26 @@ inline constexpr int    kP2pFlagStrideU32  = 32;   // 128 bytes per flag (full G
 inline constexpr size_t kP2pSmallMaxBytes  = 1024ULL * 1024ULL;         // 1 MiB GPU-only staged path (covers M<=96 CUDA Graphs!)
 inline constexpr size_t kP2pBulkSliceBytes = 11ULL * 1024ULL * 1024ULL; // 11 MiB per peer slice (fits 10 MiB 1024x5120 half in 1 strip!)
 inline constexpr size_t kDefaultBufBytes   = 44ULL * 1024ULL * 1024ULL; // 44 MiB/slot RoCE staging (fits M=4096x5120 BF16 = 41.94 MiB!)
+inline constexpr size_t kTp4BufBytes       = 42ULL * 1024ULL * 1024ULL; // 42 MiB/slot RoCE TP=4 staging (cap=21 MiB -> zero-split 16K RS4!)
+inline constexpr int    kTp4Slots          = 2;                         // double-buffered ping-pong slots for 4-node 2-hop RoCEv2
+inline constexpr int    kTp4Peers          = 3;                         // [0]=CW ((r+1)&3), [1]=CCW ((r+3)&3), [2]=OPP ((r+2)&3)
 
-// Shared coherent control block for GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 only; 2 disjoint 128B cache lines!)
+enum RingOp : uint32_t {
+    kRingOpXchg      = 0u, // TP=2 exchange, or TP=4 2-hop symmetric AllGather/AR (1.5x S/link)
+    kRingOpRS4       = 1u, // TP=4 2-hop symmetric Reduce-Scatter (2.0x S/link; gpu_nbytes = slice S)
+    kRingOpBcastR0   = 2u, // TP=4 2-hop tree Broadcast Rank 0 -> Ranks 1,2,3 (1.5x S/link)
+    kRingOpScatterR0 = 3u, // TP=4 2-hop Scatter Rank 0 -> Ranks 1,2,3 (1.5x S/link; gpu_nbytes = slice S)
+};
+
+// Shared coherent control block for GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 & TP=4; 2 disjoint 128B cache lines!)
 struct alignas(128) CommRingCtrl {
     uint64_t dev_seq;             // GPU-only monotonic counter (makes CUDA Graph replay 100% exact!)
     volatile uint64_t gpu_ready_seq;
     volatile uint32_t gpu_slot;
     volatile uint32_t gpu_nbytes;
-    uint8_t  pad0[104];
+    volatile uint32_t gpu_op;     // RingOp (0 = Xchg, 1 = RS4, 2 = BcastR0, 3 = ScatterR0)
+    volatile uint32_t gpu_arg;    // Reserved auxiliary op argument
+    uint8_t  pad0[96];
     volatile uint64_t cpu_done_seq;
     volatile uint32_t fault;
     uint8_t  pad1[116];
@@ -62,6 +74,7 @@ enum class TransportKind : uint8_t {
     None    = 0,  // TP=1
     RoceTp2 = 1,  // 2x DGX Spark ConnectX-7 RoCEv2 (multi-process)
     PcieP2p = 2,  // 2x / 4x RTX PRO 6000 single-process PCIe P2P
+    RoceTp4 = 3,  // 4x DGX Spark switchless 2-hop bidirectional ConnectX-7 RoCEv2 ring (multi-process)
 };
 
 // Shared coordinator owned by single-process multi-GPU host (`TP in {2, 4}`)
@@ -179,6 +192,7 @@ struct CommConfig {
     TransportKind transport = TransportKind::None;
     PcieCommGroup* pcie_group = nullptr; // Required when transport == PcieP2p
     std::string peer_ip;                 // Peer IP for RoCEv2 TCP bootstrap (Spark TP=2)
+    std::vector<std::string> all_peer_ips; // Rank-ordered IPs for RoCEv2 TCP bootstrap (Spark TP=4)
     int tcp_port = 29620;
     std::vector<std::string> ib_devs;    // Up to 2 RoCE HCAs (Spark TP=2)
     int gid_index = -1;                  // -1 = auto-select RoCEv2 IPv4 GID
@@ -196,6 +210,19 @@ struct CommStats {
     bool     pcie_p2p_active = false;
 };
 
+// Wave 2K: Pre-reserved NIC staging slot for zero-copy fused MoE Combine -> MXFP8 RS2/RS4!
+struct RsFp8DirectSlot {
+    bool     active   = false;
+    int      world    = 0;
+    int      rank     = 0;
+    int      slot     = 0;
+    uint8_t* send_cw  = nullptr;
+    uint8_t* send_ccw = nullptr;
+    size_t   cur_e    = 0;
+    size_t   s_pack   = 0;
+    size_t   s0_bytes = 0;
+};
+
 class DirectComm {
 public:
     DirectComm() = default;
@@ -211,6 +238,7 @@ public:
     int active_rails() const noexcept { return num_rails_; }
     bool is_distributed() const noexcept { return world_size_ > 1; }
     bool is_pcie_p2p() const noexcept { return transport_ == TransportKind::PcieP2p && pcie_group_ != nullptr; }
+    bool is_roce_tp4() const noexcept { return transport_ == TransportKind::RoceTp4; }
     TransportKind transport() const noexcept { return transport_; }
     PcieCommGroup* pcie_group() const noexcept { return pcie_group_; }
 
@@ -268,6 +296,8 @@ public:
 
     // Exact BF16 AllGather: each rank supplies `count_per_rank` BF16 elems -> `d_out [world_size * count_per_rank]`.
     void allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream);
+    // 2x-smaller block-32 MXFP8 wire-compressed AllGather for 2x Spark RoCEv2 prefill (falls back cleanly to BF16!)
+    void allgather_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_out, size_t count_per_rank, cudaStream_t stream);
 
     // Exact GPU-only small byte AllGather (<= kP2pSmallMaxBytes, 100% CUDA-Graph safe!).
     // Set `force_dma=true` when executing on async Copy-Engine `stream_comm_` to avoid SM spin contention!
@@ -284,6 +314,13 @@ public:
     // (`d_out_shard` may safely alias `d_in + rank * elems_per_rank`!).
     template <typename F> void ring_bulk(const void* d_src, size_t nbytes, cudaStream_t stream, F consume);
     void reduce_scatter_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream);
+    // 2x-smaller block-32 MXFP8 wire-compressed Reduce-Scatter for 2x & 4x Spark RoCEv2 prefill (optional fused + d_add_opt!)
+    void reduce_scatter_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream,
+                                 const __nv_bfloat16* d_add_opt = nullptr);
+    // Wave 2K: Direct-staged MXFP8 Reduce-Scatter (caller already wrote MXFP8 peer shards into send_cw/send_ccw!)
+    bool prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out);
+    void finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,
+                                   const __nv_bfloat16* d_add_opt = nullptr);
 
     // Fast P2P Scatter from Rank 0 (`d_src_all_r0 [W * nbytes_per_rank]`) -> rank `r`'s `d_dst_local [nbytes_per_rank]`
     // (4x less PCIe traffic than bcast for row-sharded Engram!).
@@ -336,6 +373,12 @@ private:
     void* h_recv_[kRoceSlots]{};
     void* d_send_[kRoceSlots]{};
     void* d_recv_[kRoceSlots]{};
+    // RoCEv2 TP=4 switchless 2-hop staging buffers (2 slots x [CW, CCW, OPP] recv + CCW separate send for RS4/Scatter)
+    void* h_tp4_send_ccw_[kTp4Slots]{};
+    void* d_tp4_send_ccw_[kTp4Slots]{};
+    void* h_tp4_recv_[kTp4Slots][kTp4Peers]{};
+    void* d_tp4_recv_[kTp4Slots][kTp4Peers]{};
+    void* h_tp4_small_recv_[kCommSlots][kTp4Peers]{};
     void* pipe_ev_[kRoceSlots]{};
     void* h_small_send_[kCommSlots]{};
     void* h_small_recv_[kCommSlots]{};

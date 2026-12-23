@@ -232,6 +232,14 @@ private:
     int32_t*       d_snap_cpos_     = nullptr;
     float*         d_ver_ckv_       = nullptr;
     float*         d_ver_cscore_    = nullptr;
+    // Wave 3E: Reusable pinned SWA ring staging + batched GPU page pack/unpack scratch for fast Prefix Cache!
+    uint16_t*      h_ring_pin_      = nullptr;
+    uint8_t*       d_spill_buf_     = nullptr;
+    uint8_t*       h_spill_pin_     = nullptr;
+    int32_t*       d_spill_lpids_   = nullptr;
+    size_t         spill_cap_pages_ = 0;
+
+    void ensure_spill_scratch(size_t n_pages);
 
     std::vector<SlotKvState> slots_;
     std::vector<int32_t> free_pages_by_owner_[comm::kMaxWorld];
@@ -298,6 +306,7 @@ struct AttnWorkspace {
     __nv_bfloat16* d_idx_k_cur   = nullptr; // [max_M, 128]
     __nv_bfloat16* d_idx_q       = nullptr; // [max_M, 32 * 128]
     __nv_bfloat16* d_idx_w       = nullptr; // [max_M, 32]
+    float2*        d_rope_cs     = nullptr; // [max_M, 32] precomputed exact FP64 inverse-RoPE (cos, -sin) -> 0 ABI spills!
 
     bool init(int max_m, int max_ctx_tokens, int heads_per_rank, int kv_ws = 1, int local_pages = 0);
     void destroy();
@@ -417,6 +426,8 @@ void csa2_stage_dcp_topk_kv(
 // Automatically uses 188-SM Split-KV FlashDecoding (17 parallel KV partitions + fused inverse-RoPE + FP8-QDQ!)
 // for decode/verify (`M <= 16 && ratio > 0`), and Blackwell BF16 Tensor Core MQA attention for prefill!
 // When `fused_post_inv_rope_qdq == true`, applies inverse RoPE (`inv_freq`) + block-32 FP8 QDQ directly in the epilogue!
+bool pf_attn_nvfp4_active() noexcept;
+
 void csa2_sparse_flash_attn(
     KvPool& pool, const AttnWorkspace& aws,
     int slot, int layer_id, int kv_src_idx, int ratio,
@@ -431,7 +442,8 @@ void csa2_sparse_flash_attn(
     uint8_t* out_sc_lin = nullptr,
     bool fuse_commit_swa = false,           // true (M<=16) => fuse kv_commit_swa_ring into splitkv_merge!
     bool out_fp8_swz128x4 = false,          // true (M>16 prefill) => write G x [M,4096] FP8 + G x [m_pad,128] 128x4 scales
-    int topk_row_off = 0                    // row offset into aws.d_topk_comp / d_topk_staged (for Decoder Pyramid!)
+    int topk_row_off = 0,                   // row offset into aws.d_topk_comp / d_topk_staged (for Decoder Pyramid!)
+    bool out_nvfp4_swz128x4 = false         // true (M>16 NVFP4 prefill) => write G x [M,2048] E2M1 + G x [m_pad,256] UE4M3
 );
 
 // CUDA-Graph-safe & multi-slot batched CSA2 FlashAttention using device `BatchRowMeta` (M <= 16)

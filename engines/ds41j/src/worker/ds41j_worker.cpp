@@ -1,5 +1,6 @@
 // ============================================================================
-// ds41j_worker.cpp — Standalone Rank-1 Worker Daemon for 2x DGX Spark TP=2
+// ds41j_worker.cpp — Standalone Remote Worker Daemon for 2x / 4x DGX Spark
+//                    (TP=2 direct RoCEv2 & TP=4 switchless 2-hop RoCEv2 ring)
 // ============================================================================
 
 #include "janght_capi.h"
@@ -62,8 +63,8 @@ int main(int argc, char** argv) {
     }
     if (pack_path.empty() || peers.empty()) {
         std::fprintf(stderr,
-            "Usage: %s --pack <rank1.ds41j> --peers <r0_ip:port,r1_ip:port> "
-            "[--verbs <dev0,dev1>] [--rank 1] [--world-size 2] [--max-ctx 1048576] "
+            "Usage: %s --pack <rankN.ds41j> --peers <r0_ip:port,r1_ip:port[,r2_ip:port,r3_ip:port]> "
+            "[--verbs <dev0,dev1>] [--rank 1..3] [--world-size 2|4] [--max-ctx 1048576] "
             "[--kv-tokens 1048576] [--max-slots 16]\n", argv[0]);
         return 1;
     }

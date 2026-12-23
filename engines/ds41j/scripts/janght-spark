@@ -14,11 +14,12 @@
 #   bench               Run ds41j_bench (0-ULP parity, AR, DSpark+SAM, Prefix, 1M)
 #
 # Profiles (--profile):
-#   auto    : Auto-select 2x-3.0 when CX7 RoCEv2 peer is paired, else 1x-1.4
-#   1x-1.4  : 1x DGX Spark (TP=1)       + JANGHT1.4 (94.6 GiB UMA, 13.1 GiB free)
-#   2x-3.0  : 2x DGX Spark (TP=2 RoCE)  + JANGHT3.0 (98.4 GiB/rank, 10.5 GiB free)
-#   4x-ergo : 4x DGX Spark (TP=4 RoCE)  + Ergo-UNCENSORED-JANGHT3.0 (DSpark)
-#   4x-kimi : 4x DGX Spark (TP=4 RoCE)  + Kimi-K3.1-Pro-CYBER-JANGT (DFlash2)
+#   auto      : Auto-select 2x-3.0 when CX7 RoCEv2 peer is paired, else 1x-1.4
+#   1x-1.4    : 1x DGX Spark (TP=1)       + JANGHT1.4 (94.6 GiB UMA, 13.1 GiB free)
+#   2x-3.0    : 2x DGX Spark (TP=2 RoCE)  + JANGHT3.0 (98.4 GiB/rank, 10.5 GiB free)
+#   4x-native : 4x DGX Spark (TP=4 2-Hop) + Native MXFP4/MXFP8/BF16 1214 (103 GiB/rank)
+#   4x-ergo   : 4x DGX Spark (TP=4 RoCE)  + Ergo-UNCENSORED-JANGHT3.0 (DSpark)
+#   4x-kimi   : 4x DGX Spark (TP=4 RoCE)  + Kimi-K3.1-Pro-CYBER-JANGT (DFlash2)
 # ============================================================================
 set -euo pipefail
 
@@ -54,15 +55,15 @@ Usage:
   ./janght-spark install [--cuda-arch 121a] [--build-dir DIR] [--no-rust]
       Build CUDA sm_121a runtime (libds41j.so, ds41j_worker, ds41j_pack, ds41j_bench) and janght-serve.
 
-  ./janght-spark pack --model <hf_dir> --out <pack_dir> --tp <1|2>
-  ./janght-spark pack --profile <1x-1.4|2x-3.0>
-      Pack HuggingFace DeepSeek-V4.1-Flash-1214 JANGHT1.4 (--tp 1) or JANGHT3.0 (--tp 2).
+  ./janght-spark pack --model <hf_dir> --out <pack_dir> --tp <1|2|4>
+  ./janght-spark pack --profile <1x-1.4|2x-3.0|4x-native>
+      Pack HF DeepSeek-V4.1-Flash-1214 JANGHT1.4 (--tp 1), JANGHT3.0 (--tp 2), or Native MXFP4/MXFP8 (--tp 4).
 
-  ./janght-spark start [--profile auto|1x-1.4|2x-3.0|4x-ergo|4x-kimi]
+  ./janght-spark start [--profile auto|1x-1.4|2x-3.0|4x-native|4x-ergo|4x-kimi]
                        [--model <hf_or_pack>] [--pack <rank0.ds41j>] [--peer-pack <rank1.ds41j>]
                        [--tokenizer <tokenizer.json>] [--engram|--engram-dir <dir>]
-                       [--peer <ssh_host>] [--verbs <local_hcas>] [--peer-verbs <peer_hcas>]
-                       [--peers <ip0:p,ip1:p>] [--tcp-port 29620]
+                       [--peer <ssh_host>] [--rank-hosts <h1,h2,h3>] [--verbs <local_hcas>] [--peer-verbs <peer_hcas>]
+                       [--peers <ip0:p,ip1:p[,ip2:p,ip3:p]>] [--tcp-port 29620]
                        [--port 8080] [--listen 0.0.0.0] [--bind HOST:PORT]
                        [--max-slots|--max-conc 16] [--kv-tokens 1048576] [--ram-prefix-gib 0]
                        [--model-name <id>] [--api-key <key>]
@@ -118,9 +119,11 @@ resolve_serve_bin() {
 cmd_discover() {
     bash "${REPO_ROOT}/scripts/discover_sparks.sh" "$@"
     echo "--- Staged Packs & Engines ---"
-    for p in 1214-janght14-tp1 janght14-tp1 1214-janght30-tp2 janght30-tp2; do
+    for p in 1214-janght14-tp1 janght14-tp1 1214-janght30-tp2 janght30-tp2 ds41-native-tp4 1214-native-tp4; do
         if [[ -f "${PACKS_ROOT}/${p}/rank0.ds41j" ]]; then
             echo "  [OK]   ${PACKS_ROOT}/${p}/rank0.ds41j"
+        elif [[ -f "${MODELS_ROOT}/${p}/rank0.ds41j" ]]; then
+            echo "  [OK]   ${MODELS_ROOT}/${p}/rank0.ds41j"
         fi
     done
     local bdir serve_bin
@@ -193,15 +196,20 @@ cmd_pack() {
                 out="${out:-${PACKS_ROOT}/janght30-tp2}"
                 tp="${tp:-2}"
                 ;;
+            4x-native)
+                model="${model:-${MODELS_ROOT}/DeepSeek-V4.1-Flash-1214-UNCENSORED}"
+                out="${out:-${MODELS_ROOT}/ds41-native-tp4}"
+                tp="${tp:-4}"
+                ;;
             *)
-                echo "ERROR: pack --profile expects 1x-1.4 or 2x-3.0 (got '${profile}')" >&2
+                echo "ERROR: pack --profile expects 1x-1.4, 2x-3.0, or 4x-native (got '${profile}')" >&2
                 exit 2
                 ;;
         esac
     fi
     tp="${tp:-1}"
     if [[ -z "${model}" || -z "${out}" ]]; then
-        echo "Usage: ./janght-spark pack --profile <1x-1.4|2x-3.0> OR --model <hf_dir> --out <pack_dir> --tp <1|2>" >&2
+        echo "Usage: ./janght-spark pack --profile <1x-1.4|2x-3.0|4x-native> OR --model <hf_dir> --out <pack_dir> --tp <1|2|4>" >&2
         exit 2
     fi
     local bdir
@@ -243,15 +251,18 @@ cmd_stop() {
         rm -f "${PID_FILE}"
     fi
 
-    # 2. Verify remote Rank-1 worker exited cleanly via CtrlOp::Shutdown; SIGTERM -> SIGKILL fallback if still alive
+    # 2. Verify remote Rank-1..3 worker(s) exited cleanly via CtrlOp::Shutdown; SIGTERM -> SIGKILL fallback
     if [[ -f "${PEER_FILE}" ]]; then
-        local peer
-        peer="$(cat "${PEER_FILE}" 2>/dev/null || true)"
-        if [[ -n "${peer}" ]]; then
-            echo "[janght-spark] Verifying remote Rank-1 worker shutdown on ${peer}..."
-            ssh -o BatchMode=yes -o ConnectTimeout=3 "${peer}" "
-                if [ -f '${REMOTE_PID_FILE}' ]; then
-                    wpid=\$(cat '${REMOTE_PID_FILE}' 2>/dev/null || true)
+        local peer_line peer rank_i
+        rank_i=1
+        while IFS= read -r peer_line; do
+            peer="$(trim_ws "${peer_line}")"
+            [[ -z "${peer}" ]] && continue
+            local rpid="/tmp/ds41j_worker_r${rank_i}.pid"
+            echo "[janght-spark] Verifying remote Rank-${rank_i} worker shutdown on ${peer}..."
+            ssh -n -o BatchMode=yes -o ConnectTimeout=3 "${peer}" "
+                if [ -f '${rpid}' ]; then
+                    wpid=\$(cat '${rpid}' 2>/dev/null || true)
                     if [ -n \"\$wpid\" ] && kill -0 \"\$wpid\" 2>/dev/null; then
                         kill -TERM \"\$wpid\" 2>/dev/null || true
                         for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -260,10 +271,11 @@ cmd_stop() {
                         done
                         kill -0 \"\$wpid\" 2>/dev/null && kill -KILL \"\$wpid\" 2>/dev/null || true
                     fi
-                    rm -f '${REMOTE_PID_FILE}'
+                    rm -f '${rpid}'
                 fi
             " || true
-        fi
+            rank_i=$((rank_i + 1))
+        done < "${PEER_FILE}"
         rm -f "${PEER_FILE}"
     fi
     echo "[janght-spark] Stopped."
@@ -300,7 +312,7 @@ warn_if_open_bind() {
 
 cmd_start() {
     local orig_args=("$@")
-    local profile="auto" peer="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
+    local profile="auto" peer="" rank_hosts="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
     local model_name="" api_key=""
@@ -310,6 +322,7 @@ cmd_start() {
         case "$1" in
             --profile)               profile="$2"; shift 2 ;;
             --peer)                  peer="$2"; shift 2 ;;
+            --rank-hosts)            rank_hosts="$2"; shift 2 ;;
             --model)                 model_arg="$2"; shift 2 ;;
             --pack)                  pack="$2"; shift 2 ;;
             --peer-pack)             peer_pack="$2"; shift 2 ;;
@@ -389,6 +402,7 @@ cmd_start() {
     fi
 
     local world_size=1
+    local tp4_hosts=()
     if [[ "${profile}" == "2x-3.0" ]]; then
         world_size=2
         [[ -z "${peer}" ]] && peer="${SPARK_PEER_HOST}"
@@ -399,8 +413,28 @@ cmd_start() {
             echo "ERROR: 2x-3.0 requires a reachable ConnectX-7 peer Spark (--peer <ssh_host>)." >&2
             exit 1
         fi
+    elif [[ "${profile}" == "4x-native" ]]; then
+        world_size=4
+        if [[ -z "${peers_arg}" ]]; then
+            peers_arg="10.10.100.1:${tcp_port},10.10.100.2:${tcp_port},10.10.100.3:${tcp_port},10.10.100.4:${tcp_port}"
+        fi
+        if [[ -n "${rank_hosts}" ]]; then
+            IFS=',' read -r -a tp4_hosts <<< "${rank_hosts}"
+        else
+            # Derive SSH hosts for ranks 1..3 from --peers IP list
+            IFS=',' read -r -a _p_items <<< "${peers_arg}"
+            if [[ "${#_p_items[@]}" -ne 4 ]]; then
+                echo "ERROR: 4x-native --peers must contain 4 ip:port entries (got '${peers_arg}')." >&2
+                exit 2
+            fi
+            tp4_hosts=("${_p_items[1]%:*}" "${_p_items[2]%:*}" "${_p_items[3]%:*}")
+        fi
+        if [[ "${#tp4_hosts[@]}" -ne 3 ]]; then
+            echo "ERROR: 4x-native requires 3 remote rank hosts (--rank-hosts h1,h2,h3)." >&2
+            exit 2
+        fi
     elif [[ "${profile}" != "1x-1.4" ]]; then
-        echo "ERROR: Unknown --profile '${profile}'. Expected: auto, 1x-1.4, 2x-3.0, 4x-ergo, 4x-kimi" >&2
+        echo "ERROR: Unknown --profile '${profile}'. Expected: auto, 1x-1.4, 2x-3.0, 4x-native, 4x-ergo, 4x-kimi" >&2
         exit 2
     fi
 
@@ -413,7 +447,11 @@ cmd_start() {
     fi
 
     if [[ -z "${pack}" ]]; then
-        if [[ "${world_size}" -eq 2 ]]; then
+        if [[ "${world_size}" -eq 4 ]]; then
+            for cand in "${MODELS_ROOT}/ds41-native-tp4/rank0.ds41j" "${PACKS_ROOT}/ds41-native-tp4/rank0.ds41j" "${PACKS_ROOT}/1214-native-tp4/rank0.ds41j"; do
+                [[ -f "${cand}" ]] && pack="${cand}" && break
+            done
+        elif [[ "${world_size}" -eq 2 ]]; then
             for cand in "${PACKS_ROOT}/janght30-tp2/rank0.ds41j" "${PACKS_ROOT}/1214-janght30-tp2/rank0.ds41j"; do
                 [[ -f "${cand}" ]] && pack="${cand}" && break
             done
@@ -438,7 +476,13 @@ cmd_start() {
         done
     fi
     if [[ -z "${model_name}" ]]; then
-        model_name="$([[ "${world_size}" -eq 2 ]] && echo "DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0" || echo "DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4")"
+        if [[ "${world_size}" -eq 4 ]]; then
+            model_name="DeepSeek-V4.1-Flash-1214-UNCENSORED"
+        elif [[ "${world_size}" -eq 2 ]]; then
+            model_name="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT3.0"
+        else
+            model_name="DeepSeek-V4.1-Flash-1214-UNCENSORED-JANGHT1.4"
+        fi
     fi
 
     # Gracefully stop any existing managed instance before starting
@@ -475,7 +519,25 @@ cmd_start() {
     [[ -d "${engram_dir}" ]] && env_prefix+=("DS41J_ENGRAM_DIR=${engram_dir}")
     [[ "${no_dspark}" -eq 1 ]] && env_prefix+=("DS41J_DISABLE_SPEC=1")
 
-    if [[ "${world_size}" -eq 2 ]]; then
+    if [[ "${world_size}" -eq 4 ]]; then
+        : > "${PEER_FILE}"
+        local worker_bin="${bdir}/ds41j_worker"
+        local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=${engram_dir}"
+        [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
+        local kv
+        while IFS= read -r kv; do
+            [[ "${w_env}" == *" ${kv%%=*}="* || "${w_env}" == "${kv%%=*}="* ]] && continue
+            w_env="${w_env} $(printf '%q' "${kv}")"
+        done < <(env | grep -E '^DS41J?_[A-Z0-9_]+=' | grep -vE '^DS41J?_(SERVED_MODEL_NAME|MIN_FREE_MIB|API_KEY)=' || true)
+        for r in 1 2 3; do
+            local rhost="${tp4_hosts[$((r - 1))]}"
+            local rpack="${pack/rank0.ds41j/rank${r}.ds41j}"
+            echo "${rhost}" >> "${PEER_FILE}"
+            echo "[janght-spark] Launching Rank ${r} worker on ${rhost} (pack=${rpack}, peers=${peers_arg})..."
+            ssh -n -o BatchMode=yes "${rhost}" "nohup env ${w_env} ${worker_bin} --pack ${rpack} --rank ${r} --world-size 4 --peers ${peers_arg} --kv-tokens ${kv_tokens} --max-slots ${max_slots} >/tmp/ds41j_worker_r${r}.log 2>&1 < /dev/null & echo \$! > '/tmp/ds41j_worker_r${r}.pid'"
+        done
+    elif [[ "${world_size}" -eq 2 ]]; then
         echo "${peer}" > "${PEER_FILE}"
         local worker_bin="${bdir}/ds41j_worker"
         echo "[janght-spark] Launching Rank 1 worker on ${peer} (verbs=${peer_verbs:-auto}, peers=${peers_arg})..."
@@ -487,10 +549,10 @@ cmd_start() {
         while IFS= read -r kv; do
             [[ "${w_env}" == *" ${kv%%=*}="* || "${w_env}" == "${kv%%=*}="* ]] && continue
             w_env="${w_env} $(printf '%q' "${kv}")"
-        done < <(env | grep -E '^DS41J?_[A-Z0-9_]+=' | grep -vE '^DS41J?_(SERVED_MODEL_NAME|MIN_FREE_MIB)=' || true)
+        done < <(env | grep -E '^DS41J?_[A-Z0-9_]+=' | grep -vE '^DS41J?_(SERVED_MODEL_NAME|MIN_FREE_MIB|API_KEY)=' || true)
         local verbs_flag=""
         [[ -n "${peer_verbs}" ]] && verbs_flag="--verbs ${peer_verbs}"
-        ssh -o BatchMode=yes "${peer}" "nohup env ${w_env} ${worker_bin} --pack ${peer_pack} --rank 1 --world-size 2 --peers ${peers_arg} --kv-tokens ${kv_tokens} --max-slots ${max_slots} ${verbs_flag} >/tmp/ds41j_worker_r1.log 2>&1 < /dev/null & echo \$! > '${REMOTE_PID_FILE}'"
+        ssh -n -o BatchMode=yes "${peer}" "nohup env ${w_env} ${worker_bin} --pack ${peer_pack} --rank 1 --world-size 2 --peers ${peers_arg} --kv-tokens ${kv_tokens} --max-slots ${max_slots} ${verbs_flag} >/tmp/ds41j_worker_r1.log 2>&1 < /dev/null & echo \$! > '${REMOTE_PID_FILE}'"
     fi
 
     local serve_args=(
@@ -503,8 +565,8 @@ cmd_start() {
     )
     [[ "${bind}" != 127.0.0.1:* && "${bind}" != localhost:* ]] && serve_args+=(--allow-remote-bind)
     [[ -n "${tokenizer}" ]] && serve_args+=(--tokenizer "${tokenizer}")
-    [[ "${world_size}" -eq 2 ]] && serve_args+=(--peers "${peers_arg}")
-    [[ "${world_size}" -eq 2 && -n "${local_verbs}" ]] && serve_args+=(--verbs "${local_verbs}")
+    [[ "${world_size}" -ge 2 ]] && serve_args+=(--peers "${peers_arg}")
+    [[ "${world_size}" -ge 2 && -n "${local_verbs}" ]] && serve_args+=(--verbs "${local_verbs}")
     # Pass the key through the environment (janght-serve reads JANGHT_API_KEY / DS41_API_KEY), not argv,
     # so it doesn't show up in `ps` output.
     if [[ -n "${api_key}" ]]; then
@@ -627,17 +689,20 @@ cmd_bench() {
         echo "ERROR: ds41j_bench not found at ${bench_bin}; run './janght-spark install'." >&2
         exit 1
     fi
-    if [[ -z "${pack}" ]]; then
-        if [[ "${profile}" == "2x-3.0" ]]; then
-            pack="${PACKS_ROOT}/janght30-tp2/rank0.ds41j"
-        else
-            pack="${PACKS_ROOT}/janght14-tp1/rank0.ds41j"
-        fi
+    local tp_n="1"
+    if [[ "${profile}" == "4x-native" ]]; then
+        tp_n="4"
+        [[ -z "${pack}" ]] && pack="${MODELS_ROOT}/ds41-native-tp4/rank0.ds41j"
+    elif [[ "${profile}" == "2x-3.0" ]]; then
+        tp_n="2"
+        [[ -z "${pack}" ]] && pack="${PACKS_ROOT}/janght30-tp2/rank0.ds41j"
+    else
+        [[ -z "${pack}" ]] && pack="${PACKS_ROOT}/janght14-tp1/rank0.ds41j"
     fi
     [[ -d "${engram_dir}" ]] && export DS41J_ENGRAM_DIR="${engram_dir}"
     export DS41J_PROFILE="0"
     print_gpu_telemetry
-    LD_LIBRARY_PATH="${bdir}:${LD_LIBRARY_PATH:-}" "${bench_bin}" --pack "${pack}" --tp 1 "${extra[@]}"
+    LD_LIBRARY_PATH="${bdir}:${LD_LIBRARY_PATH:-}" "${bench_bin}" --pack "${pack}" --tp "${tp_n}" "${extra[@]}"
     print_gpu_telemetry
 }
 

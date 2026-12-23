@@ -1586,6 +1586,19 @@ static inline bool dspark_shortlist_enabled() noexcept {
     return en;
 }
 
+// Optional Native BF16 head (bits==16) INT4-screen -> Exact-BF16 Top-K rescore -> L2 1-CTA Markov (env opt-in).
+static inline int dspark_i4_rescore_k(int /*v_local*/) noexcept {
+    static const int env_rk = []() {
+        const char* e = std::getenv("DS41J_DSPARK_I4_RESCORE");
+        if (!e || !*e) return 0;
+        int v = std::atoi(e);
+        if (v <= 0) return 0;
+        if (v <= 256) return 256;
+        return 512;
+    }();
+    return env_rk;
+}
+
 static inline bool dspark_iter_blocks_enabled() noexcept {
     static const bool en = []() {
         const char* e = std::getenv("DS41J_DSPARK_ITER_BLOCKS");
@@ -1818,15 +1831,32 @@ __global__ void __launch_bounds__(128, 6) k_dspark_svd_rescore_affine(
     const int groups    = K >> 6;
     const int row_words = (K * BITS) >> 5;
     const uint32_t* wr  = w  + static_cast<size_t>(row) * row_words;
-    const __nv_bfloat16* scr = sc + static_cast<size_t>(row) * groups;
-    const __nv_bfloat16* bir = bi + static_cast<size_t>(row) * groups;
+    const __nv_bfloat16* scr = (BITS < 16) ? (sc + static_cast<size_t>(row) * groups) : nullptr;
+    const __nv_bfloat16* bir = (BITS < 16) ? (bi + static_cast<size_t>(row) * groups) : nullptr;
     const __nv_bfloat16* xr  = x  + static_cast<size_t>(m) * K;
     float acc = 0.0f;
     for (int g = lane >> 1; g < groups; g += 16) {
-        const float s = __bfloat162float(__ldg(scr + g));
-        const float b = __bfloat162float(__ldg(bir + g));
         const int half_g = lane & 1;
         const int k0 = (g << 6) + (half_g << 5);
+        if constexpr (BITS == 16) {
+            const uint4* wp = reinterpret_cast<const uint4*>(wr + (k0 >> 1));
+            const uint4* xp = reinterpret_cast<const uint4*>(xr + k0);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint4 wv = __ldg(wp + c);
+                const uint4 xv = __ldg(xp + c);
+                const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
+                const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc = fmaf(__uint_as_float(xu[j] << 16),         __uint_as_float(wu[j] << 16),         acc);
+                    acc = fmaf(__uint_as_float(xu[j] & 0xffff0000u), __uint_as_float(wu[j] & 0xffff0000u), acc);
+                }
+            }
+            continue;
+        }
+        const float s = __bfloat162float(__ldg(scr + g));
+        const float b = __bfloat162float(__ldg(bir + g));
         float dot = 0.0f, sx = 0.0f;
         if constexpr (BITS == 8) {
             const uint4 w0 = __ldg(reinterpret_cast<const uint4*>(wr + (k0 >> 2)) + 0);
@@ -1947,26 +1977,32 @@ __global__ void __launch_bounds__(256, 4) k_build_dspark_head_i2_g64(
     const int row = warp_g / groups;
     const int g   = warp_g - row * groups;
     const uint32_t* wr = w + static_cast<size_t>(row) * row_words;
-    const float s = __bfloat162float(__ldg(sc + static_cast<size_t>(row) * groups + g));
-    const float b = __bfloat162float(__ldg(bi + static_cast<size_t>(row) * groups + g));
     const int k0 = (g << 6) + (lane << 1);
     float w0, w1;
-    if constexpr (BITS == 8) {
-        const uint32_t word = __ldg(wr + (k0 >> 2));
-        const int sh = (k0 & 2) * 8;
-        w0 = fmaf(static_cast<float>((word >> sh) & 0xFFu), s, b);
-        w1 = fmaf(static_cast<float>((word >> (sh + 8)) & 0xFFu), s, b);
+    if constexpr (BITS == 16) {
+        const uint32_t word = __ldg(wr + (k0 >> 1));
+        w0 = __uint_as_float(word << 16);
+        w1 = __uint_as_float(word & 0xffff0000u);
     } else {
-        auto get6 = [&](int k) -> uint32_t {
-            const int bit = k * 6;
-            const int wi = bit >> 5;
-            const int sh = bit & 31;
-            uint32_t v = __ldg(wr + wi) >> sh;
-            if (sh > 26) v |= __ldg(wr + wi + 1) << (32 - sh);
-            return v & 63u;
-        };
-        w0 = fmaf(static_cast<float>(get6(k0)),     s, b);
-        w1 = fmaf(static_cast<float>(get6(k0 + 1)), s, b);
+        const float s = __bfloat162float(__ldg(sc + static_cast<size_t>(row) * groups + g));
+        const float b = __bfloat162float(__ldg(bi + static_cast<size_t>(row) * groups + g));
+        if constexpr (BITS == 8) {
+            const uint32_t word = __ldg(wr + (k0 >> 2));
+            const int sh = (k0 & 2) * 8;
+            w0 = fmaf(static_cast<float>((word >> sh) & 0xFFu), s, b);
+            w1 = fmaf(static_cast<float>((word >> (sh + 8)) & 0xFFu), s, b);
+        } else {
+            auto get6 = [&](int k) -> uint32_t {
+                const int bit = k * 6;
+                const int wi = bit >> 5;
+                const int sh = bit & 31;
+                uint32_t v = __ldg(wr + wi) >> sh;
+                if (sh > 26) v |= __ldg(wr + wi + 1) << (32 - sh);
+                return v & 63u;
+            };
+            w0 = fmaf(static_cast<float>(get6(k0)),     s, b);
+            w1 = fmaf(static_cast<float>(get6(k0 + 1)), s, b);
+        }
     }
     const float sq  = warp_sum_f32(w0 * w0 + w1 * w1);
     const float rms = sqrtf(sq * (1.0f / 64.0f));
@@ -2014,7 +2050,7 @@ __global__ void __launch_bounds__(256, 4) k_dspark_quant_x_i8_g64(
 }
 
 template <int MAX_M>
-__global__ void __launch_bounds__(256, (MAX_M <= 8) ? 4 : 2) k_dspark_head_i2_dp4a(
+__global__ void __launch_bounds__(256, 2) k_dspark_head_i2_dp4a(
     const int8_t*   __restrict__ x_q,     // [M, 5120]
     const float*    __restrict__ x_sc,    // [M, 80]
     const uint32_t* __restrict__ w_i2,    // [V_local, 80 * 4]
@@ -2211,7 +2247,7 @@ __global__ void __launch_bounds__(256, 4) k_dspark_logit_top2_rows_uma(
 }
 
 __global__ void __launch_bounds__(256, 4) k_gather_bk_rows_bf16(
-    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst, int B, int blk, int K_max, int H
+    const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst, int B, int blk, int K_max, int H, int j_off = 0
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int h8 = H >> 3;
@@ -2219,7 +2255,7 @@ __global__ void __launch_bounds__(256, 4) k_gather_bk_rows_bf16(
     if (row_out >= B * K_max || idx >= h8) return;
     const int b = row_out / K_max;
     const int j = row_out - b * K_max;
-    const int row_in = b * blk + j;
+    const int row_in = b * blk + j_off + j;
     *reinterpret_cast<uint4*>(dst + static_cast<size_t>(row_out) * H + idx * 8) =
         *reinterpret_cast<const uint4*>(src + static_cast<size_t>(row_in) * H + idx * 8);
 }
@@ -2796,24 +2832,44 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_b1(
     const DsparkCand2Uma* __restrict__ peer_c,
     DsparkUmaMarkovState* __restrict__ st,
     int j, int rank, int stop_min_j, float stop_conf_min, bool has_cf,
-    int st_slot = 0
+    int st_slot = 0,
+    int peer_world = 0
 ) {
     if (threadIdx.x != 0 || st->stopped[st_slot] != 0) return;
     DsparkCand2Uma win = local_c[0];
     if (peer_c != nullptr) {
-        const DsparkCand2Uma pc = peer_c[0];
-        double  b1 = win.score, b2 = win.score2;
-        int32_t i1 = win.id,    i2 = win.id2;
-        auto merge_in = [&](double s, int32_t id) {
-            if (s <= -1e299) return;
-            if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
-            else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
-        };
-        merge_in(pc.score,  pc.id);
-        merge_in(pc.score2, pc.id2);
-        win.score  = b1; win.id  = i1;
-        win.score2 = b2; win.id2 = i2;
-        if (rank == 1) win.conf = pc.conf;
+        if (peer_world > 2) {
+            // peer_c holds all `peer_world` ranks [0..W-1] in exact rank order!
+            win = peer_c[0];
+            double  b1 = win.score, b2 = win.score2;
+            int32_t i1 = win.id,    i2 = win.id2;
+            auto merge_in = [&](double s, int32_t id) {
+                if (s <= -1e299) return;
+                if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
+                else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
+            };
+            for (int r = 1; r < peer_world; ++r) {
+                merge_in(peer_c[r].score,  peer_c[r].id);
+                merge_in(peer_c[r].score2, peer_c[r].id2);
+            }
+            win.score  = b1; win.id  = i1;
+            win.score2 = b2; win.id2 = i2;
+            win.conf   = peer_c[0].conf;
+        } else {
+            const DsparkCand2Uma pc = peer_c[0];
+            double  b1 = win.score, b2 = win.score2;
+            int32_t i1 = win.id,    i2 = win.id2;
+            auto merge_in = [&](double s, int32_t id) {
+                if (s <= -1e299) return;
+                if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
+                else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
+            };
+            merge_in(pc.score,  pc.id);
+            merge_in(pc.score2, pc.id2);
+            win.score  = b1; win.id  = i1;
+            win.score2 = b2; win.id2 = i2;
+            if (rank == 1) win.conf = pc.conf;
+        }
     }
     if (j < 8) {
         st->out_tok[st_slot][j]  = win.id;
@@ -2848,7 +2904,7 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_b1(
 }
 
 template <int MAX_B>
-__global__ void __launch_bounds__(256, (MAX_B <= 4) ? 4 : 2) k_dspark_markov_i8_p1_batch_uma(
+__global__ void __launch_bounds__(256, (MAX_B <= 2) ? 4 : ((MAX_B <= 4) ? 2 : 1)) k_dspark_markov_i8_p1_batch_uma(
     const float* __restrict__ base_logits, const int8_t* __restrict__ mh_i8,
     const float* __restrict__ mh_sc, const __nv_bfloat16* __restrict__ me_full,
     const int32_t* __restrict__ cur_toks_fixed,
@@ -3132,18 +3188,31 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_batch(
     const DsparkCandUma* __restrict__ local_c,
     const DsparkCandUma* __restrict__ peer_c,
     DsparkUmaMarkovState* __restrict__ st,
-    int B, int j, int rank, bool has_cf
+    int B, int j, int rank, bool has_cf,
+    int peer_world = 0
 ) {
     const int b = threadIdx.x;
     if (b >= B || st->stopped[b] != 0 || j >= st->k_req[b]) return;
     DsparkCandUma win = local_c[b];
     if (peer_c != nullptr) {
-        const DsparkCandUma pc = peer_c[b];
-        if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
-            win.score = pc.score;
-            win.id    = pc.id;
+        if (peer_world > 2) {
+            win = peer_c[b];
+            for (int r = 1; r < peer_world; ++r) {
+                const DsparkCandUma pc = peer_c[r * B + b];
+                if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
+                    win.score = pc.score;
+                    win.id    = pc.id;
+                }
+            }
+            win.conf = peer_c[b].conf;
+        } else {
+            const DsparkCandUma pc = peer_c[b];
+            if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
+                win.score = pc.score;
+                win.id    = pc.id;
+            }
+            if (rank == 1) win.conf = pc.conf;
         }
-        if (rank == 1) win.conf = pc.conf;
     }
     st->out_tok[b][j]  = win.id;
     st->out_conf[b][j] = win.conf;
@@ -3162,7 +3231,7 @@ __global__ void __launch_bounds__(32, 1) k_dspark_commit_uma_batch(
 // ============================================================================
 __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
     const int32_t* __restrict__ svd_cands,       // [K_cand] strictly distinct local vocab ids
-    const float*   __restrict__ svd_scores,      // [K_cand] exact target Affine6/8 base logits
+    const float*   __restrict__ svd_scores,      // [K_cand] exact target Affine6/8/16 base logits
     const int8_t*  __restrict__ mh_i8,
     const float*   __restrict__ mh_sc,
     const __nv_bfloat16* __restrict__ me_full,
@@ -3177,7 +3246,9 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
     const int32_t* __restrict__ slot_ptr = nullptr,
     int hfd_slots = 0,
     const uint8_t* __restrict__ hfd_act_all = nullptr,
-    int st_slot = 0
+    int st_slot = 0,
+    const SamSoftPriorTable* __restrict__ sam_sp = nullptr,
+    const float* __restrict__ base_logits_fallback = nullptr
 ) {
     if (st != nullptr && st->stopped[st_slot] != 0) return;
 
@@ -3186,6 +3257,9 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
     __shared__ float   s_hk[16];
     __shared__ float   s_am[8];
     __shared__ float   s_cw[8];
+    __shared__ int32_t s_sp_v;
+    __shared__ float   s_sp_boost;
+    __shared__ int32_t s_sp_seen;
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
     const int lane   = tid & 31;
@@ -3220,7 +3294,49 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
 
     if (warp == 0) {
         float g = warp_max_f32_uma((lane < 8) ? s_am[lane] : 0.0f);
-        if (lane == 0) s_me_sc = (g > 1e-8f) ? (g * (1.0f / 127.0f)) : 1.0f;
+        if (lane == 0) {
+            s_me_sc = (g > 1e-8f) ? (g * (1.0f / 127.0f)) : 1.0f;
+            int32_t sp_v_local = -1;
+            float   sp_bst     = 0.0f;
+            if (sam_sp != nullptr && st != nullptr && sam_sp->scale > 0.0f) {
+                const int clen = st->sp_ctx_len[st_slot];
+                if (clen >= 2) {
+                    const int32_t c0 = st->sp_ctx[st_slot][0];
+                    const int32_t c1 = st->sp_ctx[st_slot][1];
+                    auto probe_sp = [&](int order) -> bool {
+                        if (clen < order) return false;
+                        const int32_t a = (order == 4) ? c0 : 0;
+                        const int32_t b = (order >= 3) ? ((clen == 4) ? c1 : ((clen == 3) ? c0 : 0)) : 0;
+                        const int32_t c = st->sp_ctx[st_slot][clen - 2];
+                        const int32_t d = st->sp_ctx[st_slot][clen - 1];
+                        const uint64_t k = sp_hash_gram(order, a, b, c, d);
+                        const int base = static_cast<int>(k & static_cast<uint64_t>(SamSoftPriorTable::kMask));
+                        for (int p = 0; p < 4; ++p) {
+                            const int idx = (base + p) & SamSoftPriorTable::kMask;
+                            const uint64_t tk = sam_sp->keys[idx];
+                            if (tk == 0ULL) return false;
+                            if (tk == k) {
+                                const float bv = sam_sp->boosts[idx];
+                                if (bv > 0.0f) {
+                                    const int32_t gtok = sam_sp->toks[idx];
+                                    if (gtok >= vocab_offset && gtok < vocab_offset + V_local) {
+                                        sp_v_local = gtok - vocab_offset;
+                                        sp_bst = bv * sam_sp->scale;
+                                    }
+                                    return true;
+                                }
+                                return false;
+                            }
+                        }
+                        return false;
+                    };
+                    if (!probe_sp(4)) { if (!probe_sp(3)) { (void)probe_sp(2); } }
+                }
+            }
+            s_sp_v     = sp_v_local;
+            s_sp_boost = sp_bst;
+            s_sp_seen  = 0;
+        }
         if (use_hfd && lane < 16) s_hk[lane] = hfd_project_key16_lane(me_row, lane);
     }
     __syncthreads();
@@ -3236,13 +3352,12 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
     const int32_t me2 = s_me_dp4[lane16 * 4 + 2];
     const int32_t me3 = s_me_dp4[lane16 * 4 + 3];
     const float   hk_r = use_hfd ? s_hk[lane16] : 0.0f;
+    const int32_t sp_v = s_sp_v;
+    const float   sp_b = s_sp_boost;
 
     double best_sc = -1e300, sec_sc = -1e300;
     int32_t best_id = vocab_offset, sec_id = vocab_offset;
-    for (int ci = hw; ci < K_cand; ci += 16) {
-        const int v = __ldg(svd_cands + ci);
-        if (v < 0 || v >= V_local) continue;
-        const float bl = __ldg(svd_scores + ci);
+    auto eval_cand = [&](int v, float bl) {
         const uint4 raw = __ldg(reinterpret_cast<const uint4*>(mh_i8 + static_cast<size_t>(v) * kDsparkMarkovRank + lane16 * 16));
         int acc_i = 0;
         acc_i = __dp4a(static_cast<int>(raw.x), me0, acc_i);
@@ -3269,6 +3384,10 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
                 const float dl = __bfloat162float(__ldg(hfd_b + v)) + hfd_d;
                 logit += fmaxf(-3.0f, fminf(3.0f, dl));
             }
+            if (v == sp_v) {
+                logit += sp_b;
+                s_sp_seen = 1;
+            }
             const int32_t gid = vocab_offset + v;
             const double sc = static_cast<double>(logit);
             if (sc > best_sc || (sc == best_sc && gid < best_id)) {
@@ -3277,6 +3396,17 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
             } else if (gid != best_id && (sc > sec_sc || (sc == sec_sc && gid < sec_id))) {
                 sec_sc = sc; sec_id = gid;
             }
+        }
+    };
+    for (int ci = hw; ci < K_cand; ci += 16) {
+        const int v = __ldg(svd_cands + ci);
+        if (v < 0 || v >= V_local) continue;
+        eval_cand(v, __ldg(svd_scores + ci));
+    }
+    if (sp_v >= 0 && base_logits_fallback != nullptr) {
+        __syncthreads();
+        if (hw == 0 && s_sp_seen == 0) {
+            eval_cand(sp_v, __ldg(base_logits_fallback + sp_v));
         }
     }
 
@@ -3307,7 +3437,7 @@ __global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_uma(
 }
 
 // Wave-10C-3: Batched Fused 1-CTA-Per-Slot Shortlist-512 Exact-Rescored Markov + Confidence (B=2..8)!
-__global__ void __launch_bounds__(256, 4) k_dspark_markov_svd512_batch_uma(
+__global__ void __launch_bounds__(256, 2) k_dspark_markov_svd512_batch_uma(
     const int32_t* __restrict__ svd_cands_all,   // [B * K_max, K_cand]
     const float*   __restrict__ svd_scores_all,  // [B * K_max, K_cand]
     const int8_t*  __restrict__ mh_i8,
@@ -3532,11 +3662,11 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
         if (alloc(&d_mh_i8_, static_cast<size_t>(v_local_) * kDsparkMarkovRank) &&
             alloc(&d_mh_sc_, static_cast<size_t>(v_local_)) &&
             alloc(&d_mh_l2_, static_cast<size_t>(v_local_)) &&
-            alloc(&d_base_top2_uma_, 32ULL) &&
+            alloc(&d_base_top2_uma_, static_cast<size_t>(kMaxVerifyRows)) &&
             alloc(&d_blk_sc_uma_, 16ULL * 256ULL) &&
             alloc(&d_blk_id_uma_, 16ULL * 256ULL) &&
-            cudaMalloc(&d_uma_cand_local_, 8ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
-            cudaMalloc(&d_uma_cand_peer_,  8ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
+            cudaMalloc(&d_uma_cand_local_, 16ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
+            cudaMalloc(&d_uma_cand_peer_,  static_cast<size_t>(comm::kMaxWorld) * 16ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
             cudaHostAlloc(&h_b_slot_pin_, 16ULL * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_b_slot_uma_, h_b_slot_pin_, 0) == cudaSuccess &&
             cudaHostAlloc(&h_uma_mk_pin_, sizeof(DsparkUmaMarkovState), cudaHostAllocMapped) == cudaSuccess &&
@@ -3596,9 +3726,9 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        // Always allocate compact L2-resident shortlist buffers (256 KiB total) on Spark UMA!
-        (void)alloc(&d_svd_cand_,   32ULL * 1024ULL);
-        (void)alloc(&d_svd_scores_, 32ULL * 1024ULL);
+        // Always allocate compact L2-resident shortlist buffers on Spark UMA (up to 64 batched rows)!
+        (void)alloc(&d_svd_cand_,   static_cast<size_t>(kMaxVerifyRows) * 1024ULL);
+        (void)alloc(&d_svd_scores_, static_cast<size_t>(kMaxVerifyRows) * 1024ULL);
         if (dspark_head_i2_enabled()) {
             (void)build_head_i2_gpu(stream);
         }
@@ -3656,7 +3786,7 @@ void DsparkDrafter::destroy() {
 
 bool DsparkDrafter::build_head_i2_gpu(cudaStream_t stream) {
     if (!weights_ || !weights_->head.valid() ||
-        (weights_->head.bits != 6 && weights_->head.bits != 8) || !shortlist_ready()) return false;
+        (weights_->head.bits != 6 && weights_->head.bits != 8 && weights_->head.bits != 16) || !shortlist_ready()) return false;
     auto t0 = std::chrono::steady_clock::now();
     constexpr int H = kHiddenSize;
     constexpr int G = H >> 6; // 80
@@ -3667,8 +3797,8 @@ bool DsparkDrafter::build_head_i2_gpu(cudaStream_t stream) {
     };
     if (cudaMalloc(&d_head_i2_,     static_cast<size_t>(V) * G * 4ULL * sizeof(uint32_t)) != cudaSuccess ||
         cudaMalloc(&d_head_i2_sc_,  static_cast<size_t>(V) * G * sizeof(__half)) != cudaSuccess ||
-        cudaMalloc(&d_head_i2_xq_,  32ULL * H * sizeof(int8_t)) != cudaSuccess ||
-        cudaMalloc(&d_head_i2_xsc_, 32ULL * G * sizeof(float)) != cudaSuccess) {
+        cudaMalloc(&d_head_i2_xq_,  static_cast<size_t>(kMaxVerifyRows) * H * sizeof(int8_t)) != cudaSuccess ||
+        cudaMalloc(&d_head_i2_xsc_, static_cast<size_t>(kMaxVerifyRows) * G * sizeof(float)) != cudaSuccess) {
         cleanup_i2();
         return false;
     }
@@ -3676,7 +3806,10 @@ bool DsparkDrafter::build_head_i2_gpu(cudaStream_t stream) {
     const int grid = (tot_warps + 7) / 8;
     const auto* sc = static_cast<const __nv_bfloat16*>(weights_->head.scales);
     const auto* bi = static_cast<const __nv_bfloat16*>(weights_->head.biases);
-    if (weights_->head.bits == 8) {
+    if (weights_->head.bits == 16) {
+        k_build_dspark_head_i2_g64<16><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(weights_->head.bf16_weight), nullptr, nullptr, d_head_i2_, d_head_i2_sc_, V, H);
+    } else if (weights_->head.bits == 8) {
         k_build_dspark_head_i2_g64<8><<<grid, 256, 0, stream>>>(
             weights_->head.weight, sc, bi, d_head_i2_, d_head_i2_sc_, V, H);
     } else {
@@ -3694,7 +3827,7 @@ bool DsparkDrafter::build_head_i2_gpu(cudaStream_t stream) {
 
 bool DsparkDrafter::build_svd_head_gpu(cublasLtHandle_t lt, cudaStream_t stream) {
     if (!lt || !weights_ || !weights_->head.valid() ||
-        (weights_->head.bits != 6 && weights_->head.bits != 8) || !dspark_svd_head_enabled()) return false;
+        (weights_->head.bits != 6 && weights_->head.bits != 8 && weights_->head.bits != 16) || !dspark_svd_head_enabled()) return false;
     auto t0 = std::chrono::steady_clock::now();
     constexpr int R = kSvdRank, L = 288, H = kHiddenSize, C = 4096;
     const int V = v_local_;
@@ -3727,11 +3860,11 @@ bool DsparkDrafter::build_svd_head_gpu(cublasLtHandle_t lt, cudaStream_t stream)
         cudaMalloc(&d_svd_vt_,     static_cast<size_t>(R) * H * sizeof(__half)) != cudaSuccess ||
         cudaMalloc(&d_svd_uq_,     static_cast<size_t>(V) * R * sizeof(int8_t)) != cudaSuccess ||
         cudaMalloc(&d_svd_usc_,    static_cast<size_t>(V) * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_svd_z_,      32ULL * R * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_svd_zq_,     32ULL * R * sizeof(int8_t)) != cudaSuccess ||
-        cudaMalloc(&d_svd_zsc_,    32ULL * sizeof(float)) != cudaSuccess ||
-        (!d_svd_cand_   && cudaMalloc(&d_svd_cand_,   32ULL * 1024ULL * sizeof(int32_t)) != cudaSuccess) ||
-        (!d_svd_scores_ && cudaMalloc(&d_svd_scores_, 32ULL * 1024ULL * sizeof(float)) != cudaSuccess)) {
+        cudaMalloc(&d_svd_z_,      static_cast<size_t>(kMaxVerifyRows) * R * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&d_svd_zq_,     static_cast<size_t>(kMaxVerifyRows) * R * sizeof(int8_t)) != cudaSuccess ||
+        cudaMalloc(&d_svd_zsc_,    static_cast<size_t>(kMaxVerifyRows) * sizeof(float)) != cudaSuccess ||
+        (!d_svd_cand_   && cudaMalloc(&d_svd_cand_,   static_cast<size_t>(kMaxVerifyRows) * 1024ULL * sizeof(int32_t)) != cudaSuccess) ||
+        (!d_svd_scores_ && cudaMalloc(&d_svd_scores_, static_cast<size_t>(kMaxVerifyRows) * 1024ULL * sizeof(float)) != cudaSuccess)) {
         cleanup_tmp();
         cleanup_svd();
         return false;
@@ -3873,8 +4006,8 @@ int DsparkDrafter::run_proposal_lm_head(
     kernels::MxFp8Workspace& mws, const __nv_bfloat16* x, float* out_logits, int M, cudaStream_t stream
 ) {
     if (M <= 0) return 0;
-    if (head_i2_ready() && M <= 32 && dspark_head_i2_enabled() && weights_->head.valid() &&
-        (weights_->head.bits == 6 || weights_->head.bits == 8)) {
+    if (head_i2_ready() && M <= kMaxVerifyRows && dspark_head_i2_enabled() && weights_->head.valid() &&
+        (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) {
         const int q_warps = M * (kHiddenSize >> 6);
         k_dspark_quant_x_i8_g64<<<(q_warps + 7) / 8, 256, 0, stream>>>(x, d_head_i2_xq_, d_head_i2_xsc_, M, kHiddenSize);
         const int v_grid = (v_local_ + 15) / 16;
@@ -3897,30 +4030,40 @@ int DsparkDrafter::run_proposal_lm_head(
         dim3 rgrid((rk + 3) / 4, M, 1);
         const auto* sc = static_cast<const __nv_bfloat16*>(weights_->head.scales);
         const auto* bi = static_cast<const __nv_bfloat16*>(weights_->head.biases);
-        if (weights_->head.bits == 8)
+        if (weights_->head.bits == 16)
+            k_dspark_svd_rescore_affine<16><<<rgrid, 128, 0, stream>>>(x, reinterpret_cast<const uint32_t*>(weights_->head.bf16_weight), nullptr, nullptr, d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, rk);
+        else if (weights_->head.bits == 8)
             k_dspark_svd_rescore_affine<8><<<rgrid, 128, 0, stream>>>(x, weights_->head.weight, sc, bi, d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, rk);
         else
             k_dspark_svd_rescore_affine<6><<<rgrid, 128, 0, stream>>>(x, weights_->head.weight, sc, bi, d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, rk);
         return rk;
     }
-    if (svd_shortlist_ready() && M <= 32 && dspark_svd_head_enabled() && weights_->head.valid() &&
-        (weights_->head.bits == 6 || weights_->head.bits == 8)) {
-        if (M == 1)       k_dspark_svd_proj_vt<1> <<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        else if (M <= 2)  k_dspark_svd_proj_vt<2> <<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        else if (M <= 4)  k_dspark_svd_proj_vt<4> <<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        else if (M <= 6)  k_dspark_svd_proj_vt<6> <<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        else if (M <= 8)  k_dspark_svd_proj_vt<8> <<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        else if (M <= 16) k_dspark_svd_proj_vt<16><<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        else              k_dspark_svd_proj_vt<32><<<64, 128, 0, stream>>>(x, d_svd_vt_, d_svd_z_, M);
-        k_svd_quant_f32_256_to_i8<<<(M + 7) / 8, 256, 0, stream>>>(d_svd_z_, d_svd_zq_, d_svd_zsc_, M);
+    if (svd_shortlist_ready() && M <= kMaxVerifyRows && dspark_svd_head_enabled() && weights_->head.valid() &&
+        (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) {
         const int v_grid = (v_local_ + 15) / 16;
-        if (M == 1)       k_dspark_svd_head_dp4a<1> <<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
-        else if (M <= 2)  k_dspark_svd_head_dp4a<2> <<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
-        else if (M <= 4)  k_dspark_svd_head_dp4a<4> <<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
-        else if (M <= 6)  k_dspark_svd_head_dp4a<6> <<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
-        else if (M <= 8)  k_dspark_svd_head_dp4a<8> <<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
-        else if (M <= 16) k_dspark_svd_head_dp4a<16><<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
-        else              k_dspark_svd_head_dp4a<32><<<v_grid, 256, 0, stream>>>(d_svd_zq_, d_svd_zsc_, d_svd_uq_, d_svd_usc_, out_logits, M, v_local_);
+        for (int off = 0; off < M; off += 32) {
+            const int cur = std::min(32, M - off);
+            const __nv_bfloat16* xc = x + static_cast<size_t>(off) * kHiddenSize;
+            float* zc   = d_svd_z_   + static_cast<size_t>(off) * kSvdRank;
+            int8_t* zqc = d_svd_zq_  + static_cast<size_t>(off) * kSvdRank;
+            float* zscc = d_svd_zsc_ + off;
+            float* outc = out_logits + static_cast<size_t>(off) * v_local_;
+            if (cur == 1)       k_dspark_svd_proj_vt<1> <<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            else if (cur <= 2)  k_dspark_svd_proj_vt<2> <<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            else if (cur <= 4)  k_dspark_svd_proj_vt<4> <<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            else if (cur <= 6)  k_dspark_svd_proj_vt<6> <<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            else if (cur <= 8)  k_dspark_svd_proj_vt<8> <<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            else if (cur <= 16) k_dspark_svd_proj_vt<16><<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            else                k_dspark_svd_proj_vt<32><<<64, 128, 0, stream>>>(xc, d_svd_vt_, zc, cur);
+            k_svd_quant_f32_256_to_i8<<<(cur + 7) / 8, 256, 0, stream>>>(zc, zqc, zscc, cur);
+            if (cur == 1)       k_dspark_svd_head_dp4a<1> <<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+            else if (cur <= 2)  k_dspark_svd_head_dp4a<2> <<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+            else if (cur <= 4)  k_dspark_svd_head_dp4a<4> <<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+            else if (cur <= 6)  k_dspark_svd_head_dp4a<6> <<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+            else if (cur <= 8)  k_dspark_svd_head_dp4a<8> <<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+            else if (cur <= 16) k_dspark_svd_head_dp4a<16><<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+            else                k_dspark_svd_head_dp4a<32><<<v_grid, 256, 0, stream>>>(zqc, zscc, d_svd_uq_, d_svd_usc_, outc, cur, v_local_);
+        }
         const int rk = dspark_svd_rescore_k();
         if (rk <= 128)      k_dspark_svd_extract_cands<64>      <<<M, 64,  0, stream>>>(out_logits, d_svd_cand_, M, v_local_);
         else if (rk <= 256) k_dspark_svd_extract_cands<128>     <<<M, 128, 0, stream>>>(out_logits, d_svd_cand_, M, v_local_);
@@ -3928,14 +4071,28 @@ int DsparkDrafter::run_proposal_lm_head(
         dim3 rgrid((rk + 3) / 4, M, 1);
         const auto* sc = static_cast<const __nv_bfloat16*>(weights_->head.scales);
         const auto* bi = static_cast<const __nv_bfloat16*>(weights_->head.biases);
-        if (weights_->head.bits == 8)
+        if (weights_->head.bits == 16)
+            k_dspark_svd_rescore_affine<16><<<rgrid, 128, 0, stream>>>(x, reinterpret_cast<const uint32_t*>(weights_->head.bf16_weight), nullptr, nullptr, d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, rk);
+        else if (weights_->head.bits == 8)
             k_dspark_svd_rescore_affine<8><<<rgrid, 128, 0, stream>>>(x, weights_->head.weight, sc, bi, d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, rk);
         else
             k_dspark_svd_rescore_affine<6><<<rgrid, 128, 0, stream>>>(x, weights_->head.weight, sc, bi, d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, rk);
         return rk;
     }
-    if (weights_->head.w_i4 != nullptr && M <= 32 && !dspark_exact_head_enabled()) {
+    if (weights_->head.w_i4 != nullptr && M <= kMaxVerifyRows && !dspark_exact_head_enabled()) {
         kernels::affine_head_i4_dp4a(mws, weights_->head, x, out_logits, M, stream);
+        const int i4_rk = (weights_->head.bits == 16 && weights_->head.bf16_weight != nullptr && shortlist_ready())
+                              ? dspark_i4_rescore_k(v_local_)
+                              : 0;
+        if (i4_rk > 0) {
+            if (i4_rk <= 256) k_dspark_svd_extract_cands<128>     <<<M, 128, 0, stream>>>(out_logits, d_svd_cand_, M, v_local_);
+            else              k_dspark_svd_extract_cands_top4<128><<<M, 128, 0, stream>>>(out_logits, d_svd_cand_, M, v_local_);
+            dim3 rgrid((i4_rk + 3) / 4, M, 1);
+            k_dspark_svd_rescore_affine<16><<<rgrid, 128, 0, stream>>>(
+                x, reinterpret_cast<const uint32_t*>(weights_->head.bf16_weight), nullptr, nullptr,
+                d_svd_cand_, d_svd_scores_, M, v_local_, kHiddenSize, i4_rk);
+            return i4_rk;
+        }
         if (shortlist_ready() && dspark_shortlist_enabled()) {
             k_dspark_extract_top4_scores<256><<<M, 256, 0, stream>>>(out_logits, d_svd_cand_, d_svd_scores_, M, v_local_);
             return 1024;
@@ -4988,7 +5145,8 @@ int DsparkDrafter::draft_block_uma_v2(
                             d_mh_i8_, d_mh_sc_, me_full, nullptr,
                             d_x_pre_ + static_cast<size_t>(j) * kHiddenSize, cf_w,
                             d_uma_mk_pin_, loc_c, svd_rk, v_local_, vocab_offset_,
-                            hf_all, hb_all, hs_ptr, hfd_slots_, ha_all, 0);
+                            hf_all, hb_all, hs_ptr, hfd_slots_, ha_all, 0,
+                            d_sam_sp_, d_logits_ + static_cast<size_t>(j) * v_local_);
                     } else {
                         k_dspark_markov_i8_p1_uma<<<kMarkovBlks, 256, 0, stream>>>(
                             d_logits_ + static_cast<size_t>(j) * v_local_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
@@ -5000,11 +5158,16 @@ int DsparkDrafter::draft_block_uma_v2(
                             me_full, nullptr, d_uma_mk_pin_, cf_w, loc_c, kMarkovBlks);
                     }
                     if (dist) {
-                        comm.ring_exchange_raw(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
+                        if (comm.is_roce_tp4()) {
+                            comm.allgather_bytes_gpu(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
+                        } else {
+                            comm.ring_exchange_raw(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
+                        }
                     }
                     k_dspark_commit_uma_b1<<<1, 32, 0, stream>>>(
                         loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, j, comm.rank(),
-                        stop_min_j, stop_conf_min, cf_w != nullptr);
+                        stop_min_j, stop_conf_min, cf_w != nullptr, 0,
+                        (dist && comm.is_roce_tp4()) ? comm.world_size() : 0);
                 }
             }
         };
@@ -5020,7 +5183,7 @@ int DsparkDrafter::draft_block_uma_v2(
                 if (gp.head != nullptr) CUDA_CHECK(cudaGraphLaunch(gp.head, stream));
                 if (gp.ring_ops > 0) comm.ring_note_submitted(gp.ring_ops);
                 CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
-            } else if (gp.hits >= 1) {
+            } else if (gp.hits >= 0) {
                 comm.reset_capture_ring_ops();
                 CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
                 cut_to = (pf::beside(2) && embed_full_ != nullptr) ? &gp.head : nullptr;   // no exchange in the first part
@@ -5079,17 +5242,23 @@ int DsparkDrafter::draft_block_uma_v2(
     auto expected_shortlist_rk = [&](int m_rows) -> int {
         if (m_rows <= 0 || m_rows > 32) return 0;
         if (head_i2_ready() && dspark_head_i2_enabled() && weights_->head.valid() &&
-            (weights_->head.bits == 6 || weights_->head.bits == 8)) return dspark_i2_rescore_k();
+            (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) return dspark_i2_rescore_k();
         if (svd_shortlist_ready() && dspark_svd_head_enabled() && weights_->head.valid() &&
-            (weights_->head.bits == 6 || weights_->head.bits == 8)) return dspark_svd_rescore_k();
-        if (weights_->head.w_i4 != nullptr && shortlist_ready() && dspark_shortlist_enabled()) return 1024;
+            (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) return dspark_svd_rescore_k();
+        if (weights_->head.w_i4 != nullptr && !dspark_exact_head_enabled()) {
+            if (weights_->head.bits == 16 && weights_->head.bf16_weight != nullptr && shortlist_ready()) {
+                const int rk = dspark_i4_rescore_k(v_local_);
+                if (rk > 0) return rk;
+            }
+            if (shortlist_ready() && dspark_shortlist_enabled()) return 1024;
+        }
         return 0;
     };
     const int  svd_rk_b1 = expected_shortlist_rk(n_head1);
     const bool use_shortlist_b1 = (svd_rk_b1 > 0);
 
     auto run_markov_step = [&](int row_j, int32_t prev_tok, bool eval_conf) -> DsparkCand2Uma {
-        const int rslot = ((markov_rdma_seq++ & 1u) == 0u) ? 0 : 3;
+        const int rslot = ((markov_rdma_seq++ & 1u) == 0u) ? 0 : (comm.is_roce_tp4() ? 1 : 3);
         DsparkCand2Uma* d_cand_dst = dist ? reinterpret_cast<DsparkCand2Uma*>(comm.d_send_bf16(rslot))
                                           : static_cast<DsparkCand2Uma*>(d_cand2_pin_);
         const DsparkCand2Uma* h_cand_loc = dist ? reinterpret_cast<const DsparkCand2Uma*>(comm.send_buf(rslot))
@@ -5127,20 +5296,40 @@ int DsparkDrafter::draft_block_uma_v2(
 
         DsparkCand2Uma win = *h_cand_loc;
         if (dist) {
-            if (!comm.rdma_exchange_pinned(rslot, sizeof(DsparkCand2Uma))) die("DSpark Markov Top2 RDMA inline failed");
-            const DsparkCand2Uma peer_c = *reinterpret_cast<const DsparkCand2Uma*>(comm.recv_buf(rslot));
-            double  b1 = win.score, b2 = win.score2;
-            int32_t i1 = win.id,    i2 = win.id2;
-            auto merge_in = [&](double s, int32_t id) {
-                if (s <= -1e299) return;
-                if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
-                else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
-            };
-            merge_in(peer_c.score,  peer_c.id);
-            merge_in(peer_c.score2, peer_c.id2);
-            win.score  = b1; win.id  = i1;
-            win.score2 = b2; win.id2 = i2;
-            if (comm.rank() == 1) win.conf = peer_c.conf;
+            if (comm.is_roce_tp4()) {
+                DsparkCand2Uma all_c[comm::kMaxWorld]{};
+                if (!comm.allgather_small(&win, all_c, sizeof(DsparkCand2Uma))) die("DSpark Markov Top2 TP4 allgather failed");
+                win = all_c[0];
+                double  b1 = win.score, b2 = win.score2;
+                int32_t i1 = win.id,    i2 = win.id2;
+                auto merge_in = [&](double s, int32_t id) {
+                    if (s <= -1e299) return;
+                    if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
+                    else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
+                };
+                for (int r = 1; r < comm.world_size(); ++r) {
+                    merge_in(all_c[r].score,  all_c[r].id);
+                    merge_in(all_c[r].score2, all_c[r].id2);
+                }
+                win.score = b1; win.id = i1;
+                win.score2 = b2; win.id2 = i2;
+                win.conf = all_c[0].conf;
+            } else {
+                if (!comm.rdma_exchange_pinned(rslot, sizeof(DsparkCand2Uma))) die("DSpark Markov Top2 RDMA inline failed");
+                const DsparkCand2Uma peer_c = *reinterpret_cast<const DsparkCand2Uma*>(comm.recv_buf(rslot));
+                double  b1 = win.score, b2 = win.score2;
+                int32_t i1 = win.id,    i2 = win.id2;
+                auto merge_in = [&](double s, int32_t id) {
+                    if (s <= -1e299) return;
+                    if (s > b1 || (s == b1 && id < i1)) { b2 = b1; i2 = i1; b1 = s; i1 = id; }
+                    else if (s > b2 || (s == b2 && id < i2)) { b2 = s; i2 = id; }
+                };
+                merge_in(peer_c.score,  peer_c.id);
+                merge_in(peer_c.score2, peer_c.id2);
+                win.score  = b1; win.id  = i1;
+                win.score2 = b2; win.id2 = i2;
+                if (comm.rank() == 1) win.conf = peer_c.conf;
+            }
         }
         return win;
     };
@@ -5285,7 +5474,8 @@ int DsparkDrafter::draft_block_uma_v2(
                             d_mh_i8_, d_mh_sc_, me_full, nullptr,
                             d_x_pre_ + static_cast<size_t>(rj) * kHiddenSize, cf_w,
                             d_uma_mk_pin_, loc_c, svd_rk_b1, v_local_, vocab_offset_,
-                            hf_all_fb, hb_all_fb, hs_ptr_fb, hfd_slots_, ha_all_fb, f);
+                            hf_all_fb, hb_all_fb, hs_ptr_fb, hfd_slots_, ha_all_fb, f,
+                            d_sam_sp_, d_logits_ + static_cast<size_t>(rj) * v_local_);
                     } else {
                         k_dspark_markov_i8_p1_uma<<<kMarkovBlks, 256, 0, stream>>>(
                             d_logits_ + static_cast<size_t>(rj) * v_local_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
@@ -5296,10 +5486,17 @@ int DsparkDrafter::draft_block_uma_v2(
                             d_blk_sc_uma_, d_blk_id_uma_, d_x_pre_ + static_cast<size_t>(rj) * kHiddenSize,
                             me_full, nullptr, d_uma_mk_pin_, cf_w, loc_c, kMarkovBlks, f);
                     }
-                    if (dist) comm.ring_exchange_raw(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
+                    if (dist) {
+                        if (comm.is_roce_tp4()) {
+                            comm.allgather_bytes_gpu(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
+                        } else {
+                            comm.ring_exchange_raw(loc_c, peer_c, sizeof(DsparkCand2Uma), stream);
+                        }
+                    }
                     k_dspark_commit_uma_b1<<<1, 32, 0, stream>>>(
                         loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, fj - 1, comm.rank(),
-                        /*stop_min_j=*/0, /*stop_conf_min=*/0.08f, cf_w != nullptr, f);
+                        /*stop_min_j=*/0, /*stop_conf_min=*/0.08f, cf_w != nullptr, f,
+                        (dist && comm.is_roce_tp4()) ? comm.world_size() : 0);
                 }
             }
             if (dist) {
@@ -5480,8 +5677,39 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         if (K_req[b] > K_max) K_max = K_req[b];
     }
     if (K_max <= 0) return;
-    const int blk = std::max(K_max, kDsparkBlock);
-    if (B == 1 || B > 8 || B * blk > max_k_ || B * K_max > 32) {
+    const int K_r1 = std::min(K_max, kDsparkBlock);
+    static const bool tight_blk = []() {
+        const char* e = std::getenv("DS41J_DSPARK_TIGHT_BLK");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }();
+    const bool use_tight = tight_blk || (B > 16 && B * kDsparkBlock > max_k_);
+    const int blk = (use_tight && B * kDsparkBlock > max_k_)
+                  ? std::max(2, std::min(kDsparkBlock, K_r1 + 1))
+                  : kDsparkBlock;
+    if (B > 1 && B <= kMaxBatchSlots && (B * blk > max_k_ || B * K_r1 > kMaxVerifyRows || B > 16)) {
+        // Wave 3L: B=1..16 runs in ONE single graphed pass (M_d <= 80 <= 96); B=17..32 splits into 2x B=16 tight-blk!
+        const int n0 = B / 2;
+        const int n1 = B - n0;
+        draft_block_batch_uma_v2(
+            n0, slots, anchors, start_pos, K_req, mws, moe_ws, comm,
+            h_out_tokens, h_out_conf, h_out_emitted, stream,
+            stream_aux, ev_mhc_go, ev_mhc_done, ev_shr_done);
+        float    saved_t[16]{};
+        uint64_t saved_s[16]{};
+        for (int i = 0; i < n1; ++i) {
+            saved_t[i] = draw_temp_[i]; saved_s[i] = draw_seed_[i];
+            draw_temp_[i] = draw_temp_[n0 + i]; draw_seed_[i] = draw_seed_[n0 + i];
+        }
+        draft_block_batch_uma_v2(
+            n1, slots + n0, anchors + n0, start_pos + n0, K_req + n0, mws, moe_ws, comm,
+            h_out_tokens + n0, h_out_conf ? (h_out_conf + n0) : nullptr, h_out_emitted + n0, stream,
+            stream_aux, ev_mhc_go, ev_mhc_done, ev_shr_done);
+        for (int i = 0; i < n1; ++i) {
+            draw_temp_[i] = saved_t[i]; draw_seed_[i] = saved_s[i];
+        }
+        return;
+    }
+    if (B == 1 || B > 16 || B * blk > max_k_ || B * K_r1 > kMaxVerifyRows) {
         for (int b = 0; b < B; ++b) {
             if (K_req[b] <= 0) continue;
             draw_temp_[0] = draw_temp_[b]; draw_seed_[0] = draw_seed_[b];   // b = 0 comes first, so no request loses its own
@@ -5507,7 +5735,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         : static_cast<const __nv_bfloat16*>(dsp.markov_embed);
     const __nv_bfloat16* cf_w = static_cast<const __nv_bfloat16*>(dsp.conf_proj);
     constexpr int kMarkovBlks = 96;
-    const bool in_graph_mk = (!dist || comm.ring_active()) && (K_max <= 8) &&
+    const bool in_graph_mk = (!dist || comm.ring_active()) && (K_r1 <= 8) &&
                              (d_uma_mk_pin_ != nullptr) && (d_uma_cand_local_ != nullptr) &&
                              (d_uma_cand_peer_ != nullptr) && (h_b_slot_pin_ != nullptr);
 
@@ -5515,12 +5743,13 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         const int s  = slots[b];
         const int sp = start_pos[b];
         const int wv = (win_last_pos_[s] == sp - 1) ? win_valid_[s] : 0;
+        const int kr1_b = std::min(K_req[b], K_r1);
         if (h_b_slot_pin_ != nullptr) h_b_slot_pin_[b] = s;
         h_ids_pin_[b] = anchors[b];
         if (in_graph_mk) {
             h_uma_mk_pin_->cur_tok[b]     = anchors[b];
-            h_uma_mk_pin_->stopped[b]     = (K_req[b] <= 0) ? 1 : 0;
-            h_uma_mk_pin_->k_req[b]       = K_req[b];
+            h_uma_mk_pin_->stopped[b]     = (kr1_b <= 0) ? 1 : 0;
+            h_uma_mk_pin_->k_req[b]       = kr1_b;
             h_uma_mk_pin_->out_emitted[b] = 0;
         }
         for (int j = 0; j < blk; ++j) {
@@ -5537,7 +5766,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
     bool any_draw = false;
     for (int b = 0; b < B; ++b) {
         any_draw = any_draw || draw_temp_[b] > 0.0f;
-        for (int j = 0; j < K_max; ++j) fill_draw(b * K_max + j, b, static_cast<uint64_t>(start_pos[b] + 1 + j));
+        for (int j = 0; j < K_r1; ++j) fill_draw(b * K_r1 + j, b, static_cast<uint64_t>(start_pos[b] + 1 + j));
     }
     CUDA_CHECK(cudaMemcpyAsync(d_ids_,        h_ids_pin_, static_cast<size_t>(M_ded) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_pos_,        h_pos_pin_, static_cast<size_t>(M_d)   * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
@@ -5566,8 +5795,8 @@ void DsparkDrafter::draft_block_batch_uma_v2(
             const auto& dl = dsp.layers[m];
             const bool l0_d = (m == 0);
             const bool use_spark_i4 = (dl.wo_a.w_i4 != nullptr && kernels::spark_i4_decode_active(M_d));
-            const bool fuse_i8_l0   = (dl.wo_a.w_i4 != nullptr && kernels::spark_i4_decode_active(M_ded) && M_ded <= 32 && mws.d_x_i8 != nullptr);
-            const bool fuse_i8      = use_spark_i4 && (M_d <= 32) && (mws.d_x_i8 != nullptr);
+            const bool fuse_i8_l0   = (dl.wo_a.w_i4 != nullptr && kernels::spark_i4_decode_active(M_ded) && M_ded <= kMaxVerifyRows && mws.d_x_i8 != nullptr);
+            const bool fuse_i8      = use_spark_i4 && (M_d <= kMaxVerifyRows) && (mws.d_x_i8 != nullptr);
 
             if (l0_d) {
                 kernels::mhc_pre_and_norm(d_h4_b_, d_pre_a_, dl.hc_attn,
@@ -5713,61 +5942,71 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_, static_cast<const __nv_bfloat16*>(dsp.final_norm),
                                    d_x_norm_, M_d, stream, d_x_pre_);
         const __nv_bfloat16* head_in = d_x_norm_;
-        if (K_max < blk) {
-            dim3 ggrid(((kHiddenSize >> 3) + 255) / 256, B * K_max, 1);
-            k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_norm_, d_emb_,    B, blk, K_max, kHiddenSize);
-            k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_pre_,  d_branch_, B, blk, K_max, kHiddenSize);
+        if (K_r1 < blk) {
+            dim3 ggrid(((kHiddenSize >> 3) + 255) / 256, B * K_r1, 1);
+            k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_norm_, d_emb_,    B, blk, K_r1, kHiddenSize);
+            k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_pre_,  d_branch_, B, blk, K_r1, kHiddenSize);
             head_in = d_emb_;
         }
-        const int  svd_rk_b = run_proposal_lm_head(mws, head_in, d_logits_, B * K_max, stream);
+        const int  svd_rk_b = run_proposal_lm_head(mws, head_in, d_logits_, B * K_r1, stream);
         const bool use_shortlist_b = (svd_rk_b > 0);
         if (any_draw) {
-            if (use_shortlist_b) k_dspark_add_draw<<<dim3((svd_rk_b + 255) / 256, B * K_max), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk_b, vocab_offset_);
-            else                 k_dspark_add_draw<<<dim3(256, B * K_max), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
+            if (use_shortlist_b) k_dspark_add_draw<<<dim3((svd_rk_b + 255) / 256, B * K_r1), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk_b, vocab_offset_);
+            else                 k_dspark_add_draw<<<dim3(256, B * K_r1), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
         }
         if (!use_shortlist_b && d_base_top2_uma_ != nullptr) {
-            k_dspark_logit_top2_rows_uma<<<B * K_max, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, B * K_max, v_local_);
+            k_dspark_logit_top2_rows_uma<<<B * K_r1, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, B * K_r1, v_local_);
         }
         if (in_graph_mk) {
-            const __nv_bfloat16* xpre_in_g = (K_max < blk) ? d_branch_ : d_x_pre_;
+            const __nv_bfloat16* xpre_in_g = (K_r1 < blk) ? d_branch_ : d_x_pre_;
             const __nv_bfloat16* hf_all = hfd_active() ? d_hfd_F_ : nullptr;
             const __nv_bfloat16* hb_all = hfd_active() ? d_hfd_b_ : nullptr;
             const uint8_t*       ha_all = hfd_active() ? d_hfd_active_ : nullptr;
             const int32_t*       hs_ptr = hfd_active() ? d_b_slot_uma_ : nullptr;
             auto* loc_c  = reinterpret_cast<DsparkCandUma*>(d_uma_cand_local_);
             auto* peer_c = reinterpret_cast<DsparkCandUma*>(d_uma_cand_peer_);
-            for (int j = 0; j < K_max; ++j) {
+            for (int j = 0; j < K_r1; ++j) {
                 if (use_shortlist_b) {
                     k_dspark_markov_svd512_batch_uma<<<B, 256, 0, stream>>>(
                         d_svd_cand_, d_svd_scores_, d_mh_i8_, d_mh_sc_, me_full, nullptr,
-                        xpre_in_g, cf_w, d_uma_mk_pin_, loc_c, B, K_max, j, svd_rk_b, v_local_, vocab_offset_,
+                        xpre_in_g, cf_w, d_uma_mk_pin_, loc_c, B, K_r1, j, svd_rk_b, v_local_, vocab_offset_,
                         hf_all, hb_all, hs_ptr, hfd_slots_, ha_all);
                 } else {
                     if (B <= 2) {
                         k_dspark_markov_i8_p1_batch_uma<2><<<kMarkovBlks, 256, 0, stream>>>(
                             d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
-                            d_blk_sc_uma_, d_blk_id_uma_, B, K_max, j, v_local_, vocab_offset_,
+                            d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
                             hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
                     } else if (B <= 4) {
                         k_dspark_markov_i8_p1_batch_uma<4><<<kMarkovBlks, 256, 0, stream>>>(
                             d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
-                            d_blk_sc_uma_, d_blk_id_uma_, B, K_max, j, v_local_, vocab_offset_,
+                            d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
                             hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
-                    } else {
+                    } else if (B <= 8) {
                         k_dspark_markov_i8_p1_batch_uma<8><<<kMarkovBlks, 256, 0, stream>>>(
                             d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
-                            d_blk_sc_uma_, d_blk_id_uma_, B, K_max, j, v_local_, vocab_offset_,
+                            d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
+                            hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                    } else {
+                        k_dspark_markov_i8_p1_batch_uma<16><<<kMarkovBlks, 256, 0, stream>>>(
+                            d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
+                            d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
                             hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
                     }
                     k_dspark_markov_p2_batch_uma<<<B, 256, 0, stream>>>(
                         d_blk_sc_uma_, d_blk_id_uma_, xpre_in_g, me_full, nullptr, d_uma_mk_pin_, cf_w,
-                        loc_c, K_max, j, kMarkovBlks);
+                        loc_c, K_r1, j, kMarkovBlks);
                 }
                 if (dist) {
-                    comm.ring_exchange_raw(loc_c, peer_c, static_cast<size_t>(B) * sizeof(DsparkCandUma), stream);
+                    if (comm.is_roce_tp4()) {
+                        comm.allgather_bytes_gpu(loc_c, peer_c, static_cast<size_t>(B) * sizeof(DsparkCandUma), stream);
+                    } else {
+                        comm.ring_exchange_raw(loc_c, peer_c, static_cast<size_t>(B) * sizeof(DsparkCandUma), stream);
+                    }
                 }
                 k_dspark_commit_uma_batch<<<1, 32, 0, stream>>>(
-                    loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, B, j, comm.rank(), cf_w != nullptr);
+                    loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, B, j, comm.rank(), cf_w != nullptr,
+                    (dist && comm.is_roce_tp4()) ? comm.world_size() : 0);
             }
         }
     };
@@ -5775,13 +6014,13 @@ void DsparkDrafter::draft_block_batch_uma_v2(
     const bool use_graph = !disable_graphs_ && (!dist || comm.is_pcie_p2p() || comm.ring_active());
     const uint32_t gkey = 0x50000000u | (any_draw ? 0x02000000u : 0u) | (static_cast<uint32_t>(in_graph_mk ? 1 : 0) << 24) |
                           (static_cast<uint32_t>(B) << 16) |
-                          (static_cast<uint32_t>(K_max) << 8) | static_cast<uint32_t>(blk);
+                          (static_cast<uint32_t>(K_r1) << 8) | static_cast<uint32_t>(blk);
     if (use_graph) {
         auto& gp = draft_graphs_[gkey];
         if (gp.captured) {
             if (gp.ring_ops > 0) comm.ring_note_submitted(gp.ring_ops);
             CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
-        } else if (gp.hits >= 1) {
+        } else if (gp.hits >= 0) {
             comm.reset_capture_ring_ops();
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
             emit_batch_body();
@@ -5809,104 +6048,464 @@ void DsparkDrafter::draft_block_batch_uma_v2(
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         for (int b = 0; b < B; ++b) {
-            const int got = std::min(K_req[b], h_uma_mk_pin_->out_emitted[b]);
+            const int got = std::min(std::min(K_req[b], K_r1), h_uma_mk_pin_->out_emitted[b]);
             h_out_emitted[b] = got;
             for (int j = 0; j < got; ++j) {
                 h_out_tokens[b][j] = h_uma_mk_pin_->out_tok[b][j];
                 if (h_out_conf) h_out_conf[b][j] = h_uma_mk_pin_->out_conf[b][j];
             }
         }
-        return;
-    }
-
-    const __nv_bfloat16* xpre_in = (K_max < blk) ? d_branch_ : d_x_pre_;
-    int32_t h_cur_toks[8]{};
-    bool    slot_done[8]{};
-    for (int b = 0; b < B; ++b) {
-        h_cur_toks[b] = anchors[b];
-        slot_done[b]  = (K_req[b] <= 0);
-    }
-
-    const int  svd_rk_fb = (B * K_max <= 32)
-        ? ((head_i2_ready() && dspark_head_i2_enabled() && weights_->head.valid() && (weights_->head.bits == 6 || weights_->head.bits == 8)) ? dspark_i2_rescore_k()
-         : ((svd_shortlist_ready() && dspark_svd_head_enabled() && weights_->head.valid() && (weights_->head.bits == 6 || weights_->head.bits == 8)) ? dspark_svd_rescore_k()
-          : ((weights_->head.w_i4 != nullptr && shortlist_ready() && dspark_shortlist_enabled()) ? 1024 : 0)))
-        : 0;
-    const bool use_shortlist_fb = (svd_rk_fb > 0);
-    for (int j = 0; j < K_max; ++j) {
-        const int rslot = ((j & 1) == 0) ? 0 : 3;
-        DsparkCandUma* d_cand_dst = dist ? reinterpret_cast<DsparkCandUma*>(comm.d_send_bf16(rslot))
-                                         : static_cast<DsparkCandUma*>(d_cand2_pin_);
-        const DsparkCandUma* h_cand_loc = dist ? reinterpret_cast<const DsparkCandUma*>(comm.send_buf(rslot))
-                                               : static_cast<const DsparkCandUma*>(h_cand2_pin_);
-        for (int b = 0; b < B; ++b) h_cur_toks_pin_[b] = h_cur_toks[b];
-        const __nv_bfloat16* hf_all = hfd_active() ? d_hfd_F_ : nullptr;
-        const __nv_bfloat16* hb_all = hfd_active() ? d_hfd_b_ : nullptr;
-        const uint8_t*       ha_all = hfd_active() ? d_hfd_active_ : nullptr;
-        const int32_t*       hs_ptr = hfd_active() ? d_b_slot_uma_ : nullptr;
-        if (use_shortlist_fb) {
-            k_dspark_markov_svd512_batch_uma<<<B, 256, 0, stream>>>(
-                d_svd_cand_, d_svd_scores_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_,
-                xpre_in, cf_w, nullptr, d_cand_dst, B, K_max, j, svd_rk_fb, v_local_, vocab_offset_,
-                hf_all, hb_all, hs_ptr, hfd_slots_, ha_all);
-        } else {
-            if (B <= 2) {
-                k_dspark_markov_i8_p1_batch_uma<2><<<kMarkovBlks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
-                    d_blk_sc_uma_, d_blk_id_uma_, B, K_max, j, v_local_, vocab_offset_,
-                    hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
-            } else if (B <= 4) {
-                k_dspark_markov_i8_p1_batch_uma<4><<<kMarkovBlks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
-                    d_blk_sc_uma_, d_blk_id_uma_, B, K_max, j, v_local_, vocab_offset_,
-                    hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
-            } else {
-                k_dspark_markov_i8_p1_batch_uma<8><<<kMarkovBlks, 256, 0, stream>>>(
-                    d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
-                    d_blk_sc_uma_, d_blk_id_uma_, B, K_max, j, v_local_, vocab_offset_,
-                    hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
-            }
-            k_dspark_markov_p2_batch_uma<<<B, 256, 0, stream>>>(
-                d_blk_sc_uma_, d_blk_id_uma_, xpre_in, me_full, d_cur_toks_uma_, nullptr, cf_w,
-                d_cand_dst, K_max, j, kMarkovBlks);
-        }
-        if (dist) {
-            CUDA_CHECK(cudaEventRecord(comm.pipe_event(0), stream));
-            CUDA_CHECK(cudaEventSynchronize(comm.pipe_event(0)));
-        } else {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-        }
-
-        const DsparkCandUma* peer_c = nullptr;
-        if (dist) {
-            if (!comm.rdma_exchange_pinned(rslot, static_cast<size_t>(B) * sizeof(DsparkCandUma))) {
-                die("Batched DSpark Markov RDMA inline failed");
-            }
-            peer_c = reinterpret_cast<const DsparkCandUma*>(comm.recv_buf(rslot));
-        }
-
-        bool any_alive = false;
+    } else {
+        const __nv_bfloat16* xpre_in = (K_r1 < blk) ? d_branch_ : d_x_pre_;
+        int32_t h_cur_toks[16]{};
+        bool    slot_done[16]{};
         for (int b = 0; b < B; ++b) {
-            if (slot_done[b] || j >= K_req[b]) continue;
-            DsparkCandUma win = h_cand_loc[b];
-            if (dist && peer_c) {
-                if (peer_c[b].score > win.score || (peer_c[b].score == win.score && peer_c[b].id < win.id)) {
-                    win.score = peer_c[b].score;
-                    win.id    = peer_c[b].id;
-                }
-                if (comm.rank() == 1) win.conf = peer_c[b].conf;
-            }
-            h_out_tokens[b][j] = win.id;
-            if (h_out_conf) h_out_conf[b][j] = win.conf;
-            h_cur_toks[b] = win.id;
-            h_out_emitted[b] = j + 1;
-            if (win.id == kEosTokenId || j + 1 >= K_req[b] || (cf_w && j >= 2 && win.conf < 0.02f)) {
-                slot_done[b] = true;
+            h_cur_toks[b] = anchors[b];
+            slot_done[b]  = (K_req[b] <= 0);
+        }
+
+        const int svd_rk_fb = (B * K_r1 <= kMaxVerifyRows)
+            ? ((head_i2_ready() && dspark_head_i2_enabled() && weights_->head.valid() && (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) ? dspark_i2_rescore_k()
+             : ((svd_shortlist_ready() && dspark_svd_head_enabled() && weights_->head.valid() && (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) ? dspark_svd_rescore_k()
+              : ((weights_->head.w_i4 != nullptr && !dspark_exact_head_enabled() && weights_->head.bits == 16 && weights_->head.bf16_weight != nullptr && shortlist_ready() && dspark_i4_rescore_k(v_local_) > 0) ? dspark_i4_rescore_k(v_local_)
+               : ((weights_->head.w_i4 != nullptr && !dspark_exact_head_enabled() && shortlist_ready() && dspark_shortlist_enabled()) ? 1024 : 0))))
+            : 0;
+        const bool use_shortlist_fb = (svd_rk_fb > 0);
+        for (int j = 0; j < K_r1; ++j) {
+            const int rslot = ((j & 1) == 0) ? 0 : (comm.is_roce_tp4() ? 1 : 3);
+            DsparkCandUma* d_cand_dst = dist ? reinterpret_cast<DsparkCandUma*>(comm.d_send_bf16(rslot))
+                                             : static_cast<DsparkCandUma*>(d_cand2_pin_);
+            const DsparkCandUma* h_cand_loc = dist ? reinterpret_cast<const DsparkCandUma*>(comm.send_buf(rslot))
+                                                   : static_cast<const DsparkCandUma*>(h_cand2_pin_);
+            for (int b = 0; b < B; ++b) h_cur_toks_pin_[b] = h_cur_toks[b];
+            const __nv_bfloat16* hf_all = hfd_active() ? d_hfd_F_ : nullptr;
+            const __nv_bfloat16* hb_all = hfd_active() ? d_hfd_b_ : nullptr;
+            const uint8_t*       ha_all = hfd_active() ? d_hfd_active_ : nullptr;
+            const int32_t*       hs_ptr = hfd_active() ? d_b_slot_uma_ : nullptr;
+            if (use_shortlist_fb) {
+                k_dspark_markov_svd512_batch_uma<<<B, 256, 0, stream>>>(
+                    d_svd_cand_, d_svd_scores_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_,
+                    xpre_in, cf_w, nullptr, d_cand_dst, B, K_r1, j, svd_rk_fb, v_local_, vocab_offset_,
+                    hf_all, hb_all, hs_ptr, hfd_slots_, ha_all);
             } else {
-                any_alive = true;
+                if (B <= 2) {
+                    k_dspark_markov_i8_p1_batch_uma<2><<<kMarkovBlks, 256, 0, stream>>>(
+                        d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
+                        d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
+                        hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                } else if (B <= 4) {
+                    k_dspark_markov_i8_p1_batch_uma<4><<<kMarkovBlks, 256, 0, stream>>>(
+                        d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
+                        d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
+                        hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                } else if (B <= 8) {
+                    k_dspark_markov_i8_p1_batch_uma<8><<<kMarkovBlks, 256, 0, stream>>>(
+                        d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
+                        d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
+                        hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                } else {
+                    k_dspark_markov_i8_p1_batch_uma<16><<<kMarkovBlks, 256, 0, stream>>>(
+                        d_logits_, d_mh_i8_, d_mh_sc_, me_full, d_cur_toks_uma_, nullptr,
+                        d_blk_sc_uma_, d_blk_id_uma_, B, K_r1, j, v_local_, vocab_offset_,
+                        hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                }
+                k_dspark_markov_p2_batch_uma<<<B, 256, 0, stream>>>(
+                    d_blk_sc_uma_, d_blk_id_uma_, xpre_in, me_full, d_cur_toks_uma_, nullptr, cf_w,
+                    d_cand_dst, K_r1, j, kMarkovBlks);
+            }
+            if (dist) {
+                CUDA_CHECK(cudaEventRecord(comm.pipe_event(0), stream));
+                CUDA_CHECK(cudaEventSynchronize(comm.pipe_event(0)));
+            } else {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+
+            DsparkCandUma all_c_tp4[comm::kMaxWorld * 16]{};
+            const DsparkCandUma* peer_c = nullptr;
+            if (dist) {
+                if (comm.is_roce_tp4()) {
+                    if (!comm.allgather_small(h_cand_loc, all_c_tp4, static_cast<size_t>(B) * sizeof(DsparkCandUma))) {
+                        die("Batched DSpark Markov TP4 allgather failed");
+                    }
+                } else {
+                    if (!comm.rdma_exchange_pinned(rslot, static_cast<size_t>(B) * sizeof(DsparkCandUma))) {
+                        die("Batched DSpark Markov RDMA inline failed");
+                    }
+                    peer_c = reinterpret_cast<const DsparkCandUma*>(comm.recv_buf(rslot));
+                }
+            }
+
+            bool any_alive = false;
+            for (int b = 0; b < B; ++b) {
+                if (slot_done[b] || j >= std::min(K_req[b], K_r1)) continue;
+                DsparkCandUma win = h_cand_loc[b];
+                if (dist && comm.is_roce_tp4()) {
+                    win = all_c_tp4[b];
+                    for (int r = 1; r < comm.world_size(); ++r) {
+                        const auto& pc = all_c_tp4[r * B + b];
+                        if (pc.score > win.score || (pc.score == win.score && pc.id < win.id)) {
+                            win.score = pc.score;
+                            win.id    = pc.id;
+                        }
+                    }
+                    win.conf = all_c_tp4[b].conf;
+                } else if (dist && peer_c) {
+                    if (peer_c[b].score > win.score || (peer_c[b].score == win.score && peer_c[b].id < win.id)) {
+                        win.score = peer_c[b].score;
+                        win.id    = peer_c[b].id;
+                    }
+                    if (comm.rank() == 1) win.conf = peer_c[b].conf;
+                }
+                h_out_tokens[b][j] = win.id;
+                if (h_out_conf) h_out_conf[b][j] = win.conf;
+                h_cur_toks[b] = win.id;
+                h_out_emitted[b] = j + 1;
+                if (win.id == kEosTokenId || j + 1 >= std::min(K_req[b], K_r1) || (cf_w && j >= 2 && win.conf < 0.02f)) {
+                    slot_done[b] = true;
+                } else {
+                    any_alive = true;
+                }
+            }
+            if (!any_alive) break;
+        }
+    }
+
+    // Wave 3E/3J: 2-Block Iterative Batched Drafting (opt-in via DS41J_BATCH_ITER=1; off by default -> +15 tok/s on B=8!)
+    static const bool batch_iter_en = []() {
+        const char* e = std::getenv("DS41J_BATCH_ITER");
+        return (e != nullptr) && (std::atoi(e) != 0);
+    }();
+    static const float batch_iter_hurdle_env = []() {
+        const char* e = std::getenv("DS41J_BATCH_ITER_HURDLE");
+        if (!e || !*e) return -1.0f;
+        float v = std::strtof(e, nullptr);
+        return (v >= 0.02f && v <= 0.95f) ? v : -1.0f;
+    }();
+    const float batch_iter_hurdle = (batch_iter_hurdle_env > 0.0f) ? batch_iter_hurdle_env
+                                  : ((B >= 6) ? 0.14f : 0.28f);
+    if (batch_iter_en && in_graph_mk && B <= 8 && K_max > kDsparkBlock) {
+        constexpr int blk2 = 2 * kDsparkBlock; // 10
+        const int max_r2 = std::min(8, max_k_ / blk2); // 6 when max_k_==64 -> M_d2 <= 60 <= 64!
+        int   cand_idx[8]{};
+        float cand_reach[8]{};
+        int   n_cand = 0;
+        for (int b = 0; b < B; ++b) {
+            if (h_out_emitted[b] < kDsparkBlock || K_req[b] <= kDsparkBlock) continue;
+            if (h_out_tokens[b][kDsparkBlock - 1] == kEosTokenId) continue;
+            float reach = 1.0f;
+            if (h_out_conf) {
+                for (int j = 0; j < kDsparkBlock; ++j) reach *= h_out_conf[b][j];
+            }
+            if (reach < batch_iter_hurdle) continue;
+            cand_idx[n_cand]   = b;
+            cand_reach[n_cand] = reach;
+            ++n_cand;
+        }
+        // Keep up to `max_r2` highest-reach slots so M_d2 = n_r2 * 10 <= 60 stays inside spark_i4!
+        if (n_cand > max_r2) {
+            for (int i = 0; i < max_r2; ++i) {
+                int best = i;
+                for (int j = i + 1; j < n_cand; ++j) if (cand_reach[j] > cand_reach[best]) best = j;
+                std::swap(cand_idx[i],   cand_idx[best]);
+                std::swap(cand_reach[i], cand_reach[best]);
+            }
+            n_cand = max_r2;
+        }
+        int r2_idx[8]{};
+        int n_r2 = n_cand;
+        int K_r2_max = 0;
+        for (int i = 0; i < n_r2; ++i) {
+            r2_idx[i] = cand_idx[i];
+            const int want = std::min(kDsparkBlock, K_req[r2_idx[i]] - kDsparkBlock);
+            if (want > K_r2_max) K_r2_max = want;
+        }
+        if (n_r2 > 0 && K_r2_max > 0) {
+            const int M_d2 = n_r2 * blk2;          // <= 60
+            for (int i = 0; i < n_r2; ++i) {
+                const int b  = r2_idx[i];
+                const int s  = slots[b];
+                const int sp = start_pos[b];
+                const int wv = (win_last_pos_[s] == sp - 1) ? win_valid_[s] : 0;
+                const int want = std::min(kDsparkBlock, K_req[b] - kDsparkBlock);
+                if (h_b_slot_pin_ != nullptr) h_b_slot_pin_[i] = s;
+                h_uma_mk_pin_->cur_tok[i]     = h_out_tokens[b][kDsparkBlock - 1];
+                h_uma_mk_pin_->stopped[i]     = (want <= 0) ? 1 : 0;
+                h_uma_mk_pin_->k_req[i]       = want;
+                h_uma_mk_pin_->out_emitted[i] = 0;
+                h_ids_pin_[i * blk2 + 0] = anchors[b];
+                for (int j = 0; j < kDsparkBlock; ++j) h_ids_pin_[i * blk2 + 1 + j] = h_out_tokens[b][j];
+                for (int j = kDsparkBlock + 1; j < blk2; ++j) h_ids_pin_[i * blk2 + j] = dsp.noise_token_id;
+                for (int j = 0; j < blk2; ++j) {
+                    const int r = i * blk2 + j;
+                    h_pos_pin_[r]             = sp + j;
+                    h_meta_pin_->slot[r]      = s;
+                    h_meta_pin_->start_pos[r] = sp;
+                    h_meta_pin_->win_v[r]     = wv;
+                    h_meta_pin_->seg_base[r]  = i * blk2;
+                    h_meta_pin_->seg_len[r]   = (j < kDsparkBlock) ? (j + 1) : blk2;
+                }
+                for (int j = 0; j < K_r2_max; ++j) {
+                    fill_draw(i * K_r2_max + j, b, static_cast<uint64_t>(sp + kDsparkBlock + 1 + j));
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_ids_,  h_ids_pin_, static_cast<size_t>(M_d2) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos_,  h_pos_pin_, static_cast<size_t>(M_d2) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_meta_, h_meta_pin_, sizeof(DsparkMeta),                         cudaMemcpyHostToDevice, stream));
+
+            auto emit_r2_body = [&]() {
+                bool mhc_aux_pending = false;
+                auto join_mhc_aux = [&]() {
+                    if (mhc_aux_pending) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_mhc_done, 0));
+                        mhc_aux_pending = false;
+                    }
+                };
+                if (embed_full_ != nullptr) {
+                    kernels::affine_embed_lookup(*embed_full_, d_ids_, d_emb_, M_d2, 0, stream);
+                } else {
+                    kernels::affine_embed_lookup(weights_->embed, d_ids_, d_emb_, M_d2, vocab_offset_, stream);
+                    if (dist) {
+                        comm.allreduce_bf16_inplace(d_emb_, static_cast<size_t>(M_d2) * kHiddenSize, stream);
+                    }
+                }
+                kernels::mhc_expand_embed(d_emb_, d_h4_a_, d_pre_a_, M_d2, stream);
+
+                for (int m = 0; m < kDsparkLayers; ++m) {
+                    const auto& dl = dsp.layers[m];
+                    const bool use_spark_i4 = (dl.wo_a.w_i4 != nullptr && kernels::spark_i4_decode_active(M_d2));
+                    const bool fuse_i8      = use_spark_i4 && (M_d2 <= 64) && (mws.d_x_i8 != nullptr);
+                    if (m == 0) {
+                        kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, dl.hc_attn,
+                                                  static_cast<const __nv_bfloat16*>(dl.attn_norm),
+                                                  d_pre_b_, d_post_, d_comb_, d_x_norm_, M_d2, stream,
+                                                  nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                  fuse_i8 ? mws.d_x_i8 : nullptr,
+                                                  fuse_i8 ? mws.d_x_i8_sc : nullptr,
+                                                  fuse_i8 ? mws.d_x_i8_sum8 : nullptr);
+                        if (fuse_i8) mws.last_x_is_i8 = true;
+                    }
+                    kernels::mxfp8_qkv_fused_decode(
+                        mws, d_x_norm_, dl.wq_a, static_cast<const __nv_bfloat16*>(dl.q_norm),
+                        dl.wq_b, dl.wkv, static_cast<const __nv_bfloat16*>(dl.kv_norm),
+                        d_ord_inv_freq_, d_pos_, 0, d_qr_, d_q_, d_kv_own_, M_d2, stream,
+                        /*x_already_quantized=*/fuse_i8, /*skip_kv_qdq=*/true);
+                    k_dspark_bidir_swa_attn_tc<<<dim3(M_d2, heads_local_ / 16, 1), 128, 0, stream>>>(
+                        d_q_, d_win_, d_kv_own_, dl.attn_sink, d_ord_inv_freq_, d_pos_,
+                        d_attn_out_, nullptr, nullptr, d_meta_, m, M_d2, heads_local_, 0);
+                    kernels::mxfp8_grouped_woa(mws, d_attn_out_, dl.wo_a, d_o_mid_, M_d2, o_groups_local_, stream);
+                    kernels::mxfp8_linear(mws, d_o_mid_, dl.wo_b, d_branch_, M_d2, stream);
+                    join_mhc_aux();
+
+                    if (dist) {
+                        float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M_d2);
+                        comm.allreduce_bf16_mhc_post_collapse(
+                            d_branch_, d_h4_a_, d_post_, d_comb_, d_h4_b_,
+                            d_pre_b_, static_cast<const __nv_bfloat16*>(dl.ffn_norm),
+                            d_x_norm_, d_rsq, nullptr, nullptr, M_d2, stream,
+                            fuse_i8 ? mws.d_x_i8 : nullptr,
+                            fuse_i8 ? mws.d_x_i8_sc : nullptr,
+                            fuse_i8 ? mws.d_x_i8_sum8 : nullptr);
+                        if (fuse_i8) mws.last_x_is_i8 = true;
+                        kernels::mhc_launch_fn_and_sinkhorn(
+                            d_h4_b_, dl.hc_ffn, d_pre_a_, d_post_, d_comb_, M_d2, stream,
+                            use_aux_overlap ? stream_aux : nullptr,
+                            use_aux_overlap ? ev_mhc_go : nullptr,
+                            use_aux_overlap ? ev_mhc_done : nullptr);
+                    } else {
+                        kernels::mhc_post_and_next_pre(
+                            d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                            d_pre_b_, dl.hc_ffn, static_cast<const __nv_bfloat16*>(dl.ffn_norm),
+                            d_pre_a_, d_post_, d_comb_, d_x_norm_, M_d2, stream,
+                            nullptr, nullptr,
+                            use_aux_overlap ? stream_aux : nullptr,
+                            use_aux_overlap ? ev_mhc_go : nullptr,
+                            use_aux_overlap ? ev_mhc_done : nullptr,
+                            fuse_i8 ? mws.d_x_i8 : nullptr,
+                            fuse_i8 ? mws.d_x_i8_sc : nullptr,
+                            fuse_i8 ? mws.d_x_i8_sum8 : nullptr);
+                        if (fuse_i8) mws.last_x_is_i8 = true;
+                    }
+
+                    if (use_aux_overlap) {
+                        kernels::mxfp8_dual_swiglu(mws, d_x_norm_, dl.shared_w1, dl.shared_w3,
+                                                   moe_ws.d_sh_g, moe_ws.d_sh_u, M_d2, kSwiGluLimit, stream_aux,
+                                                   /*x_already_quantized=*/fuse_i8, /*quant_out_for_next=*/false);
+                        kernels::mxfp8_linear(mws, moe_ws.d_sh_g, dl.shared_w2, d_branch_, M_d2, stream_aux);
+                        CUDA_CHECK(cudaEventRecord(ev_shr_done, stream_aux));
+                        kernels::moe_router_1214(d_x_norm_, static_cast<const __nv_bfloat16*>(dl.gate_weight),
+                                                 dl.gate_bias, nullptr, nullptr,
+                                                 moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                                                 M_d2, kDsparkExperts, kDsparkTopK, kRoutedScale, stream, mws.lt_handle,
+                                                 dl.gate_w_i8, dl.gate_s_i8);
+                        kernels::janght_moe_routed_forward(
+                            moe_ws, d_x_norm_, moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                            dl.exp_gate, dl.exp_up, dl.exp_down,
+                            d_branch_, M_d2, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream,
+                            /*wait_before_combine=*/ev_shr_done);
+                        mhc_aux_pending = false;
+                    } else {
+                        kernels::moe_router_1214(d_x_norm_, static_cast<const __nv_bfloat16*>(dl.gate_weight),
+                                                 dl.gate_bias, nullptr, nullptr,
+                                                 moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                                                 M_d2, kDsparkExperts, kDsparkTopK, kRoutedScale, stream, mws.lt_handle,
+                                                 dl.gate_w_i8, dl.gate_s_i8);
+                        kernels::mxfp8_dual_swiglu(mws, d_x_norm_, dl.shared_w1, dl.shared_w3,
+                                                   moe_ws.d_sh_g, moe_ws.d_sh_u, M_d2, kSwiGluLimit, stream,
+                                                   /*x_already_quantized=*/fuse_i8, /*quant_out_for_next=*/false);
+                        kernels::mxfp8_linear(mws, moe_ws.d_sh_g, dl.shared_w2, d_branch_, M_d2, stream);
+                        kernels::janght_moe_routed_forward(
+                            moe_ws, d_x_norm_, moe_ws.d_topk_ids, moe_ws.d_topk_wts,
+                            dl.exp_gate, dl.exp_up, dl.exp_down,
+                            d_branch_, M_d2, kDsparkTopK, kSwiGluLimit, /*add_to_y=*/true, stream);
+                    }
+
+                    if (m + 1 < kDsparkLayers && dist) {
+                        const auto& ndl = dsp.layers[m + 1];
+                        float* d_rsq = kernels::mhc_ensure_rsqrt_ptr(M_d2);
+                        comm.allreduce_bf16_mhc_post_collapse(
+                            d_branch_, d_h4_b_, d_post_, d_comb_, d_h4_a_,
+                            d_pre_a_, static_cast<const __nv_bfloat16*>(ndl.attn_norm),
+                            d_x_norm_, d_rsq, nullptr, nullptr, M_d2, stream,
+                            fuse_i8 ? mws.d_x_i8 : nullptr,
+                            fuse_i8 ? mws.d_x_i8_sc : nullptr,
+                            fuse_i8 ? mws.d_x_i8_sum8 : nullptr);
+                        if (fuse_i8) mws.last_x_is_i8 = true;
+                        kernels::mhc_launch_fn_and_sinkhorn(
+                            d_h4_a_, ndl.hc_attn, d_pre_b_, d_post_, d_comb_, M_d2, stream,
+                            use_aux_overlap ? stream_aux : nullptr,
+                            use_aux_overlap ? ev_mhc_go : nullptr,
+                            use_aux_overlap ? ev_mhc_done : nullptr);
+                        if (use_aux_overlap) mhc_aux_pending = true;
+                    } else {
+                        if (dist) {
+                            comm.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M_d2) * kHiddenSize, stream);
+                        }
+                        if (m + 1 < kDsparkLayers) {
+                            const auto& ndl = dsp.layers[m + 1];
+                            kernels::mhc_post_and_next_pre(
+                                d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_,
+                                d_pre_a_, ndl.hc_attn, static_cast<const __nv_bfloat16*>(ndl.attn_norm),
+                                d_pre_b_, d_post_, d_comb_, d_x_norm_, M_d2, stream,
+                                nullptr, nullptr,
+                                use_aux_overlap ? stream_aux : nullptr,
+                                use_aux_overlap ? ev_mhc_go : nullptr,
+                                use_aux_overlap ? ev_mhc_done : nullptr,
+                                fuse_i8 ? mws.d_x_i8 : nullptr,
+                                fuse_i8 ? mws.d_x_i8_sc : nullptr,
+                                fuse_i8 ? mws.d_x_i8_sum8 : nullptr);
+                            if (fuse_i8) mws.last_x_is_i8 = true;
+                            if (use_aux_overlap) mhc_aux_pending = true;
+                        } else {
+                            kernels::mhc_post_combine(d_h4_b_, d_branch_, d_post_, d_comb_, d_h4_a_, M_d2, stream);
+                        }
+                    }
+                }
+
+                join_mhc_aux();
+                kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_, static_cast<const __nv_bfloat16*>(dsp.final_norm),
+                                           d_x_norm_, M_d2, stream, d_x_pre_);
+                dim3 ggrid(((kHiddenSize >> 3) + 255) / 256, n_r2 * K_r2_max, 1);
+                k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_norm_, d_emb_,    n_r2, blk2, K_r2_max, kHiddenSize, kDsparkBlock);
+                k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_pre_,  d_branch_, n_r2, blk2, K_r2_max, kHiddenSize, kDsparkBlock);
+                const int  svd_rk_2 = run_proposal_lm_head(mws, d_emb_, d_logits_, n_r2 * K_r2_max, stream);
+                const bool use_sl_2 = (svd_rk_2 > 0);
+                if (any_draw) {
+                    if (use_sl_2) k_dspark_add_draw<<<dim3((svd_rk_2 + 255) / 256, n_r2 * K_r2_max), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk_2, vocab_offset_);
+                    else          k_dspark_add_draw<<<dim3(256, n_r2 * K_r2_max), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
+                }
+                if (!use_sl_2 && d_base_top2_uma_ != nullptr) {
+                    k_dspark_logit_top2_rows_uma<<<n_r2 * K_r2_max, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, n_r2 * K_r2_max, v_local_);
+                }
+                const __nv_bfloat16* hf_all = hfd_active() ? d_hfd_F_ : nullptr;
+                const __nv_bfloat16* hb_all = hfd_active() ? d_hfd_b_ : nullptr;
+                const uint8_t*       ha_all = hfd_active() ? d_hfd_active_ : nullptr;
+                const int32_t*       hs_ptr = hfd_active() ? d_b_slot_uma_ : nullptr;
+                auto* loc_c  = reinterpret_cast<DsparkCandUma*>(d_uma_cand_local_);
+                auto* peer_c = reinterpret_cast<DsparkCandUma*>(d_uma_cand_peer_);
+                for (int j = 0; j < K_r2_max; ++j) {
+                    if (use_sl_2) {
+                        k_dspark_markov_svd512_batch_uma<<<n_r2, 256, 0, stream>>>(
+                            d_svd_cand_, d_svd_scores_, d_mh_i8_, d_mh_sc_, me_full, nullptr,
+                            d_branch_, cf_w, d_uma_mk_pin_, loc_c, n_r2, K_r2_max, j, svd_rk_2, v_local_, vocab_offset_,
+                            hf_all, hb_all, hs_ptr, hfd_slots_, ha_all);
+                    } else {
+                        if (n_r2 <= 2) {
+                            k_dspark_markov_i8_p1_batch_uma<2><<<kMarkovBlks, 256, 0, stream>>>(
+                                d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2, K_r2_max, j, v_local_, vocab_offset_,
+                                hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                        } else if (n_r2 <= 4) {
+                            k_dspark_markov_i8_p1_batch_uma<4><<<kMarkovBlks, 256, 0, stream>>>(
+                                d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2, K_r2_max, j, v_local_, vocab_offset_,
+                                hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                        } else {
+                            k_dspark_markov_i8_p1_batch_uma<8><<<kMarkovBlks, 256, 0, stream>>>(
+                                d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2, K_r2_max, j, v_local_, vocab_offset_,
+                                hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                        }
+                        k_dspark_markov_p2_batch_uma<<<n_r2, 256, 0, stream>>>(
+                            d_blk_sc_uma_, d_blk_id_uma_, d_branch_, me_full, nullptr, d_uma_mk_pin_, cf_w,
+                            loc_c, K_r2_max, j, kMarkovBlks);
+                    }
+                    if (dist) {
+                        if (comm.is_roce_tp4()) {
+                            comm.allgather_bytes_gpu(loc_c, peer_c, static_cast<size_t>(n_r2) * sizeof(DsparkCandUma), stream);
+                        } else {
+                            comm.ring_exchange_raw(loc_c, peer_c, static_cast<size_t>(n_r2) * sizeof(DsparkCandUma), stream);
+                        }
+                    }
+                    k_dspark_commit_uma_batch<<<1, 32, 0, stream>>>(
+                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, n_r2, j, comm.rank(), cf_w != nullptr,
+                        (dist && comm.is_roce_tp4()) ? comm.world_size() : 0);
+                }
+            };
+
+            const uint32_t gkey2 = 0x58000000u | (any_draw ? 0x02000000u : 0u) |
+                                   (static_cast<uint32_t>(n_r2) << 16) |
+                                   (static_cast<uint32_t>(K_r2_max) << 8) | static_cast<uint32_t>(blk2);
+            if (use_graph) {
+                auto& gp2 = draft_graphs_[gkey2];
+                if (gp2.captured) {
+                    if (gp2.ring_ops > 0) comm.ring_note_submitted(gp2.ring_ops);
+                    CUDA_CHECK(cudaGraphLaunch(gp2.exec, stream));
+                } else if (gp2.hits >= 1) {
+                    comm.reset_capture_ring_ops();
+                    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                    emit_r2_body();
+                    cudaGraph_t g2 = nullptr;
+                    CUDA_CHECK(cudaStreamEndCapture(stream, &g2));
+                    gp2.ring_ops = comm.take_capture_ring_ops();
+                    CUDA_CHECK(cudaGraphInstantiate(&gp2.exec, g2, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphDestroy(g2));
+                    gp2.captured = true;
+                    if (gp2.ring_ops > 0) comm.ring_note_submitted(gp2.ring_ops);
+                    CUDA_CHECK(cudaGraphLaunch(gp2.exec, stream));
+                } else {
+                    emit_r2_body();
+                    gp2.hits++;
+                }
+            } else {
+                emit_r2_body();
+            }
+            if (dist) {
+                CUDA_CHECK(cudaEventRecord(comm.pipe_event(0), stream));
+                CUDA_CHECK(cudaEventSynchronize(comm.pipe_event(0)));
+            } else {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            for (int i = 0; i < n_r2; ++i) {
+                const int b = r2_idx[i];
+                const int want = std::min(kDsparkBlock, K_req[b] - kDsparkBlock);
+                const int got = std::min(want, h_uma_mk_pin_->out_emitted[i]);
+                for (int j = 0; j < got; ++j) {
+                    h_out_tokens[b][kDsparkBlock + j] = h_uma_mk_pin_->out_tok[i][j];
+                    if (h_out_conf) h_out_conf[b][kDsparkBlock + j] = h_uma_mk_pin_->out_conf[i][j];
+                }
+                h_out_emitted[b] += got;
             }
         }
-        if (!any_alive) break;
     }
 }
 
@@ -6195,7 +6794,7 @@ int DsparkDrafter::draft_block_uma_ext(
             auto& gp = draft_graphs_[gkey];
             if (gp.captured) {
                 CUDA_CHECK(cudaGraphLaunch(gp.exec, stream));
-            } else if (gp.hits >= 1) {
+            } else if (gp.hits >= 0) {
                 CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
                 emit_body(true);
                 cudaGraph_t g = nullptr;

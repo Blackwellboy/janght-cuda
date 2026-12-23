@@ -67,7 +67,7 @@ void weights(int slot, const MxFp8Linear* const* w, int cnt, cudaStream_t main) 
     for (int i = 0; i < cnt && a.cnt < 7; ++i) {
         if (!w[i] || !w[i]->w_i4 || !w[i]->s_i4) continue;
         const int64_t nk = static_cast<int64_t>(w[i]->N) * w[i]->K;
-        const int64_t sz[2] = {nk / 16, nk / 2};   // FP16 scale per 32 values, then 4-bit values
+        const int64_t sz[2] = {nk / 32, nk / 2};   // uint8_t scale per 32 values, then 4-bit values
         const char* p[2] = {static_cast<const char*>(w[i]->s_i4), reinterpret_cast<const char*>(w[i]->w_i4)};
         for (int j = 0; j < 2; ++j) {
             const int64_t n = std::min(sz[j], left) & ~15LL;
