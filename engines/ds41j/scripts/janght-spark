@@ -4,11 +4,11 @@
 #
 # Standardized to match janght-rtxpro / ergospark / k3spark operator UX:
 #   discover | doctor   Probe GB10 GPU, UMA RAM, ConnectX-7 RoCEv2 peer & packs
-#   install  | build    Build CUDA sm_121a runtime + Rust ds41-serve frontend
+#   install  | build    Build CUDA sm_121a runtime + Rust janght-serve frontend
 #   pack                Pack HF JANGHT1.4 (tp=1) or JANGHT3.0 (tp=2) weights
 #   start    | up       Start 1x/2x DeepSeek (or 4x Ergo/Kimi) and wait /health
 #   restart  | reload   Cleanly stop and restart with previous or new flags
-#   stop     | down     Gracefully stop local ds41-serve & remote ds41j_worker
+#   stop     | down     Gracefully stop local janght-serve & remote ds41j_worker
 #   status   | ps       Live GPU/UMA RAM telemetry + PID + /health + /metrics
 #   logs     | log      Tail recent server logs (N lines or -f)
 #   bench               Run ds41j_bench (0-ULP parity, AR, DSpark+SAM, Prefix, 1M)
@@ -34,8 +34,8 @@ ENGRAM_DIR_DEFAULT="${DS41J_ENGRAM_DIR:-${MODELS_ROOT}/engram}"
 STATE_DIR="${DS41J_STATE_DIR:-${HOME}/.cache/janght-spark}"
 mkdir -p "${STATE_DIR}"
 
-PID_FILE="${DS41J_PID_FILE:-${STATE_DIR}/ds41-serve.pid}"
-LOG_FILE="${DS41J_LOG_FILE:-${STATE_DIR}/ds41-serve.log}"
+PID_FILE="${DS41J_PID_FILE:-${STATE_DIR}/janght-serve.pid}"
+LOG_FILE="${DS41J_LOG_FILE:-${STATE_DIR}/janght-serve.log}"
 PEER_FILE="${STATE_DIR}/.last_peer"
 PORT_FILE="${DS41J_STATE_PORT_FILE:-${STATE_DIR}/.last_port}"
 HOST_FILE="${DS41J_STATE_HOST_FILE:-${STATE_DIR}/.last_probe_host}"
@@ -52,7 +52,7 @@ Usage:
       Probe GB10 GPU, UMA RAM, ConnectX-7 200GbE/400GbE RoCEv2 peers, and local packs.
 
   ./janght-spark install [--cuda-arch 121a] [--build-dir DIR] [--no-rust]
-      Build CUDA sm_121a runtime (libds41j.so, ds41j_worker, ds41j_pack, ds41j_bench) and ds41-serve.
+      Build CUDA sm_121a runtime (libds41j.so, ds41j_worker, ds41j_pack, ds41j_bench) and janght-serve.
 
   ./janght-spark pack --model <hf_dir> --out <pack_dir> --tp <1|2>
   ./janght-spark pack --profile <1x-1.4|2x-3.0>
@@ -102,14 +102,14 @@ resolve_bin_dir() {
 
 resolve_serve_bin() {
     local bdir="$1"
-    if [[ -x "${bdir}/ds41-serve" ]]; then
-        echo "${bdir}/ds41-serve"
-    elif [[ -x "${bdir}/cargo-target/release/ds41-serve" ]]; then
-        echo "${bdir}/cargo-target/release/ds41-serve"
-    elif [[ -x "${DS41J_DIR}/front/target/release/ds41-serve" ]]; then
-        echo "${DS41J_DIR}/front/target/release/ds41-serve"
-    elif [[ -x "${PREBUILT_DIR}/ds41-serve" ]]; then
-        echo "${PREBUILT_DIR}/ds41-serve"
+    if [[ -x "${bdir}/janght-serve" ]]; then
+        echo "${bdir}/janght-serve"
+    elif [[ -x "${bdir}/cargo-target/release/janght-serve" ]]; then
+        echo "${bdir}/cargo-target/release/janght-serve"
+    elif [[ -x "${DS41J_DIR}/serve/target/release/janght-serve" ]]; then
+        echo "${DS41J_DIR}/serve/target/release/janght-serve"
+    elif [[ -x "${PREBUILT_DIR}/janght-serve" ]]; then
+        echo "${PREBUILT_DIR}/janght-serve"
     else
         echo ""
     fi
@@ -127,7 +127,7 @@ cmd_discover() {
     bdir="$(resolve_bin_dir)"
     serve_bin="$(resolve_serve_bin "${bdir}")"
     [[ -f "${bdir}/libds41j.so" ]] && echo "  [OK]   libds41j.so (${bdir})" || echo "  [MISS] libds41j.so (run: ./janght-spark install)"
-    [[ -n "${serve_bin}" ]] && echo "  [OK]   ds41-serve (${serve_bin})" || echo "  [MISS] ds41-serve (run: ./janght-spark install)"
+    [[ -n "${serve_bin}" ]] && echo "  [OK]   janght-serve (${serve_bin})" || echo "  [MISS] janght-serve (run: ./janght-spark install)"
     [[ -x "${REPO_ROOT}/engines/ergo/ergospark" ]] && echo "  [OK]   4x-ergo (${REPO_ROOT}/engines/ergo/ergospark)" || true
     [[ -x "${REPO_ROOT}/engines/kimi/k3spark" ]]   && echo "  [OK]   4x-kimi (${REPO_ROOT}/engines/kimi/k3spark)" || true
 }
@@ -153,15 +153,15 @@ cmd_build() {
         -DDS41J_CUDA_ARCH="${cuda_arch}"
     cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 16)" --target ds41j ds41j_worker ds41j_pack ds41j_bench
 
-    if [[ "${build_rust}" -eq 1 && -f "${DS41J_DIR}/front/Cargo.toml" ]]; then
+    if [[ "${build_rust}" -eq 1 && -f "${DS41J_DIR}/serve/Cargo.toml" ]]; then
         [[ -x "${HOME}/.cargo/bin/cargo" ]] && export PATH="${HOME}/.cargo/bin:${PATH}"
         if command -v cargo >/dev/null 2>&1; then
-            echo "[janght-spark] Building Rust ds41-serve frontend..."
+            echo "[janght-spark] Building Rust janght-serve frontend..."
             CARGO_TARGET_DIR="${BUILD_DIR}/cargo-target" \
-                cargo build --release --manifest-path "${DS41J_DIR}/front/Cargo.toml"
-            cp -f "${BUILD_DIR}/cargo-target/release/ds41-serve" "${BUILD_DIR}/ds41-serve"
+                cargo build --release --locked --manifest-path "${DS41J_DIR}/serve/Cargo.toml"
+            cp -f "${BUILD_DIR}/cargo-target/release/janght-serve" "${BUILD_DIR}/janght-serve"
         else
-            echo "[janght-spark] Warning: cargo not found; skipping Rust ds41-serve build."
+            echo "[janght-spark] Warning: cargo not found; skipping Rust janght-serve build."
         fi
     fi
     echo "[janght-spark] Build complete: ${BUILD_DIR}"
@@ -224,12 +224,12 @@ cmd_stop() {
         esac
     done
 
-    # 1. Gracefully SIGTERM local Rank-0 ds41-serve (drains HTTP & broadcasts CtrlOp::Shutdown to Rank 1!)
+    # 1. Gracefully SIGTERM local Rank-0 janght-serve (drains HTTP & broadcasts CtrlOp::Shutdown to Rank 1!)
     if [[ -f "${PID_FILE}" ]]; then
         local pid
         pid="$(cat "${PID_FILE}" 2>/dev/null || true)"
         if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-            echo "[janght-spark] Stopping local ds41-serve (PID ${pid}) gracefully..."
+            echo "[janght-spark] Stopping local janght-serve (PID ${pid}) gracefully..."
             kill -TERM "${pid}" 2>/dev/null || true
             for _ in $(seq 1 30); do
                 kill -0 "${pid}" 2>/dev/null || break
@@ -278,7 +278,7 @@ probe_host_for_bind() {
     esac
 }
 
-# Strip leading/trailing whitespace (ds41-serve trims keys the same way).
+# Strip leading/trailing whitespace (janght-serve trims keys the same way).
 trim_ws() {
     local v="$1"
     v="${v#"${v%%[![:space:]]*}"}"
@@ -505,7 +505,7 @@ cmd_start() {
     [[ -n "${tokenizer}" ]] && serve_args+=(--tokenizer "${tokenizer}")
     [[ "${world_size}" -eq 2 ]] && serve_args+=(--peers "${peers_arg}")
     [[ "${world_size}" -eq 2 && -n "${local_verbs}" ]] && serve_args+=(--verbs "${local_verbs}")
-    # Pass the key through the environment (ds41-serve reads DS41_API_KEY), not argv,
+    # Pass the key through the environment (janght-serve reads JANGHT_API_KEY / DS41_API_KEY), not argv,
     # so it doesn't show up in `ps` output.
     if [[ -n "${api_key}" ]]; then
         export DS41_API_KEY="${api_key}"
@@ -537,7 +537,7 @@ cmd_start() {
                 return 0
             fi
             if ! kill -0 "${pid}" 2>/dev/null; then
-                echo "ERROR: ds41-serve exited prematurely. Last log lines:" >&2
+                echo "ERROR: janght-serve exited prematurely. Last log lines:" >&2
                 tail -n 30 "${LOG_FILE}" >&2
                 exit 1
             fi

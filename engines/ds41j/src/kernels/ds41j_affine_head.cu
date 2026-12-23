@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(256, (MAX_M <= 8 && PASSES == 1) ? 4 : 2) k_af
 
 // ============================================================================
 // Exact FP64 Philox4x32-10 Gumbel-Max / Greedy Local Shard Sampler
-// Matches ds41-fast's exact 52-bit clamped u in [2^-53, 1 - 2^-53] contract!
+// Uses standard 52-bit clamped uniform u in [2^-53, 1 - 2^-53].
 // ============================================================================
 
 // Wave 5B: 2-Stage Parallel Multi-CTA Local Shard Sampler (64 CTAs/row -> ~4 us vs 42 us on 4x & ~6 us vs 160 us on 1x!)

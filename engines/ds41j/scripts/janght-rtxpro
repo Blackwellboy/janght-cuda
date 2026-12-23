@@ -5,11 +5,11 @@
 #
 # Standardized to match DGX Spark's `ergospark` / `k3spark` operator UX:
 #   discover | doctor   Probe RTX PRO GPUs, PCIe topology, packs & Engram, recommend profile
-#   install  | build    Build CUDA sm_120a/121a runtime + Rust ds41-serve frontend
+#   install  | build    Build CUDA sm_120a/121a runtime + Rust janght-serve frontend
 #   pack                Pack HF JANGHT1.4 / JANGHT3.0 weights into rank{0..tp-1}.ds41j
-#   start    | up       Start ds41-serve (OpenAI + Anthropic + VL), save args & wait /health
+#   start    | up       Start janght-serve (OpenAI + Anthropic + VL), save args & wait /health
 #   restart  | reload   Cleanly stop and restart with previous (or new) start options
-#   stop     | down     Gracefully stop running ds41-serve instance
+#   stop     | down     Gracefully stop running janght-serve instance
 #   status   | ps       Live unthrottled GPU telemetry + PID + /health + /metrics
 #   logs     | log      Tail recent server logs (optional line count or -f)
 #   bench               Run ds41j_bench (0-ULP parity, AR, DSpark+SAM, Prefix, 1M, Batch, VL)
@@ -30,8 +30,8 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${DS41J_BUILD_DIR:-${ROOT_DIR}/build-rtxpro}"
 MODELS_ROOT="${DS41J_MODELS_ROOT:-/srv/models}"
 PACKS_ROOT="${DS41J_PACKS_ROOT:-${MODELS_ROOT}/janght-packs}"
-PID_FILE="${DS41J_PID_FILE:-${BUILD_DIR}/ds41-serve.pid}"
-LOG_FILE="${DS41J_LOG_FILE:-${BUILD_DIR}/ds41-serve.log}"
+PID_FILE="${DS41J_PID_FILE:-${BUILD_DIR}/janght-serve.pid}"
+LOG_FILE="${DS41J_LOG_FILE:-${BUILD_DIR}/janght-serve.log}"
 STATE_ARGS_FILE="${DS41J_STATE_ARGS_FILE:-${BUILD_DIR}/.last_start_args}"
 STATE_PORT_FILE="${DS41J_STATE_PORT_FILE:-${BUILD_DIR}/.last_port}"
 STATE_HOST_FILE="${DS41J_STATE_HOST_FILE:-${BUILD_DIR}/.last_probe_host}"
@@ -46,7 +46,7 @@ Usage:
       Probe RTX PRO GPUs, PCIe P2P topology, NVMe packs & 1214 Engram, and recommend a profile.
 
   ./janght-rtxpro install [--cuda-arch 120a|121a] [--build-dir DIR] [--no-rust]
-      Build C++/CUDA runtime (libds41j.so, ds41j_pack, ds41j_bench) and Rust ds41-serve.
+      Build C++/CUDA runtime (libds41j.so, ds41j_pack, ds41j_bench) and Rust janght-serve.
 
   ./janght-rtxpro pack --model <hf_dir> --out <pack_dir> --tp <1|2|4>
   ./janght-rtxpro pack --profile <4x-3.0|2x-3.0|2x-1.4|1x-1.4>
@@ -57,20 +57,20 @@ Usage:
                         [--engram-dir <dir>] [--model-name <id>] [--api-key <key>]
                         [--max-conc 32] [--kv-tokens 8388608] [--ram-prefix-gib 32]
                         [--vision] [--vision-pack <path>] [--no-dspark] [--no-wait] [--foreground]
-      Start ds41-serve (OpenAI /v1/chat/completions + /v1/responses, Anthropic /v1/messages,
+      Start janght-serve (OpenAI /v1/chat/completions + /v1/responses, Anthropic /v1/messages,
       Native 1214 VL) and wait until /health reports ready.
 
   ./janght-rtxpro restart [same flags as start; omit to reuse last start flags]
-      Cleanly stop and restart ds41-serve.
+      Cleanly stop and restart janght-serve.
 
   ./janght-rtxpro stop
-      Gracefully stop ds41-serve.
+      Gracefully stop janght-serve.
 
   ./janght-rtxpro status [--port PORT]
       Show live GPU telemetry (watts, limits, clocks, temps, VRAM), PID, /health & /metrics.
 
   ./janght-rtxpro logs [N|-f]
-      Show recent ds41-serve log lines (default: 60; pass -f to follow).
+      Show recent janght-serve log lines (default: 60; pass -f to follow).
 
   ./janght-rtxpro bench [--profile auto|4x-3.0|2x-3.0|2x-1.4|1x-1.4] [--mode all] [--probes 3] [--vision] [--test-1m]
       Run full 0-ULP parity & frontier throughput benchmark suite.
@@ -205,9 +205,9 @@ cmd_discover() {
     echo "--- Build Artifacts (${BUILD_DIR}) ---"
     [[ -f "${BUILD_DIR}/libds41j.so" ]] && echo "  [OK]   libds41j.so" || echo "  [MISS] libds41j.so (run: janght-rtxpro install)"
     [[ -x "${BUILD_DIR}/ds41j_bench" ]] && echo "  [OK]   ds41j_bench" || echo "  [MISS] ds41j_bench"
-    local serve_bin="${BUILD_DIR}/cargo-target/release/ds41-serve"
-    [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/front/target/release/ds41-serve"
-    [[ -x "${serve_bin}" ]] && echo "  [OK]   ds41-serve (${serve_bin})" || echo "  [MISS] ds41-serve"
+    local serve_bin="${BUILD_DIR}/cargo-target/release/janght-serve"
+    [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/serve/target/release/janght-serve"
+    [[ -x "${serve_bin}" ]] && echo "  [OK]   janght-serve (${serve_bin})" || echo "  [MISS] janght-serve"
     local rec
     rec="$(auto_select_profile)"
     echo "================================================================"
@@ -238,7 +238,7 @@ cmd_build() {
         -DDS41J_CUDA_ARCH="${cuda_arch}"
     cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 16)"
 
-    if [[ "${build_rust}" -eq 1 && -f "${ROOT_DIR}/front/Cargo.toml" ]]; then
+    if [[ "${build_rust}" -eq 1 && -f "${ROOT_DIR}/serve/Cargo.toml" ]]; then
         if ! command -v cargo >/dev/null 2>&1; then
             if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
                 export PATH="${HOME}/.cargo/bin:${PATH}"
@@ -249,11 +249,11 @@ cmd_build() {
             fi
         fi
         if command -v cargo >/dev/null 2>&1; then
-            echo "[janght-rtxpro] Building Rust ds41-serve frontend..."
+            echo "[janght-rtxpro] Building Rust janght-serve frontend..."
             CARGO_TARGET_DIR="${BUILD_DIR}/cargo-target" \
-                cargo build --release --manifest-path "${ROOT_DIR}/front/Cargo.toml"
+                cargo build --release --locked --manifest-path "${ROOT_DIR}/serve/Cargo.toml"
         else
-            echo "[janght-rtxpro] Warning: cargo not found; skipping Rust ds41-serve build."
+            echo "[janght-rtxpro] Warning: cargo not found; skipping Rust janght-serve build."
         fi
     fi
     echo "[janght-rtxpro] Install/build complete!"
@@ -295,7 +295,7 @@ probe_host_for_bind() {
     esac
 }
 
-# Strip leading/trailing whitespace (ds41-serve trims keys the same way).
+# Strip leading/trailing whitespace (janght-serve trims keys the same way).
 trim_ws() {
     local v="$1"
     v="${v#"${v%%[![:space:]]*}"}"
@@ -391,14 +391,14 @@ cmd_start() {
     fi
 
     local lib_path="${BUILD_DIR}/libds41j.so"
-    local serve_bin="${BUILD_DIR}/cargo-target/release/ds41-serve"
-    [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/front/target/release/ds41-serve"
+    local serve_bin="${BUILD_DIR}/cargo-target/release/janght-serve"
+    [[ -x "${serve_bin}" ]] || serve_bin="${ROOT_DIR}/serve/target/release/janght-serve"
     if [[ ! -f "${lib_path}" ]]; then
         echo "ERROR: ${lib_path} not found. Run: ./janght-rtxpro install" >&2
         exit 1
     fi
     if [[ ! -x "${serve_bin}" ]]; then
-        echo "ERROR: ds41-serve binary not found at ${serve_bin}. Run: ./janght-rtxpro install" >&2
+        echo "ERROR: janght-serve binary not found at ${serve_bin}. Run: ./janght-rtxpro install" >&2
         exit 1
     fi
     if [[ ! -f "${pack}" ]]; then
@@ -450,7 +450,7 @@ cmd_start() {
     if [[ -n "${vision_pack}" ]]; then
         args+=(--vision-pack "${vision_pack}")
     fi
-    # Pass the key through the environment (ds41-serve reads DS41_API_KEY), not argv,
+    # Pass the key through the environment (janght-serve reads JANGHT_API_KEY / DS41_API_KEY), not argv,
     # so it doesn't show up in `ps` output.
     if [[ -n "${api_key}" ]]; then
         export DS41_API_KEY="${api_key}"
@@ -473,7 +473,7 @@ cmd_start() {
     fi
 
     print_gpu_telemetry
-    echo "[janght-rtxpro] Starting ds41-serve (profile=${RESOLVED_PROFILE}, tp=${tp}, gpus=${gpus}, bind=${bind}, kv_tokens=${kv_tokens}, vision=${vision}, auth=$([[ -n "${api_key}" ]] && echo ON || echo OFF))"
+    echo "[janght-rtxpro] Starting janght-serve (profile=${RESOLVED_PROFILE}, tp=${tp}, gpus=${gpus}, bind=${bind}, kv_tokens=${kv_tokens}, vision=${vision}, auth=$([[ -n "${api_key}" ]] && echo ON || echo OFF))"
     if [[ "${fg}" -eq 1 ]]; then
         exec "${serve_bin}" "${args[@]}"
     fi
@@ -526,7 +526,7 @@ cmd_stop() {
         local pid
         pid="$(cat "${PID_FILE}")"
         if kill -0 "${pid}" 2>/dev/null; then
-            echo "[janght-rtxpro] Stopping ds41-serve PID ${pid}..."
+            echo "[janght-rtxpro] Stopping janght-serve PID ${pid}..."
             kill -TERM "${pid}"
             for _ in $(seq 1 30); do
                 kill -0 "${pid}" 2>/dev/null || break

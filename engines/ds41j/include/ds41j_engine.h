@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ds41_fast.h"
+#include "janght_capi.h"
 #include "ds41j_config.h"
 #include "ds41j_pack.h"
 #include "ds41j_comm.h"
@@ -32,7 +32,34 @@ bool encode_image_1214(
 );
 } // namespace vision
 
-// Internal C++ engine backing `ds41_engine_t`
+// Internal request/sampling/cache descriptors used by ds41j::Engine
+struct EngineReqParams {
+    uint64_t request_id = 0;
+    uint64_t seed = 0;
+    float    temperature = 0.0f;
+    float    top_p = 1.0f;
+    int32_t  top_k = 0;
+    int32_t  max_tokens = 0;
+    int32_t  reasoning_effort = 0;
+    uint8_t  thinking_mode = 0;
+};
+
+struct EngineSubmitOpts {
+    uint64_t cache_salt_hash = 0;
+    uint8_t  ignore_eos = 0;
+    uint8_t  bypass_cache = 0;
+    uint8_t  reserved[2] = {0, 0};
+    uint32_t cache_breakpoint = 0;
+};
+
+struct EngineSamplingExt {
+    float min_p = 0.0f;
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+};
+
+// Internal C++ engine backing `janght_engine_t`
 class Engine {
 public:
     Engine() = default;
@@ -40,36 +67,37 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    ds41_status_t init(const ds41_init_cfg_t& cfg, int device_id = 0,
-                       comm::PcieCommGroup* pcie_group = nullptr);
+    janght_rc_t init(const janght_config_t& cfg, int device_id = 0,
+                     comm::PcieCommGroup* pcie_group = nullptr);
     void destroy();
 
-    ds41_status_t info(ds41_engine_info_t* out_info) const;
-    ds41_status_t submit_ex(
-        const ds41_req_params_t& params,
+    janght_rc_t info(janght_engine_caps_t* out_info) const;
+    janght_rc_t submit(const janght_request_t& req, uint32_t* out_cached_tokens);
+    janght_rc_t submit_ex(
+        const EngineReqParams& params,
         const int32_t* prompt_tokens,
         size_t prompt_len,
-        const ds41_submit_opts_t* opts,
-        const ds41_image_input_t* images,
+        const EngineSubmitOpts* opts,
+        const janght_image_t* images,
         size_t num_images,
         uint32_t* out_cached_tokens,
-        const ds41_sampling_ext_t* sampling_ext = nullptr
+        const EngineSamplingExt* sampling_ext = nullptr
     );
-    ds41_status_t prompt_logprobs(
+    janght_rc_t prompt_logprobs(
         const int32_t* prompt_tokens,
         size_t prompt_len,
         float* out_logprobs,
         int32_t* out_next_token_id,
         float* out_next_logprob
     );
-    ds41_status_t cancel(uint64_t request_id);
-    ds41_status_t abort_all();
-    ds41_status_t step(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count);
-    ds41_status_t health_generate(uint32_t timeout_ms);
-    ds41_status_t metrics(ds41_metrics_t* out_metrics) const;
+    janght_rc_t cancel(uint64_t request_id);
+    janght_rc_t abort_all();
+    janght_rc_t step(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count);
+    janght_rc_t health_generate(uint32_t timeout_ms);
+    janght_rc_t metrics(janght_telemetry_t* out_metrics) const;
 
-    // Lockstep worker step (for ds41-serve --worker) & blocking worker loop (for ds41j_worker / PCIe threads)
-    ds41_status_t run_worker_once();
+    // Lockstep worker step (for janght-serve --worker) & blocking worker loop (for ds41j_worker / PCIe threads)
+    janght_rc_t run_worker_once();
     int run_worker_loop();
 
 private:
@@ -92,8 +120,8 @@ private:
         uint64_t request_id = 0;
         uint64_t cache_salt_hash = 0;
         uint64_t last_used_tick = 0;
-        ds41_req_params_t params{};
-        ds41_sampling_ext_t samp_ext{0.0f, 1.0f, 0.0f, 0.0f};
+        EngineReqParams params{};
+        EngineSamplingExt samp_ext{};
         bool ignore_eos = false;
         bool bypass_cache = false;
         bool short_read = false;            // prompt short enough for the writing path's expert kernels (whole length, so caching cannot change it)
@@ -192,19 +220,19 @@ private:
     };
 
     // Internal rank-lockstep implementations
-    ds41_status_t submit_impl(
-        const ds41_req_params_t& params,
+    janght_rc_t submit_impl(
+        const EngineReqParams& params,
         const int32_t* prompt_tokens,
         size_t prompt_len,
-        const ds41_submit_opts_t& opts,
-        const ds41_sampling_ext_t& samp_ext,
+        const EngineSubmitOpts& opts,
+        const EngineSamplingExt& samp_ext,
         const std::vector<VlSpanMeta>& vl_metas,
         uint32_t* out_cached_tokens
     );
-    ds41_status_t cancel_impl(uint64_t request_id);
-    ds41_status_t abort_all_impl();
-    ds41_status_t step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count);
-    ds41_status_t prompt_logprobs_impl(
+    janght_rc_t cancel_impl(uint64_t request_id);
+    janght_rc_t abort_all_impl();
+    janght_rc_t step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count);
+    janght_rc_t prompt_logprobs_impl(
         const int32_t* prompt_tokens,
         size_t prompt_len,
         float* out_logprobs,
@@ -277,7 +305,7 @@ private:
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);
 
-    ds41_init_cfg_t cfg_{};
+    janght_config_t cfg_{};
     int device_id_ = 0;
     bool initialized_ = false;
     bool disable_spec_ = false;
@@ -413,5 +441,5 @@ private:
 
 extern "C" {
 // Helper entry point for `ds41j_worker` binary
-int ds41j_run_worker(const ds41_init_cfg_t* cfg);
+int ds41j_run_worker(const janght_config_t* cfg);
 }

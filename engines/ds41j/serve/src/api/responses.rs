@@ -1,0 +1,782 @@
+//! OpenAI Responses API (`POST /v1/responses`, Codex / Agents SDK) — JSON & live SSE.
+
+use crate::api::{
+    collect_generation, map_openai_submit_error, unix_timestamp_secs, GenError, ServerState,
+};
+use crate::driver::compute_wait_step_cap;
+use crate::dsml::{
+    parse_assistant_output, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
+};
+use crate::ffi::{SubmitSpec, JANGHT_STOP_CANCELLED, JANGHT_STOP_EOS};
+use crate::http::{
+    write_json_response, write_simple_error, write_sse_frame, write_sse_headers,
+    PeerDisconnectCheck, PEER_CHECK_INTERVAL,
+};
+use crate::params::{
+    auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, default_openai_max_tokens,
+    parse_bool_field, parse_cache_controls, parse_explicit_max_tokens, parse_json_strict,
+    parse_openai_stops, parse_responses_input, parse_sampling, parse_tool_choice, parse_tools,
+    resolve_openai_thinking,
+};
+use crate::template::encode_messages_1214;
+use crate::tokenizer::StreamingUtf8Decoder;
+use crate::vision::{prepare_request_images, VisionError};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+fn response_status(
+    matched_stop: bool,
+    truncated_tool_call: bool,
+    tool_calls_count: usize,
+    finish_reason_code: u8,
+) -> &'static str {
+    if matched_stop
+        || (!truncated_tool_call && (finish_reason_code == JANGHT_STOP_EOS || tool_calls_count > 0))
+    {
+        "completed"
+    } else {
+        "incomplete"
+    }
+}
+
+pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
+    state: &Arc<ServerState>,
+    body: &[u8],
+    stream: &mut S,
+) {
+    let val = match parse_json_strict(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
+    let Some(root) = val.as_object() else {
+        let _ = write_simple_error(stream, 400, "request body must be a JSON object").await;
+        return;
+    };
+
+    let want_stream = match parse_bool_field(root, "stream", false) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let sampling = match parse_sampling(root) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let (thinking_enabled, reasoning_effort) = match resolve_openai_thinking(root) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let cache_ctrl = match parse_cache_controls(root) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let stops = match parse_openai_stops(root) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let explicit_max = match parse_explicit_max_tokens(
+        root,
+        &["max_output_tokens", "max_completion_tokens", "max_tokens"],
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let tools = match parse_tools(root) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
+    let tool_choice = match parse_tool_choice(root) {
+        Ok(tc) => tc,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
+    let (messages, raw_images) = match parse_responses_input(root, state.vision_enabled) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
+
+    let mut prepared_images = if raw_images.is_empty() {
+        Vec::new()
+    } else {
+        match prepare_request_images(&raw_images) {
+            Ok(imgs) => imgs,
+            Err(VisionError::BadRequest(msg)) => {
+                let _ = write_simple_error(stream, 400, &msg).await;
+                return;
+            }
+            Err(VisionError::Overloaded(msg)) => {
+                let _ = write_simple_error(stream, 503, &msg).await;
+                return;
+            }
+        }
+    };
+
+    let encoded = match encode_messages_1214(
+        &messages,
+        &tools,
+        &tool_choice,
+        thinking_enabled,
+        reasoning_effort,
+        false,
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
+
+    let prompt_ids = if prepared_images.is_empty() {
+        match state.tokenizer.encode_prompt(&encoded.prompt) {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = write_simple_error(stream, 400, &e).await;
+                return;
+            }
+        }
+    } else {
+        match state
+            .tokenizer
+            .encode_prompt_vl(&encoded.prompt, &mut prepared_images)
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                let _ = write_simple_error(stream, 400, &e).await;
+                return;
+            }
+        }
+    };
+
+    let prompt_len = prompt_ids.len();
+    let requested_max = explicit_max.unwrap_or_else(|| default_openai_max_tokens(reasoning_effort));
+    let max_tokens = match clamp_max_tokens_to_context(requested_max, prompt_len, state.max_model_len()) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let cache_breakpoint = auto_shared_prefix_breakpoint(
+        &prompt_ids,
+        &state.tokenizer,
+        !prepared_images.is_empty(),
+        cache_ctrl.bypass_cache,
+    );
+
+    let spec = SubmitSpec {
+        request_id: 0,
+        seed: sampling.seed,
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        top_k: sampling.top_k,
+        min_p: sampling.min_p,
+        repetition_penalty: sampling.repetition_penalty,
+        presence_penalty: sampling.presence_penalty,
+        frequency_penalty: sampling.frequency_penalty,
+        max_tokens,
+        reasoning_effort,
+        thinking_enabled,
+        cache_salt_hash: cache_ctrl.cache_salt_hash,
+        ignore_eos: cache_ctrl.ignore_eos,
+        bypass_cache: cache_ctrl.bypass_cache,
+        cache_breakpoint,
+    };
+
+    let ack = match state.driver.submit(spec, prompt_ids, prepared_images) {
+        Ok(a) => a,
+        Err(rc) => {
+            let (st, msg) = map_openai_submit_error(rc);
+            let _ = write_simple_error(stream, st, &msg).await;
+            return;
+        }
+    };
+
+    let req_id = ack.request_id;
+    let cached_tokens = ack.cached_tokens;
+    let created_at = unix_timestamp_secs();
+    let model = state.openai_model_name();
+    let resp_id = format!("resp_ds41_{req_id}");
+
+    if !want_stream {
+        match collect_generation(
+            state,
+            stream,
+            ack,
+            prompt_len,
+            max_tokens,
+            stops,
+            encoded.output_starts_in_thinking,
+            state.req_timeout,
+        )
+        .await
+        {
+            Ok(gen) => {
+                let parsed = parse_assistant_output(
+                    &gen.raw_text,
+                    encoded.output_starts_in_thinking,
+                    encoded.tools_active,
+                );
+                let status = response_status(
+                    gen.matched_stop.is_some(),
+                    parsed.truncated_tool_call,
+                    parsed.tool_calls.len(),
+                    gen.finish_reason_code,
+                );
+                let mut output: Vec<Value> = Vec::new();
+                if !parsed.reasoning.is_empty() {
+                    output.push(json!({
+                        "id": format!("rs_ds41_{req_id}"),
+                        "type": "reasoning",
+                        "status": "completed",
+                        "summary": [{"type": "summary_text", "text": parsed.reasoning}],
+                    }));
+                }
+                if !parsed.content.is_empty() || parsed.tool_calls.is_empty() {
+                    output.push(json!({
+                        "id": format!("msg_ds41_{req_id}"),
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": parsed.content,
+                            "annotations": [],
+                        }],
+                    }));
+                }
+                for (idx, tc) in parsed.tool_calls.iter().enumerate() {
+                    output.push(json!({
+                        "id": format!("fc_ds41_{req_id}_{idx}"),
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": format!("call_{req_id}_{idx}"),
+                        "name": tc.name,
+                        "arguments": tc.arguments_json,
+                    }));
+                }
+                let reasoning_tokens = if parsed.reasoning.is_empty() {
+                    0
+                } else {
+                    state
+                        .tokenizer
+                        .encode_literal(&parsed.reasoning)
+                        .len()
+                        .min(gen.completion_tokens)
+                };
+                let resp = json!({
+                    "id": resp_id,
+                    "object": "response",
+                    "created_at": created_at,
+                    "status": status,
+                    "model": model,
+                    "output": output,
+                    "usage": {
+                        "input_tokens": prompt_len,
+                        "input_tokens_details": { "cached_tokens": cached_tokens },
+                        "output_tokens": gen.completion_tokens,
+                        "output_tokens_details": { "reasoning_tokens": reasoning_tokens },
+                        "total_tokens": prompt_len + gen.completion_tokens,
+                    }
+                });
+                let _ = write_json_response(stream, 200, &resp.to_string()).await;
+            }
+            Err(GenError::Disconnected) => {}
+            Err(err) => {
+                let status = if matches!(err, GenError::Timeout) { 504 } else { 500 };
+                let _ = write_simple_error(stream, status, &err.message()).await;
+            }
+        }
+        return;
+    }
+
+    // Live Responses SSE streaming
+    if write_sse_headers(stream).await.is_err() {
+        state.driver.cancel(req_id);
+        return;
+    }
+
+    let base_resp = json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+    });
+    for ev_name in ["response.created", "response.in_progress"] {
+        let frame = format!(
+            "event: {ev_name}\ndata: {}\n\n",
+            json!({"type": ev_name, "response": base_resp})
+        );
+        if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+            state.driver.cancel(req_id);
+            return;
+        }
+    }
+
+    let mut ack = ack;
+    let deadline = Instant::now() + state.stream_timeout;
+    let wait_step_cap = compute_wait_step_cap(prompt_len, max_tokens);
+    let eos_id = state.tokenizer.eos_token_id();
+    let has_stops = stops.iter().any(|s| !s.is_empty());
+    let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
+    let mut decoder = StreamingUtf8Decoder::new();
+    let mut parser = StreamingDsmlParser::new(encoded.output_starts_in_thinking, encoded.tools_active);
+
+    let mut next_output_idx: usize = 0;
+    let mut assembled_output: Vec<Value> = Vec::new();
+
+    let mut rs_open: Option<(usize, String)> = None;
+    let mut msg_open: Option<(usize, String)> = None;
+    let mut fc_open: Option<(usize, usize, String, String)> = None; // (out_idx, tool_idx, name, args)
+    let mut full_reasoning = String::new();
+
+    let mut completion_tokens = 0usize;
+    let mut finish_reason_code: u8 = 0;
+    let mut steps_seen = 0usize;
+    let mut finished = false;
+    let mut stream_err: Option<GenError> = None;
+    let mut events_buf: Vec<StreamEvent> = Vec::new();
+    let mut token_delta = String::new();
+
+    macro_rules! send_ev {
+        ($name:expr, $payload:expr) => {{
+            let frame = format!("event: {}\ndata: {}\n\n", $name, $payload);
+            if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+                state.driver.cancel(req_id);
+                return;
+            }
+        }};
+    }
+
+    macro_rules! close_reasoning {
+        () => {{
+            if let Some((out_idx, text)) = rs_open.take() {
+                let rs_id = format!("rs_ds41_{req_id}");
+                send_ev!(
+                    "response.reasoning_summary_text.done",
+                    json!({
+                        "type": "response.reasoning_summary_text.done",
+                        "item_id": rs_id,
+                        "output_index": out_idx,
+                        "summary_index": 0,
+                        "text": text,
+                    })
+                );
+                let item = json!({
+                    "id": rs_id,
+                    "type": "reasoning",
+                    "status": "completed",
+                    "summary": [{"type": "summary_text", "text": text}],
+                });
+                send_ev!(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": out_idx,
+                        "item": item,
+                    })
+                );
+                assembled_output.push(item);
+            }
+        }};
+    }
+
+    macro_rules! close_message {
+        () => {{
+            if let Some((out_idx, text)) = msg_open.take() {
+                let msg_id = format!("msg_ds41_{req_id}");
+                send_ev!(
+                    "response.output_text.done",
+                    json!({
+                        "type": "response.output_text.done",
+                        "item_id": msg_id,
+                        "output_index": out_idx,
+                        "content_index": 0,
+                        "text": text,
+                    })
+                );
+                let part = json!({
+                    "type": "output_text",
+                    "text": text,
+                    "annotations": [],
+                });
+                send_ev!(
+                    "response.content_part.done",
+                    json!({
+                        "type": "response.content_part.done",
+                        "item_id": msg_id,
+                        "output_index": out_idx,
+                        "content_index": 0,
+                        "part": part,
+                    })
+                );
+                let item = json!({
+                    "id": msg_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [part],
+                });
+                send_ev!(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": out_idx,
+                        "item": item,
+                    })
+                );
+                assembled_output.push(item);
+            }
+        }};
+    }
+
+    macro_rules! close_fc {
+        () => {{
+            if let Some((out_idx, tidx, name, args)) = fc_open.take() {
+                let fc_id = format!("fc_ds41_{req_id}_{tidx}");
+                let call_id = format!("call_{req_id}_{tidx}");
+                send_ev!(
+                    "response.function_call_arguments.done",
+                    json!({
+                        "type": "response.function_call_arguments.done",
+                        "item_id": fc_id,
+                        "output_index": out_idx,
+                        "arguments": args,
+                    })
+                );
+                let item = json!({
+                    "id": fc_id,
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": args,
+                });
+                send_ev!(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": out_idx,
+                        "item": item,
+                    })
+                );
+                assembled_output.push(item);
+            }
+        }};
+    }
+
+    macro_rules! flush_events {
+        () => {{
+            for ev in events_buf.drain(..) {
+                match ev {
+                    StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
+                        full_reasoning.push_str(&d);
+                        if rs_open.is_none() {
+                            let out_idx = next_output_idx;
+                            next_output_idx += 1;
+                            let rs_id = format!("rs_ds41_{req_id}");
+                            send_ev!(
+                                "response.output_item.added",
+                                json!({
+                                    "type": "response.output_item.added",
+                                    "output_index": out_idx,
+                                    "item": {
+                                        "id": rs_id,
+                                        "type": "reasoning",
+                                        "status": "in_progress",
+                                        "summary": [],
+                                    }
+                                })
+                            );
+                            rs_open = Some((out_idx, String::new()));
+                        }
+                        if let Some((out_idx, ref mut acc)) = rs_open {
+                            acc.push_str(&d);
+                            send_ev!(
+                                "response.reasoning_summary_text.delta",
+                                json!({
+                                    "type": "response.reasoning_summary_text.delta",
+                                    "item_id": format!("rs_ds41_{req_id}"),
+                                    "output_index": out_idx,
+                                    "summary_index": 0,
+                                    "delta": d,
+                                })
+                            );
+                        }
+                    }
+                    StreamEvent::TextDelta(d) if !d.is_empty() => {
+                        close_reasoning!();
+                        close_fc!();
+                        if msg_open.is_none() {
+                            let out_idx = next_output_idx;
+                            next_output_idx += 1;
+                            let msg_id = format!("msg_ds41_{req_id}");
+                            send_ev!(
+                                "response.output_item.added",
+                                json!({
+                                    "type": "response.output_item.added",
+                                    "output_index": out_idx,
+                                    "item": {
+                                        "id": msg_id,
+                                        "type": "message",
+                                        "status": "in_progress",
+                                        "role": "assistant",
+                                        "content": [],
+                                    }
+                                })
+                            );
+                            send_ev!(
+                                "response.content_part.added",
+                                json!({
+                                    "type": "response.content_part.added",
+                                    "item_id": msg_id,
+                                    "output_index": out_idx,
+                                    "content_index": 0,
+                                    "part": {"type": "output_text", "text": "", "annotations": []},
+                                })
+                            );
+                            msg_open = Some((out_idx, String::new()));
+                        }
+                        if let Some((out_idx, ref mut acc)) = msg_open {
+                            acc.push_str(&d);
+                            send_ev!(
+                                "response.output_text.delta",
+                                json!({
+                                    "type": "response.output_text.delta",
+                                    "item_id": format!("msg_ds41_{req_id}"),
+                                    "output_index": out_idx,
+                                    "content_index": 0,
+                                    "delta": d,
+                                })
+                            );
+                        }
+                    }
+                    StreamEvent::ToolStart { index, name } => {
+                        close_reasoning!();
+                        close_message!();
+                        close_fc!();
+                        let out_idx = next_output_idx;
+                        next_output_idx += 1;
+                        let fc_id = format!("fc_ds41_{req_id}_{index}");
+                        let call_id = format!("call_{req_id}_{index}");
+                        send_ev!(
+                            "response.output_item.added",
+                            json!({
+                                "type": "response.output_item.added",
+                                "output_index": out_idx,
+                                "item": {
+                                    "id": fc_id,
+                                    "type": "function_call",
+                                    "status": "in_progress",
+                                    "call_id": call_id,
+                                    "name": name,
+                                    "arguments": "",
+                                }
+                            })
+                        );
+                        fc_open = Some((out_idx, index, name, String::new()));
+                    }
+                    StreamEvent::ToolArgsDelta { json_delta, .. } if !json_delta.is_empty() => {
+                        if let Some((out_idx, tidx, _, ref mut acc)) = fc_open {
+                            acc.push_str(&json_delta);
+                            send_ev!(
+                                "response.function_call_arguments.delta",
+                                json!({
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": format!("fc_ds41_{req_id}_{tidx}"),
+                                    "output_index": out_idx,
+                                    "delta": json_delta,
+                                })
+                            );
+                        }
+                    }
+                    StreamEvent::ToolEnd { .. } => {
+                        close_fc!();
+                    }
+                    _ => {}
+                }
+            }
+        }};
+    }
+
+    while !finished {
+        let now = Instant::now();
+        if now >= deadline {
+            state.driver.cancel(req_id);
+            stream_err = Some(GenError::Timeout);
+            break;
+        }
+        let wait_for = (deadline - now).min(PEER_CHECK_INTERVAL);
+        match tokio::time::timeout(wait_for, ack.rx.recv()).await {
+            Err(_) => {
+                if stream.is_peer_closed() {
+                    state.driver.cancel(req_id);
+                    return;
+                }
+                continue;
+            }
+            Ok(None) => {
+                state.driver.cancel(req_id);
+                stream_err = Some(GenError::Engine(-6));
+                break;
+            }
+            Ok(Some(Err(rc))) => {
+                stream_err = Some(GenError::Engine(rc));
+                break;
+            }
+            Ok(Some(Ok(batch))) => {
+                steps_seen += 1;
+                if steps_seen > wait_step_cap {
+                    state.driver.cancel(req_id);
+                    stream_err = Some(GenError::Timeout);
+                    break;
+                }
+                for ev in batch.as_slice() {
+                    if ev.stop_reason == JANGHT_STOP_CANCELLED {
+                        finish_reason_code = JANGHT_STOP_CANCELLED;
+                        finished = true;
+                        break;
+                    }
+                    let is_eos = ev.stop_reason == JANGHT_STOP_EOS || ev.token_id == eos_id;
+                    completion_tokens += 1;
+                    if !is_eos {
+                        token_delta.clear();
+                        decoder.push_token(
+                            &state.tokenizer,
+                            ev.token_id,
+                            ev.finished != 0,
+                            &mut token_delta,
+                        );
+                        if !token_delta.is_empty() {
+                            if has_stops {
+                                let piece = stop_filter.push(&token_delta);
+                                if !piece.is_empty() {
+                                    parser.push(&piece, &mut events_buf);
+                                }
+                                if stop_filter.matched_stop().is_some() {
+                                    state.driver.cancel(req_id);
+                                    finish_reason_code = JANGHT_STOP_EOS;
+                                    finished = true;
+                                    break;
+                                }
+                            } else {
+                                parser.push(&token_delta, &mut events_buf);
+                            }
+                        }
+                    }
+                    if ev.finished != 0 {
+                        finish_reason_code = ev.stop_reason;
+                        finished = true;
+                        break;
+                    }
+                }
+                flush_events!();
+            }
+        }
+    }
+
+    if let Some(err) = stream_err {
+        let payload = json!({
+            "error": { "type": "server_error", "code": err.sse_code(), "message": err.message() }
+        });
+        let _ = write_sse_frame(stream, format!("event: error\ndata: {payload}\n\n").as_bytes())
+            .await;
+        return;
+    }
+
+    token_delta.clear();
+    decoder.finish(&mut token_delta);
+    if has_stops {
+        if stop_filter.matched_stop().is_none() {
+            if !token_delta.is_empty() {
+                let p = stop_filter.push(&token_delta);
+                if !p.is_empty() {
+                    parser.push(&p, &mut events_buf);
+                }
+            }
+            let tail = stop_filter.finish();
+            if !tail.is_empty() {
+                parser.push(&tail, &mut events_buf);
+            }
+        }
+    } else if !token_delta.is_empty() {
+        parser.push(&token_delta, &mut events_buf);
+    }
+    parser.finish(&mut events_buf);
+    flush_events!();
+    close_reasoning!();
+    close_message!();
+    close_fc!();
+
+    let status = response_status(
+        stop_filter.matched_stop().is_some(),
+        parser.truncated_tool_call(),
+        parser.completed_tool_calls(),
+        finish_reason_code,
+    );
+    let reasoning_tokens = if full_reasoning.is_empty() {
+        0
+    } else {
+        state
+            .tokenizer
+            .encode_literal(&full_reasoning)
+            .len()
+            .min(completion_tokens)
+    };
+    let final_ev_name = if status == "completed" {
+        "response.completed"
+    } else {
+        "response.incomplete"
+    };
+    let final_resp = json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "model": model,
+        "output": assembled_output,
+        "usage": {
+            "input_tokens": prompt_len,
+            "input_tokens_details": { "cached_tokens": cached_tokens },
+            "output_tokens": completion_tokens,
+            "output_tokens_details": { "reasoning_tokens": reasoning_tokens },
+            "total_tokens": prompt_len + completion_tokens,
+        }
+    });
+    let frame = format!(
+        "event: {final_ev_name}\ndata: {}\n\n",
+        json!({"type": final_ev_name, "response": final_resp})
+    );
+    let _ = write_sse_frame(stream, frame.as_bytes()).await;
+}

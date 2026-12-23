@@ -2,7 +2,7 @@
 // ds41j_bench.cpp — Comprehensive Fail-Closed E2E Parity & Frontier Perf Suite
 //                   for 1x / 2x / 4x RTX PRO 6000 Blackwell & DGX Spark
 //
-// Tests & Benchmarks (all using the real `ds41_fast.h` ABI v2):
+// Tests & Benchmarks (all using the real `janght_capi.h` C ABI):
 //   1. Cold load + VRAM + Zero-Duplication DCP=TP 1M KV Pool verification
 //   2. 0-ULP Parity: Pure AR (SPEC=OFF) vs Adaptive DSpark+SAM (SPEC=ON)
 //                    at Greedy (T=0) and Stochastic (T=0.7, Philox4x32)
@@ -17,7 +17,7 @@
 //   7. Native 1214 Vision (VL) + DSpark non-interference & hash isolation
 // ============================================================================
 
-#include "ds41_fast.h"
+#include "janght_capi.h"
 #include "ds41j_config.h"
 
 #include <cuda_runtime.h>
@@ -139,8 +139,15 @@ struct GenResult {
     uint64_t sam_toks = 0;
 };
 
+struct BenchSamplingExt {
+    float min_p = 0.0f;
+    float repetition_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+};
+
 static bool run_single_request(
-    ds41_engine_t* eng,
+    janght_engine_t* eng,
     uint64_t req_id,
     const std::vector<int32_t>& prompt,
     int max_tokens,
@@ -149,50 +156,49 @@ static bool run_single_request(
     uint64_t cache_salt,
     bool ignore_eos,
     GenResult& res,
-    const ds41_image_input_t* images = nullptr,
+    const janght_image_t* images = nullptr,
     size_t num_images = 0,
     float top_p_ovr = -1.0f,
     int32_t top_k_ovr = 0,
-    const ds41_sampling_ext_t* samp_ext = nullptr
+    const BenchSamplingExt* samp_ext = nullptr
 ) {
     res = GenResult{};
-    ds41_req_params_t p{};
-    p.request_id = req_id;
-    p.max_tokens = max_tokens;
-    p.temperature = temp;
-    p.top_p = (top_p_ovr > 0.0f) ? top_p_ovr : ((temp > 0.0f) ? 0.95f : 1.0f);
-    p.top_k = top_k_ovr;
-    p.seed = seed;
+    janght_request_t req{};
+    req.request_id = req_id;
+    req.seed = seed;
+    req.cache_salt_hash = cache_salt;
+    req.prompt_tokens = prompt.data();
+    req.prompt_len = prompt.size();
+    req.images = images;
+    req.num_images = num_images;
+    req.temperature = temp;
+    req.top_p = (top_p_ovr > 0.0f) ? top_p_ovr : ((temp > 0.0f) ? 0.95f : 1.0f);
+    req.top_k = top_k_ovr;
+    req.min_p = samp_ext ? samp_ext->min_p : 0.0f;
+    req.repetition_penalty = samp_ext ? samp_ext->repetition_penalty : 1.0f;
+    req.presence_penalty = samp_ext ? samp_ext->presence_penalty : 0.0f;
+    req.frequency_penalty = samp_ext ? samp_ext->frequency_penalty : 0.0f;
+    req.max_tokens = max_tokens;
+    req.ignore_eos = ignore_eos ? 1u : 0u;
 
-    ds41_submit_opts_t opts{};
-    opts.cache_salt_hash = cache_salt;
-    opts.ignore_eos = ignore_eos ? 1u : 0u;
-
-    ds41_metrics_t m0{}, m1{};
-    ds41_engine_metrics(eng, &m0);
+    janght_telemetry_t m0{}, m1{};
+    janght_engine_read_telemetry(eng, &m0);
 
     auto t_start = Clock::now();
-    ds41_status_t st = DS41_OK;
-    if (samp_ext != nullptr) {
-        st = ds41_engine_submit_ext(eng, &p, prompt.data(), prompt.size(), images, num_images, &opts, samp_ext, &res.cached_tokens);
-    } else if (images && num_images > 0) {
-        st = ds41_engine_submit_vl_ex(eng, &p, prompt.data(), prompt.size(), images, num_images, &opts, &res.cached_tokens);
-    } else {
-        st = ds41_engine_submit_ex(eng, &p, prompt.data(), prompt.size(), &opts, &res.cached_tokens);
-    }
-    if (st != DS41_OK) {
+    janght_rc_t st = janght_engine_submit(eng, &req, &res.cached_tokens);
+    if (st != JANGHT_OK) {
         std::fprintf(stderr, "[bench] submit failed: rc=%d\n", static_cast<int>(st));
         return false;
     }
 
-    std::vector<ds41_step_token_t> buf(256);
+    std::vector<janght_token_event_t> buf(256);
     bool got_first = false;
     Clock::time_point t_first{};
     bool done = false;
     while (!done) {
         size_t cnt = 0;
-        st = ds41_engine_step(eng, buf.data(), buf.size(), &cnt);
-        if (st != DS41_OK) {
+        st = janght_engine_step(eng, buf.data(), buf.size(), &cnt);
+        if (st != JANGHT_OK) {
             std::fprintf(stderr, "[bench] step failed: rc=%d\n", static_cast<int>(st));
             return false;
         }
@@ -205,14 +211,14 @@ static bool run_single_request(
                 res.ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
             }
             res.tokens.push_back(buf[i].token_id);
-            if (buf[i].is_finished) done = true;
+            if (buf[i].finished) done = true;
         }
     }
     auto t_end = Clock::now();
     res.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
     res.decode_ms = got_first ? std::chrono::duration<double, std::milli>(t_end - t_first).count() : 0.0;
 
-    ds41_engine_metrics(eng, &m1);
+    janght_engine_read_telemetry(eng, &m1);
     res.steps      = m1.steps_total - m0.steps_total;
     res.draft_toks = m1.draft_tokens_total - m0.draft_tokens_total;
     res.acc_toks   = m1.accepted_tokens_total - m0.accepted_tokens_total;
@@ -220,31 +226,33 @@ static bool run_single_request(
     return true;
 }
 
-static ds41_engine_t* create_engine(
+static janght_engine_t* create_engine(
     const std::string& pack, int world_size, const std::string& peers,
     uint32_t max_ctx, uint32_t kv_tokens, uint32_t max_slots,
     bool enable_vision, bool enable_sam, bool reuse_exact,
     double* out_load_ms = nullptr
 ) {
-    ds41_init_cfg_t cfg{};
-    cfg.abi_version = DS41_ABI_VERSION;
+    janght_config_t cfg{};
+    cfg.abi_version = JANGHT_CAPI_VERSION;
+    cfg.struct_size = sizeof(janght_config_t);
     cfg.pack_path = pack.c_str();
     cfg.world_size = static_cast<uint32_t>(world_size);
     cfg.rank = 0;
     cfg.peers = peers.empty() ? nullptr : peers.c_str();
-    cfg.max_model_len = max_ctx;
+    cfg.max_ctx_len = max_ctx;
     cfg.kv_pool_tokens = kv_tokens;
     cfg.max_slots = max_slots;
     cfg.enable_vision = enable_vision ? 1u : 0u;
-    cfg.enable_skeleton_sam = enable_sam ? 1u : 0u;
-    cfg.reuse_exact = reuse_exact ? 1u : 0u;
+    cfg.enable_sam_draft = enable_sam ? 1u : 0u;
+    cfg.enable_prefix_reuse = reuse_exact ? 1u : 0u;
+    cfg.enable_adaptive_depth = 1u;
 
     auto t0 = Clock::now();
-    ds41_engine_t* eng = nullptr;
-    ds41_status_t st = ds41_engine_create(&cfg, &eng);
+    janght_engine_t* eng = nullptr;
+    janght_rc_t st = janght_engine_open(&cfg, &eng);
     if (out_load_ms) *out_load_ms = ms_since(t0);
-    if (st != DS41_OK || !eng) {
-        std::fprintf(stderr, "[bench] ds41_engine_create failed: rc=%d\n", static_cast<int>(st));
+    if (st != JANGHT_OK || !eng) {
+        std::fprintf(stderr, "[bench] janght_engine_open failed: rc=%d\n", static_cast<int>(st));
         return nullptr;
     }
     return eng;
@@ -331,7 +339,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     std::vector<int32_t> prompt_64 = make_prompt_tokens(64, 1001, false);
     std::vector<int32_t> ref_greedy_ar, ref_stoch_ar, ref_full_samp_ar;
-    const ds41_sampling_ext_t full_samp_ext{0.05f, 1.15f, 0.20f, 0.10f};
+    const BenchSamplingExt full_samp_ext{0.05f, 1.15f, 0.20f, 0.10f};
 
     if (run_parity || run_perf) {
         std::printf("\n[1/6] Pure AR (DS41J_DISABLE_SPEC=1) + Cold Load + AR Decode Perf...\n");
@@ -339,7 +347,7 @@ int main(int argc, char** argv) {
         setenv("DS41J_DISABLE_GRAPHS", "0", 1);
 
         double load_ms = 0.0;
-        ds41_engine_t* eng_ar = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, enable_vision, true, true, &load_ms);
+        janght_engine_t* eng_ar = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, enable_vision, true, true, &load_ms);
         if (!eng_ar) return 1;
         std::printf("  Cold load time: %.2f s\n", load_ms / 1000.0);
         print_gpu_telemetry(world_size);
@@ -376,12 +384,12 @@ int main(int argc, char** argv) {
                                nullptr, 0, 1.0f, 1, nullptr);
             if (!compare_token_vecs("Distributed GPU top_k=1 (T=0.8) == Greedy (T=0)", ref_greedy_ar, rtopk1.tokens)) ++failures;
         }
-        ds41_engine_destroy(eng_ar);
+        janght_engine_close(eng_ar);
 
         // Compare CUDA Graphs OFF vs ON (0-ULP parity + speedup)
         if (run_parity) {
             setenv("DS41J_DISABLE_GRAPHS", "1", 1);
-            ds41_engine_t* eng_ng = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, false, true, true);
+            janght_engine_t* eng_ng = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, false, true, true);
             if (!eng_ng) return 1;
             GenResult r_ng{};
             run_single_request(eng_ng, next_req_id++, prompt_64, gen_tokens, 0.0f, 4242, 2001, true, r_ng);
@@ -389,7 +397,7 @@ int main(int argc, char** argv) {
             std::printf("  => Pure AR (M=1, Graphs OFF): %.2f tok/s (Graph speedup = %.2fx)\n",
                         ng_tps, (ng_tps > 0) ? (median_of(ar_tps) / ng_tps) : 0.0);
             if (!compare_token_vecs("CUDA Graphs ON vs OFF (AR greedy)", ref_greedy_ar, r_ng.tokens)) ++failures;
-            ds41_engine_destroy(eng_ng);
+            janght_engine_close(eng_ng);
             setenv("DS41J_DISABLE_GRAPHS", "0", 1);
         }
     }
@@ -399,7 +407,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     setenv("DS41J_DISABLE_SPEC", "0", 1);
     setenv("DS41J_DISABLE_GRAPHS", "0", 1);
-    ds41_engine_t* eng = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, enable_vision, true, true);
+    janght_engine_t* eng = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, enable_vision, true, true);
     if (!eng) return 1;
 
     // 2. Adaptive DSpark + SAM 0-ULP Parity & Frontier Decode Speed
@@ -587,35 +595,35 @@ int main(int argc, char** argv) {
 
             // Submit Request A under salt 85003, run prefill + 2 decode steps so A is ACTIVELY in `SlotState::Decode`!
             uint64_t rid_a = next_req_id++, rid_b = next_req_id++;
-            ds41_req_params_t pa{}, pb{};
-            pa.request_id = rid_a; pa.max_tokens = 24; pa.temperature = 0.0f; pa.top_p = 1.0f; pa.seed = 333;
-            pb.request_id = rid_b; pb.max_tokens = 24; pb.temperature = 0.0f; pb.top_p = 1.0f; pb.seed = 444;
-            ds41_submit_opts_t opt_ab{};
-            opt_ab.cache_salt_hash = 85003; opt_ab.ignore_eos = 1u;
+            janght_request_t pa{}, pb{};
+            pa.request_id = rid_a; pa.max_tokens = 24; pa.temperature = 0.0f; pa.top_p = 1.0f; pa.repetition_penalty = 1.0f; pa.seed = 333;
+            pa.cache_salt_hash = 85003; pa.ignore_eos = 1u; pa.prompt_tokens = req_a_p.data(); pa.prompt_len = req_a_p.size();
+            pb.request_id = rid_b; pb.max_tokens = 24; pb.temperature = 0.0f; pb.top_p = 1.0f; pb.repetition_penalty = 1.0f; pb.seed = 444;
+            pb.cache_salt_hash = 85003; pb.ignore_eos = 1u; pb.prompt_tokens = req_b_p.data(); pb.prompt_len = req_b_p.size();
             uint32_t cached_a = 0, cached_b = 0;
-            if (ds41_engine_submit_ex(eng, &pa, req_a_p.data(), req_a_p.size(), &opt_ab, &cached_a) != DS41_OK) ++failures;
+            if (janght_engine_submit(eng, &pa, &cached_a) != JANGHT_OK) ++failures;
 
             std::vector<int32_t> got_a, got_b;
             bool fin_a = false, fin_b = false;
-            std::vector<ds41_step_token_t> buf(256);
+            std::vector<janght_token_event_t> buf(256);
             while (got_a.size() < 4 && !fin_a) {
                 size_t cnt = 0;
-                if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
+                if (janght_engine_step(eng, buf.data(), buf.size(), &cnt) != JANGHT_OK) { ++failures; break; }
                 for (size_t i = 0; i < cnt; ++i) {
                     if (buf[i].request_id == rid_a) {
                         got_a.push_back(buf[i].token_id);
-                        if (buf[i].is_finished) fin_a = true;
+                        if (buf[i].finished) fin_a = true;
                     }
                 }
             }
             // Now while A is STILL in `SlotState::Decode`, submit B with same shared prefix!
-            if (ds41_engine_submit_ex(eng, &pb, req_b_p.data(), req_b_p.size(), &opt_ab, &cached_b) != DS41_OK) ++failures;
+            if (janght_engine_submit(eng, &pb, &cached_b) != JANGHT_OK) ++failures;
             while (!fin_a || !fin_b) {
                 size_t cnt = 0;
-                if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
+                if (janght_engine_step(eng, buf.data(), buf.size(), &cnt) != JANGHT_OK) { ++failures; break; }
                 for (size_t i = 0; i < cnt; ++i) {
-                    if (buf[i].request_id == rid_a) { got_a.push_back(buf[i].token_id); if (buf[i].is_finished) fin_a = true; }
-                    if (buf[i].request_id == rid_b) { got_b.push_back(buf[i].token_id); if (buf[i].is_finished) fin_b = true; }
+                    if (buf[i].request_id == rid_a) { got_a.push_back(buf[i].token_id); if (buf[i].finished) fin_a = true; }
+                    if (buf[i].request_id == rid_b) { got_b.push_back(buf[i].token_id); if (buf[i].finished) fin_b = true; }
                 }
             }
             std::printf("  Wave 5D In-Flight Decode COW Sharing: cached_b=%u / %zu (A still decoding!)\n",
@@ -640,17 +648,17 @@ int main(int argc, char** argv) {
             run_single_request(eng, next_req_id++, pb_tok, 24, 0.0f, 555, 86001, true, cold_b);
 
             // Submit A with explicit `cache_breakpoint = 1501` under salt 86002
-            ds41_req_params_t pa{};
-            pa.request_id = next_req_id++; pa.max_tokens = 8; pa.temperature = 0.0f; pa.top_p = 1.0f; pa.seed = 555;
-            ds41_submit_opts_t opt_a{};
-            opt_a.cache_salt_hash = 86002; opt_a.ignore_eos = 1u; opt_a.cache_breakpoint = static_cast<uint32_t>(sys_p.size());
-            if (ds41_engine_submit_ex(eng, &pa, pa_tok.data(), pa_tok.size(), &opt_a, nullptr) != DS41_OK) ++failures;
-            std::vector<ds41_step_token_t> buf(256);
+            janght_request_t pa{};
+            pa.request_id = next_req_id++; pa.max_tokens = 8; pa.temperature = 0.0f; pa.top_p = 1.0f; pa.repetition_penalty = 1.0f; pa.seed = 555;
+            pa.cache_salt_hash = 86002; pa.ignore_eos = 1u; pa.cache_breakpoint = static_cast<uint32_t>(sys_p.size());
+            pa.prompt_tokens = pa_tok.data(); pa.prompt_len = pa_tok.size();
+            if (janght_engine_submit(eng, &pa, nullptr) != JANGHT_OK) ++failures;
+            std::vector<janght_token_event_t> buf(256);
             bool fin_a = false;
             while (!fin_a) {
                 size_t cnt = 0;
-                if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
-                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == pa.request_id && buf[i].is_finished) fin_a = true;
+                if (janght_engine_step(eng, buf.data(), buf.size(), &cnt) != JANGHT_OK) { ++failures; break; }
+                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == pa.request_id && buf[i].finished) fin_a = true;
             }
             // Submit B (same 1501-tok system prompt, DIFFERENT user turn!) under salt 86002 -> MUST hit 1501!
             GenResult warm_b{};
@@ -699,31 +707,32 @@ int main(int argc, char** argv) {
             std::vector<int32_t> bp_ext = bp_p;
             bp_ext.push_back(999);
             // First submit `bp_p` with bypass_cache = 1 -> must NOT park!
-            ds41_req_params_t p1{};
-            p1.request_id = next_req_id++; p1.max_tokens = 4; p1.temperature = 0.0f; p1.top_p = 1.0f; p1.seed = 777;
-            ds41_submit_opts_t opt_bp{};
-            opt_bp.cache_salt_hash = 88001; opt_bp.ignore_eos = 1u; opt_bp.bypass_cache = 1u;
+            janght_request_t p1{};
+            p1.request_id = next_req_id++; p1.max_tokens = 4; p1.temperature = 0.0f; p1.top_p = 1.0f; p1.repetition_penalty = 1.0f; p1.seed = 777;
+            p1.cache_salt_hash = 88001; p1.ignore_eos = 1u; p1.bypass_cache = 1u;
+            p1.prompt_tokens = bp_p.data(); p1.prompt_len = bp_p.size();
             uint32_t c1 = 999, c2 = 999;
-            ds41_engine_submit_ex(eng, &p1, bp_p.data(), bp_p.size(), &opt_bp, &c1);
-            std::vector<ds41_step_token_t> buf(64);
+            janght_engine_submit(eng, &p1, &c1);
+            std::vector<janght_token_event_t> buf(64);
             bool fin = false;
             while (!fin) {
                 size_t cnt = 0;
-                ds41_engine_step(eng, buf.data(), buf.size(), &cnt);
-                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == p1.request_id && buf[i].is_finished) fin = true;
+                janght_engine_step(eng, buf.data(), buf.size(), &cnt);
+                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == p1.request_id && buf[i].finished) fin = true;
             }
             // Normal request on `bp_ext` under same salt -> MUST miss (`cached == 0`) because `bp_p` bypassed cache!
             GenResult r_after{};
             run_single_request(eng, next_req_id++, bp_ext, 4, 0.0f, 777, 88001, true, r_after);
             // Now `bp_ext` IS parked; another request with `bypass_cache = 1` on `bp_ext + [1000]` MUST still see `c2 == 0`!
             std::vector<int32_t> bp_ext2 = bp_ext; bp_ext2.push_back(1000);
-            ds41_req_params_t p2 = p1; p2.request_id = next_req_id++;
-            ds41_engine_submit_ex(eng, &p2, bp_ext2.data(), bp_ext2.size(), &opt_bp, &c2);
+            janght_request_t p2 = p1; p2.request_id = next_req_id++;
+            p2.prompt_tokens = bp_ext2.data(); p2.prompt_len = bp_ext2.size();
+            janght_engine_submit(eng, &p2, &c2);
             fin = false;
             while (!fin) {
                 size_t cnt = 0;
-                ds41_engine_step(eng, buf.data(), buf.size(), &cnt);
-                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == p2.request_id && buf[i].is_finished) fin = true;
+                janght_engine_step(eng, buf.data(), buf.size(), &cnt);
+                for (size_t i = 0; i < cnt; ++i) if (buf[i].request_id == p2.request_id && buf[i].finished) fin = true;
             }
             std::printf("  Wave 5D bypass_cache (cache_prompt:false): c1=%u, after_bypass=%u, c2_bypass=%u\n",
                         c1, r_after.cached_tokens, c2);
@@ -826,16 +835,18 @@ int main(int argc, char** argv) {
                 // Submit all B requests simultaneously
                 auto t0 = Clock::now();
                 for (int b = 0; b < B; ++b) {
-                    ds41_req_params_t p{};
+                    janght_request_t p{};
                     p.request_id = rids[b];
                     p.max_tokens = 64;
                     p.temperature = 0.0f;
                     p.top_p = 1.0f;
+                    p.repetition_penalty = 1.0f;
                     p.seed = 42 + b;
-                    ds41_submit_opts_t opts{};
-                    opts.cache_salt_hash = salt_tag + B * 100 + b;
-                    opts.ignore_eos = 1u;
-                    if (ds41_engine_submit_ex(eng, &p, prompts[b].data(), prompts[b].size(), &opts, nullptr) != DS41_OK) {
+                    p.cache_salt_hash = salt_tag + B * 100 + b;
+                    p.ignore_eos = 1u;
+                    p.prompt_tokens = prompts[b].data();
+                    p.prompt_len = prompts[b].size();
+                    if (janght_engine_submit(eng, &p, nullptr) != JANGHT_OK) {
                         std::printf("  [FAIL] B=%d submit %d failed\n", B, b);
                         ++failures;
                     }
@@ -846,16 +857,16 @@ int main(int argc, char** argv) {
                 bool all_prefilled = false;
                 Clock::time_point t_dec0{};
                 int dec_toks = 0;
-                std::vector<ds41_step_token_t> buf(512);
+                std::vector<janght_token_event_t> buf(512);
                 while (finished_cnt < B) {
                     size_t cnt = 0;
-                    if (ds41_engine_step(eng, buf.data(), buf.size(), &cnt) != DS41_OK) { ++failures; break; }
+                    if (janght_engine_step(eng, buf.data(), buf.size(), &cnt) != JANGHT_OK) { ++failures; break; }
                     for (size_t i = 0; i < cnt; ++i) {
                         for (int b = 0; b < B; ++b) {
                             if (buf[i].request_id == rids[b]) {
                                 got_toks[b].push_back(buf[i].token_id);
                                 if (all_prefilled) dec_toks++;
-                                if (buf[i].is_finished && !fin[b]) { fin[b] = true; finished_cnt++; }
+                                if (buf[i].finished && !fin[b]) { fin[b] = true; finished_cnt++; }
                                 break;
                             }
                         }
@@ -889,8 +900,8 @@ int main(int argc, char** argv) {
     // 6. Native 1214 Vision (VL) + DSpark Non-Interference & Hash Isolation
     if (run_vision) {
         std::printf("\n[6/6] Native 1214 Vision (VL) + DSpark Non-Interference & Hash Isolation...\n");
-        ds41_engine_info_t info{};
-        ds41_engine_info(eng, &info);
+        janght_engine_caps_t info{};
+        janght_engine_query_caps(eng, &info);
         if (!info.vision_active) {
             std::printf("  [SKIP] Vision weights not active in this pack.\n");
         } else {
@@ -909,8 +920,8 @@ int main(int argc, char** argv) {
             std::vector<int32_t> vprompt_ext = vprompt;
             vprompt_ext.push_back(2025);
 
-            ds41_image_input_t im_a{img_a.data(), vh, vw, lh, lw, 8, span_len};
-            ds41_image_input_t im_b{img_b.data(), vh, vw, lh, lw, 8, span_len};
+            janght_image_t im_a{img_a.data(), vh, vw, lh, lw, 8, span_len};
+            janght_image_t im_b{img_b.data(), vh, vw, lh, lw, 8, span_len};
             GenResult ra{}, rb{}, ra_hit{};
             if (!run_single_request(eng, next_req_id++, vprompt,     32, 0.0f, 42, 99901, true, ra,     &im_a, 1)) ++failures;
             if (!run_single_request(eng, next_req_id++, vprompt,     32, 0.0f, 42, 99901, true, rb,     &im_b, 1)) ++failures;
@@ -938,7 +949,7 @@ int main(int argc, char** argv) {
     }
 
     print_gpu_telemetry(world_size);
-    ds41_engine_destroy(eng);
+    janght_engine_close(eng);
 
     std::printf("\n================================================================\n");
     std::printf("  ds41j_bench RESULT: %s (failures=%d)\n", failures == 0 ? "ALL PASS" : "FAILED", failures);

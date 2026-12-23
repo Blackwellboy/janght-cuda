@@ -1,0 +1,358 @@
+// ============================================================================
+// muse_server.cpp — Lightweight Zero-Dependency Token & SSE HTTP Backend
+//                   for Muse-Glimmer-1.5-30B (1x & 2x DGX Spark)
+//
+// Exposes:
+//   GET  /health                (engine status, quant profile, TP world_size, dflash2, max_ctx)
+//   GET  /v1/models             (loaded model metadata)
+//   POST /v1/token_completions  (JSON or real-time SSE token-ID streaming via `"stream": true`)
+//
+// Frontend `scripts/muse_http_server.py` sits in front of `muse_server` to serve
+// full OpenAI (`/v1/chat/completions`, `/v1/completions`) and Anthropic
+// (`/v1/messages`) streaming SSE APIs with Muse-Glimmer `chat_template.jinja`,
+// `to=self` reasoning channel, and `<atem:function_calls>` ATEM tool parsing.
+// ============================================================================
+
+#include "muse_engine.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static std::atomic<bool> g_stop{false};
+static void on_sig(int) { g_stop.store(true); }
+
+static std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) if (!item.empty()) out.push_back(item);
+    return out;
+}
+
+static bool send_str(int fd, const std::string& s) {
+    const char* p = s.data();
+    size_t n = s.size();
+    while (n > 0) {
+        ssize_t r = ::send(fd, p, n, MSG_NOSIGNAL);
+        if (r <= 0) return false;
+        p += r; n -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+static std::string http_json(int code, const char* msg, const std::string& body) {
+    std::ostringstream os;
+    os << "HTTP/1.1 " << code << " " << msg << "\r\n"
+       << "Content-Type: application/json\r\n"
+       << "Content-Length: " << body.size() << "\r\n"
+       << "Connection: close\r\n\r\n" << body;
+    return os.str();
+}
+
+static double extract_num(const std::string& body, const std::string& key, double def) {
+    size_t k = body.find("\"" + key + "\"");
+    if (k == std::string::npos) return def;
+    size_t c = body.find(':', k + key.size() + 2);
+    if (c == std::string::npos) return def;
+    const char* p = body.c_str() + c + 1;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    char* ep = nullptr;
+    double v = std::strtod(p, &ep);
+    return (ep == p) ? def : v;
+}
+
+static bool extract_bool(const std::string& body, const std::string& key, bool def) {
+    size_t k = body.find("\"" + key + "\"");
+    if (k == std::string::npos) return def;
+    size_t c = body.find(':', k + key.size() + 2);
+    if (c == std::string::npos) return def;
+    const char* p = body.c_str() + c + 1;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (std::strncmp(p, "true", 4) == 0) return true;
+    if (std::strncmp(p, "false", 5) == 0) return false;
+    return def;
+}
+
+static std::vector<int32_t> extract_int_array(const std::string& body, const std::string& key) {
+    std::vector<int32_t> out;
+    size_t k = body.find("\"" + key + "\"");
+    if (k == std::string::npos) return out;
+    size_t lb = body.find('[', k + key.size() + 2);
+    size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
+    if (lb == std::string::npos || rb == std::string::npos) return out;
+    const char* p = body.c_str() + lb + 1;
+    const char* end = body.c_str() + rb;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
+        if (p >= end) break;
+        char* ep = nullptr;
+        long v = std::strtol(p, &ep, 10);
+        if (ep == p) break;
+        out.push_back(static_cast<int32_t>(v));
+        p = ep;
+    }
+    return out;
+}
+
+int main(int argc, char** argv) {
+    muse::EngineOptions opts;
+    std::string host = "127.0.0.1";
+    int port = 8090;
+    std::string model_name = "muse-glimmer-1.5-30b";
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
+        if (a == "--model")           opts.model_dir = next();
+        else if (a == "--drafter")    opts.drafter_dir = next();
+        else if (a == "--world-size") opts.world_size = std::atoi(next().c_str());
+        else if (a == "--peer-ip")    opts.peer_ip = next();
+        else if (a == "--tcp-port")   opts.tcp_port = std::atoi(next().c_str());
+        else if (a == "--verbs")      opts.ib_devs = split_csv(next());
+        else if (a == "--max-ctx")    opts.max_ctx = std::atoi(next().c_str());
+        else if (a == "--chunk")      opts.prefill_chunk = std::atoi(next().c_str());
+        else if (a == "--host")       host = next();
+        else if (a == "--port")       port = std::atoi(next().c_str());
+        else if (a == "--model-name") model_name = next();
+        else if (a == "--no-dflash2") opts.enable_dflash2 = false;
+        else if (a == "--no-tree")    opts.enable_tree = false;
+        else if (a == "--no-lookup")  opts.enable_lookup = false;
+        else if (a == "--no-graphs")  opts.enable_graphs = false;
+        else if (a == "--no-prefix")  opts.enable_prefix = false;
+    }
+    if (opts.model_dir.empty()) {
+        std::fprintf(stderr, "Usage: muse_server --model <dir> [--host 127.0.0.1] [--port 8090] [--max-ctx 65536] [--world-size 1|2] [--peer-ip IP] [--verbs d0,d1]\n");
+        return 2;
+    }
+
+    ::signal(SIGINT, on_sig);
+    ::signal(SIGTERM, on_sig);
+    ::signal(SIGPIPE, SIG_IGN);
+
+    const bool default_dflash2 = opts.enable_dflash2;
+
+    muse::MuseEngine eng;
+    std::string err;
+    if (!eng.init(opts, &err)) {
+        std::fprintf(stderr, "[muse_server] init failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 32) != 0) {
+        std::fprintf(stderr, "[muse_server] bind/listen failed on %s:%d\n", host.c_str(), port);
+        return 1;
+    }
+    std::printf("[muse_server] Listening on http://%s:%d (model=%s, profile=%s, tp=%d, dflash2=%d, max_ctx=%d)\n",
+                host.c_str(), port, model_name.c_str(), eng.config().quant_profile.c_str(),
+                eng.world_size(), (int)(eng.has_dflash2() && default_dflash2), opts.max_ctx);
+    std::fflush(stdout);
+
+    std::mutex eng_mu;
+    while (!g_stop.load()) {
+        struct timeval tv{0, 250000};
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(lfd, &rfds);
+        if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+        int cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd < 0) continue;
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        std::string req;
+        char buf[65536];
+        size_t hdr_end = std::string::npos;
+        size_t content_len = 0;
+        while (true) {
+            ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+            if (r <= 0) break;
+            req.append(buf, static_cast<size_t>(r));
+            if (hdr_end == std::string::npos) {
+                hdr_end = req.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                    size_t cl = req.find("Content-Length:");
+                    if (cl == std::string::npos) cl = req.find("content-length:");
+                    if (cl != std::string::npos && cl < hdr_end) {
+                        content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl + 15, nullptr, 10));
+                    }
+                }
+            }
+            if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+        }
+        std::string body = (hdr_end != std::string::npos) ? req.substr(hdr_end + 4, content_len) : "";
+
+        if (req.rfind("GET /health", 0) == 0) {
+            std::ostringstream os;
+            os << "{\"status\":\"ok\",\"engine\":\"musej\""
+               << ",\"model\":\"" << json_escape(model_name) << "\""
+               << ",\"quant_profile\":\"" << json_escape(eng.config().quant_profile) << "\""
+               << ",\"world_size\":" << eng.world_size()
+               << ",\"dflash2\":" << ((eng.has_dflash2() && default_dflash2) ? "true" : "false")
+               << ",\"max_ctx\":" << opts.max_ctx
+               << "}";
+            send_str(cfd, http_json(200, "OK", os.str()));
+        } else if (req.rfind("GET /v1/models", 0) == 0) {
+            send_str(cfd, http_json(200, "OK",
+                "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_name) + "\",\"object\":\"model\",\"owned_by\":\"musej\"}]}"));
+        } else if (req.rfind("POST /v1/token_completions", 0) == 0) {
+            auto ptoks = extract_int_array(body, "prompt_tokens");
+            if (ptoks.empty()) {
+                send_str(cfd, http_json(400, "Bad Request", "{\"error\":\"prompt_tokens must be a non-empty int array\"}"));
+                ::close(cfd);
+                continue;
+            }
+            auto stop_ids = extract_int_array(body, "stop_token_ids");
+            muse::SamplingParams sp;
+            sp.max_tokens  = std::max(1, static_cast<int>(extract_num(body, "max_tokens", 1024)));
+            sp.temperature = static_cast<float>(extract_num(body, "temperature", 0.0));
+            sp.top_k       = static_cast<int>(extract_num(body, "top_k", 64));
+            sp.top_p       = static_cast<float>(extract_num(body, "top_p", 0.95));
+            sp.min_p       = static_cast<float>(extract_num(body, "min_p", 0.0));
+            sp.seed        = static_cast<uint64_t>(extract_num(body, "seed", 42));
+            sp.draw_scale  = static_cast<float>(extract_num(body, "draw_scale", 0.7));
+            sp.ignore_eos  = extract_bool(body, "ignore_eos", false);
+
+            const bool stream_sse   = extract_bool(body, "stream", false);
+            const bool clear_cache  = extract_bool(body, "clear_cache", false);
+            const bool req_dflash2  = extract_bool(body, "enable_dflash2", default_dflash2);
+
+            auto is_custom_stop = [&](int32_t t) -> bool {
+                return !stop_ids.empty() && std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+            };
+
+            muse::GenerateResult res;
+            std::string gerr;
+            bool ok = false;
+
+            if (stream_sse) {
+                const std::string sse_hdr =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "X-Accel-Buffering: no\r\n"
+                    "Connection: close\r\n\r\n";
+                bool client_alive = send_str(cfd, sse_hdr);
+                {
+                    std::lock_guard<std::mutex> lk(eng_mu);
+                    eng.set_dflash2_enabled(req_dflash2);
+                    if (clear_cache) eng.clear_kv_cache();
+                    ok = eng.generate(ptoks, sp, res, [&](int32_t tok, bool /*fin*/) -> bool {
+                        if (!client_alive) return false;
+                        char line[96];
+                        std::snprintf(line, sizeof(line), "data: {\"t\":%d}\n\n", tok);
+                        if (!send_str(cfd, line)) {
+                            client_alive = false;
+                            return false;
+                        }
+                        if (is_custom_stop(tok)) return false;
+                        return true;
+                    }, &gerr);
+                    eng.set_dflash2_enabled(default_dflash2);
+                }
+                if (client_alive) {
+                    std::ostringstream os;
+                    if (!ok) {
+                        os << "data: {\"error\":\"" << json_escape(gerr) << "\"}\n\ndata: [DONE]\n\n";
+                    } else {
+                        os << "data: {\"done\":true"
+                           << ",\"prompt_tokens\":" << res.prompt_tokens
+                           << ",\"cached_tokens\":" << res.cached_tokens
+                           << ",\"completion_tokens\":" << res.tokens.size()
+                           << ",\"ttft_ms\":" << res.ttft_ms
+                           << ",\"decode_ms\":" << res.decode_ms
+                           << ",\"prefill_tps\":" << res.prefill_tps
+                           << ",\"decode_tps\":" << res.decode_tps
+                           << ",\"avg_accept_len\":" << res.spec.avg_accept_len
+                           << ",\"avg_draft_ms\":" << res.spec.avg_draft_ms
+                           << ",\"avg_verify_ms\":" << res.spec.avg_verify_ms
+                           << ",\"tree_hits\":" << res.spec.tree_hits
+                           << ",\"lookup_accepted\":" << res.spec.lookup_accepted
+                           << "}\n\ndata: [DONE]\n\n";
+                    }
+                    send_str(cfd, os.str());
+                }
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(eng_mu);
+                    eng.set_dflash2_enabled(req_dflash2);
+                    if (clear_cache) eng.clear_kv_cache();
+                    muse::TokenCallback cb = nullptr;
+                    if (!stop_ids.empty()) {
+                        cb = [&](int32_t tok, bool /*fin*/) -> bool {
+                            return !is_custom_stop(tok);
+                        };
+                    }
+                    ok = eng.generate(ptoks, sp, res, cb, &gerr);
+                    eng.set_dflash2_enabled(default_dflash2);
+                }
+                if (!ok) {
+                    send_str(cfd, http_json(500, "Error", "{\"error\":\"" + json_escape(gerr) + "\"}"));
+                } else {
+                    std::ostringstream os;
+                    os << "{\"tokens\":[";
+                    for (size_t i = 0; i < res.tokens.size(); ++i) os << (i ? "," : "") << res.tokens[i];
+                    os << "],\"prompt_tokens\":" << res.prompt_tokens
+                       << ",\"cached_tokens\":" << res.cached_tokens
+                       << ",\"completion_tokens\":" << res.tokens.size()
+                       << ",\"ttft_ms\":" << res.ttft_ms
+                       << ",\"decode_ms\":" << res.decode_ms
+                       << ",\"prefill_tps\":" << res.prefill_tps
+                       << ",\"decode_tps\":" << res.decode_tps
+                       << ",\"avg_accept_len\":" << res.spec.avg_accept_len
+                       << ",\"avg_draft_ms\":" << res.spec.avg_draft_ms
+                       << ",\"avg_verify_ms\":" << res.spec.avg_verify_ms
+                       << ",\"tree_hits\":" << res.spec.tree_hits
+                       << ",\"lookup_accepted\":" << res.spec.lookup_accepted
+                       << "}";
+                    send_str(cfd, http_json(200, "OK", os.str()));
+                }
+            }
+        } else {
+            send_str(cfd, http_json(404, "Not Found", "{\"error\":\"not found\"}"));
+        }
+        ::close(cfd);
+    }
+    ::close(lfd);
+    return 0;
+}

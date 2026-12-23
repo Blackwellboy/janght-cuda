@@ -11,7 +11,7 @@
 //    hits, VL image content-hash isolation, per-request cache_salt)
 //  - Adaptive Native 3-Layer DSpark + Skeleton SAM Copy Drafter (no hard cap!)
 //  - Native 32-Layer 2D-RoPE Vision (VL) with zero clash against DSpark/Cache
-//  - Complete `ds41_fast.h` ABI v2 (`libds41j.so`) for zero-dep Rust frontend!
+//  - Clean-room `janght_capi.h` C ABI (`libds41j.so`) for `janght-serve`!
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
@@ -296,22 +296,22 @@ static bool is_idx_src_layer(int l) {
 // ============================================================================
 Engine::~Engine() { destroy(); }
 
-ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::PcieCommGroup* pcie_group) {
+janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCommGroup* pcie_group) {
     destroy();
-    if (cfg.abi_version != DS41_ABI_VERSION) return DS41_ERR_ABI_MISMATCH;
+    if (cfg.abi_version != JANGHT_CAPI_VERSION || cfg.struct_size != sizeof(janght_config_t)) return JANGHT_ERR_ABI_VERSION;
     if (cfg.world_size != 1u && cfg.world_size != 2u && cfg.world_size != 4u) {
         std::fprintf(stderr, "[ds41j] Unsupported world_size=%u (ds41j supports 1, 2, or 4 GPUs)\n", cfg.world_size);
-        return DS41_ERR_INVALID_ARG;
+        return JANGHT_ERR_BAD_ARG;
     }
     if (cfg.rank >= cfg.world_size || !cfg.pack_path || !cfg.pack_path[0]) {
-        return DS41_ERR_INVALID_ARG;
+        return JANGHT_ERR_BAD_ARG;
     }
 
     cfg_ = cfg;
     device_id_ = device_id;
-    if (cfg_.max_model_len == 0) cfg_.max_model_len = kMaxCtx;
-    if (cfg_.max_model_len > static_cast<uint32_t>(kMaxCtx)) cfg_.max_model_len = kMaxCtx;
-    if (cfg_.kv_pool_tokens == 0) cfg_.kv_pool_tokens = cfg_.max_model_len;
+    if (cfg_.max_ctx_len == 0) cfg_.max_ctx_len = kMaxCtx;
+    if (cfg_.max_ctx_len > static_cast<uint32_t>(kMaxCtx)) cfg_.max_ctx_len = kMaxCtx;
+    if (cfg_.kv_pool_tokens == 0) cfg_.kv_pool_tokens = cfg_.max_ctx_len;
     const char* env_kv = std::getenv("DS41J_KV_POOL_TOKENS");
     if (!env_kv || !*env_kv) env_kv = std::getenv("DS41_KV_TOKENS");
     if (env_kv && *env_kv) {
@@ -372,7 +372,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         if (!comm_.init(cc, &err)) {
             std::fprintf(stderr, "[ds41j] Comm init failed: %s\n", err.c_str());
             destroy();
-            return DS41_ERR_INTERNAL;
+            return JANGHT_ERR_INTERNAL;
         }
     }
 
@@ -394,14 +394,14 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             std::fprintf(stderr, "[ds41j] Weight load failed (rank %u dev %d): %s\n",
                          cfg_.rank, device_id_, err.c_str());
             destroy();
-            return DS41_ERR_INTERNAL;
+            return JANGHT_ERR_INTERNAL;
         }
         if (weights_.world_size != static_cast<int>(cfg_.world_size) ||
             weights_.rank != static_cast<int>(cfg_.rank)) {
             std::fprintf(stderr, "[ds41j] Pack rank/world (%d/%d) != cfg (%u/%u)\n",
                          weights_.rank, weights_.world_size, cfg_.rank, cfg_.world_size);
             destroy();
-            return DS41_ERR_INVALID_ARG;
+            return JANGHT_ERR_BAD_ARG;
         }
     }
 
@@ -440,14 +440,14 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             if (!comm_.tcp_barrier()) {
                 std::fprintf(stderr, "[ds41j] Startup barrier failed on rank %d\n", weights_.rank);
                 destroy();
-                return DS41_ERR_INTERNAL;
+                return JANGHT_ERR_INTERNAL;
             }
             int32_t my_ok = local_ok ? 1 : 0;
             int32_t all_ok[comm::kMaxWorld]{};
             if (!comm_.allgather_small(&my_ok, all_ok, sizeof(int32_t))) {
                 std::fprintf(stderr, "[ds41j] Engram allgather failed on rank %d\n", weights_.rank);
                 destroy();
-                return DS41_ERR_INTERNAL;
+                return JANGHT_ERR_INTERNAL;
             }
             bool every_ok = true;
             for (int r = 0; r < weights_.world_size; ++r) {
@@ -484,7 +484,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         loop_guard_enabled_ = ThinkLoopGuard::env_enabled();
         if (comm_.is_distributed()) {
             uint32_t sync_cfg[5] = {
-                cfg_.max_model_len,
+                cfg_.max_ctx_len,
                 cfg_.kv_pool_tokens,
                 cfg_.max_slots,
                 chunk_explicit ? static_cast<uint32_t>(max_prefill_chunk_) : 0u,
@@ -493,9 +493,9 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
             if (!comm_.bcast_ctrl(sync_cfg, sizeof(sync_cfg))) {
                 std::fprintf(stderr, "[ds41j] Startup config broadcast failed on rank %d\n", weights_.rank);
                 destroy();
-                return DS41_ERR_INTERNAL;
+                return JANGHT_ERR_INTERNAL;
             }
-            cfg_.max_model_len  = sync_cfg[0];
+            cfg_.max_ctx_len  = sync_cfg[0];
             cfg_.kv_pool_tokens = sync_cfg[1];
             cfg_.max_slots      = sync_cfg[2];
             chunk_explicit = (sync_cfg[3] >= 64u && sync_cfg[3] <= 8192u);
@@ -519,7 +519,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                 if (!comm_.allgather_small(&tier, all_tiers, sizeof(int32_t))) {
                     std::fprintf(stderr, "[ds41j] Prefill tier allgather failed on rank %d\n", weights_.rank);
                     destroy();
-                    return DS41_ERR_INTERNAL;
+                    return JANGHT_ERR_INTERNAL;
                 }
                 for (int r = 0; r < weights_.world_size; ++r) {
                     if (all_tiers[r] > 0 && all_tiers[r] < tier) tier = all_tiers[r];
@@ -540,13 +540,13 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         !moe_ws_.init(Mmax, i_rank_) ||
         !kv_pool_.init(static_cast<int>(cfg_.max_slots),
                        static_cast<int>(cfg_.kv_pool_tokens),
-                       static_cast<int>(cfg_.max_model_len),
+                       static_cast<int>(cfg_.max_ctx_len),
                        kv_rank, kv_ws) ||
-        !aws_.init(Mmax, static_cast<int>(cfg_.max_model_len), heads_local_, kv_ws, kv_pool_.local_pages())) {
+        !aws_.init(Mmax, static_cast<int>(cfg_.max_ctx_len), heads_local_, kv_ws, kv_pool_.local_pages())) {
         std::fprintf(stderr, "[ds41j] Workspace/KV allocation failed on rank %d dev %d\n",
                      weights_.rank, device_id_);
         destroy();
-        return DS41_ERR_OOM_FLOOR;
+        return JANGHT_ERR_MEMORY_FLOOR;
     }
     max_logits_rows_ = std::max(64, aws_.split_kv_cap);
 
@@ -700,7 +700,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
         if (!comm_.allgather_small(&mine, all, sizeof(int32_t))) {
             std::fprintf(stderr, "[ds41j] Short-prompt cutoff allgather failed on rank %d\n", weights_.rank);
             destroy();
-            return DS41_ERR_INTERNAL;
+            return JANGHT_ERR_INTERNAL;
         }
         int32_t agreed = mine;
         for (int r = 0; r < weights_.world_size; ++r) agreed = std::min(agreed, all[r]);
@@ -713,7 +713,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
     const bool graphs_en = !disable_graphs_ && (!comm_.is_distributed() || comm_.is_pcie_p2p() || comm_.ring_active());
     const bool roce_graphs_en = !disable_graphs_ && comm_.is_distributed() && !comm_.is_pcie_p2p() && !comm_.ring_active();
     std::printf("[ds41j] Engine READY! rank=%d/%d dev=%d i_rank=%d chunk=%d max_ver=%d | max_ctx=%u | kv_local=%.1f MiB (paged=%.1f MiB/GPU, %.1f MiB cluster, ram_l2=%.1f GiB) | dspark=%d | vision=%d | spec=%s | graphs=%s\n",
-                weights_.rank, weights_.world_size, device_id_, i_rank_, max_prefill_chunk_, aws_.split_kv_cap, cfg_.max_model_len,
+                weights_.rank, weights_.world_size, device_id_, i_rank_, max_prefill_chunk_, aws_.split_kv_cap, cfg_.max_ctx_len,
                 kv_pool_.allocated_bytes() / (1024.0 * 1024.0),
                 kv_pool_.paged_kv_bytes_local() / (1024.0 * 1024.0),
                 kv_pool_.paged_kv_bytes_cluster() / (1024.0 * 1024.0),
@@ -722,7 +722,7 @@ ds41_status_t Engine::init(const ds41_init_cfg_t& cfg, int device_id, comm::Pcie
                 disable_spec_ ? "OFF" : "ADAPTIVE",
                 graphs_en ? "11-SEG-CUDA-GRAPH" : (roce_graphs_en ? "ROCE-PER-LAYER-GRAPH" : "OFF"));
     std::fflush(stdout);
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
 void Engine::destroy() {
@@ -826,29 +826,30 @@ void Engine::destroy() {
     initialized_ = false;
 }
 
-ds41_status_t Engine::info(ds41_engine_info_t* out_info) const {
-    if (!out_info || !initialized_) return DS41_ERR_INVALID_ARG;
+janght_rc_t Engine::info(janght_engine_caps_t* out_info) const {
+    if (!out_info || !initialized_) return JANGHT_ERR_BAD_ARG;
     std::memset(out_info, 0, sizeof(*out_info));
-    out_info->abi_version = DS41_ABI_VERSION;
-    out_info->max_model_len = cfg_.max_model_len;
-    uint64_t caps = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT | DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SAMPLING_EXT;
-    if (dspark_.available()) caps |= DS41_CAP_DSPARK_NATIVE;
-    if (cfg_.enable_skeleton_sam) caps |= DS41_CAP_SKELETON_SAM;
-    if (engram_mode_ > 0) caps |= DS41_CAP_ENGRAM_DRAFT_PF;
-    if (weights_.vision.valid) caps |= DS41_CAP_VISION_PACK_1214;
-    out_info->capabilities = caps;
+    out_info->abi_version = JANGHT_CAPI_VERSION;
+    out_info->struct_size = sizeof(janght_engine_caps_t);
+    out_info->max_ctx_len = cfg_.max_ctx_len;
+    uint64_t caps = JANGHT_FEAT_LOSSLESS_0ULP | JANGHT_FEAT_PREFIX_REUSE | JANGHT_FEAT_ADAPTIVE_DEPTH | JANGHT_FEAT_EXT_SAMPLING;
+    if (dspark_.available()) caps |= JANGHT_FEAT_DSPARK_DRAFT;
+    if (cfg_.enable_sam_draft) caps |= JANGHT_FEAT_SAM_DRAFT;
+    if (engram_mode_ > 0) caps |= JANGHT_FEAT_ENGRAM_PREFETCH;
+    if (weights_.vision.valid) caps |= JANGHT_FEAT_VISION_1214;
+    out_info->features = caps;
     out_info->startup_digest = startup_digest_;
     out_info->kv_pool_tokens = cfg_.kv_pool_tokens;
     out_info->max_slots = cfg_.max_slots;
     out_info->vision_active = weights_.vision.valid ? 1u : 0u;
-    out_info->vision_weights_zero_copy = weights_.vision.valid ? 1u : 0u;
-    std::snprintf(out_info->engine_name, sizeof(out_info->engine_name),
+    out_info->vision_zero_copy = weights_.vision.valid ? 1u : 0u;
+    std::snprintf(out_info->engine_id, sizeof(out_info->engine_id),
                   "ds41j-janght-blackwell-tp%d", weights_.world_size);
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
-ds41_status_t Engine::metrics(ds41_metrics_t* out) const {
-    if (!out || !initialized_) return DS41_ERR_INVALID_ARG;
+janght_rc_t Engine::metrics(janght_telemetry_t* out) const {
+    if (!out || !initialized_) return JANGHT_ERR_BAD_ARG;
     std::memset(out, 0, sizeof(*out));
     out->steps_total           = steps_total_.load();
     out->draft_tokens_total    = draft_tokens_total_.load();
@@ -864,7 +865,7 @@ ds41_status_t Engine::metrics(ds41_metrics_t* out) const {
     }
     out->active_slots = act;
     out->kv_used_tokens = static_cast<uint32_t>(kv_pool_.used_tokens_approx());
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
 // ============================================================================
@@ -3327,7 +3328,7 @@ bool Engine::demote_parked_slot_to_pool(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= static_cast<int>(slots_.size())) return false;
     auto& sl = slots_[slot_idx];
     if (sl.state != SlotState::Parked) return false;
-    if (!cfg_.reuse_exact || kv_pool_.slot(slot_idx).seq_len <= 0) {
+    if (!cfg_.enable_prefix_reuse || kv_pool_.slot(slot_idx).seq_len <= 0) {
         kv_pool_.free_slot(slot_idx, stream_);
         dspark_.reset_slot(slot_idx);
         sl.free_vl_gpu();
@@ -3497,7 +3498,7 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
 void Engine::park_or_free_slot(int s, bool allow_park) {
     auto& sl = slots_[s];
     sl.free_vl_gpu();
-    if (allow_park && !sl.bypass_cache && cfg_.reuse_exact && kv_pool_.slot(s).seq_len > 0) {
+    if (allow_park && !sl.bypass_cache && cfg_.enable_prefix_reuse && kv_pool_.slot(s).seq_len > 0) {
         maybe_capture_checkpoint(s, /*force=*/true);
         sl.state = SlotState::Parked;
         sl.last_used_tick = ++tick_counter_;
@@ -3594,19 +3595,19 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
 // ============================================================================
 // Submit / Cancel / AbortAll / Step / PromptLogprobs / Health
 // ============================================================================
-ds41_status_t Engine::submit_impl(
-    const ds41_req_params_t& params,
+janght_rc_t Engine::submit_impl(
+    const EngineReqParams& params,
     const int32_t* prompt_tokens,
     size_t prompt_len,
-    const ds41_submit_opts_t& opts,
-    const ds41_sampling_ext_t& samp_ext,
+    const EngineSubmitOpts& opts,
+    const EngineSamplingExt& samp_ext,
     const std::vector<VlSpanMeta>& vl_metas,
     uint32_t* out_cached_tokens
 ) {
-    if (!initialized_ || !prompt_tokens || prompt_len == 0) return DS41_ERR_INVALID_ARG;
-    if (prompt_len > cfg_.max_model_len) {
-        std::fprintf(stderr, "[ds41j] Warning: prompt_len=%zu exceeds max_model_len=%u\n", prompt_len, cfg_.max_model_len);
-        return DS41_ERR_INVALID_ARG;
+    if (!initialized_ || !prompt_tokens || prompt_len == 0) return JANGHT_ERR_BAD_ARG;
+    if (prompt_len > cfg_.max_ctx_len) {
+        std::fprintf(stderr, "[ds41j] Warning: prompt_len=%zu exceeds max_model_len=%u\n", prompt_len, cfg_.max_ctx_len);
+        return JANGHT_ERR_BAD_ARG;
     }
 
     enum class MatchKind : uint8_t { None = 0, LiveParkedAdopt, LiveSlotCkpt, PoolGpu, PoolHost };
@@ -3645,7 +3646,7 @@ ds41_status_t Engine::submit_impl(
     };
 
     const bool bypass_cache = (opts.bypass_cache != 0);
-    if (!bypass_cache && cfg_.reuse_exact && prompt_len >= 2) {
+    if (!bypass_cache && cfg_.enable_prefix_reuse && prompt_len >= 2) {
         // 1. Scan live `SlotState::Parked` (adopt + checkpoints) AND in-flight `Decode`/`Prefill` (COW checkpoints!)
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
             const auto& ps = slots_[i];
@@ -3711,7 +3712,7 @@ ds41_status_t Engine::submit_impl(
     pool_protect_id_ = (best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) ? best_entry_id : 0;
     int dst = can_adopt ? best_src : allocate_slot(protect_slot);
     pool_protect_id_ = 0;
-    if (dst < 0) return DS41_ERR_ADMISSION;
+    if (dst < 0) return JANGHT_ERR_BUSY;
 
     auto& sl = slots_[dst];
     const bool from_mixed = can_adopt && sl.read_by(best_reuse_len) == 2;
@@ -3747,7 +3748,7 @@ ds41_status_t Engine::submit_impl(
     sl.vl_spans = vl_metas;
     if (!can_adopt) sl.checkpoints.clear();
     sl.sam.reset();
-    if (cfg_.enable_skeleton_sam) sl.sam.feed(prompt_tokens, static_cast<int>(prompt_len));
+    if (cfg_.enable_sam_draft) sl.sam.feed(prompt_tokens, static_cast<int>(prompt_len));
     sl.adapt.reset(weights_.world_size, weights_.is_uma);
 
     int cached = 0;
@@ -3827,25 +3828,52 @@ ds41_status_t Engine::submit_impl(
     }
 
     if (out_cached_tokens) *out_cached_tokens = static_cast<uint32_t>(cached);
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
-ds41_status_t Engine::submit_ex(
-    const ds41_req_params_t& params,
+janght_rc_t Engine::submit(const janght_request_t& req, uint32_t* out_cached_tokens) {
+    if (req.reserved_flags[0] != 0u) return JANGHT_ERR_BAD_ARG;
+    EngineReqParams p{};
+    p.request_id = req.request_id;
+    p.seed = req.seed;
+    p.temperature = req.temperature;
+    p.top_p = req.top_p;
+    p.top_k = req.top_k;
+    p.max_tokens = req.max_tokens;
+    p.reasoning_effort = req.reasoning_effort;
+    p.thinking_mode = req.thinking_enabled;
+
+    EngineSubmitOpts opts{};
+    opts.cache_salt_hash = req.cache_salt_hash;
+    opts.ignore_eos = req.ignore_eos;
+    opts.bypass_cache = req.bypass_cache;
+    opts.cache_breakpoint = req.cache_breakpoint;
+
+    EngineSamplingExt sext{};
+    sext.min_p = req.min_p;
+    sext.repetition_penalty = req.repetition_penalty;
+    sext.presence_penalty = req.presence_penalty;
+    sext.frequency_penalty = req.frequency_penalty;
+
+    return submit_ex(p, req.prompt_tokens, req.prompt_len, &opts, req.images, req.num_images, out_cached_tokens, &sext);
+}
+
+janght_rc_t Engine::submit_ex(
+    const EngineReqParams& params,
     const int32_t* prompt_tokens,
     size_t prompt_len,
-    const ds41_submit_opts_t* opts,
-    const ds41_image_input_t* images,
+    const EngineSubmitOpts* opts,
+    const janght_image_t* images,
     size_t num_images,
     uint32_t* out_cached_tokens,
-    const ds41_sampling_ext_t* sampling_ext
+    const EngineSamplingExt* sampling_ext
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
-    if (!initialized_) return DS41_ERR_INTERNAL;
+    if (!initialized_) return JANGHT_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
-    ds41_submit_opts_t sopts{};
+    EngineSubmitOpts sopts{};
     if (opts) sopts = *opts;
-    ds41_sampling_ext_t sext{0.0f, 1.0f, 0.0f, 0.0f};
+    EngineSamplingExt sext{0.0f, 1.0f, 0.0f, 0.0f};
     if (sampling_ext) {
         sext = *sampling_ext;
         if (sext.repetition_penalty <= 0.0f) sext.repetition_penalty = 1.0f;
@@ -3857,20 +3885,20 @@ ds41_status_t Engine::submit_ex(
     if (num_images > 0 && images != nullptr) {
         if (!weights_.vision.valid) {
             std::fprintf(stderr, "[ds41j] Vision request received but --vision not enabled or no vision weights!\n");
-            return DS41_ERR_INVALID_ARG;
+            return JANGHT_ERR_BAD_ARG;
         }
         vl_metas.resize(num_images);
         for (size_t i = 0; i < num_images; ++i) {
             const auto& im = images[i];
             vl_metas[i].span_start = im.span_start;
             vl_metas[i].span_len   = im.span_len;
-            vl_metas[i].content_hash = hash_f32_patches(im.patches_f32, static_cast<size_t>(im.n_vit_h) * im.n_vit_w * kVisionPatchDim);
+            vl_metas[i].content_hash = hash_f32_patches(im.patches_f32, static_cast<size_t>(im.vit_h) * im.vit_w * kVisionPatchDim);
             vl_metas[i].d_embeds = nullptr;
         }
 
         // Probe expected prefix reuse length using content hashes BEFORE running ViT
         int expected_cached = 0;
-        if (sopts.bypass_cache == 0 && cfg_.reuse_exact && prompt_len >= 2) {
+        if (sopts.bypass_cache == 0 && cfg_.enable_prefix_reuse && prompt_len >= 2) {
             auto find_hash_at = [](const std::vector<VlSpanMeta>& v, int pos) -> uint64_t {
                 for (const auto& sp : v) {
                     if (pos >= static_cast<int>(sp.span_start) && pos < static_cast<int>(sp.span_start + sp.span_len)) {
@@ -3915,10 +3943,10 @@ ds41_status_t Engine::submit_ex(
             }
             CUDA_CHECK(cudaMalloc(&vl_metas[i].d_embeds, static_cast<size_t>(im.span_len) * kHiddenSize * sizeof(__nv_bfloat16)));
             if (!vision::encode_image_1214(weights_.vision, mws_.lt_handle, im.patches_f32,
-                                           static_cast<int>(im.n_vit_h), static_cast<int>(im.n_vit_w),
+                                           static_cast<int>(im.vit_h), static_cast<int>(im.vit_w),
                                            vl_metas[i].d_embeds, stream_)) {
                 for (auto& m : vl_metas) if (m.d_embeds) cudaFree(m.d_embeds);
-                return DS41_ERR_INTERNAL;
+                return JANGHT_ERR_INTERNAL;
             }
         }
     }
@@ -3927,7 +3955,7 @@ ds41_status_t Engine::submit_ex(
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Submit);
         comm_.bcast_ctrl(&op, sizeof(op));
-        comm_.bcast_ctrl(const_cast<ds41_req_params_t*>(&params), sizeof(params));
+        comm_.bcast_ctrl(const_cast<EngineReqParams*>(&params), sizeof(params));
         comm_.bcast_ctrl(&sopts, sizeof(sopts));
         comm_.bcast_ctrl(&sext, sizeof(sext));
         uint64_t plen = static_cast<uint64_t>(prompt_len);
@@ -3948,7 +3976,7 @@ ds41_status_t Engine::submit_ex(
     return submit_impl(params, prompt_tokens, prompt_len, sopts, sext, vl_metas, out_cached_tokens);
 }
 
-ds41_status_t Engine::cancel_impl(uint64_t request_id) {
+janght_rc_t Engine::cancel_impl(uint64_t request_id) {
     for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
         if ((slots_[i].state == SlotState::Prefill || slots_[i].state == SlotState::Decode) &&
             slots_[i].request_id == request_id) {
@@ -3957,15 +3985,15 @@ ds41_status_t Engine::cancel_impl(uint64_t request_id) {
                 next_l1_prefetched_ = false;
             }
             park_or_free_slot(i, /*allow_park=*/true);
-            return DS41_OK;
+            return JANGHT_OK;
         }
     }
-    return DS41_ERR_NOT_FOUND;
+    return JANGHT_ERR_MISSING;
 }
 
-ds41_status_t Engine::cancel(uint64_t request_id) {
+janght_rc_t Engine::cancel(uint64_t request_id) {
     std::lock_guard<std::mutex> lk(api_mu_);
-    if (!initialized_) return DS41_ERR_INTERNAL;
+    if (!initialized_) return JANGHT_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Cancel);
@@ -3975,7 +4003,7 @@ ds41_status_t Engine::cancel(uint64_t request_id) {
     return cancel_impl(request_id);
 }
 
-ds41_status_t Engine::abort_all_impl() {
+janght_rc_t Engine::abort_all_impl() {
     if (stream_) cudaStreamSynchronize(stream_);
     if (next_l1_prefetched_) {
         engram_.wait_prefetch(0);
@@ -3990,12 +4018,12 @@ ds41_status_t Engine::abort_all_impl() {
             park_or_free_slot(i, /*allow_park=*/false);
         }
     }
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
-ds41_status_t Engine::abort_all() {
+janght_rc_t Engine::abort_all() {
     std::lock_guard<std::mutex> lk(api_mu_);
-    if (!initialized_) return DS41_ERR_INTERNAL;
+    if (!initialized_) return JANGHT_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::AbortAll);
@@ -4004,12 +4032,12 @@ ds41_status_t Engine::abort_all() {
     return abort_all_impl();
 }
 
-ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count) {
+janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count) {
     if (out_count) *out_count = 0;
     size_t n_out = 0;
     auto push_out = [&](uint64_t req_id, int32_t tok, bool fin, uint8_t reason, bool from_sam) {
         if (out_tokens && n_out < max_out) {
-            out_tokens[n_out++] = ds41_step_token_t{
+            out_tokens[n_out++] = janght_token_event_t{
                 req_id, tok, static_cast<uint8_t>(fin ? 1 : 0), reason,
                 static_cast<uint8_t>(from_sam ? 1 : 0), static_cast<uint8_t>(0)};
         }
@@ -4086,7 +4114,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         // (i.e. `is_bp_chunk` where `target_end == cache_breakpoint`, or `is_final_chunk` where `target_end == prompt_len`).
         // Never capture mid-pyramid chunks where causal decoder layers 20..39 were intentionally skipped!
         if (!is_final_chunk) {
-            if (!sl.bypass_cache && cfg_.reuse_exact && is_bp_chunk) {
+            if (!sl.bypass_cache && cfg_.enable_prefix_reuse && is_bp_chunk) {
                 maybe_capture_checkpoint(pf_slot, /*force=*/true);
             }
         } else {
@@ -4095,7 +4123,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 int cap_c = std::min(chunk, kSwaWindow);
                 dspark_.seed_from_taps(pf_slot, d_taps_, start_pos + chunk - cap_c, cap_c, mws_, stream_);
             }
-            if (!sl.bypass_cache && cfg_.reuse_exact) {
+            if (!sl.bypass_cache && cfg_.enable_prefix_reuse) {
                 maybe_capture_checkpoint(pf_slot, /*force=*/true);
             }
             sl.free_vl_gpu(); // Image embeddings no longer needed after prefill!
@@ -4118,7 +4146,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             sl.tokens.push_back(first_tok);
             if (sl.samp_ext.repetition_penalty != 1.0f) sl.all_tok_cnt[first_tok]++;
             if (sl.samp_ext.presence_penalty != 0.0f || sl.samp_ext.frequency_penalty != 0.0f) sl.gen_tok_cnt[first_tok]++;
-            if (cfg_.enable_skeleton_sam) sl.sam.feed_one(first_tok);
+            if (cfg_.enable_sam_draft) sl.sam.feed_one(first_tok);
 
             bool eos = (!sl.ignore_eos && first_tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens);
@@ -4148,7 +4176,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         hostt::reset_idle();
         steps_total_.fetch_add(1);
         if (out_count) *out_count = n_out;
-        return DS41_OK;
+        return JANGHT_OK;
     }
 
     // 2. Wave 5C: Frontier Continuous Batching (B = 1..32) + Batched Adaptive DSpark/SAM (B = 1..16)!
@@ -4174,7 +4202,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
     }
     if (B == 0) {
         if (out_count) *out_count = 0;
-        return DS41_OK;
+        return JANGHT_OK;
     }
     next_decode_rr_ = (active_slots[B - 1] + 1) % n_slots;
 
@@ -4272,7 +4300,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             auto& sl = slots_[sid];
             const int cur_seq = kv_pool_.slot(sid).seq_len;
             b_pos[b] = cur_seq;
-            const int rem_ctx = static_cast<int>(cfg_.max_model_len) - cur_seq - 1;
+            const int rem_ctx = static_cast<int>(cfg_.max_ctx_len) - cur_seq - 1;
             const int rem_gen = (sl.params.max_tokens > 0) ? (sl.params.max_tokens - sl.generated) : 1000000;
             int slot_cap = per_slot_budget + ((rem_extra_rows > 0 && uma_b > 1) ? 1 : 0);
             if (rem_extra_rows > 0 && uma_b > 1) --rem_extra_rows;
@@ -4289,7 +4317,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             if (!disable_spec_ && max_k_allowed >= 1 && (!is_filtered_t || draw_spec)) {
                 int sam_k = 0, sam_mlen = 0;
                 bool sam_dv = false;
-                if (cfg_.enable_skeleton_sam && is_greedy_clean) {
+                if (cfg_.enable_sam_draft && is_greedy_clean) {
                     sam_k = sl.sam.draft(max_k_allowed, b_draft_toks[b], /*min_match_len=*/3, &sam_mlen, &sam_dv);
                     if (uma_b == 1 && sam_k > 23) {
                         if ((sam_mlen >= 16 || (sam_dv && sam_mlen >= 8)) && sam_k >= 31 && max_k_allowed >= 31) sam_k = 31;
@@ -4423,7 +4451,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                     nb_slots[0], nb_anchors[0], nb_pos[0], nb_req_k[0],
                     mws_, moe_ws_, comm_, b_draft_toks[0], b_draft_conf[0], stream_,
                     allow_ytree ? &ytree_fork : nullptr,
-                    cfg_.enable_skeleton_sam ? &sl0.sam : nullptr,
+                    cfg_.enable_sam_draft ? &sl0.sam : nullptr,
                     (b0_sam_prefix_len > 0) ? sam_pre_buf : nullptr, b0_sam_prefix_len,
                     b_draft_is_sam[0], sl0.adapt.conf_bias,
                     stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_, iter_hurdle_val,
@@ -4476,7 +4504,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                         b_draft_conf[b][j]   = nb_out_conf[i][j];
                         b_draft_is_sam[b][j] = 0u;
                     }
-                    if (!chain_off() && cfg_.enable_skeleton_sam && ke > 0 && ke < b_max_k[b] &&
+                    if (!chain_off() && cfg_.enable_sam_draft && ke > 0 && ke < b_max_k[b] &&
                         b_draft_toks[b][ke - 1] != kEosTokenId) {
                         int chain_mlen = 0;
                         bool chain_dv = false;
@@ -4595,7 +4623,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 const int ke    = b_neural_k[0];
                 const int k_tot = b_k[0];
                 const int nf    = std::min(ytree_fork.num_forks, kMaxF);
-                const int rem_ctx0 = static_cast<int>(cfg_.max_model_len) - b_pos[0] - 1;
+                const int rem_ctx0 = static_cast<int>(cfg_.max_ctx_len) - b_pos[0] - 1;
                 const int rem_gen0 = (sl0.params.max_tokens > 0) ? (sl0.params.max_tokens - sl0.generated) : 1000000;
                 int n_free_slots = 0;
                 for (int i = n_slots - 1; i >= 0; --i) {
@@ -4811,7 +4839,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         int total_fork_rows = 0;
         if (uma_b == 1 && !b_used_sam[0] && ytree_fork.num_forks > 0) {
             const auto& sl0 = slots_[b_slots[0]];
-            const int rem_ctx0 = static_cast<int>(cfg_.max_model_len) - b_pos[0] - 1;
+            const int rem_ctx0 = static_cast<int>(cfg_.max_ctx_len) - b_pos[0] - 1;
             const int rem_gen0 = (sl0.params.max_tokens > 0) ? (sl0.params.max_tokens - sl0.generated) : 1000000;
             bool used_free[kMaxBatchSlots * 8]{};
             for (int f = 0; f < ytree_fork.num_forks && f < kMaxF && num_forks_exec < attn::kMaxYTreeForks; ++f) {
@@ -5151,10 +5179,10 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 sl.tokens.push_back(tok);
                 if (sl_has_rep) sl.all_tok_cnt[tok]++;
                 if (sl_has_pf)  sl.gen_tok_cnt[tok]++;
-                if (cfg_.enable_skeleton_sam) sl.sam.feed_one(tok);
+                if (cfg_.enable_sam_draft) sl.sam.feed_one(tok);
                 bool eos = (!sl.ignore_eos && tok == kEosTokenId);
                 bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_model_len));
+                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
                 finished = eos || hit_max;
                 push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), u_sam || (active_is_sam[j] != 0u));
             }
@@ -5165,16 +5193,16 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 sl.tokens.push_back(next_tok);
                 if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
                 if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
-                if (cfg_.enable_skeleton_sam) sl.sam.feed_one(next_tok);
+                if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
                 bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
                 bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_model_len));
+                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
                 finished = eos || hit_max;
                 push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
             }
             if (finished) {
                 fin_slots[n_fin++] = sid;
-            } else if (cfg_.reuse_exact && !sl.bypass_cache && (sl.generated - sl.last_ckpt_gen >= 512)) {
+            } else if (cfg_.enable_prefix_reuse && !sl.bypass_cache && (sl.generated - sl.last_ckpt_gen >= 512)) {
                 maybe_capture_checkpoint(sid, /*force=*/false);
                 sl.last_ckpt_gen = sl.generated;
             }
@@ -5233,7 +5261,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         if (weights_.rank == 0 && uma_b == 1) plan_rate_note(n_out);
         steps_total_.fetch_add(1);
         if (out_count) *out_count = n_out;
-        return DS41_OK;
+        return JANGHT_OK;
     }
     const int max_out_cap = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
     const int batch_spec_cap = (B == 1) ? 32 : ((B <= 4) ? 24 : ((B <= 8) ? 48 : 64));
@@ -5311,7 +5339,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         const int sidx = active_slots[b];
         auto& sl = slots_[sidx];
         const int cur_seq = kv_pool_.slot(sidx).seq_len;
-        const int rem_ctx = static_cast<int>(cfg_.max_model_len) - cur_seq - 1;
+        const int rem_ctx = static_cast<int>(cfg_.max_ctx_len) - cur_seq - 1;
         const int rem_gen = (sl.params.max_tokens > 0) ? (sl.params.max_tokens - sl.generated) : 1000000;
         const int rem_slots_after = (B - 1) - b;
         const int active_row_cap = (B <= max_spec_b) ? spec_row_cap : max_ver;
@@ -5327,7 +5355,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             int sam_k = 0;
             int sam_mlen = 0;
             bool sam_dv = false;
-            if (cfg_.enable_skeleton_sam) {
+            if (cfg_.enable_sam_draft) {
                 sam_k = sl.sam.draft(max_k_allowed, draft_toks[b], /*min_match_len=*/4, &sam_mlen, &sam_dv);
                 // Wave 3C: Gate COPY=24/32 strictly on true verbatim suffix match length (mlen >= 12/16)!
                 // Short 4..11-token n-gram matches stay <= 15 (single-tile M<=16 + fused P2P AR+mHC)!
@@ -5413,7 +5441,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
         const int em = dspark_.draft_block_uma_ext(
             sidx, sl.pending_tok, cur_seq, uma_b1_max_k,
             (uma_b1_sam_len > 0) ? sam_pre : nullptr, uma_b1_sam_len,
-            cfg_.enable_skeleton_sam ? &sl.sam : nullptr,
+            cfg_.enable_sam_draft ? &sl.sam : nullptr,
             mws_, moe_ws_, comm_, draft_toks[0], draft_conf[0], stream_,
             stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_);
         auto td1 = std::chrono::steady_clock::now();
@@ -5440,7 +5468,7 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
                 draft_conf[b][j] = dsp_conf[i][j];
             }
             // Zero-cost SAM tail extension on top of DSpark's drafted block (B==1 discrete + B<=4 UMA!)
-            if (((B == 1) || (weights_.is_uma && B <= 4)) && cfg_.enable_skeleton_sam && k_drafts[b] > 0 &&
+            if (((B == 1) || (weights_.is_uma && B <= 4)) && cfg_.enable_sam_draft && k_drafts[b] > 0 &&
                 draft_toks[b][k_drafts[b] - 1] != kEosTokenId) {
                 const int ext_cap = std::min((B == 1) ? 15 : max_k_allowed_slot[b], max_k_allowed_slot[b]);
                 if (k_drafts[b] < ext_cap) {
@@ -5634,10 +5662,10 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             sl.tokens.push_back(tok);
             if (sl_has_rep) sl.all_tok_cnt[tok]++;
             if (sl_has_pf)  sl.gen_tok_cnt[tok]++;
-            if (cfg_.enable_skeleton_sam) sl.sam.feed_one(tok);
+            if (cfg_.enable_sam_draft) sl.sam.feed_one(tok);
             bool eos = (!sl.ignore_eos && tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_model_len));
+                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
             finished = eos || hit_max;
             push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), used_sam[b]);
         }
@@ -5649,17 +5677,17 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
             sl.tokens.push_back(next_tok);
             if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
             if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
-            if (cfg_.enable_skeleton_sam) sl.sam.feed_one(next_tok);
+            if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
             bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_model_len));
+                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
             finished = eos || hit_max;
             push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
         }
 
         if (finished) {
             fin_slots[n_fin++] = sidx;
-        } else if (cfg_.reuse_exact && !sl.bypass_cache && (sl.generated - sl.last_ckpt_gen >= 512)) {
+        } else if (cfg_.enable_prefix_reuse && !sl.bypass_cache && (sl.generated - sl.last_ckpt_gen >= 512)) {
             // Periodic 0-ULP branching checkpoint every 512 generated tokens for long-running decode sharing!
             maybe_capture_checkpoint(sidx, /*force=*/false);
             sl.last_ckpt_gen = sl.generated;
@@ -5675,14 +5703,14 @@ ds41_status_t Engine::step_impl(ds41_step_token_t* out_tokens, size_t max_out, s
 
     steps_total_.fetch_add(1);
     if (out_count) *out_count = n_out;
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
-ds41_status_t Engine::step(ds41_step_token_t* out_tokens, size_t max_out, size_t* out_count) {
+janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count) {
     std::lock_guard<std::mutex> lk(api_mu_);
-    if (!initialized_) return DS41_ERR_INTERNAL;
+    if (!initialized_) return JANGHT_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
-    // Unified worker ABI: allows `ds41-serve --worker --rank 1` to drive lockstep worker ops cleanly!
+    // Unified worker ABI: allows `janght-serve --worker --rank 1` to drive lockstep worker ops cleanly!
     if (comm_.is_distributed() && weights_.rank > 0) {
         if (out_count) *out_count = 0;
         return run_worker_once();
@@ -5698,16 +5726,16 @@ ds41_status_t Engine::step(ds41_step_token_t* out_tokens, size_t max_out, size_t
     return step_impl(out_tokens, max_out, out_count);
 }
 
-ds41_status_t Engine::prompt_logprobs_impl(
+janght_rc_t Engine::prompt_logprobs_impl(
     const int32_t* prompt_tokens,
     size_t prompt_len,
     float* out_logprobs,
     int32_t* out_next_token_id,
     float* out_next_logprob
 ) {
-    if (!prompt_tokens || prompt_len == 0 || prompt_len > cfg_.max_model_len) return DS41_ERR_INVALID_ARG;
+    if (!prompt_tokens || prompt_len == 0 || prompt_len > cfg_.max_ctx_len) return JANGHT_ERR_BAD_ARG;
     int slot = allocate_slot();
-    if (slot < 0) return DS41_ERR_ADMISSION;
+    if (slot < 0) return JANGHT_ERR_BUSY;
     kv_pool_.free_slot(slot, stream_);
     slots_[slot].short_read = short_prompt(prompt_len);   // same expert kernels as an ordinary submit of this prompt
     slots_[slot].mixed = false;
@@ -5794,10 +5822,10 @@ ds41_status_t Engine::prompt_logprobs_impl(
     park_or_free_slot(slot, /*allow_park=*/false);
     if (out_next_token_id) *out_next_token_id = last_next_id;
     if (out_next_logprob)  *out_next_logprob  = last_next_lp;
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
-ds41_status_t Engine::prompt_logprobs(
+janght_rc_t Engine::prompt_logprobs(
     const int32_t* prompt_tokens,
     size_t prompt_len,
     float* out_logprobs,
@@ -5805,7 +5833,7 @@ ds41_status_t Engine::prompt_logprobs(
     float* out_next_logprob
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
-    if (!initialized_) return DS41_ERR_INTERNAL;
+    if (!initialized_) return JANGHT_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::PromptLogprobs);
@@ -5817,39 +5845,39 @@ ds41_status_t Engine::prompt_logprobs(
     return prompt_logprobs_impl(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob);
 }
 
-ds41_status_t Engine::health_generate(uint32_t timeout_ms) {
+janght_rc_t Engine::health_generate(uint32_t timeout_ms) {
     (void)timeout_ms;
     std::lock_guard<std::mutex> lk(api_mu_);
-    if (!initialized_) return DS41_ERR_INTERNAL;
+    if (!initialized_) return JANGHT_ERR_INTERNAL;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Health);
         comm_.bcast_ctrl(&op, sizeof(op));
         comm_.tcp_barrier();
     }
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
 // ============================================================================
-// Rank-1+ Lockstep Worker Dispatch (ds41j_worker, ds41-serve --worker, PCIe threads)
+// Rank-1+ Lockstep Worker Dispatch (ds41j_worker, janght-serve --worker, PCIe threads)
 // ============================================================================
-ds41_status_t Engine::run_worker_once() {
-    if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return DS41_ERR_INVALID_ARG;
+janght_rc_t Engine::run_worker_once() {
+    if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return JANGHT_ERR_BAD_ARG;
     uint32_t op_u = 0;
     if (!comm_.recv_op(&op_u)) {
         std::fprintf(stderr, "[ds41j_worker] Control link closed; exiting.\n");
-        return DS41_ERR_NOT_FOUND;
+        return JANGHT_ERR_MISSING;
     }
     CtrlOp op = static_cast<CtrlOp>(op_u);
     if (op == CtrlOp::Shutdown) {
         comm_.expect_close();
         std::printf("[ds41j_worker] Shutdown received; exiting cleanly.\n");
         std::fflush(stdout);
-        return DS41_ERR_NOT_FOUND;
+        return JANGHT_ERR_MISSING;
     } else if (op == CtrlOp::Submit) {
-        ds41_req_params_t params{};
-        ds41_submit_opts_t sopts{};
-        ds41_sampling_ext_t sext{0.0f, 1.0f, 0.0f, 0.0f};
+        EngineReqParams params{};
+        EngineSubmitOpts sopts{};
+        EngineSamplingExt sext{0.0f, 1.0f, 0.0f, 0.0f};
         uint64_t plen = 0;
         comm_.bcast_ctrl(&params, sizeof(params));
         comm_.bcast_ctrl(&sopts, sizeof(sopts));
@@ -5891,29 +5919,29 @@ ds41_status_t Engine::run_worker_once() {
     } else if (op == CtrlOp::Health) {
         comm_.tcp_barrier();
     }
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
 int Engine::run_worker_loop() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return -1;
     std::printf("[ds41j_worker] Rank %d entering lockstep loop...\n", weights_.rank);
     std::fflush(stdout);
-    while (run_worker_once() == DS41_OK) {}
+    while (run_worker_once() == JANGHT_OK) {}
     return 0;
 }
 
 } // namespace ds41j
 
 // ============================================================================
-// C ABI Exports (`ds41_fast.h` ABI v2)
+// C ABI Exports (`janght_capi.h` v1)
 // Supports:
 //  - 1x GPU (`world_size == 1`)
 //  - 2x / 4x RTX PRO 6000 single-process PCIe P2P (`world_size in {2,4}`, rank=0,
 //    peers = NULL / "" / "local" / "pcie:0,1,2,3") — spawns worker threads inside
-//    `ds41_engine_t` automatically!
+//    `janght_engine_t` automatically!
 //  - 2x DGX Spark multi-process RoCEv2 (`world_size == 2`, peers = "ip:port,...")
 // ============================================================================
-struct ds41_engine_t {
+struct janght_engine {
     ds41j::Engine impl;
     std::unique_ptr<ds41j::comm::PcieCommGroup> pcie_group;
     std::vector<std::unique_ptr<ds41j::Engine>> workers;
@@ -5923,18 +5951,18 @@ struct ds41_engine_t {
 
 extern "C" {
 
-ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
-    if (!cfg || !out_engine) return DS41_ERR_INVALID_ARG;
+janght_rc_t janght_engine_open(const janght_config_t* cfg, janght_engine_t** out_engine) {
+    if (!cfg || !out_engine) return JANGHT_ERR_BAD_ARG;
     *out_engine = nullptr;
 
-    auto* e = new ds41_engine_t();
+    auto* e = new janght_engine();
 
     // Single-process multi-GPU PCIe P2P mode (2x / 4x RTX PRO 6000)
     if (cfg->world_size > 1u && cfg->rank == 0u && ds41j::is_local_pcie_peers(cfg->peers)) {
         const int W = static_cast<int>(cfg->world_size);
         if (W != 2 && W != 4) {
             delete e;
-            return DS41_ERR_INVALID_ARG;
+            return JANGHT_ERR_BAD_ARG;
         }
         auto devs = ds41j::parse_pcie_device_ids(cfg->peers, W);
         e->pcie_group = std::make_unique<ds41j::comm::PcieCommGroup>();
@@ -5942,7 +5970,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (!e->pcie_group->init(W, devs.data(), &gerr)) {
             std::fprintf(stderr, "[ds41j] PcieCommGroup init failed: %s\n", gerr.c_str());
             delete e;
-            return DS41_ERR_INTERNAL;
+            return JANGHT_ERR_INTERNAL;
         }
 
         const std::string base_pack = cfg->pack_path ? std::string(cfg->pack_path) : std::string();
@@ -5952,7 +5980,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (!ds41j::file_readable(e->worker_pack_paths[r])) {
                 std::fprintf(stderr, "[ds41j] Missing pack file for rank %d: %s\n", r, e->worker_pack_paths[r].c_str());
                 delete e;
-                return DS41_ERR_INVALID_ARG;
+                return JANGHT_ERR_BAD_ARG;
             }
         }
 
@@ -5963,10 +5991,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         };
         auto init_sync = std::make_shared<InitSync>();
 
-        // Launch rank 1..W-1 threads in parallel with rank 0 (loads all packs concurrently!)
         for (int r = 1; r < W; ++r) {
             e->workers[r - 1] = std::make_unique<ds41j::Engine>();
-            ds41_init_cfg_t wcfg = *cfg;
+            janght_config_t wcfg = *cfg;
             wcfg.rank = static_cast<uint32_t>(r);
             wcfg.pack_path = e->worker_pack_paths[r].c_str();
             wcfg.enable_vision = 0u;
@@ -5975,8 +6002,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             auto* gptr = e->pcie_group.get();
 
             e->worker_threads.emplace_back([wptr, wcfg, dev_r, gptr, init_sync]() {
-                ds41_status_t wst = wptr->init(wcfg, dev_r, gptr);
-                if (wst != DS41_OK) {
+                janght_rc_t wst = wptr->init(wcfg, dev_r, gptr);
+                if (wst != JANGHT_OK) {
                     init_sync->fail.fetch_add(1);
                     gptr->abort();
                     return;
@@ -5987,43 +6014,41 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             });
         }
 
-        ds41_init_cfg_t r0cfg = *cfg;
+        janght_config_t r0cfg = *cfg;
         r0cfg.pack_path = e->worker_pack_paths[0].c_str();
-        ds41_status_t st0 = e->impl.init(r0cfg, devs[0], e->pcie_group.get());
-        // Wait for all worker threads to finish init before returning!
+        janght_rc_t st0 = e->impl.init(r0cfg, devs[0], e->pcie_group.get());
         while (init_sync->ok.load() + init_sync->fail.load() < W - 1) {
             std::this_thread::yield();
         }
-        if (st0 != DS41_OK || init_sync->fail.load() > 0) {
+        if (st0 != JANGHT_OK || init_sync->fail.load() > 0) {
             if (e->pcie_group) e->pcie_group->abort();
             e->impl.destroy();
             for (auto& th : e->worker_threads) if (th.joinable()) th.join();
             if (e->pcie_group) e->pcie_group->destroy();
             delete e;
-            return (st0 != DS41_OK) ? st0 : DS41_ERR_INTERNAL;
+            return (st0 != JANGHT_OK) ? st0 : JANGHT_ERR_INTERNAL;
         }
         *out_engine = e;
-        return DS41_OK;
+        return JANGHT_OK;
     }
 
-    // Single-GPU TP=1 or Multi-Process Spark RoCEv2 TP=2
     int dev0 = 0;
     if (cfg->world_size == 1u) {
         auto devs = ds41j::parse_pcie_device_ids(cfg->peers, 1);
         dev0 = devs[0];
     }
-    ds41_status_t st = e->impl.init(*cfg, dev0, nullptr);
-    if (st != DS41_OK) {
+    janght_rc_t st = e->impl.init(*cfg, dev0, nullptr);
+    if (st != JANGHT_OK) {
         delete e;
         return st;
     }
     *out_engine = e;
-    return DS41_OK;
+    return JANGHT_OK;
 }
 
-void ds41_engine_destroy(ds41_engine_t* engine) {
+void janght_engine_close(janght_engine_t* engine) {
     if (!engine) return;
-    engine->impl.destroy(); // Broadcasts CtrlOp::Shutdown to workers!
+    engine->impl.destroy();
     for (auto& th : engine->worker_threads) {
         if (th.joinable()) th.join();
     }
@@ -6035,123 +6060,69 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
     delete engine;
 }
 
-ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* out_info) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
-    return engine->impl.info(out_info);
+janght_rc_t janght_engine_query_caps(const janght_engine_t* engine, janght_engine_caps_t* out_caps) {
+    if (!engine) return JANGHT_ERR_BAD_ARG;
+    return engine->impl.info(out_caps);
 }
 
-ds41_status_t ds41_engine_submit(
-    ds41_engine_t* engine,
-    const ds41_req_params_t* params,
-    const int32_t* prompt_tokens,
-    size_t prompt_len
-) {
-    if (!engine || !params) return DS41_ERR_INVALID_ARG;
-    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, nullptr, nullptr, 0, nullptr);
-}
-
-ds41_status_t ds41_engine_submit_ex(
-    ds41_engine_t* engine,
-    const ds41_req_params_t* params,
-    const int32_t* prompt_tokens,
-    size_t prompt_len,
-    const ds41_submit_opts_t* opts,
+janght_rc_t janght_engine_submit(
+    janght_engine_t* engine,
+    const janght_request_t* req,
     uint32_t* out_cached_tokens
 ) {
-    if (!engine || !params) return DS41_ERR_INVALID_ARG;
-    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, opts, nullptr, 0, out_cached_tokens);
+    if (!engine || !req) return JANGHT_ERR_BAD_ARG;
+    return engine->impl.submit(*req, out_cached_tokens);
 }
 
-ds41_status_t ds41_engine_submit_vl(
-    ds41_engine_t* engine,
-    const ds41_req_params_t* params,
-    const int32_t* prompt_tokens,
-    size_t prompt_len,
-    const ds41_image_input_t* images,
-    size_t num_images
-) {
-    if (!engine || !params) return DS41_ERR_INVALID_ARG;
-    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, nullptr, images, num_images, nullptr);
-}
-
-ds41_status_t ds41_engine_submit_vl_ex(
-    ds41_engine_t* engine,
-    const ds41_req_params_t* params,
-    const int32_t* prompt_tokens,
-    size_t prompt_len,
-    const ds41_image_input_t* images,
-    size_t num_images,
-    const ds41_submit_opts_t* opts,
-    uint32_t* out_cached_tokens
-) {
-    if (!engine || !params) return DS41_ERR_INVALID_ARG;
-    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, opts, images, num_images, out_cached_tokens, nullptr);
-}
-
-ds41_status_t ds41_engine_submit_ext(
-    ds41_engine_t* engine,
-    const ds41_req_params_t* params,
-    const int32_t* prompt_tokens,
-    size_t prompt_len,
-    const ds41_image_input_t* images,
-    size_t num_images,
-    const ds41_submit_opts_t* opts,
-    const ds41_sampling_ext_t* sampling_ext,
-    uint32_t* out_cached_tokens
-) {
-    if (!engine || !params) return DS41_ERR_INVALID_ARG;
-    return engine->impl.submit_ex(*params, prompt_tokens, prompt_len, opts, images, num_images, out_cached_tokens, sampling_ext);
-}
-
-ds41_status_t ds41_engine_prompt_logprobs(
-    ds41_engine_t* engine,
+janght_rc_t janght_engine_prompt_logprobs(
+    janght_engine_t* engine,
     const int32_t* prompt_tokens,
     size_t prompt_len,
     float* out_logprobs,
     int32_t* out_next_token_id,
     float* out_next_logprob
 ) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
+    if (!engine) return JANGHT_ERR_BAD_ARG;
     return engine->impl.prompt_logprobs(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob);
 }
 
-ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
+janght_rc_t janght_engine_cancel(janght_engine_t* engine, uint64_t request_id) {
+    if (!engine) return JANGHT_ERR_BAD_ARG;
     return engine->impl.cancel(request_id);
 }
 
-ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
+janght_rc_t janght_engine_abort_all(janght_engine_t* engine) {
+    if (!engine) return JANGHT_ERR_BAD_ARG;
     return engine->impl.abort_all();
 }
 
-ds41_status_t ds41_engine_step(
-    ds41_engine_t* engine,
-    ds41_step_token_t* out_tokens,
-    size_t max_out_tokens,
+janght_rc_t janght_engine_step(
+    janght_engine_t* engine,
+    janght_token_event_t* out_events,
+    size_t max_events,
     size_t* out_count
 ) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
-    return engine->impl.step(out_tokens, max_out_tokens, out_count);
+    if (!engine) return JANGHT_ERR_BAD_ARG;
+    return engine->impl.step(out_events, max_events, out_count);
 }
 
-ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
+janght_rc_t janght_engine_health_probe(janght_engine_t* engine, uint32_t timeout_ms) {
+    if (!engine) return JANGHT_ERR_BAD_ARG;
     return engine->impl.health_generate(timeout_ms);
 }
 
-ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics) {
-    if (!engine) return DS41_ERR_INVALID_ARG;
-    return engine->impl.metrics(out_metrics);
+janght_rc_t janght_engine_read_telemetry(const janght_engine_t* engine, janght_telemetry_t* out_telemetry) {
+    if (!engine) return JANGHT_ERR_BAD_ARG;
+    return engine->impl.metrics(out_telemetry);
 }
 
-int ds41j_run_worker(const ds41_init_cfg_t* cfg) {
+int ds41j_run_worker(const janght_config_t* cfg) {
     if (!cfg) return 1;
-    ds41_engine_t* eng = nullptr;
-    ds41_status_t st = ds41_engine_create(cfg, &eng);
-    if (st != DS41_OK || !eng) return 2;
+    janght_engine_t* eng = nullptr;
+    janght_rc_t st = janght_engine_open(cfg, &eng);
+    if (st != JANGHT_OK || !eng) return 2;
     int rc = eng->impl.run_worker_loop();
-    ds41_engine_destroy(eng);
+    janght_engine_close(eng);
     return rc;
 }
 

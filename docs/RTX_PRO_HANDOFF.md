@@ -136,7 +136,7 @@ Everything in `engines/ds41j/` is cleanly separated so RTX PRO can reuse ~90% ve
 | `src/engram/ds41j_engram.cpp` | **95% verbatim** | Keep NVMe `io_uring`; add optional `--engram-ram` (`mmap`/`mlock`) for 256+ GB host workstations. |
 | `src/comm/ds41j_comm.cpp` & `_kernels.cu` | **Replace backend** | Add `ds41j_comm_pcie.cu` (single-process multi-GPU CUDA P2P IPC + NCCL bulk) behind `DirectComm` interface. |
 | `src/model/ds41j_engine.cu` & `ds41j_dspark.cu` | **95% verbatim** | Enable full CUDA Graphs across `M=1..16` decode/verify + DSpark (safe with PCIe P2P!). |
-| `front/` (Rust OpenAI/Anthropic/Vision/DSML server) | **100% verbatim** | Zero-dependency Rust HTTP server (`ds41-serve`), identical C ABI (`include/ds41_fast.h`). |
+| `serve/` (Rust OpenAI/Anthropic/Vision/DSML server) | **100% verbatim** | Clean-room Rust HTTP server (`janght-serve`) on `tokio` + `tokenizers` + `image`, using `include/janght_capi.h`. |
 
 ---
 

@@ -1,0 +1,1121 @@
+// ============================================================================
+// muse_engine.cpp — Native Muse-Glimmer-1.5-30B (+ v1) Inference Engine
+//                   1x & 2x DGX Spark (GB10 sm_121a), All JANG Quants,
+//                   INT8 Tensor Cores, DFlash2 + Adaptive + Tree + T>0 Spec
+// ============================================================================
+
+#define MUSE_WITH_CUDA 1
+#include "muse_engine.h"
+#include "muse_kernels.h"
+#include "muse_safetensors.h"
+
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace muse {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+static inline double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+struct ForwardCmd {
+    int32_t M;
+    int32_t start_pos;
+    int32_t need_logits;
+    int32_t capture_taps;
+    int32_t has_positions;
+    int32_t has_tree_mask;
+};
+
+struct SampleCmd {
+    int32_t  M;
+    int32_t  logit_row_off;
+    int32_t  start_step_pos;
+    int32_t  top_k;
+    float    temperature;
+    float    top_p;
+    float    min_p;
+    uint64_t seed;
+};
+
+struct TreePromoteCmd {
+    int32_t pos;
+    int32_t src_row;
+    int32_t dst_row;
+    int32_t has_taps;
+};
+
+struct ProposeCmd {
+    int32_t  anchor_id;
+    int32_t  depth;
+    int32_t  draft_start_pos;
+    float    temperature;
+    float    draw_scale;
+    uint64_t seed;
+};
+
+static bool is_eos_tok(const MuseModelConfig& cfg, int32_t tok) {
+    for (int e : cfg.eos_token_ids) if (tok == e) return true;
+    return false;
+}
+
+} // namespace
+
+MuseEngine::~MuseEngine() { destroy(); }
+
+bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
+    destroy();
+    opts_ = opts;
+    if (const char* e = std::getenv("MUSE_NO_GRAPHS")) {
+        if (std::strcmp(e, "1") == 0) opts_.enable_graphs = false;
+    }
+    if (opts_.world_size != 1 && opts_.world_size != 2) {
+        if (err) *err = "MuseEngine supports world_size in {1, 2}";
+        return false;
+    }
+
+    MUSE_CUDA_CHECK(cudaSetDevice(0));
+    MUSE_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+
+    // 1. Initialize 1x or 2x Spark ConnectX-7 RoCEv2 transport FIRST
+    if (opts_.world_size == 2) {
+        comm::CommConfig ccfg;
+        ccfg.rank       = opts_.rank;
+        ccfg.world_size = opts_.world_size;
+        ccfg.peer_ip    = opts_.peer_ip;
+        ccfg.tcp_port   = opts_.tcp_port;
+        ccfg.ib_devs    = opts_.ib_devs;
+        ccfg.max_buf_bytes = comm::kDefaultBufBytes;
+        if (!comm_.init(ccfg, err)) {
+            destroy();
+            return false;
+        }
+    }
+
+    // 2. Load Muse-Glimmer weights directly from SafeTensors (ALL JANG profiles!)
+    if (!load_muse_weights(opts_.model_dir, opts_.rank, opts_.world_size, weights_, err)) {
+        destroy();
+        return false;
+    }
+
+    // Check if any layer uses JANGH2 (for optimal pre-quantization routing)
+    has_any_jangh_ = false;
+    for (const auto& l : weights_.layers) {
+        if (l.gate_proj.kind == QuantKind::Jangh || l.down_proj.kind == QuantKind::Jangh) {
+            has_any_jangh_ = true;
+            break;
+        }
+    }
+
+    // 3. Load bundled DFlash2 drafter if enabled & present
+    if (opts_.enable_dflash2) {
+        if (!load_dflash2_weights(opts_.model_dir, opts_.drafter_dir, weights_.cfg, opts_.rank, opts_.world_size, dflash_weights_, err)) {
+            destroy();
+            return false;
+        }
+        if (dflash_weights_.cfg.present) {
+            if (!dflash2_.init(dflash_weights_, weights_, &comm_, stream_, err)) {
+                destroy();
+                return false;
+            }
+            dflash2_.set_graphs_enabled(opts_.enable_graphs);
+        }
+    }
+
+    // 4. Allocate KV cache:
+    //    - 39 SWA layers: circular ring [kv_heads_loc, swa_cap_, 128] (~39 MiB/rank on TP=2!)
+    //    - 13 Full NoPE layers: linear [kv_heads_loc, full_cap_, 128] (~6.5 MiB per 1K tok/rank!)
+    const auto& c = weights_.cfg;
+    swa_cap_  = c.sliding_window + 64; // 2112
+    full_cap_ = std::max(4096, opts_.max_ctx);
+    d_k_cache_.resize(c.num_layers, nullptr);
+    d_v_cache_.resize(c.num_layers, nullptr);
+    size_t kv_bytes = 0;
+    for (int i = 0; i < c.num_layers; ++i) {
+        const int cap = weights_.layers[i].is_sliding ? swa_cap_ : full_cap_;
+        const size_t nb = static_cast<size_t>(weights_.kv_heads_loc) * cap * c.head_dim * sizeof(__nv_bfloat16);
+        MUSE_CUDA_CHECK(cudaMalloc(&d_k_cache_[i], nb));
+        MUSE_CUDA_CHECK(cudaMalloc(&d_v_cache_[i], nb));
+        kv_bytes += 2 * nb;
+    }
+
+    // 5. Allocate activation & INT8 pre-quantization scratch
+    //    On 2x Spark TP=2, auto-bump default 2048 chunk -> 4096 so FP8 GEMMs saturate peak 202 TFLOPS
+    //    on half-width N=9984 and halve RoCE barrier count (fits cleanly inside 64 MiB RoCE slot = 54.5 MiB!)
+    if (opts_.world_size == 2 && opts_.prefill_chunk == 2048) {
+        opts_.prefill_chunk = 4096;
+    }
+    max_chunk_ = std::max(64, opts_.prefill_chunk);
+    const int h = c.hidden_size;
+    const int max_k = std::max(h, weights_.inter_loc);
+    const int max_verify = 32;
+    const int n_taps = dflash2_.active() ? dflash2_.num_taps() : 1;
+
+    MUSE_CUDA_CHECK(cudaMalloc(&d_tokens_,    max_chunk_ * sizeof(int32_t)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_positions_, max_chunk_ * sizeof(int32_t)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_tree_mask_, max_verify * sizeof(uint32_t)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_x_,         static_cast<size_t>(max_chunk_) * h * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_norm_,      static_cast<size_t>(max_chunk_) * h * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_q_,         static_cast<size_t>(max_chunk_) * weights_.q_out_loc * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_k_,         static_cast<size_t>(max_chunk_) * weights_.kv_out_loc * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_v_,         static_cast<size_t>(max_chunk_) * weights_.kv_out_loc * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_agate_,     static_cast<size_t>(max_chunk_) * weights_.q_out_loc * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_attn_,      static_cast<size_t>(max_chunk_) * weights_.q_out_loc * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_o_,         static_cast<size_t>(max_chunk_) * h * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_act_,       static_cast<size_t>(max_chunk_) * weights_.inter_loc * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_taps_,      static_cast<size_t>(max_chunk_) * n_taps * h * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_logits_,    static_cast<size_t>(max_verify) * weights_.vocab_loc * sizeof(float)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_split_buf_, static_cast<size_t>(max_verify) * weights_.q_heads_loc * 32 * 130 * sizeof(float)));
+
+    MUSE_CUDA_CHECK(cudaMalloc(&d_xq_, static_cast<size_t>(max_chunk_) * max_k));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_dx_, static_cast<size_t>(max_chunk_) * (max_k / 32 + 1) * sizeof(float)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_sx_, static_cast<size_t>(max_chunk_) * (max_k / 32 + 1) * sizeof(float)));
+
+    MUSE_CUDA_CHECK(cudaMalloc(&d_best_, max_verify * sizeof(kernels::TopKCand)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_pkt_,  max_verify * sizeof(kernels::RowFilterPacket)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_start_pos_, sizeof(int32_t)));
+    MUSE_CUDA_CHECK(cudaHostAlloc(&h_best_,       max_verify * sizeof(kernels::TopKCand), cudaHostAllocDefault));
+    MUSE_CUDA_CHECK(cudaHostAlloc(&h_pkt_,        max_verify * sizeof(kernels::RowFilterPacket), cudaHostAllocDefault));
+    MUSE_CUDA_CHECK(cudaHostAlloc(&h_start_pos_,  sizeof(int32_t), cudaHostAllocDefault));
+    MUSE_CUDA_CHECK(cudaHostAlloc(&h_tokens_pin_, max_verify * sizeof(int32_t), cudaHostAllocDefault));
+    MUSE_CUDA_CHECK(cudaHostAlloc(&h_pos_pin_,    max_verify * sizeof(int32_t), cudaHostAllocDefault));
+    MUSE_CUDA_CHECK(cudaHostAlloc(&h_mask_pin_,   max_verify * sizeof(uint32_t), cudaHostAllocDefault));
+
+    if (comm_.is_distributed()) comm_.tcp_barrier();
+
+    initialized_ = true;
+    size_t free_b = 0, tot_b = 0;
+    cudaMemGetInfo(&free_b, &tot_b);
+    std::printf("[muse_engine] READY! rank=%d/%d | profile=%s | layers=%d (39 SWA w=%d + 13 NoPE) | chunk=%d | kv=%.2f GiB (max_ctx=%d) | dflash2=%d | free=%.2f GiB\n",
+                opts_.rank, opts_.world_size, c.quant_profile.c_str(), c.num_layers, c.sliding_window,
+                max_chunk_, kv_bytes / (1024.0 * 1024.0 * 1024.0), full_cap_,
+                static_cast<int>(dflash2_.active()), free_b / (1024.0 * 1024.0 * 1024.0));
+    std::fflush(stdout);
+    return true;
+}
+
+void MuseEngine::invalidate_graphs() {
+    for (auto& kv : fwd_graphs_) {
+        if (kv.second.exec)  cudaGraphExecDestroy(kv.second.exec);
+        if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
+    }
+    fwd_graphs_.clear();
+}
+
+void MuseEngine::destroy() {
+    invalidate_graphs();
+    if (comm_.is_distributed()) {
+        comm_.expect_close();
+        if (opts_.rank == 0 && initialized_) {
+            uint32_t op = static_cast<uint32_t>(CtrlOp::Shutdown);
+            comm_.send_step(op);
+        }
+        comm_.ring_wait_idle();
+    }
+    if (stream_) { cudaStreamSynchronize(stream_); cudaStreamDestroy(stream_); stream_ = nullptr; }
+    for (auto* p : d_k_cache_) if (p) cudaFree(p);
+    for (auto* p : d_v_cache_) if (p) cudaFree(p);
+    d_k_cache_.clear(); d_v_cache_.clear();
+    auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    cf(d_tokens_); cf(d_positions_); cf(d_tree_mask_); cf(d_start_pos_);
+    cf(d_x_); cf(d_norm_); cf(d_q_); cf(d_k_); cf(d_v_); cf(d_agate_); cf(d_attn_);
+    cf(d_o_); cf(d_act_); cf(d_taps_); cf(d_logits_); cf(d_split_buf_);
+    cf(d_xq_); cf(d_dx_); cf(d_sx_); cf(d_best_); cf(d_pkt_);
+    auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+    cfh(h_best_); cfh(h_pkt_); cfh(h_start_pos_); cfh(h_tokens_pin_); cfh(h_pos_pin_); cfh(h_mask_pin_);
+    dflash2_.destroy();
+    dflash_weights_.destroy();
+    weights_.destroy();
+    comm_.destroy();
+    cached_seq_.clear();
+    initialized_ = false;
+}
+
+void MuseEngine::clear_kv_cache() {
+    cached_seq_.clear();
+    dflash2_.reset_kv();
+    if (comm_.is_distributed() && opts_.rank == 0) {
+        comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+    }
+}
+
+// ============================================================================
+// Core Muse-Glimmer Forward Pass (1x & 2x Spark, ALL JANG Quants!)
+// ============================================================================
+
+void MuseEngine::forward_rows_body(
+    int M, int start_pos, int need_logits, bool capture_taps,
+    bool has_positions, bool has_tree_mask,
+    const int32_t* d_start_pos_ptr, int swa_splits, int full_splits)
+{
+    const auto& c = weights_.cfg;
+    const int h = c.hidden_size;
+    const float attn_scale = c.qk_scale_factor / std::sqrt(static_cast<float>(c.head_dim));
+    const int n_taps = dflash2_.active() ? dflash2_.num_taps() : 0;
+
+    const bool use_fp8_prefill = (M >= 64) && kernels::fp8_prefill_enabled();
+    if (use_fp8_prefill) kernels::fp8_prefill_invalidate_x_cache();
+
+    // 1. Fused Quantized/BF16 Embedding + Weightless RMSNorm (`eps=1e-5`)
+    kernels::embed_and_rms_norm(weights_.embed_tokens, d_tokens_, d_x_, M, c.rms_norm_eps, stream_);
+
+    // First layer input RMSNorm (+ Q8 pre-quant when not using FP8 prefill!)
+    kernels::rms_norm_bf16(
+        d_x_, static_cast<const __nv_bfloat16*>(weights_.layers[0].d_in_norm),
+        d_norm_, M, h, c.rms_norm_eps, stream_,
+        use_fp8_prefill ? nullptr : d_xq_,
+        use_fp8_prefill ? nullptr : d_dx_,
+        use_fp8_prefill ? nullptr : d_sx_, 64, false);
+
+    // 2. 52 Muse-Glimmer Transformer Layers
+    for (int i = 0; i < c.num_layers; ++i) {
+        const auto& l = weights_.layers[i];
+        const LinearWeight* next_q = (i + 1 < c.num_layers) ? &weights_.layers[i + 1].q_proj : nullptr;
+
+        // 2a. Fused Q + K + V + AGate (Wave M3c: overlaps o_proj dequant behind Attention on FP8 prefill!)
+        if (use_fp8_prefill && kernels::fp8_prefill_qkva_overlapped(
+                l.q_proj, l.agate_proj, l.k_proj, l.v_proj,
+                d_norm_, d_q_, d_agate_, d_k_, d_v_, M, stream_, &l.o_proj)) {
+            // handled via overlapped FP8 cuBLASLt!
+        } else {
+            kernels::fused_qkva_forward(
+                l.q_proj, l.k_proj, l.v_proj, l.agate_proj,
+                d_norm_, d_q_, d_k_, d_v_, d_agate_,
+                M, stream_,
+                use_fp8_prefill ? nullptr : d_xq_,
+                use_fp8_prefill ? nullptr : d_dx_,
+                use_fp8_prefill ? nullptr : d_sx_, 64);
+        }
+
+        // 2b. Fused Per-Head QK-Norm + Half-Split RoPE (or NoPE) + Circular/Linear KV Store!
+        const int kv_cap = l.is_sliding ? swa_cap_ : full_cap_;
+        kernels::qk_norm_rope_kv_store(
+            d_q_, d_k_, d_v_,
+            static_cast<const __nv_bfloat16*>(l.d_q_norm),
+            static_cast<const __nv_bfloat16*>(l.d_k_norm),
+            l.d_inv_freq,
+            has_positions ? d_positions_ : nullptr, start_pos,
+            d_k_cache_[i], d_v_cache_[i],
+            M, weights_.q_heads_loc, weights_.kv_heads_loc, c.head_dim,
+            kv_cap, l.is_sliding, c.rms_norm_eps, stream_, d_start_pos_ptr);
+
+        // 2c. Fused GQA Attention (Blackwell TC Flash Prefill / Split-KV Decode / Tree Verify) + Sigmoid Gate!
+        kernels::gated_gqa_attention(
+            d_q_, d_k_cache_[i], d_v_cache_[i], d_agate_, d_attn_, d_split_buf_,
+            M, weights_.q_heads_loc, weights_.kv_heads_loc, c.head_dim,
+            kv_cap, start_pos, l.is_sliding ? c.sliding_window : 0,
+            l.is_sliding, /*is_causal=*/true, attn_scale, stream_,
+            has_tree_mask ? d_tree_mask_ : nullptr, /*block_ctx_len=*/-1,
+            d_start_pos_ptr, l.is_sliding ? swa_splits : full_splits);
+
+        // 2d + 2e. O projection + Dual-Eps Sandwich Residual Norm #1 + Pre-FF Norm
+        const bool mlp_is_jangh = (l.gate_proj.kind == QuantKind::Jangh);
+        const bool mlp_need_q8  = !use_fp8_prefill;
+        if (use_fp8_prefill && !comm_.is_distributed() &&
+            kernels::fp8_prefill_linear_sandwich(
+                l.o_proj, d_attn_, d_x_,
+                static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
+                static_cast<const __nv_bfloat16*>(l.d_pre_ff_norm),
+                d_norm_, M, c.post_norm_eps, c.rms_norm_eps,
+                /*in_is_h32=*/false, /*next_is_h32=*/mlp_is_jangh,
+                /*write_fp8=*/true, stream_, &l.gate_proj)) {
+            // 1x Spark: Fused O-GEMM + Sandwich #1 -> Direct FP8 (+ H32!) + prefetched gate_proj!
+        } else if (use_fp8_prefill && comm_.is_distributed() && comm_.ring_bulk_ok()) {
+            // 2x Spark Zero-Copy RoCE + Fused Reduce+Sandwich -> Direct FP8 (+ H32!) + prefetched gate_proj!
+            const size_t nbytes = static_cast<size_t>(M) * h * sizeof(__nv_bfloat16);
+            __nv_bfloat16* o_dst = comm_.ring_send_bf16(nbytes);
+            if (!o_dst) o_dst = d_o_;
+            kernels::fp8_prefill_linear(l.o_proj, d_attn_, o_dst, nullptr, M, 1.0f, 0.0f, false, false, stream_, &l.gate_proj);
+            void* x_fp8 = nullptr; float* sx_fp8 = nullptr; int M_pad = 0;
+            kernels::fp8_prefill_get_x_buf(M, h, &x_fp8, &sx_fp8, &M_pad);
+            if (comm_.allreduce_sandwich_norm_to_fp8(
+                    o_dst, d_x_,
+                    static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
+                    static_cast<const __nv_bfloat16*>(l.d_pre_ff_norm),
+                    d_norm_, x_fp8, sx_fp8, M, M_pad, h,
+                    c.post_norm_eps, c.rms_norm_eps, mlp_is_jangh, /*write_fp8=*/true, stream_)) {
+                kernels::fp8_prefill_mark_x_ready(d_norm_, M, h, mlp_is_jangh);
+            } else {
+                comm_.allreduce_sandwich_norm_bf16(
+                    o_dst, d_x_,
+                    static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
+                    static_cast<const __nv_bfloat16*>(l.d_pre_ff_norm),
+                    d_norm_, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
+                    nullptr, nullptr, nullptr, 64, false);
+            }
+        } else {
+            if (!use_fp8_prefill) {
+                kernels::quantize_bf16_to_q8(d_attn_, d_xq_, d_dx_, d_sx_, M, weights_.q_out_loc, 64, stream_);
+            }
+            if (!(use_fp8_prefill && kernels::fp8_prefill_linear(
+                      l.o_proj, d_attn_, d_o_, nullptr, M, 1.0f, 0.0f, false, false, stream_, &l.gate_proj))) {
+                kernels::linear_forward(
+                    l.o_proj, d_attn_, d_o_, M, stream_,
+                    use_fp8_prefill ? nullptr : d_xq_,
+                    use_fp8_prefill ? nullptr : d_dx_,
+                    use_fp8_prefill ? nullptr : d_sx_, 64, false);
+            }
+            comm_.allreduce_sandwich_norm_bf16(
+                d_o_, d_x_,
+                static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
+                static_cast<const __nv_bfloat16*>(l.d_pre_ff_norm),
+                d_norm_, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
+                mlp_need_q8 ? d_xq_ : nullptr, mlp_need_q8 ? d_dx_ : nullptr, mlp_need_q8 ? d_sx_ : nullptr,
+                64, /*next_h32=*/(!use_fp8_prefill) && mlp_is_jangh);
+        }
+
+        // 2f. Fused Gate + Up + SwiGLU (Wave M3c: overlaps down_proj dequant behind up_proj GEMM + SwiGLU!)
+        const bool down_is_jangh = (l.down_proj.kind == QuantKind::Jangh);
+        const bool down_need_q8  = !use_fp8_prefill;
+        if (use_fp8_prefill && kernels::fp8_prefill_fused_gate_up_swiglu(
+                l.gate_proj, l.up_proj, d_norm_, d_act_, M,
+                /*x_is_h32=*/mlp_is_jangh, /*next_down_is_jangh=*/down_is_jangh,
+                stream_, &l.down_proj)) {
+            // Handled via overlapped FP8 Gate+Up + Vectorized SwiGLU->FP8 + prefetched down_proj!
+        } else {
+            kernels::fused_gate_up_swiglu_forward(
+                l.gate_proj, l.up_proj, d_norm_, d_act_, M, stream_,
+                mlp_need_q8 ? d_xq_ : nullptr, mlp_need_q8 ? d_dx_ : nullptr, mlp_need_q8 ? d_sx_ : nullptr,
+                64, /*x_is_h32=*/(!use_fp8_prefill) && mlp_is_jangh,
+                /*fuse_out_h32=*/down_is_jangh,
+                down_need_q8 ? d_xq_ : nullptr, down_need_q8 ? d_dx_ : nullptr, down_need_q8 ? d_sx_ : nullptr, 64);
+        }
+
+        // 2g + 2h. Down projection + Dual-Eps Sandwich Residual Norm #2 + Next in_norm (or final_norm!)
+        const __nv_bfloat16* next_nw = nullptr;
+        __nv_bfloat16*       next_no = nullptr;
+        int8_t* n_q8 = nullptr; float* n_dx = nullptr; float* n_sx = nullptr;
+        const bool has_next_layer = (i + 1 < c.num_layers);
+        if (has_next_layer) {
+            next_nw = static_cast<const __nv_bfloat16*>(weights_.layers[i + 1].d_in_norm);
+            next_no = d_norm_;
+            if (!use_fp8_prefill) { n_q8 = d_xq_; n_dx = d_dx_; n_sx = d_sx_; }
+        } else if (need_logits > 0) {
+            next_nw = static_cast<const __nv_bfloat16*>(weights_.d_final_norm);
+            next_no = d_norm_;
+        }
+
+        if (use_fp8_prefill && !comm_.is_distributed() &&
+            kernels::fp8_prefill_linear_sandwich(
+                l.down_proj, d_act_, d_x_,
+                static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
+                next_nw, next_no, M, c.post_norm_eps, c.rms_norm_eps,
+                /*in_is_h32=*/down_is_jangh, /*next_is_h32=*/false,
+                /*write_fp8=*/has_next_layer, stream_, next_q)) {
+            // 1x Spark: Fused Down-GEMM + Sandwich #2 -> Direct FP8 for layer i+1 (or BF16 final_norm) + prefetched next q_proj!
+        } else if (use_fp8_prefill && comm_.is_distributed() && comm_.ring_bulk_ok()) {
+            // 2x Spark Zero-Copy RoCE + Fused Reduce+Sandwich #2 -> Direct FP8 for layer i+1 + prefetched next q_proj!
+            const size_t nbytes = static_cast<size_t>(M) * h * sizeof(__nv_bfloat16);
+            __nv_bfloat16* o_dst = comm_.ring_send_bf16(nbytes);
+            if (!o_dst) o_dst = d_o_;
+            kernels::fp8_prefill_linear(l.down_proj, d_act_, o_dst, nullptr, M, 1.0f, 0.0f, down_is_jangh, false, stream_, next_q);
+            void* x_fp8 = nullptr; float* sx_fp8 = nullptr; int M_pad = 0;
+            kernels::fp8_prefill_get_x_buf(M, h, &x_fp8, &sx_fp8, &M_pad);
+            if (comm_.allreduce_sandwich_norm_to_fp8(
+                    o_dst, d_x_,
+                    static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
+                    next_nw, next_no, x_fp8, sx_fp8, M, M_pad, h,
+                    c.post_norm_eps, c.rms_norm_eps, /*next_h32=*/false, /*write_fp8=*/has_next_layer, stream_)) {
+                if (has_next_layer) kernels::fp8_prefill_mark_x_ready(d_norm_, M, h, false);
+                else                kernels::fp8_prefill_invalidate_x_cache();
+            } else {
+                comm_.allreduce_sandwich_norm_bf16(
+                    o_dst, d_x_,
+                    static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
+                    next_nw, next_no, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
+                    nullptr, nullptr, nullptr, 64, false);
+            }
+        } else {
+            if (!(use_fp8_prefill && kernels::fp8_prefill_linear(
+                      l.down_proj, d_act_, d_o_, nullptr, M, 1.0f, 0.0f, down_is_jangh, false, stream_, next_q))) {
+                kernels::linear_forward(
+                    l.down_proj, d_act_, d_o_, M, stream_,
+                    down_need_q8 ? d_xq_ : nullptr, down_need_q8 ? d_dx_ : nullptr, down_need_q8 ? d_sx_ : nullptr,
+                    64, /*x_is_h32=*/(!use_fp8_prefill) && down_is_jangh);
+            }
+            comm_.allreduce_sandwich_norm_bf16(
+                d_o_, d_x_,
+                static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
+                next_nw, next_no, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
+                n_q8, n_dx, n_sx, 64, false);
+        }
+
+        // 2i. Capture DFlash2 target tap if layer `i` is in `target_layer_ids`!
+        if (capture_taps && n_taps > 0) {
+            const auto& tids = dflash_weights_.cfg.target_layer_ids;
+            for (int ti = 0; ti < n_taps; ++ti) {
+                if (tids[ti] == i) {
+                    kernels::copy_tap_slice_bf16(d_x_, d_taps_, M, h, ti, n_taps, stream_);
+                    break;
+                }
+            }
+        }
+    }
+    if (use_fp8_prefill) kernels::fp8_prefill_invalidate_x_cache();
+
+    // 3. LM-Head on last `need_logits` rows (sharded TP=2 vocab + fused output_multiplier + softcap!)
+    if (need_logits > 0) {
+        const int row_off = M - need_logits;
+        const __nv_bfloat16* h_head = d_norm_ + static_cast<size_t>(row_off) * h;
+        kernels::quantize_bf16_to_q8(h_head, d_xq_, d_dx_, d_sx_, need_logits, h, 64, stream_);
+        kernels::lm_head_forward_f32(
+            weights_.lm_head, h_head, d_logits_, need_logits,
+            c.output_multiplier, c.final_logit_softcapping, stream_,
+            d_xq_, d_dx_, d_sx_, 64);
+    }
+}
+
+void MuseEngine::forward_rows(
+    const int32_t* h_tokens,
+    const int32_t* h_positions,
+    int M, int start_pos, int need_logits, bool capture_taps,
+    const uint32_t* h_tree_mask)
+{
+    const bool use_graph = opts_.enable_graphs && (M >= 1 && M <= 16) &&
+                           (!comm_.is_distributed() || comm_.ring_bulk_ok());
+
+    if (use_graph) {
+        std::memcpy(h_tokens_pin_, h_tokens, M * sizeof(int32_t));
+        *h_start_pos_ = start_pos;
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(d_tokens_,    h_tokens_pin_, M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(d_start_pos_, h_start_pos_,  sizeof(int32_t),     cudaMemcpyHostToDevice, stream_));
+        if (h_positions) {
+            std::memcpy(h_pos_pin_, h_positions, M * sizeof(int32_t));
+            MUSE_CUDA_CHECK(cudaMemcpyAsync(d_positions_, h_pos_pin_, M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        }
+        if (h_tree_mask) {
+            std::memcpy(h_mask_pin_, h_tree_mask, M * sizeof(uint32_t));
+            MUSE_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_, h_mask_pin_, M * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+        }
+
+        // Graph-stable split-KV buckets (supports 1x & 2x Spark, 0 re-capture as pos advances!)
+        const int kv_len = start_pos + M;
+        const int bucket = (kv_len < 512) ? 0 : ((kv_len < 2048) ? 1 : ((kv_len < 8192) ? 2 : 3));
+        const int swa_splits  = (M <= 4) ? ((bucket == 0) ? 4 : 8) : 4;
+        const int full_splits = (M <= 4)
+            ? ((bucket == 0) ? 4 : ((bucket == 1) ? 8 : ((bucket == 2) ? 16 : 32)))
+            : ((bucket == 0) ? 4 : ((bucket == 1) ? 8 : ((bucket == 2) ? 12 : 16)));
+
+        const int slot_par = comm_.is_distributed() ? comm_.next_slot() : 0;
+        const uint64_t gkey = (static_cast<uint64_t>(M) << 20)
+                            | (static_cast<uint64_t>(need_logits) << 12)
+                            | (static_cast<uint64_t>(capture_taps ? 1 : 0) << 11)
+                            | (static_cast<uint64_t>(h_positions ? 1 : 0) << 10)
+                            | (static_cast<uint64_t>(h_tree_mask ? 1 : 0) << 9)
+                            | (static_cast<uint64_t>(slot_par) << 8)
+                            | static_cast<uint64_t>(bucket);
+
+        auto it = fwd_graphs_.find(gkey);
+        if (it == fwd_graphs_.end()) {
+            ForwardGraph fg;
+            if (comm_.is_distributed()) comm_.reset_capture_ring_ops();
+            MUSE_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+            forward_rows_body(M, start_pos, need_logits, capture_taps,
+                              h_positions != nullptr, h_tree_mask != nullptr,
+                              d_start_pos_, swa_splits, full_splits);
+            MUSE_CUDA_CHECK(cudaStreamEndCapture(stream_, &fg.graph));
+            MUSE_CUDA_CHECK(cudaGraphInstantiate(&fg.exec, fg.graph, nullptr, nullptr, 0));
+            if (comm_.is_distributed()) {
+                fg.ring_ops = comm_.take_capture_ring_ops();
+                comm_.set_next_slot(slot_par); // capture does not execute ops; restore exact parity!
+            }
+            it = fwd_graphs_.emplace(gkey, fg).first;
+        }
+        if (comm_.is_distributed() && it->second.ring_ops > 0) {
+            comm_.ring_note_submitted(it->second.ring_ops);
+            comm_.advance_slot(it->second.ring_ops);
+        }
+        MUSE_CUDA_CHECK(cudaGraphLaunch(it->second.exec, stream_));
+        return;
+    }
+
+    MUSE_CUDA_CHECK(cudaMemcpyAsync(d_tokens_, h_tokens, M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    if (h_positions) {
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(d_positions_, h_positions, M * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    }
+    if (h_tree_mask) {
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_, h_tree_mask, M * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
+    }
+    forward_rows_body(M, start_pos, need_logits, capture_taps,
+                      h_positions != nullptr, h_tree_mask != nullptr,
+                      nullptr, 0, 0);
+}
+
+void MuseEngine::sample_rows(
+    int M, const SamplingParams& params, int start_step_pos, std::vector<int32_t>& h_out_tokens, int logit_row_off)
+{
+    const bool filtered = (params.temperature > 1e-6f) &&
+                          (params.top_k > 0 || params.top_p < 0.9999f || params.min_p > 0.0f);
+    auto* d_best = static_cast<kernels::TopKCand*>(d_best_);
+    auto* d_pkt  = static_cast<kernels::RowFilterPacket*>(d_pkt_);
+    auto* h_best = static_cast<kernels::TopKCand*>(h_best_);
+    auto* h_pkt  = static_cast<kernels::RowFilterPacket*>(h_pkt_);
+
+    kernels::sample_shard_rows(
+        d_logits_ + static_cast<size_t>(logit_row_off) * weights_.vocab_loc,
+        M, weights_.vocab_loc, weights_.vocab_off,
+        params.temperature, params.seed, start_step_pos,
+        params.top_k, params.top_p, params.min_p,
+        d_best, filtered ? d_pkt : nullptr, stream_);
+
+    if (!filtered) {
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(h_best, d_best, M * sizeof(kernels::TopKCand), cudaMemcpyDeviceToHost, stream_));
+        MUSE_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        h_out_tokens.resize(M);
+        if (comm_.is_distributed()) {
+            std::vector<kernels::TopKCand> peer(M);
+            comm_.exchange_small(h_best, peer.data(), M * sizeof(kernels::TopKCand));
+            for (int r = 0; r < M; ++r) {
+                const auto& a = (opts_.rank == 0) ? h_best[r] : peer[r];
+                const auto& b = (opts_.rank == 0) ? peer[r]   : h_best[r];
+                h_out_tokens[r] = (b.val > a.val || (b.val == a.val && b.id < a.id)) ? b.id : a.id;
+            }
+        } else {
+            for (int r = 0; r < M; ++r) h_out_tokens[r] = h_best[r].id;
+        }
+    } else {
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(h_pkt, d_pkt, M * sizeof(kernels::RowFilterPacket), cudaMemcpyDeviceToHost, stream_));
+        MUSE_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        h_out_tokens.resize(M);
+        if (comm_.is_distributed()) {
+            std::vector<kernels::RowFilterPacket> peer(M);
+            comm_.exchange_small(h_pkt, peer.data(), M * sizeof(kernels::RowFilterPacket));
+            for (int r = 0; r < M; ++r) {
+                const auto& p0 = (opts_.rank == 0) ? h_pkt[r] : peer[r];
+                const auto& p1 = (opts_.rank == 0) ? peer[r]  : h_pkt[r];
+                h_out_tokens[r] = kernels::merge_filter_packets_host(
+                    p0, &p1, params.temperature, params.top_k, params.top_p, params.min_p, params.seed, start_step_pos + r);
+            }
+        } else {
+            for (int r = 0; r < M; ++r) {
+                h_out_tokens[r] = kernels::merge_filter_packets_host(
+                    h_pkt[r], nullptr, params.temperature, params.top_k, params.top_p, params.min_p, params.seed, start_step_pos + r);
+            }
+        }
+    }
+}
+
+void MuseEngine::promote_tree_fork(int pos, int src_row, int dst_row, bool has_taps) {
+    const auto& c = weights_.cfg;
+    for (int i = 0; i < c.num_layers; ++i) {
+        const int cap = weights_.layers[i].is_sliding ? swa_cap_ : full_cap_;
+        kernels::copy_kv_slot_bf16(
+            d_k_cache_[i], d_v_cache_[i],
+            weights_.kv_heads_loc, cap, c.head_dim,
+            pos + src_row, pos + dst_row, weights_.layers[i].is_sliding, stream_);
+    }
+    if (has_taps && dflash2_.active()) {
+        const size_t row_bytes = static_cast<size_t>(dflash2_.num_taps()) * c.hidden_size * sizeof(__nv_bfloat16);
+        MUSE_CUDA_CHECK(cudaMemcpyAsync(
+            reinterpret_cast<uint8_t*>(d_taps_) + static_cast<size_t>(dst_row) * row_bytes,
+            reinterpret_cast<const uint8_t*>(d_taps_) + static_cast<size_t>(src_row) * row_bytes,
+            row_bytes, cudaMemcpyDeviceToDevice, stream_));
+    }
+}
+
+// ============================================================================
+// Rank 0 Main Generate Loop: Prefix Cache + Chunked Prefill + Adaptive DFlash2
+// ============================================================================
+
+bool MuseEngine::generate(
+    const std::vector<int32_t>& prompt_tokens,
+    const SamplingParams& params,
+    GenerateResult& res,
+    TokenCallback on_token,
+    std::string* err)
+{
+    if (!initialized_ || prompt_tokens.empty()) {
+        if (err) *err = "Engine not initialized or empty prompt";
+        return false;
+    }
+    res = GenerateResult{};
+    res.prompt_tokens = static_cast<int>(prompt_tokens.size());
+    const auto t_start = Clock::now();
+
+    // 1. Exact Prefix Cache Match (both target KV and DFlash2 KV!)
+    int reuse = 0;
+    if (opts_.enable_prefix && !cached_seq_.empty()) {
+        int lim = static_cast<int>(std::min(cached_seq_.size(), prompt_tokens.size()));
+        if (lim == static_cast<int>(prompt_tokens.size())) lim = std::max(0, lim - 1); // always run >= 1 token to get logits!
+        while (reuse < lim && cached_seq_[reuse] == prompt_tokens[reuse]) ++reuse;
+        // If sliding window would have evicted needed prefix tokens, only reuse if within exact continuity
+        if (reuse > 0 && static_cast<int>(cached_seq_.size()) - reuse > 0) {
+            // Sliding window ring buffer was overwritten beyond `reuse` if `cached_seq_.size() > reuse + swa_cap_ - window`!
+            // Safe rule: exact prefix reuse when cached_seq_.size() - reuse == 0 OR cached_seq_.size() <= swa_cap_!
+            if (static_cast<int>(cached_seq_.size()) > weights_.cfg.sliding_window) {
+                reuse = 0;
+            }
+        }
+    }
+    if (reuse == 0) {
+        dflash2_.reset_kv();
+        dflash2_.reset_active_vocab();
+        cached_seq_.clear();
+        if (comm_.is_distributed()) comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+    } else {
+        // Trim DFlash2 kv_len if needed (exact when reuse == kv_len, OR safely rewind when un-wrapped inside SWA)
+        if (dflash2_.active() && dflash2_.kv_len() != reuse) {
+            if (reuse < dflash2_.kv_len() && dflash2_.kv_len() <= dflash_weights_.cfg.sliding_window) {
+                dflash2_.truncate_kv(reuse);
+                if (comm_.is_distributed()) {
+                    comm_.send_step(static_cast<uint32_t>(CtrlOp::TruncateKv));
+                    int32_t new_len = reuse;
+                    comm_.bcast_step(&new_len, sizeof(new_len));
+                }
+                cached_seq_.resize(reuse);
+            } else {
+                reuse = 0;
+                dflash2_.reset_kv();
+                dflash2_.reset_active_vocab();
+                cached_seq_.clear();
+                if (comm_.is_distributed()) comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+            }
+        } else {
+            cached_seq_.resize(reuse);
+        }
+    }
+    if (dflash2_.active()) dflash2_.note_tokens(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()));
+    res.cached_tokens = reuse;
+
+    // 2. Chunked Cold/Delta Prefill (with INT8 Tensor Cores + DFlash2 context tap commit!)
+    const int p_len = static_cast<int>(prompt_tokens.size());
+    int pos = reuse;
+    const bool use_df = dflash2_.active() && opts_.enable_dflash2;
+
+    const int df_win = use_df ? dflash_weights_.cfg.sliding_window : 0;
+    while (pos < p_len) {
+        const int chunk = std::min(max_chunk_, p_len - pos);
+        const bool is_last = (pos + chunk == p_len);
+        const int need_logits = is_last ? 1 : 0;
+        // DFlash2 only attends to its trailing `sliding_window` (2048) tokens!
+        // Skip capturing & projecting taps for prompt chunks strictly before `p_len - df_win`!
+        const bool need_df_chunk = use_df && (pos + chunk > p_len - df_win);
+
+        if (comm_.is_distributed()) {
+            comm_.send_step(static_cast<uint32_t>(CtrlOp::PrefillChunk));
+            ForwardCmd fcmd{chunk, pos, need_logits, need_df_chunk ? 1 : 0, 0, 0};
+            comm_.bcast_step(&fcmd, sizeof(fcmd));
+            comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens.data() + pos), chunk * sizeof(int32_t));
+        }
+        forward_rows(prompt_tokens.data() + pos, nullptr, chunk, pos, need_logits, need_df_chunk);
+
+        if (use_df) {
+            if (need_df_chunk) {
+                if (comm_.is_distributed()) {
+                    comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                    int32_t n_new = chunk;
+                    comm_.bcast_step(&n_new, sizeof(n_new));
+                }
+                dflash2_.commit_taps(d_taps_, chunk, stream_);
+            } else {
+                if (comm_.is_distributed()) {
+                    comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                    int32_t n_skip = -chunk; // negative => advance logical kv_len only!
+                    comm_.bcast_step(&n_skip, sizeof(n_skip));
+                }
+                dflash2_.skip_kv(chunk);
+            }
+        }
+        pos += chunk;
+    }
+
+    // Sample first generated token!
+    std::vector<int32_t> sampled;
+    if (comm_.is_distributed()) {
+        comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+        SampleCmd scmd{1, 0, p_len, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
+        comm_.bcast_step(&scmd, sizeof(scmd));
+    }
+    sample_rows(1, params, p_len, sampled, 0);
+    int32_t cur_tok = sampled[0];
+    if (dflash2_.active()) dflash2_.note_token(cur_tok);
+
+    res.ttft_ms = ms_since(t_start);
+    const int new_prompt_toks = std::max(1, p_len - reuse);
+    res.prefill_tps = static_cast<double>(new_prompt_toks) / std::max(res.ttft_ms / 1000.0, 1e-6);
+
+    cached_seq_.assign(prompt_tokens.begin(), prompt_tokens.end());
+    res.tokens.push_back(cur_tok);
+    if (on_token && !on_token(cur_tok, (!params.ignore_eos && is_eos_tok(weights_.cfg, cur_tok)) || params.max_tokens <= 1)) {
+        res.total_ms = ms_since(t_start);
+        return true;
+    }
+    if ((!params.ignore_eos && is_eos_tok(weights_.cfg, cur_tok)) || params.max_tokens <= 1) {
+        res.total_ms = ms_since(t_start);
+        return true;
+    }
+
+    // 3. Adaptive Speculative Decode Loop (DFlash2 + Prompt-Lookup + Top-2 Tree + T>0 Seeded Lossless!)
+    controller_.reset(dflash2_.active() ? dflash2_.block_size() : 0, opts_.enable_tree);
+    std::vector<int32_t> history = prompt_tokens;
+    history.push_back(cur_tok);
+    const auto t_dec0 = Clock::now();
+
+    std::vector<int32_t> draft_ids, alt_ids;
+    std::vector<float>   margins;
+
+    while (static_cast<int>(res.tokens.size()) < params.max_tokens) {
+        const int rem = params.max_tokens - static_cast<int>(res.tokens.size());
+        const bool stochastic = (params.temperature > 1e-6f);
+
+        // Determine draft depth K
+        int depth = 0;
+        bool used_lookup = false;
+        draft_ids.clear(); alt_ids.clear(); margins.clear();
+
+        if (use_df && rem >= 2) {
+            if (opts_.fixed_draft_k > 0) {
+                depth = std::min(opts_.fixed_draft_k, std::min(dflash2_.block_size(), rem - 1));
+            } else {
+                depth = controller_.choose_depth(rem, stochastic);
+            }
+        }
+
+        // Try zero-cost verbatim Prompt-Lookup/SAM first when drafting is enabled!
+        double draft_ms = 0.0;
+        if (depth > 0 && opts_.enable_lookup && opts_.fixed_draft_k == 0) {
+            int lk = controller_.try_prompt_lookup(history, depth, draft_ids);
+            if (lk >= 3) {
+                depth = lk;
+                used_lookup = true;
+            }
+        }
+
+        // Otherwise run GPU DFlash2 masked-block drafter (TP=1 or TP=2 sharded!)
+        if (depth > 0 && !used_lookup) {
+            auto td0 = Clock::now();
+            if (comm_.is_distributed()) {
+                comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashPropose));
+                ProposeCmd pcmd{cur_tok, depth, pos + 1, params.temperature, params.draw_scale, params.seed};
+                comm_.bcast_step(&pcmd, sizeof(pcmd));
+            }
+            dflash2_.propose(
+                cur_tok, depth, params.temperature, params.draw_scale, params.seed, pos + 1,
+                draft_ids, opts_.enable_tree ? &alt_ids : nullptr, opts_.enable_tree ? &margins : nullptr, stream_);
+            draft_ms = ms_since(td0);
+        }
+
+        // Pure AR step (depth == 0)
+        if (depth <= 0) {
+            auto ta0 = Clock::now();
+            if (comm_.is_distributed()) {
+                comm_.send_step(static_cast<uint32_t>(CtrlOp::ForwardStep));
+                ForwardCmd fcmd{1, pos, 1, use_df ? 1 : 0, 0, 0};
+                comm_.bcast_step(&fcmd, sizeof(fcmd));
+                comm_.bcast_step(&cur_tok, sizeof(cur_tok));
+            }
+            forward_rows(&cur_tok, nullptr, 1, pos, 1, use_df);
+            if (use_df) {
+                if (comm_.is_distributed()) {
+                    comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                    int32_t n_new = 1;
+                    comm_.bcast_step(&n_new, sizeof(n_new));
+                }
+                dflash2_.commit_taps(d_taps_, 1, stream_);
+            }
+            if (comm_.is_distributed()) {
+                comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+                SampleCmd scmd{1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
+                comm_.bcast_step(&scmd, sizeof(scmd));
+            }
+            sample_rows(1, params, pos + 1, sampled, 0);
+            controller_.observe_ar(ms_since(ta0));
+
+            cached_seq_.push_back(cur_tok);
+            ++pos;
+            cur_tok = sampled[0];
+            history.push_back(cur_tok);
+            res.tokens.push_back(cur_tok);
+            bool eos = (!params.ignore_eos && is_eos_tok(weights_.cfg, cur_tok));
+            bool fin = eos || (static_cast<int>(res.tokens.size()) >= params.max_tokens);
+            if (on_token && !on_token(cur_tok, fin)) break;
+            if (eos) break;
+            continue;
+        }
+
+        // Speculative Verification Pass (M <= 16 rows: main chain + up to 2 early top-2 tree forks!)
+        auto tv0 = Clock::now();
+        std::vector<int32_t> ver_tokens;
+        std::vector<int32_t> ver_pos;
+        std::vector<uint32_t> tree_mask;
+        int fork_at[2]   = {-1, -1};
+        int fork_node[2] = {-1, -1};
+        int num_forks    = 0;
+
+        // Trade up to 2 low-reach tail draft slots for early-position top-2 forks inside M<=16!
+        int main_depth = depth;
+        if (!used_lookup && opts_.enable_tree && !margins.empty()) {
+            num_forks = controller_.select_tree_forks(depth, stochastic, draft_ids, alt_ids, margins, fork_at);
+            if (num_forks > 0) {
+                if (1 + main_depth + num_forks > 16) {
+                    main_depth = std::max(6, 15 - num_forks);
+                }
+                // Keep only forks strictly inside main_depth
+                int kept = 0;
+                for (int f = 0; f < num_forks; ++f) {
+                    if (fork_at[f] < main_depth) fork_at[kept++] = fork_at[f];
+                }
+                num_forks = kept;
+            }
+        }
+
+        ver_tokens.reserve(16);
+        ver_tokens.push_back(cur_tok);
+        for (int j = 0; j < main_depth; ++j) ver_tokens.push_back(draft_ids[j]);
+
+        if (num_forks > 0) {
+            for (int f = 0; f < num_forks; ++f) {
+                fork_node[f] = static_cast<int>(ver_tokens.size());
+                ver_tokens.push_back(alt_ids[fork_at[f]]);
+            }
+            ver_pos.resize(ver_tokens.size());
+            tree_mask.resize(ver_tokens.size(), 0u);
+            for (int r = 0; r <= main_depth; ++r) {
+                ver_pos[r] = pos + r;
+                tree_mask[r] = (1u << (r + 1)) - 1u;
+            }
+            for (int f = 0; f < num_forks; ++f) {
+                ver_pos[fork_node[f]] = pos + fork_at[f] + 1;
+                tree_mask[fork_node[f]] = ((1u << (fork_at[f] + 1)) - 1u) | (1u << fork_node[f]);
+            }
+        }
+
+        const int M = static_cast<int>(ver_tokens.size());
+        const bool use_tree_now = (num_forks > 0);
+
+        if (comm_.is_distributed()) {
+            comm_.send_step(static_cast<uint32_t>(CtrlOp::ForwardStep));
+            ForwardCmd fcmd{M, pos, M, use_df ? 1 : 0, use_tree_now ? 1 : 0, use_tree_now ? 1 : 0};
+            comm_.bcast_step(&fcmd, sizeof(fcmd));
+            comm_.bcast_step(ver_tokens.data(), M * sizeof(int32_t));
+            if (use_tree_now) {
+                comm_.bcast_step(ver_pos.data(), M * sizeof(int32_t));
+                comm_.bcast_step(tree_mask.data(), M * sizeof(uint32_t));
+            }
+        }
+        forward_rows(
+            ver_tokens.data(),
+            use_tree_now ? ver_pos.data() : nullptr,
+            M, pos, M, use_df,
+            use_tree_now ? tree_mask.data() : nullptr);
+
+        // Sample target predictions for main-chain rows `0 .. main_depth`!
+        if (comm_.is_distributed()) {
+            comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+            SampleCmd scmd{main_depth + 1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
+            comm_.bcast_step(&scmd, sizeof(scmd));
+        }
+        sample_rows(main_depth + 1, params, pos + 1, sampled, 0);
+
+        // Exact Lossless Acceptance Verification (0-ULP identical to Pure AR for both T=0 AND seeded T>0!)
+        int accepted = 0;
+        bool tree_hit = false;
+        while (accepted < main_depth && sampled[accepted] == draft_ids[accepted]) {
+            ++accepted;
+        }
+        int32_t bonus_tok = sampled[accepted];
+        int32_t tree_extra_tok = -1;
+
+        // Check if ANY of our top-2 tree forks matched the rejection token!
+        if (use_tree_now && static_cast<int>(res.tokens.size()) + accepted + 2 <= params.max_tokens) {
+            for (int f = 0; f < num_forks; ++f) {
+                if (accepted == fork_at[f] && bonus_tok == alt_ids[fork_at[f]]) {
+                    tree_hit = true;
+                    if (comm_.is_distributed()) {
+                        comm_.send_step(static_cast<uint32_t>(CtrlOp::TreePromote));
+                        TreePromoteCmd tcmd{pos, fork_node[f], fork_at[f] + 1, use_df ? 1 : 0};
+                        comm_.bcast_step(&tcmd, sizeof(tcmd));
+                    }
+                    promote_tree_fork(pos, fork_node[f], fork_at[f] + 1, use_df);
+
+                    std::vector<int32_t> fork_sampled;
+                    if (comm_.is_distributed()) {
+                        comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+                        SampleCmd scmd{1, fork_node[f], pos + fork_at[f] + 2, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
+                        comm_.bcast_step(&scmd, sizeof(scmd));
+                    }
+                    sample_rows(1, params, pos + fork_at[f] + 2, fork_sampled, fork_node[f]);
+                    tree_extra_tok = fork_sampled[0];
+                    break;
+                }
+            }
+        }
+        double verify_ms = ms_since(tv0);
+
+        const int committed = accepted + (tree_hit ? 2 : 1);
+        if (use_df) {
+            if (comm_.is_distributed()) {
+                comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                int32_t n_new = committed;
+                comm_.bcast_step(&n_new, sizeof(n_new));
+            }
+            dflash2_.commit_taps(d_taps_, committed, stream_);
+        }
+
+        controller_.observe_spec(main_depth, accepted + (tree_hit ? 1 : 0), draft_ms, verify_ms, used_lookup, tree_hit);
+
+        // Advance logical KV cache position by `committed`
+        cached_seq_.push_back(cur_tok);
+        for (int j = 0; j < accepted; ++j) {
+            cached_seq_.push_back(draft_ids[j]);
+            if (dflash2_.active()) dflash2_.note_token(draft_ids[j]);
+        }
+        if (tree_hit) {
+            cached_seq_.push_back(bonus_tok); // bonus_tok == alt_ids[fork_at]!
+            if (dflash2_.active()) dflash2_.note_token(bonus_tok);
+        }
+        if (dflash2_.active()) dflash2_.note_token(tree_hit ? tree_extra_tok : bonus_tok);
+        pos += committed;
+
+        // Emit accepted draft tokens + bonus token (+ free tree bonus token on tree_hit!)
+        bool stop_now = false;
+        for (int j = 0; j < accepted; ++j) {
+            int32_t t = draft_ids[j];
+            history.push_back(t);
+            res.tokens.push_back(t);
+            bool eos = (!params.ignore_eos && is_eos_tok(weights_.cfg, t));
+            bool fin = eos || (static_cast<int>(res.tokens.size()) >= params.max_tokens);
+            if (on_token && !on_token(t, fin)) { stop_now = true; break; }
+            if (fin) { stop_now = true; break; }
+        }
+        if (stop_now) break;
+
+        if (tree_hit) {
+            // Emit bonus_tok (= alt_ids[fork_at]) first, then cur_tok = tree_extra_tok!
+            history.push_back(bonus_tok);
+            res.tokens.push_back(bonus_tok);
+            bool eos = (!params.ignore_eos && is_eos_tok(weights_.cfg, bonus_tok));
+            bool fin = eos || (static_cast<int>(res.tokens.size()) >= params.max_tokens);
+            if (on_token && !on_token(bonus_tok, fin)) break;
+            if (fin) break;
+            cur_tok = tree_extra_tok;
+        } else {
+            cur_tok = bonus_tok;
+        }
+        history.push_back(cur_tok);
+        res.tokens.push_back(cur_tok);
+        bool eos = (!params.ignore_eos && is_eos_tok(weights_.cfg, cur_tok));
+        bool fin = eos || (static_cast<int>(res.tokens.size()) >= params.max_tokens);
+        if (on_token && !on_token(cur_tok, fin)) break;
+        if (fin) break;
+    }
+
+    const auto t_end = Clock::now();
+    res.decode_ms = std::chrono::duration<double, std::milli>(t_end - t_dec0).count();
+    res.total_ms  = ms_since(t_start);
+    const int gen_n = static_cast<int>(res.tokens.size());
+    res.decode_tps = (gen_n > 1) ? (static_cast<double>(gen_n - 1) / std::max(res.decode_ms / 1000.0, 1e-6)) : 0.0;
+    res.spec = controller_.stats();
+    return true;
+}
+
+// ============================================================================
+// Rank 1 Lockstep Worker Loop (2x DGX Spark TP=2)
+// ============================================================================
+
+bool MuseEngine::run_worker_loop(std::string* err) {
+    if (!initialized_ || opts_.rank == 0) {
+        if (err) *err = "run_worker_loop is for Rank 1 only";
+        return false;
+    }
+    std::printf("[muse_worker] Rank %d entering lockstep loop...\n", opts_.rank);
+    std::fflush(stdout);
+
+    std::vector<int32_t> tok_buf, pos_buf;
+    std::vector<uint32_t> mask_buf;
+    std::vector<int32_t> sampled, draft_ids;
+
+    for (;;) {
+        uint32_t op_raw = 0;
+        if (!comm_.recv_op(&op_raw)) {
+            if (err) *err = "Rank 1 lost control connection";
+            return false;
+        }
+        CtrlOp op = static_cast<CtrlOp>(op_raw);
+        if (op == CtrlOp::Shutdown) {
+            std::printf("[muse_worker] Shutdown received; exiting cleanly.\n");
+            std::fflush(stdout);
+            return true;
+        }
+        if (op == CtrlOp::ResetKv) {
+            dflash2_.reset_kv();
+            dflash2_.reset_active_vocab();
+            continue;
+        }
+        if (op == CtrlOp::TruncateKv) {
+            int32_t new_len = 0;
+            if (!comm_.bcast_step(&new_len, sizeof(new_len))) return false;
+            dflash2_.truncate_kv(new_len);
+            continue;
+        }
+        if (op == CtrlOp::PrefillChunk) {
+            ForwardCmd fcmd{};
+            if (!comm_.bcast_step(&fcmd, sizeof(fcmd))) return false;
+            tok_buf.resize(fcmd.M);
+            if (!comm_.bcast_ctrl(tok_buf.data(), fcmd.M * sizeof(int32_t))) return false;
+            if (dflash2_.active()) dflash2_.note_tokens(tok_buf.data(), fcmd.M);
+            forward_rows(tok_buf.data(), nullptr, fcmd.M, fcmd.start_pos, fcmd.need_logits, fcmd.capture_taps != 0);
+            continue;
+        }
+        if (op == CtrlOp::ForwardStep) {
+            ForwardCmd fcmd{};
+            if (!comm_.bcast_step(&fcmd, sizeof(fcmd))) return false;
+            tok_buf.resize(fcmd.M);
+            if (!comm_.bcast_step(tok_buf.data(), fcmd.M * sizeof(int32_t))) return false;
+            if (fcmd.has_positions) {
+                pos_buf.resize(fcmd.M);
+                if (!comm_.bcast_step(pos_buf.data(), fcmd.M * sizeof(int32_t))) return false;
+            }
+            if (fcmd.has_tree_mask) {
+                mask_buf.resize(fcmd.M);
+                if (!comm_.bcast_step(mask_buf.data(), fcmd.M * sizeof(uint32_t))) return false;
+            }
+            forward_rows(
+                tok_buf.data(),
+                fcmd.has_positions ? pos_buf.data() : nullptr,
+                fcmd.M, fcmd.start_pos, fcmd.need_logits, fcmd.capture_taps != 0,
+                fcmd.has_tree_mask ? mask_buf.data() : nullptr);
+            continue;
+        }
+        if (op == CtrlOp::Sample) {
+            SampleCmd scmd{};
+            if (!comm_.bcast_step(&scmd, sizeof(scmd))) return false;
+            SamplingParams sp{};
+            sp.temperature = scmd.temperature;
+            sp.top_k = scmd.top_k; sp.top_p = scmd.top_p; sp.min_p = scmd.min_p; sp.seed = scmd.seed;
+            sample_rows(scmd.M, sp, scmd.start_step_pos, sampled, scmd.logit_row_off);
+            continue;
+        }
+        if (op == CtrlOp::TreePromote) {
+            TreePromoteCmd tcmd{};
+            if (!comm_.bcast_step(&tcmd, sizeof(tcmd))) return false;
+            promote_tree_fork(tcmd.pos, tcmd.src_row, tcmd.dst_row, tcmd.has_taps != 0);
+            continue;
+        }
+        if (op == CtrlOp::DFlashCommit) {
+            int32_t n_new = 0;
+            if (!comm_.bcast_step(&n_new, sizeof(n_new))) return false;
+            if (n_new > 0)      dflash2_.commit_taps(d_taps_, n_new, stream_);
+            else if (n_new < 0) dflash2_.skip_kv(-n_new);
+            continue;
+        }
+        if (op == CtrlOp::DFlashPropose) {
+            ProposeCmd pcmd{};
+            if (!comm_.bcast_step(&pcmd, sizeof(pcmd))) return false;
+            if (dflash2_.active()) dflash2_.note_token(pcmd.anchor_id);
+            dflash2_.propose(pcmd.anchor_id, pcmd.depth, pcmd.temperature, pcmd.draw_scale, pcmd.seed, pcmd.draft_start_pos, draft_ids, nullptr, nullptr, stream_);
+            continue;
+        }
+    }
+}
+
+} // namespace muse

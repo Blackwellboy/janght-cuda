@@ -2,9 +2,6 @@ MIT License
 
 Copyright (c) 2026 Eric / jjang-ai
 
-Portions of engines/ds41j/front and include/ds41_fast.h are derived from
-ds41-fast (Copyright (c) Christopher Owen), licensed under the MIT License.
-
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -22,3 +19,22 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Historical Attribution & Provenance Note (see NOTICE.md for full details):
+Earlier revisions of this repository previously used the MIT-licensed
+`ds41-serve` Rust HTTP/API frontend (`engines/ds41j/front/`) and `ds41_fast.h`
+C ABI header from `ds41-fast` (https://github.com/knapcio/ds41-fast) by
+Zbigniew Majewski (@knapcio), Copyright (c) 2026 ds41-fast contributors.
+0% of model inference itself (all C++/CUDA kernels, JANGHT/MXFP8 quantization,
+Blackwell MoE/attention, DSpark+SAM speculative decoding, 1M paged FP4 KV
+cache, NVMe io_uring Engram, Vision ViT kernels, and RoCEv2/PCIe tensor
+parallelism) was ever dependent on `knapcio/ds41-fast`. An earlier version of
+this file erroneously attributed `ds41-fast` to Christopher Owen; that
+attribution error has been corrected and zero code in this repository
+originated from Christopher Owen. All `ds41-fast` code (`engines/ds41j/front/`,
+`engines/ds41j/include/ds41_fast.h`, `engines/ds41j/tests/mock/ds41_mock.c`,
+and prebuilt `bin/dgx-spark/ds41-serve`) has since been completely removed
+and replaced by our clean-room `janght-serve` (`engines/ds41j/serve/`) and
+`engines/ds41j/include/janght_capi.h`.

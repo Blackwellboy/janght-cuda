@@ -1,0 +1,18 @@
+# Example 2x NVIDIA DGX Spark configuration for ./musespark
+# Set WORLD_SIZE=1 and omit RANK1_* for 1x DGX Spark operation.
+WORLD_SIZE=2
+BIN_DIR=~/musespark/bin
+LOG_DIR=~/musespark/logs
+RUN_DIR=~/musespark/run
+PYTHON_BIN=/home/eric/hf_venv/bin/python3
+TCP_PORT=29720
+
+RANK0_SSH=eric@erics-dgx-spark.local
+RANK0_HOSTNAME=spark-node0
+RANK0_VERBS=rocep1s0f0,roceP2p1s0f0
+RANK0_PEER_IP=10.10.0.2
+
+RANK1_SSH=eric@10.10.100.2
+RANK1_HOSTNAME=spark-node1
+RANK1_VERBS=rocep1s0f1,roceP2p1s0f1
+RANK1_PEER_IP=10.10.0.1

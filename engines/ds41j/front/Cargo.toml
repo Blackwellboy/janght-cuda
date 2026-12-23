@@ -1,8 +1,0 @@
-[package]
-name = "ds41-serve"
-version = "0.1.0"
-edition = "2021"
-description = "Standalone zero-dependency Rust frontend for ds41-fast (DeepSeek-V4.1-Flash-1214 on 4x DGX Spark)"
-
-[dependencies]
-# Zero external crates: builds 100% offline on Mac and ARM64 DGX Spark with rustc/cargo stdlib only!
