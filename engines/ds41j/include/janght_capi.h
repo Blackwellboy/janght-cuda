@@ -47,7 +47,8 @@ typedef enum janght_rc_t {
     JANGHT_ERR_BUSY         = -3,
     JANGHT_ERR_MISSING      = -4,
     JANGHT_ERR_MEMORY_FLOOR = -5,
-    JANGHT_ERR_INTERNAL     = -6
+    JANGHT_ERR_INTERNAL     = -6,
+    JANGHT_ERR_ENGRAM       = -7   // word-table read failed: discard the reply, restart the engine
 } janght_rc_t;
 
 /* Opaque runtime handle owning CUDA/RDMA/PCIe contexts and optional worker threads. */

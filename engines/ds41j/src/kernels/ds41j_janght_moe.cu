@@ -29,6 +29,7 @@
 #include "ds41j_comm.h"
 
 #include <cuda_bf16.h>
+#include <math_constants.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -422,6 +423,14 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
     return sqrtf(fmaxf(sp, 0.0f));
 }
 
+// Missing winners must never reach the histogram or the grouped row packer.
+// Safety case from ds41-fast 1a042ca (MIT). Independent implementation.
+__device__ __forceinline__ float router_choice(float logit, float bias, float& weight) {
+    weight = sqrt_softplus(logit);
+    const float value = weight + bias;
+    return isfinite(logit) && isfinite(value) ? value : -CUDART_INF_F;
+}
+
 // High-occupancy Blackwell 188-SM zero-atomic cooperative Router GEMV (384 CTAs x 256 threads = 16 warps/SM!)
 // Followed by zero-SMEM zero-barrier 1-warp-per-token k_moe_router_topk_from_logits (~7 us total vs 17.7 us w/ atomicAdd!)
 template <int MAX_M>
@@ -612,12 +621,12 @@ __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
     const int e1 = tid + 128;
     const int e2 = tid + 256;
 
-    float sc0 = 0.0f, sel0 = -1e38f;
-    float sc1 = 0.0f, sel1 = -1e38f;
-    float sc2 = 0.0f, sel2 = -1e38f;
-    if (e0 < E) { sc0 = sqrt_softplus(load_l(e0)); sel0 = sc0 + (active_bias ? __ldg(active_bias + e0) : 0.0f); }
-    if (e1 < E) { sc1 = sqrt_softplus(load_l(e1)); sel1 = sc1 + (active_bias ? __ldg(active_bias + e1) : 0.0f); }
-    if (e2 < E) { sc2 = sqrt_softplus(load_l(e2)); sel2 = sc2 + (active_bias ? __ldg(active_bias + e2) : 0.0f); }
+    float sc0 = 0.0f, sel0 = -CUDART_INF_F;
+    float sc1 = 0.0f, sel1 = -CUDART_INF_F;
+    float sc2 = 0.0f, sel2 = -CUDART_INF_F;
+    if (e0 < E) sel0 = router_choice(load_l(e0), active_bias ? __ldg(active_bias + e0) : 0.0f, sc0);
+    if (e1 < E) sel1 = router_choice(load_l(e1), active_bias ? __ldg(active_bias + e1) : 0.0f, sc1);
+    if (e2 < E) sel2 = router_choice(load_l(e2), active_bias ? __ldg(active_bias + e2) : 0.0f, sc2);
 
     __shared__ float   s_wv[2][4];
     __shared__ int32_t s_we[2][4];
@@ -658,11 +667,11 @@ __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
             const float   wsc = s_wsc[buf][w];
             if (wv > gv || (wv == gv && we < ge)) { gv = wv; ge = we; gsc = wsc; }
         }
-        if (e0 == ge) sel0 = -1e38f;
-        if (e1 == ge) sel1 = -1e38f;
-        if (e2 == ge) sel2 = -1e38f;
+        if (e0 == ge) sel0 = -CUDART_INF_F;
+        if (e1 == ge) sel1 = -CUDART_INF_F;
+        if (e2 == ge) sel2 = -CUDART_INF_F;
         if (tid == 0) {
-            s_win_ids[k] = ge;
+            s_win_ids[k] = isfinite(gv) ? ge : E;
             s_win_wts[k] = gsc;
         }
     }
@@ -678,10 +687,12 @@ __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
                 }
             }
         }
+        // Missing winners sort last. Keep topk distinct, in-range slots with no contribution.
+        const bool complete = s_win_ids[topk - 1] < E && isfinite(wsum);
         const float inv = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
         for (int k = 0; k < topk; ++k) {
-            out_ids[static_cast<size_t>(m) * topk + k] = s_win_ids[k];
-            out_wts[static_cast<size_t>(m) * topk + k] = s_win_wts[k] * inv;
+            out_ids[static_cast<size_t>(m) * topk + k] = complete ? s_win_ids[k] : k;
+            out_wts[static_cast<size_t>(m) * topk + k] = complete ? s_win_wts[k] * inv : 0.0f;
         }
     }
 }
@@ -714,19 +725,17 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
     for (int j = 0; j < kPerLane; ++j) {
         const int e = lane + j * 32;
         if (e < E) {
-            const float sc = sqrt_softplus(__ldg(lrow + e));
-            r_sc[j]  = sc;
-            r_sel[j] = sc + (active_bias ? __ldg(active_bias + e) : 0.0f);
+            r_sel[j] = router_choice(__ldg(lrow + e), active_bias ? __ldg(active_bias + e) : 0.0f, r_sc[j]);
         } else {
             r_sc[j]  = 0.0f;
-            r_sel[j] = -1e38f;
+            r_sel[j] = -CUDART_INF_F;
         }
     }
 
     int32_t win_ids[8];
     float   win_wts[8];
     for (int k = 0; k < topk; ++k) {
-        float best_v = -1e38f;
+        float best_v = -CUDART_INF_F;
         int32_t best_e = 1000000;
         float best_sc = 0.0f;
 #pragma unroll
@@ -750,13 +759,13 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
                 best_sc = osc;
             }
         }
-        win_ids[k] = best_e;
+        win_ids[k] = isfinite(best_v) ? best_e : E;
         win_wts[k] = best_sc;
         if ((best_e & 31) == lane) {
             const int jw = best_e >> 5;
 #pragma unroll
             for (int j = 0; j < kPerLane; ++j) {
-                if (j == jw) r_sel[j] = -1e38f;
+                if (j == jw) r_sel[j] = -CUDART_INF_F;
             }
         }
     }
@@ -772,10 +781,12 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
                 }
             }
         }
+        // Missing winners sort last. Keep topk distinct, in-range slots with no contribution.
+        const bool complete = win_ids[topk - 1] < E && isfinite(wsum);
         const float inv = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
         for (int k = 0; k < topk; ++k) {
-            out_ids[m * topk + k] = win_ids[k];
-            out_wts[m * topk + k] = win_wts[k] * inv;
+            out_ids[m * topk + k] = complete ? win_ids[k] : k;
+            out_wts[m * topk + k] = complete ? win_wts[k] * inv : 0.0f;
         }
     }
 }
@@ -810,14 +821,12 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_coop(
     __shared__ float   s_win_wts[8];
 
     for (int e = tid; e < E; e += 256) {
-        const float sc = sqrt_softplus(__ldg(lrow + e));
-        s_sc[e]  = sc;
-        s_sel[e] = sc + (active_bias ? __ldg(active_bias + e) : 0.0f);
+        s_sel[e] = router_choice(__ldg(lrow + e), active_bias ? __ldg(active_bias + e) : 0.0f, s_sc[e]);
     }
     __syncthreads();
 
     for (int k = 0; k < topk; ++k) {
-        float best_v = -1e38f;
+        float best_v = -CUDART_INF_F;
         int32_t best_e = 1000000;
         float best_sc = 0.0f;
         for (int e = tid; e < E; e += 256) {
@@ -844,16 +853,16 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_coop(
         }
         __syncthreads();
         if (tid == 0) {
-            float gv = -1e38f, gsc = 0.0f;
+            float gv = -CUDART_INF_F, gsc = 0.0f;
             int32_t ge = 1000000;
             for (int w = 0; w < 8; ++w) {
                 if (s_wv[w] > gv || (s_wv[w] == gv && s_we[w] < ge)) {
                     gv = s_wv[w]; ge = s_we[w]; gsc = s_wsc[w];
                 }
             }
-            s_win_ids[k] = ge;
+            s_win_ids[k] = isfinite(gv) ? ge : E;
             s_win_wts[k] = gsc;
-            if (ge >= 0 && ge < E) s_sel[ge] = -1e38f;
+            if (ge >= 0 && ge < E) s_sel[ge] = -CUDART_INF_F;
         }
         __syncthreads();
     }
@@ -869,10 +878,12 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_coop(
                 }
             }
         }
+        // Missing winners sort last. Keep topk distinct, in-range slots with no contribution.
+        const bool complete = s_win_ids[topk - 1] < E && isfinite(wsum);
         const float inv = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
         for (int k = 0; k < topk; ++k) {
-            out_ids[m * topk + k] = s_win_ids[k];
-            out_wts[m * topk + k] = s_win_wts[k] * inv;
+            out_ids[m * topk + k] = complete ? s_win_ids[k] : k;
+            out_wts[m * topk + k] = complete ? s_win_wts[k] * inv : 0.0f;
         }
     }
 }

@@ -201,7 +201,8 @@ private:
         int start_pos = 0;
         int row_off = 0;
         int row_len = 0;
-        int fork_prefix_len = 0; // >0 only on segment 1 of Zero-Duplicate Y-Tree Fork!
+        int fork_prefix_len = 0; // >0 on Zero-Duplicate Y-Tree Fork segments!
+        int fork_parent_seg = 0; // parent main segment index in [0..n_main-1] when fork_prefix_len > 0
         int32_t prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
     };
 
@@ -323,6 +324,8 @@ private:
     int i_rank_ = 2304;
     int v_local_ = kVocabSize;
     int vocab_offset_ = 0;
+    janght_rc_t table_status_ = JANGHT_OK;
+    janght_rc_t finish_tables(janght_rc_t rc, size_t* count = nullptr);
     int engram_mode_ = 0; // 0=none, 1=local_nvme, 2=r0_bcast
     // Cross-chunk Layer-1 Engram prefetch pipeline state (0.000 ms wait on chunks 1..N!)
     bool next_l1_prefetched_ = false;

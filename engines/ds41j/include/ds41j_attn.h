@@ -51,18 +51,19 @@ struct ScoreIdx {
 };
 
 // Fixed-address device metadata for CUDA-Graph-safe decode/verify & multi-slot batching (M <= kMaxVerifyRows)
-inline constexpr int kMaxYTreeForks = 3;
+inline constexpr int kMaxYTreeForks = 8;
 
 struct BatchRowMeta {
-    int32_t slot_id[kMaxVerifyRows];    // slot index for row m in [0..M-1]
-    int32_t pos[kMaxVerifyRows];        // absolute sequence pos for row m in [0..M-1]
-    int32_t win_base_m[kMaxVerifyRows]; // starting row of this slot's segment in kv_win_cur
-    int32_t win_len[kMaxVerifyRows];    // number of rows in this slot's segment in kv_win_cur
-    int32_t num_forks;                  // 0..kMaxYTreeForks active Zero-Duplicate Y-Tree forks
-    int32_t fork_p0;                    // start_pos[0] for shared Y-Tree prefix
-    int32_t fork_slot[kMaxYTreeForks];  // fork slot id for branch f in [0..num_forks-1]
-    int32_t fork_plen[kMaxYTreeForks];  // shared prefix rows [0..fork_plen[f]-1] in kv_win_cur
-    float   trim_cap[kMaxVerifyRows];   // share of a row's expert weight that may be left out (0 = use all its experts)
+    int32_t slot_id[kMaxVerifyRows];         // slot index for row m in [0..M-1]
+    int32_t pos[kMaxVerifyRows];             // absolute sequence pos for row m in [0..M-1]
+    int32_t win_base_m[kMaxVerifyRows];      // starting row of this slot's segment in kv_win_cur
+    int32_t win_len[kMaxVerifyRows];         // number of rows in this slot's segment in kv_win_cur
+    int32_t num_forks;                       // 0..kMaxYTreeForks active Zero-Duplicate Y-Tree forks
+    int32_t fork_p0[kMaxYTreeForks];         // parent start_pos for branch f in [0..num_forks-1]
+    int32_t fork_src_row[kMaxYTreeForks];    // parent row_off in kv_win_cur for branch f in [0..num_forks-1]
+    int32_t fork_slot[kMaxYTreeForks];       // fork slot id for branch f in [0..num_forks-1]
+    int32_t fork_plen[kMaxYTreeForks];       // shared prefix rows [0..fork_plen[f]-1] from parent segment in kv_win_cur
+    float   trim_cap[kMaxVerifyRows];        // share of a row's expert weight that may be left out (0 = use all its experts)
 };
 
 struct SlotKvState {

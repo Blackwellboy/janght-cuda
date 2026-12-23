@@ -2515,9 +2515,9 @@ __global__ void __launch_bounds__(256, 4) k_kv_commit_swa_fork_meta(
     const int fslot = meta->fork_slot[f];
     const int fplen = meta->fork_plen[f];
     if (fslot < 0 || j >= fplen) return;
-    const int ring_slot = (meta->fork_p0 + j) & (kSwaWindow - 1);
+    const int ring_slot = (meta->fork_p0[f] + j) & (kSwaWindow - 1);
     __nv_bfloat16* dst = win_ring + ((static_cast<size_t>(fslot) * kNumLayers + layer_id) * kSwaWindow + ring_slot) * kHeadDim;
-    const __nv_bfloat16* src = kv_win + static_cast<size_t>(j) * kHeadDim;
+    const __nv_bfloat16* src = kv_win + static_cast<size_t>(meta->fork_src_row[f] + j) * kHeadDim;
     const int tid = threadIdx.x;
     dst[tid]       = src[tid];
     dst[tid + 256] = src[tid + 256];

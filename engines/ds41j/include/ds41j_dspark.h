@@ -84,11 +84,16 @@ struct C1StepTimeModel {
     double verify_prior_base_ms = 29.0;
     double verify_slope_ms      = 4.8;
     double verify_batch_slot_ms = 2.0;
+    double batch_base_ms        = 14.0;  // Wave 4D: concave MoE coupon-collector B>1 verify model (never poisoned by B=1 vs!)
+    double batch_exp_ms         = 0.45;  // ms per expected unique routed expert u(M) = 384*(1 - (378/384)^M)
+    double batch_lin_ms         = 0.50;  // ms per row for non-MoE dense/attn/AR work
+    double batch_scale          = 1.00;  // online multiplicative calibration (preserves concave MoE sharing curvature!)
     double draft_base_ms        = 2.2;
     double draft_per_k_ms       = 0.12;
     double draft_b_slope        = 0.25;
     int    m1_obs               = 0;
     int    verify_obs           = 0;
+    int    batch_obs            = 0;
     int    draft_obs            = 0;
 
     void init_priors(int world_size) noexcept {
@@ -97,6 +102,10 @@ struct C1StepTimeModel {
             verify_prior_base_ms = 13.0;
             verify_slope_ms      = 2.65;
             verify_batch_slot_ms = 0.65;
+            batch_base_ms        = 11.5;
+            batch_exp_ms         = 0.48;
+            batch_lin_ms         = 0.42;
+            batch_scale          = 1.00;
             draft_base_ms        = 2.05;
             draft_per_k_ms       = 0.12;
             draft_b_slope        = 0.18;
@@ -105,6 +114,10 @@ struct C1StepTimeModel {
             verify_prior_base_ms = 17.5;
             verify_slope_ms      = 3.25;
             verify_batch_slot_ms = 1.6;
+            batch_base_ms        = 14.0;
+            batch_exp_ms         = 0.34;
+            batch_lin_ms         = 0.56;
+            batch_scale          = 1.00;
             draft_base_ms        = 1.45;
             draft_per_k_ms       = 0.05;
             draft_b_slope        = 0.22;
@@ -113,12 +126,17 @@ struct C1StepTimeModel {
             verify_prior_base_ms = 27.6;
             verify_slope_ms      = 5.10;
             verify_batch_slot_ms = 2.2;
+            batch_base_ms        = 18.0;
+            batch_exp_ms         = 0.62;
+            batch_lin_ms         = 0.72;
+            batch_scale          = 1.00;
             draft_base_ms        = 2.05;
             draft_per_k_ms       = 0.08;
             draft_b_slope        = 0.25;
         }
         m1_obs     = 0;
         verify_obs = 0;
+        batch_obs  = 0;
         draft_obs  = 0;
     }
 
@@ -148,13 +166,20 @@ struct C1StepTimeModel {
         return eff_dm_fn_f(static_cast<double>(M), B);
     }
 
+    double batch_raw_ms(double M_eff) const noexcept {
+        const double m = std::max(1.0, M_eff);
+        const double u_exp = 384.0 * (1.0 - std::pow(378.0 / 384.0, m));
+        return batch_base_ms + batch_exp_ms * u_exp + batch_lin_ms * m;
+    }
+
     void observe_verify(int M, double ms, int B = 1) noexcept {
         if (M <= 0 || ms <= 0.1 || ms > 5000.0) return;
         if (B > 1) {
-            const double pred_b1 = verify_base_ms + verify_slope_ms * eff_dm_fn(M, B);
-            const double obs_extra = (ms - pred_b1) / static_cast<double>(B - 1);
-            const double clamped = std::max(0.0, std::min(3.5, obs_extra));
-            verify_batch_slot_ms = 0.85 * verify_batch_slot_ms + 0.15 * clamped;
+            const double raw = batch_raw_ms(static_cast<double>(M));
+            const double obs_sc = std::max(0.65, std::min(1.60, ms / std::max(1.0, raw)));
+            const double alpha  = (batch_obs < 8) ? 0.20 : 0.10;
+            batch_scale = (1.0 - alpha) * batch_scale + alpha * obs_sc;
+            ++batch_obs;
             return;
         }
         if (M == 1) {
@@ -202,15 +227,15 @@ struct C1StepTimeModel {
     }
 
     double verify_ms(int M, int B = 1) const noexcept {
-        const double bx = (B > 1) ? (verify_batch_slot_ms * static_cast<double>(B - 1)) : 0.0;
-        if (M <= 1) return verify_base_ms + bx;
-        return verify_base_ms + bx + verify_slope_ms * eff_dm_fn(M, B);
+        if (B > 1) return batch_scale * batch_raw_ms(static_cast<double>(M));
+        if (M <= 1) return verify_base_ms;
+        return verify_base_ms + verify_slope_ms * eff_dm_fn(M, 1);
     }
 
     double verify_ms_f(double M_eff, int B = 1) const noexcept {
-        const double bx = (B > 1) ? (verify_batch_slot_ms * static_cast<double>(B - 1)) : 0.0;
-        if (M_eff <= 1.0) return verify_base_ms + bx;
-        return verify_base_ms + bx + verify_slope_ms * eff_dm_fn_f(M_eff, B);
+        if (B > 1) return batch_scale * batch_raw_ms(M_eff);
+        if (M_eff <= 1.0) return verify_base_ms;
+        return verify_base_ms + verify_slope_ms * eff_dm_fn_f(M_eff, 1);
     }
 
     double draft_ms(int K, int B = 1) const noexcept {
@@ -437,6 +462,9 @@ struct alignas(16) DsparkUmaMarkovState {
     float   out_conf[16][8];
     int32_t alt_id[8];
     float   alt_gap[8];
+    int32_t batch_alt_id[16][8];   // Wave 4C: per-slot top-2 alternative token for Batched Y-Tree!
+    float   batch_alt_gap[16][8];  // Wave 4C: per-slot (top1 - top2) logit gap for Batched Y-Tree!
+    int32_t fork_row_base[16];     // Wave 4C: per-fork base row in R1 shortlist (b * K_r1 + jd_b + 1)
     int32_t sp_ctx[4][4];    // [slot 0..3][0..3] live trailing 4-token context for in-graph SAM Soft Prior
     int32_t sp_ctx_len[4];
     float   reach = 1.0f;         // chance, by the drafter's own confidence, that every main-chain token so far is right
@@ -605,8 +633,9 @@ public:
         int iter_blocks_override = -1
     );
 
-    // Spark UMA Wave-9.16d/10 Supercharged Batched Drafter (B=2..8):
-    //   1-Graph 3-Layer Body + Layer-0 Dedup (M_ded = B+1) + Batched 16-lane INT8 __dp4a Markov + HFD-1214 Lite!
+    // Spark UMA Wave-9.16d/10 + Wave 4C Supercharged Batched Drafter (B=2..16):
+    //   1-Graph 3-Layer Body + Layer-0 Dedup (M_ded = B+1) + Batched Top-2 INT8 __dp4a Markov +
+    //   Zero-Body Batched Y-Tree Fork Continuations + Fixed-Bucket Round-2 (K=6..10) + HFD-1214 Lite!
     void draft_block_batch_uma_v2(
         int B,
         const int* slots,
@@ -623,7 +652,9 @@ public:
         cudaStream_t stream_aux = nullptr,
         cudaEvent_t  ev_mhc_go = nullptr,
         cudaEvent_t  ev_mhc_done = nullptr,
-        cudaEvent_t  ev_shr_done = nullptr
+        cudaEvent_t  ev_shr_done = nullptr,
+        YTreeForkOut* out_forks = nullptr,
+        const float*  conf_biases = nullptr
     );
 
     // Legacy Spark UMA Iterative Multi-Round DSpark wrapper (delegates cleanly)

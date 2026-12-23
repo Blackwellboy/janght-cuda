@@ -19,6 +19,7 @@
 #include "ds41j_pf.h"
 #include "ds41j_hostt.h"
 #include "ds41j_engine.h"
+#include "ds41j_engram_status.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -714,8 +715,10 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     {
         std::string ed = find_engram_dir(cfg_.pack_path);
         const bool open_here = (!comm_.is_pcie_p2p()) || (weights_.rank == 0);
+        table_status_ = JANGHT_OK;
         bool local_ok = false;
-        if (open_here && !ed.empty() && weights_.engram_meta.valid) {
+        const bool attempted = open_here && !ed.empty() && weights_.engram_meta.valid;
+        if (attempted) {
             engram::EngramConfig ec{};
             ec.engram_dir = ed;
             // Wave 5A-1: 16 parallel io_uring workers (slot_stride=512B -> 4 MiB memlock!) + auto resident scales + 32 GiB FP8 cache!
@@ -732,6 +735,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             }
         }
         if (!comm_.is_distributed()) {
+            if (attempted && !local_ok) { destroy(); return JANGHT_ERR_ENGRAM; }
             engram_mode_ = local_ok ? 1 : 0;
         } else {
             // Barrier over TCP before RDMA allgather so Rank 1 waits cleanly while Rank 0 opens NVMe Engram
@@ -740,7 +744,9 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                 destroy();
                 return JANGHT_ERR_INTERNAL;
             }
-            int32_t my_ok = local_ok ? 1 : 0;
+            // Reject older readers before the first sample. No additional startup message.
+            constexpr int32_t table_protocol = 0x45480000;
+            int32_t my_ok = table_protocol | (local_ok ? 1 : attempted ? 2 : 0);
             int32_t all_ok[comm::kMaxWorld]{};
             if (!comm_.allgather_small(&my_ok, all_ok, sizeof(int32_t))) {
                 std::fprintf(stderr, "[ds41j] Engram allgather failed on rank %d\n", weights_.rank);
@@ -749,6 +755,12 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             }
             bool every_ok = true;
             for (int r = 0; r < weights_.world_size; ++r) {
+                if (all_ok[r] != table_protocol && all_ok[r] != (table_protocol | 1)) {
+                    std::fprintf(stderr, "[ds41j] Rank %d could not open Engram tables or uses an incompatible build. Check files and versions.\n", r);
+                    destroy();
+                    return JANGHT_ERR_ENGRAM;
+                }
+                all_ok[r] &= 1;
                 if (!all_ok[r]) every_ok = false;
             }
             if (every_ok)      engram_mode_ = 1; // Every node has local NVMe Engram
@@ -1360,6 +1372,34 @@ void Engine::forward_chunk(
     }
 
     const bool fetch_engram_here = (engram_mode_ == 1) || (engram_mode_ == 2 && weights_.rank == 0);
+    static const bool disable_row_shard =
+        (std::getenv("DS41J_DISABLE_ROW_SHARD") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_ROW_SHARD")) != 0);
+    static const bool disable_ce_overlap =
+        (std::getenv("DS41J_DISABLE_CE_OVERLAP") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_CE_OVERLAP")) != 0);
+    const int W = weights_.world_size;
+    const int rank = weights_.rank;
+    // Two Sparks take this path with the overlapped halves below, hiding RoCE exchanges behind the next half's work (including Engram scatter_bytes_from_r0!).
+    auto spark_shards = [&](int m) {
+        return comm_.ring_bulk_ok() && !disable_ce_overlap && d_embed_full_slab_ != nullptr &&
+               stream_comm_ != nullptr && stream_aux_ != nullptr && m >= 512 && (m % (W == 4 ? 16 : 8)) == 0;
+    };
+    // PR #60 (credit @Blackwellboy): Every Spark has the word tables on its own SSD: fetch only the rows this Spark puts on its GPU, packed as [half 0, half 1].
+    // The same bytes reach the GPU either way (DS41J_ENGRAM_OWN=0: fetch every row on every Spark, as before).
+    static const bool engram_own = []() { const char* e = std::getenv("DS41J_ENGRAM_OWN"); return e == nullptr || std::atoi(e) != 0; }();
+    auto own_engram = [&](int m) { return engram_own && W > 1 && engram_mode_ == 1 && !disable_row_shard && spark_shards(m); };
+    auto begin_engram = [&](int eslot, std::vector<int64_t>& rows, int m, uint8_t* dst) {
+        if (own_engram(m)) {
+            const size_t n = static_cast<size_t>(m / (2 * W)) * kEngramRowsPerTok;
+            // In place: each half's source lies at or after its destination, and half 0 is moved first.
+            for (int h = 0; h < 2; ++h) {
+                const auto from = rows.begin() + static_cast<std::ptrdiff_t>((static_cast<size_t>(h) * W + rank) * n);
+                const auto to = rows.begin() + static_cast<std::ptrdiff_t>(h * n);
+                if (from != to) std::copy(from, from + static_cast<std::ptrdiff_t>(n), to);
+            }
+            m /= W;
+        }
+        engram_.begin_prefetch_packed_fp8(eslot, rows.data(), m, dst);
+    };
     if (fetch_engram_here) {
         const bool l1_hit = next_l1_prefetched_ &&
                             next_l1_slot_ == slot_idx &&
@@ -1376,22 +1416,13 @@ void Engine::forward_chunk(
                 engram_h2d_pending_[0] = false;
             }
             engram_.hash_span(h_prev3, h_tokens, M, h_rows_l1_.data(), h_rows_l14_.data());
-            engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), M, h_engram_l1_);
+            begin_engram(0, h_rows_l1_, M, h_engram_l1_);
         }
     }
 
     // Optional per-stage GPU profiler (`DS41J_PROFILE=1`) — zero overhead when off!
     static const bool prof_on = (std::getenv("DS41J_PROFILE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE")) != 0);
-    static const bool disable_row_shard =
-        (std::getenv("DS41J_DISABLE_ROW_SHARD") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_ROW_SHARD")) != 0);
-    static const bool disable_ce_overlap =
-        (std::getenv("DS41J_DISABLE_CE_OVERLAP") != nullptr && std::atoi(std::getenv("DS41J_DISABLE_CE_OVERLAP")) != 0);
-    const int W = weights_.world_size;
-    const int rank = weights_.rank;
-    // Two Sparks take this path with the overlapped halves below, hiding RoCE exchanges behind the next half's work (including Engram scatter_bytes_from_r0!).
-    const bool spark_shard = comm_.ring_bulk_ok() && !disable_ce_overlap && d_embed_full_slab_ != nullptr &&
-                             stream_comm_ != nullptr && stream_aux_ != nullptr && M >= 512 &&
-                             (M % (W == 4 ? 16 : 8)) == 0;
+    const bool spark_shard = spark_shards(M);
     const bool use_row_shard = (!disable_row_shard && (comm_.is_pcie_p2p() || spark_shard) && W > 1 && M >= 256 && (M % W) == 0);
     // Wave 5A-4 Phase 2: 2-Half Copy-Engine `stream_comm_` Overlap across Encoder Layers 0..19!
     // Overlaps PCIe DMA collectives (Attn AG, Attn RS, FFN AG, FFN RS) behind Attention, Shared, Combine & QKV!
@@ -1583,7 +1614,7 @@ void Engine::forward_chunk(
             }
         }
         engram_.hash_span(next_prev3, next_tokens, next_M, h_rows_l1_.data(), nullptr);
-        engram_.begin_prefetch_packed_fp8(0, h_rows_l1_.data(), next_M, h_engram_l1_);
+        begin_engram(0, h_rows_l1_, next_M, h_engram_l1_);
         next_l1_prefetched_ = true;
         next_l1_slot_       = slot_idx;
         next_l1_pos_        = next_start_pos;
@@ -1633,12 +1664,19 @@ void Engine::forward_chunk(
             if (prof_ce) cudaEventRecord(ev0, stream_);
             if (fetch_engram_here && !already_scattered) {
                 const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                engram_.wait_prefetch(eslot);
+                const bool read_ok = engram_.wait_prefetch(eslot);
                 if (prof_ce) {
                     ce_eng_wait_ms[eslot] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
                 }
+                // An intermediate chunk has no sample to carry an error.
+                // Stop before uploading the failed row or saving a checkpoint.
+                if (!read_ok && logits_mode == LogitsMode::None && comm_.is_distributed())
+                    engram::stop_reader(weights_.rank, "Engram table read failed during prompt read");
                 const uint8_t* h_src = (eslot == 0) ? h_engram_l1_ : h_engram_l14_;
-                if (ce_active && engram_mode_ == 1) {
+                if (ce_active && own_engram(M)) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_src, static_cast<size_t>(M_loc) * engram::kEngramPackedTokBytes,
+                                               cudaMemcpyHostToDevice, stream_));
+                } else if (ce_active && engram_mode_ == 1) {
                     uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
                     const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
                     CUDA_CHECK(cudaMemcpyAsync(d_eb, h_src + static_cast<size_t>(rank * M_h_loc) * engram::kEngramPackedTokBytes,
@@ -1663,7 +1701,7 @@ void Engine::forward_chunk(
                         CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[1]));
                         engram_h2d_pending_[1] = false;
                     }
-                    engram_.begin_prefetch_packed_fp8(1, h_rows_l14_.data(), M, h_engram_l14_);
+                    begin_engram(1, h_rows_l14_, M, h_engram_l14_);
                     if (next_tokens != nullptr && next_M > 0) {
                         need_kick_next_l1 = true;
                     }
@@ -3344,10 +3382,11 @@ void Engine::forward_batch_meta(
 
     // 0. Ensure KV pool capacity for every segment & populate pinned BatchRowMeta + tokens
     h_row_meta_->num_forks = 0;
-    h_row_meta_->fork_p0   = 0;
     for (int f = 0; f < attn::kMaxYTreeForks; ++f) {
-        h_row_meta_->fork_slot[f] = -1;
-        h_row_meta_->fork_plen[f] = 0;
+        h_row_meta_->fork_p0[f]      = 0;
+        h_row_meta_->fork_src_row[f] = 0;
+        h_row_meta_->fork_slot[f]    = -1;
+        h_row_meta_->fork_plen[f]    = 0;
     }
     // DS41J_TRIM_OFF=0.30: replies written with thinking off leave out their lightest experts, up to 30% of a row's weight. Default 0.
     // DS41J_TRIM_ON: the same for replies with thinking on. Default 0.
@@ -3356,16 +3395,18 @@ void Engine::forward_batch_meta(
     const float* row_cap = (trim_off > 0.0f || trim_on > 0.0f) ? d_row_meta_->trim_cap : nullptr;
     for (int si = 0; si < n_segs; ++si) {
         const auto& sg = segs[si];
-        const auto& own = slots_[sg.fork_prefix_len > 0 ? segs[0].slot_idx : sg.slot_idx];
+        const int p_idx = (sg.fork_prefix_len > 0 && sg.fork_parent_seg >= 0 && sg.fork_parent_seg < si) ? sg.fork_parent_seg : 0;
+        const auto& own = slots_[sg.fork_prefix_len > 0 ? segs[p_idx].slot_idx : sg.slot_idx];
         const float cap = own.think_off ? trim_off : trim_on;
         if (!ensure_kv_capacity(sg.slot_idx, sg.start_pos + sg.row_len)) {
             die("KvPool exhausted on slot %d at seq_len=%d", sg.slot_idx, sg.start_pos + sg.row_len);
         }
         if (si >= 1 && sg.fork_prefix_len > 0 && h_row_meta_->num_forks < attn::kMaxYTreeForks) {
             const int nf = h_row_meta_->num_forks++;
-            h_row_meta_->fork_p0       = segs[0].start_pos;
-            h_row_meta_->fork_slot[nf] = sg.slot_idx;
-            h_row_meta_->fork_plen[nf] = sg.fork_prefix_len;
+            h_row_meta_->fork_p0[nf]      = segs[p_idx].start_pos;
+            h_row_meta_->fork_src_row[nf] = segs[p_idx].row_off;
+            h_row_meta_->fork_slot[nf]    = sg.slot_idx;
+            h_row_meta_->fork_plen[nf]    = sg.fork_prefix_len;
         }
         for (int j = 0; j < sg.row_len; ++j) {
             const int m = sg.row_off + j;
@@ -3891,19 +3932,34 @@ void Engine::forward_batch_meta(
             }
             if (do_kv) {
                 if (has_fork) {
-                    const auto& s0 = segs[0];
-                    attn::kv_compress_and_store(
-                        kv_pool_, aws_, s0.slot_idx, ksrc, ratio,
-                        d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle,
-                        s0.start_pos, s0.row_len, stream_, &comm_, /*ver_row_off=*/0);
-                    int v_off = s0.row_len;
-                    for (int si = 1; si < n_segs; ++si) {
+                    int n_main = 0;
+                    int M_main = 0;
+                    while (n_main < n_segs && segs[n_main].fork_prefix_len == 0) {
+                        M_main += segs[n_main].row_len;
+                        ++n_main;
+                    }
+                    if (n_main == 1) {
+                        const auto& s0 = segs[0];
+                        attn::kv_compress_and_store(
+                            kv_pool_, aws_, s0.slot_idx, ksrc, ratio,
+                            d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle,
+                            s0.start_pos, s0.row_len, stream_, &comm_, /*ver_row_off=*/0);
+                    } else {
+                        attn::kv_compress_and_store_batch(
+                            kv_pool_, aws_, n_main, b_slots, b_starts, b_offs, b_lens, M_main, ksrc, ratio,
+                            d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle, stream_, &comm_);
+                    }
+                    int v_off = M_main;
+                    for (int si = n_main; si < n_segs; ++si) {
                         const auto& sf = segs[si];
+                        const int p_idx = (sf.fork_parent_seg >= 0 && sf.fork_parent_seg < n_main) ? sf.fork_parent_seg : 0;
+                        const auto& ps = segs[p_idx];
                         const int fplen = sf.fork_prefix_len;
                         attn::kv_compress_and_store(
                             kv_pool_, aws_, sf.slot_idx, ksrc, ratio,
-                            d_x_norm_, lw, d_yarn_inv_freq_, mws_.lt_handle,
-                            s0.start_pos, fplen, stream_, &comm_, /*ver_row_off=*/v_off);
+                            d_x_norm_ + static_cast<size_t>(ps.row_off) * kHiddenSize,
+                            lw, d_yarn_inv_freq_, mws_.lt_handle,
+                            ps.start_pos, fplen, stream_, &comm_, /*ver_row_off=*/v_off);
                         v_off += fplen;
                         attn::kv_compress_and_store(
                             kv_pool_, aws_, sf.slot_idx, ksrc, ratio,
@@ -4171,7 +4227,11 @@ void Engine::sample_rows_batch(
             CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
             CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
             const size_t cbytes = static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand);
-            if (!comm_.rdma_exchange_pinned(0, cbytes)) die("sample_rows_batch RDMA inline failed");
+            auto* first = static_cast<kernels::ShardSampleCand*>(comm_.send_buf(0));
+            if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                    engram_.read_failed(), first->token_id,
+                    [&] { return comm_.rdma_exchange_pinned(0, cbytes); },
+                    [&](int r) { return static_cast<const kernels::ShardSampleCand*>(comm_.peer_recv_buf(0, r))->token_id; })) return;
             const auto* loc_c  = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
             const auto* peer_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.recv_buf(0));
             for (int i = 0; i < n_rows; ++i) {
@@ -4193,7 +4253,10 @@ void Engine::sample_rows_batch(
             for (int i = 0; i < n_rows; ++i) h_out_tokens[i] = local_c[i].token_id;
         } else {
             kernels::ShardSampleCand all_c[comm::kMaxWorld * kMaxVerifyRows]{};
-            comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+            if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                    engram_.read_failed(), local_c[0].token_id,
+                    [&] { return comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand)); },
+                    [&](int r) { return all_c[r * n_rows].token_id; })) return;
             for (int i = 0; i < n_rows; ++i) {
                 kernels::ShardSampleCand best = all_c[i];
                 for (int r = 1; r < comm_.world_size(); ++r) {
@@ -4217,7 +4280,11 @@ void Engine::sample_rows_batch(
                                     reinterpret_cast<kernels::FilterRow*>(comm_.d_send_bf16(0)), stream_);
         CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
         CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
-        if (!comm_.rdma_exchange_pinned(0, bytes)) die("sample_rows_batch filter exchange failed");
+        auto* first = static_cast<kernels::FilterRow*>(comm_.send_buf(0));
+        if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                engram_.read_failed(), first->n,
+                [&] { return comm_.rdma_exchange_pinned(0, bytes); },
+                [&](int r) { return static_cast<const kernels::FilterRow*>(comm_.peer_recv_buf(0, r))->n; })) return;
         const int nr = comm_.world_size();
         const kernels::FilterRow* by_rank[comm::kMaxWorld]{}; // rank order so all ranks sum identically
         for (int q = 0; q < nr; ++q) {
@@ -4301,7 +4368,10 @@ void Engine::sample_rows_batch(
         }
     } else {
         kernels::ShardSampleCand all_mm[comm::kMaxWorld * kMaxVerifyRows]{};
-        comm_.allgather_small(loc_mm, all_mm, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+        if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                engram_.read_failed(), loc_mm[0].token_id,
+                [&] { return comm_.allgather_small(loc_mm, all_mm, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand)); },
+                [&](int r) { return all_mm[r * n_rows].token_id; })) return;
         for (int i = 0; i < n_rows; ++i) {
             float mx = all_mm[i].max_logit;
             for (int r = 1; r < comm_.world_size(); ++r) {
@@ -4856,6 +4926,11 @@ void Engine::maybe_capture_checkpoint(int s, bool force) {
     // PR #37/#38 (credit @Blackwellboy): with exact turns, written-word points are never read back.
     if (exact_turns() && sl.read_by(cur_len) == 2) return;
     if (!force && !sl.checkpoints.empty() && sl.checkpoints.back().seq_len == cur_len) return;
+    // A parked slot can inherit shorter prefixes after its own endpoint.
+    if (!force && sl.state == SlotState::Parked) {
+        for (const auto& ck : sl.checkpoints)
+            if (ck.seq_len == cur_len && ck.read_by == sl.read_by(cur_len)) return;
+    }
     // Bound checkpoints per slot to <= 24 (~120 MiB host RAM max) by thinning intermediate ones
     if (sl.checkpoints.size() >= 24) {
         sl.checkpoints.erase(sl.checkpoints.begin() + 1);
@@ -4922,7 +4997,9 @@ void Engine::park_or_free_slot(int s, bool allow_park) {
     sl.free_vl_gpu();
     sl.sam.release(); // PR #38 (credit @Blackwellboy): free hash-table storage on finish
     if (allow_park && !sl.bypass_cache && cfg_.enable_prefix_reuse && kv_pool_.slot(s).seq_len > 0) {
-        maybe_capture_checkpoint(s, /*force=*/true);
+        // Prefill saved the prompt end. The first output is still pending in KV.
+        const bool first_pending = sl.generated == 1 && kv_pool_.slot(s).seq_len == sl.prompt_len;
+        maybe_capture_checkpoint(s, /*force=*/!first_pending);
         sl.state = SlotState::Parked;
         sl.last_used_tick = ++tick_counter_;
         sl.request_id = 0;
@@ -5315,6 +5392,7 @@ janght_rc_t Engine::submit_ex(
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) return table_status_;
     CUDA_CHECK(cudaSetDevice(device_id_));
     EngineSubmitOpts sopts{};
     if (opts) sopts = *opts;
@@ -5611,6 +5689,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
             sample_rows(1, sl.params.seed, &step0, sl.params.temperature, sl.params.top_p, sl.params.top_k,
                         &first_tok, sl.samp_ext.min_p, pf_pen.empty() ? nullptr : &pf_pen);
+            if (table_status_ != JANGHT_OK) return table_status_;
             sl.generated = 1;
             sl.pending_tok = first_tok;
             sl.tokens.push_back(first_tok);
@@ -5707,7 +5786,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             int v = std::atoi(e);
             return (v >= 16 && v <= kMaxVerifyRows) ? v : 0;
         }();
-        const int def_uma_cap = (weights_.world_size >= 4) ? 96 : ((weights_.world_size >= 2) ? 160 : 64);
+        const int def_uma_cap = (weights_.world_size >= 4) ? 112 : ((weights_.world_size >= 2) ? 160 : 64);
         const int batch_rows  = (env_uma_cap > 0) ? env_uma_cap : def_uma_cap;
         const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
         const int uma_b = std::min(B, kMaxBatchSlots);
@@ -5715,12 +5794,14 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         const int per_slot_budget = std::max(0, (uma_row_cap / uma_b) - 1);
         int rem_extra_rows = std::max(0, uma_row_cap - uma_b * (1 + per_slot_budget));
 
-        // One user: second guesses (Y-Tree forks) need free slots. Finished chats stay parked in theirs, so after DS41_MAX_SLOTS
-        // requests no slot was free and the forks stopped for good. Move the oldest parked chats to the pool, where they stay reusable.
-        if (uma_b == 1 && !disable_spec_ && n_slots > 4) {
+        // Second guesses (Y-Tree forks) need free slots for both B==1 and Batched B=2..8!
+        // Demote oldest parked chats to the decoupled pool where they stay 100% reusable.
+        if (uma_b <= 8 && !disable_spec_ && n_slots > uma_b) {
+            const int want_free = (uma_b == 1) ? dspark::YTreeForkOut::kMaxForks
+                                               : std::min(attn::kMaxYTreeForks, std::min(uma_b, n_slots - uma_b));
             int n_free = 0;
             for (const auto& x : slots_) n_free += (x.state == SlotState::Free);
-            while (n_free < dspark::YTreeForkOut::kMaxForks) {
+            while (n_free < want_free) {
                 int best = -1;
                 for (int i = 0; i < n_slots; ++i)
                     if (slots_[i].state == SlotState::Parked && (best < 0 || slots_[i].last_used_tick < slots_[best].last_used_tick)) best = i;
@@ -5822,8 +5903,12 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     const int copy_k = (judged && sam_k >= 2 && copy_learn() != 2) ? sl.adapt.copies.choose(std::min(sam_k, max_k_allowed), sam_mlen, sam_dv, plan_rate()) : 0;
                     int ck = copy_k;
                     if (copy_k > 0) use_sam_ch = true;
-                    else ck = sl.adapt.choose_k_uma(max_k_allowed, !judged && sam_k >= 2, sam_k, sam_mlen, sam_dv,
-                                                    step_tm_, uma_b, &use_sam_ch);
+                    else {
+                        // Wave 4D: At B>1, only let SAM replace neural DSpark on strong/diff-verified matches (prevents 0/8 unverified SAM hijacks!)
+                        const bool allow_sam_b = !judged && (sam_k >= 2) && ((uma_b == 1) || sam_dv || (sam_mlen >= 6));
+                        ck = sl.adapt.choose_k_uma(max_k_allowed, allow_sam_b, sam_k, sam_mlen, sam_dv,
+                                                   step_tm_, uma_b, &use_sam_ch);
+                    }
                     if (use_sam_ch && ck > 0) {
                         if (uma_b == 1 && iter_blocks_on && conf_plan_on && force_k_env < 0 && dspark_.available() &&
                             is_greedy_clean && sl.adapt.cooldown_steps == 0 &&
@@ -5907,7 +5992,8 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
 
         double draft_ms_total = 0.0;
         int total_neural_k = 0;
-        dspark::YTreeForkOut ytree_fork{};
+        dspark::YTreeForkOut slot_ytree[kMaxBatchSlots]{};
+        auto& ytree_fork = slot_ytree[0];
         if (n_neural > 0) {
             auto td0 = Clock::now();
             if (uma_b == 1 && n_neural == 1) {
@@ -5959,11 +6045,21 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 int32_t nb_out_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
                 float   nb_out_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
                 int     nb_emitted[kMaxBatchSlots]{};
-                for (int i = 0; i < n_neural; ++i) dspark_.set_draw(i, slots_[nb_slots[i]].params.temperature, slots_[nb_slots[i]].params.seed);
+                float   nb_conf_biases[kMaxBatchSlots]{};
+                dspark::YTreeForkOut nb_forks[kMaxBatchSlots]{};
+                int n_free_now = 0;
+                for (int i = 0; i < n_slots; ++i) n_free_now += (slots_[i].state == SlotState::Free);
+                const bool want_batch_ytree = (uma_b <= 12) && (n_free_now > 0) && (n_neural <= 16) && (uma_b < kMaxBatchSlots);
+                for (int i = 0; i < n_neural; ++i) {
+                    const auto& sli = slots_[nb_slots[i]];
+                    dspark_.set_draw(i, sli.params.temperature, sli.params.seed);
+                    nb_conf_biases[i] = sli.adapt.conf_bias;
+                }
                 dspark_.draft_block_batch_uma_v2(
                     n_neural, nb_slots, nb_anchors, nb_pos, nb_req_k,
                     mws_, moe_ws_, comm_, nb_out_toks, nb_out_conf, nb_emitted, stream_,
-                    stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_);
+                    stream_aux_, ev_mhc_go_, ev_mhc_done_, ev_shr_done_,
+                    want_batch_ytree ? nb_forks : nullptr, nb_conf_biases);
                 for (int i = 0; i < n_neural; ++i) {
                     const int b   = nb_idx[i];
                     const int sid = b_slots[b];
@@ -5976,6 +6072,38 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                         b_draft_toks[b][j]   = nb_out_toks[i][j];
                         b_draft_conf[b][j]   = nb_out_conf[i][j];
                         b_draft_is_sam[b][j] = 0u;
+                    }
+                    const bool allow_yt_b = want_batch_ytree &&
+                        (sl.params.temperature <= 1e-6f || spec_temp(uma_b)) &&
+                        (sl.samp_ext.repetition_penalty == 1.0f &&
+                         sl.samp_ext.presence_penalty == 0.0f &&
+                         sl.samp_ext.frequency_penalty == 0.0f);
+                    if (allow_yt_b && nb_forks[i].num_forks > 0) {
+                        slot_ytree[b] = nb_forks[i];
+                        // Free CPU SAM chaining on the batched fork branch!
+                        auto& fb = slot_ytree[b].forks[0];
+                        if (!chain_off() && cfg_.enable_sam_draft && fb.fork_len > 0 && fb.fork_len < 10 &&
+                            fb.fork_toks[fb.fork_len - 1] != kEosTokenId) {
+                            int32_t fork_ctx[32]{};
+                            int ctx_n = 0;
+                            for (int j = 0; j < fb.fork_depth && ctx_n < 16; ++j) fork_ctx[ctx_n++] = b_draft_toks[b][j];
+                            for (int j = 0; j < fb.fork_len && ctx_n < 32; ++j) fork_ctx[ctx_n++] = fb.fork_toks[j];
+                            int fmlen = 0;
+                            bool fdv = false;
+                            const int fcap = std::min(10 - fb.fork_len, 6);
+                            int fck = sl.sam.draft_with_suffix(
+                                fork_ctx, ctx_n, fcap, fb.fork_toks + fb.fork_len,
+                                chain_min_match(), &fmlen, &fdv);
+                            if (fck > 0 && (fdv || fmlen >= 5)) {
+                                const float cval = fdv ? 0.96f : 0.82f;
+                                for (int c = 0; c < fck; ++c) {
+                                    const int idx = fb.fork_len + c;
+                                    fb.fork_cont_conf[idx - 1] = cval;
+                                    fb.fork_is_sam[idx]        = 1u;
+                                }
+                                fb.fork_len += fck;
+                            }
+                        }
                     }
                     if (!chain_off() && cfg_.enable_sam_draft && ke > 0 && ke < b_max_k[b] &&
                         b_draft_toks[b][ke - 1] != kEosTokenId) {
@@ -6000,23 +6128,42 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             draft_ms_total = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
         }
 
-        // Per-Token Platt-Calibrated mtp_2_confidence_head Renewal Planner (BOTH B == 1 + Y-Tree AND Batched B >= 2!)
+        // Per-Token Platt-Calibrated mtp_2_confidence_head Renewal Planner (BOTH B == 1 + Y-Tree AND Batched B >= 2 + Batched Y-Tree!)
         hostt::lap(hostt::kDraft);
         int orig_neural_k[kMaxBatchSlots]{};
         for (int b = 0; b < uma_b; ++b) orig_neural_k[b] = b_neural_k[b];
 
         if (uma_b > 1 && n_neural > 0 && conf_plan_on && force_k_env < 0) {
-            int32_t best_km[kMaxBatchSlots]{};
-            for (int b = 0; b < uma_b; ++b) best_km[b] = b_k[b];
+            struct BatchPlanMsg {
+                int32_t km[kMaxBatchSlots]{};
+                int32_t fl[kMaxBatchSlots]{};
+            } bplan{};
+            for (int b = 0; b < uma_b; ++b) {
+                bplan.km[b] = b_k[b];
+                bplan.fl[b] = (slot_ytree[b].num_forks > 0) ? slot_ytree[b].forks[0].fork_len : 0;
+            }
             if (weights_.rank == 0) {
                 double p_slot[kMaxBatchSlots][kMaxDraftPerSlot]{};
                 double reach_slot[kMaxBatchSlots][kMaxDraftPerSlot + 1]{};
-                int cur_km[kMaxBatchSlots]{};
-                int cap_km[kMaxBatchSlots]{};
+                double fgain_b[kMaxBatchSlots][17]{};
+                int    fflim_b[kMaxBatchSlots]{};
+                int    fjd_b[kMaxBatchSlots]{};
+                bool   fok_b[kMaxBatchSlots]{};
+                int    cur_km[kMaxBatchSlots]{};
+                int    cap_km[kMaxBatchSlots]{};
+                int    cur_fl[kMaxBatchSlots]{};
+                int n_free_slots = 0;
+                for (int i = 0; i < n_slots; ++i) n_free_slots += (slots_[i].state == SlotState::Free);
+                const int max_active_forks = std::min({attn::kMaxYTreeForks, n_free_slots, std::max(0, kMaxBatchSlots - uma_b)});
+
                 int M_cur = 0;
+                int snap_used = 0;
                 double E_cur = 0.0;
+                double eff_M = 0.0;
                 for (int b = 0; b < uma_b; ++b) {
                     const auto& slb = slots_[b_slots[b]];
+                    const int rem_ctx_b = static_cast<int>(cfg_.max_ctx_len) - b_pos[b] - 1;
+                    const int rem_gen_b = (slb.params.max_tokens > 0) ? (slb.params.max_tokens - slb.generated) : 1000000;
                     if (!b_used_sam[b] && b_neural_k[b] > 0) {
                         const int ke = b_neural_k[b];
                         const int kt = b_k[b];
@@ -6032,14 +6179,50 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                             p_slot[b][j] = b_chain_diff_ver[b] ? chain_p(0.95) : chain_p(0.80);
                             reach_slot[b][j + 1] = reach_slot[b][j] * p_slot[b][j];
                         }
+                        if (max_active_forks > 0 && slot_ytree[b].num_forks > 0) {
+                            const auto& fb = slot_ytree[b].forks[0];
+                            const int jd = fb.fork_depth;
+                            if (fb.fork_len > 0 && jd < ke && jd <= 4 && p_slot[b][jd] >= 0.15) {
+                                const double r2 = std::exp(-0.85 * static_cast<double>(fb.gap));
+                                const double tie_scale = std::min(1.0, p_slot[b][jd] / 0.35);
+                                const double p_alt_cond = std::max(0.02, std::min(0.58, 0.62 * r2 * tie_scale));
+                                const double p_fork_hit = reach_slot[b][jd] * (1.0 - p_slot[b][jd]) * p_alt_cond;
+                                double q_cum = 1.0;
+                                fgain_b[b][0] = 0.0;
+                                fgain_b[b][1] = p_fork_hit;
+                                const int f_lim = std::min({fb.fork_len, 8, std::max(0, rem_ctx_b - jd), std::max(0, rem_gen_b - jd)});
+                                for (int fl = 2; fl <= f_lim; ++fl) {
+                                    double pf_step;
+                                    if (fb.fork_is_sam[fl - 1]) {
+                                        pf_step = static_cast<double>(fb.fork_cont_conf[fl - 2]);
+                                    } else {
+                                        const double qc = static_cast<double>(slb.adapt.calibrate_conf(fb.fork_cont_conf[fl - 2]));
+                                        const int pos_idx = std::min(dspark::AdaptiveDepthController::kUmaTrackMax - 1, jd + fl - 1);
+                                        const double qe = std::max(0.02, std::min(0.98, static_cast<double>(slb.adapt.ema_pos_acc[pos_idx])));
+                                        pf_step = 0.85 * qc + 0.15 * qe;
+                                    }
+                                    q_cum *= pf_step;
+                                    fgain_b[b][fl] = fgain_b[b][fl - 1] + p_fork_hit * q_cum;
+                                }
+                                if (f_lim >= 1) {
+                                    fflim_b[b] = f_lim;
+                                    fjd_b[b]   = jd;
+                                    fok_b[b]   = true;
+                                }
+                            }
+                        }
                         cur_km[b] = 0;
-                        cap_km[b] = (p_slot[b][0] < 0.25) ? std::min(kt, 1) : kt;
+                        cap_km[b] = (p_slot[b][0] < 0.25 && !fok_b[b]) ? std::min(kt, 1) : kt;
                         M_cur += 1;
+                        snap_used += 1;
+                        eff_M += 1.0;
                         E_cur += 1.0;
                     } else {
                         cur_km[b] = b_k[b];
                         cap_km[b] = b_k[b];
                         M_cur += 1 + b_k[b];
+                        snap_used += 1 + b_k[b];
+                        eff_M += static_cast<double>(1 + b_k[b]);
                         double r = 1.0;
                         E_cur += 1.0;
                         const double ps = b_used_sam[b] ? 0.92 : 0.65;
@@ -6050,62 +6233,106 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 const double env_rm = multi_row_ms();
                 const bool use_2x_lin = (env_rm > 0.0);
                 const double row_ms_v = (env_rm > 0.0) ? env_rm : 4.2;
-                const auto pass_ms = [&](int M) { return use_2x_lin ? (24.0 + row_ms_v * M) : step_tm_.verify_ms(M, uma_b); };
+                const auto pass_ms_f = [&](double M) { return use_2x_lin ? (24.0 + row_ms_v * M) : step_tm_.verify_ms_f(M, uma_b); };
                 static const int batch_bucket_env = []() {
                     const char* e = std::getenv("DS41J_BATCH_BUCKET");
                     return e ? std::atoi(e) : -1;
                 }();
                 const bool use_bucket = (batch_bucket_env >= 0) ? (batch_bucket_env != 0) : (uma_b >= 4);
                 const int bucket_step = (uma_b >= 16) ? 16 : ((weights_.world_size >= 2 && uma_b >= 5) ? 8 : 4);
-                const double min_gain = use_bucket ? 0.015 : 0.04;
-                double best_rate = E_cur / (t_draft_paid + pass_ms(M_cur));
+                const double min_gain = use_bucket ? 0.015 : 0.035;
+                double best_rate = E_cur / (t_draft_paid + pass_ms_f(eff_M));
                 double best_bkt_rate = -1.0;
                 int32_t best_bkt_km[kMaxBatchSlots]{};
-                for (int b = 0; b < uma_b; ++b) best_km[b] = cur_km[b];
+                int32_t best_bkt_fl[kMaxBatchSlots]{};
+                for (int b = 0; b < uma_b; ++b) { bplan.km[b] = cur_km[b]; bplan.fl[b] = 0; }
                 if (use_bucket && (M_cur % bucket_step) == 0) {
                     best_bkt_rate = best_rate;
-                    for (int b = 0; b < uma_b; ++b) best_bkt_km[b] = cur_km[b];
+                    for (int b = 0; b < uma_b; ++b) { best_bkt_km[b] = cur_km[b]; best_bkt_fl[b] = 0; }
                 }
+                int active_f = 0;
                 while (M_cur < uma_row_cap) {
                     int best_b = -1;
-                    double best_gain = 0.0;
+                    bool best_is_fork = false;
+                    double best_ratio = 0.0;
+                    double best_dg = 0.0;
+                    double best_dm = 1.0;
                     for (int b = 0; b < uma_b; ++b) {
-                        if (cur_km[b] < cap_km[b]) {
-                            const double gain = reach_slot[b][cur_km[b] + 1];
-                            if (gain > best_gain) { best_gain = gain; best_b = b; }
+                        if (cur_km[b] < cap_km[b] && snap_used + 1 <= kMaxVerifyRows) {
+                            const double dg = reach_slot[b][cur_km[b] + 1];
+                            if (dg > best_ratio) {
+                                best_ratio = dg;
+                                best_dg = dg;
+                                best_dm = 1.0;
+                                best_b = b;
+                                best_is_fork = false;
+                            }
+                        }
+                        if (fok_b[b] && cur_km[b] > fjd_b[b] && cur_fl[b] < fflim_b[b]) {
+                            if (cur_fl[b] == 0 && active_f >= max_active_forks) continue;
+                            const int snap_need = (cur_fl[b] == 0) ? (1 + fjd_b[b] + 1) : 1;
+                            if (snap_used + snap_need > kMaxVerifyRows) continue;
+                            const double dg = fgain_b[b][cur_fl[b] + 1] - fgain_b[b][cur_fl[b]];
+                            const double dm = (cur_fl[b] == 0) ? 0.78 : 0.88;
+                            const double ratio = dg / dm;
+                            if (ratio > best_ratio) {
+                                best_ratio = ratio;
+                                best_dg = dg;
+                                best_dm = dm;
+                                best_b = b;
+                                best_is_fork = true;
+                            }
                         }
                     }
-                    if (best_b < 0 || best_gain < min_gain) break;
-                    cur_km[best_b]++;
+                    if (best_b < 0 || best_dg < min_gain) break;
+                    if (best_is_fork) {
+                        if (cur_fl[best_b] == 0) {
+                            ++active_f;
+                            snap_used += 1 + fjd_b[best_b] + 1;
+                        } else {
+                            snap_used += 1;
+                        }
+                        cur_fl[best_b]++;
+                    } else {
+                        cur_km[best_b]++;
+                        snap_used += 1;
+                    }
                     M_cur++;
-                    E_cur += best_gain;
-                    const double rate = E_cur / (t_draft_paid + pass_ms(M_cur));
+                    eff_M += best_dm;
+                    E_cur += best_dg;
+                    const double rate = E_cur / (t_draft_paid + pass_ms_f(eff_M));
                     if (rate > best_rate) {
                         best_rate = rate;
-                        for (int b = 0; b < uma_b; ++b) best_km[b] = cur_km[b];
+                        for (int b = 0; b < uma_b; ++b) { bplan.km[b] = cur_km[b]; bplan.fl[b] = cur_fl[b]; }
                     }
                     if (use_bucket && (M_cur % bucket_step) == 0 && rate > best_bkt_rate) {
                         best_bkt_rate = rate;
-                        for (int b = 0; b < uma_b; ++b) best_bkt_km[b] = cur_km[b];
+                        for (int b = 0; b < uma_b; ++b) { best_bkt_km[b] = cur_km[b]; best_bkt_fl[b] = cur_fl[b]; }
                     }
                 }
                 // Snap B>=4 to clean multiple-of-8 (B>=5) / multiple-of-4 (B==4) CUDA Graph buckets (0-ULP exact!)
                 if (use_bucket && best_bkt_rate >= 0.90 * best_rate) {
                     best_rate = best_bkt_rate;
-                    for (int b = 0; b < uma_b; ++b) best_km[b] = best_bkt_km[b];
+                    for (int b = 0; b < uma_b; ++b) { bplan.km[b] = best_bkt_km[b]; bplan.fl[b] = best_bkt_fl[b]; }
                 }
                 if (use_2x_lin) {
-                    g_multi_gain = 0.9 * g_multi_gain + 0.1 * best_rate * pass_ms(uma_b) / uma_b;
+                    g_multi_gain = 0.9 * g_multi_gain + 0.1 * best_rate * pass_ms_f(static_cast<double>(uma_b)) / uma_b;
                     if (g_multi_gain < 1.0) g_multi_pause = 12;
                 }
             }
             if (comm_.is_distributed()) {
-                comm_.bcast_step(best_km, static_cast<size_t>(uma_b) * sizeof(int32_t));
+                comm_.bcast_step(&bplan, sizeof(bplan));
             }
             for (int b = 0; b < uma_b; ++b) {
                 if (!b_used_sam[b] && b_neural_k[b] > 0) {
-                    b_k[b] = best_km[b];
-                    b_neural_k[b] = std::min(b_neural_k[b], best_km[b]);
+                    b_k[b] = bplan.km[b];
+                    b_neural_k[b] = std::min(b_neural_k[b], bplan.km[b]);
+                    if (slot_ytree[b].num_forks > 0) {
+                        auto& fb = slot_ytree[b].forks[0];
+                        fb.fork_len = (bplan.km[b] > fb.fork_depth) ? bplan.fl[b] : 0;
+                    }
+                } else {
+                    slot_ytree[b].num_forks = 0;
                 }
             }
         }
@@ -6327,75 +6554,91 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             total_M += row_len;
         }
 
-        constexpr int kMaxF = dspark::YTreeForkOut::kMaxForks;
+        constexpr int kMaxExecF = attn::kMaxYTreeForks;
         int B_exec = uma_b;
         int num_forks_exec = 0;
-        int fork_src_idx[kMaxF]{};
-        int fork_sids[kMaxF] = {-1, -1, -1};
-        int fork_row_offs[kMaxF] = {-1, -1, -1};
-        int fork_len_effs[kMaxF]{};
-        int fork_jds[kMaxF]{};
-        int fork_snap_offs[kMaxF]{};
+        int fork_parent_b[kMaxExecF]{};
+        int fork_src_idx[kMaxExecF]{};
+        int fork_sids[kMaxExecF]{};
+        int fork_row_offs[kMaxExecF]{};
+        int fork_len_effs[kMaxExecF]{};
+        int fork_jds[kMaxExecF]{};
+        int fork_snap_offs[kMaxExecF]{};
+        for (int i = 0; i < kMaxExecF; ++i) { fork_sids[i] = -1; fork_row_offs[i] = -1; }
         int total_fork_rows = 0;
-        if (uma_b == 1 && !b_used_sam[0] && ytree_fork.num_forks > 0) {
-            const auto& sl0 = slots_[b_slots[0]];
-            const int rem_ctx0 = static_cast<int>(cfg_.max_ctx_len) - b_pos[0] - 1;
-            const int rem_gen0 = (sl0.params.max_tokens > 0) ? (sl0.params.max_tokens - sl0.generated) : 1000000;
+        const int M_main_exec = total_M;
+        int fork_snap_cur = M_main_exec;
+        {
             bool used_free[kMaxBatchSlots * 8]{};
-            for (int f = 0; f < ytree_fork.num_forks && f < kMaxF && num_forks_exec < attn::kMaxYTreeForks; ++f) {
-                const auto& fb = ytree_fork.forks[f];
-                const int fjd = fb.fork_depth;
-                if (fb.fork_len <= 0 || b_k[0] <= fjd || fjd > 7) continue;
-                const int max_flen = std::min({fb.fork_len, 24 - total_M,
-                                               std::max(0, rem_ctx0 - fjd), std::max(0, rem_gen0 - fjd)});
-                if (max_flen < 1) continue;
-                int fsid = -1;
-                for (int i = n_slots - 1; i >= 0; --i) {
-                    if (slots_[i].state == SlotState::Free && (i >= kMaxBatchSlots * 8 || !used_free[i])) {
-                        fsid = i;
-                        break;
+            const int row_lim_fork = (uma_b == 1) ? 24 : uma_row_cap;
+            for (int b = 0; b < uma_b; ++b) {
+                if (b_used_sam[b] || slot_ytree[b].num_forks <= 0) continue;
+                const auto& slb = slots_[b_slots[b]];
+                const int rem_ctx_b = static_cast<int>(cfg_.max_ctx_len) - b_pos[b] - 1;
+                const int rem_gen_b = (slb.params.max_tokens > 0) ? (slb.params.max_tokens - slb.generated) : 1000000;
+                const int max_f_b = (uma_b == 1) ? dspark::YTreeForkOut::kMaxForks : 1;
+                for (int f = 0; f < slot_ytree[b].num_forks && f < max_f_b &&
+                                num_forks_exec < kMaxExecF && B_exec < kMaxBatchSlots; ++f) {
+                    const auto& fb = slot_ytree[b].forks[f];
+                    const int fjd = fb.fork_depth;
+                    if (fb.fork_len <= 0 || b_k[b] <= fjd || fjd > 7) continue;
+                    const int fplen = 1 + fjd;
+                    const int max_flen = std::min({fb.fork_len, row_lim_fork - total_M,
+                                                   kMaxVerifyRows - fork_snap_cur - fplen,
+                                                   std::max(0, rem_ctx_b - fjd), std::max(0, rem_gen_b - fjd)});
+                    if (max_flen < 1) continue;
+                    int fsid = -1;
+                    for (int i = n_slots - 1; i >= 0; --i) {
+                        if (slots_[i].state == SlotState::Free && (i >= kMaxBatchSlots * 8 || !used_free[i])) {
+                            fsid = i;
+                            break;
+                        }
                     }
-                }
-                if (fsid < 0) break;
-                if (!kv_pool_.fork_prefix(b_slots[0], fsid, b_pos[0], stream_)) continue;
-                if (fsid < kMaxBatchSlots * 8) used_free[fsid] = true;
+                    if (fsid < 0) break;
+                    if (!kv_pool_.fork_prefix(b_slots[b], fsid, b_pos[b], stream_)) continue;
+                    if (fsid < kMaxBatchSlots * 8) used_free[fsid] = true;
 
-                const int fi = num_forks_exec++;
-                fork_src_idx[fi]  = f;
-                fork_sids[fi]     = fsid;
-                fork_row_offs[fi] = total_M;
-                fork_len_effs[fi] = max_flen;
-                fork_jds[fi]      = fjd;
-                const int fplen   = 1 + fjd;
-                auto& sg = segs_u[1 + fi];
-                sg.slot_idx        = fsid;
-                sg.start_pos       = b_pos[0] + fplen;
-                sg.row_off         = total_M;
-                sg.row_len         = max_flen;
-                sg.fork_prefix_len = fplen;
-                for (int fj = 0; fj < max_flen; ++fj) batch_toks_u[total_M + fj] = fb.fork_toks[fj];
-                int32_t hchain[16]{};
-                hchain[0] = segs_u[0].prev3[0];
-                hchain[1] = segs_u[0].prev3[1];
-                hchain[2] = segs_u[0].prev3[2];
-                hchain[3] = sl0.pending_tok;
-                for (int j = 0; j < fjd; ++j) hchain[4 + j] = b_draft_toks[0][j];
-                const int hlen = 4 + fjd;
-                sg.prev3[0] = hchain[hlen - 3];
-                sg.prev3[1] = hchain[hlen - 2];
-                sg.prev3[2] = hchain[hlen - 1];
-                for (int fj = 0; fj < max_flen; ++fj) {
-                    const int m = total_M + fj;
-                    row_seeds_u[m] = sl0.params.seed;
-                    row_steps_u[m] = static_cast<uint64_t>(b_pos[0] + fplen + 1 + fj);
-                    row_temps_u[m] = sl0.params.temperature;
-                    row_topps_u[m] = sl0.params.top_p;
-                    row_topks_u[m] = sl0.params.top_k;
-                    row_minps_u[m] = sl0.samp_ext.min_p;
+                    const int fi = num_forks_exec++;
+                    fork_parent_b[fi]  = b;
+                    fork_src_idx[fi]   = f;
+                    fork_sids[fi]      = fsid;
+                    fork_row_offs[fi]  = total_M;
+                    fork_len_effs[fi]  = max_flen;
+                    fork_jds[fi]       = fjd;
+                    fork_snap_offs[fi] = fork_snap_cur;
+                    fork_snap_cur     += fplen + max_flen;
+
+                    auto& sg = segs_u[uma_b + fi];
+                    sg.slot_idx        = fsid;
+                    sg.start_pos       = b_pos[b] + fplen;
+                    sg.row_off         = total_M;
+                    sg.row_len         = max_flen;
+                    sg.fork_prefix_len = fplen;
+                    sg.fork_parent_seg = b;
+                    for (int fj = 0; fj < max_flen; ++fj) batch_toks_u[total_M + fj] = fb.fork_toks[fj];
+                    int32_t hchain[16]{};
+                    hchain[0] = segs_u[b].prev3[0];
+                    hchain[1] = segs_u[b].prev3[1];
+                    hchain[2] = segs_u[b].prev3[2];
+                    hchain[3] = slb.pending_tok;
+                    for (int j = 0; j < fjd; ++j) hchain[4 + j] = b_draft_toks[b][j];
+                    const int hlen = 4 + fjd;
+                    sg.prev3[0] = hchain[hlen - 3];
+                    sg.prev3[1] = hchain[hlen - 2];
+                    sg.prev3[2] = hchain[hlen - 1];
+                    for (int fj = 0; fj < max_flen; ++fj) {
+                        const int m = total_M + fj;
+                        row_seeds_u[m] = slb.params.seed;
+                        row_steps_u[m] = static_cast<uint64_t>(b_pos[b] + fplen + 1 + fj);
+                        row_temps_u[m] = slb.params.temperature;
+                        row_topps_u[m] = slb.params.top_p;
+                        row_topks_u[m] = slb.params.top_k;
+                        row_minps_u[m] = slb.samp_ext.min_p;
+                    }
+                    total_M += max_flen;
+                    total_fork_rows += max_flen;
+                    B_exec = uma_b + num_forks_exec;
                 }
-                total_M += max_flen;
-                total_fork_rows += max_flen;
-                B_exec = 1 + num_forks_exec;
             }
         }
 
@@ -6425,14 +6668,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 kv_pool_.snapshot_verify_rows(segs_u[b].slot_idx, segs_u[b].start_pos, segs_u[b].row_off, segs_u[b].row_len, stream_);
             }
         }
-        {
-            int snap_off = segs_u[0].row_len;
-            for (int fi = 0; fi < num_forks_exec; ++fi) {
-                fork_snap_offs[fi] = snap_off;
-                const int f_tot = segs_u[1 + fi].fork_prefix_len + fork_len_effs[fi];
-                kv_pool_.snapshot_verify_rows(fork_sids[fi], b_pos[0], snap_off, f_tot, stream_);
-                snap_off += f_tot;
-            }
+        for (int fi = 0; fi < num_forks_exec; ++fi) {
+            const int pb = fork_parent_b[fi];
+            const int f_tot = segs_u[uma_b + fi].fork_prefix_len + fork_len_effs[fi];
+            kv_pool_.snapshot_verify_rows(fork_sids[fi], b_pos[pb], fork_snap_offs[fi], f_tot, stream_);
         }
 
         bool all_greedy_exact = true;
@@ -6496,6 +6735,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         int32_t all_target_toks[kMaxVerifyRows]{};
         sample_rows_batch(total_M, row_seeds_u, row_steps_u, row_temps_u, row_topps_u, row_topks_u,
                           all_target_toks, row_minps_u, batch_pen_u.empty() ? nullptr : &batch_pen_u);
+        if (table_status_ != JANGHT_OK) return table_status_;
         hostt::lap(hostt::kVerify);
         const double verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
 
@@ -6509,8 +6749,9 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         }
 
         // Verify, commit partial KV / adopt winning Multi-Fork Y-Tree branch, update HFD & Platt EMA, seed DSpark, emit tokens!
-        int  win_fi = -1;
+        int  win_fi0 = -1;
         int  dbg_n_acc0 = 0;
+        int  dbg_fork_wins = 0;
         int32_t merged_fork_drafts[32]{};
         uint8_t merged_fork_is_sam[32]{};
         int seed_slots[kMaxVerifyRows]{}, seed_offs[kMaxVerifyRows]{}, seed_starts[kMaxVerifyRows]{}, seed_commits[kMaxVerifyRows]{};
@@ -6535,21 +6776,26 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             const int32_t* active_drafts = b_draft_toks[b];
             const uint8_t* active_is_sam = b_draft_is_sam[b];
 
-            if (b == 0 && num_forks_exec > 0) {
+            int win_fi_b = -1;
+            int b_fork_rows = 0;
+            if (num_forks_exec > 0) {
                 for (int fi = 0; fi < num_forks_exec; ++fi) {
+                    if (fork_parent_b[fi] != b) continue;
+                    b_fork_rows += fork_len_effs[fi];
+                    if (win_fi_b >= 0) continue;
                     const int fjd = fork_jds[fi];
-                    const auto& fb = ytree_fork.forks[fork_src_idx[fi]];
+                    const auto& fb = slot_ytree[b].forks[fork_src_idx[fi]];
                     if (n_acc == fjd && fork_sids[fi] >= 0 && fork_len_effs[fi] > 0 &&
                         all_target_toks[ro + fjd] == fb.fork_toks[0]) {
-                        win_fi = fi;
+                        win_fi_b = fi;
                         int fork_acc = 1;
                         for (int fj = 1; fj < fork_len_effs[fi]; ++fj) {
                             if (all_target_toks[fork_row_offs[fi] + fj - 1] == fb.fork_toks[fj]) ++fork_acc;
                             else break;
                         }
                         for (int j = 0; j < fjd; ++j) {
-                            merged_fork_drafts[j] = b_draft_toks[0][j];
-                            merged_fork_is_sam[j] = b_draft_is_sam[0][j];
+                            merged_fork_drafts[j] = b_draft_toks[b][j];
+                            merged_fork_is_sam[j] = b_draft_is_sam[b][j];
                         }
                         for (int fj = 0; fj < fork_acc; ++fj) {
                             merged_fork_drafts[fjd + fj] = fb.fork_toks[fj];
@@ -6559,18 +6805,18 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                         bonus_or_fix_tok = all_target_toks[fork_row_offs[fi] + fork_acc - 1];
                         active_drafts    = merged_fork_drafts;
                         active_is_sam    = merged_fork_is_sam;
-                        break;
                     }
                 }
             }
             if (sl.think_loop.apply_verify(sl.tokens, active_drafts, n_acc, bonus_or_fix_tok,
                                            kEosTokenId, sl.ignore_eos, weights_.rank)) {
-                if (b == 0 && win_fi >= 0 && n_acc <= fork_jds[win_fi]) {
-                    win_fi = -1;
+                if (win_fi_b >= 0 && n_acc <= fork_jds[win_fi_b]) {
+                    win_fi_b = -1;
                 }
             }
-            const bool ytree_hit = (b == 0 && win_fi >= 0);
-            if (b == 0) dbg_n_acc0 = n_acc;
+            const bool ytree_hit = (win_fi_b >= 0);
+            if (ytree_hit) ++dbg_fork_wins;
+            if (b == 0) { dbg_n_acc0 = n_acc; win_fi0 = win_fi_b; }
             if (b == 0 && uma_b == 1 && b0_sam_alt_len >= 2) {   // was the copy found for this step right, used or not?
                 int seen = std::min(b0_sam_alt_len, n_acc + 1), same = 0;
                 if (u_sam) { seen = K_b; same = n_acc; }
@@ -6581,10 +6827,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             // HFD-1214 Lite sparse PA update on greedy misses (ZERO RoCE, 100% 0-ULP lossless!)
             if (!disable_spec_ && sl.params.temperature <= 1e-6f && dspark_.hfd_active()) {
                 if (ytree_hit) {
-                    const int fjd = fork_jds[win_fi];
-                    const auto& fb = ytree_fork.forks[fork_src_idx[win_fi]];
-                    const int32_t ptok = (fjd == 0) ? sl.pending_tok : b_draft_toks[0][fjd - 1];
-                    dspark_.update_hfd_greedy_miss(sid, ptok, fb.fork_toks[0], b_draft_toks[0][fjd], stream_);
+                    const int fjd = fork_jds[win_fi_b];
+                    const auto& fb = slot_ytree[b].forks[fork_src_idx[win_fi_b]];
+                    const int32_t ptok = (fjd == 0) ? sl.pending_tok : b_draft_toks[b][fjd - 1];
+                    dspark_.update_hfd_greedy_miss(sid, ptok, fb.fork_toks[0], b_draft_toks[b][fjd], stream_);
                 } else if (K_b > 0 && n_acc < K_b) {
                     const int32_t ptok = (n_acc == 0) ? sl.pending_tok : b_draft_toks[b][n_acc - 1];
                     dspark_.update_hfd_greedy_miss(sid, ptok, bonus_or_fix_tok, b_draft_toks[b][n_acc], stream_);
@@ -6595,21 +6841,25 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
 
             const int n_commit = 1 + n_acc;
             if (K_b > 0) {
-                if (ytree_hit && fork_sids[win_fi] >= 0) {
-                    kv_pool_.commit_verify_partial_ex(fork_sids[win_fi], cur_seq, fork_snap_offs[win_fi],
-                                                      segs_u[1 + win_fi].fork_prefix_len + fork_len_effs[win_fi], n_commit, stream_);
-                    kv_pool_.adopt_slot_move(fork_sids[win_fi], sid, stream_);
+                if (ytree_hit && fork_sids[win_fi_b] >= 0) {
+                    kv_pool_.commit_verify_partial_ex(fork_sids[win_fi_b], cur_seq, fork_snap_offs[win_fi_b],
+                                                      segs_u[uma_b + win_fi_b].fork_prefix_len + fork_len_effs[win_fi_b], n_commit, stream_);
+                    kv_pool_.adopt_slot_move(fork_sids[win_fi_b], sid, stream_);
                     for (int fi = 0; fi < num_forks_exec; ++fi) {
-                        if (fi != win_fi && fork_sids[fi] >= 0) kv_pool_.free_slot(fork_sids[fi], stream_);
+                        if (fork_parent_b[fi] == b && fi != win_fi_b && fork_sids[fi] >= 0) {
+                            kv_pool_.free_slot(fork_sids[fi], stream_);
+                        }
                     }
-                    draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b + total_fork_rows));
+                    draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b + b_fork_rows));
                 } else {
                     kv_pool_.commit_verify_partial_ex(sid, cur_seq, ro, M_b, n_commit, stream_);
-                    if (b == 0 && num_forks_exec > 0) {
+                    if (b_fork_rows > 0) {
                         for (int fi = 0; fi < num_forks_exec; ++fi) {
-                            if (fork_sids[fi] >= 0) kv_pool_.free_slot(fork_sids[fi], stream_);
+                            if (fork_parent_b[fi] == b && fork_sids[fi] >= 0) {
+                                kv_pool_.free_slot(fork_sids[fi], stream_);
+                            }
                         }
-                        draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b + total_fork_rows));
+                        draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b + b_fork_rows));
                     } else {
                         draft_tokens_total_.fetch_add(static_cast<uint64_t>(K_b));
                     }
@@ -6626,7 +6876,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 if (!u_sam && nk > 0) {
                     float neural_confs[32]{};
                     int n_sent_n = 0, n_acc_n = 0;
-                    const int lim_obs = ytree_hit ? fork_jds[win_fi] : K_b;
+                    const int lim_obs = ytree_hit ? fork_jds[win_fi_b] : K_b;
                     for (int j = 0; j < lim_obs; ++j) {
                         if (b_draft_is_sam[b][j]) {
                             if (j >= n_acc) break;
@@ -6658,12 +6908,12 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
 
             if (need_dspark_taps) {
-                if (ytree_hit && fork_sids[win_fi] >= 0) {
-                    const int pref_c = 1 + fork_jds[win_fi];
+                if (ytree_hit && fork_sids[win_fi_b] >= 0) {
+                    const int pref_c = 1 + fork_jds[win_fi_b];
                     const int fork_c = n_commit - pref_c;
-                    seed_slots[n_seed] = sid; seed_offs[n_seed] = 0; seed_starts[n_seed] = cur_seq; seed_commits[n_seed] = pref_c; ++n_seed;
+                    seed_slots[n_seed] = sid; seed_offs[n_seed] = ro; seed_starts[n_seed] = cur_seq; seed_commits[n_seed] = pref_c; ++n_seed;
                     if (fork_c > 0) {
-                        seed_slots[n_seed] = sid; seed_offs[n_seed] = fork_row_offs[win_fi]; seed_starts[n_seed] = cur_seq + pref_c; seed_commits[n_seed] = fork_c; ++n_seed;
+                        seed_slots[n_seed] = sid; seed_offs[n_seed] = fork_row_offs[win_fi_b]; seed_starts[n_seed] = cur_seq + pref_c; seed_commits[n_seed] = fork_c; ++n_seed;
                     }
                 } else {
                     seed_slots[n_seed] = sid; seed_offs[n_seed] = ro; seed_starts[n_seed] = cur_seq; seed_commits[n_seed] = n_commit; ++n_seed;
@@ -6748,9 +6998,9 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             static const bool dbg_spec = (std::getenv("DS41J_DEBUG_SPEC") != nullptr && std::atoi(std::getenv("DS41J_DEBUG_SPEC")) != 0);
             if (dbg_spec) {
                 const auto& sl0 = slots_[b_slots[0]];
-                std::fprintf(stderr, "[SPEC B=%d M=%d K0=%d sam=%d acc=%d nf=%d frows=%d win=%d@%d c0=%.2f cb=%.2f] d_ms=%.2f v_ms=%.2f | tm=(vb=%.1f vs=%.1f db=%.1f dk=%.2f bs=%.2f)\n",
+                std::fprintf(stderr, "[SPEC B=%d M=%d K0=%d sam=%d acc=%d nf=%d frows=%d fwins=%d win0=%d@%d c0=%.2f cb=%.2f] d_ms=%.2f v_ms=%.2f | tm=(vb=%.1f vs=%.1f db=%.1f dk=%.2f bs=%.2f)\n",
                              uma_b, total_M, b_k[0], (int)b_used_sam[0], dbg_n_acc0, num_forks_exec, total_fork_rows,
-                             win_fi, (win_fi >= 0) ? fork_jds[win_fi] : -1,
+                             dbg_fork_wins, win_fi0, (win_fi0 >= 0) ? fork_jds[win_fi0] : -1,
                              (orig_neural_k[0] > 0) ? b_draft_conf[0][0] : -1.0f, sl0.adapt.conf_bias,
                              draft_ms_total, verify_ms,
                              step_tm_.verify_base_ms, step_tm_.verify_slope_ms, step_tm_.draft_base_ms,
@@ -7099,6 +7349,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
     int32_t target_toks[kMaxVerifyRows]{};
     sample_rows_batch(total_M, row_seeds, row_steps, row_temps, row_topps, row_topks, target_toks,
                       row_minps, batch_pen.empty() ? nullptr : &batch_pen);
+    if (table_status_ != JANGHT_OK) return table_status_;
     auto tv1 = std::chrono::steady_clock::now();
     const float ver_ms_total = std::chrono::duration<float, std::milli>(tv1 - tv0).count();
 
@@ -7207,9 +7458,24 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
     return JANGHT_OK;
 }
 
+// A distributed sample or score has already carried any failed read.
+janght_rc_t Engine::finish_tables(janght_rc_t rc, size_t* count) {
+    if (!comm_.is_distributed() && engram_.read_failed()) {
+        std::fprintf(stderr, "[ds41j] Engram table read failed. Discarding batch. Check storage and restart.\n");
+        table_status_ = JANGHT_ERR_ENGRAM;
+    }
+    if (table_status_ == JANGHT_OK) return rc;
+    if (count) *count = 0;
+    return table_status_;
+}
+
 janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) {
+        if (out_count) *out_count = 0;
+        return table_status_;
+    }
     CUDA_CHECK(cudaSetDevice(device_id_));
     // Unified worker ABI: allows `janght-serve --worker --rank 1` to drive lockstep worker ops cleanly!
     if (comm_.is_distributed() && weights_.rank > 0) {
@@ -7227,7 +7493,7 @@ janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_
     }
     auto status = step_impl(out_tokens, max_out, out_count, answer);
     if (weights_.world_size == 4) comm_.check_tp4_fault();
-    return status;
+    return finish_tables(status, out_count);
 }
 
 janght_rc_t Engine::prompt_logprobs_impl(
@@ -7287,7 +7553,10 @@ janght_rc_t Engine::prompt_logprobs_impl(
         for (int r = 0; r < chunk; ++r) loc[r] = LpStat{h_m[r], h_s[r], h_t[r], h_a[r], 0};
 
         if (comm_.is_distributed()) {
-            comm_.allgather_small(loc.data(), all_s.data(), static_cast<size_t>(chunk) * sizeof(LpStat));
+            if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                    engram_.read_failed(), loc[0].pad,
+                    [&] { return comm_.allgather_small(loc.data(), all_s.data(), static_cast<size_t>(chunk) * sizeof(LpStat)); },
+                    [&](int r) { return all_s[r * chunk].pad; })) break;
         }
         for (int r = 0; r < chunk; ++r) {
             double gmax = loc[r].mx;
@@ -7324,6 +7593,7 @@ janght_rc_t Engine::prompt_logprobs_impl(
 
     cudaFree(d_max); cudaFree(d_sexp); cudaFree(d_tgt); cudaFree(d_arg); cudaFree(d_tids);
     park_or_free_slot(slot, /*allow_park=*/false);
+    if (table_status_ != JANGHT_OK) return table_status_;
     if (out_next_token_id) *out_next_token_id = last_next_id;
     if (out_next_logprob)  *out_next_logprob  = last_next_lp;
     return JANGHT_OK;
@@ -7338,6 +7608,7 @@ janght_rc_t Engine::prompt_logprobs(
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) return table_status_;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::PromptLogprobs);
@@ -7346,13 +7617,14 @@ janght_rc_t Engine::prompt_logprobs(
         comm_.bcast_ctrl(&plen, sizeof(plen));
         comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
     }
-    return prompt_logprobs_impl(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob);
+    return finish_tables(prompt_logprobs_impl(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob));
 }
 
 janght_rc_t Engine::health_generate(uint32_t timeout_ms) {
     (void)timeout_ms;
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) return table_status_;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Health);
@@ -7413,13 +7685,13 @@ janght_rc_t Engine::run_worker_once() {
         abort_all_impl();
     } else if (op == CtrlOp::Step || op == CtrlOp::StepAnswer) {
         size_t cnt = 0;
-        step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer);
+        (void)finish_tables(step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer));
     } else if (op == CtrlOp::PromptLogprobs) {
         uint64_t plen = 0;
         comm_.bcast_ctrl(&plen, sizeof(plen));
         std::vector<int32_t> ptoks(plen);
         comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
-        prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr);
+        (void)finish_tables(prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr));
     } else if (op == CtrlOp::Health) {
         comm_.tcp_barrier();
     }
