@@ -19,6 +19,7 @@
 #include "ds41j_pf.h"
 #include "ds41j_hostt.h"
 #include "ds41j_engine.h"
+#include "ds41j_engram_status.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -714,8 +715,10 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     {
         std::string ed = find_engram_dir(cfg_.pack_path);
         const bool open_here = (!comm_.is_pcie_p2p()) || (weights_.rank == 0);
+        table_status_ = JANGHT_OK;
         bool local_ok = false;
-        if (open_here && !ed.empty() && weights_.engram_meta.valid) {
+        const bool attempted = open_here && !ed.empty() && weights_.engram_meta.valid;
+        if (attempted) {
             engram::EngramConfig ec{};
             ec.engram_dir = ed;
             // Wave 5A-1: 16 parallel io_uring workers (slot_stride=512B -> 4 MiB memlock!) + auto resident scales + 32 GiB FP8 cache!
@@ -732,6 +735,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             }
         }
         if (!comm_.is_distributed()) {
+            if (attempted && !local_ok) { destroy(); return JANGHT_ERR_ENGRAM; }
             engram_mode_ = local_ok ? 1 : 0;
         } else {
             // Barrier over TCP before RDMA allgather so Rank 1 waits cleanly while Rank 0 opens NVMe Engram
@@ -740,7 +744,9 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                 destroy();
                 return JANGHT_ERR_INTERNAL;
             }
-            int32_t my_ok = local_ok ? 1 : 0;
+            // Reject older readers before the first sample. No additional startup message.
+            constexpr int32_t table_protocol = 0x45480000;
+            int32_t my_ok = table_protocol | (local_ok ? 1 : attempted ? 2 : 0);
             int32_t all_ok[comm::kMaxWorld]{};
             if (!comm_.allgather_small(&my_ok, all_ok, sizeof(int32_t))) {
                 std::fprintf(stderr, "[ds41j] Engram allgather failed on rank %d\n", weights_.rank);
@@ -749,6 +755,12 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             }
             bool every_ok = true;
             for (int r = 0; r < weights_.world_size; ++r) {
+                if (all_ok[r] != table_protocol && all_ok[r] != (table_protocol | 1)) {
+                    std::fprintf(stderr, "[ds41j] Rank %d could not open Engram tables or uses an incompatible build. Check files and versions.\n", r);
+                    destroy();
+                    return JANGHT_ERR_ENGRAM;
+                }
+                all_ok[r] &= 1;
                 if (!all_ok[r]) every_ok = false;
             }
             if (every_ok)      engram_mode_ = 1; // Every node has local NVMe Engram
@@ -1633,10 +1645,14 @@ void Engine::forward_chunk(
             if (prof_ce) cudaEventRecord(ev0, stream_);
             if (fetch_engram_here && !already_scattered) {
                 const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                engram_.wait_prefetch(eslot);
+                const bool read_ok = engram_.wait_prefetch(eslot);
                 if (prof_ce) {
                     ce_eng_wait_ms[eslot] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
                 }
+                // An intermediate chunk has no sample to carry an error.
+                // Stop before uploading the failed row or saving a checkpoint.
+                if (!read_ok && logits_mode == LogitsMode::None && comm_.is_distributed())
+                    engram::stop_reader(weights_.rank, "Engram table read failed during prompt read");
                 const uint8_t* h_src = (eslot == 0) ? h_engram_l1_ : h_engram_l14_;
                 if (ce_active && engram_mode_ == 1) {
                     uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
@@ -4171,7 +4187,11 @@ void Engine::sample_rows_batch(
             CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
             CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
             const size_t cbytes = static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand);
-            if (!comm_.rdma_exchange_pinned(0, cbytes)) die("sample_rows_batch RDMA inline failed");
+            auto* first = static_cast<kernels::ShardSampleCand*>(comm_.send_buf(0));
+            if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                    engram_.read_failed(), first->token_id,
+                    [&] { return comm_.rdma_exchange_pinned(0, cbytes); },
+                    [&](int r) { return static_cast<const kernels::ShardSampleCand*>(comm_.peer_recv_buf(0, r))->token_id; })) return;
             const auto* loc_c  = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
             const auto* peer_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.recv_buf(0));
             for (int i = 0; i < n_rows; ++i) {
@@ -4193,7 +4213,10 @@ void Engine::sample_rows_batch(
             for (int i = 0; i < n_rows; ++i) h_out_tokens[i] = local_c[i].token_id;
         } else {
             kernels::ShardSampleCand all_c[comm::kMaxWorld * kMaxVerifyRows]{};
-            comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+            if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                    engram_.read_failed(), local_c[0].token_id,
+                    [&] { return comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand)); },
+                    [&](int r) { return all_c[r * n_rows].token_id; })) return;
             for (int i = 0; i < n_rows; ++i) {
                 kernels::ShardSampleCand best = all_c[i];
                 for (int r = 1; r < comm_.world_size(); ++r) {
@@ -4217,7 +4240,11 @@ void Engine::sample_rows_batch(
                                     reinterpret_cast<kernels::FilterRow*>(comm_.d_send_bf16(0)), stream_);
         CUDA_CHECK(cudaEventRecord(comm_.pipe_event(0), stream_));
         CUDA_CHECK(cudaEventSynchronize(comm_.pipe_event(0)));
-        if (!comm_.rdma_exchange_pinned(0, bytes)) die("sample_rows_batch filter exchange failed");
+        auto* first = static_cast<kernels::FilterRow*>(comm_.send_buf(0));
+        if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                engram_.read_failed(), first->n,
+                [&] { return comm_.rdma_exchange_pinned(0, bytes); },
+                [&](int r) { return static_cast<const kernels::FilterRow*>(comm_.peer_recv_buf(0, r))->n; })) return;
         const int nr = comm_.world_size();
         const kernels::FilterRow* by_rank[comm::kMaxWorld]{}; // rank order so all ranks sum identically
         for (int q = 0; q < nr; ++q) {
@@ -4301,7 +4328,10 @@ void Engine::sample_rows_batch(
         }
     } else {
         kernels::ShardSampleCand all_mm[comm::kMaxWorld * kMaxVerifyRows]{};
-        comm_.allgather_small(loc_mm, all_mm, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+        if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                engram_.read_failed(), loc_mm[0].token_id,
+                [&] { return comm_.allgather_small(loc_mm, all_mm, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand)); },
+                [&](int r) { return all_mm[r * n_rows].token_id; })) return;
         for (int i = 0; i < n_rows; ++i) {
             float mx = all_mm[i].max_logit;
             for (int r = 1; r < comm_.world_size(); ++r) {
@@ -5315,6 +5345,7 @@ janght_rc_t Engine::submit_ex(
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) return table_status_;
     CUDA_CHECK(cudaSetDevice(device_id_));
     EngineSubmitOpts sopts{};
     if (opts) sopts = *opts;
@@ -5611,6 +5642,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
             sample_rows(1, sl.params.seed, &step0, sl.params.temperature, sl.params.top_p, sl.params.top_k,
                         &first_tok, sl.samp_ext.min_p, pf_pen.empty() ? nullptr : &pf_pen);
+            if (table_status_ != JANGHT_OK) return table_status_;
             sl.generated = 1;
             sl.pending_tok = first_tok;
             sl.tokens.push_back(first_tok);
@@ -6496,6 +6528,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         int32_t all_target_toks[kMaxVerifyRows]{};
         sample_rows_batch(total_M, row_seeds_u, row_steps_u, row_temps_u, row_topps_u, row_topks_u,
                           all_target_toks, row_minps_u, batch_pen_u.empty() ? nullptr : &batch_pen_u);
+        if (table_status_ != JANGHT_OK) return table_status_;
         hostt::lap(hostt::kVerify);
         const double verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
 
@@ -7099,6 +7132,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
     int32_t target_toks[kMaxVerifyRows]{};
     sample_rows_batch(total_M, row_seeds, row_steps, row_temps, row_topps, row_topks, target_toks,
                       row_minps, batch_pen.empty() ? nullptr : &batch_pen);
+    if (table_status_ != JANGHT_OK) return table_status_;
     auto tv1 = std::chrono::steady_clock::now();
     const float ver_ms_total = std::chrono::duration<float, std::milli>(tv1 - tv0).count();
 
@@ -7207,9 +7241,24 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
     return JANGHT_OK;
 }
 
+// A distributed sample or score has already carried any failed read.
+janght_rc_t Engine::finish_tables(janght_rc_t rc, size_t* count) {
+    if (!comm_.is_distributed() && engram_.read_failed()) {
+        std::fprintf(stderr, "[ds41j] Engram table read failed. Discarding batch. Check storage and restart.\n");
+        table_status_ = JANGHT_ERR_ENGRAM;
+    }
+    if (table_status_ == JANGHT_OK) return rc;
+    if (count) *count = 0;
+    return table_status_;
+}
+
 janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) {
+        if (out_count) *out_count = 0;
+        return table_status_;
+    }
     CUDA_CHECK(cudaSetDevice(device_id_));
     // Unified worker ABI: allows `janght-serve --worker --rank 1` to drive lockstep worker ops cleanly!
     if (comm_.is_distributed() && weights_.rank > 0) {
@@ -7227,7 +7276,7 @@ janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_
     }
     auto status = step_impl(out_tokens, max_out, out_count, answer);
     if (weights_.world_size == 4) comm_.check_tp4_fault();
-    return status;
+    return finish_tables(status, out_count);
 }
 
 janght_rc_t Engine::prompt_logprobs_impl(
@@ -7287,7 +7336,10 @@ janght_rc_t Engine::prompt_logprobs_impl(
         for (int r = 0; r < chunk; ++r) loc[r] = LpStat{h_m[r], h_s[r], h_t[r], h_a[r], 0};
 
         if (comm_.is_distributed()) {
-            comm_.allgather_small(loc.data(), all_s.data(), static_cast<size_t>(chunk) * sizeof(LpStat));
+            if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
+                    engram_.read_failed(), loc[0].pad,
+                    [&] { return comm_.allgather_small(loc.data(), all_s.data(), static_cast<size_t>(chunk) * sizeof(LpStat)); },
+                    [&](int r) { return all_s[r * chunk].pad; })) break;
         }
         for (int r = 0; r < chunk; ++r) {
             double gmax = loc[r].mx;
@@ -7324,6 +7376,7 @@ janght_rc_t Engine::prompt_logprobs_impl(
 
     cudaFree(d_max); cudaFree(d_sexp); cudaFree(d_tgt); cudaFree(d_arg); cudaFree(d_tids);
     park_or_free_slot(slot, /*allow_park=*/false);
+    if (table_status_ != JANGHT_OK) return table_status_;
     if (out_next_token_id) *out_next_token_id = last_next_id;
     if (out_next_logprob)  *out_next_logprob  = last_next_lp;
     return JANGHT_OK;
@@ -7338,6 +7391,7 @@ janght_rc_t Engine::prompt_logprobs(
 ) {
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) return table_status_;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::PromptLogprobs);
@@ -7346,13 +7400,14 @@ janght_rc_t Engine::prompt_logprobs(
         comm_.bcast_ctrl(&plen, sizeof(plen));
         comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
     }
-    return prompt_logprobs_impl(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob);
+    return finish_tables(prompt_logprobs_impl(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob));
 }
 
 janght_rc_t Engine::health_generate(uint32_t timeout_ms) {
     (void)timeout_ms;
     std::lock_guard<std::mutex> lk(api_mu_);
     if (!initialized_) return JANGHT_ERR_INTERNAL;
+    if (weights_.rank == 0 && table_status_ != JANGHT_OK) return table_status_;
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Health);
@@ -7413,13 +7468,13 @@ janght_rc_t Engine::run_worker_once() {
         abort_all_impl();
     } else if (op == CtrlOp::Step || op == CtrlOp::StepAnswer) {
         size_t cnt = 0;
-        step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer);
+        (void)finish_tables(step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer));
     } else if (op == CtrlOp::PromptLogprobs) {
         uint64_t plen = 0;
         comm_.bcast_ctrl(&plen, sizeof(plen));
         std::vector<int32_t> ptoks(plen);
         comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
-        prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr);
+        (void)finish_tables(prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr));
     } else if (op == CtrlOp::Health) {
         comm_.tcp_barrier();
     }

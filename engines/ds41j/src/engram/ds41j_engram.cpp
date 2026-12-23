@@ -132,7 +132,7 @@ static bool parse_safetensors_offset(
     size_t comma = obj.find(',', static_cast<size_t>(end1 - obj.c_str()));
     if (comma == std::string::npos) return false;
     uint64_t b1 = std::strtoull(obj.c_str() + comma + 1, nullptr, 10);
-    if (b1 < b0) return false;
+    if (b1 < b0 || b1 > INT64_MAX - 8ULL - hdr_len) return false;
     out_abs_off = 8ULL + hdr_len + b0;
     out_nbytes = b1 - b0;
     return true;
@@ -148,6 +148,25 @@ static uint32_t probe_dio_align(int fd) {
     }
 #endif
     return 4096u;
+}
+
+// A direct read may end before the alignment padding. Only the actual
+// payload matters. Resume short reads on the buffered descriptor so neither
+// the pointer nor offset of the retry needs direct-I/O alignment.
+static bool finish_read(int buffered, uint8_t* dst, uint64_t off, uint32_t need, ssize_t got) {
+    uint32_t done = got > 0 ? static_cast<uint32_t>(got) : 0;
+    unsigned interrupted = 0;
+    while (done < need) {
+        const ssize_t n = ::pread(buffered, dst + done, need - done, static_cast<off_t>(off + done));
+        if (n < 0 && errno == EINTR && ++interrupted <= 16) continue;
+        if (n <= 0) {
+            std::fprintf(stderr, "[ds41j] Engram table read at byte %llu failed (%s). Check the files and restart.\n",
+                         static_cast<unsigned long long>(off + done), n == 0 ? "unexpected EOF" : std::strerror(errno));
+            return false;
+        }
+        done += static_cast<uint32_t>(n);
+    }
+    return true;
 }
 
 // Minimal raw Linux io_uring wrapper for batched IORING_OP_READ_FIXED (zero external deps!)
@@ -238,7 +257,10 @@ struct RawIoUring {
             ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
             registered = false;
         }
-        if (reg_buf) { std::free(reg_buf); reg_buf = nullptr; }
+        // On fatal enter failure a submitted direct read could still own
+        // this memory. Never give it back to the heap before process exit.
+        if (reg_buf && !retired) std::free(reg_buf);
+        reg_buf = nullptr;
         if (sqes) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
         if (cq_ptr && cq_ptr != sq_ptr) { ::munmap(cq_ptr, cq_sz); }
         if (sq_ptr) { ::munmap(sq_ptr, sq_sz); }
@@ -251,10 +273,32 @@ struct RawIoUring {
         uint64_t offset;
         uint32_t len;
         uint32_t buf_off;
+        uint32_t need; // last required byte relative to offset, exclusive
     };
 
+    // Do not wait for completions from entries the kernel never accepted.
+    // A permanent enter error leaves ownership of in-flight buffers unclear.
+    // Retire this ring until shutdown. Its buffers must never be reused.
+    bool retired = false;
+    bool enter(uint32_t submit, uint32_t wait) {
+        if (retired) return false;
+        unsigned interrupted = 0;
+        do {
+            long ret = ::syscall(__NR_io_uring_enter, ring_fd, submit, wait, IORING_ENTER_GETEVENTS, nullptr, 0);
+            if (ret < 0 && errno == EINTR && ++interrupted <= 16) continue;
+            if (ret < 0 || (submit && !ret) || ret > submit) {
+                std::fprintf(stderr, "[ds41j] Engram read queue failed (%s). Restart required.\n",
+                             ret < 0 ? std::strerror(errno) : "incomplete submission");
+                retired = true;
+                return false;
+            }
+            submit -= static_cast<uint32_t>(ret);
+            if (!submit) return true;
+        } while (true);
+    }
+
     // Submit up to kQueueDepth aligned reads in a single io_uring_enter syscall and wait for all!
-    bool submit_and_wait(const ReadReq* reqs, uint32_t count) {
+    bool submit_and_wait(const ReadReq* reqs, uint32_t count, int buffered) {
         if (count == 0) return true;
         uint32_t tail = *sq_tail;
         const uint32_t mask = *sq_mask;
@@ -275,11 +319,7 @@ struct RawIoUring {
         __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
 
         uint32_t completed = 0;
-        long ret = 0;
-        do {
-            ret = ::syscall(__NR_io_uring_enter, ring_fd, count, count, IORING_ENTER_GETEVENTS, nullptr, 0);
-        } while (ret < 0 && errno == EINTR);
-        if (ret < 0) return false;
+        if (!enter(count, count)) return false;
 
         uint32_t c_head = *cq_head;
         const uint32_t c_mask = *cq_mask;
@@ -287,17 +327,17 @@ struct RawIoUring {
         while (completed < count) {
             uint32_t c_tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
             if (c_head == c_tail) {
-                long r = ::syscall(__NR_io_uring_enter, ring_fd, 0, count - completed, IORING_ENTER_GETEVENTS, nullptr, 0);
-                if (r < 0 && errno == EINTR) continue;
-                if (r < 0) {
-                    __atomic_store_n(cq_head, c_head, __ATOMIC_RELEASE);
-                    return false;
-                }
+                if (!enter(0, count - completed)) return false;
                 continue;
             }
             while (c_head != c_tail && completed < count) {
                 const struct io_uring_cqe& cqe = cqes[c_head & c_mask];
-                if (cqe.res < 0) any_err = true;
+                if (cqe.user_data >= count) { retired = true; any_err = true; }
+                else {
+                    const auto& q = reqs[cqe.user_data];
+                    if (cqe.res < static_cast<int>(q.need) &&
+                        !finish_read(buffered, reg_buf + q.buf_off, q.offset, q.need, cqe.res)) any_err = true;
+                }
                 ++c_head;
                 ++completed;
             }
@@ -522,6 +562,7 @@ struct EngramStore::Impl {
     bool scales_resident = false;
     size_t cache_budget_bytes = 0;
 
+    std::atomic<bool> fault{false};
     FlatFp8Cache cache;
 
     // Persistent worker pool with per-worker io_uring
@@ -627,7 +668,7 @@ struct EngramStore::Impl {
             const uint32_t pre = static_cast<uint32_t>(abs - al);
             const uint32_t rl = using_dio ? ((pre + len + dio_align - 1u) & ~(dio_align - 1u)) : len;
             const uint32_t buf = n * slot_stride;
-            rq[n++] = {fd, al, rl, buf};
+            rq[n++] = {fd, al, rl, buf, pre + len};
             bytes += rl;
             return buf + pre;
         };
@@ -636,7 +677,7 @@ struct EngramStore::Impl {
             w_at[j] = put(lf.w_off + row * 256ULL, 256u);
             if (!lf.scale_ram) s_at[j] = put(lf.s_off + row * 8ULL, 8u);
         }
-        if (!ring.submit_and_wait(rq, n)) return false;
+        if (!ring.submit_and_wait(rq, n, lf.fd_buf)) { fault.store(true); return false; }
         for (size_t j = 0; j < uniq.size(); ++j) {
             std::memcpy(out_w + j * 256ULL, ring.reg_buf + w_at[j], 256);
             std::memcpy(out_s + j * 8ULL,
@@ -741,6 +782,9 @@ struct EngramStore::Impl {
             uint64_t local_bytes = 0;
             uint64_t local_hits = 0;
 
+            // Keep the pool rendezvous balanced on every worker exit path.
+            struct ReadFailure {};
+            try {
             if (work_mode == WorkMode::BulkLookup) {
                 const size_t total = bulk_total_slots;
                 const size_t chunk = (total + n_workers - 1) / n_workers;
@@ -886,15 +930,26 @@ struct EngramStore::Impl {
                                 __atomic_store_n(ring.sq_tail, sq_tail, __ATOMIC_RELEASE);
                             }
                             const uint32_t min_wait = (next_u < n_uniq) ? std::min<uint32_t>(in_flight, 32u) : in_flight;
-                            (void)::syscall(__NR_io_uring_enter, ring.ring_fd, to_submit, min_wait,
-                                            IORING_ENTER_GETEVENTS, nullptr, 0);
+                            if (!ring.enter(to_submit, min_wait)) throw ReadFailure{};
 
                             uint32_t cq_tail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
                             while (cq_head != cq_tail) {
                                 const struct io_uring_cqe& cqe = ring.cqes[cq_head & cq_mask];
+                                if (cqe.user_data >= kQD) { ring.retired = true; throw ReadFailure{}; }
                                 const uint32_t sl = static_cast<uint32_t>(cqe.user_data);
                                 const uint64_t w_al = slot_w_al[sl];
-                                const uint8_t* buf_base = ring.reg_buf + static_cast<size_t>(sl) * stride;
+                                uint8_t* buf_base = ring.reg_buf + static_cast<size_t>(sl) * stride;
+                                const uint64_t last = my_uniq[slot_u1[sl] - 1].row;
+                                const uint32_t need = static_cast<uint32_t>(lf.w_off + (last + 1) * 256ULL - w_al);
+                                if (cqe.res < static_cast<int>(need) &&
+                                    !finish_read(lf.fd_buf, buf_base, w_al, need, cqe.res)) {
+                                    // Drain already submitted work, never emit this range.
+                                    fault.store(true);
+                                    next_u = n_uniq;
+                                    --in_flight;
+                                    ++cq_head;
+                                    continue;
+                                }
                                 for (uint32_t u = slot_u0[sl]; u < slot_u1[sl]; ++u) {
                                     const uint64_t row = my_uniq[u].row;
                                     const uint64_t w_abs = lf.w_off + row * 256ULL;
@@ -916,7 +971,7 @@ struct EngramStore::Impl {
 
                         auto flush_coalesced = [&]() {
                             if (n_rows == 0) return;
-                            ring.submit_and_wait(reqs.data(), n_reqs);
+                            if (!ring.submit_and_wait(reqs.data(), n_reqs, lf.fd_buf)) throw ReadFailure{};
                             for (uint32_t j = 0; j < n_rows; ++j) {
                                 const uint32_t u = batch_u[j];
                                 const uint8_t* src_w = ring.reg_buf + w_in_off[j];
@@ -952,20 +1007,23 @@ struct EngramStore::Impl {
                             }
                             if (!reuse_w) {
                                 const uint32_t buf_w = n_reqs * stride;
-                                reqs[n_reqs++] = {fd, w_al, w_len, buf_w};
+                                reqs[n_reqs++] = {fd, w_al, w_len, buf_w, w_pre + 256u};
                                 last_w_al = w_al; last_w_buf = buf_w; last_w_len = w_len;
                                 ++local_reads;
                                 local_bytes += w_len;
                             }
                             if (!reuse_s) {
                                 const uint32_t buf_s = n_reqs * stride;
-                                reqs[n_reqs++] = {fd, s_al, s_len, buf_s};
+                                reqs[n_reqs++] = {fd, s_al, s_len, buf_s, s_pre + 8u};
                                 last_s_al = s_al; last_s_buf = buf_s; last_s_len = s_len;
                                 ++local_reads;
                                 local_bytes += s_len;
                             }
                             w_in_off[n_rows] = last_w_buf + static_cast<uint32_t>(w_abs - last_w_al);
                             s_in_off[n_rows] = last_s_buf + static_cast<uint32_t>(s_abs - last_s_al);
+                            // A reused aligned read may now serve a later row too.
+                            reqs[last_w_buf / stride].need = w_in_off[n_rows] - last_w_buf + 256u;
+                            reqs[last_s_buf / stride].need = s_in_off[n_rows] - last_s_buf + 8u;
                             batch_u[n_rows] = u;
                             ++n_rows;
                         }
@@ -978,7 +1036,8 @@ struct EngramStore::Impl {
                             const uint64_t w_al = using_dio ? (w_abs & ~static_cast<uint64_t>(align - 1u)) : w_abs;
                             const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
                             const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
-                            (void)::pread(fd, fbuf, w_len, static_cast<off_t>(w_al));
+                            if (!finish_read(lf.fd_buf, fbuf, w_al, w_pre + 256u,
+                                    ::pread(fd, fbuf, w_len, static_cast<off_t>(w_al)))) throw ReadFailure{};
                             ++local_reads;
                             local_bytes += w_len;
                             const uint8_t* src_s = res_sc ? (res_sc + row * 8ULL) : nullptr;
@@ -987,7 +1046,8 @@ struct EngramStore::Impl {
                                 const uint64_t s_al = using_dio ? (s_abs & ~static_cast<uint64_t>(align - 1u)) : s_abs;
                                 const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
                                 const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
-                                (void)::pread(fd, fbuf + stride, s_len, static_cast<off_t>(s_al));
+                                if (!finish_read(lf.fd_buf, fbuf + stride, s_al, s_pre + 8u,
+                                    ::pread(fd, fbuf + stride, s_len, static_cast<off_t>(s_al)))) throw ReadFailure{};
                                 src_s = fbuf + stride + s_pre;
                                 ++local_reads;
                                 local_bytes += s_len;
@@ -1016,7 +1076,7 @@ struct EngramStore::Impl {
                             const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
                             const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
                             const uint32_t buf_w = n_reqs * stride;
-                            reqs[n_reqs++] = {fd, w_al, w_len, buf_w};
+                            reqs[n_reqs++] = {fd, w_al, w_len, buf_w, w_pre + 256u};
                             w_in_off[j] = buf_w + w_pre;
                             local_reads += 1;
                             local_bytes += w_len;
@@ -1027,13 +1087,13 @@ struct EngramStore::Impl {
                                 const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
                                 const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
                                 const uint32_t buf_s = n_reqs * stride;
-                                reqs[n_reqs++] = {fd, s_al, s_len, buf_s};
+                                reqs[n_reqs++] = {fd, s_al, s_len, buf_s, s_pre + 8u};
                                 s_in_off[j] = buf_s + s_pre;
                                 local_reads += 1;
                                 local_bytes += s_len;
                             }
                         }
-                        ring.submit_and_wait(reqs.data(), n_reqs);
+                        if (!ring.submit_and_wait(reqs.data(), n_reqs, lf.fd_buf)) throw ReadFailure{};
                         for (uint32_t j = 0; j < bcnt; ++j) {
                             const uint64_t row = static_cast<uint64_t>(uniq[idx + j]);
                             std::memcpy(out_w.data() + (idx + j) * 256ULL, ring.reg_buf + w_in_off[j], 256);
@@ -1048,7 +1108,8 @@ struct EngramStore::Impl {
                             const uint64_t w_al = using_dio ? (w_abs & ~static_cast<uint64_t>(align - 1u)) : w_abs;
                             const uint32_t w_pre = static_cast<uint32_t>(w_abs - w_al);
                             const uint32_t w_len = using_dio ? ((w_pre + 256u + align - 1u) & ~(align - 1u)) : 256u;
-                            (void)::pread(fd, fbuf, w_len, static_cast<off_t>(w_al));
+                            if (!finish_read(lf.fd_buf, fbuf, w_al, w_pre + 256u,
+                                    ::pread(fd, fbuf, w_len, static_cast<off_t>(w_al)))) throw ReadFailure{};
                             std::memcpy(out_w.data() + (idx + j) * 256ULL, fbuf + w_pre, 256);
                             local_reads += 1;
                             local_bytes += w_len;
@@ -1059,7 +1120,8 @@ struct EngramStore::Impl {
                                 const uint64_t s_al = using_dio ? (s_abs & ~static_cast<uint64_t>(align - 1u)) : s_abs;
                                 const uint32_t s_pre = static_cast<uint32_t>(s_abs - s_al);
                                 const uint32_t s_len = using_dio ? ((s_pre + 8u + align - 1u) & ~(align - 1u)) : 8u;
-                                (void)::pread(fd, fbuf + stride, s_len, static_cast<off_t>(s_al));
+                                if (!finish_read(lf.fd_buf, fbuf + stride, s_al, s_pre + 8u,
+                                    ::pread(fd, fbuf + stride, s_len, static_cast<off_t>(s_al)))) throw ReadFailure{};
                                 std::memcpy(out_s.data() + (idx + j) * 8ULL, fbuf + stride + s_pre, 8);
                                 local_reads += 1;
                                 local_bytes += s_len;
@@ -1069,6 +1131,9 @@ struct EngramStore::Impl {
                 }
             }
 
+            } catch (const ReadFailure&) {
+                fault.store(true);
+            }
             stat_ssd_reads.fetch_add(local_reads, std::memory_order_relaxed);
             stat_ssd_bytes.fetch_add(local_bytes, std::memory_order_relaxed);
 
@@ -1082,6 +1147,17 @@ struct EngramStore::Impl {
     bool fetch_core(int layer_slot, const int64_t* row_ids, int n_tokens,
                     uint8_t* out_packed, uint16_t* out_bf16) {
         if (layer_slot < 0 || layer_slot > 1 || n_tokens <= 0) return true;
+        if (!fault.load() && fetch_rows(layer_slot, row_ids, n_tokens, out_packed, out_bf16) && !fault.load()) return true;
+        // Latch every failed fetch, including a prefetch consumed later.
+        // Never send stale bytes to a device or publish the resulting batch.
+        fault.store(true);
+        if (out_packed) std::memset(out_packed, 0, n_tokens * kEngramPackedTokBytes);
+        if (out_bf16) std::memset(out_bf16, 0, static_cast<size_t>(n_tokens) * kEngramInDim * 2);
+        return false;
+    }
+
+    bool fetch_rows(int layer_slot, const int64_t* row_ids, int n_tokens,
+                    uint8_t* out_packed, uint16_t* out_bf16) {
         const size_t total_slots = static_cast<size_t>(n_tokens) * kEngramRowsPerTok;
         stat_lookups.fetch_add(total_slots, std::memory_order_relaxed);
         const uint64_t max_rows = files[layer_slot].num_rows;
@@ -1095,6 +1171,7 @@ struct EngramStore::Impl {
             const uint64_t r0 = prof_eng ? stat_ssd_reads.load(std::memory_order_relaxed) : 0ULL;
             const uint64_t h0 = prof_eng ? stat_hits.load(std::memory_order_relaxed) : 0ULL;
             std::lock_guard<std::mutex> blk(bulk_mu);
+            if (fault.load()) return false;
             bulk_row_ids     = row_ids;
             bulk_total_slots = total_slots;
             bulk_out_packed  = out_packed;
@@ -1167,10 +1244,12 @@ struct EngramStore::Impl {
         std::vector<uint8_t> miss_sc(miss_uniq.size() * 8ULL);
         if (!quick_read(layer_slot, miss_uniq, miss_fp8.data(), miss_sc.data())) {
             std::lock_guard<std::mutex> blk(bulk_mu);
+            if (fault.load()) return false;
             cur_uniq = &miss_uniq;
             cur_out_uniq_fp8 = &miss_fp8;
             cur_out_uniq_sc  = &miss_sc;
             run_workers(WorkMode::SmallUniq, layer_slot);
+            if (fault.load()) return false;
         }
 
         for (size_t m = 0; m < miss_uniq.size(); ++m) {
@@ -1197,6 +1276,8 @@ struct EngramStore::Impl {
 };
 
 EngramStore::~EngramStore() { destroy(); }
+
+bool EngramStore::read_failed() const noexcept { return impl_ && impl_->fault.load(); }
 
 bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std::string* err) {
     destroy();
@@ -1230,15 +1311,25 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
         if (!parse_safetensors_offset(p, wnames[l], impl->files[l].w_off, impl->files[l].w_nbytes, impl->files[l].num_rows) ||
             !parse_safetensors_offset(p, snames[l], impl->files[l].s_off, impl->files[l].s_nbytes, s_rows)) {
             if (err) *err = "Failed to locate/parse Engram shard " + p;
-            delete impl;
+            impl_ = impl;
+            destroy();
             return false;
         }
         impl->files[l].path = p;
         impl->files[l].fd_buf = ::open(p.c_str(), O_RDONLY);
         impl->files[l].fd_dio = cfg.use_o_direct ? ::open(p.c_str(), O_RDONLY | O_DIRECT) : -1;
-        if (impl->files[l].fd_buf < 0) {
-            if (err) *err = "Cannot open Engram shard " + p;
-            delete impl;
+        const auto& lf = impl->files[l];
+        struct stat st{}, direct{};
+        if (lf.fd_buf < 0 || ::fstat(lf.fd_buf, &st) || st.st_size < 0 ||
+            (lf.fd_dio >= 0 && (::fstat(lf.fd_dio, &direct) ||
+             direct.st_dev != st.st_dev || direct.st_ino != st.st_ino)) ||
+            !lf.num_rows || lf.num_rows != s_rows ||
+            lf.num_rows > INT64_MAX / 256 || lf.w_nbytes != lf.num_rows * 256 ||
+            lf.s_nbytes != lf.num_rows * 8 || lf.w_off + lf.w_nbytes > uint64_t(st.st_size) ||
+            lf.s_off + lf.s_nbytes > uint64_t(st.st_size)) {
+            if (err) *err = "Missing, changed or truncated Engram weights or scales in " + p;
+            impl_ = impl;
+            destroy();
             return false;
         }
     }
@@ -1365,14 +1456,24 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
     int uring_ok = 0;
     for (int w = 0; w < nw; ++w) {
         impl->workers[w].miss_buckets.resize(nw);
-        if (impl->workers[w].ring.init(ring_buf_sz)) {
-            ++uring_ok;
-        } else {
-            impl->workers[w].fallback_sz = impl->slot_stride * 2u;
-            (void)::posix_memalign(reinterpret_cast<void**>(&impl->workers[w].fallback_buf), 4096, impl->workers[w].fallback_sz);
-        }
+        if (impl->workers[w].ring.init(ring_buf_sz)) ++uring_ok;
     }
     impl->using_uring = (uring_ok == nw);
+    // The mode is shared. A single failed ring puts *every* worker on pread.
+    if (!impl->using_uring) {
+        for (auto& worker : impl->workers) worker.ring.destroy();
+        for (auto& worker : impl->workers) {
+            worker.fallback_sz = impl->slot_stride * 2u;
+            void* buffer = nullptr;
+            if (::posix_memalign(&buffer, 4096, worker.fallback_sz) != 0) {
+                if (err) *err = "Not enough memory for Engram read buffers";
+                impl_ = impl;
+                destroy();
+                return false;
+            }
+            worker.fallback_buf = static_cast<uint8_t*>(buffer);
+        }
+    }
     for (int w = 0; w < nw; ++w) {
         impl->workers[w].th = std::thread([impl, w]() { impl->worker_loop(w); });
     }

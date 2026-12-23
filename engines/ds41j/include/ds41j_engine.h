@@ -323,6 +323,8 @@ private:
     int i_rank_ = 2304;
     int v_local_ = kVocabSize;
     int vocab_offset_ = 0;
+    janght_rc_t table_status_ = JANGHT_OK;
+    janght_rc_t finish_tables(janght_rc_t rc, size_t* count = nullptr);
     int engram_mode_ = 0; // 0=none, 1=local_nvme, 2=r0_bcast
     // Cross-chunk Layer-1 Engram prefetch pipeline state (0.000 ms wait on chunks 1..N!)
     bool next_l1_prefetched_ = false;

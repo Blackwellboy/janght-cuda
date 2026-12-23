@@ -62,6 +62,7 @@ public:
 
     bool available() const noexcept { return available_; }
     EngramStats stats() const noexcept;
+    bool read_failed() const noexcept;
 
     // Exact 1214 N-gram hash computation (0-ULP identical to golden_teacher_1214.py).
     // Given full token history prefix (at least last 3 tokens before `start_pos`) + new `tokens[0..n-1]`,
