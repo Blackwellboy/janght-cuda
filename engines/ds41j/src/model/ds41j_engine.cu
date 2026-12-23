@@ -2450,10 +2450,12 @@ void Engine::forward_chunk(
             if (l == 13 && engram_mode_ == 2 && weights_.layers[14].engram_wkv.valid()) {
                 if (fetch_engram_here) {
                     const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                    engram_.wait_prefetch(1);
+                    const bool read_ok = engram_.wait_prefetch(1);
                     if (prof_ce) {
                         ce_eng_wait_ms[1] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
                     }
+                    if (!read_ok && logits_mode == LogitsMode::None && comm_.is_distributed())
+                        engram::stop_reader(weights_.rank, "Engram table read failed during prompt read");
                     CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l14_,
                                                static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
                                                cudaMemcpyHostToDevice, stream_comm_));
