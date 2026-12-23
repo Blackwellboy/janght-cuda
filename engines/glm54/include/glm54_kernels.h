@@ -1,0 +1,291 @@
+#pragma once
+
+#include "glm54_config.h"
+#include "glm54_pack.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cublasLt.h>
+#include <cstdint>
+
+namespace glm54::kernels {
+
+// ============================================================================
+// BF16 Linear / GEMV / GEMM & Core Elementwise Ops (glm54_bf16_gemm.cu)
+// ============================================================================
+
+struct GemmHandle {
+    cublasLtHandle_t lt = nullptr;
+    void*            d_workspace = nullptr;
+    size_t           workspace_bytes = 0;
+
+    bool init(size_t ws_bytes = 32ULL << 20);
+    void destroy();
+};
+
+// Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias[N], optional accumulate into Y)
+// Uses fast coalesced warp-burst GEMV for M <= 8 and cuBLASLt BF16 TC for M > 8.
+void bf16_linear(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_x,    // [M, K]
+    const __nv_bfloat16* d_w,    // [N, K]
+    __nv_bfloat16* d_y,          // [M, N]
+    int M, int N, int K,
+    cudaStream_t stream,
+    const __nv_bfloat16* d_bias = nullptr,
+    bool accumulate = false);
+
+// Batched per-head GEMM for Absorbed MLA:
+//   q_abs[M, H, 512] = q_nope[M, H, 192] @ W_UK[H, 192, 512]
+void mla_q_absorb(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_q_nope, // [M, H, 192] (strided in [M, H, 256] via stride_q!)
+    int stride_q_head,             // 256 (full qk_head_dim)
+    const __nv_bfloat16* d_w_uk,   // [H, 192, 512]
+    __nv_bfloat16* d_q_abs,        // [M, H, 512]
+    int M, int H,
+    cudaStream_t stream);
+
+// Batched per-head GEMM for Absorbed MLA Output:
+//   o_out[M, H, 256] = o_lat[M, H, 512] @ W_UV[H, 256, 512]^T
+void mla_o_project(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_o_lat,  // [M, H, 512]
+    const __nv_bfloat16* d_w_uv,   // [H, 256, 512]
+    __nv_bfloat16* d_o_out,        // [M, H, 256]
+    int M, int H,
+    cudaStream_t stream);
+
+// RMSNorm: out[m, d] = x[m, d] * rsqrt(mean(x^2) + eps) * w[d] (w may be nullptr!)
+void rms_norm_bf16(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w,
+    __nv_bfloat16* d_out,
+    int M, int D, float eps,
+    cudaStream_t stream);
+
+// Fused residual add + RMSNorm: h[m,d] += branch[m,d]; out[m,d] = rmsnorm(h[m,d], w, eps)
+void add_rms_norm_bf16(
+    __nv_bfloat16* d_h,
+    const __nv_bfloat16* d_branch,
+    const __nv_bfloat16* d_w,
+    __nv_bfloat16* d_out,
+    int M, int D, float eps,
+    cudaStream_t stream);
+
+// Residual add in-place: a[i] += b[i]
+void add_bf16_inplace(__nv_bfloat16* d_a, const __nv_bfloat16* d_b, size_t n, cudaStream_t stream);
+
+// Fused SwiGLU on paired [gate(N); up(N)] output: out[m, n] = silu(gu[m, n]) * gu[m, N + n]
+void swiglu_paired_bf16(
+    const __nv_bfloat16* d_gu, // [M, 2*N]
+    __nv_bfloat16* d_out,      // [M, N]
+    int M, int N,
+    cudaStream_t stream);
+
+// Vocab-sharded embedding lookup (writes 0 for tokens outside [vocab_start, vocab_start+vocab_count),
+// caller AllReduces across TP=4!)
+void embed_lookup_sharded(
+    const int32_t* d_tokens,
+    const __nv_bfloat16* d_embed_w,
+    __nv_bfloat16* d_out,
+    int M, int vocab_start, int vocab_count,
+    cudaStream_t stream);
+
+// MTP concat: out[m, 0..6143] = rmsnorm(e[m], enorm), out[m, 6144..12287] = rmsnorm(h[m], hnorm)
+void mtp_norm_concat_bf16(
+    const __nv_bfloat16* d_embed,
+    const __nv_bfloat16* d_hidden,
+    const __nv_bfloat16* d_enorm,
+    const __nv_bfloat16* d_hnorm,
+    __nv_bfloat16* d_out_12288,
+    int M, float eps,
+    cudaStream_t stream);
+
+// Local greedy argmax per row over sharded logits [M, vocab_count] -> (val, global_id)
+void argmax_rows_bf16(
+    const __nv_bfloat16* d_logits,
+    float* d_out_val,
+    int32_t* d_out_idx,
+    int M, int vocab_count, int vocab_start,
+    cudaStream_t stream);
+
+// Fast single-launch transpose [W, M, C] -> [M, W * C] after TP AllGather (CUDA-Graph safe!)
+void transpose_wmc_to_mwc_bf16(
+    const __nv_bfloat16* d_src,
+    __nv_bfloat16* d_dst,
+    int W, int M, int C,
+    cudaStream_t stream);
+
+// ============================================================================
+// Looped Transformer, MRoPE, DSA IndexShare & Dual-Bank MLA (glm54_mla_loop.cu)
+// ============================================================================
+
+// Pre-cycle Loop Damp Gate:
+//   gate_in = F.rms_norm(cycle_in, (6144,), eps=FLT_EPSILON)
+//   beta[m] = sigmoid(dot(gate_in[m], w_gate) + bias)
+void loop_damp_gate_compute(
+    const __nv_bfloat16* d_cycle_in,
+    const __nv_bfloat16* d_gate_w,
+    const float* d_gate_b, // scalar device pointer
+    float* d_beta,         // [M] FP32
+    int M,
+    cudaStream_t stream);
+
+// Post-cycle Loop Damp Blend:
+//   h[m, d] = cycle_in[m, d] + beta[m] * (h[m, d] - cycle_in[m, d])
+void loop_damp_blend(
+    __nv_bfloat16* d_h,
+    const __nv_bfloat16* d_cycle_in,
+    const float* d_beta,
+    int M, int D,
+    cudaStream_t stream);
+
+// Split fused [M, 2624] -> q_resid = rmsnorm(q_a[0..2047]), kv_lat = rmsnorm(kv_a[2048..2559]), k_rot = kv_a[2560..2623]
+// AND apply interleaved 3D MRoPE to k_rot[M, 64] & store [kv_lat(512), k_rot(64)] into cache at slot_pos[m]!
+// pos_thw: [3 * M] int32 (T[0..M-1], H[0..M-1], W[0..M-1]), or nullptr to use 1D pos_1d[m] for all 3 axes.
+void mla_qkv_norm_rope_cache(
+    const __nv_bfloat16* d_qkv_a,    // [M, 2624]
+    const __nv_bfloat16* d_q_norm,   // [2048]
+    const __nv_bfloat16* d_kv_norm,  // [512]
+    __nv_bfloat16* d_q_resid,        // [M, 2048]
+    __nv_bfloat16* d_kv_cache_bank,  // [cache_cap, 576] BF16
+    const int32_t* d_pos_1d,         // [M] physical KV slot / sequence position
+    const int32_t* d_pos_thw,        // optional [3, M] MRoPE positions (nullptr -> 1D text)
+    int M, int cache_cap, bool is_ring_swa,
+    cudaStream_t stream);
+
+// Apply interleaved 3D MRoPE in-place to q_rot slice (offset 192..255 of each head) in q_b [M, H, 256]
+void mla_q_mrope_inplace(
+    __nv_bfloat16* d_q_full,         // [M, H, 256]
+    const int32_t* d_pos_1d,
+    const int32_t* d_pos_thw,
+    int M, int H,
+    cudaStream_t stream);
+
+// Indexer K pipeline: k_raw[M, 128] -> FP32 LayerNorm(128, 1e-6) -> interleaved MRoPE on [0..63]
+// -> 128-pt orthonormal Hadamard -> store to d_idx_k_cache[pos[m], 128]!
+void indexer_k_norm_rope_hadamard_store(
+    const __nv_bfloat16* d_k_raw,    // [M, 128]
+    const float* d_kn_w,             // [128] FP32
+    const float* d_kn_b,             // [128] FP32
+    __nv_bfloat16* d_idx_k_cache,    // [cache_cap, 128] BF16
+    const int32_t* d_pos_1d,
+    const int32_t* d_pos_thw,
+    int M, int cache_cap,
+    cudaStream_t stream);
+
+// Indexer Q pipeline: q_raw[M, 32, 128] -> interleaved MRoPE on [0..63] -> 128-pt orthonormal Hadamard (in-place!)
+void indexer_q_rope_hadamard_inplace(
+    __nv_bfloat16* d_q_idx,          // [M, 32, 128]
+    const int32_t* d_pos_1d,
+    const int32_t* d_pos_thw,
+    int M,
+    cudaStream_t stream);
+
+// Indexer scoring + exact causal Top-K (K <= 2048):
+//   scores[m, t] = sum_{h=0..31} (w_proj[m,h] / sqrt(32)) * ReLU(dot(q_idx[m,h], k_cache[t]) / sqrt(128))
+//   Selects top `k_out = min(2048, seq_len)` causal positions `<= d_pos_1d[m]` into d_topk[m, 0..k_out-1]
+//   (padded with -1 if q_pos+1 < k_out).
+void indexer_score_and_topk(
+    const __nv_bfloat16* d_q_idx,       // [M, 32, 128]
+    const __nv_bfloat16* d_k_cache,     // [total_kv, 128]
+    const __nv_bfloat16* d_w_proj_raw,  // [M, 32] (output of weights_proj(h))
+    const int32_t* d_pos_1d,            // [M] causal position of each query
+    float* d_scores_scratch,            // [M, total_kv] FP32 scratch
+    int32_t* d_topk_out,                // [M, 2048] int32
+    int M, int total_kv,
+    cudaStream_t stream);
+
+// Unified Absorbed MLA Attention (Supports Single-Bank AND Cycle-1 Dual-Bank SWA-128 + Sparse Top-2048!):
+//   - Bank 0: `d_kv_bank0` [cache_cap, 576]:
+//       if `d_topk != nullptr` (sparse mode, total_kv > 2048): attends over `d_topk[m, 0..k_len-1]` (skipping <0)
+//       else (dense causal mode, total_kv <= 2048): attends over `t = 0 .. min(q_pos[m], total_kv-1)`
+//   - Bank 1 (optional, Cycle 1 only when `d_kv_swa != nullptr`):
+//       attends over `t = max(0, q_pos[m] - 127) .. q_pos[m]`, reading `d_kv_swa[t % 128]`
+//       in the SAME single softmax as Bank 0 (overlapping positions appear in both banks, matching modeling_glm_loop.py!).
+void mla_absorbed_attention(
+    const __nv_bfloat16* d_q_abs,       // [M, H, 512]
+    const __nv_bfloat16* d_q_full,      // [M, H, 256] (reads rope slice [192..255])
+    const __nv_bfloat16* d_kv_bank0,    // [cache_cap, 576]
+    const __nv_bfloat16* d_kv_swa,      // optional [128, 576] ring buffer (Cycle 1 only; else nullptr)
+    const int32_t* d_topk,              // optional [M, 2048] int32 (nullptr => dense causal 0..q_pos)
+    const int32_t* d_pos_1d,            // [M] causal position
+    __nv_bfloat16* d_o_lat,             // [M, H, 512]
+    float* d_split_scratch,             // split-KV scratch: [M * H * max_splits * (512 + 2)] FP32
+    int M, int H, int total_kv, int topk_len, int max_splits,
+    cudaStream_t stream);
+
+// ============================================================================
+// Blackwell sm_121a NVFP4 MoE Kernels (glm54_nvfp4_moe.cu)
+// ============================================================================
+
+// Exact FP32 Sigmoid Top-8 Router (GlmLoopTopkRouter):
+//   logits = x.float() @ router_w.float().T
+//   scores = sigmoid(logits)
+//   topk = topk(scores + bias, 8)
+//   weights = (scores[topk] / (sum + 1e-20f)) * 2.5f
+void moe_router_topk_f32(
+    const __nv_bfloat16* d_x,           // [M, 6144]
+    const __nv_bfloat16* d_router_w,    // [256, 6144]
+    const float* d_router_bias,         // [256] FP32
+    int32_t* d_topk_ids,                // [M, 8]
+    float* d_topk_weights,              // [M, 8]
+    int M,
+    cudaStream_t stream);
+
+// Scratch workspace pointers for NVFP4 MoE forward pass
+struct MoeScratch {
+    int32_t*       d_topk_ids     = nullptr; // [M_max, 8]
+    float*         d_topk_w       = nullptr; // [M_max, 8]
+    __nv_bfloat16* d_inter_bf16   = nullptr; // [M_max * 8, moe_i_count] BF16
+    uint8_t*       d_x_fp4        = nullptr; // [M_max, 3072] E2M1
+    uint8_t*       d_x_sf         = nullptr; // [M_max, 384]  ue4m3
+    float*         d_x_gs         = nullptr; // [M_max] FP32 global scale
+    uint8_t*       d_inter_fp4    = nullptr; // [M_max * 8, moe_i_count/2] E2M1
+    uint8_t*       d_inter_sf     = nullptr; // [M_max * 8, moe_i_count/16] ue4m3
+    float*         d_inter_gs     = nullptr; // [M_max * 8] FP32
+    float*         d_out_f32      = nullptr; // [M_max, 6144] FP32
+    // Grouped dispatch metadata (for M > 8 Blackwell NVFP4 TC)
+    int32_t*       d_exp_counts   = nullptr; // [256]
+    int32_t*       d_exp_offsets  = nullptr; // [257]
+    int32_t*       d_sorted_pairs = nullptr; // [M_max * 8] (tok_idx << 3) | k_slot
+    int32_t*       d_active_exps  = nullptr; // [256]
+    int32_t*       d_num_active   = nullptr; // [1]
+    // Shared expert scratch
+    __nv_bfloat16* d_sh_gu        = nullptr; // [M_max, 2 * moe_i_count]
+    __nv_bfloat16* d_sh_inter     = nullptr; // [M_max, moe_i_count]
+};
+
+// Full MoE forward (Router + 8 Routed NVFP4/BF16 Experts + Shared Expert -> d_out [M, 6144] BF16)
+// Uses W4A16 exact-activation coalesced burst for M <= 8 (or W4A4 Blackwell m16n8k64 TC if force_w4a4),
+// and Blackwell native NVFP4 m16n8k64 TC grouped GEMM for M > 8!
+void moe_forward(
+    GemmHandle& gh,
+    const MoeLayerWeights& w,
+    const __nv_bfloat16* d_x,  // [M, 6144]
+    __nv_bfloat16* d_out,      // [M, 6144] (TP partial sum; caller AllReduces!)
+    MoeScratch& sc,
+    int M, int moe_i_count,
+    bool force_w4a4,
+    cudaStream_t stream);
+
+// Standalone unit-test entry points for exact PyTorch parity verification
+void quant_bf16_to_nvfp4_rows(
+    const __nv_bfloat16* d_x, uint8_t* d_q, uint8_t* d_sf, float* d_gs,
+    int M, int K, float fixed_gs, cudaStream_t stream);
+
+// ============================================================================
+// Vision Encoder (GlmLoopVisionModel — Rank 0, glm54_vision.cu)
+// ============================================================================
+
+void vision_forward(
+    GemmHandle& gh,
+    const VisionWeights& vw,
+    const __nv_bfloat16* d_patches, // [num_patches, 1176] BF16 (already ordered into 2x2 merge blocks)
+    const int32_t* d_grid_thw,      // [num_images, 3] host pointer (T, H, W)
+    int num_images,
+    __nv_bfloat16* d_out_embeds,    // [total_merged_tokens, 6144] BF16
+    cudaStream_t stream);
+
+} // namespace glm54::kernels

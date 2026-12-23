@@ -1,0 +1,211 @@
+#pragma once
+
+#include "glm54_config.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#if defined(__CUDACC__) || defined(GLM54_WITH_CUDA)
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#endif
+
+namespace glm54 {
+
+// ============================================================================
+// rank{r}.glm54 Binary Pack Format (4 KiB O_DIRECT aligned)
+//
+// Zero-overhead binary slab designed for 8-thread O_DIRECT streaming into a
+// single 256B-aligned cudaMalloc allocation on DGX Spark GB10 UMA (0 bytes of
+// Linux page cache overhead!).
+// ============================================================================
+
+inline constexpr char     kPackMagic[8]   = {'G', 'L', 'M', '5', '4', 'P', 'K', '1'};
+inline constexpr uint32_t kPackVersion    = 1u;
+inline constexpr size_t   kPackAlign      = 4096ULL;
+
+inline constexpr uint32_t kPackFlagHasMtp     = (1u << 0);
+inline constexpr uint32_t kPackFlagMtpNvfp4   = (1u << 1); // MTP L78 routed experts packed to NVFP4 (saves 3.23 GiB/rank, 0-ULP target!)
+inline constexpr uint32_t kPackFlagHasVision  = (1u << 2); // Rank 0 embeds model.visual.* weights
+
+enum TensorDtype : uint32_t {
+    kDtypeBF16   = 0,
+    kDtypeFP32   = 1,
+    kDtypeU8     = 2, // NVFP4 packed E2M1 nibbles (lo = even k, hi = odd k)
+    kDtypeFP8E4M3 = 3, // NVFP4 block-16 scales (ue4m3 / E4M3FN non-negative)
+};
+
+struct alignas(64) PackHeader {
+    char     magic[8];
+    uint32_t version;
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t flags;
+    uint32_t num_entries;
+    uint32_t pad0;
+    uint64_t table_offset;
+    uint64_t data_offset;
+    uint64_t total_bytes;
+    uint8_t  model_hash[32];
+    uint8_t  reserved[4096 - 8 - 24 - 24 - 32];
+};
+static_assert(sizeof(PackHeader) == 4096, "PackHeader must be 4096 bytes");
+
+struct PackEntry {
+    char     name[112];
+    uint64_t offset;      // relative to file start (always 4096B aligned)
+    uint64_t nbytes;      // exact payload bytes
+    uint32_t dtype;       // TensorDtype
+    uint32_t ndim;
+    uint32_t shape[4];
+};
+static_assert(sizeof(PackEntry) == 152, "PackEntry size check");
+
+// ============================================================================
+// Device Weight View Structs (populated by LoadedRankWeights::load_from_pack)
+// ============================================================================
+
+struct AttnWeights {
+    const void* qkv_a_w   = nullptr; // [qkv_a_count, 6144] BF16 (TP row-sharded fused [q_a; kv_a])
+    const void* q_a_norm  = nullptr; // [2048] BF16
+    const void* kv_a_norm = nullptr; // [512] BF16
+    const void* q_b_w     = nullptr; // [heads_count * 256, 2048] BF16 (TP head-sharded)
+    const void* w_uk      = nullptr; // [heads_count, 192, 512] BF16 (absorbed K projection)
+    const void* w_uv      = nullptr; // [heads_count, 256, 512] BF16 (absorbed V projection)
+    const void* o_proj_w  = nullptr; // [6144, heads_count * 256] BF16 (TP col-sharded)
+
+    // Full DSA Indexer weights (non-null ONLY when is_full_indexer_layer(layer))
+    bool        has_indexer = false;
+    const void* idx_wq_b    = nullptr; // [4096, 2048] BF16
+    const void* idx_wk      = nullptr; // [128, 6144] BF16
+    const float* idx_kn_w   = nullptr; // [128] FP32
+    const float* idx_kn_b   = nullptr; // [128] FP32
+    const void* idx_wproj   = nullptr; // [32, 6144] BF16
+};
+
+struct DenseMlpWeights {
+    const void* gate_up_w = nullptr; // [2 * dense_i_count, 6144] BF16 (row-sharded [gate; up])
+    const void* down_w    = nullptr; // [6144, dense_i_count] BF16 (col-sharded)
+};
+
+struct MoeLayerWeights {
+    // Router (replicated, FP32 logits per config.moe_router_dtype="float32")
+    const void*  router_w    = nullptr; // [256, 6144] BF16
+    const float* router_bias = nullptr; // [256] FP32 (e_score_correction_bias)
+
+    // Shared expert (TP sharded, BF16)
+    const void*  sh_gate_up_w = nullptr; // [2 * moe_i_count, 6144] BF16 ([gate; up])
+    const void*  sh_down_w    = nullptr; // [6144, moe_i_count] BF16
+
+    // 256 Routed Experts (TP sharded, NVFP4 W4A4 group_size=16)
+    bool           routed_is_bf16 = false; // true ONLY if MTP layer packed with --mtp-bf16
+    const uint8_t* exp_gate_w     = nullptr; // [256, moe_i_count, 3072] U8 (E2M1)
+    const uint8_t* exp_gate_s     = nullptr; // [256, moe_i_count, 384]  U8 (F8_E4M3)
+    const uint8_t* exp_up_w       = nullptr; // [256, moe_i_count, 3072] U8
+    const uint8_t* exp_up_s       = nullptr; // [256, moe_i_count, 384]  U8
+    const uint8_t* exp_dn_w       = nullptr; // [256, 6144, moe_i_count/2] U8 (256B/row on TP=4!)
+    const uint8_t* exp_dn_s       = nullptr; // [256, 6144, moe_i_count/16] U8 (32B/row on TP=4!)
+    const float*   exp_scales2    = nullptr; // [256, 6] FP32: {gate_ws2, gate_ins, up_ws2, up_ins, dn_ws2, dn_ins}
+
+    // Optional BF16 routed experts (only used for MTP L78 when --mtp-bf16)
+    const void*    exp_gate_bf16  = nullptr; // [256, moe_i_count, 6144] BF16
+    const void*    exp_up_bf16    = nullptr; // [256, moe_i_count, 6144] BF16
+    const void*    exp_dn_bf16    = nullptr; // [256, 6144, moe_i_count] BF16
+};
+
+struct LayerWeights {
+    const void*     in_norm   = nullptr; // [6144] BF16
+    const void*     post_norm = nullptr; // [6144] BF16
+    AttnWeights     attn{};
+    bool            is_dense  = false;
+    DenseMlpWeights dense{};
+    MoeLayerWeights moe{};
+};
+
+struct MtpWeights {
+    bool        valid      = false;
+    bool        is_nvfp4   = true;
+    const void* enorm      = nullptr; // [6144] BF16
+    const void* hnorm      = nullptr; // [6144] BF16
+    const void* eh_proj_w  = nullptr; // [eh_count, 12288] BF16 (TP row-sharded!)
+    const void* shared_norm = nullptr; // [6144] BF16 (shared_head.norm, if present; else falls back to final_norm)
+    LayerWeights layer{};
+};
+
+struct VisionBlockWeights {
+    const void* norm1   = nullptr; // [1024] BF16
+    const void* qkv_w   = nullptr; // [3072, 1024] BF16
+    const void* qkv_b   = nullptr; // [3072] BF16
+    const void* q_norm  = nullptr; // [64] BF16
+    const void* k_norm  = nullptr; // [64] BF16
+    const void* proj_w  = nullptr; // [1024, 1024] BF16
+    const void* proj_b  = nullptr; // [1024] BF16
+    const void* norm2   = nullptr; // [1024] BF16
+    const void* gate_w  = nullptr; // [4096, 1024] BF16
+    const void* gate_b  = nullptr; // [4096] BF16
+    const void* up_w    = nullptr; // [4096, 1024] BF16
+    const void* up_b    = nullptr; // [4096] BF16
+    const void* down_w  = nullptr; // [1024, 4096] BF16
+    const void* down_b  = nullptr; // [1024] BF16
+};
+
+struct VisionWeights {
+    bool        valid        = false;
+    const void* patch_w      = nullptr; // [1024, 3*2*14*14] BF16
+    const void* patch_b      = nullptr; // [1024] BF16
+    VisionBlockWeights blocks[kVisDepth]{};
+    const void* post_norm    = nullptr; // [1024] BF16
+    const void* ds_w         = nullptr; // [6144, 1024*2*2] BF16 (downsample Conv2d)
+    const void* ds_b         = nullptr; // [6144] BF16
+    const void* m_proj_w     = nullptr; // [6144, 6144] BF16
+    const void* m_norm_w     = nullptr; // [6144] BF16
+    const void* m_norm_b     = nullptr; // [6144] BF16 (LayerNorm or RMSNorm — matched from checkpoint!)
+    bool        m_norm_has_bias = false;
+    const void* m_gate_w     = nullptr; // [10240, 6144] BF16
+    const void* m_up_w       = nullptr; // [10240, 6144] BF16
+    const void* m_down_w     = nullptr; // [6144, 10240] BF16
+};
+
+struct LoadedRankWeights {
+    int      device_id   = 0;
+    TpLayout tp{};
+    uint32_t flags       = 0;
+    uint8_t  model_hash[32]{};
+
+    // Single contiguous 256B-aligned GPU weight slab (loaded via O_DIRECT -> 0 OS page cache!)
+    void*    d_slab       = nullptr;
+    size_t   d_slab_bytes = 0;
+
+    // Optional separate GPU slab for Vision (Rank 0 only)
+    void*    d_vis_slab       = nullptr;
+    size_t   d_vis_slab_bytes = 0;
+
+    // Global weights
+    const void*  embed_w       = nullptr; // [vocab_count, 6144] BF16
+    const void*  final_norm    = nullptr; // [6144] BF16
+    const void*  lm_head_w     = nullptr; // [vocab_count, 6144] BF16
+    const void*  loop_gate_w[kLoopCycles]{}; // [6144] BF16
+    float        loop_gate_b[kLoopCycles]{}; // scalar FP32 bias (also copied to GPU if needed)
+    const float* d_loop_gate_b = nullptr;    // [2] FP32 on device
+
+    LayerWeights  layers[kNumPhysicalLayers]{};
+    MtpWeights    mtp{};
+    VisionWeights vision{};
+
+    LoadedRankWeights() = default;
+    ~LoadedRankWeights();
+    LoadedRankWeights(const LoadedRankWeights&) = delete;
+    LoadedRankWeights& operator=(const LoadedRankWeights&) = delete;
+
+    bool load_from_pack(
+        const std::string& pack_path,
+        bool load_vision,
+        bool load_mtp,
+        std::string* err = nullptr,
+        int dev_id = 0);
+
+    void destroy();
+};
+
+} // namespace glm54

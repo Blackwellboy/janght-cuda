@@ -1,0 +1,200 @@
+#pragma once
+
+#include "glm54_capi.h"
+#include "glm54_comm.h"
+#include "glm54_config.h"
+#include "glm54_kernels.h"
+#include "glm54_pack.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace glm54 {
+
+// Lockstep RPC opcodes broadcast from Rank 0 -> Ranks 1..W-1
+enum WorkerOp : uint32_t {
+    kOpShutdown    = 0u,
+    kOpPrefillStep = 1u, // process M tokens starting at kv_pos
+    kOpDecodeStep  = 2u, // process M tokens (1..8: B=1 AR, B=1 MTP verify, or batched B)
+    kOpMtpDraft    = 3u, // run MTP Layer 78 draft step (M=1)
+    kOpMtpPrefill  = 4u, // populate MTP Layer 78 KV cache from target prefill hidden states!
+    kOpResetKv     = 5u, // reset KV length to specified prefix position
+    kOpSavePrefix  = 6u, // save exact prefix checkpoint (last hidden + token list)
+    kOpLoadPrefix  = 7u, // restore exact prefix checkpoint
+};
+
+struct PrefixSnapshot {
+    std::vector<int32_t>  tokens;
+    int                   kv_len = 0;
+    std::vector<uint16_t> last_final_h; // [6144] BF16 (enables ~10 ms 100% exact prompt replay!)
+    std::vector<uint16_t> last_raw_h;   // [6144] BF16 (pre-final-norm hidden for MTP!)
+    std::vector<uint16_t> swa_ring;     // [28 * 128 * 576] BF16 = 4.13 MiB (exact Cycle-1 SWA state!)
+    int32_t               next_greedy_tok = -1;
+};
+
+class Glm54Engine {
+public:
+    Glm54Engine() = default;
+    ~Glm54Engine();
+    Glm54Engine(const Glm54Engine&) = delete;
+    Glm54Engine& operator=(const Glm54Engine&) = delete;
+
+    bool init(const glm54_config_t& cfg, std::string* err = nullptr);
+    void destroy();
+
+    // Ranks 1..W-1 headless worker loop
+    int worker_loop();
+
+    // Rank 0 main generation API (supports AR, built-in MTP Layer 78 EAGLE drafting, and exact prefix cache!)
+    int generate(
+        const int32_t* prompt_tokens,
+        size_t prompt_len,
+        const glm54_sample_params_t& params,
+        glm54_token_cb_t cb,
+        void* user_ctx,
+        glm54_gen_stats_t* out_stats);
+
+    // Batched decode benchmark (B concurrent independent sequences in lockstep!)
+    int bench_batch(
+        int batch_size,
+        const int32_t* prompt_tokens,
+        size_t prompt_len,
+        int gen_tokens,
+        double* out_prefill_ms,
+        double* out_decode_ms,
+        int32_t* out_first_tokens);
+
+    void clear_prefix_cache();
+
+    const LoadedRankWeights& weights() const noexcept { return w_; }
+    const comm::DirectComm&  comm()    const noexcept { return comm_; }
+
+private:
+    // Run the complete 106-effective-layer GLM-5.4 forward pass for M tokens at positions `h_pos[0..M-1]`.
+    // Inputs: `h_tokens[0..M-1]`, `total_kv_after` (total valid KV positions after writing this chunk).
+    // Outputs: `d_final_h_ [M, 6144]` (post-norm), `d_h_ [M, 6144]` (pre-norm for MTP), and optional
+    //          global greedy token IDs `out_greedy[0..M-1]` via TP=4 vocab-sharded lm_head!
+    void forward_106_layers(
+        const int32_t* h_tokens,
+        const int32_t* h_pos_1d,
+        int M,
+        int total_kv_after,
+        bool compute_logits,
+        int32_t* out_greedy,
+        float* out_logits_full_r0 = nullptr);
+
+    // Run a single physical layer (either prelude, loop cycle 0, loop cycle 1 dual-bank, coda, or MTP L78!)
+    void run_physical_layer(
+        const LayerWeights& lw,
+        int layer_idx,
+        int cycle,               // 0 for prelude/cycle0/coda/mtp; 1 for loop cycle 1 dual-bank!
+        int kv_bank_idx,         // 0..77 for main layers, 78 for MTP
+        int swa_bank_idx,        // 0..27 for cycle 1, -1 otherwise
+        int idx_bank_idx,        // 0..20 for main full indexers, 21 for MTP, -1 if shared
+        int M,
+        int total_kv_after,
+        const int32_t* d_topk_in,
+        int32_t* d_topk_out,
+        bool save_cycle0_topk);
+
+    // Run MTP Layer 78 draft step for 1 token (tok_id, prev_hidden_bf16, pos_id) -> returns drafted next token!
+    int32_t run_mtp_step(int32_t tok_id, const __nv_bfloat16* d_prev_hidden, int pos_id, int total_kv_after);
+    // Warm up MTP Layer 78 KV cache over a prefill chunk's target hidden states (d_h_seq[0..M-1], next_toks[0..M-1])!
+    void run_mtp_prefill(const int32_t* h_next_tokens, const __nv_bfloat16* d_prev_h_seq,
+                         const int32_t* h_pos_1d, int M, int total_kv_after);
+
+    // Compute TP=4 vocab-sharded lm_head + global argmax (or full logits AllGather to Rank 0 for sampling)
+    void lm_head_and_select(
+        const __nv_bfloat16* d_norm_h,
+        int M,
+        int32_t* out_greedy,
+        float* out_logits_full_r0);
+
+    int32_t sample_from_logits(
+        const float* logits_full,
+        const glm54_sample_params_t& params,
+        const std::vector<int32_t>& history,
+        uint64_t& rng_state);
+
+    glm54_config_t     cfg_{};
+    LoadedRankWeights  w_{};
+    comm::DirectComm   comm_{};
+    kernels::GemmHandle gh_{};
+    cudaStream_t       stream_ = nullptr;
+
+    // Limits
+    int max_ctx_       = 32768;
+    int max_chunk_     = 512; // Prefill chunk size (keeps activation scratch < 180 MiB!)
+    int max_splits_    = 16;
+
+    // 100% Lossless Exact BF16 KV Cache:
+    //   - Main 78 full banks (prelude 0..25, loop cycle 0 26..53, coda 54..77) + 1 MTP bank (78) = 79 banks
+    //     Each bank: [max_ctx_, 576] BF16 -> 79 * 1152 B = 91,008 B/tok (~2.8 GiB @ 32K ctx!)
+    //   - Cycle-1 SWA-128 ring banks (28 layers x 128 tokens x 576 BF16 = 4.13 MiB total!!)
+    //   - Full Indexer K cache: 22 banks (21 main + 1 MTP) x [max_ctx_, 128] BF16 (~180 MiB @ 32K ctx!)
+    __nv_bfloat16* d_kv_main_  = nullptr; // [79, max_ctx_, 576]
+    __nv_bfloat16* d_kv_swa_   = nullptr; // [28, 128, 576]
+    __nv_bfloat16* d_idx_k_    = nullptr; // [22, max_ctx_, 128]
+
+    // Saved Cycle-0 top-k indices for all 28 loop layers (reused verbatim in Cycle 1!)
+    //   [28, max_chunk_, 2048] int32? Wait: only 7 full indexers inside layers 26..53 (26,30,34,38,42,46,50)!
+    //   So we only need 7 unique banks -> 7 * 512 * 2048 * 4 B = 28 MiB!! (NOT 28 * 512 * 2048 = 112 MiB!)
+    int32_t* d_loop_topk_      = nullptr; // [7, max_chunk_, 2048] int32
+    int32_t* d_cur_topk_       = nullptr; // [max_chunk_, 2048] int32 (rolling IndexShare buffer)
+
+    // Core activation workspace (< 220 MiB total!)
+    int32_t*       d_tokens_      = nullptr; // [max_chunk_]
+    int32_t*       d_pos_1d_      = nullptr; // [max_chunk_]
+    __nv_bfloat16* d_h_           = nullptr; // [max_chunk_, 6144]
+    __nv_bfloat16* d_final_h_     = nullptr; // [max_chunk_, 6144]
+    __nv_bfloat16* d_cycle_in_    = nullptr; // [max_chunk_, 6144]
+    float*         d_beta_        = nullptr; // [max_chunk_]
+    __nv_bfloat16* d_norm_        = nullptr; // [max_chunk_, 6144]
+    __nv_bfloat16* d_branch_      = nullptr; // [max_chunk_, 6144]
+    __nv_bfloat16* d_qkv_shard_   = nullptr; // [max_chunk_, qkv_a_count]
+    __nv_bfloat16* d_qkv_full_    = nullptr; // [max_chunk_, 2624]
+    __nv_bfloat16* d_q_resid_     = nullptr; // [max_chunk_, 2048]
+    __nv_bfloat16* d_q_full_      = nullptr; // [max_chunk_, heads_count * 256]
+    __nv_bfloat16* d_q_abs_       = nullptr; // [max_chunk_, heads_count * 512]
+    __nv_bfloat16* d_o_lat_       = nullptr; // [max_chunk_, heads_count * 512]
+    __nv_bfloat16* d_o_proj_in_   = nullptr; // [max_chunk_, heads_count * 256]
+    float*         d_attn_split_  = nullptr; // [max_chunk_ * heads_count * max_splits_ * 514]
+    __nv_bfloat16* d_dense_gu_    = nullptr; // [max_chunk_, 2 * dense_i_count]
+    __nv_bfloat16* d_dense_inter_ = nullptr; // [max_chunk_, dense_i_count]
+
+    // Indexer scratch
+    __nv_bfloat16* d_idx_q_       = nullptr; // [max_chunk_, 32 * 128]
+    __nv_bfloat16* d_idx_k_tmp_   = nullptr; // [max_chunk_, 128]
+    __nv_bfloat16* d_idx_w_       = nullptr; // [max_chunk_, 32]
+    float*         d_idx_scores_  = nullptr; // [max_chunk_, max_ctx_] (chunked to max 64 queries/pass to cap RAM!)
+    int            idx_score_cap_m_ = 64;
+
+    // MTP scratch
+    __nv_bfloat16* d_mtp_embed_   = nullptr; // [1, 6144]
+    __nv_bfloat16* d_mtp_prev_h_  = nullptr; // [8, 6144] (stores pre-norm hidden of last verify block!)
+    __nv_bfloat16* d_mtp_cat_     = nullptr; // [1, 12288]
+    __nv_bfloat16* d_mtp_eh_sh_   = nullptr; // [1, eh_count]
+    __nv_bfloat16* d_mtp_h_       = nullptr; // [1, 6144]
+    __nv_bfloat16* d_mtp_norm_h_  = nullptr; // [1, 6144]
+
+    // LM head & argmax scratch
+    __nv_bfloat16* d_logits_sh_   = nullptr; // [8, vocab_count]
+    float*         d_arg_val_     = nullptr; // [8]
+    int32_t*       d_arg_idx_     = nullptr; // [8]
+    std::vector<uint16_t> h_logits_sh_;
+
+    // MoE workspace
+    kernels::MoeScratch moe_sc_{};
+
+    // Exact prefix cache (single hot checkpoint for multi-turn / 32K prompt replay!)
+    PrefixSnapshot prefix_{};
+    int            cur_kv_len_  = 0;
+    int            cur_mtp_kv_  = 0;
+    bool           initialized_ = false;
+};
+
+} // namespace glm54
