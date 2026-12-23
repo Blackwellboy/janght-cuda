@@ -986,7 +986,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         alloc(&d_engram_kv_, static_cast<size_t>(Mmax) * kEngramKvOutDim);
         engram_kv_aliased_ = false;
     }
-    alloc(&d_taps_,      static_cast<size_t>(kSwaWindow) * 3ULL * kHiddenSize);
+    alloc(&d_taps_,      static_cast<size_t>(std::max(kSwaWindow, kMaxVerifyRows)) * 3ULL * kHiddenSize);
     alloc(&d_logits_,    static_cast<size_t>(max_logits_rows_) * v_local_);
 
     CUDA_CHECK(cudaHostAlloc(&h_engram_l1_,  static_cast<size_t>(Mmax) * engram::kEngramPackedTokBytes, cudaHostAllocDefault));
@@ -5707,7 +5707,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             int v = std::atoi(e);
             return (v >= 16 && v <= kMaxVerifyRows) ? v : 0;
         }();
-        const int def_uma_cap = (weights_.world_size >= 4) ? kMaxVerifyRows : ((weights_.world_size >= 2) ? 64 : 48);
+        const int def_uma_cap = (weights_.world_size >= 4) ? 96 : ((weights_.world_size >= 2) ? 160 : 64);
         const int batch_rows  = (env_uma_cap > 0) ? env_uma_cap : def_uma_cap;
         const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
         const int uma_b = std::min(B, kMaxBatchSlots);
@@ -5748,7 +5748,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         }
         const bool batch_conf_plan_ok = (uma_b > 1) && (!any_temp_or_filter || spec_temp(uma_b)) && conf_plan_on &&
                                         (force_k_env < 0) && dspark_.available() && (uma_b <= kMaxBatchSlots) && (uma_row_cap > uma_b);
-        const int max_batch_d = (uma_b <= 8) ? (2 * kDsparkBlock) : ((uma_b <= 16) ? kDsparkBlock : std::max(1, (uma_row_cap - uma_b) / uma_b));
+        const int max_batch_d = (uma_b <= 16) ? (2 * kDsparkBlock) : std::min(kDsparkBlock, std::max(1, (uma_row_cap - uma_b) / uma_b));
         const int batch_draft_cap = batch_conf_plan_ok
             ? ((uma_b <= 16) ? std::min(max_batch_d, std::max(kDsparkBlock, (uma_row_cap - uma_b) / uma_b + 2)) : max_batch_d)
             : per_slot_budget;
@@ -6056,7 +6056,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     return e ? std::atoi(e) : -1;
                 }();
                 const bool use_bucket = (batch_bucket_env >= 0) ? (batch_bucket_env != 0) : (uma_b >= 4);
-                const int bucket_step = (weights_.world_size >= 2 && uma_b >= 5) ? 8 : 4;
+                const int bucket_step = (uma_b >= 16) ? 16 : ((weights_.world_size >= 2 && uma_b >= 5) ? 8 : 4);
                 const double min_gain = use_bucket ? 0.015 : 0.04;
                 double best_rate = E_cur / (t_draft_paid + pass_ms(M_cur));
                 double best_bkt_rate = -1.0;

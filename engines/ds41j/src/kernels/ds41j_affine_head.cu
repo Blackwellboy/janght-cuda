@@ -782,7 +782,7 @@ struct SamplePartScratch {
     ShardSampleCand* ensure(int M) {
         if (M <= cap_M && d_part) return d_part;
         if (d_part) cudaFree(d_part);
-        cap_M = std::max(M, 128);
+        cap_M = std::max(M, kMaxVerifyRows);
         CUDA_CHECK(cudaMalloc(&d_part, static_cast<size_t>(cap_M) * kSampleTiles * sizeof(ShardSampleCand)));
         return d_part;
     }

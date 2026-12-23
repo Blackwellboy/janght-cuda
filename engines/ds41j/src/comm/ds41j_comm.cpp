@@ -1565,8 +1565,8 @@ struct DirectComm::Impl {
     std::thread       proxy_th;
 
     static inline int tp4_rail_count_for(int dir_nr, size_t len, bool is_small) noexcept {
-        // Keep M=1..12 decode (10..120 KiB) on low-latency single rail; stripe >=128 KiB across BOTH dual rails!
-        constexpr size_t kTp4DualRailMin = 131072ULL;
+        // Keep M=1..6 decode (10..60 KiB) on low-latency single rail; stripe >=64 KiB across BOTH dual rails!
+        constexpr size_t kTp4DualRailMin = 65536ULL;
         return (!is_small && dir_nr == 2 && len >= kTp4DualRailMin) ? 2 : 1;
     }
 
@@ -1654,10 +1654,10 @@ struct DirectComm::Impl {
         const Tp4BufKind bk_send = is_small ? Tp4BufKind::SmallSend    : Tp4BufKind::SendCw;
         const Tp4BufKind bk_rcw  = is_small ? Tp4BufKind::SmallRecvCw  : Tp4BufKind::RecvCw;
         const Tp4BufKind bk_rccw = is_small ? Tp4BufKind::SmallRecvCcw : Tp4BufKind::RecvCcw;
-        const bool sig_xchg = (nbytes > 1048576ULL);
+        const bool sig_xchg = (nbytes > 4194304ULL);
 
-        if (!is_small && nbytes >= 1048576ULL && s1 >= 524288ULL) {
-            constexpr int P = 4;
+        if (!is_small && nbytes >= 262144ULL && s1 >= 131072ULL) {
+            const int P = (nbytes >= 1048576ULL) ? 4 : 2;
             size_t off0[4], len0[4], off1[4], len1[4];
             const size_t c0 = (s0 / static_cast<size_t>(P)) & ~63ULL;
             const size_t c1 = (s1 / static_cast<size_t>(P)) & ~63ULL;

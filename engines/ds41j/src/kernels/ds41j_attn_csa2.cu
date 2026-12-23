@@ -5695,14 +5695,16 @@ __device__ __forceinline__ uint32_t bf16x8_to_e2m1x8(uint4 v, float inv) {
 __global__ void __launch_bounds__(256, 4) k_precompute_post_rope_cs(
     const double* __restrict__ post_inv_freq,
     float2* __restrict__ out_rope_cs,
-    int start_pos, int M
+    int start_pos, int M,
+    const int32_t* __restrict__ d_pos = nullptr
 ) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int m   = idx >> 5;
     const int d   = idx & 31;
     if (m >= M) return;
+    const int pos = d_pos ? d_pos[m] : (start_pos + m);
     double sd, cd;
-    sincos(static_cast<double>(start_pos + m) * post_inv_freq[d], &sd, &cd);
+    sincos(static_cast<double>(pos) * post_inv_freq[d], &sd, &cd);
     out_rope_cs[idx] = make_float2(static_cast<float>(cd), -static_cast<float>(sd));
 }
 
@@ -6534,14 +6536,15 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
     float* __restrict__ split_max,      // [M, heads_local, 17]
     float* __restrict__ split_sum,      // [M, heads_local, 17]
     const attn::BatchRowMeta* __restrict__ meta,
-    int slot_arg, int layer_id, int start_pos_arg, int M, int heads_local, int ratio
+    int slot_arg, int layer_id, int start_pos_arg, int M, int heads_local, int ratio,
+    int swa_splits = 4
 ) {
     constexpr int BM = 16;
     constexpr int BN = 16;
     const int m = blockIdx.x;
     const int h_base = blockIdx.y * BM;
-    const int sp = blockIdx.z;          // 0 = SWA, 1..16 = compressed FP4 slices of 32
-    if (m >= M || h_base >= heads_local || sp >= attn::kSplitKvNumSplits) return;
+    const int sp = blockIdx.z;          // 0..swa_splits-1 = SWA, swa_splits..+7 = compressed FP4 slices of 64
+    if (m >= M || h_base >= heads_local || sp >= (swa_splits + 8)) return;
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -6559,12 +6562,13 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
     const int valid_comp = (ratio > 0) ? ((q_pos + 1) / ratio) : 0;
 
     // Fast exit for empty splits (< 10 ns!):
-    //   sp = 0..3:  4 parallel 32-key SWA splits (ALL layers)
-    //   sp = 4..11: 8 parallel 64-key compressed FP4 splits (512 keys total; 16*12=192 CTAs = 1 exact wave on 188 SMs!)
-    if (sp < 4) {
+    //   sp = 0..swa_splits-1: parallel (128/swa_splits)-key SWA splits (1x128 on Spark UMA -> 4x less Q & split_o DRAM!)
+    //   sp = swa_splits..+7:  8 parallel 64-key compressed FP4 splits (512 keys total)
+    const int swa_chunk = kSwaWindow / swa_splits;
+    if (sp < swa_splits) {
         const int win_lo  = max(0, q_pos - kSwaWindow + 1);
         const int win_cnt = q_pos - win_lo + 1;
-        if (sp > 0 && sp * 32 >= win_cnt) {
+        if (sp > 0 && sp * swa_chunk >= win_cnt) {
             if (tid < BM) {
                 const size_t ms_idx = (static_cast<size_t>(m) * heads_local + h_base + tid) * attn::kSplitKvNumSplits + sp;
                 split_max[ms_idx] = -1e30f;
@@ -6573,7 +6577,7 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
             return;
         }
     } else {
-        const int tb0 = (sp - 4) * 64;
+        const int tb0 = (sp - swa_splits) * 64;
         if (ratio == 0 || !topk_comp || !page_table || tb0 >= min(kIndexTopK, valid_comp)) {
             if (tid < BM) {
                 const size_t ms_idx = (static_cast<size_t>(m) * heads_local + h_base + tid) * attn::kSplitKvNumSplits + sp;
@@ -6697,11 +6701,11 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
         __syncthreads();
     };
 
-    if (sp < 4) {
+    if (sp < swa_splits) {
         const int win_lo = max(0, q_pos - kSwaWindow + 1);
         const int win_cnt = q_pos - win_lo + 1;
-        const int wb_lo = sp * 32;
-        const int wb_hi = min(wb_lo + 32, win_cnt);
+        const int wb_lo = sp * swa_chunk;
+        const int wb_hi = min(wb_lo + swa_chunk, win_cnt);
         const __nv_bfloat16* ring_base = win_ring + (static_cast<size_t>(slot) * kNumLayers + layer_id) * (kSwaWindow * kHeadDim);
         for (int wb = wb_lo; wb < wb_hi; wb += BN) {
             if (tid < BN) s_valid[tid] = (wb + tid < wb_hi) ? 1u : 0u;
@@ -6726,7 +6730,7 @@ __global__ void __launch_bounds__(128, 2) k_csa2_splitkv_part(
     } else {
         const int32_t* tlist = topk_comp + static_cast<size_t>(m) * kIndexTopK;
         const int32_t* slist = (topk_staged && kv_stage_all) ? (topk_staged + static_cast<size_t>(m) * kIndexTopK) : nullptr;
-        const int tb_lo = (sp - 4) * 64;
+        const int tb_lo = (sp - swa_splits) * 64;
         const int tb_hi = min(tb_lo + 64, min(kIndexTopK, valid_comp));
         for (int tb = tb_lo; tb < tb_hi; tb += BN) {
             for (int kb = warp; kb < BN; kb += 4) {
@@ -6829,7 +6833,8 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
     const __nv_bfloat16* __restrict__ kv_win_cur,
     const int32_t* __restrict__ d_slot_ids,     // nullable: if null, uses slot_arg
     int slot_arg, int layer_id,
-    int start_pos, int M, int heads_local, int n_splits
+    int start_pos, int M, int heads_local, int n_splits,
+    const float2* __restrict__ pre_rope_cs = nullptr
 ) {
     const int m = blockIdx.x;
     const int h = blockIdx.y;
@@ -6907,14 +6912,21 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
         return;
     }
 
-    // Fused inverse trailing-64 RoPE (exact FP64 sincos -> 2x faster on 1:64 FP64 Blackwell!)
+    // Fused inverse trailing-64 RoPE (reads precomputed per-row float2 (cos,-sin) -> eliminates 16x-64x redundant FP64 sincos!)
     if (tid < 32) {
-        const int pos = d_pos ? d_pos[m] : (start_pos + m);
-        const double ang = static_cast<double>(pos) * post_inv_freq[tid];
-        double sd, cd;
-        sincos(ang, &sd, &cd);
-        const float c = static_cast<float>(cd);
-        const float s = -static_cast<float>(sd); // inverse!
+        float c, s;
+        if (pre_rope_cs != nullptr) {
+            const float2 cs = __ldg(pre_rope_cs + static_cast<size_t>(m) * 32ULL + tid);
+            c = cs.x;
+            s = cs.y;
+        } else {
+            const int pos = d_pos ? d_pos[m] : (start_pos + m);
+            const double ang = static_cast<double>(pos) * post_inv_freq[tid];
+            double sd, cd;
+            sincos(ang, &sd, &cd);
+            c = static_cast<float>(cd);
+            s = -static_cast<float>(sd); // inverse!
+        }
         const int j = (kHeadDim - kQkRopeHeadDim) + tid * 2;
         const float x0 = s_o[j], x1 = s_o[j + 1];
         s_o[j + 0] = __bfloat162float(__float2bfloat16(x0 * c - x1 * s));
@@ -7003,7 +7015,7 @@ static void launch_mhc_fn_and_sinkhorn(
         const bool wide_sm = !use_i8 && (current_device_sm_count() >= 128); // 188-SM RTX PRO -> 192 CTAs (KS=8, 0 atomics!)
         const int ks = wide_sm ? 8 : 4;
         const dim3 g(24, ks, 1);
-        const int step_m = use_i8 ? kMaxVerifyRows : 16;
+        const int step_m = use_i8 ? 96 : 16;
         for (int off = 0; off < M; off += step_m) {
             const int cur = std::min(step_m, M - off);
             const __nv_bfloat16* hm = h4 + static_cast<size_t>(off) * (kHcMult * kHiddenSize);
@@ -7460,7 +7472,7 @@ bool KvPool::init(int max_slots, int kv_pool_tokens, int max_model_len,
     const size_t cent_bytes = static_cast<size_t>(local_pages_) * kIndexHeadDim * sizeof(__half);
     const size_t rad_bytes  = static_cast<size_t>(local_pages_) * sizeof(float);
     const size_t win_bytes  = static_cast<size_t>(max_slots_) * kNumLayers * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16);
-    const size_t snap_win_b = static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(__nv_bfloat16); // 1 slot = 5 MiB!
+    const size_t snap_win_b = static_cast<size_t>(std::max(kSwaWindow, kMaxVerifyRows)) * kNumLayers * kHeadDim * sizeof(__nv_bfloat16); // max(128, kMaxVerifyRows) rows (10 MiB @ 256!)
     const size_t pt_bytes   = static_cast<size_t>(max_slots_) * 4ULL * max_pages_per_src_ * sizeof(int32_t);
     const size_t carry_b    = static_cast<size_t>(max_slots_) * 3ULL * kHeadDim * sizeof(float);
     const size_t snap_c_b   = 3ULL * kHeadDim * sizeof(float);
@@ -8315,7 +8327,7 @@ bool AttnWorkspace::init(int max_m, int max_ctx_tokens, int heads_per_rank, int 
     int dev_id = 0, is_uma_dev = 0;
     cudaGetDevice(&dev_id);
     cudaDeviceGetAttribute(&is_uma_dev, cudaDevAttrIntegrated, dev_id);
-    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? 64 : (is_uma_dev ? 48 : 16)); // 96 on 4x, 64 on 2x, 48 on 1x Spark UMA, 16 on tight 1x discrete
+    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? (is_uma_dev ? 160 : 64) : (is_uma_dev ? 128 : 16)); // Wave 4B: 256 on 4x, 160 on 2x, 128 on 1x Spark UMA; unchanged on discrete!
     kv_world_size = std::max(1, kv_ws);
     local_pages_cap = std::max(1, local_pages);
     idx_score_batch = 16;
@@ -9071,6 +9083,20 @@ bool pf_attn_nvfp4_active() noexcept {
     return en;
 }
 
+static inline int splitkv_swa_splits(int heads_local) noexcept {
+    static const int env_v = []() {
+        const char* e = std::getenv("DS41J_SWA_SPLITS");
+        if (e && *e) {
+            int x = std::atoi(e);
+            if (x == 1 || x == 2 || x == 4) return x;
+        }
+        return 0;
+    }();
+    if (env_v > 0) return env_v;
+    if (current_device_sm_count() > 64) return 4;
+    return (heads_local >= 32) ? 1 : 2; // 1x128 on 1x/2x UMA (4x less SWA DRAM), 2x64 on 4x UMA (0 B=1 regression!)
+}
+
 void csa2_sparse_flash_attn(
     KvPool& pool, const AttnWorkspace& aws,
     int slot, int layer_id, int kv_src_idx, int ratio,
@@ -9094,16 +9120,22 @@ void csa2_sparse_flash_attn(
     const uint8_t* kv_stg   = use_staged ? aws.d_kv_stage_all : nullptr;
 
     if (kernels::exact_batch_mode() && M <= 16 && !out_fp8_swz128x4 && topk_row_off == 0 && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
-        const int ns = kSplitKvNumSplits;
+        const int swa_sp = splitkv_swa_splits(heads_local);
+        const int ns = swa_sp + 8;
         const dim3 grid_p(M, (heads_local + 15) / 16, ns);
         k_csa2_splitkv_part<<<grid_p, 128, 0, s>>>(
             q, pool.d_win_ring(), kv_win_cur,
             pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
             aws.d_topk_comp, topk_stg, kv_stg, attn_sink,
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
-            nullptr, slot, layer_id, start_pos, M, heads_local, ratio);
+            nullptr, slot, layer_id, start_pos, M, heads_local, ratio, swa_sp);
         const dim3 grid_m(M, heads_local, 1);
         const bool skip_bf16 = (post_inv_freq != nullptr && out_fp8 != nullptr && out_sc_lin != nullptr);
+        const float2* split_cs = nullptr;
+        if (post_inv_freq != nullptr && aws.d_rope_cs != nullptr && M >= 2 && M <= aws.max_M) {
+            k_precompute_post_rope_cs<<<(M * 32 + 255) / 256, 256, 0, s>>>(post_inv_freq, aws.d_rope_cs, start_pos, M, nullptr);
+            split_cs = aws.d_rope_cs;
+        }
         k_csa2_splitkv_merge<<<grid_m, 256, 0, s>>>(
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             post_inv_freq, nullptr, skip_bf16 ? nullptr : attn_out,
@@ -9111,7 +9143,7 @@ void csa2_sparse_flash_attn(
             fuse_commit_swa ? pool.d_win_ring() : nullptr,
             fuse_commit_swa ? kv_win_cur : nullptr,
             nullptr, slot, layer_id,
-            start_pos, M, heads_local, ns);
+            start_pos, M, heads_local, ns, split_cs);
         return;
     }
 
@@ -9281,17 +9313,23 @@ void csa2_sparse_flash_attn_meta(
     const uint8_t* kv_stg   = use_staged ? aws.d_kv_stage_all : nullptr;
 
     if (M <= aws.split_kv_cap && aws.d_split_o != nullptr && ratio > 0 && kv_src_idx >= 0) {
-        const int ns = kSplitKvNumSplits;
+        const int swa_sp = splitkv_swa_splits(heads_local);
+        const int ns = swa_sp + 8;
         const dim3 grid_p(M, (heads_local + 15) / 16, ns);
         k_csa2_splitkv_part<<<grid_p, 128, 0, s>>>(
             q, pool.d_win_ring(), kv_win_cur,
             pool.d_page_tables(), pool.max_pages_per_src(), kv_src_idx, pool.peer_ptrs(),
             aws.d_topk_comp, topk_stg, kv_stg, attn_sink,
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
-            d_meta, 0, layer_id, 0, M, heads_local, ratio);
+            d_meta, 0, layer_id, 0, M, heads_local, ratio, swa_sp);
         const dim3 grid_m(M, heads_local, 1);
         const bool emit_i8 = (post_inv_freq != nullptr && out_i8 != nullptr && out_i8_sc != nullptr && out_i8_sum8 != nullptr);
         const bool skip_bf16 = (post_inv_freq != nullptr && ((out_fp8 != nullptr && out_sc_lin != nullptr) || emit_i8));
+        const float2* split_cs = nullptr;
+        if (post_inv_freq != nullptr && aws.d_rope_cs != nullptr && M >= 2 && M <= aws.max_M) {
+            k_precompute_post_rope_cs<<<(M * 32 + 255) / 256, 256, 0, s>>>(post_inv_freq, aws.d_rope_cs, 0, M, d_meta->pos);
+            split_cs = aws.d_rope_cs;
+        }
         k_csa2_splitkv_merge<<<grid_m, 256, 0, s>>>(
             aws.d_split_o, aws.d_split_max, aws.d_split_sum,
             post_inv_freq, d_meta->pos, skip_bf16 ? nullptr : attn_out,
@@ -9302,7 +9340,7 @@ void csa2_sparse_flash_attn_meta(
             fuse_commit_swa ? pool.d_win_ring() : nullptr,
             fuse_commit_swa ? kv_win_cur : nullptr,
             d_meta->slot_id, 0, layer_id,
-            0, M, heads_local, ns);
+            0, M, heads_local, ns, split_cs);
         return;
     }
 

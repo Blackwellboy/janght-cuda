@@ -137,7 +137,7 @@ inline constexpr int kDsparkBlock          = 5;
 inline constexpr int kDsparkTapLayers[3]   = {37, 38, 39};
 inline constexpr int kDsparkNoiseTokenId   = 128799; // exact DeepSeek-V4.1-Flash-1214 DSpark noise token ID
 inline constexpr int kDsparkMarkovRank     = 256;
-inline constexpr int kMaxVerifyRows        = 96; // Wave 5C: Supports B=1..16 Batched DSpark (up to 96 verify rows!) & B=32!
+inline constexpr int kMaxVerifyRows        = 256; // Wave 4B: Supports B=1..32 Batched DSpark (up to 256 verify rows: K=5..10 on B=8/16/32!)
 inline constexpr int kMaxBatchSlots        = 32;
 inline constexpr int kMaxDraftPerSlot      = 32;
 

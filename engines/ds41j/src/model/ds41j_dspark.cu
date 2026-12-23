@@ -3616,8 +3616,8 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
     };
     const size_t win_elems = static_cast<size_t>(max_slots_) * kDsparkLayers * kSwaWindow * kHeadDim;
     if (!alloc(&d_win_, win_elems) ||
-        !alloc(&d_main_x_, static_cast<size_t>(kSwaWindow) * kHiddenSize) ||
-        !alloc(&d_kv_seed_, static_cast<size_t>(kSwaWindow) * kHeadDim) ||
+        !alloc(&d_main_x_, static_cast<size_t>(std::max(kSwaWindow, max_k_)) * kHiddenSize) ||
+        !alloc(&d_kv_seed_, static_cast<size_t>(std::max(kSwaWindow, max_k_)) * kHeadDim) ||
         !alloc(&d_kv_seed_all_, static_cast<size_t>(kDsparkLayers) * max_k_ * kHeadDim) ||
         !alloc(&d_emb_, static_cast<size_t>(max_k_) * kHiddenSize) ||
         !alloc(&d_h4_a_, static_cast<size_t>(max_k_) * kHcMult * kHiddenSize) ||
@@ -6175,7 +6175,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         }
     }
 
-    // Wave 3E/3J: 2-Block Iterative Batched Drafting (opt-in via DS41J_BATCH_ITER=1; off by default -> +15 tok/s on B=8!)
+    // Wave 4B: Fixed-Bucket 2-Block Iterative Batched Drafting (opt-in via DS41J_BATCH_ITER=1; default OFF until zero-recompute R2!)
     static const bool batch_iter_en = []() {
         const char* e = std::getenv("DS41J_BATCH_ITER");
         return (e != nullptr) && (std::atoi(e) != 0);
@@ -6188,11 +6188,11 @@ void DsparkDrafter::draft_block_batch_uma_v2(
     }();
     const float batch_iter_hurdle = (batch_iter_hurdle_env > 0.0f) ? batch_iter_hurdle_env
                                   : ((B >= 6) ? 0.14f : 0.28f);
-    if (batch_iter_en && in_graph_mk && B <= 8 && K_max > kDsparkBlock) {
+    if (batch_iter_en && in_graph_mk && B <= 16 && K_max > kDsparkBlock) {
         constexpr int blk2 = 2 * kDsparkBlock; // 10
-        const int max_r2 = std::min(8, max_k_ / blk2); // 6 when max_k_==64 -> M_d2 <= 60 <= 64!
-        int   cand_idx[8]{};
-        float cand_reach[8]{};
+        const int max_r2 = std::min(16, max_k_ / blk2); // 16 on 4x/2x (max_k_>=160), 12 on 1x (max_k_=128)!
+        int   cand_idx[16]{};
+        float cand_reach[16]{};
         int   n_cand = 0;
         for (int b = 0; b < B; ++b) {
             if (h_out_emitted[b] < kDsparkBlock || K_req[b] <= kDsparkBlock) continue;
@@ -6206,7 +6206,6 @@ void DsparkDrafter::draft_block_batch_uma_v2(
             cand_reach[n_cand] = reach;
             ++n_cand;
         }
-        // Keep up to `max_r2` highest-reach slots so M_d2 = n_r2 * 10 <= 60 stays inside spark_i4!
         if (n_cand > max_r2) {
             for (int i = 0; i < max_r2; ++i) {
                 int best = i;
@@ -6216,22 +6215,26 @@ void DsparkDrafter::draft_block_batch_uma_v2(
             }
             n_cand = max_r2;
         }
-        int r2_idx[8]{};
-        int n_r2 = n_cand;
-        int K_r2_max = 0;
+        int r2_idx[16]{};
+        const int n_r2 = n_cand;
+        int K_r2_max_raw = 0;
         for (int i = 0; i < n_r2; ++i) {
             r2_idx[i] = cand_idx[i];
             const int want = std::min(kDsparkBlock, K_req[r2_idx[i]] - kDsparkBlock);
-            if (want > K_r2_max) K_r2_max = want;
+            if (want > K_r2_max_raw) K_r2_max_raw = want;
         }
-        if (n_r2 > 0 && K_r2_max > 0) {
-            const int M_d2 = n_r2 * blk2;          // <= 60
-            for (int i = 0; i < n_r2; ++i) {
-                const int b  = r2_idx[i];
+        if (n_r2 > 0 && K_r2_max_raw > 0) {
+            // Fixed-bucket CUDA Graph padding (only 3 graphs: n_r2_pad in {4, 8, max_r2} x K_r2_max=5 -> ZERO cold captures!)
+            const int n_r2_pad = std::min(max_r2, (n_r2 <= 4) ? 4 : ((n_r2 <= 8) ? 8 : 16));
+            const int K_r2_max = kDsparkBlock;
+            const int M_d2 = n_r2_pad * blk2;          // <= 160 <= kMaxVerifyRows
+            for (int i = 0; i < n_r2_pad; ++i) {
+                const bool real_i = (i < n_r2);
+                const int b  = real_i ? r2_idx[i] : r2_idx[0];
                 const int s  = slots[b];
                 const int sp = start_pos[b];
                 const int wv = (win_last_pos_[s] == sp - 1) ? win_valid_[s] : 0;
-                const int want = std::min(kDsparkBlock, K_req[b] - kDsparkBlock);
+                const int want = real_i ? std::min(kDsparkBlock, K_req[b] - kDsparkBlock) : 0;
                 if (h_b_slot_pin_ != nullptr) h_b_slot_pin_[i] = s;
                 h_uma_mk_pin_->cur_tok[i]     = h_out_tokens[b][kDsparkBlock - 1];
                 h_uma_mk_pin_->stopped[i]     = (want <= 0) ? 1 : 0;
@@ -6278,7 +6281,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
                 for (int m = 0; m < kDsparkLayers; ++m) {
                     const auto& dl = dsp.layers[m];
                     const bool use_spark_i4 = (dl.wo_a.w_i4 != nullptr && kernels::spark_i4_decode_active(M_d2));
-                    const bool fuse_i8      = use_spark_i4 && (M_d2 <= 64) && (mws.d_x_i8 != nullptr);
+                    const bool fuse_i8      = use_spark_i4 && (M_d2 <= kMaxVerifyRows) && (mws.d_x_i8 != nullptr);
                     if (m == 0) {
                         kernels::mhc_pre_and_norm(d_h4_a_, d_pre_a_, dl.hc_attn,
                                                   static_cast<const __nv_bfloat16*>(dl.attn_norm),
@@ -6409,17 +6412,17 @@ void DsparkDrafter::draft_block_batch_uma_v2(
                 join_mhc_aux();
                 kernels::mhc_collapse_norm(d_h4_a_, d_pre_a_, static_cast<const __nv_bfloat16*>(dsp.final_norm),
                                            d_x_norm_, M_d2, stream, d_x_pre_);
-                dim3 ggrid(((kHiddenSize >> 3) + 255) / 256, n_r2 * K_r2_max, 1);
-                k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_norm_, d_emb_,    n_r2, blk2, K_r2_max, kHiddenSize, kDsparkBlock);
-                k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_pre_,  d_branch_, n_r2, blk2, K_r2_max, kHiddenSize, kDsparkBlock);
-                const int  svd_rk_2 = run_proposal_lm_head(mws, d_emb_, d_logits_, n_r2 * K_r2_max, stream);
+                dim3 ggrid(((kHiddenSize >> 3) + 255) / 256, n_r2_pad * K_r2_max, 1);
+                k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_norm_, d_emb_,    n_r2_pad, blk2, K_r2_max, kHiddenSize, kDsparkBlock);
+                k_gather_bk_rows_bf16<<<ggrid, 256, 0, stream>>>(d_x_pre_,  d_branch_, n_r2_pad, blk2, K_r2_max, kHiddenSize, kDsparkBlock);
+                const int  svd_rk_2 = run_proposal_lm_head(mws, d_emb_, d_logits_, n_r2_pad * K_r2_max, stream);
                 const bool use_sl_2 = (svd_rk_2 > 0);
                 if (any_draw) {
-                    if (use_sl_2) k_dspark_add_draw<<<dim3((svd_rk_2 + 255) / 256, n_r2 * K_r2_max), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk_2, vocab_offset_);
-                    else          k_dspark_add_draw<<<dim3(256, n_r2 * K_r2_max), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
+                    if (use_sl_2) k_dspark_add_draw<<<dim3((svd_rk_2 + 255) / 256, n_r2_pad * K_r2_max), 256, 0, stream>>>(d_svd_scores_, d_svd_cand_, d_meta_, svd_rk_2, vocab_offset_);
+                    else          k_dspark_add_draw<<<dim3(256, n_r2_pad * K_r2_max), 256, 0, stream>>>(d_logits_, nullptr, d_meta_, v_local_, vocab_offset_);
                 }
                 if (!use_sl_2 && d_base_top2_uma_ != nullptr) {
-                    k_dspark_logit_top2_rows_uma<<<n_r2 * K_r2_max, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, n_r2 * K_r2_max, v_local_);
+                    k_dspark_logit_top2_rows_uma<<<n_r2_pad * K_r2_max, 256, 0, stream>>>(d_logits_, d_base_top2_uma_, n_r2_pad * K_r2_max, v_local_);
                 }
                 const __nv_bfloat16* hf_all = hfd_active() ? d_hfd_F_ : nullptr;
                 const __nv_bfloat16* hb_all = hfd_active() ? d_hfd_b_ : nullptr;
@@ -6429,53 +6432,58 @@ void DsparkDrafter::draft_block_batch_uma_v2(
                 auto* peer_c = reinterpret_cast<DsparkCandUma*>(d_uma_cand_peer_);
                 for (int j = 0; j < K_r2_max; ++j) {
                     if (use_sl_2) {
-                        k_dspark_markov_svd512_batch_uma<<<n_r2, 256, 0, stream>>>(
+                        k_dspark_markov_svd512_batch_uma<<<n_r2_pad, 256, 0, stream>>>(
                             d_svd_cand_, d_svd_scores_, d_mh_i8_, d_mh_sc_, me_full, nullptr,
-                            d_branch_, cf_w, d_uma_mk_pin_, loc_c, n_r2, K_r2_max, j, svd_rk_2, v_local_, vocab_offset_,
+                            d_branch_, cf_w, d_uma_mk_pin_, loc_c, n_r2_pad, K_r2_max, j, svd_rk_2, v_local_, vocab_offset_,
                             hf_all, hb_all, hs_ptr, hfd_slots_, ha_all);
                     } else {
-                        if (n_r2 <= 2) {
+                        if (n_r2_pad <= 2) {
                             k_dspark_markov_i8_p1_batch_uma<2><<<kMarkovBlks, 256, 0, stream>>>(
                                 d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
-                                d_blk_sc_uma_, d_blk_id_uma_, n_r2, K_r2_max, j, v_local_, vocab_offset_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2_pad, K_r2_max, j, v_local_, vocab_offset_,
                                 hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
-                        } else if (n_r2 <= 4) {
+                        } else if (n_r2_pad <= 4) {
                             k_dspark_markov_i8_p1_batch_uma<4><<<kMarkovBlks, 256, 0, stream>>>(
                                 d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
-                                d_blk_sc_uma_, d_blk_id_uma_, n_r2, K_r2_max, j, v_local_, vocab_offset_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2_pad, K_r2_max, j, v_local_, vocab_offset_,
                                 hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
-                        } else {
+                        } else if (n_r2_pad <= 8) {
                             k_dspark_markov_i8_p1_batch_uma<8><<<kMarkovBlks, 256, 0, stream>>>(
                                 d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
-                                d_blk_sc_uma_, d_blk_id_uma_, n_r2, K_r2_max, j, v_local_, vocab_offset_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2_pad, K_r2_max, j, v_local_, vocab_offset_,
+                                hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
+                        } else {
+                            k_dspark_markov_i8_p1_batch_uma<16><<<kMarkovBlks, 256, 0, stream>>>(
+                                d_logits_, d_mh_i8_, d_mh_sc_, me_full, nullptr, d_uma_mk_pin_,
+                                d_blk_sc_uma_, d_blk_id_uma_, n_r2_pad, K_r2_max, j, v_local_, vocab_offset_,
                                 hf_all, hb_all, hs_ptr, hfd_slots_, d_mh_l2_, d_base_top2_uma_, ha_all);
                         }
-                        k_dspark_markov_p2_batch_uma<<<n_r2, 256, 0, stream>>>(
+                        k_dspark_markov_p2_batch_uma<<<n_r2_pad, 256, 0, stream>>>(
                             d_blk_sc_uma_, d_blk_id_uma_, d_branch_, me_full, nullptr, d_uma_mk_pin_, cf_w,
                             loc_c, K_r2_max, j, kMarkovBlks);
                     }
                     if (dist) {
                         if (comm.is_roce_tp4()) {
-                            comm.allgather_bytes_gpu(loc_c, peer_c, static_cast<size_t>(n_r2) * sizeof(DsparkCandUma), stream);
+                            comm.allgather_bytes_gpu(loc_c, peer_c, static_cast<size_t>(n_r2_pad) * sizeof(DsparkCandUma), stream);
                         } else {
-                            comm.ring_exchange_raw(loc_c, peer_c, static_cast<size_t>(n_r2) * sizeof(DsparkCandUma), stream);
+                            comm.ring_exchange_raw(loc_c, peer_c, static_cast<size_t>(n_r2_pad) * sizeof(DsparkCandUma), stream);
                         }
                     }
                     k_dspark_commit_uma_batch<<<1, 32, 0, stream>>>(
-                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, n_r2, j, comm.rank(), cf_w != nullptr,
+                        loc_c, dist ? peer_c : nullptr, d_uma_mk_pin_, n_r2_pad, j, comm.rank(), cf_w != nullptr,
                         (dist && comm.is_roce_tp4()) ? comm.world_size() : 0);
                 }
             };
 
             const uint32_t gkey2 = 0x58000000u | (any_draw ? 0x02000000u : 0u) |
-                                   (static_cast<uint32_t>(n_r2) << 16) |
+                                   (static_cast<uint32_t>(n_r2_pad) << 16) |
                                    (static_cast<uint32_t>(K_r2_max) << 8) | static_cast<uint32_t>(blk2);
             if (use_graph) {
                 auto& gp2 = draft_graphs_[gkey2];
                 if (gp2.captured) {
                     if (gp2.ring_ops > 0) comm.ring_note_submitted(gp2.ring_ops);
                     CUDA_CHECK(cudaGraphLaunch(gp2.exec, stream));
-                } else if (gp2.hits >= 1) {
+                } else {
                     comm.reset_capture_ring_ops();
                     CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
                     emit_r2_body();
@@ -6487,9 +6495,6 @@ void DsparkDrafter::draft_block_batch_uma_v2(
                     gp2.captured = true;
                     if (gp2.ring_ops > 0) comm.ring_note_submitted(gp2.ring_ops);
                     CUDA_CHECK(cudaGraphLaunch(gp2.exec, stream));
-                } else {
-                    emit_r2_body();
-                    gp2.hits++;
                 }
             } else {
                 emit_r2_body();

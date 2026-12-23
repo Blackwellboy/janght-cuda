@@ -679,9 +679,8 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
             }
             const bool aligned16 = ((nbytes & 15ULL) == 0ULL &&
                                     (reinterpret_cast<uintptr_t>(d_buf + off) & 15ULL) == 0ULL);
-            if (aligned16 && nbytes <= 262144ULL) {
-                const int n_th = (nbytes > 32768ULL) ? 1024 : 256;
-                k_comm_ring_xchg_u4<<<1, n_th, 0, stream>>>(
+            if (aligned16 && nbytes <= 32768ULL) {
+                k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                     d_send_[slot], d_buf + off, nbytes >> 4,
                     static_cast<CommRingCtrl*>(d_ring_ctrl_),
                     static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes), kRingOpXchg);
@@ -711,8 +710,8 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
         return;
     }
 
-    // CUDA-Graph-safe GPU-Direct Host-Proxy RoCE Ring path for small decode/verify/DSpark buffers (<= 1 MiB)
-    if (ring_active_ && total_bytes <= (1ULL << 20) && total_bytes <= buf_bytes_) {
+    // CUDA-Graph-safe GPU-Direct Host-Proxy RoCE Ring path for decode/verify/DSpark buffers (<= 4 MiB, covers M<=256!)
+    if (ring_active_ && total_bytes <= (4ULL << 20) && total_bytes <= buf_bytes_) {
         const int slot = next_slot_ & 1;
         next_slot_ ^= 1;
         cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
@@ -722,9 +721,8 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
             ++ring_expected_seq_;
         }
         if (d_send_[slot] != nullptr && (total_bytes & 15ULL) == 0ULL &&
-            (reinterpret_cast<uintptr_t>(d_buf) & 15ULL) == 0ULL && total_bytes <= 262144ULL) {
-            const int n_th = (total_bytes > 32768ULL) ? 1024 : 256;
-            k_comm_ring_xchg_u4<<<1, n_th, 0, stream>>>(
+            (reinterpret_cast<uintptr_t>(d_buf) & 15ULL) == 0ULL && total_bytes <= 32768ULL) {
+            k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                 d_send_[slot], d_buf, total_bytes >> 4,
                 static_cast<CommRingCtrl*>(d_ring_ctrl_),
                 static_cast<uint32_t>(slot), static_cast<uint32_t>(total_bytes));
@@ -2067,9 +2065,8 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
         if (fused) {
             // the launch below sends, waits and combines
         } else if (d_send_[slot] != nullptr && (nbytes & 15ULL) == 0ULL &&
-            (reinterpret_cast<uintptr_t>(d_branch) & 15ULL) == 0ULL && nbytes <= 262144ULL) {
-            const int n_th = (nbytes > 32768ULL) ? 1024 : 256;
-            k_comm_ring_xchg_u4<<<1, n_th, 0, stream>>>(
+            (reinterpret_cast<uintptr_t>(d_branch) & 15ULL) == 0ULL && nbytes <= 32768ULL) {
+            k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                 d_send_[slot], d_branch, nbytes >> 4,
                 static_cast<CommRingCtrl*>(d_ring_ctrl_),
                 static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));

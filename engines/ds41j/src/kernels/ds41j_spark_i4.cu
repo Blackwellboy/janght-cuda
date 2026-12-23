@@ -4733,7 +4733,7 @@ bool spark_router_logits_i8(const __nv_bfloat16* x, const int8_t* gate_w_i8, con
     auto& scr = spark_rtr_scratch();
     scr.ensure(M);
     k_quant_x_row_i8<<<M, 256, 0, s>>>(x, scr.d_xi8, scr.d_xs, M);
-    if (out_sk != nullptr && out_xs != nullptr && E <= 384) {
+    if (out_sk != nullptr && out_xs != nullptr && E <= 384 && M <= 96) {
         // Wave 3G/3K/3O: Single-pass Exact Integer Split-K=8 INT8 TC Router across ALL M=1..96 (0 spills!)
         dim3 g(E / 8, 8, 1);
         int32_t* d_part_i32 = reinterpret_cast<int32_t*>(d_logits);
@@ -4855,16 +4855,23 @@ bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, c
     }
 
     if (use_i8_cert) {
-        // Wave 3D/3O: Single-Pass Zero-unpack INT8-g32 TC Certified LM Head across M=1..96 (halves lmh at M=65..96!)
+        // Wave 3D/3O/4B: Zero-unpack INT8-g32 TC Certified LM Head (chunked at 96 for M=97..256!)
         const int grid = (head.N + 15) / 16;
         const auto* si8 = static_cast<const __half*>(head.s_i8);
-        if (M <= 8)       k_int8_g32_lm_head_tc<1, true> <<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else if (M <= 16) k_int8_g32_lm_head_tc<1, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else if (M <= 32) k_int8_g32_lm_head_tc<2, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else if (M <= 48) k_int8_g32_lm_head_tc<3, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else if (M <= 64) k_int8_g32_lm_head_tc<4, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else if (M <= 80) k_int8_g32_lm_head_tc<5, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else              k_int8_g32_lm_head_tc<6, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
+        const int K_blk = head.K >> 5;
+        for (int off = 0; off < M; off += 96) {
+            const int cur = std::min(96, M - off);
+            const int8_t* xi = scr.d_x_i8    + static_cast<size_t>(off) * head.K;
+            const float*  xs = scr.d_x_i8_sc + static_cast<size_t>(off) * K_blk;
+            float*        lo = out_logits    + static_cast<size_t>(off) * head.N;
+            if (cur <= 8)       k_int8_g32_lm_head_tc<1, true> <<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+            else if (cur <= 16) k_int8_g32_lm_head_tc<1, false><<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+            else if (cur <= 32) k_int8_g32_lm_head_tc<2, false><<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+            else if (cur <= 48) k_int8_g32_lm_head_tc<3, false><<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+            else if (cur <= 64) k_int8_g32_lm_head_tc<4, false><<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+            else if (cur <= 80) k_int8_g32_lm_head_tc<5, false><<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+            else                k_int8_g32_lm_head_tc<6, false><<<grid, 64, 0, s>>>(xi, xs, head.w_i8, si8, lo, cur, head.N, head.K);
+        }
     } else {
         const auto* si4 = static_cast<const __half*>(head.s_i4);
         if (M >= int4_tc_large_min_m_impl() && (((head.K >> 5) & 3) == 0)) {
@@ -5010,36 +5017,38 @@ static bool spark_i4_linear_impl(MxFp8Workspace& ws, const __nv_bfloat16* x, con
             k_precompute_rope_cs<<<M, 32, 0, s>>>(d_inv_freq, d_pos, start_pos, rcscr.d_cs, M);
             d_cs_all = rcscr.d_cs;
         }
-        // Wave 3L: Single-pass M=1..96 (M_TILES=5,6 w/ N_TILES=1 -> ZERO double weight reads at M=65..96 & 0 spills!)
-        const int8_t*  xi = xi8;
-        const float*   xs = xsc;
-        const int32_t* x8 = xsum8;
-        __nv_bfloat16* yo = y;
-        const int32_t* dp = d_pos;
-        const int sp      = start_pos;
-        const float2* dcs = d_cs_all;
-        const int cur     = M;
+        // Wave 3L/4B: Single-pass M=1..96, chunked at 96 for M=97..256 (0-ULP exact!)
         if (d_inv_freq != nullptr && w.N >= 8192) {
             // Wave 3D/3K/3L: M<=16 ZERO-SMEM (64t); M=17..64 USE_SMEM_X N_TILES=2 (grid64); M=65..96 single-pass USE_SMEM_X N_TILES=1 (grid32)!
             const int grid16 = (w.N + 15) / 16;
             const int grid32 = (w.N + 31) / 32;
             const int grid64 = (w.N + 63) / 64;
-            if (swz) {
-                if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, true, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, true, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 4, 2, __nv_bfloat16, true,  true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 4, 2, __nv_bfloat16, true,  true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 4, 2, __nv_bfloat16, true,  true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 4, 1, __nv_bfloat16, true,  true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else                k_int4_g32_tc_m16n8k32<6, 1, false, 4, 1, __nv_bfloat16, true,  true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-            } else {
-                if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, true, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, true, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 4, 2, __nv_bfloat16, false, true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 4, 2, __nv_bfloat16, false, true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 4, 2, __nv_bfloat16, false, true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 4, 1, __nv_bfloat16, false, true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
-                else                k_int4_g32_tc_m16n8k32<6, 1, false, 4, 1, __nv_bfloat16, false, true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+            for (int off = 0; off < M; off += 96) {
+                const int cur     = std::min(96, M - off);
+                const int8_t*  xi = xi8   + static_cast<size_t>(off) * w.K;
+                const float*   xs = xsc   + static_cast<size_t>(off) * K_blk;
+                const int32_t* x8 = xsum8 + static_cast<size_t>(off) * K_blk;
+                __nv_bfloat16* yo = y     + static_cast<size_t>(off) * w.N;
+                const int32_t* dp = d_pos ? (d_pos + off) : nullptr;
+                const int sp      = start_pos + off;
+                const float2* dcs = d_cs_all ? (d_cs_all + static_cast<size_t>(off) * 32ULL) : nullptr;
+                if (swz) {
+                    if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, true, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, true, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 4, 2, __nv_bfloat16, true,  true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 4, 2, __nv_bfloat16, true,  true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 4, 2, __nv_bfloat16, true,  true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 4, 1, __nv_bfloat16, true,  true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else                k_int4_g32_tc_m16n8k32<6, 1, false, 4, 1, __nv_bfloat16, true,  true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                } else {
+                    if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, true, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, true, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 4, 2, __nv_bfloat16, false, true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 4, 2, __nv_bfloat16, false, true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 4, 2, __nv_bfloat16, false, true,  true, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 4, 1, __nv_bfloat16, false, true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                    else                k_int4_g32_tc_m16n8k32<6, 1, false, 4, 1, __nv_bfloat16, false, true,  true, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K, d_inv_freq, dp, sp, dcs);
+                }
             }
         } else if (w.N <= 2304 && K_blk >= 16) {
             const int grid8  = (w.N + 7) / 8;
@@ -5115,22 +5124,29 @@ static bool spark_i4_linear_impl(MxFp8Workspace& ws, const __nv_bfloat16* x, con
             const int grid16 = (w.N + 15) / 16;
             const int grid32 = (w.N + 31) / 32;
             const int grid64 = (w.N + 63) / 64;
-            if (swz) {
-                if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, false, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 4, 2, __nv_bfloat16, true,  true,  false, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 4, 2, __nv_bfloat16, true,  true,  false, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 4, 2, __nv_bfloat16, true,  true,  false, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 4, 1, __nv_bfloat16, true,  true,  false, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else                k_int4_g32_tc_m16n8k32<6, 1, false, 4, 1, __nv_bfloat16, true,  true,  false, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-            } else {
-                if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, false, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
-                else                k_int4_g32_tc_m16n8k32<6, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+            for (int off = 0; off < M; off += 96) {
+                const int cur     = std::min(96, M - off);
+                const int8_t*  xi = xi8   + static_cast<size_t>(off) * w.K;
+                const float*   xs = xsc   + static_cast<size_t>(off) * K_blk;
+                const int32_t* x8 = xsum8 + static_cast<size_t>(off) * K_blk;
+                __nv_bfloat16* yo = y     + static_cast<size_t>(off) * w.N;
+                if (swz) {
+                    if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, false, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, true,  false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 4, 2, __nv_bfloat16, true,  true,  false, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 4, 2, __nv_bfloat16, true,  true,  false, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 4, 2, __nv_bfloat16, true,  true,  false, false><<<grid64, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 4, 1, __nv_bfloat16, true,  true,  false, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else                k_int4_g32_tc_m16n8k32<6, 1, false, 4, 1, __nv_bfloat16, true,  true,  false, false><<<grid32, 128, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                } else {
+                    if (cur <= 8)       k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, false, true> <<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 16) k_int4_g32_tc_m16n8k32<1, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 32) k_int4_g32_tc_m16n8k32<2, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 48) k_int4_g32_tc_m16n8k32<3, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 64) k_int4_g32_tc_m16n8k32<4, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else if (cur <= 80) k_int4_g32_tc_m16n8k32<5, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                    else                k_int4_g32_tc_m16n8k32<6, 1, false, 2, 1, __nv_bfloat16, false, false, false, false><<<grid16,  64, 0, s>>>(xi, xs, x8, w.w_i4, si4, ri4, yo, cur, w.N, w.K);
+                }
             }
         }
         return true;
@@ -5198,22 +5214,30 @@ bool spark_i4_dual_linear(MxFp8Workspace& ws, const __nv_bfloat16* x,
     if (M >= int4_tc_min_m_impl() && ((K_blk & 3) == 0) && ((w0.N & 7) == 0) && (w0.N + w1.N <= 4096)) {
         const int grid = (w0.N + w1.N + 7) / 8;
         const bool swz = int4_tc_swizzle_enabled() && ((w1.N & 7) == 0);
-        if (swz) {
-            if (M <= 8)       k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, true> <<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 16) k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 32) k_int4_g32_tc_fused_qkv_a<2, true,  4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 48) k_int4_g32_tc_fused_qkv_a<3, true,  4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 64) k_int4_g32_tc_fused_qkv_a<4, true,  4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 80) k_int4_g32_tc_fused_qkv_a<5, true,  4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else              k_int4_g32_tc_fused_qkv_a<6, true,  4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-        } else {
-            if (M <= 8)       k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, true> <<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 16) k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 32) k_int4_g32_tc_fused_qkv_a<2, false, 4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 48) k_int4_g32_tc_fused_qkv_a<3, false, 4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 64) k_int4_g32_tc_fused_qkv_a<4, false, 4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else if (M <= 80) k_int4_g32_tc_fused_qkv_a<5, false, 4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
-            else              k_int4_g32_tc_fused_qkv_a<6, false, 4, 4, false><<<grid, 128, 0, s>>>(ws.d_x_i8, ws.d_x_i8_sc, ws.d_x_i8_sum8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, y0, y1, M, w0.N, w1.N, w0.K);
+        for (int off = 0; off < M; off += 96) {
+            const int cur = std::min(96, M - off);
+            const int8_t*  xi = ws.d_x_i8      + static_cast<size_t>(off) * w0.K;
+            const float*   xs = ws.d_x_i8_sc   + static_cast<size_t>(off) * K_blk;
+            const int32_t* x8 = ws.d_x_i8_sum8 + static_cast<size_t>(off) * K_blk;
+            __nv_bfloat16* o0 = y0 + static_cast<size_t>(off) * w0.N;
+            __nv_bfloat16* o1 = y1 + static_cast<size_t>(off) * w1.N;
+            if (swz) {
+                if (cur <= 8)       k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, true> <<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 16) k_int4_g32_tc_fused_qkv_a<1, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 32) k_int4_g32_tc_fused_qkv_a<2, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 48) k_int4_g32_tc_fused_qkv_a<3, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 64) k_int4_g32_tc_fused_qkv_a<4, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 80) k_int4_g32_tc_fused_qkv_a<5, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else                k_int4_g32_tc_fused_qkv_a<6, true,  4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+            } else {
+                if (cur <= 8)       k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, true> <<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 16) k_int4_g32_tc_fused_qkv_a<1, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 32) k_int4_g32_tc_fused_qkv_a<2, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 48) k_int4_g32_tc_fused_qkv_a<3, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 64) k_int4_g32_tc_fused_qkv_a<4, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else if (cur <= 80) k_int4_g32_tc_fused_qkv_a<5, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+                else                k_int4_g32_tc_fused_qkv_a<6, false, 4, 4, false><<<grid, 128, 0, s>>>(xi, xs, x8, w0.w_i4, s0, w0.r_i4, w1.w_i4, s1, w1.r_i4, o0, o1, cur, w0.N, w1.N, w0.K);
+            }
         }
         return true;
     }
@@ -5408,32 +5432,34 @@ bool spark_i4_grouped_woa(MxFp8Workspace& ws, const __nv_bfloat16* attn_out,
     const int out_K_blk = G * 32;
     if (M >= int4_tc_woa_min_m_impl()) {
         const bool fuse_out = quant_out_for_next && (ws.d_x_i8_2 != nullptr) && (G * 1024 <= 8192) && (G >= 4);
-        const int cur     = M;
-        const int8_t*  xi = ws.d_x_i8;
-        const float*   xs = ws.d_x_i8_sc;
-        const int32_t* x8 = ws.d_x_i8_sum8;
-        __nv_bfloat16* om = o_mid;
         if (fuse_out) {
-            int8_t*  oi  = ws.d_x_i8_2;
-            float*   os  = ws.d_x_i8_sc_2;
-            int32_t* o8  = ws.d_x_i8_sum8_2;
             const int grid = (G * 1024 + 31) / 32;
-            if (swz) {
-                if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, true,  false, true, true> <<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-            } else {
-                if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, false, false, true, true> <<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+            for (int off = 0; off < M; off += 96) {
+                const int cur     = std::min(96, M - off);
+                const int8_t*  xi = ws.d_x_i8      + static_cast<size_t>(off) * in_K;
+                const float*   xs = ws.d_x_i8_sc   + static_cast<size_t>(off) * in_K_blk;
+                const int32_t* x8 = ws.d_x_i8_sum8 + static_cast<size_t>(off) * in_K_blk;
+                __nv_bfloat16* om = o_mid          + static_cast<size_t>(off) * out_N;
+                int8_t*        oi = ws.d_x_i8_2      + static_cast<size_t>(off) * out_N;
+                float*         os = ws.d_x_i8_sc_2   + static_cast<size_t>(off) * out_K_blk;
+                int32_t*       o8 = ws.d_x_i8_sum8_2 + static_cast<size_t>(off) * out_K_blk;
+                if (swz) {
+                    if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, true,  false, true, true> <<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                } else {
+                    if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, false, false, true, true> <<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                    else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                }
             }
         } else if (G <= 2) {
             // Wave 3K/3M: SPLIT_K=4 N_TILES=2 (chunked at 64 -> keeps 2x x_i8 reuse & 4 CTAs/SM!)
@@ -5461,22 +5487,29 @@ bool spark_i4_grouped_woa(MxFp8Workspace& ws, const __nv_bfloat16* attn_out,
             }
         } else {
             const int grid = (G * 1024 + 15) / 16;
-            if (swz) {
-                if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, true,  false, false, true> <<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-            } else {
-                if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, false, false, false, true> <<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
-                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+            for (int off = 0; off < M; off += 96) {
+                const int cur     = std::min(96, M - off);
+                const int8_t*  xi = ws.d_x_i8      + static_cast<size_t>(off) * in_K;
+                const float*   xs = ws.d_x_i8_sc   + static_cast<size_t>(off) * in_K_blk;
+                const int32_t* x8 = ws.d_x_i8_sum8 + static_cast<size_t>(off) * in_K_blk;
+                __nv_bfloat16* om = o_mid          + static_cast<size_t>(off) * out_N;
+                if (swz) {
+                    if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, true,  false, false, true> <<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 2, 1, true,  false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                } else {
+                    if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, false, false, false, true> <<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                    else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 2, 1, false, false, false, false><<<grid, 64, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G);
+                }
             }
         }
         if (fuse_out) {
