@@ -751,7 +751,10 @@ fn test_pr40_drop_thinking_and_anthropic_breakpoint() {
 
 #[test]
 fn test_pr53_completion_auto_breakpoint() {
-    use janght_serve::params::completion_breakpoint_for;
+    use janght_serve::params::{completion_breakpoint_for, completion_tail_cfg};
+    if std::env::var_os("DS41_COMPLETION_TAIL").is_none() {
+        assert_eq!(completion_tail_cfg().0, 0); // no cut unless it is asked for
+    }
     assert_eq!(completion_breakpoint_for(usize::MAX, 0, false, 0, 1024), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, false, 0, 32768), 32704);
     assert_eq!(completion_breakpoint_for(64, 1024, false, 0, 1024), 960);
