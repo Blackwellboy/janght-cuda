@@ -4020,15 +4020,6 @@ __global__ void __launch_bounds__(256, 2) k_jangh_pf_e4m3_tc(
     }
 }
 
-static inline bool pf_janght_fp4_active() {
-    static int mode = []() {
-        const char* e = std::getenv("DS41J_PF_JANGHT_FP4");
-        if (e && *e) return std::atoi(e);
-        return (current_device_sm_count() <= 64) ? 1 : 0;
-    }();
-    return mode != 0;
-}
-
 constexpr float kJangtFp4Scale    = 2.0f;
 constexpr float kInvJangtFp4Scale = 1.0f / kJangtFp4Scale;
 
@@ -10763,9 +10754,32 @@ void mxfp4_quant_linear_raw(
     if (grid > 0) k_mxfp4_quant_bf16_to_e2m1_ue8m0<<<grid, 256, 0, s>>>(x, out_fp4, out_sc_lin, M, K);
 }
 
+void jangt_pf_prep_x_fp4(
+    const __nv_bfloat16* x, const float* su, uint8_t* out_fp4, uint8_t* out_sc,
+    int M, int K, cudaStream_t s
+) {
+    if (M <= 0 || K <= 0 || (K & 127) != 0) return;
+    const size_t tot_warps = static_cast<size_t>(M) * static_cast<size_t>(K >> 7);
+    const int prep_grid = static_cast<int>((tot_warps + 7ULL) / 8ULL);
+    if (prep_grid > 0) {
+        k_pf_prep_jangt_fp4<<<prep_grid, 256, 0, s>>>(
+            x, su, nullptr, nullptr, nullptr, nullptr,
+            out_fp4, out_sc, K, M, 0, 1, /*per_sorted_route=*/false, /*x_is_sorted_in=*/false);
+    }
+}
+
 bool pf_mxfp4_k64_active() noexcept {
     static int mode = []() {
         const char* e = std::getenv("DS41J_PF_MXFP4_K64");
+        if (e && *e) return std::atoi(e);
+        return (current_device_sm_count() <= 64) ? 1 : 0;
+    }();
+    return mode != 0;
+}
+
+bool pf_janght_fp4_active() noexcept {
+    static int mode = []() {
+        const char* e = std::getenv("DS41J_PF_JANGHT_FP4");
         if (e && *e) return std::atoi(e);
         return (current_device_sm_count() <= 64) ? 1 : 0;
     }();
@@ -11594,16 +11608,21 @@ void janght_moe_routed_forward(
     uint8_t* x_fp4_sc_ptr = nullptr;
     bool gu_x_is_sorted = gu_per_route;
     if (use_jt_fp4) {
-        const int prep_rows = gu_per_route ? routes : M;
-        const size_t fp4_bytes = (static_cast<size_t>(prep_rows) * static_cast<size_t>(gate.K >> 1) + 15ULL) & ~15ULL;
-        x_fp4_sc_ptr = ws.d_pf_x_fp8 + fp4_bytes; // Fits inside ws.d_pf_x_fp8 (17/32 < 1) -> 0 extra VRAM!
-        const size_t tot_warps = static_cast<size_t>(prep_rows) * static_cast<size_t>(gate.K >> 7);
-        const int prep_grid = static_cast<int>((tot_warps + 7ULL) / 8ULL);
-        k_pf_prep_jangt_fp4<<<prep_grid, 256, 0, s>>>(
-            x, gate.jt_su, gu_per_route ? gate.jt_cs : nullptr, gu_per_route ? gate.jt_ocol : nullptr,
-            gu_per_route ? topk_ids : nullptr, gu_per_route ? ws.d_sorted_slots : nullptr,
-            ws.d_pf_x_fp8, x_fp4_sc_ptr, gate.K, prep_rows, gu_per_route ? gate.n_out : 0,
-            gu_per_route ? topk : 1, /*per_sorted_route=*/gu_per_route, /*x_is_sorted_in=*/false);
+        if (x_mxfp4_prequant && !gu_per_route) {
+            x_fp4_data_ptr = ws.d_pf_x_fp8;
+            x_fp4_sc_ptr   = ws.d_mxfp4_x_sc;
+        } else {
+            const int prep_rows = gu_per_route ? routes : M;
+            const size_t fp4_bytes = (static_cast<size_t>(prep_rows) * static_cast<size_t>(gate.K >> 1) + 15ULL) & ~15ULL;
+            x_fp4_sc_ptr = ws.d_pf_x_fp8 + fp4_bytes; // Fits inside ws.d_pf_x_fp8 (17/32 < 1) -> 0 extra VRAM!
+            const size_t tot_warps = static_cast<size_t>(prep_rows) * static_cast<size_t>(gate.K >> 7);
+            const int prep_grid = static_cast<int>((tot_warps + 7ULL) / 8ULL);
+            k_pf_prep_jangt_fp4<<<prep_grid, 256, 0, s>>>(
+                x, gate.jt_su, gu_per_route ? gate.jt_cs : nullptr, gu_per_route ? gate.jt_ocol : nullptr,
+                gu_per_route ? topk_ids : nullptr, gu_per_route ? ws.d_sorted_slots : nullptr,
+                ws.d_pf_x_fp8, x_fp4_sc_ptr, gate.K, prep_rows, gu_per_route ? gate.n_out : 0,
+                gu_per_route ? topk : 1, /*per_sorted_route=*/gu_per_route, /*x_is_sorted_in=*/false);
+        }
         // Keep compact [M, K/2] x_fp4 (20.97 MB @ M=8192 <= 24 MB GB10 L2!) L2-pinned via L2::evict_last!
     } else if (gu_per_route) {
         k_pf_prep_jangt_fp8<<<routes, 256, 0, s>>>(

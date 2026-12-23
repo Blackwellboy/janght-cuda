@@ -70,6 +70,10 @@ void   mxfp4_to_nvfp4_128x4_gpu(const uint8_t* in_fp4, const uint8_t* in_sc_ue8m
                                 uint8_t* out_nvfp4, uint8_t* out_sc_swz,
                                 int M, int K, float gscale_x, cudaStream_t s);
 bool   pf_mxfp4_k64_active() noexcept;
+bool   pf_janght_fp4_active() noexcept;
+void   jangt_pf_prep_x_fp4(const __nv_bfloat16* x, const float* su,
+                           uint8_t* out_fp4, uint8_t* out_sc,
+                           int M, int K, cudaStream_t s);
 
 // Optional DGX Spark UMA (273 GB/s LPDDR5X) INT4/INT8 Decode Shadow API (0 B / untouched on RTX PRO)
 bool   spark_i4_decode_active(int M) noexcept;

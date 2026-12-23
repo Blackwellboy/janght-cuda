@@ -2042,7 +2042,16 @@ void Engine::forward_chunk(
             const bool ce_ffn_fp4_ag = (!kernels::exact_batch_mode() && lw.exp_gate.scheme == ExpertScheme::Mxfp4 &&
                                         kernels::pf_mxfp4_k64_active() && (own_shared || lw.shared_w1.w_nvfp4 != nullptr) &&
                                         static_cast<size_t>(M_h) <= mws_.max_M && kHiddenSize <= mws_.max_K);
-            const bool ce_ffn_fp8_ag = (!ce_ffn_fp4_ag && !kernels::exact_batch_mode() &&
+            static const bool ce_jt_fp4_en = []() {
+                const char* e = std::getenv("DS41J_CE_JT_FP4_AG");
+                return (e == nullptr || !*e) ? true : (std::atoi(e) != 0);
+            }();
+            const bool ce_ffn_jt_fp4_ag = (ce_jt_fp4_en && !ce_ffn_fp4_ag && !kernels::exact_batch_mode() &&
+                                           lw.exp_gate.scheme == ExpertScheme::Jangt && kernels::pf_janght_fp4_active() &&
+                                           lw.exp_gate.jt_cs == nullptr && lw.exp_gate.n_out == 0 && own_shared &&
+                                           ((kHiddenSize & 127) == 0) &&
+                                           static_cast<size_t>(M_h) <= mws_.max_M && kHiddenSize <= mws_.max_K);
+            const bool ce_ffn_fp8_ag = (!ce_ffn_fp4_ag && !ce_ffn_jt_fp4_ag && !kernels::exact_batch_mode() &&
                                         lw.exp_gate.scheme == ExpertScheme::Mxfp4 && !kernels::pf_mxfp4_k64_active() &&
                                         (own_shared || (lw.shared_w1.w_nvfp4 == nullptr && lw.shared_w1.scales_swz != nullptr)) &&
                                         static_cast<size_t>(M_h) <= mws_.max_M && kHiddenSize <= mws_.max_K);
@@ -2130,6 +2139,12 @@ void Engine::forward_chunk(
                             ids_loc0, wts_loc0,
                             ffn_pack_base + static_cast<size_t>(g0) * kPackFfnRowB, M_h_loc);
                     }
+                } else if (ce_ffn_jt_fp4_ag) {
+                    kernels::jangt_pf_prep_x_fp4(
+                        d_emb_, lw.exp_gate.jt_su,
+                        moe_ws_.d_pf_x_fp8   + static_cast<size_t>(g0) * kHHalf,
+                        moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(g0) * kHBlk,
+                        M_h_loc, kHiddenSize, stream_aux_);
                 } else if (ce_ffn_fp8_ag) {
                     kernels::mxfp8_quant_linear_raw(
                         d_emb_,
@@ -2151,7 +2166,7 @@ void Engine::forward_chunk(
                 } else {
                     comm_.allgather_bytes_gpu(ids_loc0, moe_ws_.d_topk_ids, static_cast<size_t>(M_h_loc) * kTopK * sizeof(int32_t), stream_comm_, /*force_dma=*/true);
                     comm_.allgather_bytes_gpu(wts_loc0, moe_ws_.d_topk_wts, static_cast<size_t>(M_h_loc) * kTopK * sizeof(float), stream_comm_, /*force_dma=*/true);
-                    if (ce_ffn_fp4_ag) {
+                    if (ce_ffn_fp4_ag || ce_ffn_jt_fp4_ag) {
                         comm_.allgather_bytes_gpu(
                             moe_ws_.d_pf_x_fp8 + static_cast<size_t>(g0) * kHHalf,
                             moe_ws_.d_pf_x_fp8,
@@ -2277,6 +2292,12 @@ void Engine::forward_chunk(
                             ids_loc1, wts_loc1,
                             ffn_pack_base + static_cast<size_t>(g1) * kPackFfnRowB, M_h_loc);
                     }
+                } else if (ce_ffn_jt_fp4_ag) {
+                    kernels::jangt_pf_prep_x_fp4(
+                        d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize, lw.exp_gate.jt_su,
+                        moe_ws_.d_pf_x_fp8   + static_cast<size_t>(g1) * kHHalf,
+                        moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(g1) * kHBlk,
+                        M_h_loc, kHiddenSize, stream_);
                 } else if (ce_ffn_fp8_ag) {
                     kernels::mxfp8_quant_linear_raw(
                         d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
@@ -2303,7 +2324,7 @@ void Engine::forward_chunk(
                                               static_cast<size_t>(M_h_loc) * kTopK * sizeof(int32_t), stream_comm_, /*force_dma=*/true);
                     comm_.allgather_bytes_gpu(wts_loc1, moe_ws_.d_topk_wts + static_cast<size_t>(M_h) * kTopK,
                                               static_cast<size_t>(M_h_loc) * kTopK * sizeof(float), stream_comm_, /*force_dma=*/true);
-                    if (ce_ffn_fp4_ag) {
+                    if (ce_ffn_fp4_ag || ce_ffn_jt_fp4_ag) {
                         comm_.allgather_bytes_gpu(
                             moe_ws_.d_pf_x_fp8 + static_cast<size_t>(g1) * kHHalf,
                             moe_ws_.d_pf_x_fp8 + static_cast<size_t>(M_h) * kHHalf,
@@ -2415,7 +2436,7 @@ void Engine::forward_chunk(
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/!own_shared, stream_,
                 /*wait_before_combine=*/nullptr, /*half0_done_ev=*/ev_moe_comb_[0],
-                /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/(ce_ffn_fp4_ag || ce_ffn_fp8_ag),
+                /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/(ce_ffn_fp4_ag || ce_ffn_fp8_ag || ce_ffn_jt_fp4_ag),
                 rs_dir_ok ? &rs_dir[0] : nullptr, rs_dir_ok ? &rs_dir[1] : nullptr);
             CUDA_CHECK(cudaEventRecord(ev_moe_comb_[1], stream_));
             cd_t1(cd_moe);
