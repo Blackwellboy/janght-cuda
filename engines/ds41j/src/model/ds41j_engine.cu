@@ -1142,6 +1142,7 @@ bool Engine::reading_settings_agree() {
         {"DS41J_DISABLE_ROW_SHARD", on("DS41J_DISABLE_ROW_SHARD")},
         {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
         {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
+        {"DS41J_ENGRAM_HEAD_CHUNK", number("DS41J_ENGRAM_HEAD_CHUNK", 6144)},
         {"DS41J_EXACT_TURNS", exact_turns() ? 1 : 0},
         {"DS41J_CKPT_MAX", static_cast<int64_t>(ckpt_max(weights_.is_uma))},
         {"DS41J_RAM_PREFIX_GIB (bytes)", prefix_budget_bytes()},
@@ -1402,17 +1403,28 @@ void Engine::forward_chunk(
     const int my_row0 = use_row_shard ? (rank * M_loc) : 0;
 
     const bool prof_stages = prof_on && !use_ce_overlap;
+    const bool prof_ce     = prof_on && use_ce_overlap;
     double p_emb = 0, p_eng = 0, p_mhc = 0, p_qkv = 0, p_idx = 0, p_att = 0, p_wo = 0;
     double p_rtr = 0, p_shr = 0, p_moe = 0, p_ar = 0, p_lmh = 0;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    double ce_eng_wait_ms[2] = {0.0, 0.0};
+    double ce_eng_gpu_ms[2]  = {0.0, 0.0};
+    double ce_l_ms[kNumEncoderLayers]{};
+    double ce_emb_ms = 0.0, ce_l20_kv_ms = 0.0, ce_l20_h4ag_ms = 0.0;
+    bool   prof_dec_now = false;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev_ce0 = nullptr, ev_ce1 = nullptr, ev_ce_s = nullptr;
     if (prof_on) {
         cudaEventCreate(&ev0);
         cudaEventCreate(&ev1);
-        if (use_ce_overlap) cudaEventRecord(ev0, stream_);
+        if (prof_ce) {
+            cudaEventCreate(&ev_ce0);
+            cudaEventCreate(&ev_ce1);
+            cudaEventCreate(&ev_ce_s);
+            cudaEventRecord(ev_ce0, stream_);
+        }
     }
-    auto t_start = [&]() { if (prof_stages) cudaEventRecord(ev0, stream_); };
+    auto t_start = [&]() { if (prof_stages || prof_dec_now) cudaEventRecord(ev0, stream_); };
     auto t_acc   = [&](double& acc) {
-        if (prof_stages) {
+        if (prof_stages || prof_dec_now) {
             cudaEventRecord(ev1, stream_);
             cudaEventSynchronize(ev1);
             float ms = 0.0f;
@@ -1498,6 +1510,13 @@ void Engine::forward_chunk(
     }
     const uint8_t* d_mask_ptr = has_vl_in_chunk ? d_img_mask_ : nullptr;
     kernels::mhc_expand_embed(d_emb_active, d_h4_a_, d_pre_a_, M_loc, stream_);
+    if (prof_ce) {
+        cudaEventRecord(ev_ce_s, stream_);
+        cudaEventSynchronize(ev_ce_s);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev_ce0, ev_ce_s);
+        ce_emb_ms = ms;
+    }
     t_acc(p_emb);
 
     // Wave 5A Exact 0-ULP Causal Decoder Pyramid:
@@ -1548,6 +1567,8 @@ void Engine::forward_chunk(
     bool need_kick_next_l1 = false;
     bool ce_prev_h0_prepared = false;
     bool ce_prev_ffn_rs1_pending = false;
+    bool ce_l14_engram_scattered = false;
+    bool l20_local_ckv_ready = false;
     bool x_att_swz_ready = false;
 
     auto kick_next_l1_engram = [&](bool blocking_h2d) {
@@ -1576,6 +1597,8 @@ void Engine::forward_chunk(
         const bool rs_active = use_row_shard && (l < kNumEncoderLayers);
         const bool ce_active = use_ce_overlap && (l < kNumEncoderLayers);
         const int  M_rs      = rs_active ? M_loc : M_cur;
+        if (prof_ce && l == kNumEncoderLayers) prof_dec_now = true;
+        if (prof_ce && ce_active) cudaEventRecord(ev_ce_s, stream_);
 
         // Wave 5A-4 Phase 2 Chained Engram Prefetch: start NEXT chunk's L1 NVMe fetch the instant
         // current chunk's L14 NVMe fetch finishes (~Layer 8 -> 12+ layers runway -> 0.000 ms wait!)
@@ -1605,8 +1628,15 @@ void Engine::forward_chunk(
         if ((l == 1 || l == 14) && engram_mode_ > 0 && lw.engram_wkv.valid()) {
             t_start();
             const int eslot = (l == 1) ? 0 : 1;
-            if (fetch_engram_here) {
+            const bool already_scattered = (l == 14 && ce_l14_engram_scattered);
+            if (already_scattered) ce_l14_engram_scattered = false;
+            if (prof_ce) cudaEventRecord(ev0, stream_);
+            if (fetch_engram_here && !already_scattered) {
+                const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 engram_.wait_prefetch(eslot);
+                if (prof_ce) {
+                    ce_eng_wait_ms[eslot] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                }
                 const uint8_t* h_src = (eslot == 0) ? h_engram_l1_ : h_engram_l14_;
                 if (ce_active && engram_mode_ == 1) {
                     uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
@@ -1642,7 +1672,7 @@ void Engine::forward_chunk(
                     kick_next_l1_engram(/*blocking_h2d=*/true);
                 }
             }
-            if (engram_mode_ == 2) {
+            if (engram_mode_ == 2 && !already_scattered) {
                 if (ce_active) {
                     uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
                     const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
@@ -1674,6 +1704,13 @@ void Engine::forward_chunk(
                     static_cast<const __nv_bfloat16*>(lw.engram_q_weight),
                     static_cast<const __nv_bfloat16*>(lw.engram_k_weight),
                     d_mask_ptr ? (d_mask_ptr + (rs_active ? my_row0 : row_off)) : nullptr, M_rs, stream_);
+            }
+            if (prof_ce) {
+                cudaEventRecord(ev1, stream_);
+                cudaEventSynchronize(ev1);
+                float ems = 0.0f;
+                cudaEventElapsedTime(&ems, ev0, ev1);
+                ce_eng_gpu_ms[eslot] = ems;
             }
             t_acc(p_eng);
         }
@@ -1847,6 +1884,20 @@ void Engine::forward_chunk(
                 }
             };
 
+            const bool ce_det = (prof_ce && l == 3 &&
+                                 std::getenv("DS41J_PROFILE_CE_DETAIL") != nullptr &&
+                                 std::atoi(std::getenv("DS41J_PROFILE_CE_DETAIL")) != 0);
+            double cd_q0 = 0, cd_att0 = 0, cd_att1 = 0, cd_mhc1 = 0, cd_sh0 = 0, cd_moe = 0, cd_sh1 = 0, cd_nxt = 0;
+            auto cd_t0 = [&]() { if (ce_det) cudaEventRecord(ev0, stream_); };
+            auto cd_t1 = [&](double& acc) {
+                if (ce_det) {
+                    cudaEventRecord(ev1, stream_);
+                    cudaEventSynchronize(ev1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev0, ev1);
+                    acc += ms;
+                }
+            };
             // 1. Attention Prep + AllGather for Half 0 & Half 1 (Wave P4: overlap hc_fn+Sinkhorn on stream_aux_!)
             const bool ce_qkv_nv4 = (!kernels::exact_batch_mode() && lw.wq_a.w_nvfp4 != nullptr && lw.wq_a.s_nvfp4 != nullptr &&
                                      mws_.d_x_nvfp4 != nullptr && mws_.d_x_nvfp4_sc != nullptr &&
@@ -1892,6 +1943,7 @@ void Engine::forward_chunk(
             } else {
                 // Half 0 mHC + QKV + Attn AG(0) already launched at end of Layer l-1!
                 // Wave 2F: Overlap Half-0 own_queries(0) BEFORE waiting on ev_ffn_rs_[1] -> hides 100% of FFN RS(1)!
+                cd_t0();
                 const bool early_q0 = (own_heads && !is_kv_or_idx);
                 if (early_q0) own_queries(0);
                 join_mhc_aux();
@@ -1922,6 +1974,7 @@ void Engine::forward_chunk(
                 ce_prev_h0_prepared     = false;
                 ce_prev_ffn_rs1_pending = false;
                 if (own_heads && !early_q0) own_queries(0);
+                cd_t1(cd_q0);
             }
 
             // 2. Half 0 wq_b + RoPE (already launched above when own_heads!)
@@ -2018,6 +2071,7 @@ void Engine::forward_chunk(
                 : (fuse_att_q_swz_h ? (att_fp8_dst_h + static_cast<size_t>(o_groups_local_) * M_h * 4096ULL) : nullptr);
 
             // 4. Half 0 FlashAttention + wo_a + wo_b -> d_branch_
+            cd_t0();
             if (own_heads) {
                 own_attention(0);
             } else {
@@ -2034,6 +2088,7 @@ void Engine::forward_chunk(
                 kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_, M_h, stream_, /*x_already_quantized=*/false);
             }
             CUDA_CHECK(cudaEventRecord(ev_att_[0], stream_));
+            cd_t1(cd_att0);
 
             // 5. Async Half 0: [optional Attn RS(0)] -> mHC+Router(0) [stream_aux_] -> FFN AG(0) [stream_comm_]
             constexpr size_t kHBlk  = kHiddenSize >> 5;
@@ -2124,6 +2179,7 @@ void Engine::forward_chunk(
             }
 
             // 6. Half 1 wq_b + RoPE + FlashAttention + wo_a + wo_b -> d_branch_
+            cd_t0();
             if (own_heads) own_queries(1);
             if (!is_kv_or_idx) {
                 CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[1], 0));
@@ -2147,6 +2203,8 @@ void Engine::forward_chunk(
                 kernels::mxfp8_linear(mws_, d_o_mid_, lw.wo_b, d_branch_ + static_cast<size_t>(M_h) * kHiddenSize, M_h, stream_, /*x_already_quantized=*/false);
             }
             CUDA_CHECK(cudaEventRecord(ev_att_[1], stream_));
+            cd_t1(cd_att1);
+            cd_t0();
 
             // 7. Kick optional Attn RS(1) on `stream_comm_`; CONCURRENTLY run Shared Expert!
             {
@@ -2274,6 +2332,8 @@ void Engine::forward_chunk(
                     }
                 }
                 CUDA_CHECK(cudaEventRecord(ev_ffn_ag_[1], stream_comm_));
+                cd_t1(cd_mhc1);
+                cd_t0();
 
                 // Wave 2G: Run own_shared(Half 0) inside the 2.56 ms FFN AG(1) RDMA gap!
                 if (own_shared) {
@@ -2284,6 +2344,8 @@ void Engine::forward_chunk(
 
             // 8. [Optional Shared(1)] + UN-SPLIT Routed MoE on Full M (BM=128/256!) with 2-half combine trigger!
             CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_ag_[1], 0));
+            cd_t1(cd_sh0);
+            cd_t0();
             if (!own_shared) {
                 const bool ce_sh1_swz = (!kernels::exact_batch_mode() && lw.shared_w2.scales_swz != nullptr &&
                                          static_cast<size_t>(M_h) <= mws_.max_M && static_cast<size_t>(lw.shared_w1.N) <= mws_.max_K);
@@ -2323,6 +2385,31 @@ void Engine::forward_chunk(
                 }
             }
 
+            // Wave 4A: Overlap L14 Engram H2D + RoCE scatter_bytes_from_r0 on stream_comm_ behind L13 MoE!
+            // At l==13, d_q_ (aliased by d_engram_in_) is dead after ev_att_[1] (before ev_ffn_ag_[1]), and
+            // stream_comm_ is 100% idle during L13's ~35 ms MoE until ev_moe_comb_[0]!
+            if (l == 13 && engram_mode_ == 2 && weights_.layers[14].engram_wkv.valid()) {
+                if (fetch_engram_here) {
+                    const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    engram_.wait_prefetch(1);
+                    if (prof_ce) {
+                        ce_eng_wait_ms[1] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l14_,
+                                               static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
+                                               cudaMemcpyHostToDevice, stream_comm_));
+                    CUDA_CHECK(cudaEventRecord(ev_engram_h2d_[1], stream_comm_));
+                    engram_h2d_pending_[1] = true;
+                    if (need_kick_next_l1) kick_next_l1_engram(/*blocking_h2d=*/true);
+                }
+                uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
+                const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
+                comm_.scatter_bytes_from_r0(d_eb, d_eb, hb, stream_comm_);
+                comm_.scatter_bytes_from_r0(d_eb + static_cast<size_t>(M_h) * engram::kEngramPackedTokBytes,
+                                            d_eb + hb, hb, stream_comm_);
+                ce_l14_engram_scattered = true;
+            }
+
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
@@ -2331,6 +2418,8 @@ void Engine::forward_chunk(
                 /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/(ce_ffn_fp4_ag || ce_ffn_fp8_ag),
                 rs_dir_ok ? &rs_dir[0] : nullptr, rs_dir_ok ? &rs_dir[1] : nullptr);
             CUDA_CHECK(cudaEventRecord(ev_moe_comb_[1], stream_));
+            cd_t1(cd_moe);
+            cd_t0();
 
             // 9. Async FFN RS(0) [overlapped with Combine(1) + own_shared!] & FFN RS(1) [overlapped with Next-Layer Half-0!]
             CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_moe_comb_[0], 0));
@@ -2369,10 +2458,21 @@ void Engine::forward_chunk(
             if (own_shared) {
                 run_own_shared_half(1);
             }
+            cd_t1(cd_sh1);
+            cd_t0();
 
             if (l == kNumEncoderLayers - 1) {
-                // Exiting Encoder -> Layer 20: fuse Half 0/1 mHC + pipeline Layer 20 x_norm AllGather!
+                // Exiting Encoder -> Layer 20: fuse Half 0/1 mHC + Wave 4A local L20 comp_wkv (10x less RoCE!)
+                // + tail-only x_norm broadcast!
                 const auto& nlw = weights_.layers[kNumEncoderLayers];
+                const int off20_e = enable_dec_pyramid ? dec_layer_row_off(kNumEncoderLayers) : 0;
+                const bool l20_local_ckv = own_heads && (kLayerCompressRatio[kNumEncoderLayers] == 1);
+                const bool l20_tail_bcast = l20_local_ckv && (off20_e < M) &&
+                                            (off20_e >= M_h + (W - 1) * M_h_loc) &&
+                                            (comm_.is_roce_tp4() || (W == 2 && comm_.ring_bulk_ok()));
+                __nv_bfloat16* ckv_all = reinterpret_cast<__nv_bfloat16*>(aws_.d_comp_ckv);
+                l20_local_ckv_ready = l20_local_ckv;
+
                 join_mhc_aux();
                 CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ffn_rs_[0], 0));
                 kernels::mhc_post_and_next_pre(d_h4_b_, d_branch_ + static_cast<size_t>(rank * M_h_loc) * kHiddenSize,
@@ -2387,9 +2487,22 @@ void Engine::forward_chunk(
                                                nullptr, nullptr, nullptr, false, false, true,
                                                own_shared ? sh_own : nullptr);
                 if (use_aux_pf) mhc_aux_pending = true;
+                if (l20_local_ckv) {
+                    kernels::bf16_linear(mws_.lt_handle, d_emb_, static_cast<const __nv_bfloat16*>(nlw.comp_wkv),
+                                         ckv_all + static_cast<size_t>(rank * M_h_loc) * kHeadDim,
+                                         M_h_loc, kHeadDim, kHiddenSize, stream_);
+                }
                 CUDA_CHECK(cudaEventRecord(ev_qkv_[0], stream_));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_qkv_[0], 0));
-                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                if (l20_local_ckv) {
+                    comm_.allgather_bf16(ckv_all + static_cast<size_t>(rank * M_h_loc) * kHeadDim,
+                                         ckv_all, static_cast<size_t>(M_h_loc) * kHeadDim, stream_comm_);
+                    if (off20_e < M_h) {
+                        comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                    }
+                } else {
+                    comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                }
                 CUDA_CHECK(cudaEventRecord(ev_ag_att_[0], stream_comm_));
 
                 join_mhc_aux();
@@ -2413,11 +2526,42 @@ void Engine::forward_chunk(
                     nullptr, nullptr, nullptr, false, false, true,
                     own_shared ? (sh_own + sh_half_n) : nullptr);
                 if (use_aux_pf) mhc_aux_pending = true;
+                if (l20_local_ckv) {
+                    kernels::bf16_linear(mws_.lt_handle, d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                                         static_cast<const __nv_bfloat16*>(nlw.comp_wkv),
+                                         ckv_all + static_cast<size_t>(M_h + rank * M_h_loc) * kHeadDim,
+                                         M_h_loc, kHeadDim, kHiddenSize, stream_);
+                }
                 CUDA_CHECK(cudaEventRecord(ev_qkv_[1], stream_));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_qkv_[1], 0));
-                comm_.allgather_bf16(d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
-                                     d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
-                                     static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                if (l20_local_ckv) {
+                    comm_.allgather_bf16(ckv_all + static_cast<size_t>(M_h + rank * M_h_loc) * kHeadDim,
+                                         ckv_all + static_cast<size_t>(M_h) * kHeadDim,
+                                         static_cast<size_t>(M_h_loc) * kHeadDim, stream_comm_);
+                    if (l20_tail_bcast) {
+                        const int loc_off = off20_e - (M_h + (W - 1) * M_h_loc);
+                        const int m_tail  = M - off20_e;
+                        if (rank == W - 1) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                d_x_norm_ + static_cast<size_t>(off20_e) * kHiddenSize,
+                                d_emb_    + static_cast<size_t>(M_h_loc + loc_off) * kHiddenSize,
+                                static_cast<size_t>(m_tail) * kHiddenSize * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_comm_));
+                        }
+                        comm_.bcast_bytes_from_rank(W - 1,
+                                                    d_x_norm_ + static_cast<size_t>(off20_e) * kHiddenSize,
+                                                    static_cast<size_t>(m_tail) * kHiddenSize * sizeof(__nv_bfloat16),
+                                                    stream_comm_);
+                    } else if (off20_e < M) {
+                        comm_.allgather_bf16(d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                                             d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                             static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                    }
+                } else {
+                    comm_.allgather_bf16(d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
+                                         d_x_norm_ + static_cast<size_t>(M_h) * kHiddenSize,
+                                         static_cast<size_t>(M_h_loc) * kHiddenSize, stream_comm_);
+                }
                 CUDA_CHECK(cudaEventRecord(ev_ag_att_[1], stream_comm_));
                 ce_prev_h0_prepared     = false;
                 ce_prev_ffn_rs1_pending = false;
@@ -2463,6 +2607,19 @@ void Engine::forward_chunk(
                                           own_shared ? sh_own : nullptr);
                 ce_prev_h0_prepared     = false;
                 ce_prev_ffn_rs1_pending = true;
+            }
+            if (prof_ce) {
+                cd_t1(cd_nxt);
+                cudaEventRecord(ev_ce1, stream_);
+                cudaEventSynchronize(ev_ce1);
+                float lms = 0.0f;
+                cudaEventElapsedTime(&lms, ev_ce_s, ev_ce1);
+                ce_l_ms[l] = lms;
+                if (ce_det) {
+                    std::fprintf(stderr,
+                        "[PROF-CE-L3 r=%d M=%d] tot=%.1fms | q0+mhc1+qkv1=%.1f att0=%.1f q1+att1=%.1f mhc+rtr1=%.1f sh0+waitAg1=%.1f moe=%.1f sh1=%.1f nxt_h0=%.1f\n",
+                        weights_.rank, M, lms, cd_q0, cd_att0, cd_att1, cd_mhc1, cd_sh0, cd_moe, cd_sh1, cd_nxt);
+                }
             }
             continue;
         }
@@ -2522,6 +2679,7 @@ void Engine::forward_chunk(
         if (l == kNumEncoderLayers && (use_row_shard || enable_dec_pyramid)) {
             if (use_ce_overlap) {
                 // Layer 20 x_norm AllGather(0 & 1) was already pipelined on stream_comm_ at end of Layer 19!
+                if (prof_ce) cudaEventRecord(ev_ce_s, stream_);
                 CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_ag_att_[1], 0));
             } else if (use_row_shard) {
                 join_mhc_aux();
@@ -2530,10 +2688,19 @@ void Engine::forward_chunk(
                 t_acc(p_ar);
             }
             t_start();
+            if (l20_local_ckv_ready) aws_.pre_x = d_x_norm_;
             attn::kv_compress_and_store(kv_pool_, aws_, slot_idx, ksrc, ratio,
                                         d_x_norm_, lw, d_yarn_inv_freq_,
                                         mws_.lt_handle, start_pos, M, stream_, &comm_);
+            if (l20_local_ckv_ready) { aws_.pre_x = nullptr; l20_local_ckv_ready = false; }
             t_acc(p_idx);
+            if (prof_ce) {
+                cudaEventRecord(ev_ce1, stream_);
+                cudaEventSynchronize(ev_ce1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_ce_s, ev_ce1);
+                ce_l20_kv_ms = ms;
+            }
             did_kv_early = true;
 
             const int off20 = enable_dec_pyramid ? dec_layer_row_off(kNumEncoderLayers) : 0;
@@ -2546,42 +2713,82 @@ void Engine::forward_chunk(
             pos_cur = start_pos + off20;
             x_att_slice_off = off20;
             if (use_ce_overlap) {
-                // Reassemble ONLY the halves overlapping [off20..M) (skips Half 0 completely on 8K/16K -> 2x faster!)
-                const int h_lo = (off20 >= M_h) ? 1 : 0;
-                for (int h = h_lo; h < 2; ++h) {
-                    comm_.allgather_bf16(d_h4_a_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHiddenSize,
-                                         d_h4_b_ + static_cast<size_t>(h * M_h) * kHcMult * kHiddenSize,
-                                         static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize, stream_);
+                if (prof_ce) cudaEventRecord(ev_ce_s, stream_);
+                // Wave 4A: When all [off20..M) decoder tail rows live on Rank W-1 (always true @ 32K on 2x & 4x!),
+                // broadcast ONLY those M_cur rows from Rank W-1 (104 MB vs 671 MB -> 6.4x less RoCE traffic!)
+                const bool tail_single_rank = (off20 >= M_h + (W - 1) * M_h_loc) &&
+                                              (comm_.is_roce_tp4() || (W == 2 && comm_.ring_bulk_ok()));
+                if (tail_single_rank) {
+                    const int loc_off = off20 - (M_h + (W - 1) * M_h_loc);
+                    const size_t src_row = static_cast<size_t>(M_h_loc + loc_off); // >= M_h_loc >= M_cur -> 100% disjoint from [0..M_cur)!
+                    if (rank == W - 1) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                                   d_h4_a_ + src_row * kHcMult * kHiddenSize,
+                                                   static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    comm_.bcast_bytes_from_rank(W - 1, d_h4_a_,
+                                                static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), stream_);
+                    join_mhc_aux();
+                    if (rank == W - 1) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_b_ + src_row * kHcMult,
+                                                   static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(d_post_, d_post_ + src_row * kHcMult,
+                                                   static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                        CUDA_CHECK(cudaMemcpyAsync(d_comb_, d_comb_ + src_row * kHcMult * kHcMult,
+                                                   static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    comm_.bcast_bytes_from_rank(W - 1, d_pre_b_, static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
+                    comm_.bcast_bytes_from_rank(W - 1, d_post_,  static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
+                    comm_.bcast_bytes_from_rank(W - 1, d_comb_,  static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float), stream_);
+                } else {
+                    // Reassemble ONLY the halves overlapping [off20..M) (skips Half 0 completely on 8K/16K -> 2x faster!)
+                    const int h_lo = (off20 >= M_h) ? 1 : 0;
+                    for (int h = h_lo; h < 2; ++h) {
+                        comm_.allgather_bf16(d_h4_a_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHiddenSize,
+                                             d_h4_b_ + static_cast<size_t>(h * M_h) * kHcMult * kHiddenSize,
+                                             static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize, stream_);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                               d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
+                                               static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                    join_mhc_aux();
+                    for (int h = h_lo; h < 2; ++h) {
+                        comm_.allgather_bytes_gpu(d_pre_b_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
+                                                  d_pre_a_ + static_cast<size_t>(h * M_h) * kHcMult,
+                                                  static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
+                                               static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                    for (int h = h_lo; h < 2; ++h) {
+                        comm_.allgather_bytes_gpu(d_post_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
+                                                  reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult,
+                                                  static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
+                                               static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                    for (int h = h_lo; h < 2; ++h) {
+                        comm_.allgather_bytes_gpu(d_comb_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHcMult,
+                                                  reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult * kHcMult,
+                                                  static_cast<size_t>(M_h_loc) * kHcMult * kHcMult * sizeof(float), stream_);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
+                                               static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream_));
                 }
-                CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
-                                           d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
-                                           static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
-                                           cudaMemcpyDeviceToDevice, stream_));
-                join_mhc_aux();
-                for (int h = h_lo; h < 2; ++h) {
-                    comm_.allgather_bytes_gpu(d_pre_b_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
-                                              d_pre_a_ + static_cast<size_t>(h * M_h) * kHcMult,
-                                              static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
+                if (prof_ce) {
+                    cudaEventRecord(ev_ce1, stream_);
+                    cudaEventSynchronize(ev_ce1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_ce_s, ev_ce1);
+                    ce_l20_h4ag_ms = ms;
                 }
-                CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
-                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream_));
-                for (int h = h_lo; h < 2; ++h) {
-                    comm_.allgather_bytes_gpu(d_post_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
-                                              reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult,
-                                              static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
-                }
-                CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
-                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream_));
-                for (int h = h_lo; h < 2; ++h) {
-                    comm_.allgather_bytes_gpu(d_comb_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHcMult,
-                                              reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult * kHcMult,
-                                              static_cast<size_t>(M_h_loc) * kHcMult * kHcMult * sizeof(float), stream_);
-                }
-                CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
-                                           static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream_));
                 state_att_slice_off = 0;
             } else if (use_row_shard) {
                 t_start();
@@ -2693,11 +2900,12 @@ void Engine::forward_chunk(
                 if (l == kCandidateSourceLayer) l20_cand_row_off = row_off;
                 const int cand_off = (l > kCandidateSourceLayer) ? (row_off - l20_cand_row_off) : 0;
                 const int c_len_cur = kv_pool_.slot(slot_idx).comp_len[ksrc];
+                const bool l20_builds_cands = (l == kCandidateSourceLayer && c_len_cur > kCandidateTopKBlocks * kCandidateBlockSize);
                 const bool shard_idx = (comm_.is_distributed() && kv_pool_.kv_world_size() == 1 &&
-                                        M_cur >= 256 && c_len_cur > kIndexTopK &&
-                                        !(l == kCandidateSourceLayer && c_len_cur > kCandidateTopKBlocks * kCandidateBlockSize));
+                                        M_cur >= 256 && c_len_cur > kIndexTopK);
                 if (shard_idx) {
-                    const int M_il    = M_cur / W;
+                    // Align M_il to multiple of 4 so d_cand_count AllGather is 16B-aligned (0-ULP bit-identical!)
+                    const int M_il    = (M_cur / W) & ~3;
                     const int M_sh    = M_il * W;
                     const int M_rem   = M_cur - M_sh;
                     const int i_r0    = rank * M_il;
@@ -2712,6 +2920,18 @@ void Engine::forward_chunk(
                         aws_.d_topk_comp,
                         static_cast<size_t>(M_il) * kIndexTopK * sizeof(int32_t),
                         stream_);
+                    if (l20_builds_cands) {
+                        comm_.allgather_bytes_gpu(
+                            aws_.d_cand_blocks + static_cast<size_t>(cand_off + i_r0) * kCandidateTopKBlocks,
+                            aws_.d_cand_blocks + static_cast<size_t>(cand_off) * kCandidateTopKBlocks,
+                            static_cast<size_t>(M_il) * kCandidateTopKBlocks * sizeof(int32_t),
+                            stream_);
+                        comm_.allgather_bytes_gpu(
+                            aws_.d_cand_count + cand_off + i_r0,
+                            aws_.d_cand_count + cand_off,
+                            static_cast<size_t>(M_il) * sizeof(int32_t),
+                            stream_);
+                    }
                     if (M_rem > 0) {
                         attn::csa2_run_indexer(kv_pool_, aws_, mws_, slot_idx, l, ksrc, ratio,
                                                x_att_in + static_cast<size_t>(M_sh) * kHiddenSize,
@@ -3033,13 +3253,24 @@ void Engine::forward_chunk(
 
     if (prof_on) {
         if (use_ce_overlap) {
-            cudaEventRecord(ev1, stream_);
-            cudaEventSynchronize(ev1);
+            cudaEventRecord(ev_ce1, stream_);
+            cudaEventSynchronize(ev_ce1);
             float ms = 0.0f;
-            cudaEventElapsedTime(&ms, ev0, ev1);
+            cudaEventElapsedTime(&ms, ev_ce0, ev_ce1);
+            double enc_sum = 0.0;
+            for (int i = 0; i < kNumEncoderLayers; ++i) enc_sum += ce_l_ms[i];
+            double dec_sum = p_mhc + p_qkv + p_idx + p_att + p_wo + p_rtr + p_shr + p_moe + p_ar + p_lmh;
             std::fprintf(stderr,
-                "[PROF-CE r=%d pos=%d M=%d] tot=%.1fms (%.0f tok/s | CE-overlap active; set DS41J_DISABLE_CE_OVERLAP=1 for stage breakdown)\n",
-                weights_.rank, start_pos, M, ms, (ms > 0.0f) ? (1000.0 * M / ms) : 0.0);
+                "[PROF-CE r=%d pos=%d M=%d] tot=%.1fms (%.0f tok/s) | emb=%.1f enc=%.1f (L0=%.1f L1=%.1f[engW=%.1f,engG=%.1f] L2=%.1f L3=%.1f L8=%.1f L14=%.1f[engW=%.1f,engG=%.1f] L19=%.1f) | l20_kv=%.1f l20_h4ag=%.1f | dec20_39=%.1f (mhc=%.1f qkv=%.1f idx=%.1f att=%.1f wo=%.1f rtr=%.1f shr=%.1f moe=%.1f ar=%.1f lmh=%.1f)\n",
+                weights_.rank, start_pos, M, ms, (ms > 0.0f) ? (1000.0 * M / ms) : 0.0,
+                ce_emb_ms, enc_sum,
+                ce_l_ms[0], ce_l_ms[1], ce_eng_wait_ms[0], ce_eng_gpu_ms[0],
+                ce_l_ms[2], ce_l_ms[3], ce_l_ms[8], ce_l_ms[14], ce_eng_wait_ms[1], ce_eng_gpu_ms[1], ce_l_ms[19],
+                ce_l20_kv_ms, ce_l20_h4ag_ms,
+                dec_sum, p_mhc, p_qkv, p_idx, p_att, p_wo, p_rtr, p_shr, p_moe, p_ar, p_lmh);
+            cudaEventDestroy(ev_ce0);
+            cudaEventDestroy(ev_ce1);
+            cudaEventDestroy(ev_ce_s);
         } else {
             double p_tot = p_emb + p_eng + p_mhc + p_qkv + p_idx + p_att + p_wo + p_rtr + p_shr + p_moe + p_ar + p_lmh;
             std::fprintf(stderr,
@@ -4572,6 +4803,20 @@ int Engine::allocate_slot(int protect_slot) {
 // share identical chunk boundaries and preserve 0-ULP prefix cache parity on odd prompts!
 int Engine::prefill_piece(int start_pos, int end) const {
     const int left  = end - start_pos;
+    // Wave 4A: On 4x Spark Engram mode=2 (Rank 0 NVMe), a small 2048-aligned head chunk (default 6144)
+    // on long cold prompts (>= 16384) lets Chunk 0's L4..L19 hide 100% of Chunk 1's L1 NVMe fetch!
+    if (engram_mode_ == 2 && weights_.world_size == 4 && comm_.ring_bulk_ok() &&
+        start_pos == 0 && left >= 16384 && max_prefill_chunk_ >= 16384) {
+        static const int head_chunk = []() {
+            const char* e = std::getenv("DS41J_ENGRAM_HEAD_CHUNK");
+            if (e && *e) {
+                int v = std::atoi(e);
+                return (v >= 2048) ? (v & ~2047) : 0;
+            }
+            return 6144;
+        }();
+        if (head_chunk >= 2048 && left >= head_chunk + 8192) return head_chunk;
+    }
     const int piece = std::min(left, max_prefill_chunk_);
     return (weights_.world_size == 4 && piece >= 2048 && comm_.ring_bulk_ok()) ? (piece & ~2047) : piece;
 }
@@ -5254,7 +5499,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         const bool before_bp = (sl.cache_breakpoint > start_pos && sl.cache_breakpoint < sl.prompt_len);
         const int target_end = before_bp ? sl.cache_breakpoint : sl.prompt_len;
         const int chunk = prefill_piece(start_pos, target_end);
-        const bool before_tail = (start_pos + chunk < target_end) && ((target_end - start_pos) <= max_prefill_chunk_);
+        const bool before_tail = (start_pos + chunk < target_end) && ((target_end - (start_pos + chunk)) < 2048);
         const bool is_bp_chunk    = before_bp && (start_pos + chunk == sl.cache_breakpoint);
         const bool is_final_chunk = (start_pos + chunk == sl.prompt_len);
 

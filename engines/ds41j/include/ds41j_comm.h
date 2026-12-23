@@ -323,6 +323,8 @@ public:
 
     // Fast P2P broadcast of GPU BF16 buffer from rank 0 -> all ranks (Engram or Vision embeddings)
     void bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+    // Generalized GPU byte broadcast from arbitrary `root` rank -> all ranks (16B aligned; e.g. L20 tail h4/x_norm!)
+    void bcast_bytes_from_rank(int root, void* d_buf, size_t nbytes, cudaStream_t stream);
 
     // Exact rank-ordered BF16 Reduce-Scatter (PCIe P2P Row-Shard Prefill -> 2x less DMA than AllReduce!)
     // Input `d_in` has `world_size * elems_per_rank` BF16 elems; rank `r` receives reduced slice `r` in `d_out_shard`

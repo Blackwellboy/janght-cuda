@@ -426,6 +426,24 @@ struct FlatFp8Cache {
         return false;
     }
 
+    // Lock-free read-only lookup for BulkLookup (called under bulk_mu with zero concurrent writers!)
+    bool lookup_unlocked(uint64_t raw_key, uint8_t* dst_fp8, uint8_t* dst_sc) const noexcept {
+        if (n_sets == 0) return false;
+        const uint64_t k = raw_key | kValidBit;
+        const uint64_t h = splitmix64(raw_key);
+        const size_t si = static_cast<size_t>((static_cast<unsigned __int128>(h) * n_sets) >> 64);
+        const SetMeta& sm = meta[si];
+        for (size_t w = 0; w < kWays; ++w) {
+            if (sm.keys[w] == k) {
+                const uint8_t* src = payload + (si * kWays + w) * row_bytes;
+                std::memcpy(dst_fp8, src, 256);
+                if (has_scale && dst_sc) std::memcpy(dst_sc, src + 256, 8);
+                return true;
+            }
+        }
+        return false;
+    }
+
     void insert(uint64_t raw_key, const uint8_t* src_fp8, const uint8_t* src_sc) {
         if (n_sets == 0) return;
         const uint64_t k = raw_key | kValidBit;
@@ -475,6 +493,17 @@ static inline void dequant_engram_row(const uint8_t* w256, const uint8_t* s8, ui
 struct EngramStore::Impl {
     EngramHashMeta meta;
     EngramConfig cfg;
+    uint64_t prime_u64[2][24]{};
+    uint64_t prime_rcp[2][24]{}; // floor(2^64 / p) for exact 0-ULP Barrett signed modulo!
+
+    static inline int64_t exact_mod_barrett(int64_t x, uint64_t p, uint64_t rcp) noexcept {
+        const uint64_t ax = (x < 0) ? (0ULL - static_cast<uint64_t>(x)) : static_cast<uint64_t>(x);
+        const uint64_t q  = static_cast<uint64_t>((static_cast<unsigned __int128>(ax) * rcp) >> 64);
+        uint64_t r = ax - q * p;
+        if (r >= p) r -= p;
+        if (x < 0 && r != 0ULL) r = p - r;
+        return static_cast<int64_t>(r);
+    }
 
     struct LayerFile {
         std::string path;
@@ -741,7 +770,7 @@ struct EngramStore::Impl {
                     const uint64_t ckey = (static_cast<uint64_t>(lslot) << 48) | row;
                     uint8_t* dst_w = bulk_out_packed ? (bulk_out_packed + tok * kEngramPackedTokBytes + h * 256ULL) : tmp_w;
                     uint8_t* dst_s = bulk_out_packed ? (bulk_out_packed + tok * kEngramPackedTokBytes + kEngramInDim + h * 8ULL) : tmp_s;
-                    if (cache.lookup(ckey, dst_w, res_sc ? nullptr : dst_s)) {
+                    if (cache.lookup_unlocked(ckey, dst_w, res_sc ? nullptr : dst_s)) {
                         if (res_sc) std::memcpy(dst_s, res_sc + row * 8ULL, 8);
                         if (!bulk_out_packed) dequant_engram_row(dst_w, dst_s, bulk_out_bf16 + s * 256ULL);
                         ++local_hits;
@@ -1061,13 +1090,31 @@ struct EngramStore::Impl {
         // Wave 5A-4: Parallel 16-Bucket LBA Partition -> Parallel Sort/Dedup -> Continuous Sliding-Window io_uring!
         // Eliminates single-threaded dedup, single-threaded sort, 50 MB temp buffer, & stop-and-go QD drains!
         if (n_tokens >= 64) {
+            static const bool prof_eng = (std::getenv("DS41J_PROFILE_CE_DETAIL") != nullptr && std::atoi(std::getenv("DS41J_PROFILE_CE_DETAIL")) != 0);
+            const auto t0 = prof_eng ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const uint64_t r0 = prof_eng ? stat_ssd_reads.load(std::memory_order_relaxed) : 0ULL;
+            const uint64_t h0 = prof_eng ? stat_hits.load(std::memory_order_relaxed) : 0ULL;
             std::lock_guard<std::mutex> blk(bulk_mu);
             bulk_row_ids     = row_ids;
             bulk_total_slots = total_slots;
             bulk_out_packed  = out_packed;
             bulk_out_bf16    = out_bf16;
             run_workers(WorkMode::BulkLookup, layer_slot);
+            const auto t1 = prof_eng ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             run_workers(WorkMode::BulkRead, layer_slot);
+            if (prof_eng) {
+                const auto t2 = std::chrono::steady_clock::now();
+                size_t uniq_tot = 0;
+                for (const auto& w : workers) uniq_tot += w.my_uniq.size();
+                const uint64_t dr = stat_ssd_reads.load(std::memory_order_relaxed) - r0;
+                const uint64_t dh = stat_hits.load(std::memory_order_relaxed) - h0;
+                const double lu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                const double rd_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+                std::fprintf(stderr,
+                    "[PROF-ENG L=%d M=%d] slots=%zu hits=%llu uniq=%zu ssd_reads=%llu | lookup=%.1fms read=%.1fms (%.0f kIOPS)\n",
+                    layer_slot, n_tokens, total_slots, (unsigned long long)dh, uniq_tot, (unsigned long long)dr,
+                    lu_ms, rd_ms, (rd_ms > 0.0) ? (dr / rd_ms) : 0.0);
+            }
             return true;
         }
 
@@ -1161,6 +1208,13 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
     auto* impl = new Impl();
     impl->meta = meta;
     impl->cfg = cfg;
+    for (int l = 0; l < 2; ++l) {
+        for (int slot = 0; slot < 24; ++slot) {
+            const uint64_t p = static_cast<uint64_t>(meta.primes[l][slot]);
+            impl->prime_u64[l][slot] = p;
+            impl->prime_rcp[l][slot] = (p > 1ULL) ? static_cast<uint64_t>((static_cast<unsigned __int128>(~0ULL) + 1u) / p) : 0ULL;
+        }
+    }
 
     const char* fnames[2] = {"model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"};
     const char* wnames[2] = {"layers.1.engram.embed.weight", "layers.14.engram.embed.weight"};
@@ -1432,29 +1486,47 @@ void EngramStore::hash_span(
     };
 
     int64_t* outs[2] = {out_rows_l1, out_rows_l14};
-    for (int pos = 0; pos < n_tokens; ++pos) {
-        const int base = (sibling_local_start >= 0 && pos >= sibling_local_start) ? sibling_local_start : pos;
-        const int64_t t0 = comp[pos];
-        const int64_t t1 = get_hist(base - 1);
-        const int64_t t2 = get_hist(base - 2);
-        const int64_t t3 = get_hist(base - 3);
-        const int64_t tks[4] = {t0, t1, t2, t3};
+    auto hash_range = [&](int p0, int p1) {
+        for (int pos = p0; pos < p1; ++pos) {
+            const int base = (sibling_local_start >= 0 && pos >= sibling_local_start) ? sibling_local_start : pos;
+            const int64_t t0 = comp[pos];
+            const int64_t t1 = get_hist(base - 1);
+            const int64_t t2 = get_hist(base - 2);
+            const int64_t t3 = get_hist(base - 3);
+            const int64_t tks[4] = {t0, t1, t2, t3};
 
-        for (int l = 0; l < 2; ++l) {
-            if (!outs[l]) continue;
-            int64_t* dst = outs[l] + static_cast<size_t>(pos) * 24ULL;
-            int64_t rolling = tks[0] * m.multipliers[l][0];
-            for (int ngr = 1; ngr < 4; ++ngr) {
-                rolling ^= (tks[ngr] * m.multipliers[l][ngr]);
-                for (int h = 0; h < 8; ++h) {
-                    const int slot = (ngr - 1) * 8 + h;
-                    const int64_t p = m.primes[l][slot];
-                    int64_t rem = rolling % p;
-                    if (rem < 0) rem += p;
-                    dst[slot] = rem + m.offsets[l][slot];
+            for (int l = 0; l < 2; ++l) {
+                if (!outs[l]) continue;
+                int64_t* dst = outs[l] + static_cast<size_t>(pos) * 24ULL;
+                int64_t rolling = tks[0] * m.multipliers[l][0];
+                for (int ngr = 1; ngr < 4; ++ngr) {
+                    rolling ^= (tks[ngr] * m.multipliers[l][ngr]);
+                    for (int h = 0; h < 8; ++h) {
+                        const int slot = (ngr - 1) * 8 + h;
+                        const uint64_t p = impl_->prime_u64[l][slot];
+                        const int64_t rem = (p > 1ULL)
+                            ? Impl::exact_mod_barrett(rolling, p, impl_->prime_rcp[l][slot])
+                            : 0LL;
+                        dst[slot] = rem + m.offsets[l][slot];
+                    }
                 }
             }
         }
+    };
+    const int n_th = (n_tokens >= 2048) ? std::min<int>(16, std::max<int>(1, static_cast<int>(impl_->workers.size()))) : 1;
+    if (n_th <= 1) {
+        hash_range(0, n_tokens);
+    } else {
+        std::vector<std::thread> hths;
+        hths.reserve(static_cast<size_t>(n_th - 1));
+        const int chunk = (n_tokens + n_th - 1) / n_th;
+        for (int t = 1; t < n_th; ++t) {
+            const int a = std::min(n_tokens, t * chunk);
+            const int b = std::min(n_tokens, a + chunk);
+            if (a < b) hths.emplace_back([&, a, b]() { hash_range(a, b); });
+        }
+        hash_range(0, std::min(n_tokens, chunk));
+        for (auto& th : hths) th.join();
     }
 }
 

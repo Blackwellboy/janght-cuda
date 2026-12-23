@@ -1916,11 +1916,12 @@ struct DirectComm::Impl {
         return tp4_drain_all_sends();
     }
 
-    // 1.5x S/link 2-hop Broadcast from Rank 0 -> Ranks 1, 2, 3 with Rank-2->Rank-1->Rank-0 0-byte backpressure ACK!
-    bool tp4_bcast_r0(int rank, int slot, size_t S) {
+    // 1.5x S/link 2-hop Broadcast from arbitrary `root` -> all other ranks with opp->cw->root 0-byte backpressure ACK!
+    bool tp4_bcast_root(int rank, int root, int slot, size_t S) {
+        const int rel = (rank - (root & 3) + 4) & 3;
         const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
         const size_t s1 = S - s0;
-        if (rank == 0) {
+        if (rel == 0) {
             if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, S, 0u, false) ||
                 !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw,  0, S, 0u, false)) {
                 return false;
@@ -1930,17 +1931,17 @@ struct DirectComm::Impl {
                 return false;
             }
             return tp4_drain_all_sends();
-        } else if (rank == 1) {
+        } else if (rel == 1) {
             if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, S, 0u, false)) return false;
 #if defined(__aarch64__)
             asm volatile("dsb sy" ::: "memory");
 #endif
             if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, 0, slot, kPeerOpp, 0, s0, 1u, false)) return false;
-            // Wait for Rank 2's 0-byte ACK on CW (proves Rank 2 has entered this op & received Hop 2!)
+            // Wait for opp's 0-byte ACK on CW (proves opp has entered this op & received Hop 2!)
             if (!tp4_wait_hop(cw_rails, tp4_cw_n, 0ULL, 1u, false)) return false;
             if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
             return tp4_drain_all_sends();
-        } else if (rank == 3) {
+        } else if (rel == 3) {
             if (!tp4_wait_hop(cw_rails, tp4_cw_n, S, 0u, false)) return false;
 #if defined(__aarch64__)
             asm volatile("dsb sy" ::: "memory");
@@ -1951,14 +1952,14 @@ struct DirectComm::Impl {
             }
             if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 1u, false)) return false;
             return tp4_drain_all_sends();
-        } else { // rank == 2
+        } else { // rel == 2 (opp)
             if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, false)) return false;
             if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, false)) return false;
-            // Send 0-byte ACK to Rank 1 (CCW) so Rank 0 never overruns a slot before Rank 2 enters this op!
             if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
             return tp4_drain_all_sends();
         }
     }
+    bool tp4_bcast_r0(int rank, int slot, size_t S) { return tp4_bcast_root(rank, 0, slot, S); }
 
     // 1.5x S/link 2-hop Scatter from Rank 0 -> Ranks 1, 2, 3 (slice size S <= 12 MiB)
     bool tp4_scatter_r0(int rank, int slot, size_t S) {
@@ -2004,11 +2005,11 @@ struct DirectComm::Impl {
         }
     }
 
-    bool tp4_exec_op(int rank, uint32_t op, int slot, size_t nbytes) {
+    bool tp4_exec_op(int rank, uint32_t op, int slot, size_t nbytes, uint32_t arg = 0u) {
         switch (op) {
             case kRingOpXchg:      return tp4_xchg(slot, nbytes, false);
             case kRingOpRS4:       return tp4_rs4(slot, nbytes);
-            case kRingOpBcastR0:   return tp4_bcast_r0(rank, slot, nbytes);
+            case kRingOpBcastR0:   return tp4_bcast_root(rank, static_cast<int>(arg), slot, nbytes);
             case kRingOpScatterR0: return tp4_scatter_r0(rank, slot, nbytes);
             default:               return false;
         }
@@ -2368,7 +2369,8 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                     const uint32_t slot   = ctrl->gpu_slot;
                     const uint32_t nbytes = ctrl->gpu_nbytes;
                     const uint32_t op     = ctrl->gpu_op;
-                    bool ok = impl_->tp4_exec_op(my_r, op, static_cast<int>(slot), static_cast<size_t>(nbytes));
+                    const uint32_t arg    = ctrl->gpu_arg;
+                    bool ok = impl_->tp4_exec_op(my_r, op, static_cast<int>(slot), static_cast<size_t>(nbytes), arg);
 #if defined(__aarch64__)
                     asm volatile("dsb sy" ::: "memory");
 #endif

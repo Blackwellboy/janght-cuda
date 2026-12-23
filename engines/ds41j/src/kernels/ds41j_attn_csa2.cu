@@ -5316,6 +5316,12 @@ __global__ void __launch_bounds__(256, 4) k_prequant_swa_nvfp4(
     }
 }
 
+__device__ __forceinline__ float fast_exp2f_sfu(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 template <int BM_HEADS>
 __global__ void __launch_bounds__((BM_HEADS >= 32) ? 512 : 256, (BM_HEADS == 16) ? 2 : 1)
 k_csa2_sparse_flash_attn_nvf4(
@@ -5446,7 +5452,7 @@ k_csa2_sparse_flash_attn_nvf4(
         s_ptrs[4] = reinterpret_cast<uintptr_t>(swa_nvf4);
     }
     if (tid < BM_HEADS) {
-        s_max[tid] = attn_sink[h_cta_base + tid];
+        s_max[tid] = attn_sink[h_cta_base + tid] * 1.4426950408889634f;
         s_sum[tid] = 1.0f;
     }
 
@@ -5677,13 +5683,14 @@ k_csa2_sparse_flash_attn_nvf4(
         // s_fp4_data + s_fp4_sc are now 100% dead -> immediately overlap NEXT SWA or Top-512 DMA behind Softmax + P*V!
         issue_tile(tile + 1);
 
-        // 2. Online Softmax + Per-Head 1-Cycle Hardware PTX FP8x2 Quantization of P_scaled
+        // 2. Online Softmax + Per-Head 1-Cycle Hardware PTX FP8x2 Quantization of P_scaled (1-cycle SFU __exp2f!)
+        constexpr float kLog2E = 1.4426950408889634f;
         if constexpr (BM_HEADS == 64) {
             const int h   = tid >> 3;           // 0..63 (8 threads per head @ 512t -> ONLY 4 keys/thread!)
             const int kp  = tid & 7;            // 0..7
             const int k0  = kp * 2;
             const int k2  = 16 + kp * 2;
-            const float qm = sm_scale * s_qsc[h];
+            const float qm = (sm_scale * kLog2E) * s_qsc[h];
             const float2 sc01 = *reinterpret_cast<const float2*>(&s_scores[h][k0]);
             const float2 sc23 = *reinterpret_cast<const float2*>(&s_scores[h][k2]);
             const bool v0 = ((valid_mask >> (k0 + 0)) & 1u) != 0u, v1 = ((valid_mask >> (k0 + 1)) & 1u) != 0u;
@@ -5696,10 +5703,10 @@ k_csa2_sparse_flash_attn_nvf4(
             nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 4));
             nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 2));
             nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 1));
-            const float e0 = v0 ? expf(w0 - nm) : 0.0f;
-            const float e1 = v1 ? expf(w1 - nm) : 0.0f;
-            const float e2 = v2 ? expf(w2 - nm) : 0.0f;
-            const float e3 = v3 ? expf(w3 - nm) : 0.0f;
+            const float e0 = v0 ? fast_exp2f_sfu(w0 - nm) : 0.0f;
+            const float e1 = v1 ? fast_exp2f_sfu(w1 - nm) : 0.0f;
+            const float e2 = v2 ? fast_exp2f_sfu(w2 - nm) : 0.0f;
+            const float e3 = v3 ? fast_exp2f_sfu(w3 - nm) : 0.0f;
             float se = (e0 + e1) + (e2 + e3);
             w0 = e0 * s_kvsc_v[k0 + 0]; w1 = e1 * s_kvsc_v[k0 + 1];
             w2 = e2 * s_kvsc_v[k2 + 0]; w3 = e3 * s_kvsc_v[k2 + 1];
@@ -5717,7 +5724,7 @@ k_csa2_sparse_flash_attn_nvf4(
             *reinterpret_cast<uint16_t*>(&s_p_fp8[h][pc0]) = f32x2_to_fp8x2(w0 * pinv, w1 * pinv);
             *reinterpret_cast<uint16_t*>(&s_p_fp8[h][pc1]) = f32x2_to_fp8x2(w2 * pinv, w3 * pinv);
             if (kp == 0) {
-                const float al = expf(s_max[h] - nm);
+                const float al = fast_exp2f_sfu(s_max[h] - nm);
                 s_max[h]   = nm;
                 s_sum[h]   = s_sum[h] * al + se;
                 s_alpha[h] = al;
@@ -5728,7 +5735,7 @@ k_csa2_sparse_flash_attn_nvf4(
             const int kp  = tid & 15;
             const int hl  = h & 15;
             const int hgi = h >> 4;
-            const float qm = sm_scale * s_qsc[h];
+            const float qm = (sm_scale * kLog2E) * s_qsc[h];
             const int k0 = kp * 2, k1 = k0 + 1;
             const bool v0 = ((valid_mask >> k0) & 1u) != 0u, v1 = ((valid_mask >> k1) & 1u) != 0u;
             const float sc0 = v0 ? ((s_part[hgi][0][hl][k0] + s_part[hgi][1][hl][k0] +
@@ -5740,8 +5747,8 @@ k_csa2_sparse_flash_attn_nvf4(
             nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 4));
             nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 2));
             nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 1));
-            const float w0 = v0 ? expf(sc0 - nm) : 0.0f;
-            const float w1 = v1 ? expf(sc1 - nm) : 0.0f;
+            const float w0 = v0 ? fast_exp2f_sfu(sc0 - nm) : 0.0f;
+            const float w1 = v1 ? fast_exp2f_sfu(sc1 - nm) : 0.0f;
             const float pw0 = w0 * s_kvsc_v[k0], pw1 = w1 * s_kvsc_v[k1];
             float se = w0 + w1;
             float pmx = fmaxf(pw0, pw1);
@@ -5758,7 +5765,7 @@ k_csa2_sparse_flash_attn_nvf4(
             const int pc = swz32_c16(h, k0 >> 4) * 16 + (k0 & 15);
             *reinterpret_cast<uint16_t*>(&s_p_fp8[h][pc]) = f32x2_to_fp8x2(pw0 * pinv, pw1 * pinv);
             if (kp == 0) {
-                const float al = expf(s_max[h] - nm);
+                const float al = fast_exp2f_sfu(s_max[h] - nm);
                 s_max[h]   = nm;
                 s_sum[h]   = s_sum[h] * al + se;
                 s_alpha[h] = al;

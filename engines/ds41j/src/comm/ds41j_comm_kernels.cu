@@ -301,7 +301,8 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
     CommRingCtrl* __restrict__ ctrl,
     uint32_t slot,
     uint32_t nbytes,
-    uint32_t op = 0u
+    uint32_t op = 0u,
+    uint32_t arg = 0u
 ) {
     if (d_send_dst != nullptr && d_src != nullptr) {
         uint4* dst4 = reinterpret_cast<uint4*>(d_send_dst);
@@ -323,7 +324,7 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
         ctrl->gpu_slot   = slot;
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = op;
-        ctrl->gpu_arg    = 0u;
+        ctrl->gpu_arg    = arg;
         __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
@@ -652,6 +653,19 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
     // 4x DGX Spark Switchless 2-Hop RoCEv2 Ring (100% CUDA-Graph safe, 0-ULP fixed rank order!)
     if (is_roce_tp4()) {
         if (!ring_active_ || !d_ring_ctrl_) die("RoceTp4 requires active host-proxy RoCE ring");
+        // Wave 4A: Exact 0-ULP BF16 RS4 + AG4 for >= 512 KiB (1.71x fewer wire bytes & 4x less reduce work!)
+        {
+            cudaStreamCaptureStatus cst_rs = cudaStreamCaptureStatusNone;
+            const bool is_cap = (cudaStreamIsCapturing(stream, &cst_rs) == cudaSuccess &&
+                                 cst_rs == cudaStreamCaptureStatusActive);
+            if (!is_cap && total_bytes >= 524288ULL && (count & 31ULL) == 0ULL &&
+                (reinterpret_cast<uintptr_t>(d_buf) & 15ULL) == 0ULL) {
+                const size_t q = count >> 2;
+                reduce_scatter_bf16(d_buf, d_buf + static_cast<size_t>(rank_) * q, q, stream);
+                allgather_bytes_gpu(d_buf + static_cast<size_t>(rank_) * q, d_buf, q * sizeof(__nv_bfloat16), stream);
+                return;
+            }
+        }
         for (size_t off = 0; off < count; off += max_elems) {
             const size_t cur = std::min(max_elems, count - off);
             const size_t nbytes = cur * sizeof(__nv_bfloat16);
@@ -1079,6 +1093,85 @@ void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t n
                                cudaMemcpyHostToDevice, stream));
     stats_.allgather_calls++;
     stats_.allgather_bytes += nbytes_per_rank;
+}
+
+void DirectComm::bcast_bytes_from_rank(int root, void* d_buf, size_t nbytes, cudaStream_t stream) {
+    if (world_size_ <= 1 || nbytes == 0) return;
+    if (is_roce_tp4()) {
+        if (!ring_active_ || !d_ring_ctrl_) die("RoceTp4 bcast_bytes_from_rank requires active RoCE ring");
+        const size_t cap = buf_bytes_ & ~size_t{255};
+        uint8_t* ptr = static_cast<uint8_t*>(d_buf);
+        const int rel = (rank_ - (root & 3) + 4) & 3;
+        const int src_peer = (rel == 1) ? 1 : ((rel == 2) ? 2 : 0);
+        for (size_t off = 0; off < nbytes; off += cap) {
+            const size_t cur = std::min(cap, nbytes - off);
+            const int slot = next_slot_ & 1;
+            next_slot_ ^= 1;
+            if (stream_capturing(stream)) ++capture_ring_ops_;
+            else ++ring_expected_seq_;
+            const bool a16 = ((cur & 15ULL) == 0ULL &&
+                              (reinterpret_cast<uintptr_t>(ptr + off) & 15ULL) == 0ULL);
+            if (rel == 0 && a16 && cur <= 262144ULL) {
+                k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
+                    d_send_[slot], ptr + off, cur >> 4,
+                    static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                    static_cast<uint32_t>(slot), static_cast<uint32_t>(cur),
+                    kRingOpBcastR0, static_cast<uint32_t>(root & 3));
+            } else {
+                if (rel == 0) {
+                    if (a16) {
+                        const size_t n_u4 = cur >> 4;
+                        k_copy_u4_to_nic<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                            d_send_[slot], ptr + off, n_u4);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_send_[slot], ptr + off, cur, cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
+                k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                    nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                    static_cast<uint32_t>(slot), static_cast<uint32_t>(cur),
+                    kRingOpBcastR0, static_cast<uint32_t>(root & 3));
+            }
+            if (rel != 0) {
+                if (a16) {
+                    const size_t n_u4 = cur >> 4;
+                    k_copy_u4_from_nic<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                        ptr + off, d_tp4_recv_[slot][src_peer], n_u4);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(ptr + off, d_tp4_recv_[slot][src_peer], cur, cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+        }
+        return;
+    }
+    if (world_size_ == 2 && ring_bulk_ok() && u4_aligned(d_buf, d_buf, nbytes) && !stream_capturing(stream)) {
+        uint8_t* ptr = static_cast<uint8_t*>(d_buf);
+        const size_t cap = buf_bytes_ & ~size_t{255};
+        for (size_t off = 0; off < nbytes; off += cap) {
+            const size_t cur = std::min(cap, nbytes - off);
+            const int slot = next_slot_ & 1;
+            next_slot_ ^= 1;
+            ++ring_expected_seq_;
+            const size_t n_u4 = cur >> 4;
+            if (rank_ == root) {
+                k_copy_u4_to_nic<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                    d_send_[slot], ptr + off, n_u4);
+            }
+            k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                static_cast<uint32_t>(slot), static_cast<uint32_t>(cur));
+            if (rank_ != root) {
+                k_copy_u4_from_nic<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                    ptr + off, d_recv_[slot], n_u4);
+            }
+        }
+        return;
+    }
+    if (root == 0 && (nbytes & 1ULL) == 0ULL) {
+        bcast_bf16_from_r0(static_cast<__nv_bfloat16*>(d_buf), nbytes >> 1, stream);
+        return;
+    }
+    die("DirectComm::bcast_bytes_from_rank unsupported transport for root=%d", root);
 }
 
 void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream) {
