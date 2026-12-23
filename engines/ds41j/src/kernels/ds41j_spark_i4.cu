@@ -4991,8 +4991,13 @@ bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, c
     const bool have_i8_cert = (head.w_i8 != nullptr && head.s_i8 != nullptr &&
                                head.row_err_l2_i8 != nullptr && head.row_w_l2_i8 != nullptr &&
                                ((head.K & 63) == 0) && ((head.N & 7) == 0));
-    // Wave 3N/3O: Keep fast INT4 for 1x/2x Q6/Q8 at M<=8 (B=1), switch to 18x tighter INT8 at M>=9 (or BF16 / TP4)!
-    const bool use_i8_cert = have_i8_cert && (head.bits == 16 || head.N <= 45000 || M >= 9);
+    // Wave 3N/3O/4J: Keep fast INT4 for 1x/2x Q6/Q8 at M < cert_i8_min_m (17 on 1x, 9 on 2x), switch to tighter INT8 at M >= cert_i8_min_m (or BF16 / TP4)!
+    static const int cert_i8_min_m_env = []() {
+        const char* e = std::getenv("DS41J_CERT_I8_MIN_M");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    const int cert_i8_min_m = (cert_i8_min_m_env > 0) ? cert_i8_min_m_env : ((head.N > 80000) ? 17 : 9);
+    const bool use_i8_cert = have_i8_cert && (head.bits == 16 || head.N <= 45000 || M >= cert_i8_min_m);
     const bool use_i4_cert = (!use_i8_cert && head.w_i4 != nullptr && head.s_i4 != nullptr &&
                               head.row_err_l2 != nullptr && head.row_w_l2 != nullptr);
     if (!use_i8_cert && M > 64 && M <= kMaxVerifyRows) {

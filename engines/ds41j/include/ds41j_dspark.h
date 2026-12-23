@@ -462,17 +462,17 @@ struct alignas(16) DsparkBaseTop2Uma {
 };
 
 struct alignas(16) DsparkUmaMarkovState {
-    int32_t cur_tok[16];
-    int32_t stopped[16];
-    int32_t out_emitted[16];
-    int32_t k_req[16];
-    int32_t out_tok[16][8];
-    float   out_conf[16][8];
+    int32_t cur_tok[kMaxBatchSlots];
+    int32_t stopped[kMaxBatchSlots];
+    int32_t out_emitted[kMaxBatchSlots];
+    int32_t k_req[kMaxBatchSlots];
+    int32_t out_tok[kMaxBatchSlots][8];
+    float   out_conf[kMaxBatchSlots][8];
     int32_t alt_id[8];
     float   alt_gap[8];
-    int32_t batch_alt_id[16][8];   // Wave 4C: per-slot top-2 alternative token for Batched Y-Tree!
-    float   batch_alt_gap[16][8];  // Wave 4C: per-slot (top1 - top2) logit gap for Batched Y-Tree!
-    int32_t fork_row_base[16];     // Wave 4C: per-fork base row in R1 shortlist (b * K_r1 + jd_b + 1)
+    int32_t batch_alt_id[kMaxBatchSlots][8];   // Wave 4C: per-slot top-2 alternative token for Batched Y-Tree!
+    float   batch_alt_gap[kMaxBatchSlots][8];  // Wave 4C: per-slot (top1 - top2) logit gap for Batched Y-Tree!
+    int32_t fork_row_base[kMaxBatchSlots];     // Wave 4C: per-fork base row in R1 shortlist (b * K_r1 + jd_b + 1)
     int32_t sp_ctx[4][4];    // [slot 0..3][0..3] live trailing 4-token context for in-graph SAM Soft Prior
     int32_t sp_ctx_len[4];
     float   reach = 1.0f;         // chance, by the drafter's own confidence, that every main-chain token so far is right

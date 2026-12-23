@@ -2166,6 +2166,157 @@ __global__ void __launch_bounds__(256, 2) k_dspark_head_i2_dp4a(
     }
 }
 
+// Wave 4K: Single-Pass Blackwell INT8 Tensor Core (mma.m16n8k32.s8.s8) DSpark 2-bit Shortlist LM Head!
+//   - Reads d_head_i2_ (41/83/166 MiB on 4x/2x/1x) ONCE across ALL M=9..96 rows instead of 2..6x!
+//   - 256t = 8 warps = 64 vocab rows/CTA; 4 contiguous groups (64B/row = 100% L2 sector efficiency!) per burst!
+//   - 100% mathematically bit-exact int32 per-group dot product + group-ordered float fmaf!
+template <int MAX_M>
+__global__ void __launch_bounds__(256, (MAX_M <= 16) ? 3 : 2) k_dspark_head_i2_tc(
+    const int8_t*   __restrict__ x_q,     // [M, 5120]
+    const float*    __restrict__ x_sc,    // [M, 80]
+    const uint32_t* __restrict__ w_i2,    // [V_local, 80 * 4]
+    const __half*   __restrict__ s_i2,    // [V_local, 80]
+    float*          __restrict__ out_logits, // [M, V_local]
+    int M, int V_local
+) {
+    constexpr int M_TILES = MAX_M / 16;
+    __shared__ int32_t  s_i2_lut[256];                    //  1,024 B
+    __shared__ alignas(16) uint32_t s_xq[4][MAX_M][16];   //  4..24 KiB (4 groups x MAX_M x 64B!)
+    __shared__ float    s_xsc[4][MAX_M];                  //  0.25..1.5 KiB
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;                            // 0..7
+    const int lane = tid & 31;
+    const int g    = lane >> 2;                           // 0..7 (8 vocab rows/warp)
+    const int t    = lane & 3;                            // 0..3 (4 groups per burst / 4B per word)
+
+    {
+        const int8_t c0 = static_cast<int8_t>(((tid >> 0) & 3) * 2 - 3);
+        const int8_t c1 = static_cast<int8_t>(((tid >> 2) & 3) * 2 - 3);
+        const int8_t c2 = static_cast<int8_t>(((tid >> 4) & 3) * 2 - 3);
+        const int8_t c3 = static_cast<int8_t>(((tid >> 6) & 3) * 2 - 3);
+        const uint32_t p = static_cast<uint32_t>(static_cast<uint8_t>(c0)) |
+                          (static_cast<uint32_t>(static_cast<uint8_t>(c1)) << 8) |
+                          (static_cast<uint32_t>(static_cast<uint8_t>(c2)) << 16) |
+                          (static_cast<uint32_t>(static_cast<uint8_t>(c3)) << 24);
+        s_i2_lut[tid] = static_cast<int32_t>(p);
+    }
+
+    const int v0  = static_cast<int>(blockIdx.x) * 64 + warp * 8;
+    const int v_g = v0 + g;
+    const uint4* w_u4_row = (v_g < V_local) ? reinterpret_cast<const uint4*>(w_i2 + static_cast<size_t>(v_g) * 320ULL) : nullptr;
+    const __half* s_row   = (v_g < V_local) ? (s_i2 + static_cast<size_t>(v_g) * 80ULL) : nullptr;
+
+    float acc[M_TILES][4];
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        acc[mi][0] = 0.0f; acc[mi][1] = 0.0f; acc[mi][2] = 0.0f; acc[mi][3] = 0.0f;
+    }
+
+    const int tot_u4 = M * 16; // M rows x 4 groups x 4 uint4s = M * 256 bytes per gt!
+    const int tot_sc = M * 4;
+    const int sh_b   = t << 3;
+
+    #pragma unroll 1
+    for (int gt = 0; gt < 20; ++gt) {
+        const int g0 = gt << 2;
+        for (int idx = tid; idx < tot_u4; idx += 256) {
+            const int m  = idx >> 4;
+            const int gi = (idx >> 2) & 3;
+            const int q  = idx & 3;
+            const uint4 x4 = reinterpret_cast<const uint4*>(
+                x_q + static_cast<size_t>(m) * kHiddenSize + ((g0 + gi) << 6))[q];
+            *reinterpret_cast<uint4*>(&s_xq[gi][m][q << 2]) = x4;
+        }
+        for (int idx = tid; idx < tot_sc; idx += 256) {
+            const int m  = idx >> 2;
+            const int gi = idx & 3;
+            s_xsc[gi][m] = x_sc[static_cast<size_t>(m) * 80ULL + g0 + gi];
+        }
+        __syncthreads();
+
+        uint4 wq_t = make_uint4(0u, 0u, 0u, 0u);
+        float wsc_t = 0.0f;
+        if (w_u4_row != nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(wq_t.x), "=r"(wq_t.y), "=r"(wq_t.z), "=r"(wq_t.w)
+                         : "l"(w_u4_row + g0 + t));
+#else
+            wq_t = __ldg(w_u4_row + g0 + t);
+#endif
+            wsc_t = __half2float(__ldg(s_row + g0 + t));
+        }
+
+#pragma unroll 1
+        for (int gi = 0; gi < 4; ++gi) {
+            const int src_lane = (g << 2) | gi;
+            const uint32_t wx = __shfl_sync(0xffffffffu, wq_t.x, src_lane);
+            const uint32_t wy = __shfl_sync(0xffffffffu, wq_t.y, src_lane);
+            const uint32_t wz = __shfl_sync(0xffffffffu, wq_t.z, src_lane);
+            const uint32_t ww = __shfl_sync(0xffffffffu, wq_t.w, src_lane);
+            const uint32_t b0 = static_cast<uint32_t>(s_i2_lut[(wx >> sh_b) & 255u]);
+            const uint32_t b1 = static_cast<uint32_t>(s_i2_lut[(wy >> sh_b) & 255u]);
+            const uint32_t b2 = static_cast<uint32_t>(s_i2_lut[(wz >> sh_b) & 255u]);
+            const uint32_t b3 = static_cast<uint32_t>(s_i2_lut[(ww >> sh_b) & 255u]);
+            const float wsc0  = __shfl_sync(0xffffffffu, wsc_t, ((t * 2 + 0) << 2) | gi);
+            const float wsc1  = __shfl_sync(0xffffffffu, wsc_t, ((t * 2 + 1) << 2) | gi);
+
+#pragma unroll
+            for (int mi = 0; mi < M_TILES; ++mi) {
+                const int r0 = mi * 16 + g;
+                const int r1 = r0 + 8;
+                const uint32_t* xr0 = (r0 < M) ? s_xq[gi][r0] : nullptr;
+                const uint32_t* xr1 = (r1 < M) ? s_xq[gi][r1] : nullptr;
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                const uint32_t a0 = xr0 ? xr0[t]     : 0u;
+                const uint32_t a1 = xr1 ? xr1[t]     : 0u;
+                const uint32_t a2 = xr0 ? xr0[4 + t] : 0u;
+                const uint32_t a3 = xr1 ? xr1[4 + t] : 0u;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+                const uint32_t d0 = xr0 ? xr0[8 + t]  : 0u;
+                const uint32_t d1 = xr1 ? xr1[8 + t]  : 0u;
+                const uint32_t d2 = xr0 ? xr0[12 + t] : 0u;
+                const uint32_t d3 = xr1 ? xr1[12 + t] : 0u;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                    : "r"(d0), "r"(d1), "r"(d2), "r"(d3), "r"(b2), "r"(b3),
+                      "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+                const float xsc0 = (r0 < M) ? s_xsc[gi][r0] : 0.0f;
+                const float xsc1 = (r1 < M) ? s_xsc[gi][r1] : 0.0f;
+                acc[mi][0] = fmaf(static_cast<float>(c0), xsc0 * wsc0, acc[mi][0]);
+                acc[mi][1] = fmaf(static_cast<float>(c1), xsc0 * wsc1, acc[mi][1]);
+                acc[mi][2] = fmaf(static_cast<float>(c2), xsc1 * wsc0, acc[mi][2]);
+                acc[mi][3] = fmaf(static_cast<float>(c3), xsc1 * wsc1, acc[mi][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int col0 = v0 + t * 2;
+    const int col1 = col0 + 1;
+#pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        const int r0 = mi * 16 + g;
+        const int r1 = r0 + 8;
+        if (r0 < M) {
+            if (col0 < V_local) out_logits[static_cast<size_t>(r0) * V_local + col0] = acc[mi][0];
+            if (col1 < V_local) out_logits[static_cast<size_t>(r0) * V_local + col1] = acc[mi][1];
+        }
+        if (r1 < M) {
+            if (col0 < V_local) out_logits[static_cast<size_t>(r1) * V_local + col0] = acc[mi][2];
+            if (col1 < V_local) out_logits[static_cast<size_t>(r1) * V_local + col1] = acc[mi][3];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) k_quant_bf16_256_to_i8(
     const __nv_bfloat16* __restrict__ src, int8_t* __restrict__ dst_i8, float* __restrict__ dst_sc,
     float* __restrict__ dst_l2, int N
@@ -2295,22 +2446,41 @@ __global__ void __launch_bounds__(256, 4) k_dspark_scatter_l0_dedup(
     }
 }
 
-__global__ void k_dspark_scatter_l0_mhc_meta(
+__global__ void __launch_bounds__(32, 1) k_dspark_scatter_l0_mhc_meta(
     float* __restrict__ pre_b, float* __restrict__ post, float* __restrict__ comb, int B, int blk
 ) {
-    if (threadIdx.x != 0) return;
-    float s_pre[9][4], s_post[9][4], s_comb[9][16];
+    // Wave 4J: SMEM-backed parallel scatter (fixes B>8 stack overflow & unlocks single-pass B=1..32!)
+    __shared__ float s_pre[kMaxBatchSlots + 1][4];
+    __shared__ float s_post[kMaxBatchSlots + 1][4];
+    __shared__ float s_comb[kMaxBatchSlots + 1][16];
+    const int tid = threadIdx.x;
     const int M_ded = B + 1;
-    for (int r = 0; r < M_ded; ++r) {
-        for (int i = 0; i < 4; ++i)  { s_pre[r][i]  = pre_b[r * 4 + i];  s_post[r][i] = post[r * 4 + i]; }
-        for (int i = 0; i < 16; ++i) { s_comb[r][i] = comb[r * 16 + i]; }
+    for (int r = tid; r < M_ded; r += 32) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_pre[r][i]  = pre_b[r * 4 + i];
+            s_post[r][i] = post[r * 4 + i];
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            s_comb[r][i] = comb[r * 16 + i];
+        }
     }
-    for (int row = 0; row < B * blk; ++row) {
+    __syncwarp();
+    const int total = B * blk;
+    for (int row = tid; row < total; row += 32) {
         const int b = row / blk;
         const int j = row - b * blk;
         const int sr = (j == 0) ? b : B;
-        for (int i = 0; i < 4; ++i)  { pre_b[row * 4 + i]  = s_pre[sr][i];  post[row * 4 + i] = s_post[sr][i]; }
-        for (int i = 0; i < 16; ++i) { comb[row * 16 + i]  = s_comb[sr][i]; }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            pre_b[row * 4 + i] = s_pre[sr][i];
+            post[row * 4 + i]  = s_post[sr][i];
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            comb[row * 16 + i] = s_comb[sr][i];
+        }
     }
 }
 
@@ -3718,19 +3888,19 @@ bool DsparkDrafter::init(const LoadedRankWeights& weights, int max_slots, int ma
             alloc(&d_mh_sc_, static_cast<size_t>(v_local_)) &&
             alloc(&d_mh_l2_, static_cast<size_t>(v_local_)) &&
             alloc(&d_base_top2_uma_, static_cast<size_t>(kMaxVerifyRows)) &&
-            alloc(&d_blk_sc_uma_, 16ULL * 256ULL) &&
-            alloc(&d_blk_id_uma_, 16ULL * 256ULL) &&
-            cudaMalloc(&d_uma_cand_local_, 16ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
-            cudaMalloc(&d_uma_cand_peer_,  static_cast<size_t>(comm::kMaxWorld) * 16ULL * sizeof(DsparkCand2Uma)) == cudaSuccess &&
-            cudaHostAlloc(&h_b_slot_pin_, 16ULL * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
+            alloc(&d_blk_sc_uma_, static_cast<size_t>(kMaxBatchSlots) * 256ULL) &&
+            alloc(&d_blk_id_uma_, static_cast<size_t>(kMaxBatchSlots) * 256ULL) &&
+            cudaMalloc(&d_uma_cand_local_, static_cast<size_t>(kMaxBatchSlots) * sizeof(DsparkCand2Uma)) == cudaSuccess &&
+            cudaMalloc(&d_uma_cand_peer_,  static_cast<size_t>(comm::kMaxWorld) * kMaxBatchSlots * sizeof(DsparkCand2Uma)) == cudaSuccess &&
+            cudaHostAlloc(&h_b_slot_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_b_slot_uma_, h_b_slot_pin_, 0) == cudaSuccess &&
             cudaHostAlloc(&h_uma_mk_pin_, sizeof(DsparkUmaMarkovState), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_uma_mk_pin_, h_uma_mk_pin_, 0) == cudaSuccess &&
             cudaHostAlloc(&h_sam_sp_pin_, sizeof(SamSoftPriorTable), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_sam_sp_, h_sam_sp_pin_, 0) == cudaSuccess &&
-            cudaHostAlloc(&h_cur_toks_pin_, 16ULL * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostAlloc(&h_cur_toks_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_cur_toks_uma_, h_cur_toks_pin_, 0) == cudaSuccess &&
-            cudaHostAlloc(&h_cand2_pin_, 16ULL * sizeof(DsparkCand2Uma), cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostAlloc(&h_cand2_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(DsparkCand2Uma), cudaHostAllocMapped) == cudaSuccess &&
             cudaHostGetDevicePointer(&d_cand2_pin_, h_cand2_pin_, 0) == cudaSuccess;
     };
     // On RoCEv2 TP=2 (DGX Spark), replicate markov_embed (63 MiB total) once at boot ->
@@ -4085,18 +4255,36 @@ int DsparkDrafter::run_proposal_lm_head(
         (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) {
         const int q_warps = M * (kHiddenSize >> 6);
         k_dspark_quant_x_i8_g64<<<(q_warps + 7) / 8, 256, 0, stream>>>(x, d_head_i2_xq_, d_head_i2_xsc_, M, kHiddenSize);
-        const int v_grid = (v_local_ + 15) / 16;
-        for (int off = 0; off < M; off += 16) {
-            const int cur = std::min(16, M - off);
-            const int8_t* xq_c  = d_head_i2_xq_  + static_cast<size_t>(off) * kHiddenSize;
-            const float*  xsc_c = d_head_i2_xsc_ + static_cast<size_t>(off) * (kHiddenSize >> 6);
-            float* out_c        = out_logits     + static_cast<size_t>(off) * v_local_;
-            if (cur == 1)      k_dspark_head_i2_dp4a<1> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
-            else if (cur <= 2) k_dspark_head_i2_dp4a<2> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
-            else if (cur <= 4) k_dspark_head_i2_dp4a<4> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
-            else if (cur <= 6) k_dspark_head_i2_dp4a<6> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
-            else if (cur <= 8) k_dspark_head_i2_dp4a<8> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
-            else               k_dspark_head_i2_dp4a<16><<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+        static const int i2_tc_min_m = []() {
+            const char* e = std::getenv("DS41J_HEAD_I2_TC_MIN_M");
+            return (e && *e) ? std::atoi(e) : 9;
+        }();
+        if (M >= i2_tc_min_m) {
+            const int tc_grid = (v_local_ + 63) / 64;
+            for (int off = 0; off < M; off += 96) {
+                const int cur = std::min(96, M - off);
+                const int8_t* xq_c  = d_head_i2_xq_  + static_cast<size_t>(off) * kHiddenSize;
+                const float*  xsc_c = d_head_i2_xsc_ + static_cast<size_t>(off) * (kHiddenSize >> 6);
+                float* out_c        = out_logits     + static_cast<size_t>(off) * v_local_;
+                if (cur <= 16)      k_dspark_head_i2_tc<16><<<tc_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else if (cur <= 32) k_dspark_head_i2_tc<32><<<tc_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else if (cur <= 64) k_dspark_head_i2_tc<64><<<tc_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else                k_dspark_head_i2_tc<96><<<tc_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+            }
+        } else {
+            const int v_grid = (v_local_ + 15) / 16;
+            for (int off = 0; off < M; off += 16) {
+                const int cur = std::min(16, M - off);
+                const int8_t* xq_c  = d_head_i2_xq_  + static_cast<size_t>(off) * kHiddenSize;
+                const float*  xsc_c = d_head_i2_xsc_ + static_cast<size_t>(off) * (kHiddenSize >> 6);
+                float* out_c        = out_logits     + static_cast<size_t>(off) * v_local_;
+                if (cur == 1)      k_dspark_head_i2_dp4a<1> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else if (cur <= 2) k_dspark_head_i2_dp4a<2> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else if (cur <= 4) k_dspark_head_i2_dp4a<4> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else if (cur <= 6) k_dspark_head_i2_dp4a<6> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else if (cur <= 8) k_dspark_head_i2_dp4a<8> <<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+                else               k_dspark_head_i2_dp4a<16><<<v_grid, 256, 0, stream>>>(xq_c, xsc_c, d_head_i2_, d_head_i2_sc_, out_c, cur, v_local_);
+            }
         }
         const int rk = dspark_i2_rescore_k();
         if (rk <= 256)      k_dspark_svd_extract_cands<128>     <<<M, 128, 0, stream>>>(out_logits, d_svd_cand_, M, v_local_);
@@ -5758,16 +5946,25 @@ void DsparkDrafter::draft_block_batch_uma_v2(
     }
     if (K_max <= 0) return;
     const int K_r1 = std::min(K_max, kDsparkBlock);
-    static const bool tight_blk = []() {
+    static const int tight_blk_env = []() {
         const char* e = std::getenv("DS41J_DSPARK_TIGHT_BLK");
-        return (e != nullptr) && (std::atoi(e) != 0);
+        return (e && *e) ? std::atoi(e) : -1;
     }();
-    const bool use_tight = tight_blk || (B > 16 && B * kDsparkBlock > max_k_);
-    const int blk = (use_tight && B * kDsparkBlock > max_k_)
+    static const int single32_env = []() {
+        const char* e = std::getenv("DS41J_DSPARK_B32_SINGLE");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    // Wave 4J: Single-pass graphed B=1..32 DSpark when shortlist is active (cuts B=32 draft weight traffic 2x!)
+    const bool sl_b_ok = (weights_->head.valid() &&
+                          ((head_i2_ready() && dspark_head_i2_enabled() && (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16)) ||
+                           (svd_shortlist_ready() && dspark_svd_head_enabled() && (weights_->head.bits == 6 || weights_->head.bits == 8 || weights_->head.bits == 16))));
+    const int max_single_b = (single32_env != 0 && sl_b_ok) ? kMaxBatchSlots : 16;
+    const bool use_tight = (tight_blk_env >= 0) ? (tight_blk_env != 0) : (B > 16);
+    const int blk = (use_tight && (tight_blk_env > 0 || B * kDsparkBlock > max_k_))
                   ? std::max(2, std::min(kDsparkBlock, K_r1 + 1))
                   : kDsparkBlock;
-    if (B > 1 && B <= kMaxBatchSlots && (B * blk > max_k_ || B * K_r1 > kMaxVerifyRows || B > 16)) {
-        // Wave 3L: B=1..16 runs in ONE single graphed pass (M_d <= 80 <= 96); B=17..32 splits into 2x B=16 tight-blk!
+    if (B > 1 && B <= kMaxBatchSlots && (B * blk > max_k_ || B * K_r1 > kMaxVerifyRows || B > max_single_b)) {
+        // Fallback 2-way split when B*blk > max_k_ (e.g., B=32 with K_r1=4 on 1x max_k_=128) or shortlist disabled
         const int n0 = B / 2;
         const int n1 = B - n0;
         draft_block_batch_uma_v2(
@@ -5775,8 +5972,8 @@ void DsparkDrafter::draft_block_batch_uma_v2(
             h_out_tokens, h_out_conf, h_out_emitted, stream,
             stream_aux, ev_mhc_go, ev_mhc_done, ev_shr_done,
             out_forks, conf_biases);
-        float    saved_t[16]{};
-        uint64_t saved_s[16]{};
+        float    saved_t[kMaxBatchSlots]{};
+        uint64_t saved_s[kMaxBatchSlots]{};
         for (int i = 0; i < n1; ++i) {
             saved_t[i] = draw_temp_[i]; saved_s[i] = draw_seed_[i];
             draw_temp_[i] = draw_temp_[n0 + i]; draw_seed_[i] = draw_seed_[n0 + i];
@@ -5791,7 +5988,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         }
         return;
     }
-    if (B == 1 || B > 16 || B * blk > max_k_ || B * K_r1 > kMaxVerifyRows) {
+    if (B == 1 || B > max_single_b || B * blk > max_k_ || B * K_r1 > kMaxVerifyRows) {
         for (int b = 0; b < B; ++b) {
             if (K_req[b] <= 0) continue;
             draw_temp_[0] = draw_temp_[b]; draw_seed_[0] = draw_seed_[b];   // b = 0 comes first, so no request loses its own
@@ -6141,8 +6338,8 @@ void DsparkDrafter::draft_block_batch_uma_v2(
         }
     } else {
         const __nv_bfloat16* xpre_in = (K_r1 < blk) ? d_branch_ : d_x_pre_;
-        int32_t h_cur_toks[16]{};
-        bool    slot_done[16]{};
+        int32_t h_cur_toks[kMaxBatchSlots]{};
+        bool    slot_done[kMaxBatchSlots]{};
         for (int b = 0; b < B; ++b) {
             h_cur_toks[b] = anchors[b];
             slot_done[b]  = (K_req[b] <= 0);
@@ -6204,7 +6401,7 @@ void DsparkDrafter::draft_block_batch_uma_v2(
                 CUDA_CHECK(cudaStreamSynchronize(stream));
             }
 
-            DsparkCand2Uma all_c_tp4[comm::kMaxWorld * 16]{};
+            DsparkCand2Uma all_c_tp4[comm::kMaxWorld * kMaxBatchSlots]{};
             const DsparkCand2Uma* peer_c = nullptr;
             if (dist) {
                 if (comm.is_roce_tp4()) {
