@@ -1161,7 +1161,7 @@ bool Engine::reading_settings_agree() {
         {"DS41J_DISABLE_ROW_SHARD", on("DS41J_DISABLE_ROW_SHARD")},
         {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
         {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
-        {"DS41J_ENGRAM_HEAD_CHUNK", number("DS41J_ENGRAM_HEAD_CHUNK", 6144)},
+        {"DS41J_ENGRAM_HEAD_CHUNK", number("DS41J_ENGRAM_HEAD_CHUNK", 10240)},
         {"DS41J_EXACT_TURNS", exact_turns() ? 1 : 0},
         {"DS41J_CKPT_MAX", static_cast<int64_t>(ckpt_max(weights_.is_uma))},
         {"DS41J_RAM_PREFIX_GIB (bytes)", prefix_budget_bytes()},
@@ -4916,7 +4916,7 @@ int Engine::prefill_piece(int start_pos, int end) const {
                 int v = std::atoi(e);
                 return (v >= 2048) ? (v & ~2047) : 0;
             }
-            return 6144;
+            return 10240;
         }();
         if (head_chunk >= 2048 && left >= head_chunk + 8192) return head_chunk;
     }
@@ -5799,7 +5799,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             int v = std::atoi(e);
             return (v >= 16 && v <= kMaxVerifyRows) ? v : 0;
         }();
-        const int def_uma_cap = (weights_.world_size >= 4) ? 112 : ((weights_.world_size >= 2) ? 160 : 64);
+        const int def_uma_cap = (weights_.world_size >= 4) ? 128 : ((weights_.world_size >= 2) ? 160 : 64);
         const int batch_rows  = (env_uma_cap > 0) ? env_uma_cap : def_uma_cap;
         const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
         const int uma_b = std::min(B, kMaxBatchSlots);
@@ -5917,8 +5917,8 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     int ck = copy_k;
                     if (copy_k > 0) use_sam_ch = true;
                     else {
-                        // Wave 4D: At B>1, only let SAM replace neural DSpark on strong/diff-verified matches (prevents 0/8 unverified SAM hijacks!)
-                        const bool allow_sam_b = !judged && (sam_k >= 2) && ((uma_b == 1) || sam_dv || (sam_mlen >= 6));
+                        // Wave 4D/4H: At B>1, only let SAM replace neural DSpark on strong/diff-verified matches (prevents 0/3 unverified SAM hijacks!)
+                        const bool allow_sam_b = !judged && (sam_k >= 2) && ((uma_b == 1) || sam_dv || (sam_mlen >= 10));
                         ck = sl.adapt.choose_k_uma(max_k_allowed, allow_sam_b, sam_k, sam_mlen, sam_dv,
                                                    step_tm_, uma_b, &use_sam_ch);
                     }

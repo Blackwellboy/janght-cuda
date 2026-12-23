@@ -103,8 +103,8 @@ struct C1StepTimeModel {
             verify_slope_ms      = 2.65;
             verify_batch_slot_ms = 0.65;
             batch_base_ms        = 11.5;
-            batch_exp_ms         = 0.48;
-            batch_lin_ms         = 0.42;
+            batch_exp_ms         = 0.50;
+            batch_lin_ms         = 0.68;
             batch_scale          = 1.00;
             draft_base_ms        = 2.05;
             draft_per_k_ms       = 0.12;
@@ -115,8 +115,8 @@ struct C1StepTimeModel {
             verify_slope_ms      = 3.25;
             verify_batch_slot_ms = 1.6;
             batch_base_ms        = 14.0;
-            batch_exp_ms         = 0.34;
-            batch_lin_ms         = 0.56;
+            batch_exp_ms         = 0.36;
+            batch_lin_ms         = 0.92;
             batch_scale          = 1.00;
             draft_base_ms        = 1.45;
             draft_per_k_ms       = 0.05;
@@ -127,8 +127,8 @@ struct C1StepTimeModel {
             verify_slope_ms      = 5.10;
             verify_batch_slot_ms = 2.2;
             batch_base_ms        = 18.0;
-            batch_exp_ms         = 0.62;
-            batch_lin_ms         = 0.72;
+            batch_exp_ms         = 0.64;
+            batch_lin_ms         = 1.25;
             batch_scale          = 1.00;
             draft_base_ms        = 2.05;
             draft_per_k_ms       = 0.08;
@@ -167,8 +167,16 @@ struct C1StepTimeModel {
     }
 
     double batch_raw_ms(double M_eff) const noexcept {
+        static const bool use_zipf = []() {
+            const char* e = std::getenv("DS41J_BATCH_ZIPF");
+            return (e == nullptr) || (std::atoi(e) != 0);
+        }();
         const double m = std::max(1.0, M_eff);
-        const double u_exp = 384.0 * (1.0 - std::pow(378.0 / 384.0, m));
+        // Wave 4H: Real MoE routing is Zipfian (~160 effective active experts vs 384 uniform),
+        // matching measured 4x/2x/1x v_ms(24..64) curves without over-drafting on 1x/2x B=8/16!
+        const double u_exp = use_zipf
+            ? (160.0 * (1.0 - std::pow(154.0 / 160.0, m)))
+            : (384.0 * (1.0 - std::pow(378.0 / 384.0, m)));
         return batch_base_ms + batch_exp_ms * u_exp + batch_lin_ms * m;
     }
 
