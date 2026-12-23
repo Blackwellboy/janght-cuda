@@ -3584,11 +3584,14 @@ SparkRouterScratch& spark_rtr_scratch() {
 // ============================================================================
 constexpr int kCertHeadMaxCands = 32768;
 
-// Wave 3D: Certified INT8-g32 Target LM Head Shadow Builder for BF16 head (bits == 16)
+// Wave 3D/3N: Certified INT8-g32 Target LM Head Shadow Builder for BF16/Q8/Q6 heads (bits in {6, 8, 16})
 //   - Pre-swizzled even/odd signed INT8 [N/8, K_blk/2, 32, 16] + FP16 group-32 scales
-//   - 18x tighter ||w - w_hat||_2 Cauchy-Schwarz error norms than INT4 -> ~0-3 survivors -> ~0.68 ms across M=1..64!
-__global__ void __launch_bounds__(256, 4) k_build_int8_g32_from_bf16(
-    const __nv_bfloat16* __restrict__ w_bf16,   // [N, K]
+//   - 18x tighter ||w - w_hat||_2 Cauchy-Schwarz error norms than INT4 -> ~0-3 survivors -> ~0.68-3.3 ms across M=1..96!
+template <int BITS>
+__global__ void __launch_bounds__(256, 4) k_build_int8_g32_from_affine(
+    const uint32_t* __restrict__ w,             // [N, K*BITS/32] (or BF16 cast when BITS==16)
+    const __nv_bfloat16* __restrict__ sc,       // [N, K/64] (nullptr when BITS==16)
+    const __nv_bfloat16* __restrict__ bi,       // [N, K/64] (nullptr when BITS==16)
     int8_t* __restrict__ out_w_i8,              // [N/8, K/64, 32, 16] pre-swizzled even/odd signed int8
     __half* __restrict__ out_s_i8,              // [N/8, K/64, 16] FP16 scales
     __half* __restrict__ out_err_l2_8,          // [N, 8] FP16 rounded UP
@@ -3602,7 +3605,11 @@ __global__ void __launch_bounds__(256, 4) k_build_int8_g32_from_bf16(
     const int lane  = tid & 31;
     const int K_blk = K >> 5;
     const int K_t2  = K_blk >> 1;
-    const __nv_bfloat16* wr = w_bf16 + static_cast<size_t>(row) * K;
+    const int groups    = K >> 6;
+    const int row_words = (K * BITS) >> 5;
+    const uint32_t* wr  = w + static_cast<size_t>(row) * row_words;
+    const __nv_bfloat16* scr = (BITS < 16) ? (sc + static_cast<size_t>(row) * groups) : nullptr;
+    const __nv_bfloat16* bir = (BITS < 16) ? (bi + static_cast<size_t>(row) * groups) : nullptr;
     uint32_t* out_w_u32 = reinterpret_cast<uint32_t*>(out_w_i8);
 
     __shared__ float s_err_sq[8];
@@ -3617,7 +3624,27 @@ __global__ void __launch_bounds__(256, 4) k_build_int8_g32_from_bf16(
     const int chunk_blks = max(1, K_blk >> 3);
 
     for (int kb = warp; kb < K_blk; kb += 8) {
-        const float v = __bfloat162float(__ldg(wr + (kb << 5) + lane));
+        const int k = (kb << 5) + lane;
+        float v = 0.0f;
+        if constexpr (BITS == 16) {
+            v = __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(wr) + k));
+        } else {
+            const int g64 = k >> 6;
+            const float s = __bfloat162float(__ldg(scr + g64));
+            const float b = __bfloat162float(__ldg(bir + g64));
+            uint32_t q_aff = 0u;
+            if constexpr (BITS == 8) {
+                q_aff = (__ldg(wr + (k >> 2)) >> ((k & 3) * 8)) & 0xFFu;
+            } else {
+                const int bit = k * 6;
+                const int wi = bit >> 5;
+                const int sh = bit & 31;
+                uint32_t raw = __ldg(wr + wi) >> sh;
+                if (sh > 26) raw |= __ldg(wr + wi + 1) << (32 - sh);
+                q_aff = raw & 0x3Fu;
+            }
+            v = fmaf(static_cast<float>(q_aff), s, b);
+        }
         const float am = warp_max(fabsf(v));
         const __half h_sc = __float2half((am > 1e-8f) ? (am * (1.0f / 127.0f)) : 0.0f);
         const float eff_sc = __half2float(h_sc);
@@ -3804,43 +3831,48 @@ k_int8_g32_lm_head_tc(
 }
 
 struct SparkCertHeadScratch {
-    int8_t*  d_x_i8     = nullptr; // [64, kHiddenSize] DEDICATED buffer (zero race w/ stream_aux_!)
-    float*   d_x_i8_sc  = nullptr; // [64, kHiddenSize / 32]
-    int32_t* d_x_i8_sum8= nullptr; // [64, kHiddenSize / 32]
-    float*   d_x_sq     = nullptr; // [64 * 8] (8-chunk Cauchy-Schwarz!)
-    float*   d_dx_sq    = nullptr; // [64 * 8]
-    float*   d_x_l2     = nullptr; // [64 * 8]
-    float*   d_dx_l2    = nullptr; // [64 * 8]
-    float*   d_lb       = nullptr; // [64]
-    float*   d_lb_peer  = nullptr; // [4 * 64] (for global max-LB ring exchange/allgather on TP=2 & TP=4!)
-    int32_t* d_seed_id  = nullptr; // [64]
-    int32_t* d_cand_cnt = nullptr; // [64]
-    int32_t* d_cand_ids = nullptr; // [64 * kCertHeadMaxCands]
+    int8_t*  d_x_i8     = nullptr; // [kMaxVerifyRows, kHiddenSize] DEDICATED buffer (zero race w/ stream_aux_!)
+    float*   d_x_i8_sc  = nullptr; // [kMaxVerifyRows, kHiddenSize / 32]
+    int32_t* d_x_i8_sum8= nullptr; // [kMaxVerifyRows, kHiddenSize / 32]
+    float*   d_x_sq     = nullptr; // [kMaxVerifyRows * 8] (8-chunk Cauchy-Schwarz!)
+    float*   d_dx_sq    = nullptr; // [kMaxVerifyRows * 8]
+    float*   d_x_l2     = nullptr; // [kMaxVerifyRows * 8]
+    float*   d_dx_l2    = nullptr; // [kMaxVerifyRows * 8]
+    float*   d_lb       = nullptr; // [kMaxVerifyRows]
+    float*   d_lb_peer  = nullptr; // [4 * kMaxVerifyRows] (for global max-LB ring exchange/allgather on TP=2 & TP=4!)
+    int32_t* d_seed_id  = nullptr; // [kMaxVerifyRows]
+    int32_t* d_cand_cnt = nullptr; // [kMaxVerifyRows]
+    int32_t* d_cand_ids = nullptr; // [kCertHeadMaxCands] (used for M==1)
     uint64_t* d_union_mask = nullptr; // [kVocabSize] per-vocab-row 64-bit mask (L2-resident!)
     int32_t*  d_union_cids = nullptr; // [kVocabSize] deduplicated union candidate row IDs
     int32_t*  d_union_cnt  = nullptr; // [1]
     bool     ready      = false;
     void ensure() {
         if (ready) return;
+        constexpr size_t kM   = static_cast<size_t>(kMaxVerifyRows);
         constexpr size_t kBlk = kHiddenSize >> 5;
-        CUDA_CHECK(cudaMalloc(&d_x_i8,      64ULL * kHiddenSize));
-        CUDA_CHECK(cudaMalloc(&d_x_i8_sc,   64ULL * kBlk * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_x_i8_sum8, 64ULL * kBlk * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_x_sq,      64ULL * 8ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_dx_sq,     64ULL * 8ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_x_l2,      64ULL * 8ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_dx_l2,     64ULL * 8ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_lb,        64ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_lb_peer,   4ULL * 64ULL * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_seed_id,   64ULL * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_cand_cnt,  64ULL * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_cand_ids,  64ULL * kCertHeadMaxCands * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_x_i8,      kM * kHiddenSize));
+        CUDA_CHECK(cudaMalloc(&d_x_i8_sc,   kM * kBlk * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_i8_sum8, kM * kBlk * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_x_sq,      kM * 8ULL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_dx_sq,     kM * 8ULL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_l2,      kM * 8ULL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_dx_l2,     kM * 8ULL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_lb,        kM * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_lb_peer,   4ULL * kM * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_seed_id,   kM * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_cand_cnt,  kM * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_cand_ids,  static_cast<size_t>(kCertHeadMaxCands) * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_union_mask, static_cast<size_t>(kVocabSize) * sizeof(uint64_t)));
         CUDA_CHECK(cudaMalloc(&d_union_cids, static_cast<size_t>(kVocabSize) * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_union_cnt,  sizeof(int32_t)));
         ready = true;
     }
 };
+
+__global__ void __launch_bounds__(32, 1) k_cert_head_zero_union_cnt(int32_t* __restrict__ d_union_cnt) {
+    if (threadIdx.x == 0) d_union_cnt[0] = 0;
+}
 
 SparkCertHeadScratch& spark_cert_head_scratch() {
     static SparkCertHeadScratch sc[8];
@@ -4624,11 +4656,24 @@ void affine_head_build_i4_shadow_gpu(const AffineLinear& head, uint32_t* d_w_i4,
 
 void affine_head_build_i8_shadow_gpu(const AffineLinear& head, int8_t* d_w_i8, void* d_s_i8, cudaStream_t s,
                                      void* d_row_err_l2_8, void* d_row_w_l2_8) {
-    if (!head.valid() || head.bits != 16 || (head.K & 63) != 0 || (head.N & 7) != 0) return;
+    if (!head.valid() || (head.bits != 6 && head.bits != 8 && head.bits != 16) ||
+        (head.K & 63) != 0 || (head.N & 7) != 0) return;
     spark_cert_head_scratch().ensure();
-    k_build_int8_g32_from_bf16<<<head.N, 256, 0, s>>>(
-        static_cast<const __nv_bfloat16*>(head.bf16_weight), d_w_i8, static_cast<__half*>(d_s_i8),
-        static_cast<__half*>(d_row_err_l2_8), static_cast<__half*>(d_row_w_l2_8), head.N, head.K);
+    const auto* sc = static_cast<const __nv_bfloat16*>(head.scales);
+    const auto* bi = static_cast<const __nv_bfloat16*>(head.biases);
+    auto* derr = static_cast<__half*>(d_row_err_l2_8);
+    auto* dwl2 = static_cast<__half*>(d_row_w_l2_8);
+    if (head.bits == 16) {
+        k_build_int8_g32_from_affine<16><<<head.N, 256, 0, s>>>(
+            reinterpret_cast<const uint32_t*>(head.bf16_weight), nullptr, nullptr,
+            d_w_i8, static_cast<__half*>(d_s_i8), derr, dwl2, head.N, head.K);
+    } else if (head.bits == 8) {
+        k_build_int8_g32_from_affine<8><<<head.N, 256, 0, s>>>(
+            head.weight, sc, bi, d_w_i8, static_cast<__half*>(d_s_i8), derr, dwl2, head.N, head.K);
+    } else {
+        k_build_int8_g32_from_affine<6><<<head.N, 256, 0, s>>>(
+            head.weight, sc, bi, d_w_i8, static_cast<__half*>(d_s_i8), derr, dwl2, head.N, head.K);
+    }
 }
 
 void hc_build_i8_shadow_gpu(const float* fn_f32, int8_t* d_fn_i8, float* d_fn_sc, cudaStream_t s) {
@@ -4689,18 +4734,16 @@ bool spark_router_logits_i8(const __nv_bfloat16* x, const int8_t* gate_w_i8, con
     scr.ensure(M);
     k_quant_x_row_i8<<<M, 256, 0, s>>>(x, scr.d_xi8, scr.d_xs, M);
     if (out_sk != nullptr && out_xs != nullptr && E <= 384) {
-        // Wave 3G/3K: Exact Integer Split-K=8 INT8 TC Router across ALL M=1..96!
+        // Wave 3G/3K/3O: Single-pass Exact Integer Split-K=8 INT8 TC Router across ALL M=1..96 (0 spills!)
         dim3 g(E / 8, 8, 1);
         int32_t* d_part_i32 = reinterpret_cast<int32_t*>(d_logits);
-        for (int off = 0; off < M; off += 64) {
-            const int cur = std::min(64, M - off);
-            const int8_t* xi = scr.d_xi8 + static_cast<size_t>(off) * kHiddenSize;
-            if (cur <= 8)       k_moe_router_tc_i8_sk4<1, false, true,  8><<<g, 64, 0, s>>>(xi, gate_w_i8, d_part_i32, cur, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, off);
-            else if (cur <= 16) k_moe_router_tc_i8_sk4<1, false, false, 8><<<g, 64, 0, s>>>(xi, gate_w_i8, d_part_i32, cur, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, off);
-            else if (cur <= 32) k_moe_router_tc_i8_sk4<2, false, false, 8><<<g, 64, 0, s>>>(xi, gate_w_i8, d_part_i32, cur, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, off);
-            else if (cur <= 48) k_moe_router_tc_i8_sk4<3, false, false, 8><<<g, 64, 0, s>>>(xi, gate_w_i8, d_part_i32, cur, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, off);
-            else                k_moe_router_tc_i8_sk4<4, false, false, 8><<<g, 64, 0, s>>>(xi, gate_w_i8, d_part_i32, cur, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, off);
-        }
+        if (M <= 8)       k_moe_router_tc_i8_sk4<1, false, true,  8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
+        else if (M <= 16) k_moe_router_tc_i8_sk4<1, false, false, 8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
+        else if (M <= 32) k_moe_router_tc_i8_sk4<2, false, false, 8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
+        else if (M <= 48) k_moe_router_tc_i8_sk4<3, false, false, 8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
+        else if (M <= 64) k_moe_router_tc_i8_sk4<4, false, false, 8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
+        else if (M <= 80) k_moe_router_tc_i8_sk4<5, false, false, 8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
+        else              k_moe_router_tc_i8_sk4<6, false, false, 8><<<g, 64, 0, s>>>(scr.d_xi8, gate_w_i8, d_part_i32, M, E, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 6, 1.5f, nullptr, M, 0);
         *out_sk = 8;
         *out_xs = scr.d_xs;
         return true;
@@ -4771,7 +4814,15 @@ void affine_head_i4_dp4a(MxFp8Workspace& ws, const AffineLinear& head, const __n
 bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, const __nv_bfloat16* x,
                                  float* out_logits, int M, cudaStream_t s,
                                  ds41j::comm::DirectComm* comm) {
-    if (M > 64 && M <= kMaxVerifyRows) {
+    (void)ws;
+    const bool have_i8_cert = (head.w_i8 != nullptr && head.s_i8 != nullptr &&
+                               head.row_err_l2_i8 != nullptr && head.row_w_l2_i8 != nullptr &&
+                               ((head.K & 63) == 0) && ((head.N & 7) == 0));
+    // Wave 3N/3O: Keep fast INT4 for 1x/2x Q6/Q8 at M<=8 (B=1), switch to 18x tighter INT8 at M>=9 (or BF16 / TP4)!
+    const bool use_i8_cert = have_i8_cert && (head.bits == 16 || head.N <= 45000 || M >= 9);
+    const bool use_i4_cert = (!use_i8_cert && head.w_i4 != nullptr && head.s_i4 != nullptr &&
+                              head.row_err_l2 != nullptr && head.row_w_l2 != nullptr);
+    if (!use_i8_cert && M > 64 && M <= kMaxVerifyRows) {
         for (int off = 0; off < M; off += 64) {
             const int cur = std::min(64, M - off);
             if (!affine_lm_head_certified_i4(ws, head, x + static_cast<size_t>(off) * head.K,
@@ -4781,13 +4832,7 @@ bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, c
         }
         return true;
     }
-    (void)ws;
-    const bool use_i8_cert = (head.bits == 16 && head.w_i8 != nullptr && head.s_i8 != nullptr &&
-                              head.row_err_l2_i8 != nullptr && head.row_w_l2_i8 != nullptr &&
-                              ((head.K & 63) == 0) && ((head.N & 7) == 0));
-    const bool use_i4_cert = (!use_i8_cert && head.w_i4 != nullptr && head.s_i4 != nullptr &&
-                              head.row_err_l2 != nullptr && head.row_w_l2 != nullptr);
-    if (M <= 0 || M > 64 || !use_certified_head() || !use_int4_decode() ||
+    if (M <= 0 || M > kMaxVerifyRows || (!use_i8_cert && M > 64) || !use_certified_head() || !use_int4_decode() ||
         !head.valid() || (!use_i8_cert && !use_i4_cert) ||
         (head.bits != 6 && head.bits != 8 && head.bits != 16) || head.K != kHiddenSize) {
         return false;
@@ -4810,14 +4855,16 @@ bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, c
     }
 
     if (use_i8_cert) {
-        // Wave 3D: Zero-unpack INT8-g32 TC Certified LM Head (18x tighter bounds -> ~0.68 ms across M=1..64!)
+        // Wave 3D/3O: Single-Pass Zero-unpack INT8-g32 TC Certified LM Head across M=1..96 (halves lmh at M=65..96!)
         const int grid = (head.N + 15) / 16;
         const auto* si8 = static_cast<const __half*>(head.s_i8);
         if (M <= 8)       k_int8_g32_lm_head_tc<1, true> <<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
         else if (M <= 16) k_int8_g32_lm_head_tc<1, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
         else if (M <= 32) k_int8_g32_lm_head_tc<2, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
         else if (M <= 48) k_int8_g32_lm_head_tc<3, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
-        else              k_int8_g32_lm_head_tc<4, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
+        else if (M <= 64) k_int8_g32_lm_head_tc<4, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
+        else if (M <= 80) k_int8_g32_lm_head_tc<5, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
+        else              k_int8_g32_lm_head_tc<6, false><<<grid, 64, 0, s>>>(scr.d_x_i8, scr.d_x_i8_sc, head.w_i8, si8, out_logits, M, head.N, head.K);
     } else {
         const auto* si4 = static_cast<const __half*>(head.s_i4);
         if (M >= int4_tc_large_min_m_impl() && (((head.K >> 5) & 3) == 0)) {
@@ -4901,26 +4948,32 @@ bool affine_lm_head_certified_i4(MxFp8Workspace& ws, const AffineLinear& head, c
                 1, head.N, head.K, lb_world, lb_stride);
         }
     } else {
-        k_cert_head_filter_union<<<64, 256, 0, s>>>(
-            out_logits, err8_u4, w8_u4, scr.d_x_l2, scr.d_dx_l2,
-            scr.d_lb, lb_peer_ptr, scr.d_seed_id,
-            scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, M, head.N,
-            lb_world, lb_stride);
-        auto launch_union = [&]<int B>(int m_off, int m_cur) {
-            const uint32_t* wptr = (B == 16) ? hw : head.weight;
-            const __nv_bfloat16* sptr = (B < 16) ? sc : nullptr;
-            const __nv_bfloat16* bptr = (B < 16) ? bi : nullptr;
-            if (m_cur <= 2)       k_cert_head_rescore_union<B, 2,  1><<<192, 256, 0, s>>>(wptr, sptr, bptr, x, out_logits, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
-            else if (m_cur <= 4)  k_cert_head_rescore_union<B, 4,  1><<<192, 256, 0, s>>>(wptr, sptr, bptr, x, out_logits, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
-            else if (m_cur <= 8)  k_cert_head_rescore_union<B, 8,  1><<<192, 256, 0, s>>>(wptr, sptr, bptr, x, out_logits, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
-            else if (m_cur <= 16) k_cert_head_rescore_union<B, 16, 1><<<192, 256, 0, s>>>(wptr, sptr, bptr, x, out_logits, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
-            else                  k_cert_head_rescore_union<B, 16, 2><<<192, 256, 0, s>>>(wptr, sptr, bptr, x, out_logits, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
-        };
-        for (int m_off = 0; m_off < M; m_off += 32) {
-            const int m_cur = std::min(32, M - m_off);
-            if (head.bits == 16)      launch_union.template operator()<16>(m_off, m_cur);
-            else if (head.bits == 8)  launch_union.template operator()<8>(m_off, m_cur);
-            else                      launch_union.template operator()<6>(m_off, m_cur);
+        for (int f_off = 0; f_off < M; f_off += 64) {
+            const int f_cur = std::min(64, M - f_off);
+            if (f_off > 0) k_cert_head_zero_union_cnt<<<1, 32, 0, s>>>(scr.d_union_cnt);
+            const __nv_bfloat16* xf = x + static_cast<size_t>(f_off) * head.K;
+            float* lf = out_logits + static_cast<size_t>(f_off) * head.N;
+            k_cert_head_filter_union<<<64, 256, 0, s>>>(
+                lf, err8_u4, w8_u4, scr.d_x_l2 + f_off * 8, scr.d_dx_l2 + f_off * 8,
+                scr.d_lb + f_off, lb_peer_ptr ? (lb_peer_ptr + f_off) : nullptr, scr.d_seed_id + f_off,
+                scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, f_cur, head.N,
+                lb_world, lb_stride);
+            auto launch_union = [&]<int B>(int m_off, int m_cur) {
+                const uint32_t* wptr = (B == 16) ? hw : head.weight;
+                const __nv_bfloat16* sptr = (B < 16) ? sc : nullptr;
+                const __nv_bfloat16* bptr = (B < 16) ? bi : nullptr;
+                if (m_cur <= 2)       k_cert_head_rescore_union<B, 2,  1><<<192, 256, 0, s>>>(wptr, sptr, bptr, xf, lf, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
+                else if (m_cur <= 4)  k_cert_head_rescore_union<B, 4,  1><<<192, 256, 0, s>>>(wptr, sptr, bptr, xf, lf, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
+                else if (m_cur <= 8)  k_cert_head_rescore_union<B, 8,  1><<<192, 256, 0, s>>>(wptr, sptr, bptr, xf, lf, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
+                else if (m_cur <= 16) k_cert_head_rescore_union<B, 16, 1><<<192, 256, 0, s>>>(wptr, sptr, bptr, xf, lf, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
+                else                  k_cert_head_rescore_union<B, 16, 2><<<192, 256, 0, s>>>(wptr, sptr, bptr, xf, lf, scr.d_union_mask, scr.d_union_cids, scr.d_union_cnt, m_cur, head.N, head.K, m_off);
+            };
+            for (int m_off = 0; m_off < f_cur; m_off += 32) {
+                const int m_cur = std::min(32, f_cur - m_off);
+                if (head.bits == 16)      launch_union.template operator()<16>(m_off, m_cur);
+                else if (head.bits == 8)  launch_union.template operator()<8>(m_off, m_cur);
+                else                      launch_union.template operator()<6>(m_off, m_cur);
+            }
         }
     }
     return true;
@@ -5368,19 +5421,19 @@ bool spark_i4_grouped_woa(MxFp8Workspace& ws, const __nv_bfloat16* attn_out,
             if (swz) {
                 if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, true,  false, true, true> <<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
                 else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, true,  false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, true,  true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
             } else {
                 if (cur <= 8)       k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, false, false, true, true> <<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
                 else if (cur <= 16) k_int4_grouped_woa_tc_m16n8k32<1, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
-                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, false, false, true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 32) k_int4_grouped_woa_tc_m16n8k32<2, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 48) k_int4_grouped_woa_tc_m16n8k32<3, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 64) k_int4_grouped_woa_tc_m16n8k32<4, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else if (cur <= 80) k_int4_grouped_woa_tc_m16n8k32<5, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
+                else                k_int4_grouped_woa_tc_m16n8k32<6, 1, 4, 1, false, true,  true, false><<<grid, 128, 0, s>>>(xi, xs, x8, wo_a.w_i4, si4, ri4, om, cur, G, oi, os, o8);
             }
         } else if (G <= 2) {
             // Wave 3K/3M: SPLIT_K=4 N_TILES=2 (chunked at 64 -> keeps 2x x_i8 reuse & 4 CTAs/SM!)

@@ -5441,7 +5441,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             int v = std::atoi(e);
             return (v >= 16 && v <= kMaxVerifyRows) ? v : 0;
         }();
-        const int def_uma_cap = (weights_.world_size >= 4) ? kMaxVerifyRows : ((weights_.world_size >= 2) ? 48 : 32);
+        const int def_uma_cap = (weights_.world_size >= 4) ? kMaxVerifyRows : ((weights_.world_size >= 2) ? 64 : 48);
         const int batch_rows  = (env_uma_cap > 0) ? env_uma_cap : def_uma_cap;
         const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
         const int uma_b = std::min(B, kMaxBatchSlots);
@@ -5576,7 +5576,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                                 ck = iter_blocks_on ? neural_max_k : std::min(neural_max_k, std::max(ck, std::min(neural_max_k, kDsparkBlock)));
                                 ctrl_plan.desired_k[b] = ck;
                             }
-                        } else if (uma_b > 1 && ((multi_row_ms() > 0.0) || (multi_row_ms() < 0.0 && weights_.world_size == 2)) && g_multi_pause > 0) {
+                        } else if (uma_b > 1 && (multi_row_ms() > 0.0) && g_multi_pause > 0) {
                             ctrl_plan.desired_k[b] = 0;   // guesses are not paying for their drafting right now
                         } else if (batch_conf_plan_ok && sl.adapt.cooldown_steps == 0) {
                             const int b_dcap = std::min({batch_draft_cap, std::max(0, rem_ctx), std::max(0, rem_gen)});
@@ -5782,15 +5782,15 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 }
                 const double t_draft_paid = std::max(1.2, draft_ms_total);
                 const double env_rm = multi_row_ms();
-                const bool use_2x_lin = (env_rm > 0.0) || (env_rm < 0.0 && weights_.world_size == 2);
+                const bool use_2x_lin = (env_rm > 0.0);
                 const double row_ms_v = (env_rm > 0.0) ? env_rm : 4.2;
                 const auto pass_ms = [&](int M) { return use_2x_lin ? (24.0 + row_ms_v * M) : step_tm_.verify_ms(M, uma_b); };
                 static const int batch_bucket_env = []() {
                     const char* e = std::getenv("DS41J_BATCH_BUCKET");
                     return e ? std::atoi(e) : -1;
                 }();
-                const bool use_bucket = (batch_bucket_env >= 0) ? (batch_bucket_env != 0) : (weights_.world_size >= 4 && uma_b >= 4);
-                const int bucket_step = (uma_b >= 5) ? 8 : 4;
+                const bool use_bucket = (batch_bucket_env >= 0) ? (batch_bucket_env != 0) : (uma_b >= 4);
+                const int bucket_step = (weights_.world_size >= 2 && uma_b >= 5) ? 8 : 4;
                 const double min_gain = use_bucket ? 0.015 : 0.04;
                 double best_rate = E_cur / (t_draft_paid + pass_ms(M_cur));
                 double best_bkt_rate = -1.0;

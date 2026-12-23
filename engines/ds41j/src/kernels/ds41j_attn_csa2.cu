@@ -7820,7 +7820,7 @@ bool AttnWorkspace::init(int max_m, int max_ctx_tokens, int heads_per_rank, int 
     int dev_id = 0, is_uma_dev = 0;
     cudaGetDevice(&dev_id);
     cudaDeviceGetAttribute(&is_uma_dev, cudaDevAttrIntegrated, dev_id);
-    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? 64 : (is_uma_dev ? 32 : 16)); // 96 on 4x, 64 on 2x, 32 on 1x Spark UMA, 16 on tight 1x discrete
+    split_kv_cap = (heads_local <= 16) ? kSplitKvMaxM : ((heads_local <= 32) ? 64 : (is_uma_dev ? 48 : 16)); // 96 on 4x, 64 on 2x, 48 on 1x Spark UMA, 16 on tight 1x discrete
     kv_world_size = std::max(1, kv_ws);
     local_pages_cap = std::max(1, local_pages);
     idx_score_batch = 16;

@@ -778,7 +778,8 @@ bool LoadedRankWeights::load_from_pack(
         const bool want_head_i8 = (hi8_env != nullptr) ? (std::atoi(hi8_env) != 0) : is_uma;
         size_t vf_hi8 = 0, vt_hi8 = 0;
         if (want_head_i8) cudaMemGetInfo(&vf_hi8, &vt_hi8);
-        const bool build_head_i8 = want_head_i8 && head.valid() && head.bits == 16 &&
+        const bool build_head_i8 = want_head_i8 && head.valid() &&
+                                   (head.bits == 6 || head.bits == 8 || head.bits == 16) &&
                                    ((head.K & 63) == 0) && ((head.N & 7) == 0) &&
                                    (vf_hi8 > kernels::affine_head_int8_shadow_w_bytes(head.N, head.K) + (4ULL << 30));
         constexpr size_t kHcI8Bytes   = 24ULL * kHcMult * kHiddenSize;
