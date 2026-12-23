@@ -11037,6 +11037,15 @@ void janght_moe_routed_forward(
         const int mx_dn_cap = use_mx_bm256 ? 256 : 0;
         uint8_t* gu_out_mid = fuse_mid_quant ? ws.d_pf_mid_fp8   : nullptr;
         uint8_t* gu_out_sc  = fuse_mid_quant ? ws.d_mxfp4_mid_sc : nullptr;
+        static const bool prof_moe = (std::getenv("DS41J_PROFILE_MOE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE_MOE")) != 0);
+        static int prof_moe_cnt = 0;
+        const bool pm = prof_moe && (M >= 16384) && (++prof_moe_cnt <= 2);
+        cudaEvent_t me0 = nullptr, me1 = nullptr, me2 = nullptr, me3 = nullptr, me4 = nullptr;
+        if (pm) {
+            cudaEventCreate(&me0); cudaEventCreate(&me1); cudaEventCreate(&me2);
+            cudaEventCreate(&me3); cudaEventCreate(&me4);
+            cudaEventRecord(me0, s);
+        }
         k_pf_sort_and_tile_bucketed<<<1, 256, 0, s>>>(
             topk_ids, ws.d_exp_counts, ws.d_exp_offs, ws.d_sorted_slots, ws.d_inv_sorted_pos,
             ws.d_tile_meta, ws.d_num_tiles, ws.d_tile_ctr, routes, gate.E, gu_nb, gu_nb, gu_nb,
@@ -11045,6 +11054,7 @@ void janght_moe_routed_forward(
             if (!x_mxfp4_prequant) {
                 mxfp4_quant_linear_raw(x, ws.d_pf_x_fp8, ws.d_mxfp4_x_sc, M, gate.K, s);
             }
+            if (pm) cudaEventRecord(me1, s);
             k_mxfp4_pf_k64_tc<32, true><<<sms * 4, 256, 0, s>>>(
                 ws.d_pf_x_fp8, ws.d_mxfp4_x_sc, ws.d_sorted_slots, ws.d_tile_meta, ws.d_num_tiles, ws.d_tile_ctr,
                 gate.mxfp4_weight, gate.mxfp4_scales, up.mxfp4_weight, up.mxfp4_scales,
@@ -11085,6 +11095,7 @@ void janght_moe_routed_forward(
             if (!fuse_mid_quant) {
                 mxfp4_quant_linear_raw(ws.d_mid_raw, ws.d_pf_mid_fp8, ws.d_mxfp4_mid_sc, routes, down.K, s);
             }
+            if (pm) cudaEventRecord(me2, s);
             const bool use_dn_fp8 = pf_down_fp8_active() && ((down.N & 31) == 0);
             uint8_t* dn_fp8_ptr = use_dn_fp8 ? reinterpret_cast<uint8_t*>(ws.d_down_slot) : nullptr;
             uint8_t* dn_sc_ptr  = use_dn_fp8 ? (dn_fp8_ptr + ((static_cast<size_t>(routes) * down.N + 255ULL) & ~255ULL)) : nullptr;
@@ -11135,6 +11146,7 @@ void janght_moe_routed_forward(
             if (wait_before_combine != nullptr) {
                 CUDA_CHECK(cudaStreamWaitEvent(s, wait_before_combine, 0));
             }
+            if (pm) cudaEventRecord(me3, s);
             if (use_dn_fp8) {
                 if (half0_done_ev != nullptr && (M & 1) == 0 && M >= 2) {
                     const int M_h = M >> 1;
@@ -11148,8 +11160,22 @@ void janght_moe_routed_forward(
                 } else {
                     launch_combine_mxfp8(dn_fp8_ptr, dn_sc_ptr, ws.d_inv_sorted_pos, topk_wts, y_out, M, down.N, rs_h0);
                 }
+                if (pm) {
+                    cudaEventRecord(me4, s);
+                    cudaEventSynchronize(me4);
+                    float ms01=0, ms12=0, ms23=0, ms34=0;
+                    cudaEventElapsedTime(&ms01, me0, me1);
+                    cudaEventElapsedTime(&ms12, me1, me2);
+                    cudaEventElapsedTime(&ms23, me2, me3);
+                    cudaEventElapsedTime(&ms34, me3, me4);
+                    std::fprintf(stderr, "[PROF-MOE-MXFP4 M=%d I=%d] tot=%.2fms | sort+q=%.2f gu=%.2f dn=%.2f comb=%.2f\n",
+                                 M, gate.N, ms01+ms12+ms23+ms34, ms01, ms12, ms23, ms34);
+                    cudaEventDestroy(me0); cudaEventDestroy(me1); cudaEventDestroy(me2);
+                    cudaEventDestroy(me3); cudaEventDestroy(me4);
+                }
                 return;
             }
+            if (pm) { cudaEventDestroy(me0); cudaEventDestroy(me1); cudaEventDestroy(me2); cudaEventDestroy(me3); cudaEventDestroy(me4); }
         } else {
             if (!x_mxfp4_prequant) {
                 launch_mxfp4_quant(x, ws.d_pf_x_fp8, ws.d_mxfp4_x_sc, M, gate.K, s);
@@ -11541,6 +11567,15 @@ void janght_moe_routed_forward(
     //   - On RTX PRO 6000 (or DS41J_PF_JANGHT_FP4=0): canonical FP8 m16n8k32.e4m3 TC!
     // ========================================================================
     const bool use_jt_fp4 = pf_janght_fp4_active() && ((gate.K & 127) == 0) && ((down.K & 127) == 0);
+    static const bool prof_jt = (std::getenv("DS41J_PROFILE_MOE") != nullptr && std::atoi(std::getenv("DS41J_PROFILE_MOE")) != 0);
+    static int prof_jt_cnt = 0;
+    const bool pjt = prof_jt && (M >= 8192) && (++prof_jt_cnt <= 2);
+    cudaEvent_t je0=nullptr, je1=nullptr, je2=nullptr, je3=nullptr, je4=nullptr, je5=nullptr;
+    if (pjt) {
+        cudaEventCreate(&je0); cudaEventCreate(&je1); cudaEventCreate(&je2);
+        cudaEventCreate(&je3); cudaEventCreate(&je4); cudaEventCreate(&je5);
+        cudaEventRecord(je0, s);
+    }
     const bool use_jt_bm256 = use_jt_fp4 && (routes >= 4096);
     const int  jt_b2_cap = use_jt_bm256 ? ((routes >= 32768) ? 2048 : ((routes >= 16384) ? 1024 : 512)) : 0;
     const int  jt_b1_bm = use_jt_bm256 ? 128 : 64;
@@ -11601,6 +11636,7 @@ void janght_moe_routed_forward(
     };
 
     // Fused Gate+Up+SwiGLU Blackwell TC prefill (with 54 GB/s PCIe DMA chunking for HostMapped layers!)
+    if (pjt) cudaEventRecord(je1, s);
     const size_t gu_exp_words = static_cast<size_t>(gate.N) * static_cast<size_t>(gate.W);
     if ((gate.is_host_mapped || up.is_host_mapped)) ws.ensure_host_stage(128ULL * 1024ULL * 1024ULL);
     if ((gate.is_host_mapped || up.is_host_mapped) && ws.stage_cap_bytes >= gu_exp_words * 4ULL && ws.d_stage_a && ws.d_stage_b) {
@@ -11621,6 +11657,7 @@ void janght_moe_routed_forward(
     } else {
         call_gu_pf(nullptr, 0, nullptr, 0);
     }
+    if (pjt) cudaEventRecord(je2, s);
 
     // Rebuild 3-bucket tile_meta for Down (MXFP8 Down requires BN=128 across all 3 buckets so WN_COLS % 32 == 0!)
     const bool use_jt_dn_fp8 = use_jt_fp4 && pf_down_fp8_active() && ((down.N & 31) == 0);
@@ -11658,6 +11695,7 @@ void janght_moe_routed_forward(
                 ws.d_pf_mid_fp8, ws.d_pf_mid_sc, down.K, routes, down.n_out, 1,
                 /*per_sorted_route=*/true, /*x_is_sorted_in=*/true);
         }
+        if (pjt) cudaEventRecord(je3, s);
         auto call_dn_pf = [&](const uint32_t* d_ov, int d_eb) {
             if (use_jt_fp4) {
                 dispatch_jangt_pf_fp4_bucketed<false>(
@@ -11686,6 +11724,7 @@ void janght_moe_routed_forward(
         } else {
             call_dn_pf(nullptr, 0);
         }
+        if (pjt) cudaEventRecord(je4, s);
     } else if (down.scheme == ExpertScheme::Jangh) {
         const int sms_jh = current_device_sm_count();
         const int pf_grid = sms_jh * 2;
@@ -11772,12 +11811,30 @@ void janght_moe_routed_forward(
         } else {
             launch_jh_pf(down.tq2_packed, 0);
         }
+        if (pjt) { cudaEventRecord(je3, s); cudaEventRecord(je4, s); }
     }
 
     // 5. Combine (reads contiguous expert-sorted d_down_slot via ws.d_inv_sorted_pos in exact ascending k order!)
     if (wait_before_combine != nullptr) {
         CUDA_CHECK(cudaStreamWaitEvent(s, wait_before_combine, 0));
     }
+    auto finish_pjt = [&]() {
+        if (!pjt) return;
+        cudaEventRecord(je5, s);
+        cudaEventSynchronize(je5);
+        float ms01=0, ms12=0, ms23=0, ms34=0, ms45=0;
+        cudaEventElapsedTime(&ms01, je0, je1);
+        cudaEventElapsedTime(&ms12, je1, je2);
+        cudaEventElapsedTime(&ms23, je2, je3);
+        cudaEventElapsedTime(&ms34, je3, je4);
+        cudaEventElapsedTime(&ms45, je4, je5);
+        std::fprintf(stderr,
+            "[PROF-MOE-JANGT M=%d I=%d g_out=%d g_cs=%d d_out=%d d_cs=%d] tot=%.2fms | sort+px=%.2f gu=%.2f pmid=%.2f dn=%.2f comb=%.2f\n",
+            M, gate.N, gate.n_out, gate.jt_cs != nullptr ? 1 : 0, down.n_out, down.jt_cs != nullptr ? 1 : 0,
+            ms01+ms12+ms23+ms34+ms45, ms01, ms12, ms23, ms34, ms45);
+        cudaEventDestroy(je0); cudaEventDestroy(je1); cudaEventDestroy(je2);
+        cudaEventDestroy(je3); cudaEventDestroy(je4); cudaEventDestroy(je5);
+    };
     if (use_jt_dn_fp8) {
         if (half0_done_ev != nullptr && (M & 1) == 0 && M >= 2) {
             const int M_h = M >> 1;
@@ -11791,6 +11848,7 @@ void janght_moe_routed_forward(
         } else {
             launch_combine_mxfp8(jt_dn_fp8_ptr, jt_dn_sc_ptr, ws.d_inv_sorted_pos, topk_wts, y_out, M, down.N, rs_h0);
         }
+        finish_pjt();
         return;
     }
     if (half0_done_ev != nullptr && (M & 1) == 0 && M >= 2) {
@@ -11809,6 +11867,7 @@ void janght_moe_routed_forward(
         dim3 cgrid(((down.N >> 3) + 255) / 256, M, 1);
         k_moe_combine_bf16<<<cgrid, 256, 0, s>>>(ws.d_down_slot, ws.d_inv_sorted_pos, topk_wts, y_out, M, down.N, topk, add_to_y);
     }
+    finish_pjt();
 }
 
 } // namespace ds41j::kernels
