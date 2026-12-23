@@ -520,6 +520,8 @@ public:
 
     // Copy/fork DSpark SWA window from src_slot -> dst_slot (for exact prefix cache hits!)
     void fork_slot(int src_slot, int dst_slot, int seq_len, cudaStream_t stream);
+    void capture_slot_host(int slot, std::vector<uint16_t>& win_host, int& last_pos, int& valid, cudaStream_t stream) const;
+    void restore_slot_host(int slot, const std::vector<uint16_t>& win_host, int last_pos, int valid, cudaStream_t stream);
 
     // Rollback DSpark SWA window tracking on speculative rejection
     void rollback_slot(int slot, int new_seq_len);

@@ -4441,6 +4441,36 @@ void DsparkDrafter::fork_slot(int src_slot, int dst_slot, int seq_len, cudaStrea
     copy_hfd_slot(src_slot, dst_slot, stream);
 }
 
+void DsparkDrafter::capture_slot_host(int slot, std::vector<uint16_t>& win_host, int& last_pos, int& valid, cudaStream_t stream) const {
+    last_pos = -1;
+    valid = 0;
+    win_host.clear();
+    if (!available_ || slot < 0 || slot >= max_slots_ || win_valid_[slot] <= 0) return;
+    const size_t slot_elems = static_cast<size_t>(kDsparkLayers) * kSwaWindow * kHeadDim;
+    win_host.resize(slot_elems);
+    CUDA_CHECK(cudaMemcpyAsync(win_host.data(),
+                               d_win_ + static_cast<size_t>(slot) * slot_elems,
+                               slot_elems * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, stream));
+    last_pos = win_last_pos_[slot];
+    valid    = win_valid_[slot];
+}
+
+void DsparkDrafter::restore_slot_host(int slot, const std::vector<uint16_t>& win_host, int last_pos, int valid, cudaStream_t stream) {
+    if (!available_ || slot < 0 || slot >= max_slots_) return;
+    const size_t slot_elems = static_cast<size_t>(kDsparkLayers) * kSwaWindow * kHeadDim;
+    if (valid > 0 && win_host.size() == slot_elems) {
+        CUDA_CHECK(cudaMemcpyAsync(d_win_ + static_cast<size_t>(slot) * slot_elems,
+                                   win_host.data(),
+                                   slot_elems * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, stream));
+        win_last_pos_[slot] = last_pos;
+        win_valid_[slot]    = valid;
+    } else {
+        reset_slot(slot);
+    }
+}
+
 void DsparkDrafter::rollback_slot(int slot, int new_seq_len) {
     if (slot < 0 || slot >= max_slots_) return;
     if (new_seq_len <= 0) {

@@ -145,6 +145,7 @@ private:
 
         // Exact 0-ULP Prefix Cache checkpoints (SWA ring + odd carry)
         std::vector<attn::KvCheckpoint> checkpoints;
+        std::vector<uint16_t> exact_replay_h; // non-empty => 100% prompt replay (run lm_head only -> ~2ms TTFT!)
 
         // Speculative decoding state
         dspark::SkeletonSam sam;

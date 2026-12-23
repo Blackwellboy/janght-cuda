@@ -5679,8 +5679,8 @@ janght_rc_t Engine::submit_impl(
         }
         return 0ULL;
     };
-    auto compute_safe_limit = [&](const std::vector<int32_t>& cand_toks,
-                                  const std::vector<VlSpanMeta>& cand_vl) -> int {
+    auto compute_raw_match = [&](const std::vector<int32_t>& cand_toks,
+                                 const std::vector<VlSpanMeta>& cand_vl) -> int {
         const int max_cmp = static_cast<int>(std::min<size_t>(cand_toks.size(), prompt_len));
         int match = 0;
         while (match < max_cmp && cand_toks[match] == prompt_tokens[match]) ++match;
@@ -5696,10 +5696,11 @@ janght_rc_t Engine::submit_impl(
                 }
             }
         }
-        return std::min(match, static_cast<int>(prompt_len) - 1);
+        return match;
     };
 
     const bool bypass_cache = (opts.bypass_cache != 0);
+    const int plen_i = static_cast<int>(prompt_len);
     if (!bypass_cache && cfg_.enable_prefix_reuse && prompt_len >= 2) {
         // 1. Scan live `SlotState::Parked` (adopt + checkpoints) AND in-flight `Decode`/`Prefill` (COW checkpoints!)
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
@@ -5707,8 +5708,9 @@ janght_rc_t Engine::submit_impl(
             if (ps.state == SlotState::Free) continue;
             if (ps.bypass_cache) continue;
             if (ps.cache_salt_hash != opts.cache_salt_hash) continue;
-            const int limit = compute_safe_limit(ps.tokens, ps.vl_spans);
-            if (limit <= 0) continue;
+            const int raw_match = compute_raw_match(ps.tokens, ps.vl_spans);
+            if (raw_match <= 0) continue;
+            const int limit = std::min(raw_match, plen_i - 1);
 
             if (ps.state == SlotState::Parked) {
                 const int parked_len = kv_pool_.slot(i).seq_len;
@@ -5723,13 +5725,19 @@ janght_rc_t Engine::submit_impl(
                 }
             }
             // Check exact SWA+carry checkpoints (valid for Parked AND in-flight Decode/Prefill slots via COW!)
+            // Also allow exact 100% prompt replay (`clen == plen_i`) when `final_norm_h_host` was captured!
             for (int ci = 0; ci < static_cast<int>(ps.checkpoints.size()); ++ci) {
-                int clen = ps.checkpoints[ci].seq_len;
-                if (clen > 0 && clen <= limit && clen > best_reuse_len && may_reuse(ps.checkpoints[ci].read_by, prompt_len)) {
-                    best_kind = MatchKind::LiveSlotCkpt;
-                    best_reuse_len = clen;
-                    best_src = i;
-                    best_ckpt_idx = ci;
+                const auto& ck = ps.checkpoints[ci];
+                const int clen = ck.seq_len;
+                const bool exact_ok = (raw_match == plen_i && clen == plen_i && !ck.final_norm_h_host.empty());
+                if (clen > 0 && (clen <= limit || exact_ok) && may_reuse(ck.read_by, prompt_len)) {
+                    const bool adopt_exact = exact_ok && ps.state == SlotState::Parked && kv_pool_.slot(i).seq_len == plen_i;
+                    if (clen > best_reuse_len || (adopt_exact && clen == best_reuse_len && best_kind != MatchKind::LiveParkedAdopt)) {
+                        best_kind = adopt_exact ? MatchKind::LiveParkedAdopt : MatchKind::LiveSlotCkpt;
+                        best_reuse_len = clen;
+                        best_src = i;
+                        best_ckpt_idx = ci;
+                    }
                 }
             }
         }
@@ -5738,12 +5746,15 @@ janght_rc_t Engine::submit_impl(
         for (size_t pi = 0; pi < parked_pool_.size(); ++pi) {
             const auto& pe = parked_pool_[pi];
             if (pe.cache_salt_hash != opts.cache_salt_hash) continue;
-            const int limit = compute_safe_limit(pe.tokens, pe.vl_spans);
-            if (limit <= 0) continue;
+            const int raw_match = compute_raw_match(pe.tokens, pe.vl_spans);
+            if (raw_match <= 0) continue;
+            const int limit = std::min(raw_match, plen_i - 1);
             const MatchKind cand_kind = pe.in_host_ram ? MatchKind::PoolHost : MatchKind::PoolGpu;
             for (int ci = 0; ci < static_cast<int>(pe.checkpoints.size()); ++ci) {
-                int clen = pe.checkpoints[ci].seq_len;
-                if (clen <= 0 || clen > limit || !may_reuse(pe.checkpoints[ci].read_by, prompt_len)) continue;
+                const auto& ck = pe.checkpoints[ci];
+                const int clen = ck.seq_len;
+                const bool exact_ok = (raw_match == plen_i && clen == plen_i && !ck.final_norm_h_host.empty());
+                if (clen <= 0 || (clen > limit && !exact_ok) || !may_reuse(ck.read_by, prompt_len)) continue;
                 bool better = (clen > best_reuse_len) ||
                               (clen == best_reuse_len && cand_kind == MatchKind::PoolGpu && best_kind == MatchKind::PoolHost);
                 if (better) {
@@ -5819,6 +5830,7 @@ janght_rc_t Engine::submit_impl(
     sl.prefill_done = 0;
     sl.generated = 0;
     sl.pending_tok = -1;
+    sl.exact_replay_h.clear();
     sl.free_vl_gpu();
     sl.vl_spans = vl_metas;
     if (!can_adopt) sl.checkpoints.clear();
@@ -5830,16 +5842,29 @@ janght_rc_t Engine::submit_impl(
     if (can_adopt) {
         cached = best_reuse_len;
         sl.prefill_done = cached;
+        if (cached == plen_i && best_ckpt_idx >= 0 && best_ckpt_idx < static_cast<int>(sl.checkpoints.size())) {
+            const auto& ck = sl.checkpoints[best_ckpt_idx];
+            sl.exact_replay_h = ck.final_norm_h_host;
+            dspark_.restore_slot_host(dst, ck.dspark_win_host, ck.dspark_win_last_pos, ck.dspark_win_valid, stream_);
+        }
         prefix_cache_hits_.fetch_add(1);
     } else if (best_kind == MatchKind::LiveSlotCkpt && best_src >= 0 && best_ckpt_idx >= 0) {
-        bool ok = kv_pool_.fork_from_checkpoint(best_src, dst, slots_[best_src].checkpoints[best_ckpt_idx], stream_);
-        dspark_.reset_slot(dst);
+        const auto& ck = slots_[best_src].checkpoints[best_ckpt_idx];
+        bool ok = kv_pool_.fork_from_checkpoint(best_src, dst, ck, stream_);
         if (ok) {
             cached = best_reuse_len;
-            sl.mixed = slots_[best_src].checkpoints[best_ckpt_idx].read_by == 2;
+            sl.mixed = ck.read_by == 2;
             sl.prefill_done = cached;
+            if (cached == plen_i && !ck.final_norm_h_host.empty()) {
+                sl.exact_replay_h = ck.final_norm_h_host;
+                dspark_.restore_slot_host(dst, ck.dspark_win_host, ck.dspark_win_last_pos, ck.dspark_win_valid, stream_);
+            } else {
+                dspark_.reset_slot(dst);
+            }
             slots_[best_src].last_used_tick = ++tick_counter_;
             prefix_cache_hits_.fetch_add(1);
+        } else {
+            dspark_.reset_slot(dst);
         }
     } else if ((best_kind == MatchKind::PoolGpu || best_kind == MatchKind::PoolHost) && best_entry_id != 0) {
         auto find_entry = [&](uint64_t eid) -> size_t {
@@ -5869,11 +5894,21 @@ janght_rc_t Engine::submit_impl(
                 }
             }
             if (ok && pi < parked_pool_.size()) {
-                sl.mixed = parked_pool_[pi].checkpoints[best_ckpt_idx].read_by == 2;
+                const auto& ck = parked_pool_[pi].checkpoints[best_ckpt_idx];
+                sl.mixed = ck.read_by == 2;
+                if (best_reuse_len == plen_i && !ck.final_norm_h_host.empty()) {
+                    sl.exact_replay_h = ck.final_norm_h_host;
+                    dspark_.restore_slot_host(dst, ck.dspark_win_host, ck.dspark_win_last_pos, ck.dspark_win_valid, stream_);
+                } else {
+                    dspark_.reset_slot(dst);
+                }
                 parked_pool_[pi].last_used_tick = ++tick_counter_;
+            } else {
+                dspark_.reset_slot(dst);
             }
+        } else {
+            dspark_.reset_slot(dst);
         }
-        dspark_.reset_slot(dst);
         if (ok) {
             cached = best_reuse_len;
             sl.prefill_done = cached;
@@ -6147,13 +6182,23 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
     }
     if (pf_slot >= 0) {
         auto& sl = slots_[pf_slot];
+        const bool exact_replay = (sl.prefill_done == sl.prompt_len && !sl.exact_replay_h.empty());
+        bool is_final_chunk = exact_replay;
+        if (exact_replay) {
+            // Wave 4K-B: Exact 100% 0-ULP Prompt Replay (~2-5 ms TTFT!): restore exact final_norm_h -> lm_head only!
+            CUDA_CHECK(cudaMemcpyAsync(d_x_norm_, sl.exact_replay_h.data(),
+                                       static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, stream_));
+            kernels::affine_lm_head(weights_.head, d_x_norm_, d_logits_, 1, stream_);
+            sl.exact_replay_h.clear();
+        } else {
         const int start_pos = sl.prefill_done;
         const bool before_bp = (sl.cache_breakpoint > start_pos && sl.cache_breakpoint < sl.prompt_len);
         const int target_end = before_bp ? sl.cache_breakpoint : sl.prompt_len;
         const int chunk = prefill_piece(start_pos, target_end);
         const bool before_tail = (start_pos + chunk < target_end) && ((target_end - (start_pos + chunk)) < 2048);
         const bool is_bp_chunk    = before_bp && (start_pos + chunk == sl.cache_breakpoint);
-        const bool is_final_chunk = (start_pos + chunk == sl.prompt_len);
+        is_final_chunk = (start_pos + chunk == sl.prompt_len);
 
         int32_t prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
         for (int k = 1; k <= 3; ++k) {
@@ -6226,7 +6271,21 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
             if (!sl.bypass_cache && cfg_.enable_prefix_reuse) {
                 maybe_capture_checkpoint(pf_slot, /*force=*/true);
+                if (!sl.checkpoints.empty() && sl.checkpoints.back().seq_len == sl.prompt_len) {
+                    auto& ck = sl.checkpoints.back();
+                    ck.final_norm_h_host.resize(kHiddenSize);
+                    CUDA_CHECK(cudaMemcpyAsync(ck.final_norm_h_host.data(), d_x_norm_,
+                                               static_cast<size_t>(kHiddenSize) * sizeof(uint16_t),
+                                               cudaMemcpyDeviceToHost, stream_));
+                    if (want_taps) {
+                        dspark_.capture_slot_host(pf_slot, ck.dspark_win_host, ck.dspark_win_last_pos, ck.dspark_win_valid, stream_);
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream_));
+                }
             }
+        }
+        }
+        if (is_final_chunk) {
             sl.free_vl_gpu(); // Image embeddings no longer needed after prefill!
 
             int32_t first_tok = 0;

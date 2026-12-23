@@ -578,6 +578,19 @@ int main(int argc, char** argv) {
                 ++failures;
             }
             if (!compare_token_vecs("Prefix Cache 32K Multi-Turn Warm vs Cold", lc_cold.tokens, lc_warm.tokens)) ++failures;
+
+            // Exact 100% 32K Prompt Replay TTFT & 0-ULP Parity (lc_t1 replayed verbatim under salt 82002!)
+            GenResult lc_t1_cold{}, lc_t1_replay{};
+            run_single_request(eng, next_req_id++, lc_t1, 32, 0.0f, 77, 82003, true, lc_t1_cold);
+            run_single_request(eng, next_req_id++, lc_t1, 32, 0.0f, 77, 82002, true, lc_t1_replay);
+            std::printf("  Exact 32K Replay: Cold TTFT=%.1f ms -> Replay TTFT=%.1f ms (cached=%u, %.1fx faster!)\n",
+                        lc_t1_cold.ttft_ms, lc_t1_replay.ttft_ms, lc_t1_replay.cached_tokens,
+                        (lc_t1_replay.ttft_ms > 0) ? (lc_t1_cold.ttft_ms / lc_t1_replay.ttft_ms) : 0.0);
+            if (lc_t1_replay.cached_tokens != lc_t1.size()) {
+                std::printf("  [FAIL] Expected exact 32768 cached tokens on 32K Replay, got %u\n", lc_t1_replay.cached_tokens);
+                ++failures;
+            }
+            if (!compare_token_vecs("Prefix Cache Exact 32K Replay vs Cold", lc_t1_cold.tokens, lc_t1_replay.tokens)) ++failures;
         }
 
         // Wave 5D-1: In-Flight Concurrent `SlotState::Decode` COW Sharing (Request B shares active Request A's prefix!)

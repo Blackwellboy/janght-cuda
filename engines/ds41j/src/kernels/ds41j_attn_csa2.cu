@@ -620,7 +620,43 @@ __global__ void __launch_bounds__(512, 2) k_mhc_collapse_rsqrt(
     }
 }
 
-// Fused Blackwell mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional MXFP8/INT8 + Optional RoCEv2 Peer Reduce!
+// Exchange inside the step below (DS41J_FUSE_XCHG=0: separate launch). Every block reports its part of the send buffer; the last one hands
+// the buffer to the network thread. The counter in dev_seq only moves after all blocks have reported, so each block can read it first.
+// Only that last block talks to the CPU side; it wakes the others through `filled[1]` in GPU memory, so they do not all poll one host line.
+__device__ __forceinline__ void ring_wait_cpu(comm::CommRingCtrl* ctrl, uint64_t next) {
+    for (uint32_t spins = 0u;; ) {
+        uint64_t done = 0ULL;
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+        if (done >= next) break;
+        if ((spins & 63u) == 0u) {
+            uint32_t flt = 0u;
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+            if (flt != 0u) break;
+        }
+        if (++spins >= 120000000u) { atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u); break; }
+        if (spins > 8192u) __nanosleep(32u);
+    }
+    __threadfence_system();
+}
+// Returns true in the one block that then waits for the network thread (ring_wait_cpu); `round` is what filled[1] shows once the data is in.
+__device__ __forceinline__ bool ring_start(comm::CommRingCtrl* ctrl, unsigned* filled, unsigned blocks, uint32_t slot, uint32_t nbytes,
+                                           unsigned& round, uint64_t& next) {
+    round = reinterpret_cast<volatile unsigned*>(filled)[1] + 1u;
+    __threadfence_system();
+    if (atomicAdd(filled, 1u) != blocks - 1u) return false;
+    reinterpret_cast<volatile unsigned*>(filled)[0] = 0u;
+    next = ctrl->dev_seq + 1ULL;
+    ctrl->dev_seq    = next;
+    ctrl->gpu_slot   = slot;
+    ctrl->gpu_nbytes = nbytes;
+    ctrl->gpu_op     = comm::kRingOpXchg;
+    ctrl->gpu_arg    = 0u;
+    __threadfence_system();
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+    return true;
+}
+
+// Fused Blackwell mHC Post-Combine + Next Collapse + Norm + Rsqrt + Optional MXFP8/INT8 + Optional RoCEv2 Peer Reduce + Optional Fused Exchange!
 __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     const __nv_bfloat16* __restrict__ h4_in,       // [M, 4, 5120]
     const __nv_bfloat16* __restrict__ branch,      // [M, 5120]
@@ -642,7 +678,12 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     int swz_sc = 0,
     const __nv_bfloat16* __restrict__ branch_peer_ccw = nullptr,
     const __nv_bfloat16* __restrict__ branch_peer_opp = nullptr,
-    const __nv_bfloat16* __restrict__ branch_add = nullptr
+    const __nv_bfloat16* __restrict__ branch_add = nullptr,
+    uint4* ring_send = nullptr,
+    comm::CommRingCtrl* ring = nullptr,
+    unsigned* ring_arrived = nullptr,
+    uint32_t ring_slot = 0u,
+    uint32_t ring_nbytes = 0u
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -659,7 +700,6 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
 
     if (tid < 16) s_cm[tid] = comb[m * 16 + tid];
     if (tid < 4)  { s_pm[tid] = post[m * 4 + tid]; s_p[tid] = next_pre[m * 4 + tid]; }
-    __syncthreads();
 
     const __nv_bfloat16* hi = h4_in  + static_cast<size_t>(m) * (4 * kHiddenSize);
     __nv_bfloat16*       ho = h4_out + static_cast<size_t>(m) * (4 * kHiddenSize);
@@ -673,6 +713,35 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
     // Exact 32-chunk x 20-uint4 reduction tree (16 warps x 2 chunks) -> 0-ULP bit-identical to fused k_p2p_ar_mhc_fused!
     constexpr int D8 = kHiddenSize / 8;
     constexpr int CHUNK_U4 = D8 / 32; // 20 uint4s = 160 BF16 elems
+    if (ring_send != nullptr) {
+        // Wave 4K-B: Fused coherent write-through NIC send + wait for M=25..96 (eliminates 160 launches/step!)
+        for (int i = tid; i < D8; i += 512) {
+            const uint4 eb = __ldg(br4 + i);
+            uint4* rdp = ring_send + static_cast<size_t>(m) * D8 + i;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(rdp), "r"(eb.x), "r"(eb.y), "r"(eb.z), "r"(eb.w));
+#else
+            *rdp = eb;
+#endif
+        }
+        __syncthreads();
+        uint64_t next = 0ULL;
+        unsigned round = 0u;
+        bool last = false;
+        if (tid == 0) last = ring_start(ring, ring_arrived, static_cast<unsigned>(M), ring_slot, ring_nbytes, round, next);
+        if (last) {
+            ring_wait_cpu(ring, next);
+            reinterpret_cast<volatile unsigned*>(ring_arrived)[1] = round;
+            __threadfence();
+        } else if (tid == 0) {
+            while (reinterpret_cast<volatile unsigned*>(ring_arrived)[1] != round) {}
+            __threadfence();
+        }
+        __syncthreads();
+    } else {
+        __syncthreads();
+    }
 #pragma unroll 1
     for (int pass = 0; pass < 2; ++pass) {
         const int c = warp + pass * 16; // 0..31
@@ -854,42 +923,6 @@ __global__ void __launch_bounds__(512, 2) k_mhc_post_combine_collapse_rsqrt(
         }
         xm4[i] = make_uint4(ou[0], ou[1], ou[2], ou[3]);
     }
-}
-
-// Exchange inside the step below (DS41J_FUSE_XCHG=0: separate launch). Every block reports its part of the send buffer; the last one hands
-// the buffer to the network thread. The counter in dev_seq only moves after all blocks have reported, so each block can read it first.
-// Only that last block talks to the CPU side; it wakes the others through `filled[1]` in GPU memory, so they do not all poll one host line.
-__device__ __forceinline__ void ring_wait_cpu(comm::CommRingCtrl* ctrl, uint64_t next) {
-    for (uint32_t spins = 0u;; ) {
-        uint64_t done = 0ULL;
-        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
-        if (done >= next) break;
-        if ((spins & 63u) == 0u) {
-            uint32_t flt = 0u;
-            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
-            if (flt != 0u) break;
-        }
-        if (++spins >= 120000000u) { atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u); break; }
-        if (spins > 8192u) __nanosleep(32u);
-    }
-    __threadfence_system();
-}
-// Returns true in the one block that then waits for the network thread (ring_wait_cpu); `round` is what filled[1] shows once the data is in.
-__device__ __forceinline__ bool ring_start(comm::CommRingCtrl* ctrl, unsigned* filled, unsigned blocks, uint32_t slot, uint32_t nbytes,
-                                           unsigned& round, uint64_t& next) {
-    round = reinterpret_cast<volatile unsigned*>(filled)[1] + 1u;
-    __threadfence_system();
-    if (atomicAdd(filled, 1u) != blocks - 1u) return false;
-    reinterpret_cast<volatile unsigned*>(filled)[0] = 0u;
-    next = ctrl->dev_seq + 1ULL;
-    ctrl->dev_seq    = next;
-    ctrl->gpu_slot   = slot;
-    ctrl->gpu_nbytes = nbytes;
-    ctrl->gpu_op     = comm::kRingOpXchg;
-    ctrl->gpu_arg    = 0u;
-    __threadfence_system();
-    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
-    return true;
 }
 
 // The same step with each row split over 8 blocks (up to 24 rows; DS41J_MHC_SPLIT=0: off). Every block handles 4 of the 32 chunks, waits
@@ -7372,6 +7405,7 @@ void mhc_post_collapse_roce(
         static_cast<uint4*>(ring_send), static_cast<comm::CommRingCtrl*>(ring_ctrl), sp->filled, ring_slot, ring_nbytes,
         branch_peer_ccw, branch_peer_opp);
     } else {
+    const MhcSplit* sp1 = (ring_send != nullptr) ? mhc_split(1) : nullptr;
     k_mhc_post_combine_collapse_rsqrt<<<M, 512, 0, s>>>(
         h4_in, branch, branch_peer, rank, prev_post, prev_comb, h4_out,
         next_prev_pre, next_norm_w, out_x, out_rsqrt_h,
@@ -7380,13 +7414,19 @@ void mhc_post_collapse_roce(
         (M <= kMaxVerifyRows) ? out_x_i8 : nullptr,
         (M <= kMaxVerifyRows) ? out_x_i8_sc : nullptr,
         (M <= kMaxVerifyRows) ? out_x_i8_sum8 : nullptr, M, 0,
-        branch_peer_ccw, branch_peer_opp);
+        branch_peer_ccw, branch_peer_opp, nullptr,
+        sp1 ? static_cast<uint4*>(ring_send) : nullptr,
+        sp1 ? static_cast<comm::CommRingCtrl*>(ring_ctrl) : nullptr,
+        sp1 ? sp1->filled : nullptr, ring_slot, ring_nbytes);
     }
 }
 
 bool mhc_can_exchange(int M) {
     static const bool on = [] { const char* e = std::getenv("DS41J_FUSE_XCHG"); return e == nullptr || std::atoi(e) != 0; }();
-    return on && mhc_split(M) != nullptr;
+    if (!on) return false;
+    if (mhc_split(M) != nullptr) return true;
+    const int max_rsqrt_m = std::min(kMaxVerifyRows, current_device_sm_count() * 2);
+    return (M > 0 && M <= max_rsqrt_m && mhc_split(1) != nullptr);
 }
 
 float* mhc_ensure_rsqrt_ptr(int M) {
