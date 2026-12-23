@@ -1931,28 +1931,39 @@ void DirectComm::finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfl
     stats_.allreduce_bytes += info.cur_e + (info.cur_e >> 5);
 }
 
-void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream) {
+void DirectComm::scatter_bytes_from_rank(int root, const void* d_src_all_root, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream) {
     if (nbytes_per_rank == 0) return;
     if (world_size_ <= 1) {
-        if (d_src_all_r0 != d_dst_local) {
-            CUDA_CHECK(cudaMemcpyAsync(d_dst_local, d_src_all_r0, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
+        if (d_src_all_root != d_dst_local) {
+            CUDA_CHECK(cudaMemcpyAsync(d_dst_local, d_src_all_root, nbytes_per_rank, cudaMemcpyDeviceToDevice, stream));
         }
         return;
     }
     if (is_pcie_p2p()) {
-        pcie_detail::scatter_bytes_from_r0(*pcie_group_, rank_, d_src_all_r0, d_dst_local, nbytes_per_rank, stream);
-        return;
+        if (root == 0) {
+            pcie_detail::scatter_bytes_from_r0(*pcie_group_, rank_, d_src_all_root, d_dst_local, nbytes_per_rank, stream);
+            return;
+        }
+        die("PCIe P2P scatter_bytes_from_rank only supports root=0 (got %d)", root);
     }
     if (is_roce_tp4()) {
-        if (!ring_active_ || !d_ring_ctrl_ || !u4_aligned(d_src_all_r0, d_dst_local, nbytes_per_rank)) {
-            die("RoceTp4 scatter_bytes_from_r0 requires active RoCE ring & 16B alignment");
+        if (!ring_active_ || !d_ring_ctrl_ || !u4_aligned(d_src_all_root, d_dst_local, nbytes_per_rank)) {
+            die("RoceTp4 scatter_bytes_from_rank requires active RoCE ring & 16B alignment");
         }
-        if (rank_ == 0 && d_dst_local != d_src_all_r0) {
-            const size_t n_u4 = nbytes_per_rank >> 4;
-            k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(d_dst_local, d_src_all_r0, n_u4);
-        }
-        const uint8_t* s_all = static_cast<const uint8_t*>(d_src_all_r0);
+        const int r_root = root & 3;
+        const int rel = (rank_ - r_root + 4) & 3;
+        const uint8_t* s_all = static_cast<const uint8_t*>(d_src_all_root);
         uint8_t* dst = static_cast<uint8_t*>(d_dst_local);
+        if (rel == 0) {
+            const uint8_t* my_src = s_all + static_cast<size_t>(r_root) * nbytes_per_rank;
+            if (dst != my_src) {
+                const size_t n_u4 = nbytes_per_rank >> 4;
+                k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(dst, my_src, n_u4);
+            }
+        }
+        const int r_cw  = (r_root + 1) & 3;
+        const int r_opp = (r_root + 2) & 3;
+        const int r_ccw = (r_root + 3) & 3;
         const size_t cap = (buf_bytes_ / 2ULL) & ~size_t{255};
         for (size_t off = 0; off < nbytes_per_rank; off += cap) {
             const size_t cur = std::min(cap, nbytes_per_rank - off);
@@ -1960,23 +1971,23 @@ void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_loc
             next_slot_ ^= 1;
             if (stream_capturing(stream)) ++capture_ring_ops_;
             else ++ring_expected_seq_;
-            if (rank_ == 0) {
+            if (rel == 0) {
                 const size_t s0 = (cur >= 128ULL) ? ((cur / 2ULL) & ~63ULL) : cur;
                 const size_t cur_u4 = cur >> 4;
                 const size_t s0_u4  = s0 >> 4;
                 const size_t n_max  = cur_u4 + std::max(s0_u4, cur_u4 - s0_u4);
                 k_stage_rs4_u4<<<static_cast<int>((n_max + 255ULL) / 256ULL), 256, 0, stream>>>(
                     d_send_[slot], d_tp4_send_ccw_[slot],
-                    s_all + 1ULL * nbytes_per_rank + off,
-                    s_all + 3ULL * nbytes_per_rank + off,
-                    s_all + 2ULL * nbytes_per_rank + off,
+                    s_all + static_cast<size_t>(r_cw)  * nbytes_per_rank + off,
+                    s_all + static_cast<size_t>(r_ccw) * nbytes_per_rank + off,
+                    s_all + static_cast<size_t>(r_opp) * nbytes_per_rank + off,
                     cur_u4, s0_u4);
             }
             k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
                 nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
-                static_cast<uint32_t>(slot), static_cast<uint32_t>(cur), kRingOpScatterR0);
-            if (rank_ != 0) {
-                const int src_peer = (rank_ == 1) ? 1 : ((rank_ == 2) ? 2 : 0);
+                static_cast<uint32_t>(slot), static_cast<uint32_t>(cur), kRingOpScatterR0, static_cast<uint32_t>(r_root));
+            if (rel != 0) {
+                const int src_peer = (rel == 1) ? 1 : ((rel == 2) ? 2 : 0);
                 const size_t n_u4 = cur >> 4;
                 k_copy_u4_from_nic<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
                     dst + off, d_tp4_recv_[slot][src_peer], n_u4);
@@ -1984,17 +1995,21 @@ void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_loc
         }
         return;
     }
-    if (ring_bulk_ok() && u4_aligned(d_src_all_r0, d_dst_local, nbytes_per_rank) && !stream_capturing(stream)) {
-        if (rank_ == 0) {
-            if (d_dst_local != d_src_all_r0) {
+    if (ring_bulk_ok() && world_size_ == 2 && u4_aligned(d_src_all_root, d_dst_local, nbytes_per_rank) && !stream_capturing(stream)) {
+        const int r_root = root & 1;
+        const int r_peer = r_root ^ 1;
+        const uint8_t* s_all = static_cast<const uint8_t*>(d_src_all_root);
+        uint8_t* dst = static_cast<uint8_t*>(d_dst_local);
+        if (rank_ == r_root) {
+            const uint8_t* my_src = s_all + static_cast<size_t>(r_root) * nbytes_per_rank;
+            if (dst != my_src) {
                 const size_t n_u4 = nbytes_per_rank >> 4;
-                k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(d_dst_local, d_src_all_r0, n_u4);
+                k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(dst, my_src, n_u4);
             }
-            ring_bulk(static_cast<const uint8_t*>(d_src_all_r0) + nbytes_per_rank, nbytes_per_rank, stream,
+            ring_bulk(s_all + static_cast<size_t>(r_peer) * nbytes_per_rank, nbytes_per_rank, stream,
                       [](const void*, size_t, size_t) {});
         } else {
             const size_t cap = buf_bytes_ & ~size_t{255};
-            uint8_t* dst = static_cast<uint8_t*>(d_dst_local);
             for (size_t off = 0; off < nbytes_per_rank; off += cap) {
                 const size_t cur = std::min(cap, nbytes_per_rank - off);
                 const int slot = next_slot_ & 1;
@@ -2008,7 +2023,11 @@ void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_loc
         }
         return;
     }
-    die("DirectComm::scatter_bytes_from_r0 needs PCIe P2P or the RoCE ring");
+    die("DirectComm::scatter_bytes_from_rank needs PCIe P2P or the RoCE ring");
+}
+
+void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream) {
+    scatter_bytes_from_rank(0, d_src_all_r0, d_dst_local, nbytes_per_rank, stream);
 }
 
 void DirectComm::gpu_barrier(cudaStream_t stream) {

@@ -1961,13 +1961,14 @@ struct DirectComm::Impl {
     }
     bool tp4_bcast_r0(int rank, int slot, size_t S) { return tp4_bcast_root(rank, 0, slot, S); }
 
-    // 1.5x S/link 2-hop Scatter from Rank 0 -> Ranks 1, 2, 3 (slice size S <= 12 MiB)
-    bool tp4_scatter_r0(int rank, int slot, size_t S) {
+    // 1.5x S/link 2-hop Scatter from arbitrary `root` -> all other ranks (slice size S <= 12 MiB)
+    bool tp4_scatter_root(int rank, int root, int slot, size_t S) {
+        const int rel = (rank - (root & 3) + 4) & 3;
         const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
         const size_t s1 = S - s0;
         const size_t cw_h1  = S + s0;
         const size_t ccw_h1 = S + s1;
-        if (rank == 0) {
+        if (rel == 0) {
             if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, cw_h1,  0u, false) ||
                 !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, ccw_h1, 0u, false)) {
                 return false;
@@ -1977,7 +1978,7 @@ struct DirectComm::Impl {
                 return false;
             }
             return tp4_drain_all_sends();
-        } else if (rank == 1) {
+        } else if (rel == 1) {
             if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, cw_h1, 0u, false)) return false;
 #if defined(__aarch64__)
             asm volatile("dsb sy" ::: "memory");
@@ -1986,7 +1987,7 @@ struct DirectComm::Impl {
             if (!tp4_wait_hop(cw_rails, tp4_cw_n, 0ULL, 1u, false)) return false;
             if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
             return tp4_drain_all_sends();
-        } else if (rank == 3) {
+        } else if (rel == 3) {
             if (!tp4_wait_hop(cw_rails, tp4_cw_n, ccw_h1, 0u, false)) return false;
 #if defined(__aarch64__)
             asm volatile("dsb sy" ::: "memory");
@@ -1997,7 +1998,7 @@ struct DirectComm::Impl {
             }
             if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 1u, false)) return false;
             return tp4_drain_all_sends();
-        } else { // rank == 2
+        } else { // rel == 2 (opp)
             if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, false)) return false;
             if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, false)) return false;
             if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
@@ -2010,7 +2011,7 @@ struct DirectComm::Impl {
             case kRingOpXchg:      return tp4_xchg(slot, nbytes, false);
             case kRingOpRS4:       return tp4_rs4(slot, nbytes);
             case kRingOpBcastR0:   return tp4_bcast_root(rank, static_cast<int>(arg), slot, nbytes);
-            case kRingOpScatterR0: return tp4_scatter_r0(rank, slot, nbytes);
+            case kRingOpScatterR0: return tp4_scatter_root(rank, static_cast<int>(arg), slot, nbytes);
             default:               return false;
         }
     }

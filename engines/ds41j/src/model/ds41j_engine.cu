@@ -257,6 +257,235 @@ __global__ void __launch_bounds__(256, 4) k_capture_mhc_mean_tap(
     taps[(static_cast<size_t>(r) * 3 + tap_idx) * kHiddenSize + d] = __float2bfloat16(avg);
 }
 
+// Wave 4G: 16B-vectorized 128-row Super-Block pack / unpack / extract for pure-BF16 Decoder Row-Sharding (L20..L36)
+// Global row g = sb * (W * b_loc) + r * b_loc + i <-> rank-grouped row r * (n_sb * b_loc) + sb * b_loc + i.
+__global__ void __launch_bounds__(256, 4) k_sb_pack_rows_u4(
+    const uint4* __restrict__ src, uint4* __restrict__ dst,
+    int n_sb, int b_loc, int W, int row_u4
+) {
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * static_cast<size_t>(row_u4);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % static_cast<size_t>(row_u4));
+    const int dst_row = static_cast<int>(idx / static_cast<size_t>(row_u4));
+    const int rows_per_r = n_sb * b_loc;
+    const int r = dst_row / rows_per_r;
+    const int rem = dst_row - r * rows_per_r;
+    const int sb = rem / b_loc;
+    const int i  = rem - sb * b_loc;
+    const int src_row = (sb * W + r) * b_loc + i;
+    dst[idx] = src[static_cast<size_t>(src_row) * row_u4 + u];
+}
+
+__global__ void __launch_bounds__(256, 4) k_sb_unpack_rows_u4(
+    const uint4* __restrict__ src, uint4* __restrict__ dst,
+    int n_sb, int b_loc, int W, int row_u4
+) {
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * static_cast<size_t>(row_u4);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % static_cast<size_t>(row_u4));
+    const int dst_row = static_cast<int>(idx / static_cast<size_t>(row_u4));
+    const int sb_sz = W * b_loc;
+    const int sb = dst_row / sb_sz;
+    const int rem = dst_row - sb * sb_sz;
+    const int r  = rem / b_loc;
+    const int i  = rem - r * b_loc;
+    const int src_row = (r * n_sb + sb) * b_loc + i;
+    dst[idx] = src[static_cast<size_t>(src_row) * row_u4 + u];
+}
+
+__global__ void __launch_bounds__(256, 4) k_sb_extract_rank_rows_u4(
+    const uint4* __restrict__ src, uint4* __restrict__ dst,
+    int n_sb, int b_loc, int W, int rank, int row_u4
+) {
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(b_loc) * static_cast<size_t>(row_u4);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % static_cast<size_t>(row_u4));
+    const int loc_row = static_cast<int>(idx / static_cast<size_t>(row_u4));
+    const int sb = loc_row / b_loc;
+    const int i  = loc_row - sb * b_loc;
+    const int src_row = (sb * W + rank) * b_loc + i;
+    dst[idx] = src[static_cast<size_t>(src_row) * row_u4 + u];
+}
+
+// Wave 4G-v2: Fused single-collective pack/unpack kernels for small Decoder Row-Sharding payloads (zero extra d_emb copies!)
+__global__ void __launch_bounds__(256, 4) k_pack_dec_qkv_ag_u4(
+    const uint4* __restrict__ qr,   // [M_loc, 192 u4]
+    const uint4* __restrict__ kv,   // [M_loc, 16 u4]
+    uint4* __restrict__ dst,        // [M_loc, 208 u4]
+    int M_loc
+) {
+    const size_t total = static_cast<size_t>(M_loc) * 208ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 208ULL);
+    const int r = static_cast<int>(idx / 208ULL);
+    dst[idx] = (u < 192) ? qr[static_cast<size_t>(r) * 192ULL + u]
+                         : kv[static_cast<size_t>(r) * 16ULL + (u - 192)];
+}
+
+__global__ void __launch_bounds__(256, 4) k_sb_unpack_dec_qkv_u4(
+    const uint4* __restrict__ src,  // [W, n_sb * b_loc, 208 u4]
+    uint4* __restrict__ qr,         // [M_cur, 192 u4]
+    uint4* __restrict__ kv,         // [M_cur, 16 u4]
+    int n_sb, int b_loc, int W
+) {
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * 208ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 208ULL);
+    const int dst_row = static_cast<int>(idx / 208ULL);
+    const int sb_sz = W * b_loc;
+    const int sb = dst_row / sb_sz;
+    const int rem = dst_row - sb * sb_sz;
+    const int r  = rem / b_loc;
+    const int i  = rem - r * b_loc;
+    const int src_row = (r * n_sb + sb) * b_loc + i;
+    const uint4 v = src[static_cast<size_t>(src_row) * 208ULL + u];
+    if (u < 192) qr[static_cast<size_t>(dst_row) * 192ULL + u] = v;
+    else         kv[static_cast<size_t>(dst_row) * 16ULL + (u - 192)] = v;
+}
+
+__global__ void __launch_bounds__(256, 4) k_pack_dec_rtr_ag_u4(
+    const uint2* __restrict__ ids,  // [M_loc, 3 u2] (24B)
+    const uint2* __restrict__ wts,  // [M_loc, 3 u2] (24B)
+    uint4* __restrict__ dst,        // [M_loc, 3 u4] (48B)
+    int M_loc
+) {
+    const size_t total = static_cast<size_t>(M_loc) * 3ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 3ULL);
+    const int r = static_cast<int>(idx / 3ULL);
+    uint4 v;
+    if (u == 0) {
+        const uint2 a = ids[static_cast<size_t>(r) * 3ULL + 0];
+        const uint2 b = ids[static_cast<size_t>(r) * 3ULL + 1];
+        v = make_uint4(a.x, a.y, b.x, b.y);
+    } else if (u == 1) {
+        const uint2 a = ids[static_cast<size_t>(r) * 3ULL + 2];
+        const uint2 b = wts[static_cast<size_t>(r) * 3ULL + 0];
+        v = make_uint4(a.x, a.y, b.x, b.y);
+    } else {
+        const uint2 a = wts[static_cast<size_t>(r) * 3ULL + 1];
+        const uint2 b = wts[static_cast<size_t>(r) * 3ULL + 2];
+        v = make_uint4(a.x, a.y, b.x, b.y);
+    }
+    dst[idx] = v;
+}
+
+__global__ void __launch_bounds__(256, 4) k_unpack_dec_rtr_ag_u4(
+    const uint4* __restrict__ src,  // [M_cur, 3 u4]
+    uint2* __restrict__ ids,        // [M_cur, 3 u2]
+    uint2* __restrict__ wts,        // [M_cur, 3 u2]
+    int M_cur
+) {
+    const size_t total = static_cast<size_t>(M_cur) * 3ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 3ULL);
+    const int r = static_cast<int>(idx / 3ULL);
+    const uint4 v = src[idx];
+    if (u == 0) {
+        ids[static_cast<size_t>(r) * 3ULL + 0] = make_uint2(v.x, v.y);
+        ids[static_cast<size_t>(r) * 3ULL + 1] = make_uint2(v.z, v.w);
+    } else if (u == 1) {
+        ids[static_cast<size_t>(r) * 3ULL + 2] = make_uint2(v.x, v.y);
+        wts[static_cast<size_t>(r) * 3ULL + 0] = make_uint2(v.z, v.w);
+    } else {
+        wts[static_cast<size_t>(r) * 3ULL + 1] = make_uint2(v.x, v.y);
+        wts[static_cast<size_t>(r) * 3ULL + 2] = make_uint2(v.z, v.w);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_pack_dec_scalars_u4(
+    const uint4* __restrict__ pre_b, // [M_loc, 1 u4]
+    const uint4* __restrict__ post,  // [M_loc, 1 u4]
+    const uint4* __restrict__ comb,  // [M_loc, 4 u4]
+    uint4* __restrict__ dst,         // [M_loc, 6 u4]
+    int M_loc
+) {
+    const size_t total = static_cast<size_t>(M_loc) * 6ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 6ULL);
+    const int r = static_cast<int>(idx / 6ULL);
+    uint4 v;
+    if (u == 0)      v = pre_b[r];
+    else if (u == 1) v = post[r];
+    else             v = comb[static_cast<size_t>(r) * 4ULL + (u - 2)];
+    dst[idx] = v;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sb_pack_dec_scalars_u4(
+    const uint4* __restrict__ pre_b, // [M_cur, 1 u4]
+    const uint4* __restrict__ post,  // [M_cur, 1 u4]
+    const uint4* __restrict__ comb,  // [M_cur, 4 u4]
+    uint4* __restrict__ dst,         // [W, n_sb * b_loc, 6 u4]
+    int n_sb, int b_loc, int W
+) {
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * 6ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 6ULL);
+    const int dst_row = static_cast<int>(idx / 6ULL);
+    const int rows_per_r = n_sb * b_loc;
+    const int r = dst_row / rows_per_r;
+    const int rem = dst_row - r * rows_per_r;
+    const int sb = rem / b_loc;
+    const int i  = rem - sb * b_loc;
+    const int src_row = (sb * W + r) * b_loc + i;
+    uint4 v;
+    if (u == 0)      v = pre_b[src_row];
+    else if (u == 1) v = post[src_row];
+    else             v = comb[static_cast<size_t>(src_row) * 4ULL + (u - 2)];
+    dst[idx] = v;
+}
+
+__global__ void __launch_bounds__(256, 4) k_unpack_dec_scalars_u4(
+    const uint4* __restrict__ src,   // [M_loc, 6 u4]
+    uint4* __restrict__ pre_b,       // [M_loc, 1 u4]
+    uint4* __restrict__ post,        // [M_loc, 1 u4]
+    uint4* __restrict__ comb,        // [M_loc, 4 u4]
+    int M_loc
+) {
+    const size_t total = static_cast<size_t>(M_loc) * 6ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 6ULL);
+    const int r = static_cast<int>(idx / 6ULL);
+    const uint4 v = src[idx];
+    if (u == 0)      pre_b[r] = v;
+    else if (u == 1) post[r]  = v;
+    else             comb[static_cast<size_t>(r) * 4ULL + (u - 2)] = v;
+}
+
+__global__ void __launch_bounds__(256, 4) k_sb_unpack_dec_scalars_u4(
+    const uint4* __restrict__ src,   // [W, n_sb * b_loc, 6 u4]
+    uint4* __restrict__ pre_b,       // [M_cur, 1 u4]
+    uint4* __restrict__ post,        // [M_cur, 1 u4]
+    uint4* __restrict__ comb,        // [M_cur, 4 u4]
+    int n_sb, int b_loc, int W
+) {
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * 6ULL;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int u = static_cast<int>(idx % 6ULL);
+    const int dst_row = static_cast<int>(idx / 6ULL);
+    const int sb_sz = W * b_loc;
+    const int sb = dst_row / sb_sz;
+    const int rem = dst_row - sb * sb_sz;
+    const int r  = rem / b_loc;
+    const int i  = rem - r * b_loc;
+    const int src_row = (r * n_sb + sb) * b_loc + i;
+    const uint4 v = src[static_cast<size_t>(src_row) * 6ULL + u];
+    if (u == 0)      pre_b[dst_row] = v;
+    else if (u == 1) post[dst_row]  = v;
+    else             comb[static_cast<size_t>(dst_row) * 4ULL + (u - 2)] = v;
+}
+
 // Exact FP64 local shard reduction for prompt_logprobs (computes local max, sum_exp, and target logit if in shard)
 __global__ void k_logprobs_shard_stats(
     const float* __restrict__ logits,             // [rows, V_local]
@@ -1174,7 +1403,8 @@ bool Engine::reading_settings_agree() {
         {"DS41J_DISABLE_ROW_SHARD", on("DS41J_DISABLE_ROW_SHARD")},
         {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
         {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
-        {"DS41J_ENGRAM_HEAD_CHUNK", number("DS41J_ENGRAM_HEAD_CHUNK", 10240)},
+        {"DS41J_ENGRAM_HEAD_CHUNK", number("DS41J_ENGRAM_HEAD_CHUNK", (weights_.world_size == 4) ? 10240 : 4096)},
+        {"DS41J_DEC_RS", number("DS41J_DEC_RS", 1) != 0 ? 1 : 0},
         {"DS41J_PF_ALIGN", prefill_align()},
         {"DS41J_EXACT_TURNS", exact_turns() ? 1 : 0},
         {"DS41J_CKPT_MAX", static_cast<int64_t>(ckpt_max(weights_.is_uma))},
@@ -1622,6 +1852,44 @@ void Engine::forward_chunk(
     bool ce_l14_engram_scattered = false;
     bool l20_local_ckv_ready = false;
     bool x_att_swz_ready = false;
+
+    // Wave 4G: 128-row Super-Block Pure-BF16 Decoder Row-Sharding (L20..L36)
+    // Cuts Decoder Pyramid mHC, Router, QKV (4x on TP=4, 2x on TP=2), replaces 2x AllReduce with
+    // 2x ReduceScatter (2x less RoCE traffic) + 4x smaller L20 h4 scatter from Rank W-1 — 0-ULP bit-exact!
+    static const bool dec_rs_env = []() {
+        const char* e = std::getenv("DS41J_DEC_RS");
+        return (e == nullptr || !*e) ? true : (std::atoi(e) != 0);
+    }();
+    const bool dec_rs_eligible = dec_rs_env && enable_dec_pyramid && (use_ce_overlap || use_row_shard) &&
+                                 comm_.is_distributed() && (W == 2 || W == 4) &&
+                                 d_mask_ptr == nullptr && !kernels::exact_batch_mode() &&
+                                 (comm_.is_roce_tp4() || comm_.is_pcie_p2p() || (W == 2 && comm_.ring_bulk_ok()));
+    const int dec_rs_off20 = [&]() -> int {
+        if (!enable_dec_pyramid) return 0;
+        const int raw = dec_layer_row_off(kNumEncoderLayers);
+        if (raw >= M) return raw;
+        if (!dec_rs_eligible) return raw;
+        const int al = (M - raw + 127) & ~127;
+        if (al <= M && al >= 512) return M - al;
+        return raw;
+    }();
+    bool dec_rs_active = false;
+    const int dec_rs_b_loc = (W > 0) ? (128 / W) : 128;
+    auto sb_pack_u4 = [&](const void* src, void* dst, int n_sb, int row_u4) {
+        const size_t tot = static_cast<size_t>(n_sb) * 128ULL * static_cast<size_t>(row_u4);
+        k_sb_pack_rows_u4<<<static_cast<int>((tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
+            static_cast<const uint4*>(src), static_cast<uint4*>(dst), n_sb, dec_rs_b_loc, W, row_u4);
+    };
+    auto sb_unpack_u4 = [&](const void* src, void* dst, int n_sb, int row_u4) {
+        const size_t tot = static_cast<size_t>(n_sb) * 128ULL * static_cast<size_t>(row_u4);
+        k_sb_unpack_rows_u4<<<static_cast<int>((tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
+            static_cast<const uint4*>(src), static_cast<uint4*>(dst), n_sb, dec_rs_b_loc, W, row_u4);
+    };
+    auto sb_extract_u4 = [&](const void* src, void* dst, int n_sb, int row_u4) {
+        const size_t tot = static_cast<size_t>(n_sb) * static_cast<size_t>(dec_rs_b_loc) * static_cast<size_t>(row_u4);
+        k_sb_extract_rank_rows_u4<<<static_cast<int>((tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
+            static_cast<const uint4*>(src), static_cast<uint4*>(dst), n_sb, dec_rs_b_loc, W, rank, row_u4);
+    };
 
     auto kick_next_l1_engram = [&](bool blocking_h2d) {
         if (!need_kick_next_l1) return;
@@ -2549,7 +2817,7 @@ void Engine::forward_chunk(
                 // Exiting Encoder -> Layer 20: fuse Half 0/1 mHC + Wave 4A local L20 comp_wkv (10x less RoCE!)
                 // + tail-only x_norm broadcast!
                 const auto& nlw = weights_.layers[kNumEncoderLayers];
-                const int off20_e = enable_dec_pyramid ? dec_layer_row_off(kNumEncoderLayers) : 0;
+                const int off20_e = dec_rs_off20;
                 const bool l20_local_ckv = own_heads && (kLayerCompressRatio[kNumEncoderLayers] == 1);
                 const bool l20_tail_bcast = l20_local_ckv && (off20_e < M) &&
                                             (off20_e >= M_h + (W - 1) * M_h_loc) &&
@@ -2787,7 +3055,7 @@ void Engine::forward_chunk(
             }
             did_kv_early = true;
 
-            const int off20 = enable_dec_pyramid ? dec_layer_row_off(kNumEncoderLayers) : 0;
+            const int off20 = dec_rs_off20;
             if (off20 >= M) {
                 join_mhc_aux();
                 break; // Pure encoder chunk complete: all 4 KV sources populated, 0 decoder work needed!
@@ -2796,38 +3064,70 @@ void Engine::forward_chunk(
             M_cur   = M - off20;
             pos_cur = start_pos + off20;
             x_att_slice_off = off20;
+            const bool enter_dec_rs = dec_rs_eligible && (M_cur >= 512) && ((M_cur & 127) == 0);
+            const int  dec_n_sb     = M_cur / 128;
+            const int  dec_m_loc    = M_cur / W;
             if (use_ce_overlap) {
                 if (prof_ce) cudaEventRecord(ev_ce_s, stream_);
-                // Wave 4A: When all [off20..M) decoder tail rows live on Rank W-1 (always true @ 32K on 2x & 4x!),
-                // broadcast ONLY those M_cur rows from Rank W-1 (104 MB vs 671 MB -> 6.4x less RoCE traffic!)
+                // Wave 4A / 4G: When all [off20..M) decoder tail rows live on Rank W-1 (always true @ 32K on 2x & 4x!),
+                // scatter ONLY each rank's 1/W super-block rows from Rank W-1 (4x less RoCE than bcast, 25x less than full AG!)
                 const bool tail_single_rank = (off20 >= M_h + (W - 1) * M_h_loc) &&
                                               (comm_.is_roce_tp4() || (W == 2 && comm_.ring_bulk_ok()));
                 if (tail_single_rank) {
                     const int loc_off = off20 - (M_h + (W - 1) * M_h_loc);
                     const size_t src_row = static_cast<size_t>(M_h_loc + loc_off); // >= M_h_loc >= M_cur -> 100% disjoint from [0..M_cur)!
-                    if (rank == W - 1) {
-                        CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
-                                                   d_h4_a_ + src_row * kHcMult * kHiddenSize,
-                                                   static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
-                                                   cudaMemcpyDeviceToDevice, stream_));
+                    if (enter_dec_rs) {
+                        if (rank == W - 1) {
+                            sb_pack_u4(d_h4_a_ + src_row * kHcMult * kHiddenSize, d_h4_b_,
+                                       dec_n_sb, static_cast<int>((kHcMult * kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+                        }
+                        comm_.scatter_bytes_from_rank(W - 1, d_h4_b_, d_h4_a_,
+                                                      static_cast<size_t>(dec_m_loc) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), stream_);
+                        join_mhc_aux();
+                        uint4* sc_src = reinterpret_cast<uint4*>(d_branch_);
+                        uint4* sc_dst = sc_src + static_cast<size_t>(M_cur) * 6ULL;
+                        if (rank == W - 1) {
+                            const size_t tot_sc = static_cast<size_t>(M_cur) * 6ULL;
+                            k_sb_pack_dec_scalars_u4<<<static_cast<int>((tot_sc + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                                reinterpret_cast<const uint4*>(d_pre_b_ + src_row * kHcMult),
+                                reinterpret_cast<const uint4*>(d_post_  + src_row * kHcMult),
+                                reinterpret_cast<const uint4*>(d_comb_  + src_row * kHcMult * kHcMult),
+                                sc_src, dec_n_sb, dec_rs_b_loc, W);
+                        }
+                        comm_.scatter_bytes_from_rank(W - 1, sc_src, sc_dst,
+                                                      static_cast<size_t>(dec_m_loc) * 6ULL * 16ULL, stream_);
+                        {
+                            const size_t tot_loc = static_cast<size_t>(dec_m_loc) * 6ULL;
+                            k_unpack_dec_scalars_u4<<<static_cast<int>((tot_loc + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                                sc_dst, reinterpret_cast<uint4*>(d_pre_b_),
+                                reinterpret_cast<uint4*>(d_post_), reinterpret_cast<uint4*>(d_comb_), dec_m_loc);
+                        }
+                        dec_rs_active = true;
+                    } else {
+                        if (rank == W - 1) {
+                            CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                                       d_h4_a_ + src_row * kHcMult * kHiddenSize,
+                                                       static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                                       cudaMemcpyDeviceToDevice, stream_));
+                        }
+                        comm_.bcast_bytes_from_rank(W - 1, d_h4_a_,
+                                                    static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), stream_);
+                        join_mhc_aux();
+                        if (rank == W - 1) {
+                            CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_b_ + src_row * kHcMult,
+                                                       static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, stream_));
+                            CUDA_CHECK(cudaMemcpyAsync(d_post_, d_post_ + src_row * kHcMult,
+                                                       static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, stream_));
+                            CUDA_CHECK(cudaMemcpyAsync(d_comb_, d_comb_ + src_row * kHcMult * kHcMult,
+                                                       static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, stream_));
+                        }
+                        comm_.bcast_bytes_from_rank(W - 1, d_pre_b_, static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
+                        comm_.bcast_bytes_from_rank(W - 1, d_post_,  static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
+                        comm_.bcast_bytes_from_rank(W - 1, d_comb_,  static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float), stream_);
                     }
-                    comm_.bcast_bytes_from_rank(W - 1, d_h4_a_,
-                                                static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16), stream_);
-                    join_mhc_aux();
-                    if (rank == W - 1) {
-                        CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_b_ + src_row * kHcMult,
-                                                   static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                                   cudaMemcpyDeviceToDevice, stream_));
-                        CUDA_CHECK(cudaMemcpyAsync(d_post_, d_post_ + src_row * kHcMult,
-                                                   static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                                   cudaMemcpyDeviceToDevice, stream_));
-                        CUDA_CHECK(cudaMemcpyAsync(d_comb_, d_comb_ + src_row * kHcMult * kHcMult,
-                                                   static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
-                                                   cudaMemcpyDeviceToDevice, stream_));
-                    }
-                    comm_.bcast_bytes_from_rank(W - 1, d_pre_b_, static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
-                    comm_.bcast_bytes_from_rank(W - 1, d_post_,  static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
-                    comm_.bcast_bytes_from_rank(W - 1, d_comb_,  static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float), stream_);
                 } else {
                     // Reassemble ONLY the halves overlapping [off20..M) (skips Half 0 completely on 8K/16K -> 2x faster!)
                     const int h_lo = (off20 >= M_h) ? 1 : 0;
@@ -2836,35 +3136,53 @@ void Engine::forward_chunk(
                                              d_h4_b_ + static_cast<size_t>(h * M_h) * kHcMult * kHiddenSize,
                                              static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize, stream_);
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
-                                               d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
-                                               static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
-                                               cudaMemcpyDeviceToDevice, stream_));
+                    if (enter_dec_rs) {
+                        sb_extract_u4(d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize, d_h4_a_,
+                                      dec_n_sb, static_cast<int>((kHcMult * kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                                   d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
+                                                   static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
                     join_mhc_aux();
                     for (int h = h_lo; h < 2; ++h) {
                         comm_.allgather_bytes_gpu(d_pre_b_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
                                                   d_pre_a_ + static_cast<size_t>(h * M_h) * kHcMult,
                                                   static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
-                                               static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                               cudaMemcpyDeviceToDevice, stream_));
+                    if (enter_dec_rs) {
+                        sb_extract_u4(d_pre_a_ + static_cast<size_t>(off20) * kHcMult, d_pre_b_, dec_n_sb, 1);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
+                                                   static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
                     for (int h = h_lo; h < 2; ++h) {
                         comm_.allgather_bytes_gpu(d_post_ + static_cast<size_t>(h * M_h_loc) * kHcMult,
                                                   reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult,
                                                   static_cast<size_t>(M_h_loc) * kHcMult * sizeof(float), stream_);
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
-                                               static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                               cudaMemcpyDeviceToDevice, stream_));
+                    if (enter_dec_rs) {
+                        sb_extract_u4(reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult, d_post_, dec_n_sb, 1);
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
+                                                   static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
                     for (int h = h_lo; h < 2; ++h) {
                         comm_.allgather_bytes_gpu(d_comb_ + static_cast<size_t>(h * M_h_loc) * kHcMult * kHcMult,
                                                   reinterpret_cast<float*>(d_emb_) + static_cast<size_t>(h * M_h) * kHcMult * kHcMult,
                                                   static_cast<size_t>(M_h_loc) * kHcMult * kHcMult * sizeof(float), stream_);
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
-                                               static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
-                                               cudaMemcpyDeviceToDevice, stream_));
+                    if (enter_dec_rs) {
+                        sb_extract_u4(reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult, d_comb_, dec_n_sb, 4);
+                        dec_rs_active = true;
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
+                                                   static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
                 }
                 if (prof_ce) {
                     cudaEventRecord(ev_ce1, stream_);
@@ -2877,22 +3195,40 @@ void Engine::forward_chunk(
             } else if (use_row_shard) {
                 t_start();
                 comm_.allgather_bf16(d_h4_a_, d_h4_b_, static_cast<size_t>(M_loc) * kHcMult * kHiddenSize, stream_);
-                CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
-                                           d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
-                                           static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
-                                           cudaMemcpyDeviceToDevice, stream_));
+                if (enter_dec_rs) {
+                    sb_extract_u4(d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize, d_h4_a_,
+                                  dec_n_sb, static_cast<int>((kHcMult * kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_h4_a_,
+                                               d_h4_b_ + static_cast<size_t>(off20) * kHcMult * kHiddenSize,
+                                               static_cast<size_t>(M_cur) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                }
                 comm_.allgather_bytes_gpu(d_pre_b_, d_pre_a_, static_cast<size_t>(M_loc) * kHcMult * sizeof(float), stream_);
-                CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
-                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream_));
+                if (enter_dec_rs) {
+                    sb_extract_u4(d_pre_a_ + static_cast<size_t>(off20) * kHcMult, d_pre_b_, dec_n_sb, 1);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_pre_b_, d_pre_a_ + static_cast<size_t>(off20) * kHcMult,
+                                               static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                }
                 comm_.allgather_bytes_gpu(d_post_, d_emb_, static_cast<size_t>(M_loc) * kHcMult * sizeof(float), stream_);
-                CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
-                                           static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream_));
+                if (enter_dec_rs) {
+                    sb_extract_u4(reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult, d_post_, dec_n_sb, 1);
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_post_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult,
+                                               static_cast<size_t>(M_cur) * kHcMult * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                }
                 comm_.allgather_bytes_gpu(d_comb_, d_emb_, static_cast<size_t>(M_loc) * kHcMult * kHcMult * sizeof(float), stream_);
-                CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
-                                           static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, stream_));
+                if (enter_dec_rs) {
+                    sb_extract_u4(reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult, d_comb_, dec_n_sb, 4);
+                    dec_rs_active = true;
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(d_comb_, reinterpret_cast<const float*>(d_emb_) + static_cast<size_t>(off20) * kHcMult * kHcMult,
+                                               static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float),
+                                               cudaMemcpyDeviceToDevice, stream_));
+                }
                 t_acc(p_ar);
                 state_att_slice_off = 0; // already compacted to [0..M_cur-1]!
             } else {
@@ -2936,6 +3272,41 @@ void Engine::forward_chunk(
             t_start();
             kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M, stream_);
             kernels::rope_apply_pos(d_q_, start_pos, inv_f, M, heads_local_, kHeadDim, stream_, false);
+            t_acc(p_qkv);
+        } else if (dec_rs_active && l > kNumEncoderLayers) {
+            // Wave 4G-v2: Super-block row-sharded Decoder QKV (packed qr+kv AG, zero extra d_emb copy!)
+            const int n_sb = M_cur / 128;
+            const int M_cur_loc = M_cur / W;
+            t_start();
+            kernels::mxfp8_dual_linear(mws_, d_emb_, lw.wq_a, d_qr_, lw.wkv, d_kv_win_, M_cur_loc, stream_,
+                                       /*x_already_quantized=*/x_att_swz_ready);
+            x_att_swz_ready = false;
+            kernels::rms_norm_bf16(d_qr_, static_cast<const __nv_bfloat16*>(lw.q_norm), d_qr_, M_cur_loc, kQLoraRank, kRmsNormEps, stream_);
+            kernels::rms_norm_bf16(d_kv_win_, static_cast<const __nv_bfloat16*>(lw.kv_norm), d_kv_win_, M_cur_loc, kHeadDim, kRmsNormEps, stream_);
+            t_acc(p_qkv);
+
+            t_start();
+            const size_t pack_tot = static_cast<size_t>(M_cur_loc) * 208ULL;
+            k_pack_dec_qkv_ag_u4<<<static_cast<int>((pack_tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                reinterpret_cast<const uint4*>(d_qr_), reinterpret_cast<const uint4*>(d_kv_win_),
+                reinterpret_cast<uint4*>(d_branch_), M_cur_loc);
+            comm_.allgather_bytes_gpu(d_branch_, d_h4_b_, pack_tot * 16ULL, stream_);
+            const size_t unp_tot = static_cast<size_t>(M_cur) * 208ULL;
+            k_sb_unpack_dec_qkv_u4<<<static_cast<int>((unp_tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                reinterpret_cast<const uint4*>(d_h4_b_),
+                reinterpret_cast<uint4*>(d_qr_), reinterpret_cast<uint4*>(d_kv_win_),
+                n_sb, dec_rs_b_loc, W);
+            if (is_idx_src_layer(l)) {
+                comm_.allgather_bf16(d_emb_, d_branch_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+                sb_unpack_u4(d_branch_, d_x_norm_, n_sb, static_cast<int>((kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+            }
+            t_acc(p_ar);
+
+            t_start();
+            kernels::mxfp8_linear(mws_, d_qr_, lw.wq_b, d_q_, M_cur, stream_);
+            kernels::rope_apply_pos(d_q_, pos_cur, inv_f, M_cur, heads_local_, kHeadDim, stream_, false);
+            kernels::rope_apply_pos(d_kv_win_, pos_cur, inv_f, M_cur, 1, kHeadDim, stream_, false);
+            kernels::act_quant_dequant_fp8_inplace(d_kv_win_, M_cur, kHeadDim, stream_);
             t_acc(p_qkv);
         } else {
             t_start();
@@ -3115,6 +3486,49 @@ void Engine::forward_chunk(
             comm_.allgather_bytes_gpu(wts_loc, moe_ws_.d_topk_wts, static_cast<size_t>(M_loc) * kTopK * sizeof(float), stream_);
             comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
             t_acc(p_ar);
+        } else if (dec_rs_active) {
+            // Wave 4G: Super-block pack -> Pure-BF16 ReduceScatter -> 1/W mHC + Router -> Rank-Grouped FFN AG (zero permute!)
+            const int n_sb = M_cur / 128;
+            const int M_cur_loc = M_cur / W;
+            t_start();
+            sb_pack_u4(d_branch_, d_x_norm_, n_sb, static_cast<int>((kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+            comm_.reduce_scatter_bf16(d_x_norm_, d_branch_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            t_acc(p_ar);
+            t_start();
+            kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
+                                           d_pre_b_, lw.hc_ffn,
+                                           static_cast<const __nv_bfloat16*>(lw.ffn_norm),
+                                           d_pre_a_, d_post_, d_comb_, d_emb_, M_cur_loc, stream_,
+                                           nullptr, nullptr,
+                                           use_aux_pf ? stream_aux_ : nullptr,
+                                           use_aux_pf ? ev_mhc_go_ : nullptr,
+                                           use_aux_pf ? ev_mhc_done_ : nullptr);
+            if (use_aux_pf) mhc_aux_pending = true;
+            t_acc(p_mhc);
+
+            t_start();
+            kernels::moe_router_1214(
+                d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
+                lw.gate_bias, lw.gate_bias_vl, nullptr,
+                moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
+                M_cur_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+            t_acc(p_rtr);
+
+            t_start();
+            // Wave 4G-v2: Pack tiny [ids, wts] (48 B/row) into 1 AG, keep d_emb_->d_x_norm_ zero-copy AG!
+            uint4* rtr_src = reinterpret_cast<uint4*>(d_h4_a_);
+            uint4* rtr_dst = rtr_src + static_cast<size_t>(M_cur_loc) * 3ULL;
+            const size_t rtr_loc = static_cast<size_t>(M_cur_loc) * 3ULL;
+            k_pack_dec_rtr_ag_u4<<<static_cast<int>((rtr_loc + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                reinterpret_cast<const uint2*>(moe_ws_.d_topk_ids),
+                reinterpret_cast<const uint2*>(moe_ws_.d_topk_wts), rtr_src, M_cur_loc);
+            comm_.allgather_bytes_gpu(rtr_src, rtr_dst, rtr_loc * 16ULL, stream_);
+            const size_t rtr_all = static_cast<size_t>(M_cur) * 3ULL;
+            k_unpack_dec_rtr_ag_u4<<<static_cast<int>((rtr_all + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                rtr_dst, reinterpret_cast<uint2*>(moe_ws_.d_topk_ids),
+                reinterpret_cast<uint2*>(moe_ws_.d_topk_wts), M_cur);
+            comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            t_acc(p_ar);
         } else {
             if (kernels::exact_batch_mode() && comm_.is_pcie_p2p() && M_cur <= 16) {
                 t_start();
@@ -3230,6 +3644,112 @@ void Engine::forward_chunk(
                 x_att_swz_ready = false;
             }
             t_acc(p_mhc);
+            continue;
+        }
+
+        if (dec_rs_active) {
+            // Wave 4G: Zero-permute Post-FFN Pure-BF16 ReduceScatter + Super-Block Compaction + Clean Exit at L36!
+            const int M_cur_loc = M_cur / W;
+            t_start();
+            comm_.reduce_scatter_bf16(d_branch_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            t_acc(p_ar);
+
+            const int req_off = dec_layer_row_off(l + 1);
+            if (req_off >= M) break;
+            const int d_sb          = (req_off > row_off) ? ((req_off - row_off) / 128) : 0;
+            const int ffn_delta     = d_sb * 128;
+            const int ffn_delta_loc = d_sb * dec_rs_b_loc;
+            const int M_next        = M_cur - ffn_delta;
+            const int M_next_loc    = M_cur_loc - ffn_delta_loc;
+            const bool exit_dec_rs  = (l == 36 || M_next < 512);
+
+            const __nv_bfloat16* h4_ffn_loc = d_h4_b_   + static_cast<size_t>(ffn_delta_loc) * kHcMult * kHiddenSize;
+            const __nv_bfloat16* br_ffn_loc = d_x_norm_ + static_cast<size_t>(ffn_delta_loc) * kHiddenSize;
+            const float*         pa_ffn_loc = d_pre_a_  + static_cast<size_t>(ffn_delta_loc) * kHcMult;
+            const float*         po_ffn_loc = d_post_   + static_cast<size_t>(ffn_delta_loc) * kHcMult;
+            const float*         cb_ffn_loc = d_comb_   + static_cast<size_t>(ffn_delta_loc) * kHcMult * kHcMult;
+            // Disjoint race guard when compacting d_post_ / d_comb_ in-place into [0..M_next_loc)
+            if (ffn_delta_loc > 0) {
+                float* po_scr = reinterpret_cast<float*>(d_branch_);
+                float* cb_scr = po_scr + static_cast<size_t>(M_next_loc) * kHcMult;
+                CUDA_CHECK(cudaMemcpyAsync(po_scr, po_ffn_loc,
+                                           static_cast<size_t>(M_next_loc) * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(cb_scr, cb_ffn_loc,
+                                           static_cast<size_t>(M_next_loc) * kHcMult * kHcMult * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream_));
+                po_ffn_loc = po_scr;
+                cb_ffn_loc = cb_scr;
+            }
+
+            const int nl = l + 1;
+            const auto& nlw = weights_.layers[nl];
+            t_start();
+            if (!exit_dec_rs) {
+                const bool need_nx = is_idx_src_layer(nl);
+                const bool nxt_nv4 = (!kernels::exact_batch_mode() && nlw.wq_a.w_nvfp4 != nullptr && nlw.wq_a.s_nvfp4 != nullptr &&
+                                      mws_.d_x_nvfp4 != nullptr && mws_.d_x_nvfp4_sc != nullptr &&
+                                      static_cast<size_t>(M_next_loc) <= mws_.max_M && kHiddenSize <= mws_.max_K);
+                const bool nxt_swz = (!nxt_nv4 && !kernels::exact_batch_mode() && nlw.wq_a.w_nvfp4 == nullptr &&
+                                      nlw.wq_a.scales_swz != nullptr &&
+                                      static_cast<size_t>(M_next_loc) <= mws_.max_M && kHiddenSize <= mws_.max_K);
+                const bool nxt_any = nxt_nv4 || nxt_swz;
+                kernels::mhc_post_and_next_pre(h4_ffn_loc, br_ffn_loc, po_ffn_loc, cb_ffn_loc, d_h4_a_,
+                                               pa_ffn_loc, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_,
+                                               d_emb_, M_next_loc, stream_,
+                                               nxt_nv4 ? mws_.d_x_nvfp4 : (nxt_swz ? mws_.d_x_fp8 : nullptr),
+                                               nxt_nv4 ? mws_.d_x_nvfp4_sc : (nxt_swz ? mws_.d_x_sc_swz : nullptr),
+                                               use_aux_pf ? stream_aux_ : nullptr,
+                                               use_aux_pf ? ev_mhc_go_ : nullptr,
+                                               use_aux_pf ? ev_mhc_done_ : nullptr,
+                                               nullptr, nullptr, nullptr, nxt_swz, nxt_nv4, need_nx);
+                if (use_aux_pf) mhc_aux_pending = true;
+                x_att_swz_ready = nxt_any;
+                t_acc(p_mhc);
+            } else {
+                kernels::mhc_post_and_next_pre(h4_ffn_loc, br_ffn_loc, po_ffn_loc, cb_ffn_loc, d_h4_a_,
+                                               pa_ffn_loc, nlw.hc_attn,
+                                               static_cast<const __nv_bfloat16*>(nlw.attn_norm),
+                                               d_pre_b_, d_post_, d_comb_,
+                                               d_emb_, M_next_loc, stream_,
+                                               nullptr, nullptr,
+                                               use_aux_pf ? stream_aux_ : nullptr,
+                                               use_aux_pf ? ev_mhc_go_ : nullptr,
+                                               use_aux_pf ? ev_mhc_done_ : nullptr);
+                if (use_aux_pf) mhc_aux_pending = true;
+                join_mhc_aux();
+                t_acc(p_mhc);
+
+                t_start();
+                const int n_sb_next = M_next / 128;
+                comm_.allgather_bf16(d_h4_a_, d_h4_b_, static_cast<size_t>(M_next_loc) * kHcMult * kHiddenSize, stream_);
+                sb_unpack_u4(d_h4_b_, d_h4_a_, n_sb_next, static_cast<int>((kHcMult * kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+                comm_.allgather_bf16(d_emb_, d_branch_, static_cast<size_t>(M_next_loc) * kHiddenSize, stream_);
+                sb_unpack_u4(d_branch_, d_x_norm_, n_sb_next, static_cast<int>((kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
+                uint4* sc_src = reinterpret_cast<uint4*>(d_branch_);
+                uint4* sc_dst = sc_src + static_cast<size_t>(M_next_loc) * 6ULL;
+                const size_t sc_loc = static_cast<size_t>(M_next_loc) * 6ULL;
+                k_pack_dec_scalars_u4<<<static_cast<int>((sc_loc + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                    reinterpret_cast<const uint4*>(d_pre_b_),
+                    reinterpret_cast<const uint4*>(d_post_),
+                    reinterpret_cast<const uint4*>(d_comb_), sc_src, M_next_loc);
+                comm_.allgather_bytes_gpu(sc_src, sc_dst, sc_loc * 16ULL, stream_);
+                const size_t sc_all = static_cast<size_t>(M_next) * 6ULL;
+                k_sb_unpack_dec_scalars_u4<<<static_cast<int>((sc_all + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                    sc_dst, reinterpret_cast<uint4*>(d_pre_b_),
+                    reinterpret_cast<uint4*>(d_post_), reinterpret_cast<uint4*>(d_comb_),
+                    n_sb_next, dec_rs_b_loc, W);
+                t_acc(p_ar);
+                dec_rs_active = false;
+                x_att_swz_ready = false;
+            }
+            if (ffn_delta > 0) {
+                row_off += ffn_delta;
+                M_cur    = M_next;
+                pos_cur  = start_pos + row_off;
+            }
             continue;
         }
 
@@ -4922,16 +5442,19 @@ int Engine::prefill_piece(int start_pos, int end) const {
     // Wave 4A: On 4x & 2x Spark Engram mode=2 (Rank 0 NVMe), a small 2048-aligned head chunk (default 6144)
     // on long cold prompts (>= 14336) lets Chunk 0's L2..L19 hide Chunk 1's L1 NVMe fetch
     // while keeping prefix-cache boundaries 100% identical across cold/warm turns!
-    if (engram_mode_ == 2 && (weights_.world_size == 4 || weights_.world_size == 2) &&
-        comm_.ring_bulk_ok() && start_pos == 0 && left >= 16384 && max_prefill_chunk_ >= 16384) {
-        static const int head_chunk = []() {
+    if (((engram_mode_ == 2 && (weights_.world_size == 4 || weights_.world_size == 2) && comm_.ring_bulk_ok()) ||
+         (engram_mode_ == 1 && weights_.world_size == 1)) &&
+        start_pos == 0 && left >= 16384 && max_prefill_chunk_ >= 16384) {
+        const int def_hc = (weights_.world_size == 4) ? 10240 : 4096;
+        static const int env_hc = []() {
             const char* e = std::getenv("DS41J_ENGRAM_HEAD_CHUNK");
             if (e && *e) {
                 int v = std::atoi(e);
                 return (v >= 2048) ? (v & ~2047) : 0;
             }
-            return 10240;
+            return -1;
         }();
+        const int head_chunk = (env_hc >= 0) ? env_hc : def_hc;
         if (head_chunk >= 2048 && left >= head_chunk + 8192) return head_chunk;
     }
     const int piece = std::min(left, max_prefill_chunk_);

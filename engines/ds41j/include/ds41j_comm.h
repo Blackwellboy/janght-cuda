@@ -339,9 +339,10 @@ public:
     void finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,
                                    const __nv_bfloat16* d_add_opt = nullptr);
 
-    // Fast P2P Scatter from Rank 0 (`d_src_all_r0 [W * nbytes_per_rank]`) -> rank `r`'s `d_dst_local [nbytes_per_rank]`
-    // (4x less PCIe traffic than bcast for row-sharded Engram!).
+    // Fast P2P/RoCE Scatter from Rank 0 or arbitrary `root` (`d_src_all [W * nbytes_per_rank]`) -> rank `r`'s `d_dst_local [nbytes_per_rank]`
+    // (4x less PCIe/RoCE traffic than bcast for row-sharded Engram & L20 decoder super-blocks!).
     void scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream);
+    void scatter_bytes_from_rank(int root, const void* d_src_all_root, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream);
 
     // GPU-only P2P visibility barrier (100% CUDA-Graph safe; ensures peer writes are visible across GPUs)
     void gpu_barrier(cudaStream_t stream);
