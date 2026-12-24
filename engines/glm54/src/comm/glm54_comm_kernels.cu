@@ -237,6 +237,33 @@ __global__ void __launch_bounds__(256, 4) k_copy_u4_from_nic(
     }
 }
 
+// Single-launch coherent 16B unpack of all 3 TP=4 RS4 peers (cw, ccw, opp) from NIC DMA recv slots!
+__global__ void __launch_bounds__(256, 4) k_copy_3peers_from_nic_u4(
+    void* __restrict__ dst_cw,
+    void* __restrict__ dst_ccw,
+    void* __restrict__ dst_opp,
+    const void* __restrict__ nic_cw,
+    const void* __restrict__ nic_ccw,
+    const void* __restrict__ nic_opp,
+    size_t n_u4
+) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_u4) return;
+    auto ld_cv = [](const uint4* sp) -> uint4 {
+        uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(sp));
+#else
+        v = *sp;
+#endif
+        return v;
+    };
+    reinterpret_cast<uint4*>(dst_cw)[i]  = ld_cv(reinterpret_cast<const uint4*>(nic_cw)  + i);
+    reinterpret_cast<uint4*>(dst_ccw)[i] = ld_cv(reinterpret_cast<const uint4*>(nic_ccw) + i);
+    reinterpret_cast<uint4*>(dst_opp)[i] = ld_cv(reinterpret_cast<const uint4*>(nic_opp) + i);
+}
+
 // Coherent 16B write-through store to pinned UMA RAM read by ConnectX-7 NIC DMA!
 __global__ void __launch_bounds__(256, 4) k_copy_u4_to_nic(
     void* __restrict__ dst_nic_ptr,
@@ -1881,7 +1908,9 @@ __global__ void __launch_bounds__(256, 4) k_comm_ag4_qkv_nr_rows(
     bool is_ring_swa,
     int rank,
     int dcp_rank,
-    int dcp_world)
+    int dcp_world,
+    __nv_bfloat16* __restrict__ d_swa_linear = nullptr,
+    int swa_linear_base = -1)
 {
     constexpr int kShardU4 = 656 / 8; // 82
     __shared__ uint4 s_qkv_u4[4 * kShardU4]; // 5,248 B
@@ -1889,33 +1918,39 @@ __global__ void __launch_bounds__(256, 4) k_comm_ag4_qkv_nr_rows(
 
     const int m   = blockIdx.x;
     const int tid = threadIdx.x;
-    if (tid < kShardU4) {
-        const size_t off = static_cast<size_t>(m) * kShardU4 + tid;
-        auto ld_cv = [](const uint4* p) -> uint4 {
-            uint4 v;
+    auto ld_cv = [](const uint4* p) -> uint4 {
+        uint4 v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
 #else
-            v = *p;
+        v = *p;
 #endif
-            return v;
-        };
-        s_qkv_u4[rank * kShardU4 + tid]             = reinterpret_cast<const uint4*>(d_qkv_shard)[off];
-        s_qkv_u4[((rank + 1) & 3) * kShardU4 + tid] = ld_cv(reinterpret_cast<const uint4*>(d_recv_cw)  + off);
-        s_qkv_u4[((rank + 3) & 3) * kShardU4 + tid] = ld_cv(reinterpret_cast<const uint4*>(d_recv_ccw) + off);
-        s_qkv_u4[((rank + 2) & 3) * kShardU4 + tid] = ld_cv(reinterpret_cast<const uint4*>(d_recv_opp) + off);
+        return v;
+    };
+    const size_t row_off = static_cast<size_t>(m) * kShardU4;
+    if (tid < kShardU4) {
+        s_qkv_u4[rank * kShardU4 + tid]             = reinterpret_cast<const uint4*>(d_qkv_shard)[row_off + tid];
+        s_qkv_u4[((rank + 2) & 3) * kShardU4 + tid] = ld_cv(reinterpret_cast<const uint4*>(d_recv_opp) + row_off + tid);
+    } else if (tid < 2 * kShardU4) {
+        const int u = tid - kShardU4;
+        s_qkv_u4[((rank + 1) & 3) * kShardU4 + u]   = ld_cv(reinterpret_cast<const uint4*>(d_recv_cw)  + row_off + u);
+    } else if (tid < 3 * kShardU4) {
+        const int u = tid - 2 * kShardU4;
+        s_qkv_u4[((rank + 3) & 3) * kShardU4 + u]   = ld_cv(reinterpret_cast<const uint4*>(d_recv_ccw) + row_off + u);
     }
     __syncthreads();
 
     const __nv_bfloat16* row = reinterpret_cast<const __nv_bfloat16*>(s_qkv_u4);
     const int32_t p1d  = pos_1d[m];
     const int32_t psl  = kv_slot_ptr ? kv_slot_ptr[m] : p1d;
-    const bool write_kv = (dcp_world <= 1) || ((psl & (dcp_world - 1)) == dcp_rank);
+    const bool write_kv  = (dcp_world <= 1) || ((psl & (dcp_world - 1)) == dcp_rank);
+    const bool write_lin = (d_swa_linear != nullptr && swa_linear_base >= 0 && p1d >= swa_linear_base);
     const int kv_slot = (dcp_world == 4)
         ? (is_ring_swa ? ((psl >> 2) & ((kLoopSwaCap >> 2) - 1)) : (psl >> 2))
         : (is_ring_swa ? (psl & (kLoopSwaCap - 1)) : psl);
-    __nv_bfloat16* kv_dst = kv_cache + static_cast<size_t>(kv_slot) * kKvCompDim;
+    __nv_bfloat16* kv_dst     = kv_cache + static_cast<size_t>(kv_slot) * kKvCompDim;
+    __nv_bfloat16* kv_lin_dst = write_lin ? (d_swa_linear + static_cast<size_t>(p1d - swa_linear_base) * kKvCompDim) : nullptr;
 
     {
         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(row);
@@ -1954,13 +1989,12 @@ __global__ void __launch_bounds__(256, 4) k_comm_ag4_qkv_nr_rows(
             }
         }
     }
-    if (!write_kv) return;
+    if (!write_kv && !write_lin) return;
     __syncthreads();
 
     {
         const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(row + kQLoraRank);
         const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(kv_nw);
-        __nv_bfloat162* y2       = reinterpret_cast<__nv_bfloat162*>(kv_dst);
         float2 xf = __bfloat1622float2(x2[tid]);
         float sq = fmaf(xf.x, xf.x, xf.y * xf.y);
         #pragma unroll
@@ -1978,7 +2012,9 @@ __global__ void __launch_bounds__(256, 4) k_comm_ag4_qkv_nr_rows(
         float2 wf = __bfloat1622float2(__ldg(w2 + tid));
         float rx = __bfloat162float(__float2bfloat16(xf.x * inv));
         float ry = __bfloat162float(__float2bfloat16(xf.y * inv));
-        y2[tid] = __floats2bfloat162_rn(rx * wf.x, ry * wf.y);
+        const __nv_bfloat162 kv_r = __floats2bfloat162_rn(rx * wf.x, ry * wf.y);
+        if (write_kv)  reinterpret_cast<__nv_bfloat162*>(kv_dst)[tid]     = kv_r;
+        if (write_lin) reinterpret_cast<__nv_bfloat162*>(kv_lin_dst)[tid] = kv_r;
     }
 
     if (tid < 32) {
@@ -1989,8 +2025,16 @@ __global__ void __launch_bounds__(256, 4) k_comm_ag4_qkv_nr_rows(
         float ang    = static_cast<float>(p1d) * inv_f;
         float c      = __bfloat162float(__float2bfloat16(cosf(ang)));
         float s      = __bfloat162float(__float2bfloat16(sinf(ang)));
-        kv_dst[kKvLoraRank + tid]      = __float2bfloat16(k_even * c - k_odd * s);
-        kv_dst[kKvLoraRank + 32 + tid] = __float2bfloat16(k_odd  * c + k_even * s);
+        const __nv_bfloat16 ro0 = __float2bfloat16(k_even * c - k_odd * s);
+        const __nv_bfloat16 ro1 = __float2bfloat16(k_odd  * c + k_even * s);
+        if (write_kv) {
+            kv_dst[kKvLoraRank + tid]      = ro0;
+            kv_dst[kKvLoraRank + 32 + tid] = ro1;
+        }
+        if (write_lin) {
+            kv_lin_dst[kKvLoraRank + tid]      = ro0;
+            kv_lin_dst[kKvLoraRank + 32 + tid] = ro1;
+        }
     }
 }
 
@@ -3133,6 +3177,102 @@ bool DirectComm::allgather_qkv_norm_rope_cache_small_m(
     return true;
 }
 
+bool DirectComm::allgather_qkv_norm_rope_cache_bulk(
+    const __nv_bfloat16* d_qkv_shard,
+    const __nv_bfloat16* d_q_norm,
+    const __nv_bfloat16* d_kv_norm,
+    __nv_bfloat16* d_q_resid,
+    __nv_bfloat16* d_kv_cache_bank,
+    const int32_t* d_pos_1d,
+    int M,
+    bool is_ring_swa,
+    cudaStream_t stream,
+    int dcp_rank,
+    int dcp_world,
+    __nv_bfloat16* d_swa_linear,
+    int swa_linear_base)
+{
+    static const bool env_bulk_qkv = []() {
+        const char* e = std::getenv("GLM54_PF_QKV_FUSE");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst != cudaStreamCaptureStatusNone);
+    if (!env_bulk_qkv || M < 64 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_ || capturing) {
+        return false;
+    }
+    constexpr int kShardElems = kQKvFusedDim / 4; // 656 BF16
+    constexpr int kShardU4    = kShardElems / 8;  // 82 uint4
+    constexpr size_t kRowB    = static_cast<size_t>(kShardElems) * sizeof(__nv_bfloat16); // 1312 B
+    const int max_rows_slot   = static_cast<int>(buf_bytes_ / kRowB);
+    if (max_rows_slot < 64) return false;
+
+    auto* ctrl = static_cast<CommRingCtrl*>(d_ring_ctrl_);
+    // 2-Chunk GPU/NIC Pipelined Ping-Pong for M >= 512 (overlaps GPU stage & unpack behind ConnectX-7 wire!)
+    const int cap_chunk = std::min(max_rows_slot, std::max(256, (M >= 512) ? ((M + 1) / 2) : M));
+    const int n_chunks  = (M + cap_chunk - 1) / cap_chunk;
+    if (n_chunks >= 2) {
+        const int sA = next_slot_ & 1;
+        const int sB = sA ^ 1;
+        auto stage_c = [&](int off_m, int cur_m, int sl) {
+            k_comm_stage_bf16_rows_wt<<<cur_m, 256, 0, stream>>>(
+                d_send_[sl], d_qkv_shard + static_cast<size_t>(off_m) * kShardElems, kShardU4);
+        };
+        auto unpack_c = [&](int off_m, int cur_m, int sl) {
+            k_comm_ag4_qkv_nr_rows<<<cur_m, 256, 0, stream>>>(
+                d_qkv_shard + static_cast<size_t>(off_m) * kShardElems,
+                d_tp4_recv_[sl][0], d_tp4_recv_[sl][1], d_tp4_recv_[sl][2],
+                d_q_norm, d_kv_norm,
+                d_q_resid + static_cast<size_t>(off_m) * kQLoraRank, nullptr,
+                d_kv_cache_bank, d_pos_1d + off_m, nullptr,
+                is_ring_swa, rank_, dcp_rank, dcp_world,
+                d_swa_linear, swa_linear_base);
+        };
+        for (int c = 0; c < n_chunks; c += 2) {
+            const int off0 = c * cap_chunk;
+            const int m0   = std::min(cap_chunk, M - off0);
+            if (c + 1 < n_chunks) {
+                const int off1 = (c + 1) * cap_chunk;
+                const int m1   = std::min(cap_chunk, M - off1);
+                ring_expected_seq_ += 2ULL;
+                stage_c(off0, m0, sA);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), static_cast<uint32_t>(m0 * kRowB), kRingOpXchg);
+                stage_c(off1, m1, sB);
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), static_cast<uint32_t>(m1 * kRowB), kRingOpXchg);
+                unpack_c(off0, m0, sA);
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                unpack_c(off1, m1, sB);
+            } else {
+                const int sl = next_slot_ & 1;
+                next_slot_ ^= 1;
+                ++ring_expected_seq_;
+                stage_c(off0, m0, sl);
+                k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                    nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(m0 * kRowB), kRingOpXchg);
+                unpack_c(off0, m0, sl);
+            }
+        }
+    } else {
+        const int sl = next_slot_ & 1;
+        next_slot_ ^= 1;
+        ++ring_expected_seq_;
+        k_comm_stage_bf16_rows_wt<<<M, 256, 0, stream>>>(d_send_[sl], d_qkv_shard, kShardU4);
+        k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+            nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(M * kRowB), kRingOpXchg);
+        k_comm_ag4_qkv_nr_rows<<<M, 256, 0, stream>>>(
+            d_qkv_shard,
+            d_tp4_recv_[sl][0], d_tp4_recv_[sl][1], d_tp4_recv_[sl][2],
+            d_q_norm, d_kv_norm,
+            d_q_resid, nullptr, d_kv_cache_bank, d_pos_1d, nullptr,
+            is_ring_swa, rank_, dcp_rank, dcp_world,
+            d_swa_linear, swa_linear_base);
+    }
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += static_cast<size_t>(M) * kRowB;
+    return true;
+}
+
 bool DirectComm::allgather_qkv_norm_rope_cache_m1(
     const __nv_bfloat16* d_qkv_shard,
     const __nv_bfloat16* d_q_norm,
@@ -3963,6 +4103,95 @@ __device__ __forceinline__ void comm_store_warp16_scales_wt(uint8_t* dst_sc_warp
     if (lane == 0) comm_st_wt_u4(dst_sc_warp, make_uint4(w0, w1, w2, w3));
 }
 
+__device__ __forceinline__ uint4 comm_pack16_bf16_plus_i32_to_mxfp8(
+    const __nv_bfloat16* src_base, const int32_t* i32_base, float i32_scale, size_t data_off, uint8_t& out_sc)
+{
+    const uint4 xv0 = __ldg(reinterpret_cast<const uint4*>(src_base + data_off));
+    const uint4 xv1 = __ldg(reinterpret_cast<const uint4*>(src_base + data_off + 8ULL));
+    const int4  iv0 = __ldg(reinterpret_cast<const int4*>(i32_base + data_off));
+    const int4  iv1 = __ldg(reinterpret_cast<const int4*>(i32_base + data_off + 4ULL));
+    const int4  iv2 = __ldg(reinterpret_cast<const int4*>(i32_base + data_off + 8ULL));
+    const int4  iv3 = __ldg(reinterpret_cast<const int4*>(i32_base + data_off + 12ULL));
+    float f[16];
+    f[ 0] = fmaf(static_cast<float>(iv0.x), i32_scale, __uint_as_float(xv0.x << 16));
+    f[ 1] = fmaf(static_cast<float>(iv0.y), i32_scale, __uint_as_float(xv0.x & 0xffff0000u));
+    f[ 2] = fmaf(static_cast<float>(iv0.z), i32_scale, __uint_as_float(xv0.y << 16));
+    f[ 3] = fmaf(static_cast<float>(iv0.w), i32_scale, __uint_as_float(xv0.y & 0xffff0000u));
+    f[ 4] = fmaf(static_cast<float>(iv1.x), i32_scale, __uint_as_float(xv0.z << 16));
+    f[ 5] = fmaf(static_cast<float>(iv1.y), i32_scale, __uint_as_float(xv0.z & 0xffff0000u));
+    f[ 6] = fmaf(static_cast<float>(iv1.z), i32_scale, __uint_as_float(xv0.w << 16));
+    f[ 7] = fmaf(static_cast<float>(iv1.w), i32_scale, __uint_as_float(xv0.w & 0xffff0000u));
+    f[ 8] = fmaf(static_cast<float>(iv2.x), i32_scale, __uint_as_float(xv1.x << 16));
+    f[ 9] = fmaf(static_cast<float>(iv2.y), i32_scale, __uint_as_float(xv1.x & 0xffff0000u));
+    f[10] = fmaf(static_cast<float>(iv2.z), i32_scale, __uint_as_float(xv1.y << 16));
+    f[11] = fmaf(static_cast<float>(iv2.w), i32_scale, __uint_as_float(xv1.y & 0xffff0000u));
+    f[12] = fmaf(static_cast<float>(iv3.x), i32_scale, __uint_as_float(xv1.z << 16));
+    f[13] = fmaf(static_cast<float>(iv3.y), i32_scale, __uint_as_float(xv1.z & 0xffff0000u));
+    f[14] = fmaf(static_cast<float>(iv3.z), i32_scale, __uint_as_float(xv1.w << 16));
+    f[15] = fmaf(static_cast<float>(iv3.w), i32_scale, __uint_as_float(xv1.w & 0xffff0000u));
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(f[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    out_sc = comm_ceil_pow2_ue8m0(fmaxf(amax, 1e-4f) * (1.0f / 448.0f));
+    const float inv = __uint_as_float(static_cast<uint32_t>(254u - out_sc) << 23);
+    uint4 out4;
+    out4.x = comm_f32x2_to_e4m3x2(f[ 0] * inv, f[ 1] * inv) | (comm_f32x2_to_e4m3x2(f[ 2] * inv, f[ 3] * inv) << 16);
+    out4.y = comm_f32x2_to_e4m3x2(f[ 4] * inv, f[ 5] * inv) | (comm_f32x2_to_e4m3x2(f[ 6] * inv, f[ 7] * inv) << 16);
+    out4.z = comm_f32x2_to_e4m3x2(f[ 8] * inv, f[ 9] * inv) | (comm_f32x2_to_e4m3x2(f[10] * inv, f[11] * inv) << 16);
+    out4.w = comm_f32x2_to_e4m3x2(f[12] * inv, f[13] * inv) | (comm_f32x2_to_e4m3x2(f[14] * inv, f[15] * inv) << 16);
+    return out4;
+}
+
+// Wave G6d.5: Fused MoE (sh_down BF16 + routed i32 * scale) -> RS4 MXFP8 staging (eliminates 100 MB/layer roundtrip!)
+__global__ void __launch_bounds__(256, 4) k_stage_rs4_bf16_plus_i32_to_mxfp8(
+    uint8_t* __restrict__ send_cw,
+    uint8_t* __restrict__ send_ccw,
+    const __nv_bfloat16* __restrict__ in_cw,
+    const __nv_bfloat16* __restrict__ in_ccw,
+    const __nv_bfloat16* __restrict__ in_opp,
+    const int32_t* __restrict__ i32_cw,
+    const int32_t* __restrict__ i32_ccw,
+    const int32_t* __restrict__ i32_opp,
+    float i32_scale,
+    size_t cur_e, size_t s_pack, size_t s0_bytes
+) {
+    const size_t tid_g    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t data_off = tid_g * 16ULL;
+    if (data_off >= cur_e) return;
+    const int    lane     = threadIdx.x & 31;
+    const size_t warp_blk = (tid_g >> 5) * 16ULL;
+
+    uint8_t sc_cw = 127u, sc_ccw = 127u, sc_opp = 127u;
+    const uint4 o_cw  = comm_pack16_bf16_plus_i32_to_mxfp8(in_cw,  i32_cw,  i32_scale, data_off, sc_cw);
+    const uint4 o_ccw = comm_pack16_bf16_plus_i32_to_mxfp8(in_ccw, i32_ccw, i32_scale, data_off, sc_ccw);
+    const uint4 o_opp = comm_pack16_bf16_plus_i32_to_mxfp8(in_opp, i32_opp, i32_scale, data_off, sc_opp);
+
+    comm_st_wt_u4(send_cw  + data_off, o_cw);
+    comm_st_wt_u4(send_ccw + data_off, o_ccw);
+    if (data_off < s0_bytes) {
+        comm_st_wt_u4(send_cw  + s_pack + data_off, o_opp);
+    } else {
+        comm_st_wt_u4(send_ccw + s_pack + (data_off - s0_bytes), o_opp);
+    }
+    comm_store_warp16_scales_wt(send_cw  + cur_e + warp_blk, sc_cw,  lane);
+    comm_store_warp16_scales_wt(send_ccw + cur_e + warp_blk, sc_ccw, lane);
+    comm_store_warp16_scales_wt(send_ccw + s_pack + (cur_e + warp_blk - s0_bytes), sc_opp, lane);
+}
+
+// Wave G6d.5: Fallback helper to add scaled int32 MoE accumulator into BF16 buffer
+__global__ void __launch_bounds__(256, 4) k_add_i32_scaled_to_bf16_opt(
+    __nv_bfloat16* __restrict__ d_out, const int32_t* __restrict__ d_i32, float scale, size_t n_elems
+) {
+    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 2ULL;
+    if (i + 1ULL >= n_elems) return;
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(d_out + i);
+    const int2 b = __ldg(reinterpret_cast<const int2*>(d_i32 + i));
+    *reinterpret_cast<__nv_bfloat162*>(d_out + i) = __floats2bfloat162_rn(
+        fmaf(static_cast<float>(b.x), scale, __bfloat162float(a.x)),
+        fmaf(static_cast<float>(b.y), scale, __bfloat162float(a.y)));
+}
+
 // Wave 2I: Coalesced 16B st.global.wt + 1-cycle PTX cvt.e4m3x2 + 16B warp-packed scale stores!
 // Pack 32-elem BF16 blocks from 3 remote peer shards directly into RoceTp4 RS4 CW/CCW NIC send buffers
 // (cur_e % 2048 == 0 => warp covers 512 elems = 16 blocks, 100% 16B-aligned!).
@@ -4118,7 +4347,7 @@ __global__ void __launch_bounds__(256, 4) k_reduce_mxfp8_quad_ordered_to_bf16(
     reduce_half8(cw4.z, cw4.w, ccw4.z, ccw4.w, opp4.z, opp4.w, idx + 8ULL);
 }
 
-// Wave G3c+G5.2c: Fused RS4 quad-reduce -> write reduced BF16 (or add into d_h_mine!) AND stage MXFP8 for AG4!
+// Wave G3c+G5.2c+G6d.5: Fused RS4 quad-reduce (+ optional routed MoE i32 add!) -> write reduced BF16 (or add into d_h_mine!) AND stage MXFP8 for AG4!
 __global__ void __launch_bounds__(256, 4) k_reduce_mxfp8_quad_to_bf16_and_mxfp8(
     __nv_bfloat16* __restrict__ d_mine_bf16,
     __nv_bfloat16* __restrict__ d_h_mine, // optional: if non-null, d_h_mine += reduced instead of writing d_mine_bf16!
@@ -4126,7 +4355,9 @@ __global__ void __launch_bounds__(256, 4) k_reduce_mxfp8_quad_to_bf16_and_mxfp8(
     const uint8_t* __restrict__ p_cw,
     const uint8_t* __restrict__ p_ccw,
     const uint8_t* __restrict__ p_opp,
-    size_t cur_e, int rank
+    size_t cur_e, int rank,
+    const int32_t* __restrict__ d_i32_mine = nullptr,
+    float i32_scale = 0.0f
 ) {
     const size_t tid_g = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t idx   = tid_g * 16ULL;
@@ -4150,6 +4381,18 @@ __global__ void __launch_bounds__(256, 4) k_reduce_mxfp8_quad_to_bf16_and_mxfp8(
         fl[2] = __uint_as_float(loc4.y << 16); fl[3] = __uint_as_float(loc4.y & 0xffff0000u);
         fl[4] = __uint_as_float(loc4.z << 16); fl[5] = __uint_as_float(loc4.z & 0xffff0000u);
         fl[6] = __uint_as_float(loc4.w << 16); fl[7] = __uint_as_float(loc4.w & 0xffff0000u);
+        if (d_i32_mine != nullptr) {
+            const int4 iv0 = __ldg(reinterpret_cast<const int4*>(d_i32_mine + off8));
+            const int4 iv1 = __ldg(reinterpret_cast<const int4*>(d_i32_mine + off8 + 4ULL));
+            fl[0] = fmaf(static_cast<float>(iv0.x), i32_scale, fl[0]);
+            fl[1] = fmaf(static_cast<float>(iv0.y), i32_scale, fl[1]);
+            fl[2] = fmaf(static_cast<float>(iv0.z), i32_scale, fl[2]);
+            fl[3] = fmaf(static_cast<float>(iv0.w), i32_scale, fl[3]);
+            fl[4] = fmaf(static_cast<float>(iv1.x), i32_scale, fl[4]);
+            fl[5] = fmaf(static_cast<float>(iv1.y), i32_scale, fl[5]);
+            fl[6] = fmaf(static_cast<float>(iv1.z), i32_scale, fl[6]);
+            fl[7] = fmaf(static_cast<float>(iv1.w), i32_scale, fl[7]);
+        }
         auto unpack8 = [](uint32_t u0, uint32_t u1, float sc, float out[8]) {
             const float2 f0 = comm_fp8x2_to_f32x2(static_cast<uint16_t>(u0 & 0xFFFFu));
             const float2 f1 = comm_fp8x2_to_f32x2(static_cast<uint16_t>(u0 >> 16));
@@ -4758,10 +5001,24 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
                                             __nv_bfloat16* d_h_res,
                                             const __nv_bfloat16* d_norm_w,
                                             __nv_bfloat16* d_norm_out,
-                                            float eps) {
-    if (world_size_ <= 1 || count == 0) return false;
+                                            float eps,
+                                            const int32_t* d_add_i32,
+                                            float i32_scale) {
+    if (world_size_ <= 1 || count == 0) {
+        if (d_add_i32 != nullptr && count > 0) {
+            const size_t n_pairs = count >> 1;
+            k_add_i32_scaled_to_bf16_opt<<<static_cast<int>((n_pairs + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_buf, d_add_i32, i32_scale, count);
+        }
+        return false;
+    }
     if (world_size_ != 4 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_ ||
         (count & 8191ULL) != 0ULL || !u4_aligned(d_buf, d_buf, count * sizeof(__nv_bfloat16))) {
+        if (d_add_i32 != nullptr) {
+            const size_t n_pairs = count >> 1;
+            k_add_i32_scaled_to_bf16_opt<<<static_cast<int>((n_pairs + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_buf, d_add_i32, i32_scale, count);
+        }
         allreduce_bf16_inplace(d_buf, count, stream);
         if (d_h_res != nullptr) {
             const size_t n_pairs = count >> 1;
@@ -4775,6 +5032,11 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
     __nv_bfloat16* p_ccw  = d_buf + static_cast<size_t>((rank_ + 3) & 3) * per_rank;
     __nv_bfloat16* p_opp  = d_buf + static_cast<size_t>((rank_ + 2) & 3) * per_rank;
 
+    const int32_t* i_mine = d_add_i32 ? (d_add_i32 + static_cast<size_t>(rank_) * per_rank) : nullptr;
+    const int32_t* i_cw   = d_add_i32 ? (d_add_i32 + static_cast<size_t>((rank_ + 1) & 3) * per_rank) : nullptr;
+    const int32_t* i_ccw  = d_add_i32 ? (d_add_i32 + static_cast<size_t>((rank_ + 3) & 3) * per_rank) : nullptr;
+    const int32_t* i_opp  = d_add_i32 ? (d_add_i32 + static_cast<size_t>((rank_ + 2) & 3) * per_rank) : nullptr;
+
     __nv_bfloat16* h_mine = d_h_res ? (d_h_res + static_cast<size_t>(rank_) * per_rank) : nullptr;
     __nv_bfloat16* h_cw   = d_h_res ? (d_h_res + static_cast<size_t>((rank_ + 1) & 3) * per_rank) : p_cw;
     __nv_bfloat16* h_ccw  = d_h_res ? (d_h_res + static_cast<size_t>((rank_ + 3) & 3) * per_rank) : p_ccw;
@@ -4786,21 +5048,21 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
         const char* e = std::getenv("GLM54_AR_FUSE_NORM");
         return (e && *e) ? (std::atoi(e) != 0) : false;
     }();
-    const bool fuse_norm  = (env_fuse_norm && d_h_res != nullptr && d_norm_w != nullptr && d_norm_out != nullptr &&
-                             per_rank <= cap_e && (per_rank % kHiddenSize) == 0ULL &&
-                             u4_aligned(d_h_res, d_norm_out, count * sizeof(__nv_bfloat16)));
-    __nv_bfloat16* n_mine = fuse_norm ? (d_norm_out + static_cast<size_t>(rank_) * per_rank) : nullptr;
-    __nv_bfloat16* n_cw   = fuse_norm ? (d_norm_out + static_cast<size_t>((rank_ + 1) & 3) * per_rank) : nullptr;
-    __nv_bfloat16* n_ccw  = fuse_norm ? (d_norm_out + static_cast<size_t>((rank_ + 3) & 3) * per_rank) : nullptr;
-    __nv_bfloat16* n_opp  = fuse_norm ? (d_norm_out + static_cast<size_t>((rank_ + 2) & 3) * per_rank) : nullptr;
+    const bool can_fuse_norm_base = (env_fuse_norm && d_h_res != nullptr && d_norm_w != nullptr && d_norm_out != nullptr &&
+                                     (per_rank % kHiddenSize) == 0ULL &&
+                                     u4_aligned(d_h_res, d_norm_out, count * sizeof(__nv_bfloat16)));
+    const bool fuse_norm  = can_fuse_norm_base && per_rank <= cap_e;
+    __nv_bfloat16* n_mine = can_fuse_norm_base ? (d_norm_out + static_cast<size_t>(rank_) * per_rank) : nullptr;
+    __nv_bfloat16* n_cw   = can_fuse_norm_base ? (d_norm_out + static_cast<size_t>((rank_ + 1) & 3) * per_rank) : nullptr;
+    __nv_bfloat16* n_ccw  = can_fuse_norm_base ? (d_norm_out + static_cast<size_t>((rank_ + 3) & 3) * per_rank) : nullptr;
+    __nv_bfloat16* n_opp  = can_fuse_norm_base ? (d_norm_out + static_cast<size_t>((rank_ + 2) & 3) * per_rank) : nullptr;
 
-    // Wave G6d.3: 2/4-Chunk GPU/NIC Pipelined Ping-Pong RoCE AllReduce (0-ULP bit-exact, -270 to -315 ms @ 4K!)
-    // Overlaps GPU stage/reduce/unpack on idle slot (s^1) behind active ConnectX-7 RS4/XCHG wire transfer on slot (s)!
+    // Wave G6d.3+G6d.4: 2/4-Chunk GPU/NIC Pipelined Ping-Pong RoCE AllReduce + Fused Residual & RMSNorm (-360 ms @ 4K!)
     static const bool env_ar_pipe = []() {
         const char* e = std::getenv("GLM54_AR_PIPE");
         return (e && *e) ? (std::atoi(e) != 0) : true;
     }();
-    if (env_ar_pipe && !fuse_norm && !stream_capturing(stream) && per_rank >= 1048576ULL) {
+    if (env_ar_pipe && !stream_capturing(stream) && per_rank >= 1048576ULL) {
         const size_t n_chunks = (per_rank >= 4194304ULL && (per_rank & 8191ULL) == 0ULL && (per_rank >> 2) <= cap_e)
                               ? 4ULL
                               : (((per_rank & 4095ULL) == 0ULL && (per_rank >> 1) <= cap_e) ? 2ULL : 0ULL);
@@ -4809,6 +5071,8 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
             const size_t s_pack  = chunk_e + (chunk_e >> 5);
             const size_t s0_b    = (s_pack / 2ULL) & ~size_t{63};
             const int grid       = static_cast<int>(((chunk_e >> 4) + 255ULL) / 256ULL);
+            const bool pipe_fuse_norm = can_fuse_norm_base && ((chunk_e % kHiddenSize) == 0ULL);
+            const int chunk_rows = pipe_fuse_norm ? static_cast<int>(chunk_e / kHiddenSize) : 0;
             const int s0         = next_slot_ & 1;
             // Zero-race 4-slot RDMA schedule (sA, sB, sC, sD) = (s0, 2, s0^1, 3):
             // Every one-sided RDMA recv slot is separated by >= 2 synchronous ring barriers before reuse!
@@ -4833,23 +5097,48 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
 
             auto launch_stage = [&](size_t c, int sl) {
                 const size_t off = c * chunk_e;
-                k_stage_rs4_bf16_to_mxfp8<<<grid, 256, 0, stream>>>(
-                    static_cast<uint8_t*>(d_send_[sl]), static_cast<uint8_t*>(d_tp4_send_ccw_[sl]),
-                    p_cw + off, p_ccw + off, p_opp + off, chunk_e, s_pack, s0_b);
+                if (d_add_i32 != nullptr) {
+                    k_stage_rs4_bf16_plus_i32_to_mxfp8<<<grid, 256, 0, stream>>>(
+                        static_cast<uint8_t*>(d_send_[sl]), static_cast<uint8_t*>(d_tp4_send_ccw_[sl]),
+                        p_cw + off, p_ccw + off, p_opp + off,
+                        i_cw + off, i_ccw + off, i_opp + off, i32_scale, chunk_e, s_pack, s0_b);
+                } else {
+                    k_stage_rs4_bf16_to_mxfp8<<<grid, 256, 0, stream>>>(
+                        static_cast<uint8_t*>(d_send_[sl]), static_cast<uint8_t*>(d_tp4_send_ccw_[sl]),
+                        p_cw + off, p_ccw + off, p_opp + off, chunk_e, s_pack, s0_b);
+                }
             };
             auto launch_red = [&](size_t c, int rs_sl, int ag_sl) {
                 const size_t off = c * chunk_e;
-                k_reduce_mxfp8_quad_to_bf16_and_mxfp8<<<grid, 256, 0, stream>>>(
-                    p_mine + off, h_mine ? (h_mine + off) : nullptr,
-                    static_cast<uint8_t*>(d_send_[ag_sl]),
-                    static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][0]),
-                    static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][1]),
-                    static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][2]),
-                    chunk_e, rank_);
+                if (pipe_fuse_norm && d_add_i32 == nullptr) {
+                    k_reduce_mxfp8_quad_to_bf16_and_mxfp8_res_rmsnorm<<<chunk_rows, 384, 0, stream>>>(
+                        p_mine + off, h_mine + off, d_norm_w, n_mine + off,
+                        static_cast<uint8_t*>(d_send_[ag_sl]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][0]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][1]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][2]),
+                        chunk_e, rank_, eps);
+                } else {
+                    k_reduce_mxfp8_quad_to_bf16_and_mxfp8<<<grid, 256, 0, stream>>>(
+                        p_mine + off, h_mine ? (h_mine + off) : nullptr,
+                        static_cast<uint8_t*>(d_send_[ag_sl]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][0]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][1]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[rs_sl][2]),
+                        chunk_e, rank_, i_mine ? (i_mine + off) : nullptr, i32_scale);
+                }
             };
             auto launch_unpack = [&](size_t c, int sl) {
                 const size_t off = c * chunk_e;
-                if (d_h_res != nullptr) {
+                if (pipe_fuse_norm) {
+                    k_unpack_mxfp8_tp4_all3_res_rmsnorm<<<dim3(chunk_rows, 3), 384, 0, stream>>>(
+                        h_cw + off, h_ccw + off, h_opp + off,
+                        n_cw + off, n_ccw + off, n_opp + off, d_norm_w,
+                        static_cast<const uint8_t*>(d_tp4_recv_[sl][0]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[sl][1]),
+                        static_cast<const uint8_t*>(d_tp4_recv_[sl][2]),
+                        chunk_e, eps);
+                } else if (d_h_res != nullptr) {
                     k_unpack_mxfp8_tp4_all3<true><<<grid, 256, 0, stream>>>(
                         h_cw + off, h_ccw + off, h_opp + off,
                         static_cast<const uint8_t*>(d_tp4_recv_[sl][0]),
@@ -4909,7 +5198,7 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
             }
             stats_.allreduce_calls += 2;
             stats_.allreduce_bytes += 2ULL * (per_rank + (per_rank >> 5));
-            return false;
+            return pipe_fuse_norm && (d_add_i32 == nullptr);
         }
     }
 
@@ -4932,15 +5221,22 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
         static thread_local bool cp_init = false;
         const bool do_cp = cprof && rank_ == 0 && !stream_capturing(stream);
         if (do_cp) { if (!cp_init) { for (auto& e : cp_ev) cudaEventCreate(&e); cp_init = true; } cudaEventRecord(cp_ev[0], stream); }
-        k_stage_rs4_bf16_to_mxfp8<<<grid, 256, 0, stream>>>(
-            static_cast<uint8_t*>(d_send_[slot_rs]), static_cast<uint8_t*>(d_tp4_send_ccw_[slot_rs]),
-            p_cw + off_e, p_ccw + off_e, p_opp + off_e, cur_e, s_pack, s0_b);
+        if (d_add_i32 != nullptr) {
+            k_stage_rs4_bf16_plus_i32_to_mxfp8<<<grid, 256, 0, stream>>>(
+                static_cast<uint8_t*>(d_send_[slot_rs]), static_cast<uint8_t*>(d_tp4_send_ccw_[slot_rs]),
+                p_cw + off_e, p_ccw + off_e, p_opp + off_e,
+                i_cw + off_e, i_ccw + off_e, i_opp + off_e, i32_scale, cur_e, s_pack, s0_b);
+        } else {
+            k_stage_rs4_bf16_to_mxfp8<<<grid, 256, 0, stream>>>(
+                static_cast<uint8_t*>(d_send_[slot_rs]), static_cast<uint8_t*>(d_tp4_send_ccw_[slot_rs]),
+                p_cw + off_e, p_ccw + off_e, p_opp + off_e, cur_e, s_pack, s0_b);
+        }
         if (do_cp) cudaEventRecord(cp_ev[1], stream);
         k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
             nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
             static_cast<uint32_t>(slot_rs), static_cast<uint32_t>(s_pack), kRingOpRS4);
         if (do_cp) cudaEventRecord(cp_ev[2], stream);
-        if (fuse_norm) {
+        if (fuse_norm && d_add_i32 == nullptr) {
             const int n_rows = static_cast<int>(cur_e / kHiddenSize);
             k_reduce_mxfp8_quad_to_bf16_and_mxfp8_res_rmsnorm<<<n_rows, 384, 0, stream>>>(
                 p_mine, h_mine, d_norm_w, n_mine,
@@ -4957,7 +5253,7 @@ bool DirectComm::allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, 
                 static_cast<const uint8_t*>(d_tp4_recv_[slot_rs][0]),
                 static_cast<const uint8_t*>(d_tp4_recv_[slot_rs][1]),
                 static_cast<const uint8_t*>(d_tp4_recv_[slot_rs][2]),
-                cur_e, rank_);
+                cur_e, rank_, i_mine ? (i_mine + off_e) : nullptr, i32_scale);
         }
         if (do_cp) cudaEventRecord(cp_ev[3], stream);
         k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
@@ -5169,6 +5465,588 @@ void DirectComm::scatter_bytes_from_rank(int root, const void* d_src_all_root, v
 
 void DirectComm::scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream) {
     scatter_bytes_from_rank(0, d_src_all_r0, d_dst_local, nbytes_per_rank, stream);
+}
+
+bool DirectComm::alltoall_bytes_tp4(const void* d_in_4r, void* d_out_4r, size_t nbytes_per_peer, cudaStream_t stream) {
+    if (nbytes_per_peer == 0) return true;
+    if (world_size_ != 4 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_ ||
+        stream_capturing(stream) || (nbytes_per_peer & 15ULL) != 0ULL ||
+        !u4_aligned(d_in_4r, d_out_4r, nbytes_per_peer)) {
+        return false;
+    }
+    const uint8_t* in_b  = static_cast<const uint8_t*>(d_in_4r);
+    uint8_t*       out_b = static_cast<uint8_t*>(d_out_4r);
+    const uint8_t* in_loc  = in_b  + static_cast<size_t>(rank_) * nbytes_per_peer;
+    uint8_t*       out_loc = out_b + static_cast<size_t>(rank_) * nbytes_per_peer;
+    const uint8_t* in_cw   = in_b  + static_cast<size_t>((rank_ + 1) & 3) * nbytes_per_peer;
+    const uint8_t* in_ccw  = in_b  + static_cast<size_t>((rank_ + 3) & 3) * nbytes_per_peer;
+    const uint8_t* in_opp  = in_b  + static_cast<size_t>((rank_ + 2) & 3) * nbytes_per_peer;
+    uint8_t*       out_cw  = out_b + static_cast<size_t>((rank_ + 1) & 3) * nbytes_per_peer;
+    uint8_t*       out_ccw = out_b + static_cast<size_t>((rank_ + 3) & 3) * nbytes_per_peer;
+    uint8_t*       out_opp = out_b + static_cast<size_t>((rank_ + 2) & 3) * nbytes_per_peer;
+
+    const size_t max_cur = (buf_bytes_ / 2ULL) & ~size_t{255};
+    const size_t half_b  = (((nbytes_per_peer + 1ULL) / 2ULL) + 63ULL) & ~size_t{63};
+    const size_t cap_cur = std::min(max_cur, (nbytes_per_peer >= 262144ULL) ? half_b : nbytes_per_peer);
+    const size_t n_chunks = (nbytes_per_peer + cap_cur - 1ULL) / cap_cur;
+    auto* ctrl = static_cast<CommRingCtrl*>(d_ring_ctrl_);
+
+    auto stage_c = [&](size_t off, size_t cur, int sl) {
+        const size_t s0     = (cur >= 128ULL) ? ((cur / 2ULL) & ~63ULL) : cur;
+        const size_t cur_u4 = cur >> 4;
+        const size_t s0_u4  = s0 >> 4;
+        const size_t n_max  = cur_u4 + std::max(s0_u4, cur_u4 - s0_u4);
+        k_stage_rs4_u4<<<static_cast<int>((n_max + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_send_[sl], d_tp4_send_ccw_[sl],
+            in_cw + off, in_ccw + off, in_opp + off, cur_u4, s0_u4);
+    };
+    auto unpack_c = [&](size_t off, size_t cur, int sl) {
+        const size_t cur_u4 = cur >> 4;
+        k_copy_3peers_from_nic_u4<<<static_cast<int>((cur_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+            out_cw + off, out_ccw + off, out_opp + off,
+            d_tp4_recv_[sl][0], d_tp4_recv_[sl][1], d_tp4_recv_[sl][2], cur_u4);
+    };
+    auto local_copy = [&]() {
+        if (out_loc != in_loc) {
+            const size_t loc_u4 = nbytes_per_peer >> 4;
+            k_copy_u4<<<static_cast<int>((loc_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(out_loc, in_loc, loc_u4);
+        }
+    };
+
+    if (n_chunks >= 2ULL) {
+        const int sA = next_slot_ & 1;
+        const int sB = sA ^ 1;
+        for (size_t c = 0; c < n_chunks; c += 2ULL) {
+            const size_t off0 = c * cap_cur;
+            const size_t cur0 = std::min(cap_cur, nbytes_per_peer - off0);
+            if (c + 1ULL < n_chunks) {
+                const size_t off1 = (c + 1ULL) * cap_cur;
+                const size_t cur1 = std::min(cap_cur, nbytes_per_peer - off1);
+                ring_expected_seq_ += 2ULL;
+                stage_c(off0, cur0, sA);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), static_cast<uint32_t>(cur0), kRingOpRS4);
+                stage_c(off1, cur1, sB);
+                if (c == 0ULL) local_copy();
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), static_cast<uint32_t>(cur1), kRingOpRS4);
+                unpack_c(off0, cur0, sA);
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                unpack_c(off1, cur1, sB);
+            } else {
+                const int sl = next_slot_ & 1;
+                next_slot_ ^= 1;
+                ++ring_expected_seq_;
+                stage_c(off0, cur0, sl);
+                k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                    nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(cur0), kRingOpRS4);
+                unpack_c(off0, cur0, sl);
+            }
+        }
+    } else {
+        const int sl = next_slot_ & 1;
+        next_slot_ ^= 1;
+        ++ring_expected_seq_;
+        stage_c(0ULL, nbytes_per_peer, sl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(nbytes_per_peer), kRingOpRS4);
+        local_copy();
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        unpack_c(0ULL, nbytes_per_peer, sl);
+    }
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += nbytes_per_peer;
+    return true;
+}
+
+namespace {
+
+__device__ __forceinline__ float uly_warp_max(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t uly_pack_e4m3x4(float f0, float f1, float f2, float f3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t lo, hi;
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}" : "=r"(lo) : "f"(f0), "f"(f1));
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}" : "=r"(hi) : "f"(f2), "f"(f3));
+    return lo | (hi << 16);
+#else
+    __nv_fp8x4_e4m3 p(make_float4(fminf(fmaxf(f0, -448.0f), 448.0f), fminf(fmaxf(f1, -448.0f), 448.0f),
+                                  fminf(fmaxf(f2, -448.0f), 448.0f), fminf(fmaxf(f3, -448.0f), 448.0f)));
+    return static_cast<uint32_t>(p.__x);
+#endif
+}
+
+template <bool WRITE_THROUGH>
+__device__ __forceinline__ void uly_quant_one_query_16h(
+    const __nv_bfloat16* __restrict__ q_abs,
+    const __nv_bfloat16* __restrict__ q_full,
+    uint8_t* __restrict__ dst_q,
+    int m, int wid, int lane)
+{
+    constexpr float kUlyAttnScale = 0.0625f; // 1 / sqrt(256) == kAttnScale
+    auto st_u2 = [](uint2* dp, uint2 v) {
+        if constexpr (WRITE_THROUGH) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" :: "l"(dp), "r"(v.x), "r"(v.y));
+#else
+            *dp = v;
+#endif
+        } else {
+            *dp = v;
+        }
+    };
+    #pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int hl = wid * 2 + rr;
+        const size_t mh = static_cast<size_t>(m) * 16ULL + hl;
+        const __nv_bfloat16* qa  = q_abs  + mh * kKvLoraRank;
+        const __nv_bfloat16* qrp = q_full + mh * kQkHeadDim + kQkNopeHeadDim;
+        uint8_t* dst = dst_q + static_cast<size_t>(hl) * 592ULL;
+
+        float nmx = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const uint4 qv = __ldg(reinterpret_cast<const uint4*>(qa) + c * 32 + lane);
+            const auto* p  = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __bfloat1622float2(p[j]);
+                nmx = fmaxf(nmx, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        nmx = uly_warp_max(nmx);
+        const float nsc = fmaxf(nmx, 1e-6f) * (1.0f / 448.0f), ninv = 1.0f / nsc;
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const uint4 qv = __ldg(reinterpret_cast<const uint4*>(qa) + c * 32 + lane);
+            const auto* p  = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            const float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
+            const float2 f2 = __bfloat1622float2(p[2]), f3 = __bfloat1622float2(p[3]);
+            const uint2 pk = make_uint2(
+                uly_pack_e4m3x4(f0.x * ninv, f0.y * ninv, f1.x * ninv, f1.y * ninv),
+                uly_pack_e4m3x4(f2.x * ninv, f2.y * ninv, f3.x * ninv, f3.y * ninv));
+            st_u2(reinterpret_cast<uint2*>(dst + (c * 32 + lane) * 8), pk);
+        }
+        const float2 rf = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(qrp) + lane));
+        const float rmx = uly_warp_max(fmaxf(fabsf(rf.x), fabsf(rf.y)));
+        const float rsc = fmaxf(rmx, 1e-6f) * (1.0f / 448.0f), rinv = 1.0f / rsc;
+        const uint32_t rp = uly_pack_e4m3x4(rf.x * rinv, rf.y * rinv, 0.0f, 0.0f);
+        if constexpr (WRITE_THROUGH) {
+            const uint32_t rp_hi = __shfl_down_sync(0xFFFFFFFFu, rp, 1);
+            const uint32_t rp_w  = (rp & 0xFFFFu) | ((rp_hi & 0xFFFFu) << 16);
+            const uint32_t rp_w2 = __shfl_down_sync(0xFFFFFFFFu, rp_w, 2);
+            if ((lane & 3) == 0) {
+                st_u2(reinterpret_cast<uint2*>(dst + kKvLoraRank + (lane >> 2) * 8), make_uint2(rp_w, rp_w2));
+            }
+        } else {
+            *reinterpret_cast<uint16_t*>(dst + kKvLoraRank + lane * 2) = static_cast<uint16_t>(rp & 0xFFFFu);
+        }
+        if (lane == 0) {
+            const float2 sc2 = make_float2(nsc * kUlyAttnScale, rsc * kUlyAttnScale);
+            st_u2(reinterpret_cast<uint2*>(dst + 576), *reinterpret_cast<const uint2*>(&sc2));
+            st_u2(reinterpret_cast<uint2*>(dst + 584), make_uint2(0u, 0u));
+        }
+    }
+}
+
+// Fused Q_abs+Q_rope E4M3 quantize directly into write-through RS4 CW/CCW NIC staging buffers (ZERO d_q_snd!)
+__global__ __launch_bounds__(256, 4)
+void k_stage_rs4_q_ulysses(
+    uint8_t* __restrict__ dst_cw,
+    uint8_t* __restrict__ dst_ccw,
+    const __nv_bfloat16* __restrict__ q_abs,
+    const __nv_bfloat16* __restrict__ q_full,
+    int M_q, int off_mq, int cur_mq, int rank)
+{
+    const int mq_in = blockIdx.x;
+    const int peer  = blockIdx.y; // 0=cw, 1=ccw, 2=opp
+    if (mq_in >= cur_mq) return;
+    constexpr size_t kQBytes = 16ULL * 592ULL; // 9,472 B = 148 * 64 B!
+    const int dst_r = (peer == 0) ? ((rank + 1) & 3) : ((peer == 1) ? ((rank + 3) & 3) : ((rank + 2) & 3));
+    const int m     = dst_r * M_q + off_mq + mq_in;
+    const size_t cur_bytes = static_cast<size_t>(cur_mq) * kQBytes;
+    const int half_mq      = cur_mq >> 1;
+    uint8_t* dst_q = nullptr;
+    if (peer == 0) {
+        dst_q = dst_cw + static_cast<size_t>(mq_in) * kQBytes;
+    } else if (peer == 1) {
+        dst_q = dst_ccw + static_cast<size_t>(mq_in) * kQBytes;
+    } else if (mq_in < half_mq) {
+        dst_q = dst_cw + cur_bytes + static_cast<size_t>(mq_in) * kQBytes;
+    } else {
+        dst_q = dst_ccw + cur_bytes + static_cast<size_t>(mq_in - half_mq) * kQBytes;
+    }
+    uly_quant_one_query_16h<true>(q_abs, q_full, dst_q, m, threadIdx.x >> 5, threadIdx.x & 31);
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_quant_local_q_ulysses(
+    uint8_t* __restrict__ dst_loc,
+    const __nv_bfloat16* __restrict__ q_abs,
+    const __nv_bfloat16* __restrict__ q_full,
+    int M_q, int rank)
+{
+    const int mq = blockIdx.x;
+    if (mq >= M_q) return;
+    const int m = rank * M_q + mq;
+    uly_quant_one_query_16h<false>(q_abs, q_full, dst_loc + static_cast<size_t>(mq) * 16ULL * 592ULL,
+                                   m, threadIdx.x >> 5, threadIdx.x & 31);
+}
+
+} // namespace
+
+bool DirectComm::alltoall_q_ulysses_tp4(
+    const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_full,
+    void* d_q_recv_4r, int M, cudaStream_t stream)
+{
+    if (M <= 0) return true;
+    if (world_size_ != 4 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_ ||
+        stream_capturing(stream) || (M & 7) != 0) {
+        return false;
+    }
+    const int M_q = M >> 2;
+    constexpr size_t kQBytes = 16ULL * 592ULL; // 9,472 B
+    const size_t nbytes_per_peer = static_cast<size_t>(M_q) * kQBytes;
+    const size_t max_cur_b = (buf_bytes_ / 2ULL) & ~size_t{255};
+    const int max_mq       = static_cast<int>(max_cur_b / kQBytes) & ~1; // MUST be even so s0 lands on exact query boundary!
+    if (max_mq < 2) return false;
+    const int half_mq  = ((M_q + 1) / 2 + 1) & ~1;
+    const int cap_mq   = std::min(max_mq, (M_q >= 32) ? half_mq : M_q);
+    const int n_chunks = (M_q + cap_mq - 1) / cap_mq;
+    if ((M_q & 1) != 0) return false;
+
+    uint8_t* out_b   = static_cast<uint8_t*>(d_q_recv_4r);
+    uint8_t* out_loc = out_b + static_cast<size_t>(rank_) * nbytes_per_peer;
+    uint8_t* out_cw  = out_b + static_cast<size_t>((rank_ + 1) & 3) * nbytes_per_peer;
+    uint8_t* out_ccw = out_b + static_cast<size_t>((rank_ + 3) & 3) * nbytes_per_peer;
+    uint8_t* out_opp = out_b + static_cast<size_t>((rank_ + 2) & 3) * nbytes_per_peer;
+    auto* ctrl = static_cast<CommRingCtrl*>(d_ring_ctrl_);
+
+    auto stage_c = [&](int off_mq, int cur_mq, int sl) {
+        k_stage_rs4_q_ulysses<<<dim3(cur_mq, 3), 256, 0, stream>>>(
+            static_cast<uint8_t*>(d_send_[sl]), static_cast<uint8_t*>(d_tp4_send_ccw_[sl]),
+            d_q_abs, d_q_full, M_q, off_mq, cur_mq, rank_);
+    };
+    auto unpack_c = [&](int off_mq, int cur_mq, int sl) {
+        const size_t off_b  = static_cast<size_t>(off_mq) * kQBytes;
+        const size_t cur_u4 = (static_cast<size_t>(cur_mq) * kQBytes) >> 4;
+        k_copy_3peers_from_nic_u4<<<static_cast<int>((cur_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+            out_cw + off_b, out_ccw + off_b, out_opp + off_b,
+            d_tp4_recv_[sl][0], d_tp4_recv_[sl][1], d_tp4_recv_[sl][2], cur_u4);
+    };
+    auto local_quant = [&]() {
+        k_quant_local_q_ulysses<<<M_q, 256, 0, stream>>>(out_loc, d_q_abs, d_q_full, M_q, rank_);
+    };
+
+    if (M_q >= 128 && (M_q & 7) == 0 && (M_q >> 2) <= max_mq) {
+        // Wave G6d.5: 4-Chunk 4-Slot Zero-Race GPU/NIC Pipeline (cuts exposed GPU staging/unpack in HALF!)
+        const int c_mq = M_q >> 2;
+        const uint32_t c_bytes = static_cast<uint32_t>(static_cast<size_t>(c_mq) * kQBytes);
+        const int s0 = next_slot_ & 1;
+        const int sA = s0, sB = 2, sC = s0 ^ 1, sD = 3;
+        ring_expected_seq_ += 4ULL;
+        stage_c(0 * c_mq, c_mq, sA);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), c_bytes, kRingOpRS4);
+        stage_c(1 * c_mq, c_mq, sB);
+        local_quant();
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), c_bytes, kRingOpRS4);
+        unpack_c(0 * c_mq, c_mq, sA);
+        stage_c(2 * c_mq, c_mq, sC);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sC), c_bytes, kRingOpRS4);
+        unpack_c(1 * c_mq, c_mq, sB);
+        stage_c(3 * c_mq, c_mq, sD);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sD), c_bytes, kRingOpRS4);
+        unpack_c(2 * c_mq, c_mq, sC);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        unpack_c(3 * c_mq, c_mq, sD);
+    } else if (n_chunks >= 2) {
+        const int sA = next_slot_ & 1;
+        const int sB = sA ^ 1;
+        for (int c = 0; c < n_chunks; c += 2) {
+            const int off0 = c * cap_mq;
+            const int mq0  = std::min(cap_mq, M_q - off0);
+            if (c + 1 < n_chunks) {
+                const int off1 = (c + 1) * cap_mq;
+                const int mq1  = std::min(cap_mq, M_q - off1);
+                ring_expected_seq_ += 2ULL;
+                stage_c(off0, mq0, sA);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), static_cast<uint32_t>(mq0 * kQBytes), kRingOpRS4);
+                stage_c(off1, mq1, sB);
+                if (c == 0) local_quant();
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), static_cast<uint32_t>(mq1 * kQBytes), kRingOpRS4);
+                unpack_c(off0, mq0, sA);
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                unpack_c(off1, mq1, sB);
+            } else {
+                const int sl = next_slot_ & 1;
+                next_slot_ ^= 1;
+                ++ring_expected_seq_;
+                stage_c(off0, mq0, sl);
+                k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                    nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(mq0 * kQBytes), kRingOpRS4);
+                unpack_c(off0, mq0, sl);
+            }
+        }
+    } else {
+        const int sl = next_slot_ & 1;
+        next_slot_ ^= 1;
+        ++ring_expected_seq_;
+        stage_c(0, M_q, sl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(nbytes_per_peer), kRingOpRS4);
+        local_quant();
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        unpack_c(0, M_q, sl);
+    }
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += nbytes_per_peer;
+    return true;
+}
+
+bool DirectComm::alltoall_bf16_mxfp8_tp4(const __nv_bfloat16* d_in_4r, __nv_bfloat16* d_out_4r, size_t elems_per_peer, cudaStream_t stream, bool skip_local_copy) {
+    if (elems_per_peer == 0) return true;
+    if (world_size_ != 4 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_ ||
+        stream_capturing(stream) || (elems_per_peer & 2047ULL) != 0ULL ||
+        !u4_aligned(d_in_4r, d_out_4r, elems_per_peer * sizeof(__nv_bfloat16))) {
+        return false;
+    }
+    const __nv_bfloat16* in_loc  = d_in_4r  + static_cast<size_t>(rank_) * elems_per_peer;
+    __nv_bfloat16*       out_loc = d_out_4r + static_cast<size_t>(rank_) * elems_per_peer;
+    const __nv_bfloat16* in_cw   = d_in_4r  + static_cast<size_t>((rank_ + 1) & 3) * elems_per_peer;
+    const __nv_bfloat16* in_ccw  = d_in_4r  + static_cast<size_t>((rank_ + 3) & 3) * elems_per_peer;
+    const __nv_bfloat16* in_opp  = d_in_4r  + static_cast<size_t>((rank_ + 2) & 3) * elems_per_peer;
+    __nv_bfloat16*       out_cw  = d_out_4r + static_cast<size_t>((rank_ + 1) & 3) * elems_per_peer;
+    __nv_bfloat16*       out_ccw = d_out_4r + static_cast<size_t>((rank_ + 3) & 3) * elems_per_peer;
+    __nv_bfloat16*       out_opp = d_out_4r + static_cast<size_t>((rank_ + 2) & 3) * elems_per_peer;
+
+    const size_t max_pack = (buf_bytes_ / 2ULL) & ~size_t{255};
+    const size_t max_e    = ((max_pack * 32ULL) / 33ULL) & ~size_t{2047};
+    const size_t half_e   = (((elems_per_peer + 1ULL) / 2ULL) + 2047ULL) & ~size_t{2047};
+    const size_t cap_e    = std::min(max_e, (elems_per_peer >= 262144ULL) ? half_e : elems_per_peer);
+    const size_t n_chunks = (elems_per_peer + cap_e - 1ULL) / cap_e;
+    auto* ctrl = static_cast<CommRingCtrl*>(d_ring_ctrl_);
+
+    auto stage_c = [&](size_t off, size_t cur_e, int sl, size_t& out_spack) {
+        const size_t s_pack = cur_e + (cur_e >> 5);
+        const size_t s0_b   = (s_pack >= 128ULL) ? ((s_pack / 2ULL) & ~63ULL) : s_pack;
+        const size_t tot_th = cur_e >> 4;
+        k_stage_rs4_bf16_to_mxfp8<<<static_cast<int>((tot_th + 255ULL) / 256ULL), 256, 0, stream>>>(
+            static_cast<uint8_t*>(d_send_[sl]), static_cast<uint8_t*>(d_tp4_send_ccw_[sl]),
+            in_cw + off, in_ccw + off, in_opp + off, cur_e, s_pack, s0_b);
+        out_spack = s_pack;
+    };
+    auto unpack_c = [&](size_t off, size_t cur_e, int sl) {
+        const size_t tot_th = cur_e >> 4;
+        k_unpack_mxfp8_tp4_all3<false><<<static_cast<int>((tot_th + 255ULL) / 256ULL), 256, 0, stream>>>(
+            out_cw + off, out_ccw + off, out_opp + off,
+            static_cast<const uint8_t*>(d_tp4_recv_[sl][0]),
+            static_cast<const uint8_t*>(d_tp4_recv_[sl][1]),
+            static_cast<const uint8_t*>(d_tp4_recv_[sl][2]), cur_e);
+    };
+    auto local_copy = [&]() {
+        if (!skip_local_copy && out_loc != in_loc) {
+            const size_t loc_u4 = (elems_per_peer * sizeof(__nv_bfloat16)) >> 4;
+            k_copy_u4<<<static_cast<int>((loc_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(out_loc, in_loc, loc_u4);
+        }
+    };
+
+    if (n_chunks >= 2ULL) {
+        const int sA = next_slot_ & 1;
+        const int sB = sA ^ 1;
+        for (size_t c = 0; c < n_chunks; c += 2ULL) {
+            const size_t off0 = c * cap_e;
+            const size_t cur0 = std::min(cap_e, elems_per_peer - off0);
+            if (c + 1ULL < n_chunks) {
+                const size_t off1 = (c + 1ULL) * cap_e;
+                const size_t cur1 = std::min(cap_e, elems_per_peer - off1);
+                size_t sp0 = 0, sp1 = 0;
+                ring_expected_seq_ += 2ULL;
+                stage_c(off0, cur0, sA, sp0);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), static_cast<uint32_t>(sp0), kRingOpRS4);
+                stage_c(off1, cur1, sB, sp1);
+                if (c == 0ULL) local_copy();
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), static_cast<uint32_t>(sp1), kRingOpRS4);
+                unpack_c(off0, cur0, sA);
+                k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                unpack_c(off1, cur1, sB);
+            } else {
+                const int sl = next_slot_ & 1;
+                next_slot_ ^= 1;
+                size_t sp0 = 0;
+                ++ring_expected_seq_;
+                stage_c(off0, cur0, sl, sp0);
+                k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                    nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(sp0), kRingOpRS4);
+                unpack_c(off0, cur0, sl);
+            }
+        }
+    } else {
+        const int sl = next_slot_ & 1;
+        next_slot_ ^= 1;
+        size_t sp0 = 0;
+        ++ring_expected_seq_;
+        stage_c(0ULL, elems_per_peer, sl, sp0);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(sp0), kRingOpRS4);
+        local_copy();
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        unpack_c(0ULL, elems_per_peer, sl);
+    }
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += elems_per_peer + (elems_per_peer >> 5);
+    return true;
+}
+
+// Wave G6d.5: Pure Write-Through 16B Copy of Pre-Packed Block-32 MXFP8 Peer Shards into RS4 NIC Buffers (0 BF16 Quant!)
+__global__ void __launch_bounds__(256, 4) k_stage_rs4_mxfp8_copy(
+    uint8_t* __restrict__ send_cw,
+    uint8_t* __restrict__ send_ccw,
+    const uint8_t* __restrict__ in_cw_d,  const uint8_t* __restrict__ in_cw_s,
+    const uint8_t* __restrict__ in_ccw_d, const uint8_t* __restrict__ in_ccw_s,
+    const uint8_t* __restrict__ in_opp_d, const uint8_t* __restrict__ in_opp_s,
+    size_t cur_e, size_t s_pack, size_t s0_bytes
+) {
+    const size_t tid_g    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t data_off = tid_g * 16ULL;
+    if (data_off >= cur_e) return;
+    const int    lane     = threadIdx.x & 31;
+    const size_t warp_blk = (tid_g >> 5) * 16ULL;
+
+    const uint4 o_cw  = __ldg(reinterpret_cast<const uint4*>(in_cw_d  + data_off));
+    const uint4 o_ccw = __ldg(reinterpret_cast<const uint4*>(in_ccw_d + data_off));
+    const uint4 o_opp = __ldg(reinterpret_cast<const uint4*>(in_opp_d + data_off));
+    comm_st_wt_u4(send_cw  + data_off, o_cw);
+    comm_st_wt_u4(send_ccw + data_off, o_ccw);
+    if (data_off < s0_bytes) {
+        comm_st_wt_u4(send_cw  + s_pack + data_off, o_opp);
+    } else {
+        comm_st_wt_u4(send_ccw + s_pack + (data_off - s0_bytes), o_opp);
+    }
+    if (lane == 0) {
+        comm_st_wt_u4(send_cw  + cur_e + warp_blk, __ldg(reinterpret_cast<const uint4*>(in_cw_s  + warp_blk)));
+        comm_st_wt_u4(send_ccw + cur_e + warp_blk, __ldg(reinterpret_cast<const uint4*>(in_ccw_s + warp_blk)));
+        comm_st_wt_u4(send_ccw + s_pack + (cur_e + warp_blk - s0_bytes), __ldg(reinterpret_cast<const uint4*>(in_opp_s + warp_blk)));
+    }
+}
+
+bool DirectComm::alltoall_mxfp8_to_bf16_tp4(
+    const uint8_t* d_in_mxfp8_4r, __nv_bfloat16* d_out_4r,
+    size_t elems_per_peer, cudaStream_t stream, bool skip_local_copy)
+{
+    if (elems_per_peer == 0) return true;
+    if (world_size_ != 4 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_ ||
+        stream_capturing(stream) || (elems_per_peer & 2047ULL) != 0ULL) {
+        return false;
+    }
+    const size_t peer_stride = elems_per_peer + (elems_per_peer >> 5);
+    const uint8_t* in_cw_d  = d_in_mxfp8_4r + static_cast<size_t>((rank_ + 1) & 3) * peer_stride;
+    const uint8_t* in_ccw_d = d_in_mxfp8_4r + static_cast<size_t>((rank_ + 3) & 3) * peer_stride;
+    const uint8_t* in_opp_d = d_in_mxfp8_4r + static_cast<size_t>((rank_ + 2) & 3) * peer_stride;
+    const uint8_t* in_cw_s  = in_cw_d  + elems_per_peer;
+    const uint8_t* in_ccw_s = in_ccw_d + elems_per_peer;
+    const uint8_t* in_opp_s = in_opp_d + elems_per_peer;
+
+    __nv_bfloat16* out_cw  = d_out_4r + static_cast<size_t>((rank_ + 1) & 3) * elems_per_peer;
+    __nv_bfloat16* out_ccw = d_out_4r + static_cast<size_t>((rank_ + 3) & 3) * elems_per_peer;
+    __nv_bfloat16* out_opp = d_out_4r + static_cast<size_t>((rank_ + 2) & 3) * elems_per_peer;
+
+    const size_t max_pack = (buf_bytes_ / 2ULL) & ~size_t{255};
+    const size_t max_e    = ((max_pack * 32ULL) / 33ULL) & ~size_t{2047};
+    auto* ctrl = static_cast<CommRingCtrl*>(d_ring_ctrl_);
+
+    auto stage_c = [&](size_t off, size_t cur_e, int sl, size_t& out_spack) {
+        const size_t s_pack = cur_e + (cur_e >> 5);
+        const size_t s0_b   = (s_pack >= 128ULL) ? ((s_pack / 2ULL) & ~63ULL) : s_pack;
+        const size_t tot_th = cur_e >> 4;
+        k_stage_rs4_mxfp8_copy<<<static_cast<int>((tot_th + 255ULL) / 256ULL), 256, 0, stream>>>(
+            static_cast<uint8_t*>(d_send_[sl]), static_cast<uint8_t*>(d_tp4_send_ccw_[sl]),
+            in_cw_d  + off, in_cw_s  + (off >> 5),
+            in_ccw_d + off, in_ccw_s + (off >> 5),
+            in_opp_d + off, in_opp_s + (off >> 5),
+            cur_e, s_pack, s0_b);
+        out_spack = s_pack;
+    };
+    auto unpack_c = [&](size_t off, size_t cur_e, int sl) {
+        const size_t tot_th = cur_e >> 4;
+        k_unpack_mxfp8_tp4_all3<false><<<static_cast<int>((tot_th + 255ULL) / 256ULL), 256, 0, stream>>>(
+            out_cw + off, out_ccw + off, out_opp + off,
+            static_cast<const uint8_t*>(d_tp4_recv_[sl][0]),
+            static_cast<const uint8_t*>(d_tp4_recv_[sl][1]),
+            static_cast<const uint8_t*>(d_tp4_recv_[sl][2]), cur_e);
+    };
+    (void)skip_local_copy;
+
+    if (elems_per_peer >= 1048576ULL && (elems_per_peer & 8191ULL) == 0ULL && (elems_per_peer >> 2) <= max_e) {
+        // 4-Chunk 4-Slot Zero-Race GPU/NIC Pipeline!
+        const size_t ce = elems_per_peer >> 2;
+        const int s0 = next_slot_ & 1;
+        const int sA = s0, sB = 2, sC = s0 ^ 1, sD = 3;
+        size_t sp = 0;
+        ring_expected_seq_ += 4ULL;
+        stage_c(0 * ce, ce, sA, sp);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), static_cast<uint32_t>(sp), kRingOpRS4);
+        stage_c(1 * ce, ce, sB, sp);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), static_cast<uint32_t>(sp), kRingOpRS4);
+        unpack_c(0 * ce, ce, sA);
+        stage_c(2 * ce, ce, sC, sp);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sC), static_cast<uint32_t>(sp), kRingOpRS4);
+        unpack_c(1 * ce, ce, sB);
+        stage_c(3 * ce, ce, sD, sp);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sD), static_cast<uint32_t>(sp), kRingOpRS4);
+        unpack_c(2 * ce, ce, sC);
+        k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+        unpack_c(3 * ce, ce, sD);
+    } else {
+        const size_t half_e   = (((elems_per_peer + 1ULL) / 2ULL) + 2047ULL) & ~size_t{2047};
+        const size_t cap_e    = std::min(max_e, (elems_per_peer >= 262144ULL) ? half_e : elems_per_peer);
+        const size_t n_chunks = (elems_per_peer + cap_e - 1ULL) / cap_e;
+        if (n_chunks >= 2ULL) {
+            const int sA = next_slot_ & 1, sB = sA ^ 1;
+            for (size_t c = 0; c < n_chunks; c += 2ULL) {
+                const size_t off0 = c * cap_e;
+                const size_t cur0 = std::min(cap_e, elems_per_peer - off0);
+                if (c + 1ULL < n_chunks) {
+                    const size_t off1 = (c + 1ULL) * cap_e;
+                    const size_t cur1 = std::min(cap_e, elems_per_peer - off1);
+                    size_t sp0 = 0, sp1 = 0;
+                    ring_expected_seq_ += 2ULL;
+                    stage_c(off0, cur0, sA, sp0);
+                    k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sA), static_cast<uint32_t>(sp0), kRingOpRS4);
+                    stage_c(off1, cur1, sB, sp1);
+                    k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                    k_comm_ring_pipe_trigger<<<1, 32, 0, stream>>>(ctrl, static_cast<uint32_t>(sB), static_cast<uint32_t>(sp1), kRingOpRS4);
+                    unpack_c(off0, cur0, sA);
+                    k_comm_ring_pipe_wait<<<1, 32, 0, stream>>>(ctrl);
+                    unpack_c(off1, cur1, sB);
+                } else {
+                    const int sl = next_slot_ & 1; next_slot_ ^= 1;
+                    size_t sp0 = 0; ++ring_expected_seq_;
+                    stage_c(off0, cur0, sl, sp0);
+                    k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                        nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(sp0), kRingOpRS4);
+                    unpack_c(off0, cur0, sl);
+                }
+            }
+        } else {
+            const int sl = next_slot_ & 1; next_slot_ ^= 1;
+            size_t sp0 = 0; ++ring_expected_seq_;
+            stage_c(0ULL, elems_per_peer, sl, sp0);
+            k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                nullptr, nullptr, 0, ctrl, static_cast<uint32_t>(sl), static_cast<uint32_t>(sp0), kRingOpRS4);
+            unpack_c(0ULL, elems_per_peer, sl);
+        }
+    }
+    stats_.allgather_calls++;
+    stats_.allgather_bytes += elems_per_peer + (elems_per_peer >> 5);
+    return true;
 }
 
 void DirectComm::gpu_barrier(cudaStream_t stream) {

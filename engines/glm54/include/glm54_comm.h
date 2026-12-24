@@ -349,7 +349,7 @@ public:
         int dcp_world = 1,
         __half* d_q_resid_fp16 = nullptr);
 
-    // Wave G5.2b+G6c.4: Multi-CTA TP=4 AllGather(qkv_a_shard[M, 656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store (+ optional d_q_resid_fp16) for M in 2..24!
+    // Wave G5.2b+G6c.4: Multi-CTA TP=4 AllGather(qkv_a_shard[M, 656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store (+ optional d_q_resid_fp16) for M in 2..64!
     bool allgather_qkv_norm_rope_cache_small_m(
         const __nv_bfloat16* d_qkv_shard,
         const __nv_bfloat16* d_q_norm,
@@ -364,6 +364,22 @@ public:
         int dcp_world = 1,
         const int32_t* d_kv_slot = nullptr,
         __half* d_q_resid_fp16 = nullptr);
+
+    // Wave G6d.4: 2-Chunk GPU/NIC Pipelined Fused TP=4 AllGather(qkv_a_shard[M, 656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV/SWA store for M >= 64!
+    bool allgather_qkv_norm_rope_cache_bulk(
+        const __nv_bfloat16* d_qkv_shard,
+        const __nv_bfloat16* d_q_norm,
+        const __nv_bfloat16* d_kv_norm,
+        __nv_bfloat16* d_q_resid,
+        __nv_bfloat16* d_kv_cache_bank,
+        const int32_t* d_pos_1d,
+        int M,
+        bool is_ring_swa,
+        cudaStream_t stream,
+        int dcp_rank = 0,
+        int dcp_world = 1,
+        __nv_bfloat16* d_swa_linear = nullptr,
+        int swa_linear_base = -1);
 
     // Exact 4-rank uint32_t AllReduce in-place (for DCP=4 Distributed Indexer batched radix histograms; CUDA-Graph safe!)
     void allreduce_u32_inplace(uint32_t* d_buf, size_t count, cudaStream_t stream);
@@ -412,7 +428,9 @@ public:
                                     __nv_bfloat16* d_h_res = nullptr,
                                     const __nv_bfloat16* d_norm_w = nullptr,
                                     __nv_bfloat16* d_norm_out = nullptr,
-                                    float eps = 1e-6f);
+                                    float eps = 1e-6f,
+                                    const int32_t* d_add_i32 = nullptr,
+                                    float i32_scale = 0.0f);
     // Wave 2K: Direct-staged MXFP8 Reduce-Scatter (caller already wrote MXFP8 peer shards into send_cw/send_ccw!)
     bool prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out);
     void finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,
@@ -422,6 +440,16 @@ public:
     // (4x less PCIe/RoCE traffic than bcast for row-sharded Engram & L20 decoder super-blocks!).
     void scatter_bytes_from_r0(const void* d_src_all_r0, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream);
     void scatter_bytes_from_rank(int root, const void* d_src_all_root, void* d_dst_local, size_t nbytes_per_rank, cudaStream_t stream);
+
+    // Wave G6d.4c+5: 4-Chunk 4-Slot GPU/NIC Pipelined TP=4 AllToAll via 2-hop RS4 (for Ulysses-4 64-Head Sparse FP8 FlashMLA!)
+    //   - `alltoall_bytes_tp4`:         raw 16B-aligned bytes [4 dest, nbytes] -> [4 src, nbytes]
+    //   - `alltoall_q_ulysses_tp4`:     FUSED Q_abs+Q_rope E4M3 quantize + write-through RS4 AllToAll (0 temp Q_snd, overlaps quant behind RDMA!)
+    //   - `alltoall_bf16_mxfp8_tp4`:    BF16 [4 dest, elems] -> [4 src, elems] over Block-32 MXFP8 wire (2x less wire BW!)
+    //   - `alltoall_mxfp8_to_bf16_tp4`: Pre-packed Block-32 MXFP8 [4 dest, elems+elems/32] -> BF16 [4 src, elems] (0 BF16 quantize!)
+    bool alltoall_bytes_tp4(const void* d_in_4r, void* d_out_4r, size_t nbytes_per_peer, cudaStream_t stream);
+    bool alltoall_q_ulysses_tp4(const __nv_bfloat16* d_q_abs, const __nv_bfloat16* d_q_full, void* d_q_recv_4r, int M, cudaStream_t stream);
+    bool alltoall_bf16_mxfp8_tp4(const __nv_bfloat16* d_in_4r, __nv_bfloat16* d_out_4r, size_t elems_per_peer, cudaStream_t stream, bool skip_local_copy = false);
+    bool alltoall_mxfp8_to_bf16_tp4(const uint8_t* d_in_mxfp8_4r, __nv_bfloat16* d_out_4r, size_t elems_per_peer, cudaStream_t stream, bool skip_local_copy = false);
 
     // GPU-only P2P visibility barrier (100% CUDA-Graph safe; ensures peer writes are visible across GPUs)
     void gpu_barrier(cudaStream_t stream);

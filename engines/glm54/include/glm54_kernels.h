@@ -364,6 +364,31 @@ void mla_absorbed_attention(
     int swa_linear_base = -1,
     int swa_linear_len = 0);
 
+// Wave G6d.4c: Ulysses-4 64-Head Sparse FP8 FlashMLA helpers (4x less KV gather at 8K..32K+!)
+inline constexpr size_t kUlyssesQPackBytes = 592ULL; // 512 nope E4M3 + 64 rope E4M3 + float2{nsc,rsc} + 8B pad (37x16B)
+
+void mla_ulysses_quant_pack_q_fp8(
+    const __nv_bfloat16* d_q_abs,       // [M, 16, 512]
+    const __nv_bfloat16* d_q_full,      // [M, 16, 256]
+    uint8_t* d_q_pack_4r,               // [4 dest_ranks, M/4, 16, 592 B]
+    int M,
+    cudaStream_t stream);
+
+void mla_sparse_64h_fp8_ulysses(
+    const uint8_t* d_q_recv_4r,         // [4 src_head_ranks, M_q, 16, 592 B]
+    const __nv_bfloat16* d_kv_bank0,    // [total_kv, 576] BF16
+    const __nv_bfloat16* d_kv_swa,      // optional [swa_linear_len, 576] linear BF16
+    const int32_t* d_topk,              // [M, 2048]
+    const int32_t* d_pos_1d,            // [M]
+    uint8_t* d_o_send_mxfp8_4r,         // [4 dst_head_ranks, M_q*16*512 + M_q*16*16] Block-32 MXFP8!
+    __nv_bfloat16* d_o_lat_direct,      // optional [M, 16, 512] BF16 (direct write for hr == my_rank!)
+    int my_rank,
+    void* d_kv_fp8_scratch,
+    size_t kv_fp8_scratch_bytes,
+    int M_q, int m_offset, int total_kv, int topk_len,
+    int swa_linear_base, int swa_linear_len,
+    cudaStream_t stream);
+
 // Wave G6c.2+G6c.9b: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps span copy on Speculative Tree Branch hit!
 void copy_kv_tree_slot(
     __nv_bfloat16* d_kv_main,
@@ -502,7 +527,10 @@ void moe_forward(
     int M, int moe_i_count,
     bool force_w4a4,
     cudaStream_t stream,
-    bool x_fp16_in_gh = false);
+    bool x_fp16_in_gh = false,
+    bool allow_fp8_tc = true,
+    bool defer_i32_reduce = false,
+    bool* out_i32_deferred = nullptr);
 
 // Standalone unit-test entry points for exact PyTorch parity verification
 void quant_bf16_to_nvfp4_rows(

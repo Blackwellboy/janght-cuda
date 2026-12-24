@@ -587,6 +587,49 @@ static int test_fp8_linear_and_mla(GemmHandle& gh, cudaStream_t stream) {
                 if (c < 0.994) ++fails;
                 std::printf("[TEST 4e] NVFP4-G16 Linear M=%2d (N=%d, K=%d): cos=%.6f -> %s\n", M, Ni, Ki, c, c >= 0.994 ? "PASS" : "FAIL");
             }
+            // Test 4f: Block-32 MXFP8 prefill GEMM parity across ALL prefill shapes (o_proj, q_b, sh_down)!
+            {
+                const int shapes[3][2] = {{6144, 4096}, {4096, 2048}, {6144, 512}};
+                const int Mpf = 1024;
+                prewarm_lt_plans(gh, 656, 4096, 512, 4608, stream);
+                for (int si = 0; si < 3; ++si) {
+                    const int Ns = shapes[si][0], Ks = shapes[si][1];
+                    __nv_bfloat16 *dws, *dxs, *dy_bf, *dy_mx;
+                    uint8_t *dw4s, *ds4s; float *ds2s;
+                    cudaMalloc(&dws, static_cast<size_t>(Ns) * Ks * 2);
+                    cudaMalloc(&dxs, static_cast<size_t>(Mpf) * Ks * 2);
+                    cudaMalloc(&dy_bf, static_cast<size_t>(Mpf) * Ns * 2);
+                    cudaMalloc(&dy_mx, static_cast<size_t>(Mpf) * Ns * 2);
+                    cudaMalloc(&dw4s, (static_cast<size_t>(Ns) * Ks) >> 1);
+                    cudaMalloc(&ds4s, (static_cast<size_t>(Ns) * Ks) >> 4);
+                    cudaMalloc(&ds2s, static_cast<size_t>(Ns) * sizeof(float));
+                    std::vector<__nv_bfloat16> hws(static_cast<size_t>(Ns) * Ks), hxs(static_cast<size_t>(Mpf) * Ks);
+                    for (auto& v : hws) v = __float2bfloat16(nd(rng));
+                    for (auto& v : hxs) v = __float2bfloat16(nd(rng));
+                    cudaMemcpy(dws, hws.data(), hws.size() * 2, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dxs, hxs.data(), hxs.size() * 2, cudaMemcpyHostToDevice);
+                    quantize_bf16_to_nvfp4_linear(dws, dw4s, ds4s, ds2s, Ns, Ks, stream);
+                    Fp8Weight w4s{dw4s, reinterpret_cast<const uint16_t*>(ds4s), ds2s, 2, false};
+                    fp8_linear(gh, dxs, w4s, dy_bf, Mpf, Ns, Ks, stream, false, false);
+                    fp8_linear(gh, dxs, w4s, dy_mx, Mpf, Ns, Ks, stream, false, true);
+                    cudaStreamSynchronize(stream);
+                    std::vector<__nv_bfloat16> hb(static_cast<size_t>(Mpf) * Ns), hm(static_cast<size_t>(Mpf) * Ns);
+                    cudaMemcpy(hb.data(), dy_bf, hb.size() * 2, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hm.data(), dy_mx, hm.size() * 2, cudaMemcpyDeviceToHost);
+                    std::vector<float> fb(hb.size()), fm(hm.size());
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < hb.size(); ++i) {
+                        fb[i] = __bfloat162float(hb[i]); fm[i] = __bfloat162float(hm[i]);
+                        max_err = std::max(max_err, std::fabs(fb[i] - fm[i]));
+                    }
+                    double c = cosine_sim(fb, fm);
+                    if (c < 0.998) ++fails;
+                    std::printf("[TEST 4f] NVFP4->MXFP8 Prefill M=%d (N=%d, K=%d): cos=%.6f max_err=%.4f -> %s\n",
+                                Mpf, Ns, Ks, c, max_err, c >= 0.998 ? "PASS" : "FAIL");
+                    cudaFree(dws); cudaFree(dxs); cudaFree(dy_bf); cudaFree(dy_mx);
+                    cudaFree(dw4s); cudaFree(ds4s); cudaFree(ds2s);
+                }
+            }
             cudaFree(dw4); cudaFree(ds4); cudaFree(ds2);
         }
         cudaFree(dw); cudaFree(dx); cudaFree(dy_ref); cudaFree(dy_i6); cudaFree(dwp); cudaFree(ds);

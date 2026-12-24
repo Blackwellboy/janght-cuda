@@ -523,6 +523,26 @@ bool Glm54Engine::run_physical_layer(
     const int32_t* tree_par_arg = (!dcp_active_ && M >= 2 && M <= 64) ? d_tree_parent_ : nullptr;
 
     const bool fp16_mirror_ok = (M >= 1 && M <= 64 && gh_.d_x_fp16 != nullptr);
+    // Wave G6d.2+G6d.4: Prepare race-free linear Cycle-1 SWA prefill scratch BEFORE fused QKV AG+Norm+RoPE+KV!
+    const int pf_pos0 = total_kv_after - M;
+    const bool use_linear_swa_pf = (cycle == 1 && kv_swa != nullptr && M > 64 && d_total_kv_ptr == nullptr && d_swa_pf_scratch_ != nullptr);
+    const int swa_lin_base = use_linear_swa_pf ? std::max(0, pf_pos0 - kLoopSwaWindow) : -1;
+    const int swa_lin_len  = use_linear_swa_pf ? (total_kv_after - swa_lin_base) : 0;
+    if (use_linear_swa_pf && pf_pos0 > 0) {
+        const int n_prev = pf_pos0 - swa_lin_base;
+        const __nv_bfloat16* ring_src = kv_swa;
+        if (dcp_active_) {
+            const int swa_loc = std::min(local_swa_cap_, (pf_pos0 + 3) >> 2);
+            const int swa_tot = std::min(kLoopSwaCap, swa_loc * 4);
+            comm_.allgather_bf16(kv_swa, d_dcp_kv_tmp_,
+                                 static_cast<size_t>(swa_loc) * kKvCompDim, stream_);
+            kernels::dcp_uninterleave_bf16(d_dcp_kv_tmp_, d_dcp_swa_ag_,
+                                           swa_loc, swa_tot, kKvCompDim, stream_);
+            ring_src = d_dcp_swa_ag_;
+        }
+        kernels::copy_swa_ring_to_linear(ring_src, d_swa_pf_scratch_, swa_lin_base, n_prev, stream_);
+    }
+
     bool did_fused_ag_qkv = false;
     bool q_resid_fp16_ready = false;
     if (w_.tp.world_size > 1) {
@@ -546,7 +566,14 @@ bool Glm54Engine::run_physical_layer(
                 static_cast<const __nv_bfloat16*>(lw.attn.q_a_norm),
                 static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
                 d_q_resid_, kv_write_dst, d_pos_1d_, M, cycle == 1, stream_,
-                dcp_rank_, dcp_world_, kv_slot_arg, q_res_h))) {
+                dcp_rank_, dcp_world_, kv_slot_arg, q_res_h)) ||
+            (M >= 64 && comm_.allgather_qkv_norm_rope_cache_bulk(
+                d_qkv_shard_,
+                static_cast<const __nv_bfloat16*>(lw.attn.q_a_norm),
+                static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
+                d_q_resid_, kv_write_dst, d_pos_1d_, M, cycle == 1, stream_,
+                dcp_rank_, dcp_world_,
+                use_linear_swa_pf ? d_swa_pf_scratch_ : nullptr, swa_lin_base))) {
             did_fused_ag_qkv = true;
             q_resid_fp16_ready = (q_res_h != nullptr);
             if (do_p) { cudaEventRecord(pa.ev[3], stream_); cudaEventRecord(pa.ev[4], stream_); }
@@ -579,26 +606,6 @@ bool Glm54Engine::run_physical_layer(
         if (do_p) { cudaEventRecord(pa.ev[2], stream_); cudaEventRecord(pa.ev[3], stream_); }
     }
 
-    // Wave G6d.2+G6c.9a: Race-free linear Cycle-1 SWA prefill scratch for M > 64 (kLoopSwaCap=8192 -> 100% exact!)
-    const int pf_pos0 = total_kv_after - M;
-    const bool use_linear_swa_pf = (cycle == 1 && kv_swa != nullptr && M > 64 && d_total_kv_ptr == nullptr && d_swa_pf_scratch_ != nullptr);
-    const int swa_lin_base = use_linear_swa_pf ? std::max(0, pf_pos0 - kLoopSwaWindow) : -1;
-    const int swa_lin_len  = use_linear_swa_pf ? (total_kv_after - swa_lin_base) : 0;
-    if (use_linear_swa_pf && pf_pos0 > 0) {
-        const int n_prev = pf_pos0 - swa_lin_base;
-        const __nv_bfloat16* ring_src = kv_swa;
-        if (dcp_active_) {
-            const int swa_loc = std::min(local_swa_cap_, (pf_pos0 + 3) >> 2);
-            const int swa_tot = std::min(kLoopSwaCap, swa_loc * 4);
-            comm_.allgather_bf16(kv_swa, d_dcp_kv_tmp_,
-                                 static_cast<size_t>(swa_loc) * kKvCompDim, stream_);
-            kernels::dcp_uninterleave_bf16(d_dcp_kv_tmp_, d_dcp_swa_ag_,
-                                           swa_loc, swa_tot, kKvCompDim, stream_);
-            ring_src = d_dcp_swa_ag_;
-        }
-        kernels::copy_swa_ring_to_linear(ring_src, d_swa_pf_scratch_, swa_lin_base, n_prev, stream_);
-    }
-
     if (!did_fused_ag_qkv) {
         kernels::mla_qkv_norm_rope_cache(
             d_qkv_full_,
@@ -616,7 +623,7 @@ bool Glm54Engine::run_physical_layer(
     const bool allow_fp8_tc = (layer_idx >= 4 && layer_idx < 74);
     if (lw.attn.q_b_fp8.valid()) {
         kernels::fp8_linear(gh_, d_q_resid_, lw.attn.q_b_fp8, d_q_full_, M, H * kQkHeadDim, kQLoraRank, stream_,
-                            q_resid_fp16_ready, allow_fp8_tc);
+                            q_resid_fp16_ready, true);
     } else {
         kernels::bf16_linear(gh_, d_q_resid_, static_cast<const __nv_bfloat16*>(lw.attn.q_b_w),
                              d_q_full_, M, H * kQkHeadDim, kQLoraRank, stream_);
@@ -652,14 +659,13 @@ bool Glm54Engine::run_physical_layer(
             dcp_rank_, dcp_world_, kv_slot_arg);
 
         if (do_sparse) {
-            kernels::bf16_linear(gh_, d_q_resid_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wq_b),
-                                 d_idx_q_, M, kIndexNumHeads * kIndexHeadDim, kQLoraRank, stream_);
-            kernels::indexer_q_rope_hadamard_inplace(d_idx_q_, d_pos_1d_, nullptr, M, stream_);
-            kernels::bf16_linear(gh_, d_norm_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wproj),
-                                 d_idx_w_, M, kIndexNumHeads, kHiddenSize, stream_);
-
             int32_t* tk_dst = d_topk_out ? d_topk_out : d_cur_topk_;
             if (dcp_active_ && !use_dcp_kv_gather) {
+                kernels::bf16_linear(gh_, d_q_resid_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wq_b),
+                                     d_idx_q_, M, kIndexNumHeads * kIndexHeadDim, kQLoraRank, stream_);
+                kernels::indexer_q_rope_hadamard_inplace(d_idx_q_, d_pos_1d_, nullptr, M, stream_);
+                kernels::bf16_linear(gh_, d_norm_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wproj),
+                                     d_idx_w_, M, kIndexNumHeads, kHiddenSize, stream_);
                 int32_t* cnt_dst = d_topk_cnt_out ? d_topk_cnt_out : d_cur_topk_cnt_;
                 const int s_stride = d_total_kv_ptr ? local_ctx_ : 0;
                 for (int m0 = 0; m0 < M; m0 += idx_score_cap_m_) {
@@ -705,19 +711,86 @@ bool Glm54Engine::run_physical_layer(
                 }
                 const int s_stride = d_total_kv_ptr ? max_ctx_ : 0;
                 const int m_sparse_beg = (d_total_kv_ptr == nullptr && total_kv_after == M && M > kIndexTopK) ? kIndexTopK : 0;
-                for (int m0 = m_sparse_beg; m0 < M; m0 += idx_score_cap_m_) {
-                    int mc = std::min(idx_score_cap_m_, M - m0);
-                    kernels::indexer_score_and_topk(
-                        d_idx_q_ + static_cast<size_t>(m0) * kIndexNumHeads * kIndexHeadDim,
-                        idx_k_use,
-                        d_idx_w_ + static_cast<size_t>(m0) * kIndexNumHeads,
-                        d_pos_1d_ + m0,
-                        d_idx_scores_,
-                        tk_dst + static_cast<size_t>(m0) * kIndexTopK,
-                        mc, total_kv_after, stream_,
-                        d_total_kv_ptr, s_stride,
-                        kv_slot_arg ? (kv_slot_arg + m0) : nullptr,
-                        tree_par_arg ? (tree_par_arg + m0) : nullptr);
+                const int m_sparse_cnt = M - m_sparse_beg;
+                static const bool env_idx_qshard = []() {
+                    const char* e = std::getenv("GLM54_PF_IDX_QSHARD");
+                    return (e && *e) ? (std::atoi(e) != 0) : true;
+                }();
+                static const bool env_mla_ulysses_idx = []() {
+                    const char* e = std::getenv("GLM54_PF_MLA_ULYSSES");
+                    return (e && *e) ? (std::atoi(e) != 0) : true;
+                }();
+                static const bool env_mla_ulysses_all_idx = []() {
+                    const char* e = std::getenv("GLM54_PF_MLA_ULYSSES_ALL");
+                    return (e && *e) ? (std::atoi(e) != 0) : true;
+                }();
+                static const int env_mla_ulysses_thr_idx = []() {
+                    const char* e = std::getenv("GLM54_PF_MLA_ULYSSES_THR");
+                    return (e && *e) ? std::atoi(e) : 4096;
+                }();
+                const size_t kv_fp8_cap_idx = static_cast<size_t>(max_chunk_) * 2ULL * w_.tp.dense_i_count * sizeof(__nv_bfloat16);
+                const size_t ulysses_kv_worst =
+                    static_cast<size_t>(total_kv_after) * (kKvCompDim + sizeof(float2)) +
+                    static_cast<size_t>(M + kLoopSwaWindow) * (kKvCompDim + sizeof(float2)) + 4096ULL;
+                const bool skip_tk_ag_ulysses = (
+                    env_mla_ulysses_idx && env_mla_ulysses_all_idx && !capturing &&
+                    w_.tp.world_size == 4 && comm_.is_roce_tp4() && comm_.ring_active() &&
+                    H == 16 && M >= 256 && (M & 7) == 0 && m_sparse_beg == 0 &&
+                    d_total_kv_ptr == nullptr && total_kv_after > env_mla_ulysses_thr_idx &&
+                    ulysses_kv_worst <= kv_fp8_cap_idx &&
+                    d_swa_pf_scratch_ != nullptr && moe_sc_.d_pair_bf16 != nullptr);
+                const bool shard_idx_q = (env_idx_qshard && w_.tp.world_size == 4 && comm_.is_roce_tp4() &&
+                                          comm_.ring_active() && d_total_kv_ptr == nullptr &&
+                                          M >= 256 && m_sparse_cnt >= 256 && (m_sparse_cnt & 3) == 0);
+                if (shard_idx_q) {
+                    // Wave G6d.4+5: 4x Query-Sharded Prefill Indexer (0-ULP bit-exact; skips unused tk_dst AG under Ulysses-4!)
+                    const int m_per = m_sparse_cnt >> 2;
+                    const int my_m0 = m_sparse_beg + w_.tp.rank * m_per;
+                    kernels::bf16_linear(gh_, d_q_resid_ + static_cast<size_t>(my_m0) * kQLoraRank,
+                                         static_cast<const __nv_bfloat16*>(lw.attn.idx_wq_b),
+                                         d_idx_q_, m_per, kIndexNumHeads * kIndexHeadDim, kQLoraRank, stream_);
+                    kernels::indexer_q_rope_hadamard_inplace(d_idx_q_, d_pos_1d_ + my_m0, nullptr, m_per, stream_);
+                    kernels::bf16_linear(gh_, d_norm_ + static_cast<size_t>(my_m0) * kHiddenSize,
+                                         static_cast<const __nv_bfloat16*>(lw.attn.idx_wproj),
+                                         d_idx_w_, m_per, kIndexNumHeads, kHiddenSize, stream_);
+                    for (int lm = 0; lm < m_per; lm += idx_score_cap_m_) {
+                        const int mc = std::min(idx_score_cap_m_, m_per - lm);
+                        kernels::indexer_score_and_topk(
+                            d_idx_q_ + static_cast<size_t>(lm) * kIndexNumHeads * kIndexHeadDim,
+                            idx_k_use,
+                            d_idx_w_ + static_cast<size_t>(lm) * kIndexNumHeads,
+                            d_pos_1d_ + my_m0 + lm,
+                            d_idx_scores_,
+                            tk_dst + static_cast<size_t>(my_m0 + lm) * kIndexTopK,
+                            mc, total_kv_after, stream_,
+                            nullptr, 0, nullptr, nullptr);
+                    }
+                    if (!skip_tk_ag_ulysses) {
+                        comm_.allgather_bytes_gpu(
+                            tk_dst + static_cast<size_t>(my_m0) * kIndexTopK,
+                            tk_dst + static_cast<size_t>(m_sparse_beg) * kIndexTopK,
+                            static_cast<size_t>(m_per) * kIndexTopK * sizeof(int32_t), stream_);
+                    }
+                } else {
+                    kernels::bf16_linear(gh_, d_q_resid_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wq_b),
+                                         d_idx_q_, M, kIndexNumHeads * kIndexHeadDim, kQLoraRank, stream_);
+                    kernels::indexer_q_rope_hadamard_inplace(d_idx_q_, d_pos_1d_, nullptr, M, stream_);
+                    kernels::bf16_linear(gh_, d_norm_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wproj),
+                                         d_idx_w_, M, kIndexNumHeads, kHiddenSize, stream_);
+                    for (int m0 = m_sparse_beg; m0 < M; m0 += idx_score_cap_m_) {
+                        int mc = std::min(idx_score_cap_m_, M - m0);
+                        kernels::indexer_score_and_topk(
+                            d_idx_q_ + static_cast<size_t>(m0) * kIndexNumHeads * kIndexHeadDim,
+                            idx_k_use,
+                            d_idx_w_ + static_cast<size_t>(m0) * kIndexNumHeads,
+                            d_pos_1d_ + m0,
+                            d_idx_scores_,
+                            tk_dst + static_cast<size_t>(m0) * kIndexTopK,
+                            mc, total_kv_after, stream_,
+                            d_total_kv_ptr, s_stride,
+                            kv_slot_arg ? (kv_slot_arg + m0) : nullptr,
+                            tree_par_arg ? (tree_par_arg + m0) : nullptr);
+                    }
                 }
                 active_topk     = tk_dst;
                 active_topk_cnt = nullptr;
@@ -779,14 +852,77 @@ bool Glm54Engine::run_physical_layer(
         if (use_linear_swa_pf) swa_use = d_swa_pf_scratch_;
         const int topk_arg = d_total_kv_ptr ? kIndexTopK : std::min(kIndexTopK, total_kv_after);
         const size_t kv_fp8_cap = static_cast<size_t>(max_chunk_) * 2ULL * w_.tp.dense_i_count * sizeof(__nv_bfloat16);
-        kernels::mla_absorbed_attention(
-            d_q_abs_, d_q_full_, kv0_use, swa_use, active_topk, d_pos_1d_,
-            d_o_lat_, d_attn_split_,
-            M, H, total_kv_after, topk_arg, max_splits_, stream_,
-            d_total_kv_ptr, fixed_mla_splits, kv_slot_arg, tree_par_arg,
-            allow_fp8_tc ? static_cast<void*>(d_dense_gu_) : nullptr,
-            allow_fp8_tc ? kv_fp8_cap : 0ULL,
-            swa_lin_base, swa_lin_len);
+        static const bool env_mla_ulysses = []() {
+            const char* e = std::getenv("GLM54_PF_MLA_ULYSSES");
+            return (e && *e) ? (std::atoi(e) != 0) : true;
+        }();
+        static const bool env_mla_ulysses_all = []() {
+            const char* e = std::getenv("GLM54_PF_MLA_ULYSSES_ALL");
+            return (e && *e) ? (std::atoi(e) != 0) : true;
+        }();
+        static const int env_mla_ulysses_thr = []() {
+            const char* e = std::getenv("GLM54_PF_MLA_ULYSSES_THR");
+            return (e && *e) ? std::atoi(e) : 4096;
+        }();
+        const size_t ulysses_kv_need =
+            static_cast<size_t>(total_kv_after) * (kKvCompDim + sizeof(float2)) +
+            (swa_use ? static_cast<size_t>(swa_lin_len) * (kKvCompDim + sizeof(float2)) : 0ULL) + 4096ULL;
+        const bool use_ulysses = (env_mla_ulysses && (allow_fp8_tc || env_mla_ulysses_all) &&
+                                  w_.tp.world_size == 4 && comm_.is_roce_tp4() && comm_.ring_active() &&
+                                  H == 16 && M >= 256 && (M & 7) == 0 && d_total_kv_ptr == nullptr &&
+                                  active_topk != nullptr && total_kv_after > env_mla_ulysses_thr &&
+                                  ulysses_kv_need <= kv_fp8_cap &&
+                                  (swa_use == nullptr || (swa_lin_base >= 0 && swa_lin_len > 0)) &&
+                                  moe_sc_.d_pair_bf16 != nullptr);
+        if (use_ulysses) {
+            // Wave G6d.4c+5: Fused Write-Through Ulysses-4 64-Head Sparse FP8 FlashMLA (0 Q_snd, direct local O_lat, fused MXFP8 remote O_snd + 4-slot A2A!)
+            static const bool u_prof = (std::getenv("GLM54_ULYSSES_PROF") != nullptr);
+            static thread_local double ut[3] = {0, 0, 0};
+            static thread_local int un = 0;
+            static thread_local cudaEvent_t ue[4]{};
+            static thread_local bool uinit = false;
+            const bool do_up = u_prof && (w_.tp.rank == 0) && !capturing;
+            if (do_up) { if (!uinit) { for (auto& e : ue) cudaEventCreate(&e); uinit = true; } cudaEventRecord(ue[0], stream_); }
+            const int M_q = M >> 2;
+            const size_t q_peer_b = static_cast<size_t>(M_q) * 16ULL * kernels::kUlyssesQPackBytes;
+            const size_t q_all_b  = (4ULL * q_peer_b + 255ULL) & ~255ULL;
+            uint8_t* u_base  = reinterpret_cast<uint8_t*>(moe_sc_.d_pair_bf16);
+            uint8_t* d_q_rcv = u_base;
+            uint8_t* d_o_snd = u_base + q_all_b;
+            comm_.alltoall_q_ulysses_tp4(d_q_abs_, d_q_full_, d_q_rcv, M, stream_);
+            if (do_up) cudaEventRecord(ue[1], stream_);
+            kernels::mla_sparse_64h_fp8_ulysses(
+                d_q_rcv, kv0_use, swa_use, active_topk, d_pos_1d_,
+                d_o_snd, d_o_lat_, w_.tp.rank,
+                static_cast<void*>(d_dense_gu_), kv_fp8_cap,
+                M_q, w_.tp.rank * M_q, total_kv_after, topk_arg,
+                swa_lin_base, swa_lin_len, stream_);
+            if (do_up) cudaEventRecord(ue[2], stream_);
+            comm_.alltoall_mxfp8_to_bf16_tp4(
+                d_o_snd, d_o_lat_, static_cast<size_t>(M_q) * 16ULL * kKvLoraRank, stream_, /*skip_local_copy=*/true);
+            if (do_up) {
+                cudaEventRecord(ue[3], stream_);
+                cudaEventSynchronize(ue[3]);
+                for (int k = 0; k < 3; ++k) { float t = 0; cudaEventElapsedTime(&t, ue[k], ue[k + 1]); ut[k] += t; }
+                const int target_n = env_mla_ulysses_all ? kEffectiveNumLayers : (kEffectiveNumLayers - 8);
+                if (++un == target_n) {
+                    std::printf("[ULYSSES_PROF %dx kv=%5d] TOT=%.1fms | q_a2a=%.1f mla64=%.1f a2a_o=%.1f\n",
+                                target_n, total_kv_after, ut[0]+ut[1]+ut[2], ut[0], ut[1], ut[2]);
+                    std::fflush(stdout);
+                    for (int k = 0; k < 3; ++k) ut[k] = 0;
+                    un = 0;
+                }
+            }
+        } else {
+            kernels::mla_absorbed_attention(
+                d_q_abs_, d_q_full_, kv0_use, swa_use, active_topk, d_pos_1d_,
+                d_o_lat_, d_attn_split_,
+                M, H, total_kv_after, topk_arg, max_splits_, stream_,
+                d_total_kv_ptr, fixed_mla_splits, kv_slot_arg, tree_par_arg,
+                allow_fp8_tc ? static_cast<void*>(d_dense_gu_) : nullptr,
+                allow_fp8_tc ? kv_fp8_cap : 0ULL,
+                swa_lin_base, swa_lin_len);
+        }
     }
     if (do_p) cudaEventRecord(pa.ev[7], stream_);
 
@@ -803,7 +939,7 @@ bool Glm54Engine::run_physical_layer(
     }
     if (lw.attn.o_proj_fp8.valid()) {
         kernels::fp8_linear(gh_, d_o_proj_in_, lw.attn.o_proj_fp8, d_branch_, M, kHiddenSize, H * kVHeadDim, stream_,
-                            o_in_fp16_ready, allow_fp8_tc);
+                            o_in_fp16_ready, true);
     } else {
         kernels::bf16_linear(gh_, d_o_proj_in_, static_cast<const __nv_bfloat16*>(lw.attn.o_proj_w),
                              d_branch_, M, kHiddenSize, H * kVHeadDim, stream_);
@@ -847,25 +983,29 @@ bool Glm54Engine::run_physical_layer(
     }
 
     // 9. MLP (Dense L0..2 OR Sparse NVFP4 MoE + Shared Expert L3..77 + MTP L78) -> TP=4 AllReduce -> Residual (+ Next Layer Norm!)
+    bool moe_i32_deferred = false;
     if (lw.is_dense) {
         if (lw.dense.gate_up_fp8.valid()) {
             kernels::fp8_linear(gh_, d_norm_, lw.dense.gate_up_fp8, d_dense_gu_, M, 2 * w_.tp.dense_i_count, kHiddenSize, stream_,
-                                post_norm_fp16_ready);
+                                post_norm_fp16_ready, allow_fp8_tc);
         } else {
             kernels::bf16_linear(gh_, d_norm_, static_cast<const __nv_bfloat16*>(lw.dense.gate_up_w),
                                  d_dense_gu_, M, 2 * w_.tp.dense_i_count, kHiddenSize, stream_);
         }
         kernels::swiglu_paired_bf16(d_dense_gu_, d_dense_inter_, M, w_.tp.dense_i_count, stream_);
         if (lw.dense.down_fp8.valid()) {
-            kernels::fp8_linear(gh_, d_dense_inter_, lw.dense.down_fp8, d_branch_, M, kHiddenSize, w_.tp.dense_i_count, stream_);
+            kernels::fp8_linear(gh_, d_dense_inter_, lw.dense.down_fp8, d_branch_, M, kHiddenSize, w_.tp.dense_i_count, stream_,
+                                false, allow_fp8_tc);
         } else {
             kernels::bf16_linear(gh_, d_dense_inter_, static_cast<const __nv_bfloat16*>(lw.dense.down_w),
                                  d_branch_, M, kHiddenSize, w_.tp.dense_i_count, stream_);
         }
     } else {
+        const bool can_defer_i32 = (w_.tp.world_size == 4 && comm_.is_roce_tp4() && comm_.ring_active() &&
+                                    !capturing && M >= 1024 && (M % 16) == 0);
         kernels::moe_forward(gh_, lw.moe, d_norm_, d_branch_, moe_sc_,
                              M, w_.tp.moe_i_count, cfg_.force_w4a4_decode != 0, stream_,
-                             post_norm_fp16_ready);
+                             post_norm_fp16_ready, allow_fp8_tc, can_defer_i32, &moe_i32_deferred);
     }
     if (do_p) cudaEventRecord(pa.ev[11], stream_);
     bool next_norm_fp16_ready = false;
@@ -883,7 +1023,9 @@ bool Glm54Engine::run_physical_layer(
             if (M >= 64 && (M % 16) == 0 && w_.tp.world_size == 4) {
                 did_fused_norm = comm_.allreduce_bf16_fp8_inplace(
                     d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_, d_h_,
-                    next_norm_w, next_norm_out, kRmsNormEps);
+                    next_norm_w, next_norm_out, kRmsNormEps,
+                    moe_i32_deferred ? reinterpret_cast<const int32_t*>(moe_sc_.d_pair_bf16) : nullptr,
+                    1.0f / 16384.0f);
                 did_fused_res = true;
             } else {
                 comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
