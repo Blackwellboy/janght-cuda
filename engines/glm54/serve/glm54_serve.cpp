@@ -402,31 +402,78 @@ private:
     }
 
     void encode_plain(const std::string& text, std::vector<int32_t>& out) const {
-        // Pre-tokenize cleanly on whitespace/punctuation/newline boundaries (matches GPT-4/GLM-4/5 BPE splits)
+        // Exact GLM-5.4 / cl100k_base pre-tokenizer regex:
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+        auto is_letter = [](unsigned char c) { return std::isalpha(c) || c >= 0x80; };
+        auto is_digit  = [](unsigned char c) { return std::isdigit(c) != 0; };
+        auto is_ws     = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; };
+        auto is_nl     = [](unsigned char c) { return c == '\n' || c == '\r'; };
+        const size_t n = text.size();
         size_t i = 0;
-        while (i < text.size()) {
-            if (text[i] == '\n' || text[i] == '\r') {
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(text[i]);
+            // 1. English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (c == '\'' && i + 1 < n) {
+                char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i + 1])));
+                char c2 = (i + 2 < n) ? static_cast<char>(std::tolower(static_cast<unsigned char>(text[i + 2]))) : '\0';
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    bpe_chunk(text.substr(i, 2), out); i += 2; continue;
+                }
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                    bpe_chunk(text.substr(i, 3), out); i += 3; continue;
+                }
+            }
+            // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+            if (is_letter(c)) {
                 size_t j = i + 1;
-                while (j < text.size() && (text[j] == '\n' || text[j] == '\r')) ++j;
-                bpe_chunk(text.substr(i, j - i), out);
-                i = j;
-                continue;
+                while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
+                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
             }
-            size_t j = i;
-            if (text[j] == ' ') ++j;
-            if (j < text.size() && (std::isalpha(static_cast<unsigned char>(text[j])) ||
-                                    static_cast<unsigned char>(text[j]) >= 0x80)) {
-                while (j < text.size() && (std::isalpha(static_cast<unsigned char>(text[j])) ||
-                                           static_cast<unsigned char>(text[j]) >= 0x80)) ++j;
-            } else if (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) {
-                int cnt = 0;
-                while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j])) && cnt < 3) { ++j; ++cnt; }
-            } else if (j < text.size()) {
-                ++j;
+            if (!is_nl(c) && !is_digit(c) && i + 1 < n && is_letter(static_cast<unsigned char>(text[i + 1]))) {
+                size_t j = i + 2;
+                while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
+                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
             }
-            if (j == i) ++j;
-            bpe_chunk(text.substr(i, j - i), out);
-            i = j;
+            // 3. \p{N}{1,3} (NO leading space!)
+            if (is_digit(c)) {
+                size_t j = i + 1;
+                while (j < n && j - i < 3 && is_digit(static_cast<unsigned char>(text[j]))) ++j;
+                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+            }
+            // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+            if ((!is_ws(c) && !is_letter(c) && !is_digit(c)) ||
+                (c == ' ' && i + 1 < n && !is_ws(static_cast<unsigned char>(text[i + 1])) &&
+                 !is_letter(static_cast<unsigned char>(text[i + 1])) &&
+                 !is_digit(static_cast<unsigned char>(text[i + 1])))) {
+                size_t j = (c == ' ') ? (i + 1) : i;
+                while (j < n) {
+                    unsigned char cj = static_cast<unsigned char>(text[j]);
+                    if (is_ws(cj) || is_letter(cj) || is_digit(cj)) break;
+                    ++j;
+                }
+                while (j < n && is_nl(static_cast<unsigned char>(text[j]))) ++j;
+                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+            }
+            // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (is_ws(c)) {
+                size_t j = i;
+                size_t last_nl = std::string::npos;
+                while (j < n && is_ws(static_cast<unsigned char>(text[j]))) {
+                    if (is_nl(static_cast<unsigned char>(text[j]))) last_nl = j;
+                    ++j;
+                }
+                if (last_nl != std::string::npos) {
+                    size_t end_nl = last_nl + 1;
+                    bpe_chunk(text.substr(i, end_nl - i), out); i = end_nl; continue;
+                }
+                if (j < n && j - i > 1) {
+                    // \s+(?!\S): leave last space for the next token!
+                    bpe_chunk(text.substr(i, (j - 1) - i), out); i = j - 1; continue;
+                }
+                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+            }
+            bpe_chunk(text.substr(i, 1), out);
+            ++i;
         }
     }
 
@@ -452,6 +499,7 @@ struct ChatMsg {
 struct ParsedReq {
     std::string model = "GLM-5.4-NVFP4";
     std::vector<ChatMsg> messages;
+    std::vector<std::string> tools_json;
     std::string prompt; // for /v1/completions
     std::string reasoning_effort = "max";
     bool stream = false;
@@ -520,6 +568,32 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 }
                 r.messages.push_back(std::move(cm));
             }
+        } else if (k == "tools" && i < body.size() && body[i] == '[') {
+            ++i;
+            while (i < body.size()) {
+                skip_ws(body, i);
+                if (i >= body.size() || body[i] == ']') { ++i; break; }
+                if (body[i] == ',') { ++i; continue; }
+                if (body[i] != '{') { skip_jval(body, i); continue; }
+                size_t t_beg = i;
+                skip_jval(body, i);
+                std::string raw_obj = body.substr(t_beg, i - t_beg);
+                // Extract inner "function":{...} if OpenAI wrapper format {"type":"function","function":{...}}
+                size_t fk = raw_obj.find("\"function\"");
+                if (fk != std::string::npos) {
+                    size_t col = raw_obj.find(':', fk + 10);
+                    if (col != std::string::npos) {
+                        size_t fi = col + 1;
+                        skip_ws(raw_obj, fi);
+                        if (fi < raw_obj.size() && raw_obj[fi] == '{') {
+                            size_t fb = fi;
+                            skip_jval(raw_obj, fi);
+                            raw_obj = raw_obj.substr(fb, fi - fb);
+                        }
+                    }
+                }
+                if (!raw_obj.empty()) r.tools_json.push_back(std::move(raw_obj));
+            }
         } else {
             skip_jval(body, i);
         }
@@ -533,6 +607,17 @@ static std::string format_glm54_chat(const ParsedReq& req) {
     if (req.reasoning_effort == "low") eff = "Low";
     else if (req.reasoning_effort == "high") eff = "High";
     out += "<|system|>Reasoning Effort: " + eff;
+    if (!req.tools_json.empty()) {
+        out += "<|system|>\n# Tools\n\n"
+               "You may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n"
+               "<tools>\n";
+        for (const auto& tj : req.tools_json) out += tj + "\n";
+        out += "</tools>\n\n"
+               "For each function call, output the function name and arguments within the following XML format:\n"
+               "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
+               "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+    }
     for (const auto& m : req.messages) {
         if      (m.role == "system")    out += "<|system|>" + m.content;
         else if (m.role == "user")      out += "<|user|>" + m.content;
@@ -859,9 +944,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-dcp")     cfg.enable_dcp = 0;
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: glm54_serve --pack <rank0.glm54> --tokenizer <tokenizer.json> "
-                        "[--tp 4] [--peers ip0:p,ip1:p,ip2:p,ip3:p] [--max-ctx 16384] [--mtp 3] "
-                        "[--fp8-attn|--bf16-attn] [--cuda-graphs|--no-graphs] [--dflash2 <path>] "
-                        "[--host 0.0.0.0] [--port 8080]\n");
+                        "[--tp 4] [--peers ip0:p,ip1:p,ip2:p,ip3:p] [--max-ctx 16384] [--mtp 0] "
+                        "[--dcp|--no-dcp] [--fp8-attn|--bf16-attn] [--cuda-graphs|--no-graphs] "
+                        "[--dflash2 <path>] [--host 0.0.0.0] [--port 8080]\n");
             return 0;
         }
     }
