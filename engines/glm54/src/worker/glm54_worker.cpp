@@ -21,6 +21,7 @@ int main(int argc, char** argv) {
     cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
     cfg.enable_fp8_attn     = 0;
+    cfg.enable_dcp          = 2;
 
     std::string pack_path, dflash2_path, peers, verbs;
     for (int i = 1; i < argc; ++i) {
@@ -39,6 +40,8 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-attn")  cfg.enable_fp8_attn = 0;
         else if (a == "--cuda-graphs") cfg.enable_cuda_graphs = 1;
         else if (a == "--no-graphs")  cfg.enable_cuda_graphs = 0;
+        else if (a == "--dcp")        cfg.enable_dcp = 1;
+        else if (a == "--no-dcp")     cfg.enable_dcp = 0;
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: glm54_worker --pack <rankN.glm54> --peers <ip0:p,ip1:p,ip2:p,ip3:p> "
                         "--rank <1..3> --world-size 4 [--max-ctx 16384] [--mtp 3] [--fp8-attn|--bf16-attn] "

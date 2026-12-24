@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
     cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
     cfg.enable_fp8_attn     = 0;
+    cfg.enable_dcp          = 2;
 
     std::string pack_path, dflash2_path, peers, verbs, prompt_ids_csv;
     int gen_tokens = 64;
@@ -63,6 +64,8 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-attn")  cfg.enable_fp8_attn = 0;
         else if (a == "--cuda-graphs") cfg.enable_cuda_graphs = 1;
         else if (a == "--no-graphs")  cfg.enable_cuda_graphs = 0;
+        else if (a == "--dcp")        cfg.enable_dcp = 1;
+        else if (a == "--no-dcp")     cfg.enable_dcp = 0;
         else if (a == "--eval-nll")   eval_nll = 1;
         else if (a == "--stop-eos")   ignore_eos = 0;
     }

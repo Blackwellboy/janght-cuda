@@ -54,7 +54,7 @@ inline constexpr int kLoopCycles           = 2;
 inline constexpr int kLoopCodaLayers       = 24;     // layers 54..77 (cache 82..105 -> stored at logical KV bank 54..77!)
 inline constexpr int kEffectiveNumLayers   = kLoopPreludeLayers + kLoopCycles * kLoopCoreLayers + kLoopCodaLayers; // 106
 inline constexpr int kLoopSwaWindow        = 128;    // Cycle-1 local sliding window width
-inline constexpr int kLoopSwaCap           = 4096;   // Ring capacity (>= max_chunk(2048) + 128 so NEITHER prefill NOR speculative verify ever overwrites live SWA-128 slots!)
+inline constexpr int kLoopSwaCap           = 8192;   // Ring capacity (>= max_chunk(4096) + 128; 2048 local slots in DCP=4 = 63 MiB!)
 inline constexpr int kMtpLayerIdx          = 78;     // Built-in NextN/MTP speculative layer
 
 // MoE configuration (layers 3..77 + MTP 78)

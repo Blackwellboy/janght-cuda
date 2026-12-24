@@ -771,6 +771,7 @@ __global__ void __launch_bounds__(192, 1) k_comm_ring_ar4_add_rmsnorm_m1_mxfp8(
 }
 
 // Wave G2.8 Extreme M=1 Fusion: 1-Kernel TP=4 AllGather(qkv_shard[656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV Cache Store!
+// Supports Wave G2.9c Zero-Dup DCP=4 KV sharding (writes KV iff (p1d & (dcp_world-1)) == dcp_rank at local slot)!
 __global__ void __launch_bounds__(256, 1) k_comm_ring_ag4_qkv_nr_m1(
     void* __restrict__ d_send_dst,
     const __nv_bfloat16* __restrict__ d_qkv_shard, // [656] BF16 = 82 uint4
@@ -784,6 +785,8 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_ag4_qkv_nr_m1(
     const int32_t* __restrict__ pos_1d,
     bool is_ring_swa,
     int rank,
+    int dcp_rank,
+    int dcp_world,
     CommRingCtrl* __restrict__ ctrl,
     uint32_t slot
 ) {
@@ -867,7 +870,10 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_ag4_qkv_nr_m1(
 
     const __nv_bfloat16* row = reinterpret_cast<const __nv_bfloat16*>(s_qkv_u4);
     const int32_t p1d = pos_1d[0];
-    const int kv_slot = is_ring_swa ? (p1d & (kLoopSwaCap - 1)) : p1d;
+    const bool write_kv = (dcp_world <= 1) || ((p1d & (dcp_world - 1)) == dcp_rank);
+    const int kv_slot = (dcp_world == 4)
+        ? (is_ring_swa ? ((p1d >> 2) & ((kLoopSwaCap >> 2) - 1)) : (p1d >> 2))
+        : (is_ring_swa ? (p1d & (kLoopSwaCap - 1)) : p1d);
     __nv_bfloat16* kv_dst = kv_cache + static_cast<size_t>(kv_slot) * kKvCompDim;
 
     // Part A: RMSNorm(q_a[0..2047], q_nw) -> q_resid
@@ -902,6 +908,7 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_ag4_qkv_nr_m1(
             y2[i] = __floats2bfloat162_rn(rx * wf.x, ry * wf.y);
         }
     }
+    if (!write_kv) return;
     __syncthreads();
 
     // Part B: RMSNorm(kv_lat[2048..2559], kv_nw) -> kv_dst[0..511]
@@ -941,6 +948,331 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_ag4_qkv_nr_m1(
         kv_dst[kKvLoraRank + tid]      = __float2bfloat16(k_even * c - k_odd * s);
         kv_dst[kKvLoraRank + 32 + tid] = __float2bfloat16(k_odd  * c + k_even * s);
     }
+}
+
+// Wave G2.9c 1-Kernel CUDA-Graph-Safe 4-Rank uint32_t AllReduce (<= 256 KiB, 16B aligned, exact sum!)
+__global__ void __launch_bounds__(1024, 1) k_comm_ring_ar4_u32(
+    void* __restrict__ d_send_dst,
+    uint32_t* __restrict__ d_buf,
+    const void* __restrict__ d_recv_cw,
+    const void* __restrict__ d_recv_ccw,
+    const void* __restrict__ d_recv_opp,
+    size_t n_u4,
+    CommRingCtrl* __restrict__ ctrl,
+    uint32_t slot,
+    uint32_t nbytes
+) {
+    uint4* sd   = reinterpret_cast<uint4*>(d_send_dst);
+    uint4* buf4 = reinterpret_cast<uint4*>(d_buf);
+    for (size_t i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        const uint4 v = buf4[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(sd + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+        sd[i] = v;
+#endif
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint64_t next = ctrl->dev_seq + 1ULL;
+        ctrl->dev_seq    = next;
+        ctrl->gpu_slot   = slot;
+        ctrl->gpu_nbytes = nbytes;
+        ctrl->gpu_op     = kRingOpXchg;
+        ctrl->gpu_arg    = 0u;
+        __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+#else
+        ctrl->gpu_ready_seq = next;
+        __threadfence_system();
+#endif
+        uint32_t spins = 0u;
+        for (;;) {
+            uint64_t done = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+#else
+            done = ctrl->cpu_done_seq;
+            __threadfence_system();
+#endif
+            if (done >= next) { __threadfence_system(); break; }
+            if ((spins & 63u) == 0u) {
+                uint32_t flt = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+#else
+                flt = ctrl->fault;
+#endif
+                if (flt != 0u) break;
+            }
+            if (++spins >= 120000000u) {
+                atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u);
+                __threadfence_system();
+                break;
+            }
+            if (spins > 8192u) __nanosleep(32u);
+        }
+    }
+    __syncthreads();
+    const uint4* rcw  = reinterpret_cast<const uint4*>(d_recv_cw);
+    const uint4* rccw = reinterpret_cast<const uint4*>(d_recv_ccw);
+    const uint4* ropp = reinterpret_cast<const uint4*>(d_recv_opp);
+    auto ld_cv = [](const uint4* p) -> uint4 {
+        uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#else
+        v = *p;
+#endif
+        return v;
+    };
+    for (size_t i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        const uint4 loc = buf4[i];
+        const uint4 cw  = ld_cv(rcw  + i);
+        const uint4 ccw = ld_cv(rccw + i);
+        const uint4 opp = ld_cv(ropp + i);
+        buf4[i] = make_uint4(
+            loc.x + cw.x + ccw.x + opp.x,
+            loc.y + cw.y + ccw.y + opp.y,
+            loc.z + cw.z + ccw.z + opp.z,
+            loc.w + cw.w + ccw.w + opp.w);
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_reduce_u32_quad(
+    uint32_t* __restrict__ d_buf,
+    const uint32_t* __restrict__ h_cw,
+    const uint32_t* __restrict__ h_ccw,
+    const uint32_t* __restrict__ h_opp,
+    size_t count
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    d_buf[idx] = d_buf[idx] + __ldcv(h_cw + idx) + __ldcv(h_ccw + idx) + __ldcv(h_opp + idx);
+}
+
+// Wave G2.9d Zero-Dup DCP=4 Exact FP32 LSE Combine Helpers (stride 516 FP32: [0..511] normalized O + [512] FP32 lse!)
+__device__ __forceinline__ float dcp_ld_f32_cv(const float* p) {
+    uint32_t bits;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(bits) : "l"(p));
+#else
+    bits = *reinterpret_cast<const uint32_t*>(p);
+#endif
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float4 dcp_ld_f4_cv(const float* ptr) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+#else
+    v = *reinterpret_cast<const uint4*>(ptr);
+#endif
+    return make_float4(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z), __uint_as_float(v.w));
+}
+
+__device__ __forceinline__ uint2 dcp_combine_f4_lse_to_bf16x4(
+    float4 f0, float4 f1, float4 f2, float4 f3,
+    float w0, float w1, float w2, float w3)
+{
+    float x = (w0 * f0.x + w1 * f1.x) + (w2 * f2.x + w3 * f3.x);
+    float y = (w0 * f0.y + w1 * f1.y) + (w2 * f2.y + w3 * f3.y);
+    float z = (w0 * f0.z + w1 * f1.z) + (w2 * f2.z + w3 * f3.z);
+    float w = (w0 * f0.w + w1 * f1.w) + (w2 * f2.w + w3 * f3.w);
+    __nv_bfloat162 r0 = __floats2bfloat162_rn(x, y);
+    __nv_bfloat162 r1 = __floats2bfloat162_rn(z, w);
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&r0), *reinterpret_cast<const uint32_t*>(&r1));
+}
+
+// 1-CTA Fused DCP=4 Exact FP32 RS4 Exchange + LSE Combine for small decode/verify (MH <= 64, M <= 4, S <= 132 KiB)!
+__global__ void __launch_bounds__(256, 1) k_comm_ring_dcp_rs4_lse_small(
+    void* __restrict__ dst_cw,
+    void* __restrict__ dst_ccw,
+    const float* __restrict__ src_loc, // [MH, 516] FP32
+    const float* __restrict__ src_cw,  // [MH, 516] FP32
+    const float* __restrict__ src_ccw, // [MH, 516] FP32
+    const float* __restrict__ src_opp, // [MH, 516] FP32
+    const float* __restrict__ recv_cw, // [MH, 516] FP32
+    const float* __restrict__ recv_ccw,// [MH, 516] FP32
+    const float* __restrict__ recv_opp,// [MH, 516] FP32
+    __nv_bfloat16* __restrict__ o_lat_out, // [MH, 512] BF16
+    int MH, size_t S_u4, size_t s0_u4, int rank,
+    CommRingCtrl* __restrict__ ctrl, uint32_t slot, uint32_t S_bytes
+) {
+    const size_t s1_u4 = S_u4 - s0_u4;
+    const size_t n_cw  = S_u4 + s0_u4;
+    const size_t n_ccw = S_u4 + s1_u4;
+    const size_t n_max = (n_cw > n_ccw) ? n_cw : n_ccw;
+    auto st_wt = [](uint4* dp, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(dp), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+        *dp = v;
+#endif
+    };
+    for (size_t i = threadIdx.x; i < n_max; i += blockDim.x) {
+        if (i < n_cw) {
+            const uint4 v = (i < S_u4)
+                ? reinterpret_cast<const uint4*>(src_cw)[i]
+                : reinterpret_cast<const uint4*>(src_opp)[i - S_u4];
+            st_wt(reinterpret_cast<uint4*>(dst_cw) + i, v);
+        }
+        if (i < n_ccw) {
+            const uint4 v = (i < S_u4)
+                ? reinterpret_cast<const uint4*>(src_ccw)[i]
+                : reinterpret_cast<const uint4*>(src_opp)[s0_u4 + (i - S_u4)];
+            st_wt(reinterpret_cast<uint4*>(dst_ccw) + i, v);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint64_t next = ctrl->dev_seq + 1ULL;
+        ctrl->dev_seq    = next;
+        ctrl->gpu_slot   = slot;
+        ctrl->gpu_nbytes = S_bytes;
+        ctrl->gpu_op     = kRingOpRS4;
+        ctrl->gpu_arg    = 0u;
+        __threadfence_system();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
+#else
+        ctrl->gpu_ready_seq = next;
+        __threadfence_system();
+#endif
+        uint32_t spins = 0u;
+        for (;;) {
+            uint64_t done = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+#else
+            done = ctrl->cpu_done_seq;
+            __threadfence_system();
+#endif
+            if (done >= next) { __threadfence_system(); break; }
+            if ((spins & 63u) == 0u) {
+                uint32_t flt = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(flt) : "l"(&ctrl->fault) : "memory");
+#else
+                flt = ctrl->fault;
+#endif
+                if (flt != 0u) break;
+            }
+            if (++spins >= 120000000u) {
+                atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u);
+                __threadfence_system();
+                break;
+            }
+            if (spins > 8192u) __nanosleep(32u);
+        }
+    }
+    __syncthreads();
+
+    constexpr int kStr = 516;
+    const int sub_row = threadIdx.x >> 7; // 0..1 (2 rows x 128 threads x 4 floats = 512 floats!)
+    const int c4      = threadIdx.x & 127;
+    for (int rbase = 0; rbase < MH; rbase += 2) {
+        const int row = rbase + sub_row;
+        if (row >= MH) continue;
+        const size_t roff = static_cast<size_t>(row) * kStr;
+        const float* p_loc = src_loc  + roff;
+        const float* p_cw  = recv_cw  + roff;
+        const float* p_ccw = recv_ccw + roff;
+        const float* p_opp = recv_opp + roff;
+
+        const float l_loc = p_loc[kKvLoraRank];
+        const float l_cw  = dcp_ld_f32_cv(p_cw  + kKvLoraRank);
+        const float l_ccw = dcp_ld_f32_cv(p_ccw + kKvLoraRank);
+        const float l_opp = dcp_ld_f32_cv(p_opp + kKvLoraRank);
+
+        float lse0, lse1, lse2, lse3;
+        if (rank == 0)      { lse0 = l_loc; lse1 = l_cw;  lse2 = l_opp; lse3 = l_ccw; }
+        else if (rank == 1) { lse0 = l_ccw; lse1 = l_loc; lse2 = l_cw;  lse3 = l_opp; }
+        else if (rank == 2) { lse0 = l_opp; lse1 = l_ccw; lse2 = l_loc; lse3 = l_cw;  }
+        else                { lse0 = l_cw;  lse1 = l_opp; lse2 = l_ccw; lse3 = l_loc; }
+
+        const float gm = fmaxf(fmaxf(lse0, lse1), fmaxf(lse2, lse3));
+        float w0 = (lse0 > -1e37f) ? expf(lse0 - gm) : 0.0f;
+        float w1 = (lse1 > -1e37f) ? expf(lse1 - gm) : 0.0f;
+        float w2 = (lse2 > -1e37f) ? expf(lse2 - gm) : 0.0f;
+        float w3 = (lse3 > -1e37f) ? expf(lse3 - gm) : 0.0f;
+        const float sum = (w0 + w1) + (w2 + w3);
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        w0 *= inv; w1 *= inv; w2 *= inv; w3 *= inv;
+
+        const float4 v_loc = *reinterpret_cast<const float4*>(p_loc + c4 * 4);
+        const float4 v_cw  = dcp_ld_f4_cv(p_cw  + c4 * 4);
+        const float4 v_ccw = dcp_ld_f4_cv(p_ccw + c4 * 4);
+        const float4 v_opp = dcp_ld_f4_cv(p_opp + c4 * 4);
+
+        float4 u0, u1, u2, u3;
+        if (rank == 0)      { u0 = v_loc; u1 = v_cw;  u2 = v_opp; u3 = v_ccw; }
+        else if (rank == 1) { u0 = v_ccw; u1 = v_loc; u2 = v_cw;  u3 = v_opp; }
+        else if (rank == 2) { u0 = v_opp; u1 = v_ccw; u2 = v_loc; u3 = v_cw;  }
+        else                { u0 = v_cw;  u1 = v_opp; u2 = v_ccw; u3 = v_loc; }
+
+        reinterpret_cast<uint2*>(o_lat_out + static_cast<size_t>(row) * kKvLoraRank)[c4] =
+            dcp_combine_f4_lse_to_bf16x4(u0, u1, u2, u3, w0, w1, w2, w3);
+    }
+}
+
+// Multi-CTA Bulk DCP=4 Exact FP32 Rank-Ordered LSE Combine (1 CTA = 128 threads = 1 row of 512 floats!)
+__global__ void __launch_bounds__(128, 4) k_dcp_combine_lse4_f32_to_bf16(
+    const float* __restrict__ src_loc,  // [cur_rows, 516] FP32
+    const float* __restrict__ recv_cw,  // [cur_rows, 516] FP32
+    const float* __restrict__ recv_ccw, // [cur_rows, 516] FP32
+    const float* __restrict__ recv_opp, // [cur_rows, 516] FP32
+    __nv_bfloat16* __restrict__ o_lat_out, // [cur_rows, 512] BF16
+    int cur_rows, int rank
+) {
+    const int row = blockIdx.x;
+    if (row >= cur_rows) return;
+    constexpr int kStr = 516;
+    const size_t roff = static_cast<size_t>(row) * kStr;
+    const float* p_loc = src_loc  + roff;
+    const float* p_cw  = recv_cw  + roff;
+    const float* p_ccw = recv_ccw + roff;
+    const float* p_opp = recv_opp + roff;
+
+    __shared__ float sw[4];
+    if (threadIdx.x == 0) {
+        const float l_loc = p_loc[kKvLoraRank];
+        const float l_cw  = dcp_ld_f32_cv(p_cw  + kKvLoraRank);
+        const float l_ccw = dcp_ld_f32_cv(p_ccw + kKvLoraRank);
+        const float l_opp = dcp_ld_f32_cv(p_opp + kKvLoraRank);
+        float lse0, lse1, lse2, lse3;
+        if (rank == 0)      { lse0 = l_loc; lse1 = l_cw;  lse2 = l_opp; lse3 = l_ccw; }
+        else if (rank == 1) { lse0 = l_ccw; lse1 = l_loc; lse2 = l_cw;  lse3 = l_opp; }
+        else if (rank == 2) { lse0 = l_opp; lse1 = l_ccw; lse2 = l_loc; lse3 = l_cw;  }
+        else                { lse0 = l_cw;  lse1 = l_opp; lse2 = l_ccw; lse3 = l_loc; }
+        const float gm = fmaxf(fmaxf(lse0, lse1), fmaxf(lse2, lse3));
+        float w0 = (lse0 > -1e37f) ? expf(lse0 - gm) : 0.0f;
+        float w1 = (lse1 > -1e37f) ? expf(lse1 - gm) : 0.0f;
+        float w2 = (lse2 > -1e37f) ? expf(lse2 - gm) : 0.0f;
+        float w3 = (lse3 > -1e37f) ? expf(lse3 - gm) : 0.0f;
+        const float sum = (w0 + w1) + (w2 + w3);
+        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        sw[0] = w0 * inv; sw[1] = w1 * inv; sw[2] = w2 * inv; sw[3] = w3 * inv;
+    }
+    __syncthreads();
+    const int c4 = threadIdx.x; // 0..127 (x4 floats = 512)
+    const float4 v_loc = *reinterpret_cast<const float4*>(p_loc + c4 * 4);
+    const float4 v_cw  = dcp_ld_f4_cv(p_cw  + c4 * 4);
+    const float4 v_ccw = dcp_ld_f4_cv(p_ccw + c4 * 4);
+    const float4 v_opp = dcp_ld_f4_cv(p_opp + c4 * 4);
+    float4 u0, u1, u2, u3;
+    if (rank == 0)      { u0 = v_loc; u1 = v_cw;  u2 = v_opp; u3 = v_ccw; }
+    else if (rank == 1) { u0 = v_ccw; u1 = v_loc; u2 = v_cw;  u3 = v_opp; }
+    else if (rank == 2) { u0 = v_opp; u1 = v_ccw; u2 = v_loc; u3 = v_cw;  }
+    else                { u0 = v_cw;  u1 = v_opp; u2 = v_ccw; u3 = v_loc; }
+    reinterpret_cast<uint2*>(o_lat_out + static_cast<size_t>(row) * kKvLoraRank)[c4] =
+        dcp_combine_f4_lse_to_bf16x4(u0, u1, u2, u3, sw[0], sw[1], sw[2], sw[3]);
 }
 
 // 1-Kernel CUDA-Graph-Safe 4-Rank BF16 AllReduce (<= 256 KiB, 16B aligned, exact FP32 ((r0+r1)+(r2+r3))!)
@@ -1538,7 +1870,9 @@ bool DirectComm::allgather_qkv_norm_rope_cache_m1(
     __nv_bfloat16* d_kv_cache_bank,
     const int32_t* d_pos_1d,
     bool is_ring_swa,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    int dcp_rank,
+    int dcp_world)
 {
     if (!is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
     const int slot = next_slot_ & 1;
@@ -1553,11 +1887,144 @@ bool DirectComm::allgather_qkv_norm_rope_cache_m1(
         d_send_[slot], d_qkv_shard,
         d_tp4_recv_[slot][0], d_tp4_recv_[slot][1], d_tp4_recv_[slot][2],
         d_q_norm, d_kv_norm, d_q_resid, d_kv_cache_bank, d_pos_1d,
-        is_ring_swa, rank_,
+        is_ring_swa, rank_, dcp_rank, dcp_world,
         static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot));
     stats_.allgather_calls++;
     stats_.allgather_bytes += static_cast<size_t>(kQKvFusedDim / 4) * sizeof(__nv_bfloat16);
     return true;
+}
+
+void DirectComm::allreduce_u32_inplace(uint32_t* d_buf, size_t count, cudaStream_t stream) {
+    if (world_size_ <= 1 || count == 0) return;
+    if (!is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) {
+        die("DirectComm::allreduce_u32_inplace requires RoceTp4 active ring");
+    }
+    const size_t max_elems = buf_bytes_ / sizeof(uint32_t);
+    for (size_t off = 0; off < count; off += max_elems) {
+        const size_t cur = std::min(max_elems, count - off);
+        const size_t nbytes = cur * sizeof(uint32_t);
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusActive) {
+            ++capture_ring_ops_;
+        } else {
+            ++ring_expected_seq_;
+        }
+        const bool aligned16 = ((nbytes & 15ULL) == 0ULL &&
+                                (reinterpret_cast<uintptr_t>(d_buf + off) & 15ULL) == 0ULL);
+        if (aligned16 && nbytes <= 262144ULL) {
+            const int n_th = (nbytes <= 32768ULL) ? 256 : 1024;
+            k_comm_ring_ar4_u32<<<1, n_th, 0, stream>>>(
+                d_send_[slot], d_buf + off,
+                d_tp4_recv_[slot][0], d_tp4_recv_[slot][1], d_tp4_recv_[slot][2],
+                nbytes >> 4,
+                static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes));
+            continue;
+        }
+        if (aligned16) {
+            const size_t n_u4 = nbytes >> 4;
+            k_copy_u4_to_nic<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_send_[slot], d_buf + off, n_u4);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(d_send_[slot], d_buf + off, nbytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+            nullptr, nullptr, 0,
+            static_cast<CommRingCtrl*>(d_ring_ctrl_),
+            static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes), kRingOpXchg);
+        const int grid = static_cast<int>((cur + 255ULL) / 256ULL);
+        k_reduce_u32_quad<<<grid, 256, 0, stream>>>(
+            d_buf + off,
+            static_cast<const uint32_t*>(d_tp4_recv_[slot][0]),
+            static_cast<const uint32_t*>(d_tp4_recv_[slot][1]),
+            static_cast<const uint32_t*>(d_tp4_recv_[slot][2]),
+            cur);
+    }
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += count * sizeof(uint32_t);
+}
+
+void DirectComm::dcp_rs4_lse_combine(
+    const float* d_o_lse_all,
+    __nv_bfloat16* d_o_lat_out,
+    int M, int H_loc,
+    cudaStream_t stream)
+{
+    if (M <= 0 || H_loc <= 0) return;
+    if (!is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) {
+        die("DirectComm::dcp_rs4_lse_combine requires RoceTp4 active ring");
+    }
+    constexpr size_t kStr = 516;
+    constexpr size_t kRowBytes = kStr * sizeof(float); // 2064 B = 129 x 16B!
+    const size_t MH = static_cast<size_t>(M) * static_cast<size_t>(H_loc);
+    const size_t block_elems = MH * kStr;
+    const float* p_loc = d_o_lse_all + static_cast<size_t>(rank_) * block_elems;
+    const float* p_cw  = d_o_lse_all + static_cast<size_t>((rank_ + 1) & 3) * block_elems;
+    const float* p_ccw = d_o_lse_all + static_cast<size_t>((rank_ + 3) & 3) * block_elems;
+    const float* p_opp = d_o_lse_all + static_cast<size_t>((rank_ + 2) & 3) * block_elems;
+
+    // Fast 1-CTA fused path for small decode/verify (MH <= 64 => M <= 4, S <= 132 KiB, 100% CUDA-Graph safe!)
+    if (MH <= 64ULL) {
+        const size_t S = MH * kRowBytes;
+        const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusActive) {
+            ++capture_ring_ops_;
+        } else {
+            ++ring_expected_seq_;
+        }
+        k_comm_ring_dcp_rs4_lse_small<<<1, 256, 0, stream>>>(
+            d_send_[slot], d_tp4_send_ccw_[slot],
+            p_loc, p_cw, p_ccw, p_opp,
+            static_cast<const float*>(d_tp4_recv_[slot][0]),
+            static_cast<const float*>(d_tp4_recv_[slot][1]),
+            static_cast<const float*>(d_tp4_recv_[slot][2]),
+            d_o_lat_out, static_cast<int>(MH), S >> 4, s0 >> 4, rank_,
+            static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot),
+            static_cast<uint32_t>(S));
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += S;
+        return;
+    }
+
+    // Bulk chunked RS4 + Multi-CTA Exact FP32 LSE Combine (1.5 * S <= buf_bytes_ => max S ~ 9.6 MiB -> 4864 rows = 304 tokens!)
+    const size_t max_rows = std::max<size_t>(16ULL, ((buf_bytes_ * 3ULL / 5ULL) / kRowBytes) & ~size_t{15});
+    for (size_t row0 = 0; row0 < MH; row0 += max_rows) {
+        const size_t cur_rows = std::min(max_rows, MH - row0);
+        const size_t S = cur_rows * kRowBytes;
+        const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+        const size_t S_u4  = S >> 4;
+        const size_t s0_u4 = s0 >> 4;
+        const size_t n_max = S_u4 + std::max(s0_u4, S_u4 - s0_u4);
+        const int slot = next_slot_ & 1;
+        next_slot_ ^= 1;
+        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusActive) {
+            ++capture_ring_ops_;
+        } else {
+            ++ring_expected_seq_;
+        }
+        const size_t eoff = row0 * kStr;
+        k_stage_rs4_u4<<<static_cast<int>((n_max + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_send_[slot], d_tp4_send_ccw_[slot],
+            p_cw + eoff, p_ccw + eoff, p_opp + eoff, S_u4, s0_u4);
+        k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+            nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+            static_cast<uint32_t>(slot), static_cast<uint32_t>(S), kRingOpRS4);
+        k_dcp_combine_lse4_f32_to_bf16<<<static_cast<int>(cur_rows), 128, 0, stream>>>(
+            p_loc + eoff,
+            static_cast<const float*>(d_tp4_recv_[slot][0]),
+            static_cast<const float*>(d_tp4_recv_[slot][1]),
+            static_cast<const float*>(d_tp4_recv_[slot][2]),
+            d_o_lat_out + row0 * kKvLoraRank,
+            static_cast<int>(cur_rows), rank_);
+    }
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += MH * kRowBytes;
 }
 
 void DirectComm::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream) {

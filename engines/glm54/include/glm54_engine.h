@@ -113,6 +113,8 @@ private:
         int total_kv_after,
         const int32_t* d_topk_in,
         int32_t* d_topk_out,
+        const int32_t* d_topk_cnt_in,
+        int32_t* d_topk_cnt_out,
         bool save_cycle0_topk,
         const int32_t* d_total_kv_ptr = nullptr,
         int fixed_mla_splits = 0,
@@ -146,10 +148,17 @@ private:
     kernels::GemmHandle gh_{};
     cudaStream_t       stream_ = nullptr;
 
-    // Limits
-    int max_ctx_       = 32768;
-    int max_chunk_     = 512; // Prefill chunk size (keeps activation scratch < 180 MiB!)
-    int max_splits_    = 16;
+    // Limits & Zero-Duplication DCP=TP=4 state
+    int  max_ctx_       = 32768;
+    int  local_ctx_     = 32768; // == max_ctx_ when !dcp_active_; == (max_ctx_ + 3) >> 2 when DCP=4!
+    int  local_swa_cap_ = kLoopSwaCap;
+    bool dcp_active_    = false;
+    int  dcp_rank_      = 0;
+    int  dcp_world_     = 1;
+    int  dcp_m_cap_     = 128;   // sub-chunk for Exact FP32 DCP Q-AG + O-RS4 (decode/verify & >32K prefill!)
+    int  dcp_gather_kv_ = 0;     // Ring-KV gather buffer capacity (min(max_ctx_, 32768) when dcp_active_)
+    int  max_chunk_     = 4096;
+    int  max_splits_    = 16;
 
     // 100% Lossless Exact BF16 KV Cache:
     //   - Main 78 full banks (prelude 0..25, loop cycle 0 26..53, coda 54..77) + 1 MTP bank (78) = 79 banks
@@ -165,6 +174,21 @@ private:
     //   So we only need 7 unique banks -> 7 * 512 * 2048 * 4 B = 28 MiB!! (NOT 28 * 512 * 2048 = 112 MiB!)
     int32_t* d_loop_topk_      = nullptr; // [7, max_chunk_, 2048] int32
     int32_t* d_cur_topk_       = nullptr; // [max_chunk_, 2048] int32 (rolling IndexShare buffer)
+    int32_t* d_loop_topk_cnt_  = nullptr; // [7, max_chunk_] int32 (DCP=4 local topk counts)
+    int32_t* d_cur_topk_cnt_   = nullptr; // [max_chunk_] int32 (DCP=4 rolling local topk counts)
+
+    // DCP=TP=4 zero-duplication scratch (nullptr when !dcp_active_)
+    __nv_bfloat16* d_dcp_q_sh_    = nullptr; // [dcp_m_cap_, 16, 576]
+    __nv_bfloat16* d_dcp_q_all_   = nullptr; // [4, dcp_m_cap_, 16, 576]
+    float*         d_dcp_o_all_   = nullptr; // [4, dcp_m_cap_, 16, 516] FP32 (0-ULP exact!)
+    __nv_bfloat16* d_dcp_kv_tmp_  = nullptr; // [dcp_gather_kv_, 576] Ring-KV AllGather raw scratch
+    __nv_bfloat16* d_dcp_kv_ag_   = nullptr; // [dcp_gather_kv_, 576] uninterleaved KV/Idx scratch
+    __nv_bfloat16* d_dcp_swa_ag_  = nullptr; // [kLoopSwaCap, 576] uninterleaved Cycle-1 SWA scratch
+    uint32_t*      d_dcp_hist_    = nullptr; // [idx_score_cap_m_, 256]
+    uint32_t*      d_dcp_prefix_  = nullptr; // [idx_score_cap_m_]
+    int32_t*       d_dcp_rem_     = nullptr; // [idx_score_cap_m_]
+    uint32_t*      d_dcp_gteq_loc_= nullptr; // [idx_score_cap_m_, 4]
+    uint32_t*      d_dcp_gteq_all_= nullptr; // [4, idx_score_cap_m_, 4]
 
     // Core activation workspace (< 220 MiB total!)
     int32_t*       d_tokens_      = nullptr; // [max_chunk_]

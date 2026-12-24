@@ -684,6 +684,26 @@ struct CachedLtPlan {
 static std::mutex g_lt_mu;
 static std::unordered_map<LtPlanKey, CachedLtPlan, LtPlanHash> g_lt_cache;
 
+struct LtHeadPlanKey {
+    cublasLtHandle_t lt;
+    int kind; // 0 = q_absorb_N, 1 = q_absorb_T, 2 = o_project_T
+    int M, H, stride_q;
+    bool operator==(const LtHeadPlanKey& o) const noexcept {
+        return lt == o.lt && kind == o.kind && M == o.M && H == o.H && stride_q == o.stride_q;
+    }
+};
+struct LtHeadPlanHash {
+    size_t operator()(const LtHeadPlanKey& k) const noexcept {
+        size_t h = reinterpret_cast<size_t>(k.lt);
+        h ^= static_cast<size_t>(k.kind) * 2654435761ULL + 0x9e3779b9ULL;
+        h ^= static_cast<size_t>(k.M) * 2246822519ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.H) * 3266489917ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.stride_q) * 668265263ULL;
+        return h;
+    }
+};
+static std::unordered_map<LtHeadPlanKey, CachedLtPlan, LtHeadPlanHash> g_lt_head_cache;
+
 static void clear_lt_plans(cublasLtHandle_t lt) {
     std::lock_guard<std::mutex> lk(g_lt_mu);
     for (auto it = g_lt_cache.begin(); it != g_lt_cache.end(); ) {
@@ -697,6 +717,54 @@ static void clear_lt_plans(cublasLtHandle_t lt) {
             ++it;
         }
     }
+    for (auto it = g_lt_head_cache.begin(); it != g_lt_head_cache.end(); ) {
+        if (it->first.lt == lt) {
+            if (it->second.layA) cublasLtMatrixLayoutDestroy(it->second.layA);
+            if (it->second.layB) cublasLtMatrixLayoutDestroy(it->second.layB);
+            if (it->second.layC) cublasLtMatrixLayoutDestroy(it->second.layC);
+            if (it->second.desc) cublasLtMatmulDescDestroy(it->second.desc);
+            it = g_lt_head_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+static const CachedLtPlan& get_lt_head_plan(GemmHandle& gh, int kind, int M, int H, int stride_q) {
+    LtHeadPlanKey key{gh.lt, kind, M, H, stride_q};
+    std::lock_guard<std::mutex> lk(g_lt_mu);
+    auto it = g_lt_head_cache.find(key);
+    if (it != g_lt_head_cache.end()) return it->second;
+
+    CachedLtPlan p{};
+    cublasOperation_t opA = (kind == 0) ? CUBLAS_OP_N : CUBLAS_OP_T;
+    cublasOperation_t opB = CUBLAS_OP_N;
+    cublasLtMatmulDescCreate(&p.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+    cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+    if (kind == 0) {
+        cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, kKvLoraRank, kQkNopeHeadDim, kKvLoraRank);
+        cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, kQkNopeHeadDim, M, static_cast<int64_t>(H) * stride_q);
+        cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
+    } else if (kind == 1) {
+        cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, kQkNopeHeadDim, kKvLoraRank, kQkNopeHeadDim);
+        cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, kQkNopeHeadDim, M, static_cast<int64_t>(H) * stride_q);
+        cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
+    } else {
+        cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, kKvLoraRank, kVHeadDim, kKvLoraRank);
+        cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
+        cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, kVHeadDim, M, static_cast<int64_t>(H) * kVHeadDim);
+    }
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                         &gh.workspace_bytes, sizeof(gh.workspace_bytes));
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    cublasLtMatmulAlgoGetHeuristic(gh.lt, p.desc, p.layA, p.layB, p.layC, p.layC, pref, 1, &heur, &returned);
+    if (returned > 0) { p.algo = heur.algo; p.has_algo = true; }
+    cublasLtMatmulPreferenceDestroy(pref);
+    return g_lt_head_cache.emplace(key, p).first->second;
 }
 
 static const CachedLtPlan& get_lt_plan(GemmHandle& gh, int M, int N, int K, bool out_f32) {
@@ -855,48 +923,22 @@ void mla_q_absorb(
     if (d_pos_1d_mrope != nullptr) {
         mla_q_mrope_inplace(d_q_nope, d_pos_1d_mrope, nullptr, M, H, stream);
     }
-    // Prefill per-head GEMM via cuBLASLt (16 heads on TP=4 -> zero overlapping batch-stride bugs, full BF16 TC!)
-    // Row-major: C_h[M, 512] = A_h[M, 192] @ W_UK_h[192, 512]
-    // Col-major: C_h^T[512, M] (ld = H*512) = W_UK_h^T[512, 192] (OP_N, ld=512) @ A_h^T[192, M] (OP_N, ld=H*stride_q_head)
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t layB = nullptr, layA = nullptr, layC = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
-    cublasOperation_t opN = CUBLAS_OP_N;
-    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-
-    cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, kKvLoraRank, kQkNopeHeadDim, kKvLoraRank);
-    cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, kQkNopeHeadDim, M, static_cast<int64_t>(H) * stride_q_head);
-    cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
-
-    cublasLtMatmulPreferenceCreate(&pref);
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                         &gh.workspace_bytes, sizeof(gh.workspace_bytes));
-    cublasLtMatmulHeuristicResult_t heur{};
-    int returned = 0;
-    cublasLtMatmulAlgoGetHeuristic(gh.lt, desc, layB, layA, layC, layC, pref, 1, &heur, &returned);
+    const CachedLtPlan& p = get_lt_head_plan(gh, 0, M, H, stride_q_head);
     const float alpha = 1.0f, beta = 0.0f;
     for (int h = 0; h < H; ++h) {
         cublasStatus_t st = cublasLtMatmul(
-            gh.lt, desc, &alpha,
-            d_w_uk + static_cast<size_t>(h) * kQkNopeHeadDim * kKvLoraRank, layB,
-            d_q_nope + static_cast<size_t>(h) * stride_q_head, layA,
+            gh.lt, p.desc, &alpha,
+            d_w_uk + static_cast<size_t>(h) * kQkNopeHeadDim * kKvLoraRank, p.layA,
+            d_q_nope + static_cast<size_t>(h) * stride_q_head, p.layB,
             &beta,
-            d_q_abs + static_cast<size_t>(h) * kKvLoraRank, layC,
-            d_q_abs + static_cast<size_t>(h) * kKvLoraRank, layC,
-            returned > 0 ? &heur.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
+            d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
+            d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
+            p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
         if (st != CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "glm54: mla_q_absorb cublasLtMatmul failed (st=%d, M=%d, h=%d)\n", (int)st, M, h);
             break;
         }
     }
-
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(layB);
-    cublasLtMatrixLayoutDestroy(layA);
-    cublasLtMatrixLayoutDestroy(layC);
-    cublasLtMatmulDescDestroy(desc);
 }
 
 void mla_o_project(
@@ -913,48 +955,22 @@ void mla_o_project(
         k_mla_o_project_small<<<grid, 128, 0, stream>>>(d_o_lat, d_w_uv, d_o_out, M, H);
         return;
     }
-    // Per-head BF16 Tensor Core GEMM via cuBLASLt (avoids cuBLASLt overlapping batch-stride bug!):
-    // Row-major: C_h[M, 256] = A_h[M, 512] @ B_h[256, 512]^T
-    // Col-major: C_h^T[256, M] (ld=H*256) = B_cm[512, 256]^T (OP_T, ld=512) @ A_cm[512, M] (OP_N, ld=H*512)
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t layB = nullptr, layA = nullptr, layC = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
-    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-
-    cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, kKvLoraRank, kVHeadDim, kKvLoraRank);
-    cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
-    cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, kVHeadDim, M, static_cast<int64_t>(H) * kVHeadDim);
-
-    cublasLtMatmulPreferenceCreate(&pref);
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                         &gh.workspace_bytes, sizeof(gh.workspace_bytes));
-    cublasLtMatmulHeuristicResult_t heur{};
-    int returned = 0;
-    cublasLtMatmulAlgoGetHeuristic(gh.lt, desc, layB, layA, layC, layC, pref, 1, &heur, &returned);
+    const CachedLtPlan& p = get_lt_head_plan(gh, 2, M, H, 0);
     const float alpha = 1.0f, beta = 0.0f;
     for (int h = 0; h < H; ++h) {
         cublasStatus_t st = cublasLtMatmul(
-            gh.lt, desc, &alpha,
-            d_w_uv + static_cast<size_t>(h) * kVHeadDim * kKvLoraRank, layB,
-            d_o_lat + static_cast<size_t>(h) * kKvLoraRank, layA,
+            gh.lt, p.desc, &alpha,
+            d_w_uv + static_cast<size_t>(h) * kVHeadDim * kKvLoraRank, p.layA,
+            d_o_lat + static_cast<size_t>(h) * kKvLoraRank, p.layB,
             &beta,
-            d_o_out + static_cast<size_t>(h) * kVHeadDim, layC,
-            d_o_out + static_cast<size_t>(h) * kVHeadDim, layC,
-            returned > 0 ? &heur.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
+            d_o_out + static_cast<size_t>(h) * kVHeadDim, p.layC,
+            d_o_out + static_cast<size_t>(h) * kVHeadDim, p.layC,
+            p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
         if (st != CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "glm54: mla_o_project cublasLtMatmul failed (st=%d, M=%d, h=%d)\n", (int)st, M, h);
             break;
         }
     }
-
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(layB);
-    cublasLtMatrixLayoutDestroy(layA);
-    cublasLtMatrixLayoutDestroy(layC);
-    cublasLtMatmulDescDestroy(desc);
 }
 
 void rms_norm_bf16(
@@ -2451,7 +2467,7 @@ void prewarm_lt_plans(
 {
     if (!gh.lt || !gh.d_fp8_w_tmp) return;
     // Pre-query cuBLASLt heuristics for common prefill/chunk shapes (kills ~350ms cold-start JIT!)
-    const int ms[] = {64, 256, 512, 1024, 2048, 3072};
+    const int ms[] = {64, 256, 512, 1024, 2048, 3072, 4096};
     for (int M : ms) {
         (void)get_lt_plan(gh, M, qkv_a_n, kHiddenSize, false);
         (void)get_lt_plan(gh, M, q_b_n,   kQLoraRank,  false);
@@ -2461,6 +2477,14 @@ void prewarm_lt_plans(
         (void)get_lt_plan(gh, M, 2 * dense_i, kHiddenSize, false);
         (void)get_lt_plan(gh, M, kHiddenSize, dense_i, false);
         (void)get_lt_plan(gh, M, kNumRoutedExperts, kHiddenSize, true);
+        (void)get_lt_plan(gh, M, kIndexHeadDim, kHiddenSize, false);
+        (void)get_lt_plan(gh, M, kIndexNumHeads * kIndexHeadDim, kQLoraRank, false);
+        (void)get_lt_plan(gh, M, kIndexNumHeads, kHiddenSize, false);
+        const int H_loc = q_b_n / kQkHeadDim;
+        if (H_loc > 0) {
+            (void)get_lt_head_plan(gh, 1, M, H_loc, kQkHeadDim);
+            (void)get_lt_head_plan(gh, 2, M, H_loc, 0);
+        }
     }
     (void)stream;
 }
@@ -2718,38 +2742,18 @@ void mla_q_absorb_fp8(
             k_dequant_fp8_rowwise_to_bf16<<<static_cast<int>((n16 + 255) / 256), 256, 0, stream>>>(
                 w_uk.w, w_uk.s, gh.d_fp8_w_tmp, n_rows, kQkNopeHeadDim);
         }
-        cublasLtMatmulDesc_t desc = nullptr;
-        cublasLtMatrixLayout_t layB = nullptr, layA = nullptr, layC = nullptr;
-        cublasLtMatmulPreference_t pref = nullptr;
-        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-        cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-        cublasLtMatrixLayoutCreate(&layB, CUDA_R_16BF, kQkNopeHeadDim, kKvLoraRank, kQkNopeHeadDim);
-        cublasLtMatrixLayoutCreate(&layA, CUDA_R_16BF, kQkNopeHeadDim, M, static_cast<int64_t>(H) * stride_q_head);
-        cublasLtMatrixLayoutCreate(&layC, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
-        cublasLtMatmulPreferenceCreate(&pref);
-        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                             &gh.workspace_bytes, sizeof(gh.workspace_bytes));
-        cublasLtMatmulHeuristicResult_t heur{};
-        int returned = 0;
-        cublasLtMatmulAlgoGetHeuristic(gh.lt, desc, layB, layA, layC, layC, pref, 1, &heur, &returned);
+        const CachedLtPlan& p = get_lt_head_plan(gh, 1, M, H, stride_q_head);
         const float alpha = 1.0f, beta = 0.0f;
         for (int h = 0; h < H; ++h) {
             cublasLtMatmul(
-                gh.lt, desc, &alpha,
-                gh.d_fp8_w_tmp + static_cast<size_t>(h) * kKvLoraRank * kQkNopeHeadDim, layB,
-                d_q_nope + static_cast<size_t>(h) * stride_q_head, layA,
+                gh.lt, p.desc, &alpha,
+                gh.d_fp8_w_tmp + static_cast<size_t>(h) * kKvLoraRank * kQkNopeHeadDim, p.layA,
+                d_q_nope + static_cast<size_t>(h) * stride_q_head, p.layB,
                 &beta,
-                d_q_abs + static_cast<size_t>(h) * kKvLoraRank, layC,
-                d_q_abs + static_cast<size_t>(h) * kKvLoraRank, layC,
-                returned > 0 ? &heur.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
+                d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
+                d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
+                p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
         }
-        cublasLtMatmulPreferenceDestroy(pref);
-        cublasLtMatrixLayoutDestroy(layB);
-        cublasLtMatrixLayoutDestroy(layA);
-        cublasLtMatrixLayoutDestroy(layC);
-        cublasLtMatmulDescDestroy(desc);
         return;
     }
     if (M == 1) {

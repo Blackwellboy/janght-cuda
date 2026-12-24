@@ -828,6 +828,7 @@ int main(int argc, char** argv) {
     cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
     cfg.enable_fp8_attn     = 0;
+    cfg.enable_dcp          = 2;
 
     std::string pack_path, dflash2_path, peers, verbs, tok_path;
     std::string host = "0.0.0.0";
@@ -854,6 +855,8 @@ int main(int argc, char** argv) {
         else if (a == "--bf16-attn")  cfg.enable_fp8_attn = 0;
         else if (a == "--cuda-graphs") cfg.enable_cuda_graphs = 1;
         else if (a == "--no-graphs")  cfg.enable_cuda_graphs = 0;
+        else if (a == "--dcp")        cfg.enable_dcp = 1;
+        else if (a == "--no-dcp")     cfg.enable_dcp = 0;
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: glm54_serve --pack <rank0.glm54> --tokenizer <tokenizer.json> "
                         "[--tp 4] [--peers ip0:p,ip1:p,ip2:p,ip3:p] [--max-ctx 16384] [--mtp 3] "

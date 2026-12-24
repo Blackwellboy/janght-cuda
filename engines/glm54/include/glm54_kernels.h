@@ -258,7 +258,8 @@ void mla_qkv_norm_rope_cache(
     const int32_t* d_pos_1d,         // [M] physical KV slot / sequence position
     const int32_t* d_pos_thw,        // optional [3, M] MRoPE positions (nullptr -> 1D text)
     int M, int cache_cap, bool is_ring_swa,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int dcp_rank = 0, int dcp_world = 1);
 
 // Apply interleaved 3D MRoPE in-place to q_rot slice (offset 192..255 of each head) in q_b [M, H, 256]
 void mla_q_mrope_inplace(
@@ -278,7 +279,8 @@ void indexer_k_norm_rope_hadamard_store(
     const int32_t* d_pos_1d,
     const int32_t* d_pos_thw,
     int M, int cache_cap,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int dcp_rank = 0, int dcp_world = 1);
 
 // Indexer Q pipeline: q_raw[M, 32, 128] -> interleaved MRoPE on [0..63] -> 128-pt orthonormal Hadamard (in-place!)
 void indexer_q_rope_hadamard_inplace(
@@ -316,6 +318,76 @@ void mla_absorbed_attention(
     __nv_bfloat16* d_o_lat,             // [M, H, 512]
     float* d_split_scratch,             // split-KV scratch: [M * H * max_splits * (512 + 2)] FP32
     int M, int H, int total_kv, int topk_len, int max_splits,
+    cudaStream_t stream,
+    const int32_t* d_total_kv_ptr = nullptr,
+    int fixed_splits = 0);
+
+// ============================================================================
+// Wave G2.9d Zero-Duplication DCP=TP=4 Distributed Indexer & FlashMLA Kernels
+// ============================================================================
+inline constexpr int kDcpOutStrideF32 = 516; // 512 FP32 normalized O + 1 FP32 lse + 3 pad (2064B = 129x16B, 0-ULP exact!)
+inline constexpr int kDcpGatherMaxKv  = 32768;
+
+// Uninterleave Ring-KV AllGather [4 ranks, n_loc, cols] BF16 -> [total_rows, cols] BF16 (slot j*4+r)
+void dcp_uninterleave_bf16(
+    const __nv_bfloat16* d_src_all,
+    __nv_bfloat16* d_dst,
+    int n_loc, int total_rows, int cols,
+    cudaStream_t stream);
+
+// Pack local Q [M, H_loc, 512] (nope) + [M, H_loc, 256] (rope at +192) -> [M, H_loc, 576]
+void dcp_pack_q_576(
+    const __nv_bfloat16* d_q_abs,
+    const __nv_bfloat16* d_q_full,
+    __nv_bfloat16* d_q_576,
+    int M, int H_loc,
+    cudaStream_t stream);
+
+// DCP=4 Local Indexer Scoring over 1/4 local K shard (global_kpos = kt_loc * 4 + dcp_rank)
+void indexer_scores_tc_dcp(
+    const __nv_bfloat16* d_q_idx,
+    const __nv_bfloat16* d_k_cache_loc,
+    const __nv_bfloat16* d_w_proj_raw,
+    const int32_t* d_pos_1d,
+    float* d_scores_loc,
+    int M, int total_kv, int dcp_rank,
+    cudaStream_t stream,
+    const int32_t* d_total_kv_ptr = nullptr,
+    int score_stride = 0);
+
+// DCP=4 Exact Global Top-2048 Radix Passes (4 passes over [M, 256] uint32 histograms!)
+void indexer_dcp_radix_init(uint32_t* d_prefix, int32_t* d_rem, int M, cudaStream_t stream);
+void indexer_dcp_hist_pass(
+    const float* d_scores_loc, const int32_t* d_pos_1d,
+    const uint32_t* d_prefix, uint32_t* d_hist,
+    int M, int total_kv, int dcp_rank, int pass,
+    cudaStream_t stream, const int32_t* d_total_kv_ptr = nullptr, int score_stride = 0);
+void indexer_dcp_hist_advance(
+    const uint32_t* d_hist_global, uint32_t* d_prefix, int32_t* d_rem,
+    int M, int pass, cudaStream_t stream);
+void indexer_dcp_count_gt_eq(
+    const float* d_scores_loc, const int32_t* d_pos_1d,
+    const uint32_t* d_prefix, uint32_t* d_gt_eq_loc, // [M, 2] {gt, eq}
+    int M, int total_kv, int dcp_rank,
+    cudaStream_t stream, const int32_t* d_total_kv_ptr = nullptr, int score_stride = 0);
+void indexer_dcp_compact_local(
+    const float* d_scores_loc, const int32_t* d_pos_1d,
+    const uint32_t* d_prefix, const uint32_t* d_gt_eq_all, // [4, M, 2]
+    int32_t* d_local_topk, int32_t* d_local_cnt,
+    int M, int total_kv, int dcp_rank,
+    cudaStream_t stream, const int32_t* d_total_kv_ptr = nullptr, int score_stride = 0);
+
+// DCP=4 Local 64-Head FlashMLA over 1/4 local KV shard -> [4 dest_ranks, M * 16, 516] FP32 (exact O_norm + lse!)
+void mla_absorbed_attention_dcp(
+    const __nv_bfloat16* d_q_all_576,      // [4, M, 16, 576] (straight out of allgather_bf16!)
+    const __nv_bfloat16* d_kv_bank0_loc,   // [local_ctx, 576]
+    const __nv_bfloat16* d_kv_swa_loc,     // optional [kLoopSwaCap/4, 576]
+    const int32_t* d_local_topk,           // optional [M, 2048] local slot indices (nullptr => dense!)
+    const int32_t* d_local_topk_cnt,       // optional [M] local key counts
+    const int32_t* d_pos_1d,               // [M]
+    float* d_o_lse_all,                    // [4, M, 16, 516] FP32
+    float* d_split_scratch,                // [M * 64 * max_splits * 514] FP32
+    int M, int total_kv, int max_splits, int dcp_rank,
     cudaStream_t stream,
     const int32_t* d_total_kv_ptr = nullptr,
     int fixed_splits = 0);

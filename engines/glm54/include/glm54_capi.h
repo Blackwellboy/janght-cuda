@@ -26,7 +26,8 @@ typedef struct glm54_config_t {
     uint8_t     enable_vision;      // 1 = load native GlmLoopVisionModel on Rank 0
     uint8_t     enable_cuda_graphs; // 1 = capture full 106-layer decode/verify CUDA graphs
     uint8_t     force_w4a4_decode;  // 0 = exact-activation W4A16 decode, 1 = W4A4 TC decode
-    uint8_t     enable_fp8_attn;    // 1 = stream-quantize BF16 Attn+Shared+Dense to per-row FP8 E4M3FN (~2x faster, saves ~5 GiB/rank)
+    uint8_t     enable_fp8_attn;    // 1 = stream-quantize BF16 Attn+Shared+Dense to NVFP4+INT6-G32+FP8 (non-lossy, dNLL=+0.0020)
+    uint8_t     enable_dcp;         // 0 = replicated KV, 1 = zero-dup DCP=TP=4 KV sharding (24.16 KB/tok/Spark), 2 = auto (>=32K ctx)
     const char* pack_path;          // path to rank{r}.glm54
     const char* dflash2_pack_path;  // optional sidecar dflash2_rank{r}.glm54 (Inferact/GLM-5.4-DFlash2)
     const char* peers;              // CSV "ip0:port,ip1:port,ip2:port,ip3:port"

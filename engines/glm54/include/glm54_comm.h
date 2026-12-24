@@ -319,6 +319,7 @@ public:
         cudaStream_t stream);
 
     // Wave G2.8 Extreme M=1 Fusion: 1-kernel TP=4 AllGather(qkv_a_shard[656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store!
+    // Supports DCP=4 KV sharding (writes KV iff (pos & (dcp_world-1)) == dcp_rank at slot pos >> 2)!
     bool allgather_qkv_norm_rope_cache_m1(
         const __nv_bfloat16* d_qkv_shard,
         const __nv_bfloat16* d_q_norm,
@@ -327,6 +328,20 @@ public:
         __nv_bfloat16* d_kv_cache_bank,
         const int32_t* d_pos_1d,
         bool is_ring_swa,
+        cudaStream_t stream,
+        int dcp_rank = 0,
+        int dcp_world = 1);
+
+    // Exact 4-rank uint32_t AllReduce in-place (for DCP=4 Distributed Indexer batched radix histograms; CUDA-Graph safe!)
+    void allreduce_u32_inplace(uint32_t* d_buf, size_t count, cudaStream_t stream);
+
+    // Wave G2.9d Zero-Dup DCP=4 Exact FP32 Attention Combine:
+    //   `d_o_lse_all` has layout [4 dest_ranks, M * H_loc, 516] FP32 (512 normalized O + FP32 lse at [512]).
+    //   Exchanges via 2-hop RS4 AllToAll and combines 4 ranks in exact FP32 rank order (r0, r1, r2, r3) -> `d_o_lat_out [M * H_loc, 512]`!
+    void dcp_rs4_lse_combine(
+        const float* d_o_lse_all,
+        __nv_bfloat16* d_o_lat_out,
+        int M, int H_loc,
         cudaStream_t stream);
 
     // Exact rank-ordered FP32 AllReduce in-place on GPU buffer.

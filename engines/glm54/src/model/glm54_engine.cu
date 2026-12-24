@@ -120,6 +120,19 @@ void Glm54Engine::destroy() {
     free_dev(d_idx_k_);
     free_dev(d_loop_topk_);
     free_dev(d_cur_topk_);
+    free_dev(d_loop_topk_cnt_);
+    free_dev(d_cur_topk_cnt_);
+    free_dev(d_dcp_q_sh_);
+    free_dev(d_dcp_q_all_);
+    free_dev(d_dcp_o_all_);
+    free_dev(d_dcp_kv_tmp_);
+    free_dev(d_dcp_kv_ag_);
+    free_dev(d_dcp_swa_ag_);
+    free_dev(d_dcp_hist_);
+    free_dev(d_dcp_prefix_);
+    free_dev(d_dcp_rem_);
+    free_dev(d_dcp_gteq_loc_);
+    free_dev(d_dcp_gteq_all_);
     free_dev(d_tokens_);
     free_dev(d_pos_1d_);
     free_dev(d_h_);
@@ -193,8 +206,9 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
         return false;
     }
     max_ctx_ = std::max(2048, static_cast<int>(cfg.max_ctx_len ? cfg.max_ctx_len : 16384u));
-    max_chunk_ = 3072;
+    max_chunk_ = 4096;
     max_splits_ = 32;
+    dcp_m_cap_ = 128;
 
     // 1. Initialize TP transport (RoCEv2 TP=4 / TP=2 or TP=1)
     if (cfg.world_size > 1) {
@@ -232,18 +246,44 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     }
     kernels::mla_init_attrs();
 
-    // 3. Allocate 100% Lossless Exact BF16 KV Cache + Indexer K Cache + Cycle-1 SWA-128 Ring
+    // 3. Resolve Zero-Duplication DCP=TP=4 Sharding & Allocate 100% Lossless Exact BF16 KV Cache
+    const char* dcp_env = std::getenv("GLM54_DCP");
+    if (w_.tp.world_size == 4) {
+        if (dcp_env != nullptr) {
+            dcp_active_ = (std::atoi(dcp_env) != 0);
+        } else if (cfg.enable_dcp == 1) {
+            dcp_active_ = true;
+        } else if (cfg.enable_dcp == 2) {
+            dcp_active_ = (max_ctx_ >= 32768);
+        } else {
+            dcp_active_ = false;
+        }
+    } else {
+        dcp_active_ = false;
+    }
+    dcp_rank_      = dcp_active_ ? w_.tp.rank : 0;
+    dcp_world_     = dcp_active_ ? 4 : 1;
+    local_ctx_     = dcp_active_ ? ((max_ctx_ + 3) >> 2) : max_ctx_;
+    local_swa_cap_ = dcp_active_ ? (kLoopSwaCap >> 2) : kLoopSwaCap;
+    dcp_gather_kv_ = dcp_active_ ? std::min(max_ctx_, kernels::kDcpGatherMaxKv) : 0;
+    {
+        const size_t max_sc_bytes = 128ULL << 20;
+        const int sc_stride = dcp_active_ ? std::max(local_ctx_, dcp_gather_kv_) : local_ctx_;
+        const int cap_m = static_cast<int>(max_sc_bytes / (static_cast<size_t>(sc_stride) * sizeof(float)));
+        idx_score_cap_m_ = std::max(16, std::min(512, cap_m));
+    }
+
     const int n_kv_banks  = w_.mtp.valid ? (kNumPhysicalLayers + 1) : kNumPhysicalLayers; // 79 or 78
     const int n_idx_banks = w_.mtp.valid ? (kNumFullIndexers + 1)   : kNumFullIndexers;   // 22 or 21
-    const size_t kv_main_elems = static_cast<size_t>(n_kv_banks) * max_ctx_ * kKvCompDim;
-    const size_t kv_swa_elems  = static_cast<size_t>(kLoopCoreLayers) * kLoopSwaCap * kKvCompDim;
-    const size_t idx_k_elems   = static_cast<size_t>(n_idx_banks) * max_ctx_ * kIndexHeadDim;
+    const size_t kv_main_elems = static_cast<size_t>(n_kv_banks) * local_ctx_ * kKvCompDim;
+    const size_t kv_swa_elems  = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
+    const size_t idx_k_elems   = static_cast<size_t>(n_idx_banks) * local_ctx_ * kIndexHeadDim;
 
     const int H = w_.tp.heads_count;
     const int I_moe = w_.tp.moe_i_count;
     const int I_den = w_.tp.dense_i_count;
-    const size_t split_slots = std::max(static_cast<size_t>(max_chunk_) * H,
-                                        static_cast<size_t>(16) * H * max_splits_);
+    const size_t split_slots = std::max(static_cast<size_t>(24) * kNumHeads * 4,
+                                        static_cast<size_t>(16) * kNumHeads * max_splits_);
 
     bool ok = true;
     ok &= alloc_dev(d_kv_main_, kv_main_elems);
@@ -251,6 +291,21 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     ok &= alloc_dev(d_idx_k_,   idx_k_elems);
     ok &= alloc_dev(d_loop_topk_, static_cast<size_t>(7) * max_chunk_ * kIndexTopK);
     ok &= alloc_dev(d_cur_topk_,  static_cast<size_t>(max_chunk_) * kIndexTopK);
+    if (dcp_active_) {
+        ok &= alloc_dev(d_loop_topk_cnt_, static_cast<size_t>(7) * max_chunk_);
+        ok &= alloc_dev(d_cur_topk_cnt_,  static_cast<size_t>(max_chunk_));
+        ok &= alloc_dev(d_dcp_q_sh_,      static_cast<size_t>(dcp_m_cap_) * H * kKvCompDim);
+        ok &= alloc_dev(d_dcp_q_all_,     static_cast<size_t>(4) * dcp_m_cap_ * H * kKvCompDim);
+        ok &= alloc_dev(d_dcp_o_all_,     static_cast<size_t>(4) * dcp_m_cap_ * H * kernels::kDcpOutStrideF32);
+        ok &= alloc_dev(d_dcp_kv_tmp_,    static_cast<size_t>(dcp_gather_kv_) * kKvCompDim);
+        ok &= alloc_dev(d_dcp_kv_ag_,     static_cast<size_t>(dcp_gather_kv_) * kKvCompDim);
+        ok &= alloc_dev(d_dcp_swa_ag_,    static_cast<size_t>(kLoopSwaCap) * kKvCompDim);
+        ok &= alloc_dev(d_dcp_hist_,      static_cast<size_t>(idx_score_cap_m_) * 256);
+        ok &= alloc_dev(d_dcp_prefix_,    static_cast<size_t>(idx_score_cap_m_));
+        ok &= alloc_dev(d_dcp_rem_,       static_cast<size_t>(idx_score_cap_m_));
+        ok &= alloc_dev(d_dcp_gteq_loc_,  static_cast<size_t>(idx_score_cap_m_) * 4);
+        ok &= alloc_dev(d_dcp_gteq_all_,  static_cast<size_t>(4) * idx_score_cap_m_ * 4);
+    }
 
     ok &= alloc_dev(d_tokens_,      max_chunk_);
     ok &= alloc_dev(d_pos_1d_,      max_chunk_);
@@ -274,7 +329,7 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     ok &= alloc_dev(d_idx_q_,      static_cast<size_t>(max_chunk_) * kIndexNumHeads * kIndexHeadDim);
     ok &= alloc_dev(d_idx_k_tmp_,  static_cast<size_t>(max_chunk_) * kIndexHeadDim);
     ok &= alloc_dev(d_idx_w_,      static_cast<size_t>(max_chunk_) * kIndexNumHeads);
-    ok &= alloc_dev(d_idx_scores_, static_cast<size_t>(idx_score_cap_m_) * max_ctx_);
+    ok &= alloc_dev(d_idx_scores_, static_cast<size_t>(idx_score_cap_m_) * (dcp_active_ ? std::max(local_ctx_, dcp_gather_kv_) : local_ctx_));
 
     ok &= alloc_dev(d_mtp_embed_,  static_cast<size_t>(max_chunk_) * kHiddenSize);
     ok &= alloc_dev(d_mtp_prev_h_, 16ULL * kHiddenSize);
@@ -332,8 +387,8 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
 
     const double kv_gib = (kv_main_elems + kv_swa_elems + idx_k_elems) * 2.0 / (1024.0 * 1024.0 * 1024.0);
     if (cfg_.rank == 0) {
-        std::printf("[glm54] Engine ready: TP=%d, max_ctx=%d (%.2f GiB exact BF16 KV+Idx), mtp=%s (K=%u), fp8_attn=%u, graphs=%u, prefix_cache=%u\n",
-                    w_.tp.world_size, max_ctx_, kv_gib,
+        std::printf("[glm54] Engine ready: TP=%d, dcp=%d, max_ctx=%d (%.2f GiB/Spark exact BF16 KV+Idx), mtp=%s (K=%u), fp8_attn=%u, graphs=%u, prefix_cache=%u\n",
+                    w_.tp.world_size, dcp_active_ ? 4 : 1, max_ctx_, kv_gib,
                     w_.mtp.valid ? (w_.mtp.is_nvfp4 ? "nvfp4" : "bf16") : "off",
                     cfg_.mtp_draft_steps, cfg_.enable_fp8_attn, cfg_.enable_cuda_graphs, cfg_.enable_prefix_cache);
         std::fflush(stdout);
@@ -359,6 +414,8 @@ void Glm54Engine::run_physical_layer(
     int total_kv_after,
     const int32_t* d_topk_in,
     int32_t* d_topk_out,
+    const int32_t* d_topk_cnt_in,
+    int32_t* d_topk_cnt_out,
     bool save_cycle0_topk,
     const int32_t* d_total_kv_ptr,
     int fixed_mla_splits,
@@ -388,12 +445,12 @@ void Glm54Engine::run_physical_layer(
     if (do_p) cudaEventRecord(pa.ev[1], stream_);
 
     // 2 & 3. Fused TP row-sharded q_a_proj + kv_a_proj -> AllGather + q_a_norm + kv_a_norm + k_rot MRoPE + KV Cache!
-    __nv_bfloat16* kv_bank0 = d_kv_main_ + static_cast<size_t>(kv_bank_idx) * max_ctx_ * kKvCompDim;
+    __nv_bfloat16* kv_bank0 = d_kv_main_ + static_cast<size_t>(kv_bank_idx) * local_ctx_ * kKvCompDim;
     __nv_bfloat16* kv_swa   = (cycle == 1 && swa_bank_idx >= 0)
-        ? (d_kv_swa_ + static_cast<size_t>(swa_bank_idx) * kLoopSwaCap * kKvCompDim)
+        ? (d_kv_swa_ + static_cast<size_t>(swa_bank_idx) * local_swa_cap_ * kKvCompDim)
         : nullptr;
     __nv_bfloat16* kv_write_dst = (cycle == 1) ? kv_swa : kv_bank0;
-    const int kv_write_cap = (cycle == 1) ? kLoopSwaCap : max_ctx_;
+    const int kv_write_cap = (cycle == 1) ? local_swa_cap_ : local_ctx_;
 
     bool did_fused_ag_qkv = false;
     if (w_.tp.world_size > 1) {
@@ -408,7 +465,8 @@ void Glm54Engine::run_physical_layer(
                 d_qkv_shard_,
                 static_cast<const __nv_bfloat16*>(lw.attn.q_a_norm),
                 static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
-                d_q_resid_, kv_write_dst, d_pos_1d_, cycle == 1, stream_)) {
+                d_q_resid_, kv_write_dst, d_pos_1d_, cycle == 1, stream_,
+                dcp_rank_, dcp_world_)) {
             did_fused_ag_qkv = true;
             if (do_p) { cudaEventRecord(pa.ev[3], stream_); cudaEventRecord(pa.ev[4], stream_); }
         } else {
@@ -436,7 +494,8 @@ void Glm54Engine::run_physical_layer(
             static_cast<const __nv_bfloat16*>(lw.attn.q_a_norm),
             static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
             d_q_resid_, kv_write_dst, d_pos_1d_, nullptr,
-            M, kv_write_cap, cycle == 1, stream_);
+            M, kv_write_cap, cycle == 1, stream_,
+            dcp_rank_, dcp_world_);
         if (do_p) cudaEventRecord(pa.ev[4], stream_);
     }
 
@@ -457,10 +516,15 @@ void Glm54Engine::run_physical_layer(
     if (do_p) cudaEventRecord(pa.ev[5], stream_);
 
     // 5. DSA IndexShare Indexer (ONLY in cycle == 0 on full indexer layers!)
-    const int32_t* active_topk = d_topk_in;
+    // Wave G2.9d Hybrid DCP: for prefill (M >= 64 && total_kv <= dcp_gather_kv_), gather compressed
+    // KV/Idx (1.15 KB/tok = 30x smaller than Q+O!) -> 0-ULP exact parity & zero DCP prefill overhead!
+    const bool use_dcp_kv_gather = dcp_active_ && (M >= 64) && (d_total_kv_ptr == nullptr) &&
+                                   (total_kv_after <= dcp_gather_kv_);
+    const int32_t* active_topk     = d_topk_in;
+    const int32_t* active_topk_cnt = d_topk_cnt_in;
     const bool do_sparse = force_sparse_indexer || (d_total_kv_ptr == nullptr && total_kv_after > kIndexTopK);
     if (cycle == 0 && lw.attn.has_indexer && idx_bank_idx >= 0) {
-        __nv_bfloat16* idx_k_bank = d_idx_k_ + static_cast<size_t>(idx_bank_idx) * max_ctx_ * kIndexHeadDim;
+        __nv_bfloat16* idx_k_bank = d_idx_k_ + static_cast<size_t>(idx_bank_idx) * local_ctx_ * kIndexHeadDim;
         if (lw.attn.idx_wk_fp8.valid()) {
             kernels::fp8_linear(gh_, d_norm_, lw.attn.idx_wk_fp8, d_idx_k_tmp_, M, kIndexHeadDim, kHiddenSize, stream_);
         } else {
@@ -469,7 +533,8 @@ void Glm54Engine::run_physical_layer(
         }
         kernels::indexer_k_norm_rope_hadamard_store(
             d_idx_k_tmp_, lw.attn.idx_kn_w, lw.attn.idx_kn_b,
-            idx_k_bank, d_pos_1d_, nullptr, M, max_ctx_, stream_);
+            idx_k_bank, d_pos_1d_, nullptr, M, local_ctx_, stream_,
+            dcp_rank_, dcp_world_);
 
         if (do_sparse) {
             kernels::bf16_linear(gh_, d_q_resid_, static_cast<const __nv_bfloat16*>(lw.attn.idx_wq_b),
@@ -479,37 +544,127 @@ void Glm54Engine::run_physical_layer(
                                  d_idx_w_, M, kIndexNumHeads, kHiddenSize, stream_);
 
             int32_t* tk_dst = d_topk_out ? d_topk_out : d_cur_topk_;
-            const int s_stride = d_total_kv_ptr ? max_ctx_ : 0;
-            for (int m0 = 0; m0 < M; m0 += idx_score_cap_m_) {
-                int mc = std::min(idx_score_cap_m_, M - m0);
-                kernels::indexer_score_and_topk(
-                    d_idx_q_ + static_cast<size_t>(m0) * kIndexNumHeads * kIndexHeadDim,
-                    idx_k_bank,
-                    d_idx_w_ + static_cast<size_t>(m0) * kIndexNumHeads,
-                    d_pos_1d_ + m0,
-                    d_idx_scores_,
-                    tk_dst + static_cast<size_t>(m0) * kIndexTopK,
-                    mc, total_kv_after, stream_,
-                    d_total_kv_ptr, s_stride);
+            if (dcp_active_ && !use_dcp_kv_gather) {
+                int32_t* cnt_dst = d_topk_cnt_out ? d_topk_cnt_out : d_cur_topk_cnt_;
+                const int s_stride = d_total_kv_ptr ? local_ctx_ : 0;
+                for (int m0 = 0; m0 < M; m0 += idx_score_cap_m_) {
+                    int mc = std::min(idx_score_cap_m_, M - m0);
+                    kernels::indexer_scores_tc_dcp(
+                        d_idx_q_ + static_cast<size_t>(m0) * kIndexNumHeads * kIndexHeadDim,
+                        idx_k_bank,
+                        d_idx_w_ + static_cast<size_t>(m0) * kIndexNumHeads,
+                        d_pos_1d_ + m0,
+                        d_idx_scores_, mc, total_kv_after, dcp_rank_, stream_,
+                        d_total_kv_ptr, s_stride);
+                    kernels::indexer_dcp_radix_init(d_dcp_prefix_, d_dcp_rem_, mc, stream_);
+                    for (int pass = 0; pass < 4; ++pass) {
+                        kernels::indexer_dcp_hist_pass(
+                            d_idx_scores_, d_pos_1d_ + m0, d_dcp_prefix_, d_dcp_hist_,
+                            mc, total_kv_after, dcp_rank_, pass, stream_, d_total_kv_ptr, s_stride);
+                        comm_.allreduce_u32_inplace(d_dcp_hist_, static_cast<size_t>(mc) * 256ULL, stream_);
+                        kernels::indexer_dcp_hist_advance(d_dcp_hist_, d_dcp_prefix_, d_dcp_rem_, mc, pass, stream_);
+                    }
+                    kernels::indexer_dcp_count_gt_eq(
+                        d_idx_scores_, d_pos_1d_ + m0, d_dcp_prefix_, d_dcp_gteq_loc_,
+                        mc, total_kv_after, dcp_rank_, stream_, d_total_kv_ptr, s_stride);
+                    comm_.allgather_bytes_gpu(
+                        d_dcp_gteq_loc_, d_dcp_gteq_all_,
+                        static_cast<size_t>(mc) * 4ULL * sizeof(uint32_t), stream_);
+                    kernels::indexer_dcp_compact_local(
+                        d_idx_scores_, d_pos_1d_ + m0, d_dcp_prefix_, d_dcp_gteq_all_,
+                        tk_dst + static_cast<size_t>(m0) * kIndexTopK,
+                        cnt_dst + m0,
+                        mc, total_kv_after, dcp_rank_, stream_, d_total_kv_ptr, s_stride);
+                }
+                active_topk     = tk_dst;
+                active_topk_cnt = cnt_dst;
+            } else {
+                const __nv_bfloat16* idx_k_use = idx_k_bank;
+                if (use_dcp_kv_gather) {
+                    const int n_loc = (total_kv_after + 3) >> 2;
+                    comm_.allgather_bf16(idx_k_bank, d_dcp_kv_tmp_,
+                                         static_cast<size_t>(n_loc) * kIndexHeadDim, stream_);
+                    kernels::dcp_uninterleave_bf16(d_dcp_kv_tmp_, d_dcp_kv_ag_,
+                                                   n_loc, total_kv_after, kIndexHeadDim, stream_);
+                    idx_k_use = d_dcp_kv_ag_;
+                }
+                const int s_stride = d_total_kv_ptr ? max_ctx_ : 0;
+                for (int m0 = 0; m0 < M; m0 += idx_score_cap_m_) {
+                    int mc = std::min(idx_score_cap_m_, M - m0);
+                    kernels::indexer_score_and_topk(
+                        d_idx_q_ + static_cast<size_t>(m0) * kIndexNumHeads * kIndexHeadDim,
+                        idx_k_use,
+                        d_idx_w_ + static_cast<size_t>(m0) * kIndexNumHeads,
+                        d_pos_1d_ + m0,
+                        d_idx_scores_,
+                        tk_dst + static_cast<size_t>(m0) * kIndexTopK,
+                        mc, total_kv_after, stream_,
+                        d_total_kv_ptr, s_stride);
+                }
+                active_topk     = tk_dst;
+                active_topk_cnt = nullptr;
             }
-            active_topk = tk_dst;
         } else {
-            active_topk = nullptr;
+            active_topk     = nullptr;
+            active_topk_cnt = nullptr;
         }
     } else if (!do_sparse) {
-        active_topk = nullptr;
+        active_topk     = nullptr;
+        active_topk_cnt = nullptr;
     }
     (void)save_cycle0_topk;
     (void)layer_idx;
     if (do_p) cudaEventRecord(pa.ev[6], stream_);
 
-    // 6. Unified Absorbed MLA Attention (Single-Bank OR Dual-Bank Cycle-1 SWA-128 + Top-2048!)
-    const int topk_arg = d_total_kv_ptr ? kIndexTopK : std::min(kIndexTopK, total_kv_after);
-    kernels::mla_absorbed_attention(
-        d_q_abs_, d_q_full_, kv_bank0, kv_swa, active_topk, d_pos_1d_,
-        d_o_lat_, d_attn_split_,
-        M, H, total_kv_after, topk_arg, max_splits_, stream_,
-        d_total_kv_ptr, fixed_mla_splits);
+    // 6. Unified Absorbed MLA Attention (Single-Bank OR Dual-Bank Cycle-1 SWA-128 + Top-2048; DCP=4 or Replicated!)
+    if (dcp_active_ && !use_dcp_kv_gather) {
+        for (int m0 = 0; m0 < M; m0 += dcp_m_cap_) {
+            const int mc = std::min(dcp_m_cap_, M - m0);
+            kernels::dcp_pack_q_576(
+                d_q_abs_  + static_cast<size_t>(m0) * H * kKvLoraRank,
+                d_q_full_ + static_cast<size_t>(m0) * H * kQkHeadDim,
+                d_dcp_q_sh_, mc, H, stream_);
+            comm_.allgather_bf16(d_dcp_q_sh_, d_dcp_q_all_,
+                                 static_cast<size_t>(mc) * H * kKvCompDim, stream_);
+            kernels::mla_absorbed_attention_dcp(
+                d_dcp_q_all_, kv_bank0, kv_swa,
+                active_topk ? (active_topk + static_cast<size_t>(m0) * kIndexTopK) : nullptr,
+                active_topk_cnt ? (active_topk_cnt + m0) : nullptr,
+                d_pos_1d_ + m0, d_dcp_o_all_, d_attn_split_,
+                mc, total_kv_after, max_splits_, dcp_rank_, stream_,
+                d_total_kv_ptr, fixed_mla_splits);
+            comm_.dcp_rs4_lse_combine(
+                d_dcp_o_all_,
+                d_o_lat_ + static_cast<size_t>(m0) * H * kKvLoraRank,
+                mc, H, stream_);
+        }
+    } else {
+        const __nv_bfloat16* kv0_use = kv_bank0;
+        const __nv_bfloat16* swa_use = kv_swa;
+        if (use_dcp_kv_gather) {
+            const int n_loc = (total_kv_after + 3) >> 2;
+            comm_.allgather_bf16(kv_bank0, d_dcp_kv_tmp_,
+                                 static_cast<size_t>(n_loc) * kKvCompDim, stream_);
+            kernels::dcp_uninterleave_bf16(d_dcp_kv_tmp_, d_dcp_kv_ag_,
+                                           n_loc, total_kv_after, kKvCompDim, stream_);
+            kv0_use = d_dcp_kv_ag_;
+            if (kv_swa != nullptr) {
+                const int swa_loc = std::min(local_swa_cap_, (total_kv_after + 3) >> 2);
+                const int swa_tot = std::min(kLoopSwaCap, swa_loc * 4);
+                comm_.allgather_bf16(kv_swa, d_dcp_kv_tmp_,
+                                     static_cast<size_t>(swa_loc) * kKvCompDim, stream_);
+                kernels::dcp_uninterleave_bf16(d_dcp_kv_tmp_, d_dcp_swa_ag_,
+                                               swa_loc, swa_tot, kKvCompDim, stream_);
+                swa_use = d_dcp_swa_ag_;
+            }
+        }
+        const int topk_arg = d_total_kv_ptr ? kIndexTopK : std::min(kIndexTopK, total_kv_after);
+        kernels::mla_absorbed_attention(
+            d_q_abs_, d_q_full_, kv0_use, swa_use, active_topk, d_pos_1d_,
+            d_o_lat_, d_attn_split_,
+            M, H, total_kv_after, topk_arg, max_splits_, stream_,
+            d_total_kv_ptr, fixed_mla_splits);
+    }
     if (do_p) cudaEventRecord(pa.ev[7], stream_);
 
     // 7. Project latent output through W_UV -> o_proj -> TP=4 AllReduce!
@@ -698,16 +853,22 @@ void Glm54Engine::forward_106_layers_body(
     }
 
     // 2. Prelude: physical layers 0..25 (26 layers, kv_bank = L; chains next layer in_norm into MLP AR!)
-    const int32_t* cur_topk = nullptr;
+    const int32_t* cur_topk     = nullptr;
+    const int32_t* cur_topk_cnt = nullptr;
     for (int L = 0; L < kLoopPreludeLayers; ++L) {
         int ib = indexer_bank_id(L);
-        int32_t* tk_out = (ib >= 0) ? d_cur_topk_ : nullptr;
+        int32_t* tk_out     = (ib >= 0) ? d_cur_topk_ : nullptr;
+        int32_t* tk_cnt_out = (ib >= 0 && dcp_active_) ? d_cur_topk_cnt_ : nullptr;
         const bool chain_next = (L + 1 < kLoopPreludeLayers);
         const __nv_bfloat16* nxt_w = chain_next ? static_cast<const __nv_bfloat16*>(w_.layers[L + 1].in_norm) : nullptr;
-        run_physical_layer(w_.layers[L], L, 0, L, -1, ib, M, total_kv_after, cur_topk, tk_out, false,
+        run_physical_layer(w_.layers[L], L, 0, L, -1, ib, M, total_kv_after,
+                           cur_topk, tk_out, cur_topk_cnt, tk_cnt_out, false,
                            d_total_kv_ptr, fixed_mla_splits, run_sparse_indexer,
                            /*skip_in_norm=*/(L > 0), nxt_w, chain_next ? d_norm_ : nullptr);
-        if (ib >= 0) cur_topk = d_cur_topk_;
+        if (ib >= 0) {
+            cur_topk     = d_cur_topk_;
+            cur_topk_cnt = dcp_active_ ? d_cur_topk_cnt_ : nullptr;
+        }
     }
 
     // 3. Loop Core: physical layers 26..53 executed for cycle = 0, 1!
@@ -723,20 +884,22 @@ void Glm54Engine::forward_106_layers_body(
         for (int off = 0; off < kLoopCoreLayers; ++off) {
             int L = kLoopPreludeLayers + off; // 26..53
             int slot = off / 4;               // 0..6 (7 unique IndexShare blocks inside loop core!)
-            int32_t* loop_tk = d_loop_topk_ + static_cast<size_t>(slot) * max_chunk_ * kIndexTopK;
+            int32_t* loop_tk     = d_loop_topk_ + static_cast<size_t>(slot) * max_chunk_ * kIndexTopK;
+            int32_t* loop_tk_cnt = dcp_active_ ? (d_loop_topk_cnt_ + static_cast<size_t>(slot) * max_chunk_) : nullptr;
             const bool chain_next = (off + 1 < kLoopCoreLayers);
             const __nv_bfloat16* nxt_w = chain_next ? static_cast<const __nv_bfloat16*>(w_.layers[L + 1].in_norm) : nullptr;
             if (cycle == 0) {
                 int ib = indexer_bank_id(L);
                 run_physical_layer(w_.layers[L], L, 0, L, -1, ib, M, total_kv_after,
-                                   loop_tk, (ib >= 0 ? loop_tk : nullptr), true,
+                                   loop_tk, (ib >= 0 ? loop_tk : nullptr),
+                                   loop_tk_cnt, (ib >= 0 ? loop_tk_cnt : nullptr), true,
                                    d_total_kv_ptr, fixed_mla_splits, run_sparse_indexer,
                                    /*skip_in_norm=*/(off > 0), nxt_w, chain_next ? d_norm_ : nullptr);
             } else {
                 // Cycle 1: Dual-Bank Attention (Bank 0 = Cycle 0 KV[L] masked by Cycle 0 loop_tk,
                 //                               Bank 1 = Cycle 1 SWA-128 ring[off]), NO indexer!
                 run_physical_layer(w_.layers[L], L, 1, L, off, -1, M, total_kv_after,
-                                   loop_tk, nullptr, false,
+                                   loop_tk, nullptr, loop_tk_cnt, nullptr, false,
                                    d_total_kv_ptr, fixed_mla_splits, run_sparse_indexer,
                                    /*skip_in_norm=*/(off > 0), nxt_w, chain_next ? d_norm_ : nullptr);
             }
@@ -745,20 +908,26 @@ void Glm54Engine::forward_106_layers_body(
     }
 
     // 4. Coda: physical layers 54..77 (24 layers; L=77 chains final_norm -> d_final_h_ directly!)
-    cur_topk = nullptr;
+    cur_topk     = nullptr;
+    cur_topk_cnt = nullptr;
     constexpr int kCodaStart = kLoopPreludeLayers + kLoopCoreLayers;
     for (int L = kCodaStart; L < kNumPhysicalLayers; ++L) {
         int ib = indexer_bank_id(L);
-        int32_t* tk_out = (ib >= 0) ? d_cur_topk_ : nullptr;
+        int32_t* tk_out     = (ib >= 0) ? d_cur_topk_ : nullptr;
+        int32_t* tk_cnt_out = (ib >= 0 && dcp_active_) ? d_cur_topk_cnt_ : nullptr;
         const bool is_last_layer = (L + 1 == kNumPhysicalLayers);
         const __nv_bfloat16* nxt_w = is_last_layer
             ? static_cast<const __nv_bfloat16*>(w_.final_norm)
             : static_cast<const __nv_bfloat16*>(w_.layers[L + 1].in_norm);
         __nv_bfloat16* nxt_out = is_last_layer ? d_final_h_ : d_norm_;
-        run_physical_layer(w_.layers[L], L, 0, L, -1, ib, M, total_kv_after, cur_topk, tk_out, false,
+        run_physical_layer(w_.layers[L], L, 0, L, -1, ib, M, total_kv_after,
+                           cur_topk, tk_out, cur_topk_cnt, tk_cnt_out, false,
                            d_total_kv_ptr, fixed_mla_splits, run_sparse_indexer,
                            /*skip_in_norm=*/(L > kCodaStart), nxt_w, nxt_out);
-        if (ib >= 0) cur_topk = d_cur_topk_;
+        if (ib >= 0) {
+            cur_topk     = d_cur_topk_;
+            cur_topk_cnt = dcp_active_ ? d_cur_topk_cnt_ : nullptr;
+        }
     }
 
     // 5. Final RMSNorm already fused into Layer 77's MLP residual+norm -> d_final_h_!
@@ -809,7 +978,9 @@ void Glm54Engine::forward_106_layers(
 
         const int kv_bucket = (total_kv_after > kIndexTopK) ? 2 : ((total_kv_after > 256) ? 1 : 0);
         const bool run_sparse = (kv_bucket == 2);
-        const int fixed_splits = (kv_bucket == 0) ? 1 : std::min(max_splits_, std::max(1, 32 / M));
+        const int fixed_splits = dcp_active_
+            ? ((kv_bucket == 0) ? 1 : std::min(max_splits_, std::max(1, 12 / M)))
+            : ((kv_bucket == 0) ? 1 : std::min(max_splits_, std::max(1, 32 / M)));
         const int slot_par = comm_.is_distributed() ? comm_.next_slot() : 0;
         const uint64_t key = (static_cast<uint64_t>(M) << 8) |
                              (static_cast<uint64_t>(kv_bucket) << 2) |
@@ -922,7 +1093,7 @@ void Glm54Engine::run_mtp_prefill(
                              d_h_, M, kHiddenSize, 2 * kHiddenSize, stream_);
     }
     run_physical_layer(w_.mtp.layer, kMtpLayerIdx, 0, kNumPhysicalLayers, -1, kNumFullIndexers,
-                       M, total_kv_after, nullptr, d_cur_topk_, false);
+                       M, total_kv_after, nullptr, d_cur_topk_, nullptr, dcp_active_ ? d_cur_topk_cnt_ : nullptr, false);
 }
 
 int32_t Glm54Engine::run_mtp_step(
@@ -955,7 +1126,7 @@ int32_t Glm54Engine::run_mtp_step(
 
     // 3. Run physical MTP Layer 78 (kv_bank = 78, idx_bank = 21)
     run_physical_layer(w_.mtp.layer, kMtpLayerIdx, 0, kNumPhysicalLayers, -1, kNumFullIndexers,
-                       1, total_kv_after, nullptr, d_cur_topk_, false);
+                       1, total_kv_after, nullptr, d_cur_topk_, nullptr, dcp_active_ ? d_cur_topk_cnt_ : nullptr, false);
 
     // 4. shared_head.norm -> lm_head -> greedy draft token!
     //    Also save d_h_[0] -> d_mtp_h_ so chained MTP iterations (step 1..K-1) can feed it back!
@@ -1106,22 +1277,22 @@ int Glm54Engine::worker_loop() {
             cur_kv_len_ = new_kv;
             cur_mtp_kv_ = std::min(cur_mtp_kv_, new_kv);
         } else if (op == kOpSavePrefix) {
-            constexpr size_t kSwaElems = static_cast<size_t>(kLoopCoreLayers) * kLoopSwaCap * kKvCompDim;
+            const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
             prefix_.kv_len = cur_kv_len_;
             prefix_.last_final_h.resize(kHiddenSize);
             prefix_.last_raw_h.resize(kHiddenSize);
-            prefix_.swa_ring.resize(kSwaElems);
+            prefix_.swa_ring.resize(swa_elems);
             cudaMemcpyAsync(prefix_.last_final_h.data(), d_final_h_, kHiddenSize * 2, cudaMemcpyDeviceToHost, stream_);
             cudaMemcpyAsync(prefix_.last_raw_h.data(), d_mtp_prev_h_, kHiddenSize * 2, cudaMemcpyDeviceToHost, stream_);
-            cudaMemcpyAsync(prefix_.swa_ring.data(), d_kv_swa_, kSwaElems * 2, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(prefix_.swa_ring.data(), d_kv_swa_, swa_elems * 2, cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
         } else if (op == kOpLoadPrefix) {
             int32_t hdr[2]{}; // {kv_len, run_replay_logits}
             if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
             cur_kv_len_ = hdr[0];
-            constexpr size_t kSwaElems = static_cast<size_t>(kLoopCoreLayers) * kLoopSwaCap * kKvCompDim;
+            const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
             if (!prefix_.swa_ring.empty()) {
-                cudaMemcpyAsync(d_kv_swa_, prefix_.swa_ring.data(), kSwaElems * 2, cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(d_kv_swa_, prefix_.swa_ring.data(), swa_elems * 2, cudaMemcpyHostToDevice, stream_);
             }
             if (hdr[1] != 0) {
                 cudaMemcpyAsync(d_final_h_, prefix_.last_final_h.data(), kHiddenSize * 2, cudaMemcpyHostToDevice, stream_);
@@ -1142,14 +1313,16 @@ int Glm54Engine::worker_loop() {
             if (dummy_logits.empty()) dummy_logits.resize(kVocabSize);
             cur_kv_len_ = 0;
             std::vector<int32_t> pbuf(max_chunk_);
-            for (int p = 0; p < n_tok; p += max_chunk_) {
-                int mc = std::min(max_chunk_, n_tok - p);
+            for (int p = 0; p < n_tok; ) {
+                int rem = n_tok - p;
+                int mc = (p == 0 && rem > kIndexTopK) ? kIndexTopK : std::min(max_chunk_, rem);
                 for (int i = 0; i < mc; ++i) pbuf[i] = p + i;
                 forward_106_layers(ntoks.data() + p, pbuf.data(), mc, p + mc, false, nullptr, nullptr);
                 for (int i = 0; i < mc && (p + i + 1) < n_tok; ++i) {
                     lm_head_and_select(d_final_h_ + static_cast<size_t>(i) * kHiddenSize, 1, nullptr, dummy_logits.data());
                 }
                 cur_kv_len_ = p + mc;
+                p += mc;
             }
         }
     }
@@ -1244,9 +1417,9 @@ int Glm54Engine::generate(
             comm_.bcast_step(hdr, sizeof(hdr));
         }
         cur_kv_len_ = cached;
-        constexpr size_t kSwaElems = static_cast<size_t>(kLoopCoreLayers) * kLoopSwaCap * kKvCompDim;
+        const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
         if (!prefix_.swa_ring.empty()) {
-            cudaMemcpyAsync(d_kv_swa_, prefix_.swa_ring.data(), kSwaElems * 2, cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_kv_swa_, prefix_.swa_ring.data(), swa_elems * 2, cudaMemcpyHostToDevice, stream_);
         }
         cudaMemcpyAsync(d_final_h_, prefix_.last_final_h.data(), kHiddenSize * 2, cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(d_mtp_prev_h_, prefix_.last_raw_h.data(), kHiddenSize * 2, cudaMemcpyHostToDevice, stream_);
@@ -1262,14 +1435,15 @@ int Glm54Engine::generate(
         cur_kv_len_ = cached;
         cur_mtp_kv_ = 0;
 
-        // Prefill remaining tokens [cached .. prompt_len-1] in chunks of max_chunk_
+        // Dense-First Chunk 0 (<= 2048 -> 100% dense TC MLA, ZERO indexer!), then up to max_chunk_ (4096)!
         const int mtp_pos_shift = []() {
             const char* e = std::getenv("GLM54_MTP_POS_SHIFT");
             return e ? std::atoi(e) : 0;
         }();
         std::vector<int32_t> pos_buf(max_chunk_);
-        for (int p = cached; p < static_cast<int>(prompt_len); p += max_chunk_) {
-            int mc = std::min(max_chunk_, static_cast<int>(prompt_len) - p);
+        for (int p = cached; p < static_cast<int>(prompt_len); ) {
+            int rem = static_cast<int>(prompt_len) - p;
+            int mc = (p == 0 && rem > kIndexTopK) ? kIndexTopK : std::min(max_chunk_, rem);
             bool is_last = (p + mc == static_cast<int>(prompt_len));
             for (int i = 0; i < mc; ++i) pos_buf[i] = p + i;
             int32_t g_arr[16]{};
@@ -1300,20 +1474,21 @@ int Glm54Engine::generate(
                 int32_t g = (mc <= 16) ? g_arr[mc - 1] : last_g;
                 next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, rng) : g;
             }
+            p += mc;
         }
 
         // Save exact prompt checkpoint (including Cycle-1 SWA-128 ring!) for instant 0-ULP replay!
         if (use_cache) {
-            constexpr size_t kSwaElems = static_cast<size_t>(kLoopCoreLayers) * kLoopSwaCap * kKvCompDim;
+            const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
             if (w_.tp.world_size > 1) comm_.send_step(kOpSavePrefix);
             prefix_.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
             prefix_.kv_len = static_cast<int>(prompt_len);
             prefix_.last_final_h.resize(kHiddenSize);
             prefix_.last_raw_h.resize(kHiddenSize);
-            prefix_.swa_ring.resize(kSwaElems);
+            prefix_.swa_ring.resize(swa_elems);
             cudaMemcpyAsync(prefix_.last_final_h.data(), d_final_h_, kHiddenSize * 2, cudaMemcpyDeviceToHost, stream_);
             cudaMemcpyAsync(prefix_.last_raw_h.data(), d_mtp_prev_h_, kHiddenSize * 2, cudaMemcpyDeviceToHost, stream_);
-            cudaMemcpyAsync(prefix_.swa_ring.data(), d_kv_swa_, kSwaElems * 2, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(prefix_.swa_ring.data(), d_kv_swa_, swa_elems * 2, cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
         }
     }
@@ -1479,14 +1654,16 @@ int Glm54Engine::bench_batch(
     auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> pos_buf(max_chunk_);
     int32_t seed_tok = 0;
-    for (int p = 0; p < static_cast<int>(prompt_len); p += max_chunk_) {
-        int mc = std::min(max_chunk_, static_cast<int>(prompt_len) - p);
+    for (int p = 0; p < static_cast<int>(prompt_len); ) {
+        int rem = static_cast<int>(prompt_len) - p;
+        int mc = (p == 0 && rem > kIndexTopK) ? kIndexTopK : std::min(max_chunk_, rem);
         bool is_last = (p + mc == static_cast<int>(prompt_len));
         for (int i = 0; i < mc; ++i) pos_buf[i] = p + i;
         int32_t g_arr[16]{};
         bcast_run(kOpPrefillStep, prompt_tokens + p, pos_buf.data(), mc, p + mc,
                   is_last, is_last ? g_arr : nullptr);
         if (is_last) seed_tok = (mc <= 16) ? g_arr[mc - 1] : g_arr[0];
+        p += mc;
     }
     auto t1 = std::chrono::steady_clock::now();
 
@@ -1531,8 +1708,9 @@ int Glm54Engine::eval_nll(const int32_t* tokens, size_t len, double* out_mean_nl
     cur_kv_len_ = 0;
     double nll_sum = 0.0;
     int count = 0;
-    for (int p = 0; p < n_tok; p += max_chunk_) {
-        int mc = std::min(max_chunk_, n_tok - p);
+    for (int p = 0; p < n_tok; ) {
+        int rem = n_tok - p;
+        int mc = (p == 0 && rem > kIndexTopK) ? kIndexTopK : std::min(max_chunk_, rem);
         for (int i = 0; i < mc; ++i) pbuf[i] = p + i;
         forward_106_layers(tokens + p, pbuf.data(), mc, p + mc, false, nullptr, nullptr);
         for (int i = 0; i < mc && (p + i + 1) < n_tok; ++i) {
@@ -1547,6 +1725,7 @@ int Glm54Engine::eval_nll(const int32_t* tokens, size_t len, double* out_mean_nl
             ++count;
         }
         cur_kv_len_ = p + mc;
+        p += mc;
     }
     *out_mean_nll = (count > 0) ? (nll_sum / count) : 0.0;
     return 0;
