@@ -116,7 +116,8 @@ void fp8_linear(
     __nv_bfloat16* d_y,
     int M, int N, int K,
     cudaStream_t stream,
-    bool x_fp16_in_gh = false);
+    bool x_fp16_in_gh = false,
+    bool allow_fp8_tc = true);
 
 // FP8 Absorbed MLA Q/O projections (2x less weight BW than BF16!)
 // When `d_pos_1d_mrope != nullptr`, also fuses 1D interleaved RoPE onto q_rot[192..255] in-place (0 extra launch!)
@@ -282,7 +283,16 @@ void mla_qkv_norm_rope_cache(
     int M, int cache_cap, bool is_ring_swa,
     cudaStream_t stream,
     int dcp_rank = 0, int dcp_world = 1,
-    const int32_t* d_kv_slot = nullptr);
+    const int32_t* d_kv_slot = nullptr,
+    __nv_bfloat16* d_swa_linear = nullptr,
+    int swa_linear_base = -1);
+
+// Copy persistent Cycle-1 SWA-128 ring entries [swa_base .. pos0 - 1] into linear scratch [0 .. pos0 - swa_base - 1]!
+void copy_swa_ring_to_linear(
+    const __nv_bfloat16* d_swa_ring,
+    __nv_bfloat16* d_swa_linear,
+    int swa_base, int n_prev,
+    cudaStream_t stream);
 
 // Apply interleaved 3D MRoPE in-place to q_rot slice (offset 192..255 of each head) in q_b [M, H, 256]
 void mla_q_mrope_inplace(
@@ -338,7 +348,7 @@ void mla_absorbed_attention(
     const __nv_bfloat16* d_q_abs,       // [M, H, 512]
     const __nv_bfloat16* d_q_full,      // [M, H, 256] (reads rope slice [192..255])
     const __nv_bfloat16* d_kv_bank0,    // [cache_cap, 576]
-    const __nv_bfloat16* d_kv_swa,      // optional [128, 576] ring buffer (Cycle 1 only; else nullptr)
+    const __nv_bfloat16* d_kv_swa,      // optional [128, 576] ring OR linear [swa_len, 576] (Cycle 1 only)
     const int32_t* d_topk,              // optional [M, 2048] int32 (nullptr => dense causal 0..q_pos)
     const int32_t* d_pos_1d,            // [M] causal position
     __nv_bfloat16* d_o_lat,             // [M, H, 512]
@@ -348,7 +358,11 @@ void mla_absorbed_attention(
     const int32_t* d_total_kv_ptr = nullptr,
     int fixed_splits = 0,
     const int32_t* d_kv_slot = nullptr,
-    const int32_t* d_tree_parent = nullptr);
+    const int32_t* d_tree_parent = nullptr,
+    void* d_kv_fp8_scratch = nullptr,
+    size_t kv_fp8_scratch_bytes = 0,
+    int swa_linear_base = -1,
+    int swa_linear_len = 0);
 
 // Wave G6c.2: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps slot copy on Same-M Tree Fork hit!
 void copy_kv_tree_slot(

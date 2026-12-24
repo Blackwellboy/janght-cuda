@@ -3274,9 +3274,10 @@ void k_quant_bf16_to_nvfp4_rows(
     }
 }
 
-// Wave G2.9b: M_TILE = 128, N_TILE = 32 (2 N-warps x 4 M-warps) -> 1-pass up to 128 tok/expert (kills 1.5x redundant weight reads!)
-// 2-Stage cp.async SMEM Double-Buffered (27.0 KiB SMEM -> 3 CTAs/SM, 0 spills!) + Coalesced 64B Epilogue!
-__global__ __launch_bounds__(256, 2)
+// Wave G6d.2: Templated M_TILE (256 for M>=1024 -> 95 KiB SMEM, 0 spills, 1.0x weight reads -> 579 ms;
+//             64 for M<1024 -> 37.6 KiB SMEM, 2 CTAs/SM!) + Coalesced 64B Epilogue!
+template <int M_TILE>
+__global__ __launch_bounds__(256, (M_TILE == 64 ? 2 : 1))
 void k_nvfp4_tc_gate_up_swiglu_grouped(
     const uint8_t* __restrict__ X_q,         // [M, 3072]
     const uint8_t* __restrict__ X_sf,        // [M, 384]
@@ -3293,6 +3294,9 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
     __nv_bfloat16* __restrict__ out_inter,   // [M * 8, I]
     int I)
 {
+    constexpr int kR    = M_TILE / 32; // 2 (M=64) or 8 (M=256)
+    constexpr int kMT   = M_TILE / 32; // 2 (M=64: 16 tok/warp) or 8 (M=256: 64 tok/warp)
+    constexpr int kMW   = M_TILE / 4;  // tokens per M-warp (16 or 64)
     const int ai = blockIdx.y;
     if (ai >= *num_active) return;
     const int exp_id = active_exps[ai];
@@ -3300,13 +3304,13 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
     const int p_end = exp_offsets[exp_id + 1];
     if (p_beg >= p_end) return;
 
-    const int tid      = threadIdx.x; // 0..255
-    const int wid      = tid >> 5;    // 0..7
-    const int n_wid    = wid & 1;     // 0..1 (N-tile 0..1 -> 32 rows)
-    const int m_wid    = wid >> 1;    // 0..3 (each owns 32 tokens -> 128 tokens/pass!)
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int n_wid    = wid & 1;
+    const int m_wid    = wid >> 1;
     const int lane     = tid & 31;
-    const int g        = lane >> 2;   // 0..7
-    const int t        = lane & 3;    // 0..3
+    const int g        = lane >> 2;
+    const int t        = lane & 3;
     const int cta_row0 = blockIdx.x * 32;
     if (cta_row0 >= I) return;
 
@@ -3318,26 +3322,26 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
     const uint8_t* uw_cta = exp_up_w   + (static_cast<size_t>(exp_id) * I + cta_row0) * 3072ULL;
     const uint8_t* us_cta = exp_up_s   + (static_cast<size_t>(exp_id) * I + cta_row0) * 384ULL;
 
-    // Wave G3c: K_TILE = 256 (128B full L2/LPDDR5X cache-line bursts per row, 4 rows/warp, 24 stages!)
-    // Dynamic SMEM (56,832 B = 55.5 KiB -> fits GB10 99 KiB via cudaFuncSetAttribute!):
+    constexpr size_t kXqB   = 2ULL * M_TILE * 128ULL;
+    constexpr size_t kXsfB  = 2ULL * M_TILE * 16ULL;
     extern __shared__ uint8_t smem_gu[];
-    uint32_t (*s_xq)[128][32] = reinterpret_cast<uint32_t (*)[128][32]>(smem_gu);                  // 32,768 B
-    uint32_t (*s_xsf)[128][4] = reinterpret_cast<uint32_t (*)[128][4]>(smem_gu + 32768);           //  4,096 B
-    uint32_t (*s_gw)[32][32]  = reinterpret_cast<uint32_t (*)[32][32]>(smem_gu + 36864);           //  8,192 B
-    uint32_t (*s_gs)[32][4]   = reinterpret_cast<uint32_t (*)[32][4]>(smem_gu + 45056);            //  1,024 B
-    uint32_t (*s_uw)[32][32]  = reinterpret_cast<uint32_t (*)[32][32]>(smem_gu + 46080);           //  8,192 B
-    uint32_t (*s_us)[32][4]   = reinterpret_cast<uint32_t (*)[32][4]>(smem_gu + 54272);            //  1,024 B
-    int32_t* s_pair           = reinterpret_cast<int32_t*>(smem_gu + 55296);                       //    512 B
-    int32_t* s_tok            = reinterpret_cast<int32_t*>(smem_gu + 55808);                       //    512 B
-    float*   s_xgs            = reinterpret_cast<float*>(smem_gu + 56320);                         //    512 B
+    uint32_t (*s_xq)[M_TILE][32] = reinterpret_cast<uint32_t (*)[M_TILE][32]>(smem_gu);
+    uint32_t (*s_xsf)[M_TILE][4] = reinterpret_cast<uint32_t (*)[M_TILE][4]>(smem_gu + kXqB);
+    uint32_t (*s_gw)[32][32]     = reinterpret_cast<uint32_t (*)[32][32]>(smem_gu + kXqB + kXsfB);
+    uint32_t (*s_gs)[32][4]      = reinterpret_cast<uint32_t (*)[32][4]>(smem_gu + kXqB + kXsfB + 8192);
+    uint32_t (*s_uw)[32][32]     = reinterpret_cast<uint32_t (*)[32][32]>(smem_gu + kXqB + kXsfB + 9216);
+    uint32_t (*s_us)[32][4]      = reinterpret_cast<uint32_t (*)[32][4]>(smem_gu + kXqB + kXsfB + 17408);
+    int32_t* s_pair              = reinterpret_cast<int32_t*>(smem_gu + kXqB + kXsfB + 18432);
+    int32_t* s_tok               = s_pair + M_TILE;
+    float*   s_xgs               = reinterpret_cast<float*>(s_tok + M_TILE);
 
-    const int ld_ti_b = tid >> 3;        // 0..31 (4 tokens/warp x 128B full cache-line burst!)
-    const int ld_q8   = tid & 7;         // 0..7 (x16B = 128B contiguous per row!)
-    const int w_r0    = (tid & 127) >> 3;// 0..15 (rows 0..15 & 16..31: tid<128 loads gw, tid>=128 loads uw)
+    const int ld_ti_b = tid >> 3;        // 0..31
+    const int ld_q8   = tid & 7;         // 0..7 (x16B = 128B!)
+    const int w_r0    = (tid & 127) >> 3;// 0..15
 
-    for (int pb = p_beg; pb < p_end; pb += 128) {
-        const int n_tok = min(128, p_end - pb);
-        if (tid < 128) {
+    for (int pb = p_beg; pb < p_end; pb += M_TILE) {
+        const int n_tok = min(M_TILE, p_end - pb);
+        if (tid < M_TILE) {
             if (tid < n_tok) {
                 int pair = sorted_pairs[pb + tid];
                 int tok  = pair / kNumExpertsPerTok;
@@ -3352,49 +3356,40 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
         }
         __syncthreads();
 
-        float dg0[4] = {0,0,0,0}, dg1[4] = {0,0,0,0}, dg2[4] = {0,0,0,0}, dg3[4] = {0,0,0,0};
-        float du0[4] = {0,0,0,0}, du1[4] = {0,0,0,0}, du2[4] = {0,0,0,0}, du3[4] = {0,0,0,0};
-        const int my_m_base = m_wid * 32;
-        const int my_n_tok  = max(0, min(32, n_tok - my_m_base));
+        float dg0[kMT] = {}, dg1[kMT] = {}, dg2[kMT] = {}, dg3[kMT] = {};
+        float du0[kMT] = {}, du1[kMT] = {}, du2[kMT] = {}, du3[kMT] = {};
+        const int my_m_base = m_wid * kMW;
+        const int my_n_tok  = max(0, min(kMW, n_tok - my_m_base));
         const int my_n_mt   = (my_n_tok + 7) >> 3;
 
-        const size_t x_row_off[4] = {
-            static_cast<size_t>(s_tok[ld_ti_b +  0]) * 3072ULL,
-            static_cast<size_t>(s_tok[ld_ti_b + 32]) * 3072ULL,
-            static_cast<size_t>(s_tok[ld_ti_b + 64]) * 3072ULL,
-            static_cast<size_t>(s_tok[ld_ti_b + 96]) * 3072ULL
-        };
-        const bool ld_v[4] = {
-            (ld_ti_b +  0) < n_tok,
-            (ld_ti_b + 32) < n_tok,
-            (ld_ti_b + 64) < n_tok,
-            (ld_ti_b + 96) < n_tok
-        };
-        const size_t xs_row_off = static_cast<size_t>(s_tok[tid < 128 ? tid : 0]) * 384ULL;
+        size_t x_row_off[kR];
+        bool   ld_v[kR];
+        #pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            x_row_off[r] = static_cast<size_t>(s_tok[ld_ti_b + r * 32]) * 3072ULL;
+            ld_v[r]      = (ld_ti_b + r * 32) < n_tok;
+        }
+        const size_t xs_row_off = static_cast<size_t>(s_tok[tid < M_TILE ? tid : 0]) * 384ULL;
 
         auto issue_stage = [&](int ks256, int st) {
             const size_t byte_off = static_cast<size_t>(ks256) * 128ULL;
             const size_t sc_off   = static_cast<size_t>(ks256) * 16ULL;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
             #pragma unroll
-            for (int rep = 0; rep < 4; ++rep) {
-                cp_async_cg_16(&s_xq[st][ld_ti_b + rep * 32][ld_q8 * 4],
-                               X_q + x_row_off[rep] + byte_off + ld_q8 * 16, ld_v[rep]);
+            for (int r = 0; r < kR; ++r) {
+                cp_async_cg_16(&s_xq[st][ld_ti_b + r * 32][ld_q8 * 4], X_q + x_row_off[r] + byte_off + ld_q8 * 16, ld_v[r]);
+            }
+            if (tid < M_TILE) {
+                cp_async_cg_16(&s_xsf[st][tid][0], X_sf + xs_row_off + sc_off, tid < n_tok);
             }
             if (tid < 128) {
                 cp_async_cg_16(&s_gw[st][w_r0     ][ld_q8 * 4], gw_cta + static_cast<size_t>(w_r0     ) * 3072ULL + byte_off + ld_q8 * 16, true);
                 cp_async_cg_16(&s_gw[st][w_r0 + 16][ld_q8 * 4], gw_cta + static_cast<size_t>(w_r0 + 16) * 3072ULL + byte_off + ld_q8 * 16, true);
-                cp_async_cg_16(&s_xsf[st][tid][0], X_sf + xs_row_off + sc_off, tid < n_tok);
+                if (tid < 32) cp_async_cg_16(&s_gs[st][tid][0], gs_cta + static_cast<size_t>(tid) * 384ULL + sc_off, true);
             } else {
                 cp_async_cg_16(&s_uw[st][w_r0     ][ld_q8 * 4], uw_cta + static_cast<size_t>(w_r0     ) * 3072ULL + byte_off + ld_q8 * 16, true);
                 cp_async_cg_16(&s_uw[st][w_r0 + 16][ld_q8 * 4], uw_cta + static_cast<size_t>(w_r0 + 16) * 3072ULL + byte_off + ld_q8 * 16, true);
-                if (tid < 160) {
-                    const int sr = tid - 128;
-                    cp_async_cg_16(&s_gs[st][sr][0], gs_cta + static_cast<size_t>(sr) * 384ULL + sc_off, true);
-                } else if (tid < 192) {
-                    const int sr = tid - 160;
-                    cp_async_cg_16(&s_us[st][sr][0], us_cta + static_cast<size_t>(sr) * 384ULL + sc_off, true);
-                }
+                if (tid < 160) cp_async_cg_16(&s_us[st][tid - 128][0], us_cta + static_cast<size_t>(tid - 128) * 384ULL + sc_off, true);
             }
             cp_async_commit();
 #endif
@@ -3431,7 +3426,7 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
                     const uint32_t usfa = (t == 0) ? s_us[cur][r0][sub] : ((t == 1) ? s_us[cur][r8][sub] : 0u);
 
                     #pragma unroll
-                    for (int mt = 0; mt < 4; ++mt) {
+                    for (int mt = 0; mt < kMT; ++mt) {
                         if (mt < my_n_mt) {
                             const int ti = my_m_base + mt * 8 + g;
                             const uint32_t b0  = s_xq[cur][ti][ko + t];
@@ -3452,12 +3447,12 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
             }
         }
 
-        // Epilogue: SMEM transpose into dead s_xq[0] (8 KiB = [128 tok][32 row] BF16) -> coalesced 64B bursts!
+        // Epilogue: SMEM transpose into dead s_xq[0] -> coalesced 64B uint4 stores!
         __syncthreads();
         __nv_bfloat16* s_out = reinterpret_cast<__nv_bfloat16*>(&s_xq[0][0][0]);
         const int lr0 = n_wid * 16 + g;
         #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
+        for (int mt = 0; mt < kMT; ++mt) {
             if (mt >= my_n_mt) break;
             const int c0 = my_m_base + mt * 8 + t * 2;
             const int c1 = c0 + 1;
@@ -3478,9 +3473,9 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
         }
         __syncthreads();
         #pragma unroll
-        for (int step = 0; step < 2; ++step) {
-            const int ci = step * 64 + (tid >> 2);
-            const int q  = tid & 3; // 4 uint4 = 32 BF16 = 64B coalesced burst!
+        for (int pass = 0; pass < (M_TILE / 64); ++pass) {
+            const int ci = pass * 64 + (tid >> 2);
+            const int q  = tid & 3;
             if (ci < n_tok) {
                 const uint4 v = *reinterpret_cast<const uint4*>(s_out + ci * 32 + q * 8);
                 *reinterpret_cast<uint4*>(out_inter + static_cast<size_t>(s_pair[ci]) * I + cta_row0 + q * 8) = v;
@@ -3490,12 +3485,9 @@ void k_nvfp4_tc_gate_up_swiglu_grouped(
     }
 }
 
-// Wave G6a+G6c.8: n_tile-OUTER (blockIdx.y), ai-INNER (blockIdx.x) -> 100% Bit-Exact Deterministic Down!
-//   OUT_MODE == 0: Atomic-Free Coalesced 64B uint4 -> sc.d_pair_bf16[pair, 6144] (fastest for M <= 64, 0 atomics!)
-//   OUT_MODE == 1: L2-Locked Exact Fixed-Point int32 atomicAdd (2^14 scale, +/-131K range, 0-ULP order-independent!)
-//   OUT_MODE == 2: Legacy FP32 atomicAdd (opt-in via GLM54_PF_DOWN_DET=f32)
-template <int OUT_MODE>
-__global__ __launch_bounds__(256, 2)
+// Wave G6a+G6c.8+G6d.2: Templated M_TILE (128 -> 47 KiB 2 CTAs/SM for M>64; 64 -> 28 KiB 3 CTAs/SM for M<=64)!
+template <int OUT_MODE, int M_TILE>
+__global__ __launch_bounds__(256, (M_TILE == 64 ? 3 : 2))
 void k_nvfp4_tc_down_grouped(
     const uint8_t* __restrict__ H_q,          // [M * 8, I/2]
     const uint8_t* __restrict__ H_sf,         // [M * 8, I/16]
@@ -3508,9 +3500,12 @@ void k_nvfp4_tc_down_grouped(
     const uint8_t* __restrict__ exp_dn_w,     // [256, 6144, I/2]
     const uint8_t* __restrict__ exp_dn_s,     // [256, 6144, I/16]
     const float*   __restrict__ exp_scales2,  // [256, 6]
-    void*          __restrict__ out_ptr,      // float* d_acc_f32 (if USE_F32_ATOMIC) OR __nv_bfloat16* d_out!
+    void*          __restrict__ out_ptr,      // pair_bf16 (MODE 0), int32* (MODE 1), or float* (MODE 2)
     int I)
 {
+    constexpr int kR  = M_TILE / 32; // 2 or 4
+    constexpr int kMT = M_TILE / 32; // 2 or 4
+    constexpr int kMW = M_TILE / 4;  // 16 or 32
     const int ai = blockIdx.x;
     if (ai >= *num_active) return;
     const int exp_id = active_exps[ai];
@@ -3530,27 +3525,26 @@ void k_nvfp4_tc_down_grouped(
 
     const size_t w_rb = static_cast<size_t>(I >> 1);
     const size_t s_rb = static_cast<size_t>(I >> 4);
-    const int k_steps256 = I >> 8; // 2 stages for TP=4 I=512!
+    const int k_steps256 = I >> 8;
     const float dn_ws2 = __ldg(exp_scales2 + exp_id * 6 + 4);
 
     const uint8_t* dw_cta = exp_dn_w + (static_cast<size_t>(exp_id) * kHiddenSize + cta_row0) * w_rb;
     const uint8_t* ds_cta = exp_dn_s + (static_cast<size_t>(exp_id) * kHiddenSize + cta_row0) * s_rb;
 
-    // Wave G3c: K_TILE = 256 (128B full L2/LPDDR5X cache-line bursts per row, 47.1 KiB SMEM -> 2 CTAs/SM!)
-    __shared__ uint32_t s_hq[2][128][32]; // 32 KiB (s_hq[0] reused as __nv_bfloat16 s_out[128][32] = 8 KiB!)
-    __shared__ uint32_t s_hsf[2][128][4]; //  4 KiB
-    __shared__ uint32_t s_dw[2][32][32];  //  8 KiB
-    __shared__ uint32_t s_ds[2][32][4];   //  1 KiB
-    __shared__ int32_t  s_pair[128];
-    __shared__ float    s_scale[128];
+    __shared__ uint32_t s_hq[2][M_TILE][32];
+    __shared__ uint32_t s_hsf[2][M_TILE][4];
+    __shared__ uint32_t s_dw[2][32][32];
+    __shared__ uint32_t s_ds[2][32][4];
+    __shared__ int32_t  s_pair[M_TILE];
+    __shared__ float    s_scale[M_TILE];
 
-    const int ld_ti_b = tid >> 3;         // 0..31
-    const int ld_q8   = tid & 7;          // 0..7 (x16B = 128B contiguous!)
-    const int w_r     = tid >> 3;         // 0..31 (all 256 threads load 32 rows x 128B in 1 cp.async!)
+    const int ld_ti_b = tid >> 3;
+    const int ld_q8   = tid & 7;
+    const int w_r     = tid >> 3;
 
-    for (int pb = p_beg; pb < p_end; pb += 128) {
-        const int n_tok = min(128, p_end - pb);
-        if (tid < 128) {
+    for (int pb = p_beg; pb < p_end; pb += M_TILE) {
+        const int n_tok = min(M_TILE, p_end - pb);
+        if (tid < M_TILE) {
             if (tid < n_tok) {
                 int pair = sorted_pairs[pb + tid];
                 s_pair[tid]  = pair;
@@ -3562,39 +3556,33 @@ void k_nvfp4_tc_down_grouped(
         }
         __syncthreads();
 
-        float d0[4] = {0,0,0,0}, d1[4] = {0,0,0,0}, d2[4] = {0,0,0,0}, d3[4] = {0,0,0,0};
-        const int my_m_base = m_wid * 32;
-        const int my_n_tok  = max(0, min(32, n_tok - my_m_base));
+        float d0[kMT] = {}, d1[kMT] = {}, d2[kMT] = {}, d3[kMT] = {};
+        const int my_m_base = m_wid * kMW;
+        const int my_n_tok  = max(0, min(kMW, n_tok - my_m_base));
         const int my_n_mt   = (my_n_tok + 7) >> 3;
 
-        const size_t h_row_off[4] = {
-            static_cast<size_t>(s_pair[ld_ti_b +  0]) * w_rb,
-            static_cast<size_t>(s_pair[ld_ti_b + 32]) * w_rb,
-            static_cast<size_t>(s_pair[ld_ti_b + 64]) * w_rb,
-            static_cast<size_t>(s_pair[ld_ti_b + 96]) * w_rb
-        };
-        const bool ld_v[4] = {
-            (ld_ti_b +  0) < n_tok,
-            (ld_ti_b + 32) < n_tok,
-            (ld_ti_b + 64) < n_tok,
-            (ld_ti_b + 96) < n_tok
-        };
-        const size_t hs_row_off = static_cast<size_t>(s_pair[tid < 128 ? tid : 0]) * s_rb;
+        size_t h_row_off[kR];
+        bool   ld_v[kR];
+        #pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            h_row_off[r] = static_cast<size_t>(s_pair[ld_ti_b + r * 32]) * w_rb;
+            ld_v[r]      = (ld_ti_b + r * 32) < n_tok;
+        }
+        const size_t hs_row_off = static_cast<size_t>(s_pair[tid < M_TILE ? tid : 0]) * s_rb;
 
         auto issue_stage = [&](int ks256, int st) {
             const size_t byte_off = static_cast<size_t>(ks256) * 128ULL;
             const size_t sc_off   = static_cast<size_t>(ks256) * 16ULL;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
             #pragma unroll
-            for (int rep = 0; rep < 4; ++rep) {
-                cp_async_cg_16(&s_hq[st][ld_ti_b + rep * 32][ld_q8 * 4],
-                               H_q + h_row_off[rep] + byte_off + ld_q8 * 16, ld_v[rep]);
+            for (int r = 0; r < kR; ++r) {
+                cp_async_cg_16(&s_hq[st][ld_ti_b + r * 32][ld_q8 * 4], H_q + h_row_off[r] + byte_off + ld_q8 * 16, ld_v[r]);
             }
             cp_async_cg_16(&s_dw[st][w_r][ld_q8 * 4], dw_cta + static_cast<size_t>(w_r) * w_rb + byte_off + ld_q8 * 16, true);
-            if (tid < 128) {
+            if (tid < M_TILE) {
                 cp_async_cg_16(&s_hsf[st][tid][0], H_sf + hs_row_off + sc_off, tid < n_tok);
-            } else if (tid < 160) {
-                const int sr = tid - 128;
+            } else if (tid < M_TILE + 32) {
+                const int sr = tid - M_TILE;
                 cp_async_cg_16(&s_ds[st][sr][0], ds_cta + static_cast<size_t>(sr) * s_rb + sc_off, true);
             }
             cp_async_commit();
@@ -3626,7 +3614,7 @@ void k_nvfp4_tc_down_grouped(
                     const uint32_t sfa = (t == 0) ? s_ds[cur][r0][sub] : ((t == 1) ? s_ds[cur][r8][sub] : 0u);
 
                     #pragma unroll
-                    for (int mt = 0; mt < 4; ++mt) {
+                    for (int mt = 0; mt < kMT; ++mt) {
                         if (mt < my_n_mt) {
                             const int ti = my_m_base + mt * 8 + g;
                             const uint32_t b0  = s_hq[cur][ti][ko + t];
@@ -3646,13 +3634,12 @@ void k_nvfp4_tc_down_grouped(
             }
         }
 
-        // Epilogue: 100% Bit-Exact Deterministic output (MODE 0 = pair_bf16 coalesced, MODE 1 = int32 fixed-point atomic, MODE 2 = legacy FP32 atomic)
         __syncthreads();
         if constexpr (OUT_MODE == 0) {
             __nv_bfloat16* s_out = reinterpret_cast<__nv_bfloat16*>(&s_hq[0][0][0]);
             const int lr0 = n_wid * 16 + g;
             #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            for (int mt = 0; mt < kMT; ++mt) {
                 if (mt >= my_n_mt) break;
                 const int c0 = my_m_base + mt * 8 + t * 2;
                 const int c1 = c0 + 1;
@@ -3670,24 +3657,23 @@ void k_nvfp4_tc_down_grouped(
             __syncthreads();
             __nv_bfloat16* pair_bf16 = static_cast<__nv_bfloat16*>(out_ptr);
             #pragma unroll
-            for (int step = 0; step < 2; ++step) {
-                const int ci = step * 64 + (tid >> 2);
-                const int q  = tid & 3; // 4 uint4 = 32 BF16 = 64B coalesced burst!
+            for (int pass = 0; pass < (M_TILE / 64); ++pass) {
+                const int ci = pass * 64 + (tid >> 2);
+                const int q  = tid & 3;
                 if (ci < n_tok) {
                     const uint4 v = *reinterpret_cast<const uint4*>(s_out + ci * 32 + q * 8);
                     *reinterpret_cast<uint4*>(pair_bf16 + static_cast<size_t>(s_pair[ci]) * kHiddenSize + cta_row0 + q * 8) = v;
                 }
             }
         } else if constexpr (OUT_MODE == 1) {
-            int32_t* s_out_i = reinterpret_cast<int32_t*>(&s_hq[0][0][0]); // 128*32*4 = 16 KiB
+            int32_t* s_out_i = reinterpret_cast<int32_t*>(&s_hq[0][0][0]);
             const int lr0 = n_wid * 16 + g;
             auto f2i = [](float v) -> int32_t {
-                // Clamp per-expert to +/-16383 so 8 experts sum <= 2,147,352,576 < INT32_MAX (0 overflow!)
                 v = fminf(fmaxf(v, -16383.0f), 16383.0f);
                 return __float2int_rn(v * 16384.0f);
             };
             #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            for (int mt = 0; mt < kMT; ++mt) {
                 if (mt >= my_n_mt) break;
                 const int c0 = my_m_base + mt * 8 + t * 2;
                 const int c1 = c0 + 1;
@@ -3705,7 +3691,7 @@ void k_nvfp4_tc_down_grouped(
             __syncthreads();
             int32_t* out_i32 = static_cast<int32_t*>(out_ptr);
             #pragma unroll
-            for (int step = 0; step < 16; ++step) {
+            for (int step = 0; step < (M_TILE / 8); ++step) {
                 const int ci = step * 8 + (tid >> 5);
                 if (ci < n_tok) {
                     const int tok = s_pair[ci] / kNumExpertsPerTok;
@@ -3717,7 +3703,7 @@ void k_nvfp4_tc_down_grouped(
             float* s_out_f = reinterpret_cast<float*>(&s_hq[0][0][0]);
             const int lr0 = n_wid * 16 + g;
             #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            for (int mt = 0; mt < kMT; ++mt) {
                 if (mt >= my_n_mt) break;
                 const int c0 = my_m_base + mt * 8 + t * 2;
                 const int c1 = c0 + 1;
@@ -3735,7 +3721,7 @@ void k_nvfp4_tc_down_grouped(
             __syncthreads();
             float* out_f32 = static_cast<float*>(out_ptr);
             #pragma unroll
-            for (int step = 0; step < 16; ++step) {
+            for (int step = 0; step < (M_TILE / 8); ++step) {
                 const int ci = step * 8 + (tid >> 5);
                 if (ci < n_tok) {
                     const int tok = s_pair[ci] / kNumExpertsPerTok;
@@ -4261,29 +4247,39 @@ void moe_forward(
     if (dp) cudaEventRecord(mp.ev[3], stream);
 
     const int max_act_tc = std::min(kNumRoutedExperts, num_pairs);
-    constexpr size_t kGuDynSmem = 56832;
+    constexpr size_t kGuDynSmem64  = 37632;
+    constexpr size_t kGuDynSmem256 = 95232;
     static bool gu_attr_set = false;
     if (!gu_attr_set) {
-        cudaFuncSetAttribute(k_nvfp4_tc_gate_up_swiglu_grouped,
+        cudaFuncSetAttribute(k_nvfp4_tc_gate_up_swiglu_grouped<64>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(kGuDynSmem));
+                             static_cast<int>(kGuDynSmem64));
+        cudaFuncSetAttribute(k_nvfp4_tc_gate_up_swiglu_grouped<256>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(kGuDynSmem256));
         gu_attr_set = true;
     }
     dim3 g_gu((moe_i_count + 31) / 32, max_act_tc);
-    k_nvfp4_tc_gate_up_swiglu_grouped<<<g_gu, 256, kGuDynSmem, stream>>>(
-        sc.d_x_fp4, sc.d_x_sf, sc.d_x_gs,
-        sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
-        w.exp_gate_w, w.exp_gate_s, w.exp_up_w, w.exp_up_s, w.exp_scales2,
-        sc.d_inter_bf16, moe_i_count);
+    if (M >= 1024) {
+        k_nvfp4_tc_gate_up_swiglu_grouped<256><<<g_gu, 256, kGuDynSmem256, stream>>>(
+            sc.d_x_fp4, sc.d_x_sf, sc.d_x_gs,
+            sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
+            w.exp_gate_w, w.exp_gate_s, w.exp_up_w, w.exp_up_s, w.exp_scales2,
+            sc.d_inter_bf16, moe_i_count);
+    } else {
+        k_nvfp4_tc_gate_up_swiglu_grouped<64><<<g_gu, 256, kGuDynSmem64, stream>>>(
+            sc.d_x_fp4, sc.d_x_sf, sc.d_x_gs,
+            sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
+            w.exp_gate_w, w.exp_gate_s, w.exp_up_w, w.exp_up_s, w.exp_scales2,
+            sc.d_inter_bf16, moe_i_count);
+    }
     if (dp) cudaEventRecord(mp.ev[4], stream);
 
     k_quant_bf16_to_nvfp4_rows<<<num_pairs, 256, 0, stream>>>(
         sc.d_inter_bf16, sc.d_inter_fp4, sc.d_inter_sf, sc.d_inter_gs, num_pairs, moe_i_count, 0.0f);
     if (dp) cudaEventRecord(mp.ev[5], stream);
 
-    // Wave G6c.8: 100% Bit-Exact Deterministic Prefill MoE Down!
-    //   0 = hybrid (pair_det for M <= 64 -> 0 atomics & faster; i32 fixed-point atomic for M > 64 -> L2-locked & 0-ULP det!)
-    //   1 = pair_det everywhere | 2 = i32_det everywhere | 3 = legacy f32 atomic
+    // Wave G6c.8+G6d.2: 100% Bit-Exact Deterministic Prefill MoE Down!
     static const int det_mode = []() -> int {
         const char* e = std::getenv("GLM54_PF_DOWN_DET");
         if (!e || !*e) return 0;
@@ -4298,11 +4294,19 @@ void moe_forward(
                          ((M <= 64) ? 0 : 1);
     dim3 g_dn(max_act_tc, (kHiddenSize + 31) / 32); // n_tile OUTER -> 100% L2-locked strip!
     if (eff_mode == 0) {
-        k_nvfp4_tc_down_grouped<0><<<g_dn, 256, 0, stream>>>(
-            sc.d_inter_fp4, sc.d_inter_sf, sc.d_inter_gs, sc.d_topk_w,
-            sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
-            w.exp_dn_w, w.exp_dn_s, w.exp_scales2,
-            sc.d_pair_bf16, moe_i_count);
+        if (M >= 512) {
+            k_nvfp4_tc_down_grouped<0, 128><<<g_dn, 256, 0, stream>>>(
+                sc.d_inter_fp4, sc.d_inter_sf, sc.d_inter_gs, sc.d_topk_w,
+                sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
+                w.exp_dn_w, w.exp_dn_s, w.exp_scales2,
+                sc.d_pair_bf16, moe_i_count);
+        } else {
+            k_nvfp4_tc_down_grouped<0, 64><<<g_dn, 256, 0, stream>>>(
+                sc.d_inter_fp4, sc.d_inter_sf, sc.d_inter_gs, sc.d_topk_w,
+                sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
+                w.exp_dn_w, w.exp_dn_s, w.exp_scales2,
+                sc.d_pair_bf16, moe_i_count);
+        }
         if (dp) cudaEventRecord(mp.ev[6], stream);
         const size_t tot8 = (static_cast<size_t>(M) * kHiddenSize) >> 3;
         k_moe_reduce_pairs_to_bf16<<<static_cast<int>((tot8 + 255) / 256), 256, 0, stream>>>(
@@ -4310,7 +4314,7 @@ void moe_forward(
     } else if (eff_mode == 1) {
         int32_t* d_acc_i32 = reinterpret_cast<int32_t*>(sc.d_pair_bf16);
         cudaMemsetAsync(d_acc_i32, 0, static_cast<size_t>(M) * kHiddenSize * sizeof(int32_t), stream);
-        k_nvfp4_tc_down_grouped<1><<<g_dn, 256, 0, stream>>>(
+        k_nvfp4_tc_down_grouped<1, 128><<<g_dn, 256, 0, stream>>>(
             sc.d_inter_fp4, sc.d_inter_sf, sc.d_inter_gs, sc.d_topk_w,
             sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
             w.exp_dn_w, w.exp_dn_s, w.exp_scales2,
@@ -4321,7 +4325,7 @@ void moe_forward(
     } else {
         float* d_acc_f32 = reinterpret_cast<float*>(sc.d_pair_bf16);
         cudaMemsetAsync(d_acc_f32, 0, static_cast<size_t>(M) * kHiddenSize * sizeof(float), stream);
-        k_nvfp4_tc_down_grouped<2><<<g_dn, 256, 0, stream>>>(
+        k_nvfp4_tc_down_grouped<2, 128><<<g_dn, 256, 0, stream>>>(
             sc.d_inter_fp4, sc.d_inter_sf, sc.d_inter_gs, sc.d_topk_w,
             sc.d_active_exps, sc.d_num_active, sc.d_exp_offsets, sc.d_sorted_pairs,
             w.exp_dn_w, w.exp_dn_s, w.exp_scales2,

@@ -2433,8 +2433,12 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         }
 
         // 2. Open & register QPs on CW and CCW HCAs
-        void* send_cw_arr[kTp4Slots]  = {h_send_[0], h_send_[1]};
-        void* send_ccw_arr[kTp4Slots] = {h_tp4_send_ccw_[0], h_tp4_send_ccw_[1]};
+        void* send_cw_arr[kTp4Slots]{};
+        void* send_ccw_arr[kTp4Slots]{};
+        for (int s = 0; s < kTp4Slots; ++s) {
+            send_cw_arr[s]  = h_send_[s];
+            send_ccw_arr[s] = h_tp4_send_ccw_[s];
+        }
         struct Tp4AllQpWire {
             int32_t n_cw;
             int32_t n_ccw;

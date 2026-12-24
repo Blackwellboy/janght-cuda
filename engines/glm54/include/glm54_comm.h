@@ -46,7 +46,7 @@ inline constexpr size_t kP2pSmallMaxBytes  = 1024ULL * 1024ULL;         // 1 MiB
 inline constexpr size_t kP2pBulkSliceBytes = 11ULL * 1024ULL * 1024ULL; // 11 MiB per peer slice (fits 10 MiB 1024x5120 half in 1 strip!)
 inline constexpr size_t kDefaultBufBytes   = 16ULL * 1024ULL * 1024ULL; // 44 MiB/slot RoCE staging (fits M=4096x5120 BF16 = 41.94 MiB!)
 inline constexpr size_t kTp4BufBytes       = 16ULL * 1024ULL * 1024ULL; // 42 MiB/slot RoCE TP=4 staging (cap=21 MiB -> zero-split 16K RS4!)
-inline constexpr int    kTp4Slots          = 2;                         // double-buffered ping-pong slots for 4-node 2-hop RoCEv2
+inline constexpr int    kTp4Slots          = 4;                         // 4-slot zero-race pipelined slots for 4-node 2-hop RoCEv2
 inline constexpr int    kTp4Peers          = 3;                         // [0]=CW ((r+1)&3), [1]=CCW ((r+3)&3), [2]=OPP ((r+2)&3)
 
 enum RingOp : uint32_t {
@@ -405,9 +405,13 @@ public:
     void reduce_scatter_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream,
                                  const __nv_bfloat16* d_add_opt = nullptr);
     // Wave G3c: Fused TP=4 MXFP8 AllReduce in-place (RS4 -> fused quad-reduce + MXFP8 stage -> AG4 1-kernel unpack; 0 temp buf!)
-    // Wave G5.2c: Optional `d_h_res` fuses `d_h_res += reduced` directly into RS4/AG4 unpack (kills 21 GB DRAM traffic at 4K!)
-    void allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream,
-                                    __nv_bfloat16* d_h_res = nullptr);
+    // Wave G5.2c+G6d: Optional `d_h_res` fuses `d_h_res += reduced`, and optional `d_norm_w/d_norm_out` fuses row-wise RMSNorm
+    //                 directly into RS4/AG4 unpack (eliminates 212 rms_norm launches & 10.7 GB DRAM reads at 4K!).
+    bool allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream,
+                                    __nv_bfloat16* d_h_res = nullptr,
+                                    const __nv_bfloat16* d_norm_w = nullptr,
+                                    __nv_bfloat16* d_norm_out = nullptr,
+                                    float eps = 1e-6f);
     // Wave 2K: Direct-staged MXFP8 Reduce-Scatter (caller already wrote MXFP8 peer shards into send_cw/send_ccw!)
     bool prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out);
     void finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,

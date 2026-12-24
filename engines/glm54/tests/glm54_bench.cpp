@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -38,7 +40,7 @@ int main(int argc, char** argv) {
     cfg.enable_fp8_attn     = 1;
     cfg.enable_dcp          = 2;
 
-    std::string pack_path, dflash2_path, peers, verbs, prompt_ids_csv;
+    std::string pack_path, dflash2_path, peers, verbs, prompt_ids_csv, prompt_file;
     int gen_tokens = 64;
     int prefill_len = 0;
     int test_batch = 0;
@@ -57,6 +59,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp")        cfg.mtp_draft_steps = static_cast<uint32_t>(std::atoi(next().c_str()));
         else if (a == "--gen")        gen_tokens = std::atoi(next().c_str());
         else if (a == "--prompt-ids") prompt_ids_csv = next();
+        else if (a == "--prompt-file")prompt_file = next();
         else if (a == "--prefill-len")prefill_len = std::atoi(next().c_str());
         else if (a == "--batch")      test_batch = std::atoi(next().c_str());
         else if (a == "--w4a4")       cfg.force_w4a4_decode = 1;
@@ -84,12 +87,23 @@ int main(int argc, char** argv) {
     if (glm54_engine_open(&cfg, &eng) != 0) return 1;
 
     std::vector<int32_t> prompt;
+    if (!prompt_file.empty()) {
+        std::ifstream ifs(prompt_file);
+        if (!ifs) {
+            std::fprintf(stderr, "ERROR: cannot open --prompt-file %s\n", prompt_file.c_str());
+            glm54_engine_close(eng);
+            return 1;
+        }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        prompt_ids_csv = ss.str();
+    }
     if (!prompt_ids_csv.empty()) {
         size_t pos = 0;
         while (pos < prompt_ids_csv.size()) {
-            size_t comma = prompt_ids_csv.find(',', pos);
+            size_t comma = prompt_ids_csv.find_first_of(",\n\r ", pos);
             if (comma == std::string::npos) comma = prompt_ids_csv.size();
-            prompt.push_back(std::atoi(prompt_ids_csv.substr(pos, comma - pos).c_str()));
+            if (comma > pos) prompt.push_back(std::atoi(prompt_ids_csv.substr(pos, comma - pos).c_str()));
             pos = comma + 1;
         }
     } else if (prefill_len > 0) {

@@ -853,16 +853,12 @@ int AdaptiveDraftController::try_prompt_lookup(
             const int32_t ct = history[n - 1 - blen];
             if (ht == ct) {
                 bool clash = false;
-                if (digit_delta != 0 && is_digit_tok(ht)) clash = true;
                 for (int m = 0; m < n_map; ++m) if (ht == old_b[m] || ct == new_b[m]) clash = true;
                 if (clash) break;
                 ++blen;
             } else if (is_digit_tok(ht) && is_digit_tok(ct)) {
                 const int d = ct - ht;
                 if (digit_delta == 0) {
-                    bool clash = false;
-                    for (int k = 0; k < blen; ++k) if (is_digit_tok(history[end_i - k])) { clash = true; break; }
-                    if (clash) break;
                     digit_delta = d;
                     ++blen;
                 } else if (d == digit_delta) {
@@ -905,19 +901,52 @@ int AdaptiveDraftController::try_prompt_lookup(
     }
     if (best_pos < 0) return 0;
     // Allow high-confidence boilerplate lookup up to K=63 (M=64, ~125 tok/s on W4A4 TC!) when blen >= 24 & EMA >= 0.80!
+    // Wave G6d: Periodic Rolling Baker Lookup — when history ends mid-period (n - best_pos < k_cap) on a rock-solid
+    // periodic repeat (best_len >= 22 & period >= 12), roll out_draft forward across multiple periods applying digit_delta!
+    // Wave G6d.2: Positional Periodic Rolling Baker Lookup — ONLY shifts true loop-counter digits
+    // (where history[src_pos] - history[src_pos - period] == best_digit_delta) and keeps constant digits
+    // (e.g. retries=3, >= 0, > 0) 100% untouched! Rolls across multiple periods up to K=63 (M=64)!
     const int k_cap = (best_len >= 24 && lookup_acc_ema_ >= 0.80) ? max_k : std::min(max_k, 31);
-    const int copy_k = std::min(k_cap, n - best_pos);
+    const int period = n - best_pos;
+    const bool can_roll = (best_len >= 22 && lookup_acc_ema_ >= 0.75 && period >= 12 && period <= 128 &&
+                           (best_digit_delta != 0 || best_n_map == 0));
+    const int copy_k = can_roll ? k_cap : std::min(k_cap, period);
     if (copy_k < 6) return 0;
+    auto is_counter_slot = [&](int slot_in_period, int32_t t) -> bool {
+        if (best_digit_delta == 0 || !is_digit_tok(t)) return false;
+        const int src_p  = best_pos + slot_in_period;
+        const int prev_p = src_p - period;
+        if (prev_p >= 0 && src_p < n) {
+            const int32_t cur_h  = history[src_p];
+            const int32_t prev_h = history[prev_p];
+            if (cur_h == prev_h) return false; // verified constant literal across periods!
+            if (is_digit_tok(prev_h) && (cur_h - prev_h == best_digit_delta)) return true; // verified counter!
+        }
+        // Fallback when only 1 prior period exists: check if preceding token matches a known counter prefix in backward match
+        if (src_p > 0) {
+            const int32_t ptok = history[src_p - 1];
+            const int end_i = best_pos - 1;
+            for (int k = 0; k < best_len && (end_i - k) > 0; ++k) {
+                const int32_t ht = history[end_i - k], ct = history[n - 1 - k];
+                if (is_digit_tok(ht) && is_digit_tok(ct) && (ct - ht == best_digit_delta)) {
+                    if (history[end_i - k - 1] == ptok) return true;
+                }
+            }
+            return false;
+        }
+        return false;
+    };
     out_draft.resize(copy_k);
     for (int j = 0; j < copy_k; ++j) {
-        const int32_t t = history[best_pos + j];
-        int32_t mapped = t;
-        if (best_digit_delta != 0 && is_digit_tok(t)) {
-            const int nt = t + best_digit_delta;
+        const int slot = j % period;
+        const int32_t src_t = (j < period) ? history[best_pos + j] : out_draft[j - period];
+        int32_t mapped = src_t;
+        if (is_counter_slot(slot, src_t)) {
+            const int nt = src_t + best_digit_delta;
             if (nt >= 15 && nt <= 24) mapped = nt;
         } else {
             for (int m = 0; m < best_n_map; ++m) {
-                if (t == best_old[m]) { mapped = best_new[m]; break; }
+                if (src_t == best_old[m]) { mapped = best_new[m]; break; }
             }
         }
         out_draft[j] = mapped;
@@ -1003,16 +1032,13 @@ int AdaptiveDraftController::extend_with_verified_sam(
             const int32_t ht = history[end_i - back_baker];
             const int32_t ct = history[n - 1 - back_baker];
             if (ht == ct) {
-                bool clash = (digit_delta != 0 && is_digit_tok(ht));
+                bool clash = false;
                 for (int m = 0; m < n_map; ++m) if (ht == old_b[m] || ct == new_b[m]) clash = true;
                 if (clash) break;
                 ++back_baker;
             } else if (is_digit_tok(ht) && is_digit_tok(ct)) {
                 const int d = ct - ht;
                 if (digit_delta == 0) {
-                    bool clash = false;
-                    for (int k = 0; k < back_baker; ++k) if (is_digit_tok(history[end_i - k])) { clash = true; break; }
-                    if (clash) break;
                     digit_delta = d;
                     ++back_baker;
                 } else if (d == digit_delta) {
@@ -1107,11 +1133,23 @@ int AdaptiveDraftController::extend_with_verified_sam(
     else                                                                  sam_cap = std::min(max_k, 13);
     const int avail = std::min(sam_cap, n - best_pos);
     if (avail <= k_cur + 2) return k_cur;
+    const int sam_period = n - best_pos;
+    auto sam_is_counter = [&](int j, int32_t u) -> bool {
+        if (best_digit_delta == 0 || !is_digit_tok(u)) return false;
+        const int src_p  = best_pos + j;
+        const int prev_p = src_p - sam_period;
+        if (prev_p >= 0 && src_p < n) {
+            const int32_t ch = history[src_p], ph = history[prev_p];
+            if (ch == ph) return false;
+            if (is_digit_tok(ph) && (ch - ph == best_digit_delta)) return true;
+        }
+        return false;
+    };
     draft_ids.reserve(avail);
     for (int j = k_cur; j < avail; ++j) {
         const int32_t u = history[best_pos + j];
         int32_t mapped = u;
-        if (best_digit_delta != 0 && is_digit_tok(u)) {
+        if (sam_is_counter(j, u)) {
             const int nu = u + best_digit_delta;
             if (nu >= 15 && nu <= 24) mapped = nu;
         } else {

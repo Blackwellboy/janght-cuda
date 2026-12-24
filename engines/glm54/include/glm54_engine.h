@@ -179,6 +179,7 @@ private:
     //   - Full Indexer K cache: 22 banks (21 main + 1 MTP) x [max_ctx_, 128] BF16 (~180 MiB @ 32K ctx!)
     __nv_bfloat16* d_kv_main_  = nullptr; // [79, max_ctx_, 576]
     __nv_bfloat16* d_kv_swa_   = nullptr; // [28, 128, 576]
+    __nv_bfloat16* d_swa_pf_scratch_ = nullptr; // [max_chunk_ + 128, 576] exact race-free linear Cycle-1 SWA prefill!
     __nv_bfloat16* d_idx_k_    = nullptr; // [22, max_ctx_, 128]
 
     // Saved Cycle-0 top-k indices for all 28 loop layers (reused verbatim in Cycle 1!)
