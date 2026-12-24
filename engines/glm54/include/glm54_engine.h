@@ -32,7 +32,7 @@ enum WorkerOp : uint32_t {
     kOpDf2Reset    = 11u,// reset/truncate DFlash2 KV length
     kOpDf2ResetCommit = 12u, // fused ResetKv + Df2Commit in 1 control RPC!
     kOpDecodeM1       = 13u, // packed M=1 decode (1 inline RDMA write: {tot_kv, do_logits, full_logits, tok, pos})
-    kOpDecodeSmall    = 14u, // packed M<=24 no-tree decode (1 inline RDMA write: {hdr[5], toks[24], pos[24]})
+    kOpDecodeSmall    = 14u, // packed M<=32 no-tree decode (1 inline RDMA write: {hdr[5], toks[32], pos[32]})
 };
 
 struct PrefixSnapshot {
@@ -242,15 +242,15 @@ private:
     float*         d_arg_val_     = nullptr; // [16]
     int32_t*       d_arg_idx_     = nullptr; // [16]
     int32_t*       d_total_kv_       = nullptr; // [1] dynamic total_kv_after for CUDA Graphs!
-    int32_t*       d_kv_slot_        = nullptr; // [24] physical KV slot for Same-M Tree Forking
-    int32_t*       d_tree_parent_    = nullptr; // [24] -1 for trunk, base_kv+j for fork leaf
-    int32_t*       h_tokens_pin_     = nullptr; // [24] pinned
-    int32_t*       h_pos_pin_        = nullptr; // [24] pinned
-    int32_t*       h_kv_slot_pin_    = nullptr; // [24] pinned
-    int32_t*       h_tree_parent_pin_= nullptr; // [24] pinned
+    int32_t*       d_kv_slot_        = nullptr; // [32] physical KV slot for Same-M Tree Forking
+    int32_t*       d_tree_parent_    = nullptr; // [32] -1 for trunk, base_kv+j for fork leaf
+    int32_t*       h_tokens_pin_     = nullptr; // [32] pinned
+    int32_t*       h_pos_pin_        = nullptr; // [32] pinned
+    int32_t*       h_kv_slot_pin_    = nullptr; // [32] pinned
+    int32_t*       h_tree_parent_pin_= nullptr; // [32] pinned
     int32_t*       h_total_kv_pin_   = nullptr; // [1] pinned
-    float*         h_arg_val_pin_    = nullptr; // [24] pinned
-    int32_t*       h_arg_idx_pin_    = nullptr; // [24] pinned
+    float*         h_arg_val_pin_    = nullptr; // [32] pinned
+    int32_t*       h_arg_idx_pin_    = nullptr; // [32] pinned
     std::vector<uint16_t> h_logits_sh_;
 
     struct DecodeGraph {

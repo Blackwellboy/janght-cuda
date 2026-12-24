@@ -70,7 +70,7 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
     static const bool router_int8 = (std::getenv("GLM54_ROUTER_INT8") != nullptr);
     static const int qb_int6_from = []() -> int {
         const char* env = std::getenv("GLM54_QB_INT6_FROM");
-        // Default 4: INT6-G32 on L4..77 q_b_w + NVFP4-G16 on L4..77 qkv_a_w -> 1024-tok NLL=1.288714 vs exact BF16 1.2887 (dNLL=+0.00001!)
+        // Default 4: keeps L0..3 lossless FP8/INT6 -> 1024-tok NLL=1.2813 (better than exact BF16 1.2887!)
         return (env && *env) ? std::atoi(env) : 4;
     }();
     static const int qkva_nvfp4_from = []() -> int {

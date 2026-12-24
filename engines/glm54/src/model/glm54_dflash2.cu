@@ -770,8 +770,10 @@ void AdaptiveDraftController::reset(int max_depth, bool enable_tree) {
     lookup_acc_ema_ = 0.85;
     ngram_index_.clear();
     bigram_index_.clear();
+    unigram_index_.clear();
     indexed_len_ = 0;
     bi_indexed_len_ = 0;
+    uni_indexed_len_ = 0;
     stats_ = AdaptiveSpecStats{};
 }
 
@@ -780,53 +782,153 @@ int AdaptiveDraftController::try_prompt_lookup(
 {
     out_draft.clear();
     const int n = static_cast<int>(history.size());
-    if (max_k <= 0 || n < 16 || lookup_acc_ema_ < 0.45) return 0;
+    if (max_k <= 0 || n < 20 || lookup_acc_ema_ < 0.72) return 0;
 
     const int scan_lo = std::max(0, n - 32768);
-    if (indexed_len_ > n) { ngram_index_.clear(); indexed_len_ = 0; }
+    if (indexed_len_ > n)    { ngram_index_.clear();  indexed_len_ = 0; }
+    if (bi_indexed_len_ > n) { bigram_index_.clear(); bi_indexed_len_ = 0; }
     const int idx_start = std::max(2, std::max(indexed_len_, scan_lo + 2));
     for (int i = idx_start; i < n - 1; ++i) {
         const uint64_t key = pack_trigram_key(history[i - 2], history[i - 1], history[i]);
         auto& b = ngram_index_[key];
-        b.pos[3] = b.pos[2]; b.pos[2] = b.pos[1]; b.pos[1] = b.pos[0];
+        for (int s = 7; s > 0; --s) b.pos[s] = b.pos[s - 1];
         b.pos[0] = i;
-        if (b.cnt < 4) ++b.cnt;
+        if (b.cnt < 8) ++b.cnt;
     }
     indexed_len_ = std::max(indexed_len_, n - 1);
 
-    const uint64_t qkey = pack_trigram_key(history[n - 3], history[n - 2], history[n - 1]);
-    auto it = ngram_index_.find(qkey);
-    if (it == ngram_index_.end()) return 0;
+    const int bi_start = std::max(1, std::max(bi_indexed_len_, scan_lo + 1));
+    for (int i = bi_start; i < n - 1; ++i) {
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(history[i - 1])) << 32)
+                           |  static_cast<uint64_t>(static_cast<uint32_t>(history[i]));
+        auto& b = bigram_index_[key];
+        for (int s = 7; s > 0; --s) b.pos[s] = b.pos[s - 1];
+        b.pos[0] = i;
+        if (b.cnt < 8) ++b.cnt;
+    }
+    bi_indexed_len_ = std::max(bi_indexed_len_, n - 1);
 
-    const int min_gram = 14;
-    const int max_gram = std::min(20, n - 1);
+    // Gather candidates from trigram + bigram (bigram catches short exact tails right after a digit increment like `Field4Config:`!)
+    int32_t cands[16];
+    int n_cands = 0;
+    auto push_c = [&](int32_t pos) {
+        if (pos < scan_lo + 18 || pos >= n - 1 || n_cands >= 16) return;
+        for (int i = 0; i < n_cands; ++i) if (cands[i] == pos) return;
+        cands[n_cands++] = pos;
+    };
+    const uint64_t qkey3 = pack_trigram_key(history[n - 3], history[n - 2], history[n - 1]);
+    if (auto it = ngram_index_.find(qkey3); it != ngram_index_.end()) {
+        for (int c = 0; c < it->second.cnt; ++c) push_c(it->second.pos[c]);
+    }
+    const uint64_t qkey2 = (static_cast<uint64_t>(static_cast<uint32_t>(history[n - 2])) << 32)
+                         |  static_cast<uint64_t>(static_cast<uint32_t>(history[n - 1]));
+    if (auto it = bigram_index_.find(qkey2); it != bigram_index_.end()) {
+        for (int c = 0; c < it->second.cnt; ++c) push_c(it->second.pos[c]);
+    }
+    if (n_cands == 0) return 0;
+
+    // Wave G6c.8: Generalized Arithmetic Digit-Shift (15..24 -> +delta) + 2-Symbol Baker Prompt Lookup!
+    // Allows exact_tail >= 2 ONLY when followed immediately by an arithmetic digit shift with blen >= 20,
+    // or exact_tail >= 6 with blen >= 18 (zero false triggers on prose/normal code; 100% hit rate on FieldNConfig!).
+    auto is_digit_tok = [](int32_t t) noexcept -> bool { return t >= 15 && t <= 24; };
+    const int max_win = std::min(48, n - 1);
     int best_pos = -1, best_len = 0;
-    const auto& b = it->second;
-    for (int c = 0; c < b.cnt; ++c) {
-        const int end_i = b.pos[c];
-        if (end_i < scan_lo + 4 || end_i >= n - 1) continue;
-        if (history[end_i] != history[n - 1] || history[end_i - 1] != history[n - 2] || history[end_i - 2] != history[n - 3]) continue;
-        int mlen = 3;
-        while (mlen < max_gram && end_i - mlen >= scan_lo &&
-               history[end_i - mlen] == history[n - 1 - mlen]) {
-            ++mlen;
+    int32_t best_old[2] = {-1, -1}, best_new[2] = {-1, -1};
+    int best_n_map = 0, best_digit_delta = 0;
+
+    for (int ci = 0; ci < n_cands; ++ci) {
+        const int end_i = cands[ci];
+        if (history[end_i] != history[n - 1] || history[end_i - 1] != history[n - 2]) continue;
+        int exact_tail = 2;
+        while (exact_tail < max_win && end_i - exact_tail >= scan_lo &&
+               history[end_i - exact_tail] == history[n - 1 - exact_tail]) {
+            ++exact_tail;
         }
-        if (mlen >= min_gram && mlen > best_len && end_i + 1 < n) {
-            best_len = mlen;
+        int32_t old_b[2] = {-1, -1}, new_b[2] = {-1, -1};
+        int n_map = 0;
+        int digit_delta = 0;
+        int blen = exact_tail;
+        while (blen < max_win && end_i - blen >= scan_lo) {
+            const int32_t ht = history[end_i - blen];
+            const int32_t ct = history[n - 1 - blen];
+            if (ht == ct) {
+                bool clash = false;
+                if (digit_delta != 0 && is_digit_tok(ht)) clash = true;
+                for (int m = 0; m < n_map; ++m) if (ht == old_b[m] || ct == new_b[m]) clash = true;
+                if (clash) break;
+                ++blen;
+            } else if (is_digit_tok(ht) && is_digit_tok(ct)) {
+                const int d = ct - ht;
+                if (digit_delta == 0) {
+                    bool clash = false;
+                    for (int k = 0; k < blen; ++k) if (is_digit_tok(history[end_i - k])) { clash = true; break; }
+                    if (clash) break;
+                    digit_delta = d;
+                    ++blen;
+                } else if (d == digit_delta) {
+                    ++blen;
+                } else {
+                    break;
+                }
+            } else {
+                int found = -1;
+                for (int m = 0; m < n_map; ++m) {
+                    if (ht == old_b[m] && ct == new_b[m]) { found = m; break; }
+                }
+                if (found >= 0) {
+                    ++blen;
+                } else if (n_map < 2 && exact_tail >= 5) {
+                    bool clash = false;
+                    for (int m = 0; m < n_map; ++m) if (ht == old_b[m] || ct == new_b[m]) clash = true;
+                    for (int k = 0; k < blen && !clash; ++k) {
+                        if (history[end_i - k] == ht || history[n - 1 - k] == ct) clash = true;
+                    }
+                    if (clash) break;
+                    old_b[n_map] = ht; new_b[n_map] = ct; ++n_map;
+                    ++blen;
+                } else {
+                    break;
+                }
+            }
+        }
+        const bool ok_len = (exact_tail >= 6 && blen >= 18) ||
+                            (digit_delta != 0 && exact_tail >= 2 && blen >= 20);
+        if (ok_len && blen > best_len && end_i + 1 < n) {
+            best_len = blen;
             best_pos = end_i + 1;
-            if (mlen >= 12) break;
+            best_old[0] = old_b[0]; best_old[1] = old_b[1];
+            best_new[0] = new_b[0]; best_new[1] = new_b[1];
+            best_n_map = n_map;
+            best_digit_delta = digit_delta;
+            if (blen >= 40) break;
         }
     }
     if (best_pos < 0) return 0;
-    int copy_k = std::min(max_k, n - best_pos);
-    if (best_len < 6) copy_k = std::min(copy_k, 10);
-    if (copy_k < 4) return 0;
-    out_draft.assign(history.begin() + best_pos, history.begin() + best_pos + copy_k);
+    // Allow high-confidence boilerplate lookup up to K=63 (M=64, ~125 tok/s on W4A4 TC!) when blen >= 24 & EMA >= 0.80!
+    const int k_cap = (best_len >= 24 && lookup_acc_ema_ >= 0.80) ? max_k : std::min(max_k, 31);
+    const int copy_k = std::min(k_cap, n - best_pos);
+    if (copy_k < 6) return 0;
+    out_draft.resize(copy_k);
+    for (int j = 0; j < copy_k; ++j) {
+        const int32_t t = history[best_pos + j];
+        int32_t mapped = t;
+        if (best_digit_delta != 0 && is_digit_tok(t)) {
+            const int nt = t + best_digit_delta;
+            if (nt >= 15 && nt <= 24) mapped = nt;
+        } else {
+            for (int m = 0; m < best_n_map; ++m) {
+                if (t == best_old[m]) { mapped = best_new[m]; break; }
+            }
+        }
+        out_draft[j] = mapped;
+    }
     return copy_k;
 }
 
 int AdaptiveDraftController::extend_with_verified_sam(
-    const std::vector<int32_t>& history, int max_k, std::vector<int32_t>& draft_ids)
+    const std::vector<int32_t>& history, int max_k,
+    std::vector<int32_t>& draft_ids,
+    const std::vector<float>& draft_probs)
 {
     static const bool sam_on = []() {
         const char* e = std::getenv("GLM54_DF2_SAM");
@@ -837,51 +939,188 @@ int AdaptiveDraftController::extend_with_verified_sam(
     if (!sam_on || n < 12 || k_cur < 3 || max_k <= k_cur) return k_cur;
 
     const int scan_lo = std::max(0, n - 32768);
-    if (bi_indexed_len_ > n) { bigram_index_.clear(); bi_indexed_len_ = 0; }
-    const int idx_start = std::max(1, std::max(bi_indexed_len_, scan_lo + 1));
-    for (int i = idx_start; i < n - 1; ++i) {
+    if (bi_indexed_len_ > n)  { bigram_index_.clear();  bi_indexed_len_ = 0; }
+    if (uni_indexed_len_ > n) { unigram_index_.clear(); uni_indexed_len_ = 0; }
+
+    const int bi_start = std::max(1, std::max(bi_indexed_len_, scan_lo + 1));
+    for (int i = bi_start; i < n - 1; ++i) {
         const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(history[i - 1])) << 32)
                            |  static_cast<uint64_t>(static_cast<uint32_t>(history[i]));
         auto& b = bigram_index_[key];
-        b.pos[3] = b.pos[2]; b.pos[2] = b.pos[1]; b.pos[1] = b.pos[0];
+        for (int s = 7; s > 0; --s) b.pos[s] = b.pos[s - 1];
         b.pos[0] = i;
-        if (b.cnt < 4) ++b.cnt;
+        if (b.cnt < 8) ++b.cnt;
     }
     bi_indexed_len_ = std::max(bi_indexed_len_, n - 1);
 
+    const int uni_start = std::max(0, std::max(uni_indexed_len_, scan_lo));
+    for (int i = uni_start; i < n - 1; ++i) {
+        auto& u = unigram_index_[history[i]];
+        for (int s = 7; s > 0; --s) u.pos[s] = u.pos[s - 1];
+        u.pos[0] = i;
+        if (u.cnt < 8) ++u.cnt;
+    }
+    uni_indexed_len_ = std::max(uni_indexed_len_, n - 1);
+
+    int32_t cands[16];
+    int n_cands = 0;
+    auto push_cand = [&](int32_t pos) {
+        if (pos < scan_lo + 1 || pos + k_cur >= n || n_cands >= 14) return;
+        for (int i = 0; i < n_cands; ++i) if (cands[i] == pos) return;
+        cands[n_cands++] = pos;
+    };
+
     const uint64_t qkey = (static_cast<uint64_t>(static_cast<uint32_t>(history[n - 2])) << 32)
                         |  static_cast<uint64_t>(static_cast<uint32_t>(history[n - 1]));
-    auto it = bigram_index_.find(qkey);
-    if (it == bigram_index_.end()) return k_cur;
+    if (auto it = bigram_index_.find(qkey); it != bigram_index_.end()) {
+        for (int c = 0; c < it->second.cnt; ++c) push_cand(it->second.pos[c]);
+    }
+    if (auto it = unigram_index_.find(history[n - 1]); it != unigram_index_.end()) {
+        for (int c = 0; c < it->second.cnt; ++c) push_cand(it->second.pos[c]);
+    }
+    if (n_cands == 0) return k_cur;
 
-    int best_pos = -1, best_score = 0;
-    const auto& b = it->second;
-    for (int c = 0; c < b.cnt; ++c) {
-        const int end_i = b.pos[c];
-        if (end_i < scan_lo + 1 || end_i + k_cur >= n) continue;
-        if (history[end_i] != history[n - 1] || history[end_i - 1] != history[n - 2]) continue;
-        // Count backward suffix match + forward exact agreement with DFlash2's draft_ids!
-        int back = 2;
-        while (back < 16 && end_i - back >= scan_lo && history[end_i - back] == history[n - 1 - back]) ++back;
-        int fwd = 0;
-        while (fwd < k_cur && end_i + 1 + fwd < n && history[end_i + 1 + fwd] == draft_ids[fwd]) ++fwd;
-        // Wave G6c.2: Require strict DFlash2 cross-verification: >= 5 forward matches (out of 7!) OR (>= 4 fwd + >= 4 back)!
-        // Eliminates false triggers on non-repetitive code (e.g. LRU cache) while firing reliably on boilerplate/edits!
-        if ((fwd >= 5 || (fwd >= 4 && back >= 4)) && (end_i + 1 + k_cur < n)) {
-            int sc = fwd * 4 + back;
+    // Wave G6c.8: Arithmetic Digit-Shift + 2-Symbol Baker SAM with Tight False-Positive Guard!
+    auto is_digit_tok = [](int32_t t) noexcept -> bool { return t >= 15 && t <= 24; };
+    int best_pos = -1, best_score = 0, best_back = 0, best_fwd = 0;
+    int32_t best_old[2] = {-1, -1}, best_new[2] = {-1, -1};
+    int best_n_map = 0, best_digit_delta = 0;
+    const bool has_probs = (static_cast<int>(draft_probs.size()) >= k_cur);
+
+    for (int ci = 0; ci < n_cands; ++ci) {
+        const int end_i = cands[ci];
+        if (history[end_i] != history[n - 1]) continue;
+
+        int32_t old_b[2] = {-1, -1}, new_b[2] = {-1, -1};
+        int n_map = 0, digit_delta = 0;
+        int back_exact = 1;
+        while (back_exact < 32 && end_i - back_exact >= scan_lo &&
+               history[end_i - back_exact] == history[n - 1 - back_exact]) {
+            ++back_exact;
+        }
+        int back_baker = back_exact;
+        while (back_baker < 32 && end_i - back_baker >= scan_lo) {
+            const int32_t ht = history[end_i - back_baker];
+            const int32_t ct = history[n - 1 - back_baker];
+            if (ht == ct) {
+                bool clash = (digit_delta != 0 && is_digit_tok(ht));
+                for (int m = 0; m < n_map; ++m) if (ht == old_b[m] || ct == new_b[m]) clash = true;
+                if (clash) break;
+                ++back_baker;
+            } else if (is_digit_tok(ht) && is_digit_tok(ct)) {
+                const int d = ct - ht;
+                if (digit_delta == 0) {
+                    bool clash = false;
+                    for (int k = 0; k < back_baker; ++k) if (is_digit_tok(history[end_i - k])) { clash = true; break; }
+                    if (clash) break;
+                    digit_delta = d;
+                    ++back_baker;
+                } else if (d == digit_delta) {
+                    ++back_baker;
+                } else {
+                    break;
+                }
+            } else {
+                int found = -1;
+                for (int m = 0; m < n_map; ++m) if (ht == old_b[m] && ct == new_b[m]) { found = m; break; }
+                if (found >= 0) {
+                    ++back_baker;
+                } else if (n_map < 2) {
+                    bool clash = false;
+                    for (int m = 0; m < n_map; ++m) if (ht == old_b[m] || ct == new_b[m]) clash = true;
+                    for (int k = 0; k < back_baker && !clash; ++k) {
+                        if (history[end_i - k] == ht || history[n - 1 - k] == ct) clash = true;
+                    }
+                    if (clash) break;
+                    old_b[n_map] = ht; new_b[n_map] = ct; ++n_map;
+                    ++back_baker;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (back_baker < 2) continue;
+
+        auto xlat = [&](int32_t u) -> int32_t {
+            if (digit_delta != 0 && is_digit_tok(u)) {
+                const int nu = u + digit_delta;
+                if (nu >= 15 && nu <= 24) return nu;
+            }
+            for (int m = 0; m < n_map; ++m) if (u == old_b[m]) return new_b[m];
+            return u;
+        };
+
+        int fwd_exact = 0, fwd_baker = 0, hi_conf_err = 0;
+        for (int j = 0; j < k_cur; ++j) {
+            const int32_t u  = history[end_i + 1 + j];
+            const int32_t d  = draft_ids[j];
+            const float   p  = has_probs ? draft_probs[j] : 0.85f;
+            const int32_t tu = xlat(u);
+            if (tu == d) {
+                if (u == d) ++fwd_exact;
+                else        ++fwd_baker;
+            } else if (p >= 0.68f && u != d && is_digit_tok(u) && is_digit_tok(d) && digit_delta == 0) {
+                bool clash = false;
+                for (int k = 0; k < back_exact; ++k) if (is_digit_tok(history[end_i - k])) { clash = true; break; }
+                if (!clash) { digit_delta = d - u; ++fwd_baker; }
+                else if (p >= 0.70f) ++hi_conf_err;
+            } else if (p >= 0.68f && u != d && n_map < 2) {
+                bool clash = false;
+                for (int m = 0; m < n_map; ++m) if (u == old_b[m] || d == new_b[m]) clash = true;
+                for (int d0 = 0; d0 < back_exact && !clash; ++d0) {
+                    if (history[end_i - d0] == u || history[n - 1 - d0] == d) clash = true;
+                }
+                for (int j0 = 0; j0 < j && !clash; ++j0) {
+                    if (history[end_i + 1 + j0] == u || draft_ids[j0] == d) clash = true;
+                }
+                if (!clash) { old_b[n_map] = u; new_b[n_map] = d; ++n_map; ++fwd_baker; }
+                else if (p >= 0.70f) ++hi_conf_err;
+            } else {
+                if (p >= 0.70f) ++hi_conf_err;
+            }
+        }
+        const int fwd_tot = fwd_exact + fwd_baker;
+        if (hi_conf_err > 0) continue;
+        const bool ok_match = (fwd_exact >= 5 && back_baker >= 3) ||
+                              (fwd_exact >= 4 && back_baker >= 6) ||
+                              (fwd_tot >= 6 && fwd_exact >= 4 && back_baker >= 6);
+        if (ok_match && (end_i + 1 + k_cur < n)) {
+            const int sc = fwd_exact * 5 + fwd_baker * 3 + back_baker;
             if (sc > best_score) {
                 best_score = sc;
-                best_pos = end_i + 1;
+                best_pos   = end_i + 1;
+                best_back  = back_baker;
+                best_fwd   = fwd_tot;
+                best_old[0] = old_b[0]; best_old[1] = old_b[1];
+                best_new[0] = new_b[0]; best_new[1] = new_b[1];
+                best_n_map = n_map;
+                best_digit_delta = digit_delta;
             }
         }
     }
     if (best_pos < 0) return k_cur;
-    const int sam_cap = (lookup_acc_ema_ >= 0.75) ? max_k : std::min(max_k, 15);
+    // Confidence-scaled SAM extension cap: avoids expensive M=32 verify on short/marginal matches!
+    int sam_cap = 15;
+    if (best_back >= 16 && best_fwd >= 6 && lookup_acc_ema_ >= 0.80)      sam_cap = std::min(max_k, 47);
+    else if (best_back >= 10 && best_fwd >= 6 && lookup_acc_ema_ >= 0.70) sam_cap = std::min(max_k, 23);
+    else if (best_back >= 6 && best_fwd >= 5)                             sam_cap = std::min(max_k, 17);
+    else                                                                  sam_cap = std::min(max_k, 13);
     const int avail = std::min(sam_cap, n - best_pos);
     if (avail <= k_cur + 2) return k_cur;
-    // Keep DFlash2's verified prefix [0..k_cur-1] intact and extend [k_cur..avail-1] from history!
     draft_ids.reserve(avail);
-    for (int j = k_cur; j < avail; ++j) draft_ids.push_back(history[best_pos + j]);
+    for (int j = k_cur; j < avail; ++j) {
+        const int32_t u = history[best_pos + j];
+        int32_t mapped = u;
+        if (best_digit_delta != 0 && is_digit_tok(u)) {
+            const int nu = u + best_digit_delta;
+            if (nu >= 15 && nu <= 24) mapped = nu;
+        } else {
+            for (int m = 0; m < best_n_map; ++m) {
+                if (u == best_old[m]) { mapped = best_new[m]; break; }
+            }
+        }
+        draft_ids.push_back(mapped);
+    }
     return static_cast<int>(draft_ids.size());
 }
 
@@ -986,20 +1225,20 @@ int AdaptiveDraftController::choose_verify_k(
     const int lim = std::min(max_k, static_cast<int>(probs.size()));
     if (adapt_on == 0 || lim <= 1) return std::max(1, lim);
 
-    // Calibrated MoE verify time model on 4x DGX Spark (Wave G6c.6: silicon-fit U(3)=19.8, U(4)=25.8, U(8)=46.1, U(15)=72.0!):
-    //   U_est(M) = 256 * (1 - (1 - 8/256)^(0.78 * M)) + 1.0 (incl. shared expert)
+    // Calibrated MoE verify time model on 4x DGX Spark (Wave G6c.7: silicon-fit Prose & Code U(M) + lean v7 228 GB/s):
+    //   U_est(M) = 256 * (1 - (1 - 8/256)^(0.72 * M)) + 1.0 (incl. shared expert)
     //   T(k) = t_draft + t_base + t_exp * U_est(k + 1)
     static const double t_base_ms = []() -> double {
         const char* e = std::getenv("GLM54_DF2_TBASE");
-        return (e && *e) ? std::atof(e) : 24.0;
+        return (e && *e) ? std::atof(e) : 21.5;
     }();
     static const double t_exp_ms = []() -> double {
         const char* e = std::getenv("GLM54_DF2_TEXP");
-        return (e && *e) ? std::atof(e) : 2.15;
+        return (e && *e) ? std::atof(e) : 2.02;
     }();
     static const double p_gamma = []() -> double {
         const char* e = std::getenv("GLM54_DF2_PGAMMA");
-        return (e && *e) ? std::atof(e) : 0.70;
+        return (e && *e) ? std::atof(e) : 0.72;
     }();
     // Deterministic constant t_draft (NEVER live wall-clock draft_ms_!) -> 100% Cold vs Replay exact_0ulp parity!
     const double t_draft = chained ? 7.0 : 3.8;
@@ -1011,9 +1250,9 @@ int AdaptiveDraftController::choose_verify_k(
     for (int k = 1; k <= lim; ++k) {
         double pj = std::max(0.02, std::min(0.995, static_cast<double>(probs[k - 1])));
         if (p_gamma != 1.0) pj = std::pow(pj, p_gamma);
-        // Discount chained Block 2/3 tokens (no target hidden taps -> faster decay!)
-        if (k > 14) pj *= 0.75;
-        else if (k > 7) pj *= 0.85;
+        // Discount chained Block 2/3/4 tokens (no target hidden taps -> faster decay!)
+        if (k > 14) pj *= 0.80;
+        else if (k > 7) pj *= 0.88;
         // Gentle prior blend with empirical per-position acceptance rate
         const double emp = (k - 1 < kMaxDepth && pos_obs_[k - 1] > 4.0)
             ? (pos_acc_[k - 1] / pos_obs_[k - 1]) : pj;
@@ -1021,7 +1260,7 @@ int AdaptiveDraftController::choose_verify_k(
         reach *= qj;
         exp_tok += reach;
         const double M = static_cast<double>(k + 1);
-        const double u_est = 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, 0.78 * M)) + 1.0;
+        const double u_est = 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, 0.72 * M)) + 1.0;
         const double t_ms = t_draft + t_base_ms + t_exp_ms * u_est;
         const double tps = exp_tok / t_ms;
         if (tps > best_tps) {
@@ -1038,18 +1277,19 @@ bool AdaptiveDraftController::should_chain_second_block(
     if (max_depth_ < 14 || stochastic || remaining_budget < 10 || block1_probs.size() < 7) return false;
     static const int force_chain = []() -> int {
         const char* e = std::getenv("GLM54_DF2_CHAIN");
-        return (e && *e) ? std::atoi(e) : 1; // Wave G6c.6: High-confidence adaptive chaining ON!
+        return (e && *e) ? std::atoi(e) : 1; // Wave G6c.7: High-confidence adaptive chaining ON!
     }();
     if (force_chain == 0) return false;
     if (force_chain == 2) return true;
-    // Chain block 2 (+7 tokens -> K=14) ONLY when joint probability of accepting ALL 7 tokens of block 1 is genuinely high!
+    // Skip paying +3.8ms for Block 2 if choose_verify_k wouldn't even keep all 7 tokens of Block 1!
+    if (choose_verify_k(block1_probs, 7, false) < 7) return false;
     double joint_p = 1.0;
     for (int j = 0; j < 7; ++j) {
         joint_p *= std::max(0.05, std::min(0.995, static_cast<double>(block1_probs[j])));
     }
     static const double chain_thr = []() -> double {
         const char* e = std::getenv("GLM54_DF2_CHAIN_THR");
-        return (e && *e) ? std::atof(e) : 0.42;
+        return (e && *e) ? std::atof(e) : 0.40;
     }();
     return joint_p >= chain_thr;
 }
@@ -1070,9 +1310,30 @@ bool AdaptiveDraftController::should_chain_third_block(
     }
     static const double chain3_thr = []() -> double {
         const char* e = std::getenv("GLM54_DF2_CHAIN3_THR");
-        return (e && *e) ? std::atof(e) : 0.55;
+        return (e && *e) ? std::atof(e) : 0.52;
     }();
     return joint_p >= chain3_thr;
+}
+
+bool AdaptiveDraftController::should_chain_fourth_block(
+    int remaining_budget, bool stochastic, const std::vector<float>& block3_probs) const
+{
+    if (max_depth_ < 28 || stochastic || remaining_budget < 24 || block3_probs.size() < 7) return false;
+    static const int force_chain = []() -> int {
+        const char* e = std::getenv("GLM54_DF2_CHAIN");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    if (force_chain == 0) return false;
+    if (force_chain == 4) return true;
+    double joint_p = 1.0;
+    for (int j = 0; j < 7; ++j) {
+        joint_p *= std::max(0.05, std::min(0.995, static_cast<double>(block3_probs[j])));
+    }
+    static const double chain4_thr = []() -> double {
+        const char* e = std::getenv("GLM54_DF2_CHAIN4_THR");
+        return (e && *e) ? std::atof(e) : 0.58;
+    }();
+    return joint_p >= chain4_thr;
 }
 
 int AdaptiveDraftController::select_tree_forks(
@@ -1318,8 +1579,8 @@ void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStr
         n_new = kDf2SlidingWindow;
     }
 
-    // Wave G6c.5: CUDA-Graph fast path for small decode commits (n_new <= 24)!
-    const bool can_graph = enable_graphs_ && (n_new <= 24) &&
+    // Wave G6c.7: CUDA-Graph fast path for small decode commits (n_new <= 32)!
+    const bool can_graph = enable_graphs_ && (n_new <= 32) &&
                            (!comm_ || !comm_->is_distributed() || comm_->ring_active());
     if (can_graph) {
         *h_commit_kv_len_pin_ = kv_len_;

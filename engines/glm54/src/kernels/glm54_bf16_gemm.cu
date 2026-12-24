@@ -41,7 +41,7 @@ bool GemmHandle::init(size_t ws_bytes) {
         destroy();
         return false;
     }
-    if (cudaMalloc(&d_x_fp16, 24ULL * kHiddenSize * sizeof(__half)) != cudaSuccess) {
+    if (cudaMalloc(&d_x_fp16, 32ULL * kHiddenSize * sizeof(__half)) != cudaSuccess) {
         destroy();
         return false;
     }
@@ -2856,10 +2856,10 @@ void k_nvfp4_f16tc_k512_pipe(
     }
 }
 
-// Wave G6c.6: Single-Pass M in 17..24 K_TILE=512 Register-Pipelined FP16 TC (reads 2.24 GB weights ONCE instead of TWICE -> -12.5 ms at M=17..24!)
-__global__ __launch_bounds__(128, 3)
-void k_nvfp4_f16tc_k512_pipe_m24(
-    const __half*  __restrict__ Xh, // [M, K] FP16 (17 <= M <= 24)
+// Wave G6c.7: Single-Pass M in 17..32 K_TILE=512 Register-Pipelined FP16 TC (reads 2.24 GB weights ONCE for M <= 32!)
+__global__ __launch_bounds__(128, 2)
+void k_nvfp4_f16tc_k512_pipe_m32(
+    const __half*  __restrict__ Xh, // [M, K] FP16 (17 <= M <= 32)
     const uint8_t* __restrict__ W,  // [N, K/2]
     const uint8_t* __restrict__ S,  // [N, K/16]
     const float*   __restrict__ S2, // [N]
@@ -2875,13 +2875,13 @@ void k_nvfp4_f16tc_k512_pipe_m24(
     if (row0 >= N) return;
 
     __shared__ union {
-        __half x[24][520];
-        float  red[4][24][8];
+        __half x[32][520];
+        float  red[4][32][8];
     } sm_x;
     __shared__ __half s_w[8][520];
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f; // rows 0..15
-    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f; // rows 16..23 (e2/e3 unused)
+    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f; // rows 16..31
 
     const int r_glb0 = min(row0 + wid,     N - 1);
     const int r_glb1 = min(row0 + wid + 4, N - 1);
@@ -2892,7 +2892,7 @@ void k_nvfp4_f16tc_k512_pipe_m24(
 
     for (int k0 = 0; k0 < K; k0 += 512) {
         #pragma unroll
-        for (int rep = 0; rep < 12; ++rep) {
+        for (int rep = 0; rep < 16; ++rep) {
             const int idx = tid + rep * 128;
             const int lm  = idx >> 6;
             const int lc8 = idx & 63;
@@ -2946,8 +2946,10 @@ void k_nvfp4_f16tc_k512_pipe_m24(
             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_x.x[g + 8][ko + 8 + t * 2]);
             mma_f16_m16n8k16_gemm(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
             const uint32_t c0 = *reinterpret_cast<const uint32_t*>(&sm_x.x[g + 16][ko +     t * 2]);
+            const uint32_t c1 = *reinterpret_cast<const uint32_t*>(&sm_x.x[g + 24][ko +     t * 2]);
             const uint32_t c2 = *reinterpret_cast<const uint32_t*>(&sm_x.x[g + 16][ko + 8 + t * 2]);
-            mma_f16_m16n8k16_gemm(e0, e1, e2, e3, c0, 0u, c2, 0u, b0, b1);
+            const uint32_t c3 = *reinterpret_cast<const uint32_t*>(&sm_x.x[g + 24][ko + 8 + t * 2]);
+            mma_f16_m16n8k16_gemm(e0, e1, e2, e3, c0, c1, c2, c3, b0, b1);
         }
 #endif
         __syncthreads();
@@ -2959,6 +2961,8 @@ void k_nvfp4_f16tc_k512_pipe_m24(
     sm_x.red[wid][g +  8][t * 2 + 1] = d3;
     sm_x.red[wid][g + 16][t * 2    ] = e0;
     sm_x.red[wid][g + 16][t * 2 + 1] = e1;
+    sm_x.red[wid][g + 24][t * 2    ] = e2;
+    sm_x.red[wid][g + 24][t * 2 + 1] = e3;
     __syncthreads();
 
     const int tot_out = M * 8;
@@ -4061,7 +4065,7 @@ void fp8_linear(
     if (w.is_nvfp4()) {
         const uint8_t* su8 = reinterpret_cast<const uint8_t*>(w.s);
         if (M == 1 && (K & 31) == 0) {
-            if (gh.d_x_fp16 != nullptr && static_cast<size_t>(K) <= 24ULL * kHiddenSize) {
+            if (gh.d_x_fp16 != nullptr && static_cast<size_t>(K) <= 32ULL * kHiddenSize) {
                 if (!x_fp16_in_gh) {
                     const size_t n8 = static_cast<size_t>(K) >> 3;
                     k_bf16_to_fp16_gemm<<<static_cast<int>((n8 + 255) / 256), 256, 0, stream>>>(d_x, gh.d_x_fp16, n8);
@@ -4089,9 +4093,9 @@ void fp8_linear(
             }
             return;
         }
-        // Wave G6c.4+G6c.6: Single-Pass K_TILE=512 Register-Pipelined FP16 TC for ALL M in 2..24 ((K & 511) == 0)!
-        if (M >= 2 && M <= 24 && (K & 511) == 0 && gh.d_x_fp16 != nullptr &&
-            static_cast<size_t>(M) * static_cast<size_t>(K) <= 24ULL * kHiddenSize) {
+        // Wave G6c.7: Single-Pass K_TILE=512 Register-Pipelined FP16 TC for ALL M in 2..32 ((K & 511) == 0)!
+        if (M >= 2 && M <= 32 && (K & 511) == 0 && gh.d_x_fp16 != nullptr &&
+            static_cast<size_t>(M) * static_cast<size_t>(K) <= 32ULL * kHiddenSize) {
             if (!x_fp16_in_gh) {
                 const size_t n8 = (static_cast<size_t>(M) * K) >> 3;
                 k_bf16_to_fp16_gemm<<<static_cast<int>((n8 + 255) / 256), 256, 0, stream>>>(d_x, gh.d_x_fp16, n8);
@@ -4105,11 +4109,11 @@ void fp8_linear(
             } else if (M <= 16) {
                 k_nvfp4_f16tc_k512_pipe<false, 8><<<(N + 7) / 8, 128, 0, stream>>>(gh.d_x_fp16, w.w, su8, w.s2, d_y, M, N, K);
             } else {
-                k_nvfp4_f16tc_k512_pipe_m24<<<(N + 7) / 8, 128, 0, stream>>>(gh.d_x_fp16, w.w, su8, w.s2, d_y, M, N, K);
+                k_nvfp4_f16tc_k512_pipe_m32<<<(N + 7) / 8, 128, 0, stream>>>(gh.d_x_fp16, w.w, su8, w.s2, d_y, M, N, K);
             }
             return;
         }
-        if (M >= 2 && M <= 24 && (K & 255) == 0) {
+        if (M >= 2 && M <= 32 && (K & 255) == 0) {
             for (int m0 = 0; m0 < M; m0 += 16) {
                 const int mc = std::min(16, M - m0);
                 if (mc <= 8) {
@@ -4152,6 +4156,23 @@ void fp8_linear(
             k_dequant_nvfp4_to_bf16<<<static_cast<int>((n16 + 255) / 256), 256, 0, stream>>>(
                 w.w, su8, w.s2, gh.d_fp8_w_tmp, N, K);
             cublaslt_bf16_gemm(gh, d_x, gh.d_fp8_w_tmp, d_y, M, N, K, false, stream);
+        } else if (M <= 64 && (K & 511) == 0 && gh.d_x_fp16 != nullptr &&
+                   static_cast<size_t>(K) <= kHiddenSize) {
+            // Wave G6c.8: Fast chunked 32-row FP16-TC for M=33..64 lm_head (2x 0.6ms vs 15ms dequant+GEMV!)
+            for (int m0 = 0; m0 < M; m0 += 32) {
+                const int mc = std::min(32, M - m0);
+                const size_t n8 = (static_cast<size_t>(mc) * K) >> 3;
+                k_bf16_to_fp16_gemm<<<static_cast<int>((n8 + 255) / 256), 256, 0, stream>>>(
+                    d_x + static_cast<size_t>(m0) * K, gh.d_x_fp16, n8);
+                __nv_bfloat16* y_m = d_y + static_cast<size_t>(m0) * N;
+                if (mc <= 8) {
+                    k_nvfp4_f16tc_k512_pipe<true, 16><<<(N + 15) / 16, 128, 0, stream>>>(gh.d_x_fp16, w.w, su8, w.s2, y_m, mc, N, K);
+                } else if (mc <= 16) {
+                    k_nvfp4_f16tc_k512_pipe<false, 8><<<(N + 7) / 8, 128, 0, stream>>>(gh.d_x_fp16, w.w, su8, w.s2, y_m, mc, N, K);
+                } else {
+                    k_nvfp4_f16tc_k512_pipe_m32<<<(N + 7) / 8, 128, 0, stream>>>(gh.d_x_fp16, w.w, su8, w.s2, y_m, mc, N, K);
+                }
+            }
         } else {
             const int chunk_n = std::max(1, static_cast<int>(kMaxTmpElems / static_cast<size_t>(K)));
             for (int n0 = 0; n0 < N; n0 += chunk_n) {
@@ -4181,7 +4202,7 @@ void fp8_linear(
             }
             return;
         }
-        if (M >= 2 && M <= 24 && (K & 255) == 0) {
+        if (M >= 2 && M <= 32 && (K & 255) == 0) {
             for (int m0 = 0; m0 < M; m0 += 16) {
                 const int mc = std::min(16, M - m0);
                 k_int6_tc_small_m<<<(N + 7) / 8, 128, 0, stream>>>(
@@ -4245,7 +4266,7 @@ void fp8_linear(
         }
         return;
     }
-    if (M >= 2 && M <= 24 && (K & 255) == 0) {
+    if (M >= 2 && M <= 32 && (K & 255) == 0) {
         for (int m0 = 0; m0 < M; m0 += 16) {
             const int mc = std::min(16, M - m0);
             k_fp8_tc_small_m<<<(N + 7) / 8, 128, 0, stream>>>(
@@ -4329,7 +4350,7 @@ void mla_q_absorb_fp8(
             }
             return;
         }
-        if (M <= 24) {
+        if (M <= 32) {
             dim3 grid(kKvLoraRank / 8, H);
             for (int m0 = 0; m0 < M; m0 += 16) {
                 const int mc = std::min(16, M - m0);
@@ -4411,7 +4432,7 @@ void mla_o_project_fp8(
             k_mla_o_project_nvfp4_m1<<<grid, 128, 0, stream>>>(d_o_lat, w_uv.w, su8, w_uv.s2, d_o_out, d_o_out_fp16, H);
             return;
         }
-        if (M <= 24) {
+        if (M <= 32) {
             dim3 grid(kVHeadDim / 8, H);
             for (int m0 = 0; m0 < M; m0 += 16) {
                 const int mc = std::min(16, M - m0);
@@ -4436,7 +4457,7 @@ void mla_o_project_fp8(
             k_mla_o_project_int6_small<<<grid, 128, 0, stream>>>(d_o_lat, w_uv.w, w_uv.s, d_o_out, 1, H);
             return;
         }
-        if (M <= 24) {
+        if (M <= 32) {
             dim3 grid(kVHeadDim / 8, H);
             for (int m0 = 0; m0 < M; m0 += 16) {
                 const int mc = std::min(16, M - m0);
@@ -4460,7 +4481,7 @@ void mla_o_project_fp8(
         k_mla_o_project_fp8_m1<<<grid, 128, 0, stream>>>(d_o_lat, w_uv.w, w_uv.s, d_o_out, H);
         return;
     }
-    if (M <= 24) {
+    if (M <= 32) {
         dim3 grid(kVHeadDim / 8, H);
         for (int m0 = 0; m0 < M; m0 += 16) {
             const int mc = std::min(16, M - m0);

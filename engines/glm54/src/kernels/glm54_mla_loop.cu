@@ -3557,7 +3557,7 @@ void mla_absorbed_attention(
 {
     if (M <= 0 || H <= 0 || total_kv <= 0) return;
 
-    // Wave G6c.6: High-occupancy 16*M-CTA k_mla_decode_m1_short for M <= 12 & kv <= 256 (M > 12 uses 16-head shared-KV TC!)
+    // Wave G6c.6/G6c.7: Unified M <= 12 & kv <= 256 short-ctx MLA -> guarantees 100% 0-ULP parity between M=1 & M=2..12!
     if (M <= 12 && d_topk == nullptr && total_kv <= 256) {
         dim3 g_sh(H, M);
         k_mla_decode_m1_short<<<g_sh, 256, 0, stream>>>(

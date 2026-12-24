@@ -40,10 +40,11 @@ public:
     // Zero-cost O(1) verbatim 3-gram suffix lookup over up to 32,768 tokens of history.
     int try_prompt_lookup(const std::vector<int32_t>& history, int max_k, std::vector<int32_t>& out_draft);
 
-    // DFlash2-Verified Suffix Automaton: if history matches [h_{n-2}, h_{n-1}] AND agrees
-    // verbatim with DFlash2 on d[0..2], extend draft up to max_k (<= 23) at 0.0 ms cost!
+    // DFlash2-Verified Baker Suffix Automaton: matches backward context (exact or 1-to-1 Baker symbol/numeric
+    // renaming) AND cross-verifies against DFlash2's predictions & probabilities, extending up to max_k (<= 31)!
     int extend_with_verified_sam(const std::vector<int32_t>& history, int max_k,
-                                 std::vector<int32_t>& draft_ids);
+                                 std::vector<int32_t>& draft_ids,
+                                 const std::vector<float>& draft_probs);
 
     // Choose whether to run 1 block (K=7), 2 chained blocks (K=14), or fallback AR (K=0).
     int choose_depth(int remaining_budget, bool stochastic) const;
@@ -55,9 +56,11 @@ public:
     bool should_chain_second_block(int remaining_budget, bool stochastic,
                                    const std::vector<float>& block1_probs) const;
 
-    // Decide whether to chain a 3rd DFlash2 block (+7 tokens => K=21) based on block-2 confidence probabilities.
+    // Decide whether to chain a 3rd/4th DFlash2 block (+7 tokens => K=21 / K=28) based on block confidence probabilities.
     bool should_chain_third_block(int remaining_budget, bool stochastic,
                                   const std::vector<float>& block2_probs) const;
+    bool should_chain_fourth_block(int remaining_budget, bool stochastic,
+                                   const std::vector<float>& block3_probs) const;
 
     // Wave G6c.2: Bayes-optimal Zero-Cost Same-M Tree Builder (swaps low-prob tail trunk slots for high-prob alt[j] forks!)
     // Returns number of fork leaves placed at rows [L + 1 .. Mv - 1], with trunk rows [0 .. L] (L + 1 + n_forks == K + 1).
@@ -88,8 +91,8 @@ public:
     AdaptiveSpecStats stats() const noexcept { return stats_; }
 
 private:
-    static constexpr int kMaxDepth = 23;
-    int  max_depth_      = 23;
+    static constexpr int kMaxDepth = 63;
+    int  max_depth_      = 63;
     bool enable_tree_    = true;
     double pos_acc_[kMaxDepth]{};
     double pos_obs_[kMaxDepth]{};
@@ -103,13 +106,15 @@ private:
     double lookup_acc_ema_ = 0.85;
 
     struct PosBucket {
-        int32_t pos[4] = {-1, -1, -1, -1};
+        int32_t pos[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
         int8_t  cnt = 0;
     };
     std::unordered_map<uint64_t, PosBucket> ngram_index_;
     std::unordered_map<uint64_t, PosBucket> bigram_index_;
+    std::unordered_map<int32_t,  PosBucket> unigram_index_;
     int indexed_len_ = 0;
     int bi_indexed_len_ = 0;
+    int uni_indexed_len_ = 0;
     AdaptiveSpecStats stats_{};
 };
 
@@ -209,7 +214,7 @@ private:
     bool enable_graphs_ = true;
     int  kv_len_        = 0;
     int  kv_cap_        = kDf2SlidingWindow + 64; // 2112
-    int  max_rows_      = 24;
+    int  max_rows_      = 32;
     int  commit_chunk_  = 512;
 
     // Persistent SWA-2048 KV cache: [5][kv_heads_loc, kv_cap, 64] BF16 (~4.0 MiB total!)

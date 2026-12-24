@@ -289,8 +289,8 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     const int H = w_.tp.heads_count;
     const int I_moe = w_.tp.moe_i_count;
     const int I_den = w_.tp.dense_i_count;
-    const size_t split_slots = std::max(static_cast<size_t>(24) * kNumHeads * 4,
-                                        static_cast<size_t>(24) * kNumHeads * max_splits_);
+    const size_t split_slots = std::max(static_cast<size_t>(32) * kNumHeads * 4,
+                                        static_cast<size_t>(32) * kNumHeads * max_splits_);
 
     bool ok = true;
     ok &= alloc_dev(d_kv_main_, kv_main_elems);
@@ -339,25 +339,25 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     ok &= alloc_dev(d_idx_scores_, static_cast<size_t>(idx_score_cap_m_) * (dcp_active_ ? std::max(local_ctx_, dcp_gather_kv_) : local_ctx_));
 
     ok &= alloc_dev(d_mtp_embed_,  static_cast<size_t>(max_chunk_) * kHiddenSize);
-    ok &= alloc_dev(d_mtp_prev_h_, 24ULL * kHiddenSize);
+    ok &= alloc_dev(d_mtp_prev_h_, 64ULL * kHiddenSize);
     ok &= alloc_dev(d_mtp_cat_,    static_cast<size_t>(max_chunk_) * 2ULL * kHiddenSize);
     ok &= alloc_dev(d_mtp_eh_sh_,  static_cast<size_t>(max_chunk_) * w_.tp.eh_count);
     ok &= alloc_dev(d_mtp_h_,      kHiddenSize);
     ok &= alloc_dev(d_mtp_norm_h_, kHiddenSize);
 
-    ok &= alloc_dev(d_logits_sh_, 24ULL * w_.tp.vocab_count);
-    ok &= alloc_dev(d_arg_val_,   24ULL);
-    ok &= alloc_dev(d_arg_idx_,   24ULL);
+    ok &= alloc_dev(d_logits_sh_, 64ULL * w_.tp.vocab_count);
+    ok &= alloc_dev(d_arg_val_,   64ULL);
+    ok &= alloc_dev(d_arg_idx_,   64ULL);
     ok &= alloc_dev(d_total_kv_,    1ULL);
-    ok &= alloc_dev(d_kv_slot_,     24ULL);
-    ok &= alloc_dev(d_tree_parent_, 24ULL);
-    ok &= (cudaMallocHost(&h_tokens_pin_,      24 * sizeof(int32_t)) == cudaSuccess);
-    ok &= (cudaMallocHost(&h_pos_pin_,         24 * sizeof(int32_t)) == cudaSuccess);
-    ok &= (cudaMallocHost(&h_kv_slot_pin_,     24 * sizeof(int32_t)) == cudaSuccess);
-    ok &= (cudaMallocHost(&h_tree_parent_pin_, 24 * sizeof(int32_t)) == cudaSuccess);
+    ok &= alloc_dev(d_kv_slot_,     64ULL);
+    ok &= alloc_dev(d_tree_parent_, 64ULL);
+    ok &= (cudaMallocHost(&h_tokens_pin_,      64 * sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_pos_pin_,         64 * sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_kv_slot_pin_,     64 * sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_tree_parent_pin_, 64 * sizeof(int32_t)) == cudaSuccess);
     ok &= (cudaMallocHost(&h_total_kv_pin_,    1  * sizeof(int32_t)) == cudaSuccess);
-    ok &= (cudaMallocHost(&h_arg_val_pin_,  24 * sizeof(float))   == cudaSuccess);
-    ok &= (cudaMallocHost(&h_arg_idx_pin_,  24 * sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_arg_val_pin_,  64 * sizeof(float))   == cudaSuccess);
+    ok &= (cudaMallocHost(&h_arg_idx_pin_,  64 * sizeof(int32_t)) == cudaSuccess);
     h_logits_sh_.resize(w_.tp.vocab_count);
 
     // MoE scratch
@@ -485,10 +485,10 @@ bool Glm54Engine::run_physical_layer(
     __nv_bfloat16* kv_write_dst = (cycle == 1) ? kv_swa : kv_bank0;
     const int kv_write_cap = (cycle == 1) ? local_swa_cap_ : local_ctx_;
 
-    const int32_t* kv_slot_arg  = (!dcp_active_ && M >= 2 && M <= 24) ? d_kv_slot_ : nullptr;
-    const int32_t* tree_par_arg = (!dcp_active_ && M >= 2 && M <= 24) ? d_tree_parent_ : nullptr;
+    const int32_t* kv_slot_arg  = (!dcp_active_ && M >= 2 && M <= 32) ? d_kv_slot_ : nullptr;
+    const int32_t* tree_par_arg = (!dcp_active_ && M >= 2 && M <= 32) ? d_tree_parent_ : nullptr;
 
-    const bool fp16_mirror_ok = (M >= 1 && M <= 24 && gh_.d_x_fp16 != nullptr);
+    const bool fp16_mirror_ok = (M >= 1 && M <= 32 && gh_.d_x_fp16 != nullptr);
     bool did_fused_ag_qkv = false;
     bool q_resid_fp16_ready = false;
     if (w_.tp.world_size > 1) {
@@ -507,7 +507,7 @@ bool Glm54Engine::run_physical_layer(
                 static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
                 d_q_resid_, kv_write_dst, d_pos_1d_, cycle == 1, stream_,
                 dcp_rank_, dcp_world_, q_res_h)) ||
-            (M >= 2 && M <= 24 && comm_.allgather_qkv_norm_rope_cache_small_m(
+            (M >= 2 && M <= 32 && comm_.allgather_qkv_norm_rope_cache_small_m(
                 d_qkv_shard_,
                 static_cast<const __nv_bfloat16*>(lw.attn.q_a_norm),
                 static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
@@ -744,7 +744,7 @@ bool Glm54Engine::run_physical_layer(
     if ((M == 1 && comm_.allreduce_add_rmsnorm_bf16_m1(
             d_h_, d_branch_, static_cast<const __nv_bfloat16*>(lw.post_norm),
             d_norm_, kRmsNormEps, stream_, post_norm_h)) ||
-        (M >= 2 && M <= 24 && comm_.allreduce_add_rmsnorm_bf16_small_m(
+        (M >= 2 && M <= 32 && comm_.allreduce_add_rmsnorm_bf16_small_m(
             d_h_, d_branch_, static_cast<const __nv_bfloat16*>(lw.post_norm),
             d_norm_, M, kRmsNormEps, stream_, post_norm_h))) {
         post_norm_fp16_ready = (post_norm_h != nullptr);
@@ -796,7 +796,7 @@ bool Glm54Engine::run_physical_layer(
     __half* next_norm_h = (fp16_mirror_ok && next_norm_out != nullptr) ? gh_.d_x_fp16 : nullptr;
     if ((M == 1 && comm_.allreduce_add_rmsnorm_bf16_m1(
             d_h_, d_branch_, next_norm_w, next_norm_out, kRmsNormEps, stream_, next_norm_h)) ||
-        (M >= 2 && M <= 24 && comm_.allreduce_add_rmsnorm_bf16_small_m(
+        (M >= 2 && M <= 32 && comm_.allreduce_add_rmsnorm_bf16_small_m(
             d_h_, d_branch_, next_norm_w, next_norm_out, M, kRmsNormEps, stream_, next_norm_h))) {
         next_norm_fp16_ready = (next_norm_h != nullptr);
         if (do_p) { cudaEventRecord(pa.ev[12], stream_); }
@@ -893,7 +893,7 @@ void Glm54Engine::lm_head_and_select(
     if (out_greedy != nullptr) {
         kernels::argmax_rows_bf16(d_logits_sh_, d_arg_val_, d_arg_idx_, M, V_sh, w_.tp.vocab_start, stream_);
         struct Pair { float v; int32_t id; };
-        Pair local[24]{};
+        Pair local[64]{};
         cudaMemcpyAsync(h_arg_val_pin_, d_arg_val_, static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
         cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
         cudaStreamSynchronize(stream_);
@@ -901,7 +901,7 @@ void Glm54Engine::lm_head_and_select(
         if (w_.tp.world_size == 1) {
             for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
         } else {
-            Pair all[4 * 24]{};
+            Pair all[4 * 64]{};
             comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
             for (int m = 0; m < M; ++m) {
                 Pair best = all[m];
@@ -1054,7 +1054,7 @@ void Glm54Engine::forward_106_layers_body(
                                      d_logits_sh_, M, V_sh, kHiddenSize, stream_);
             }
             kernels::argmax_rows_bf16(d_logits_sh_, d_arg_val_, d_arg_idx_, M, V_sh, w_.tp.vocab_start, stream_);
-        } else if (M <= 24) {
+        } else if (M <= 64) {
             lm_head_and_select(d_final_h_, M, out_greedy, out_logits_full_r0, norm_fp16_ready);
         } else {
             int32_t last_g = 0;
@@ -1078,11 +1078,11 @@ void Glm54Engine::forward_106_layers(
 {
     static const bool prof_on = (std::getenv("GLM54_PROFILE") != nullptr);
     const bool can_graph = !prof_on && (cfg_.enable_cuda_graphs != 0) &&
-                           (M >= 1 && M <= 24) && compute_logits &&
+                           (M >= 1 && M <= 32) && compute_logits &&
                            (out_logits_full_r0 == nullptr) &&
                            (!comm_.is_distributed() || comm_.ring_active());
 
-    if (M >= 1 && M <= 24) {
+    if (M >= 1 && M <= 32) {
         for (int m = 0; m < M; ++m) {
             h_kv_slot_pin_[m]     = h_kv_slot     ? h_kv_slot[m]     : h_pos_1d[m];
             h_tree_parent_pin_[m] = h_tree_parent ? h_tree_parent[m] : -1;
@@ -1159,12 +1159,12 @@ void Glm54Engine::forward_106_layers(
             cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
             struct Pair { float v; int32_t id; };
-            Pair local[24]{};
+            Pair local[32]{};
             for (int m = 0; m < M; ++m) local[m] = {h_arg_val_pin_[m], h_arg_idx_pin_[m]};
             if (w_.tp.world_size == 1) {
                 for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
             } else {
-                Pair all[4 * 24]{};
+                Pair all[4 * 32]{};
                 comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
                 for (int m = 0; m < M; ++m) {
                     Pair best = all[m];
@@ -1354,18 +1354,19 @@ int Glm54Engine::worker_loop() {
                 M = 1; tot_kv = pkt[0]; do_logits = pkt[1] != 0; full_logits = pkt[2] != 0;
                 toks[0] = pkt[3]; poss[0] = pkt[4];
             } else {
-                int32_t pkt[5 + 24 + 24]{}; // {M, tot_kv, do_logits, full_logits, 0, toks[24], pos[24]}
+                int32_t pkt[5 + 32]{}; // {M, tot_kv, do_logits, full_logits, pos0, toks[32]} = 148B <= 232B RDMA inline!
                 if (!comm_.bcast_step(pkt, sizeof(pkt))) break;
                 M = pkt[0]; tot_kv = pkt[1]; do_logits = pkt[2] != 0; full_logits = pkt[3] != 0;
+                const int32_t pos0 = pkt[4];
                 std::memcpy(toks.data(), pkt + 5, static_cast<size_t>(M) * sizeof(int32_t));
-                std::memcpy(poss.data(), pkt + 29, static_cast<size_t>(M) * sizeof(int32_t));
+                for (int i = 0; i < M; ++i) poss[i] = pos0 + i;
             }
-            int32_t greedy_out[24]{};
+            int32_t greedy_out[32]{};
             if (full_logits && dummy_logits.empty()) dummy_logits.resize(kVocabSize);
             forward_106_layers(toks.data(), poss.data(), M, tot_kv, do_logits,
                                do_logits ? greedy_out : nullptr,
                                full_logits ? dummy_logits.data() : nullptr);
-            if (w_.mtp.valid && M <= 24) {
+            if (w_.mtp.valid && M <= 32) {
                 cudaMemcpyAsync(d_mtp_prev_h_, d_h_,
                                 static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16),
                                 cudaMemcpyDeviceToDevice, stream_);
@@ -1380,12 +1381,12 @@ int Glm54Engine::worker_loop() {
             bool has_tree = hdr[4] != 0;
             if (!comm_.bcast_step(toks.data(), static_cast<size_t>(M) * sizeof(int32_t))) break;
             if (!comm_.bcast_step(poss.data(), static_cast<size_t>(M) * sizeof(int32_t))) break;
-            int32_t kv_slots[24]{}, tree_pars[24]{};
-            if (has_tree && M <= 24) {
+            int32_t kv_slots[64]{}, tree_pars[64]{};
+            if (has_tree && M <= 32) {
                 if (!comm_.bcast_step(kv_slots,  static_cast<size_t>(M) * sizeof(int32_t))) break;
                 if (!comm_.bcast_step(tree_pars, static_cast<size_t>(M) * sizeof(int32_t))) break;
             }
-            int32_t greedy_out[24]{};
+            int32_t greedy_out[64]{};
             if (full_logits && dummy_logits.empty()) dummy_logits.resize(kVocabSize);
             forward_106_layers(toks.data(), poss.data(), M, tot_kv, do_logits,
                                do_logits ? greedy_out : nullptr,
@@ -1405,7 +1406,7 @@ int Glm54Engine::worker_loop() {
                     cudaMemcpyAsync(d_mtp_prev_h_, d_h_ + static_cast<size_t>(M - 1) * kHiddenSize,
                                     kHiddenSize * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
                 }
-            } else if (w_.mtp.valid && M <= 24) {
+            } else if (w_.mtp.valid && M <= 64) {
                 cudaMemcpyAsync(d_mtp_prev_h_, d_h_,
                                 static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16),
                                 cudaMemcpyDeviceToDevice, stream_);
@@ -1495,8 +1496,8 @@ int Glm54Engine::worker_loop() {
         } else if (op == kOpDf2Propose) {
             int32_t hdr[3]{}; // {prefix_len, depth, want_alt}
             if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
-            int32_t p_ids[24]{};
-            if (hdr[0] > 0 && hdr[0] <= 24) {
+            int32_t p_ids[32]{};
+            if (hdr[0] > 0 && hdr[0] <= 32) {
                 if (!comm_.bcast_step(p_ids, static_cast<size_t>(hdr[0]) * sizeof(int32_t))) break;
             }
             if (df2_.active()) {
@@ -1554,19 +1555,30 @@ int Glm54Engine::generate(
                               int M, int tot_kv, bool do_logits, bool full_logits,
                               int32_t* greedy_out, float* logits_out,
                               const int32_t* kv_slots = nullptr, const int32_t* tree_pars = nullptr) {
-        const bool has_tree = (kv_slots != nullptr && tree_pars != nullptr && M <= 24);
+        const bool has_tree = (kv_slots != nullptr && tree_pars != nullptr && M <= 32);
         if (w_.tp.world_size > 1) {
             if (op == kOpDecodeStep && M == 1 && !has_tree) {
                 comm_.send_step(kOpDecodeM1);
                 int32_t pkt[5] = {tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, toks[0], poss[0]};
                 comm_.bcast_step(pkt, sizeof(pkt));
-            } else if (op == kOpDecodeStep && M <= 24 && !has_tree) {
-                comm_.send_step(kOpDecodeSmall);
-                int32_t pkt[5 + 24 + 24]{};
-                pkt[0] = M; pkt[1] = tot_kv; pkt[2] = do_logits ? 1 : 0; pkt[3] = full_logits ? 1 : 0; pkt[4] = 0;
-                std::memcpy(pkt + 5, toks, static_cast<size_t>(M) * sizeof(int32_t));
-                std::memcpy(pkt + 29, poss, static_cast<size_t>(M) * sizeof(int32_t));
-                comm_.bcast_step(pkt, sizeof(pkt));
+            } else if (op == kOpDecodeStep && M <= 32 && !has_tree) {
+                bool contig_pos = true;
+                for (int i = 1; i < M; ++i) {
+                    if (poss[i] != poss[0] + i) { contig_pos = false; break; }
+                }
+                if (contig_pos) {
+                    comm_.send_step(kOpDecodeSmall);
+                    int32_t pkt[5 + 32]{}; // 148B <= 232B RDMA inline!
+                    pkt[0] = M; pkt[1] = tot_kv; pkt[2] = do_logits ? 1 : 0; pkt[3] = full_logits ? 1 : 0; pkt[4] = poss[0];
+                    std::memcpy(pkt + 5, toks, static_cast<size_t>(M) * sizeof(int32_t));
+                    comm_.bcast_step(pkt, sizeof(pkt));
+                } else {
+                    comm_.send_step(op);
+                    int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, 0};
+                    comm_.bcast_step(hdr, sizeof(hdr));
+                    comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t));
+                    comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t));
+                }
             } else {
                 comm_.send_step(op);
                 int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, has_tree ? 1 : 0};
@@ -1592,7 +1604,7 @@ int Glm54Engine::generate(
                 cudaMemcpyAsync(d_mtp_prev_h_, d_h_ + static_cast<size_t>(M - 1) * kHiddenSize,
                                 kHiddenSize * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
             }
-        } else if (w_.mtp.valid && M <= 24) {
+        } else if (w_.mtp.valid && M <= 64) {
             cudaMemcpyAsync(d_mtp_prev_h_, d_h_,
                             static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16),
                             cudaMemcpyDeviceToDevice, stream_);
@@ -1674,11 +1686,11 @@ int Glm54Engine::generate(
             int mc = std::min(max_chunk_, rem);
             bool is_last = (p + mc == static_cast<int>(prompt_len));
             for (int i = 0; i < mc; ++i) pos_buf[i] = p + i;
-            int32_t g_arr[24]{};
+            int32_t g_arr[64]{};
             int32_t last_g = 0;
             bcast_step_run(kOpPrefillStep, prompt_tokens + p, pos_buf.data(), mc, p + mc,
                            is_last, is_last && need_full_logits,
-                           is_last ? (mc <= 24 ? g_arr : &last_g) : nullptr,
+                           is_last ? (mc <= 64 ? g_arr : &last_g) : nullptr,
                            (is_last && need_full_logits) ? full_logits.data() : nullptr);
             // Commit only the trailing 2048 tokens of the prompt into DFlash2 SWA-2048 KV cache!
             if (df2_.active()) {
@@ -1735,7 +1747,7 @@ int Glm54Engine::generate(
                 }
             }
             if (is_last) {
-                int32_t g = (mc <= 24) ? g_arr[mc - 1] : last_g;
+                int32_t g = (mc <= 64) ? g_arr[mc - 1] : last_g;
                 next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, rng) : g;
             }
             p += mc;
@@ -1766,7 +1778,7 @@ int Glm54Engine::generate(
     const int mtp_k = (!use_df2 && w_.mtp.valid && !need_full_logits && cfg_.mtp_draft_steps > 0)
         ? std::min(5, static_cast<int>(cfg_.mtp_draft_steps)) : 0;
     if (use_df2) {
-        df2_ctrl_.reset(23, /*enable_tree=*/false);
+        df2_ctrl_.reset(63, /*enable_tree=*/false);
         if (exact_replay) {
             if (w_.tp.world_size > 1) {
                 comm_.send_step(kOpDf2Reset);
@@ -1819,8 +1831,8 @@ int Glm54Engine::generate(
             auto td_s0 = std::chrono::steady_clock::now();
             bool used_lookup = false;
             bool chained = false;
-            int K = df2_ctrl_.try_prompt_lookup(history, std::min(23, rem - 1), df2_draft);
-            if (K >= 4) {
+            int K = df2_ctrl_.try_prompt_lookup(history, std::min(63, rem - 1), df2_draft);
+            if (K >= 6) {
                 used_lookup = true;
             } else {
                 static const int max_df2_k = []() {
@@ -1839,13 +1851,13 @@ int Glm54Engine::generate(
                 df2_.propose(p1_ids, 1, K1, 0.0f, 0.0f, 0ULL, cur_kv_len_,
                              df2_draft, &df2_alt, &df2_margins, &df2_probs, stream_);
 
-                // Wave G6c: DFlash2-Verified Suffix Automaton (extends K1 -> up to 23 at 0.0 ms extra draft!)
-                const int k_sam = df2_ctrl_.extend_with_verified_sam(history, std::min(23, rem - 1), df2_draft);
+                // Wave G6c.8: Arithmetic Digit-Shift + 2-Symbol Baker SAM (extends K1 -> up to 47 at 0.0 ms!)
+                const int k_sam = df2_ctrl_.extend_with_verified_sam(history, std::min(47, rem - 1), df2_draft, df2_probs);
                 if (k_sam > K1) {
                     K = k_sam;
                     used_lookup = true;
                 } else {
-                    // Adaptive Chained 2nd & 3rd DFlash2 Blocks (K=7 -> 14 -> 21, amortized over Hybrid FP16-TC MoE!)
+                    // Adaptive Chained 2nd/3rd/4th DFlash2 Blocks (K=7 -> 14 -> 21 -> 28!)
                     if (K1 == 7 && df2_ctrl_.should_chain_second_block(rem, false, df2_probs)) {
                         const int K2 = std::min(7, rem - 1 - K1);
                         if (K2 >= 4) {
@@ -1866,7 +1878,7 @@ int Glm54Engine::generate(
                             df2_probs.insert(df2_probs.end(), df2_probs2.begin(), df2_probs2.end());
                             chained = true;
 
-                            // Optional 3rd DFlash2 Block (K=14 -> 21 -> Easy Code 80-100+ tok/s!)
+                            // Optional 3rd DFlash2 Block (K=14 -> 21)
                             if (K2 == 7 && df2_ctrl_.should_chain_third_block(rem, false, df2_probs2)) {
                                 const int K3 = std::min(7, rem - 1 - K1 - K2);
                                 if (K3 >= 4) {
@@ -1889,6 +1901,28 @@ int Glm54Engine::generate(
                                                  df2_draft3, nullptr, nullptr, &df2_probs3, stream_);
                                     df2_draft.insert(df2_draft.end(), df2_draft3.begin(), df2_draft3.end());
                                     df2_probs.insert(df2_probs.end(), df2_probs3.begin(), df2_probs3.end());
+
+                                    // Optional 4th DFlash2 Block (K=21 -> 28, M <= 32!)
+                                    if (K3 == 7 && df2_ctrl_.should_chain_fourth_block(rem, false, df2_probs3)) {
+                                        const int K4 = std::min(7, rem - 1 - K1 - K2 - K3);
+                                        if (K4 >= 4) {
+                                            int32_t p4_ids[22]{};
+                                            p4_ids[0] = next_tok;
+                                            for (int j = 0; j < 21; ++j) p4_ids[j + 1] = df2_draft[j];
+                                            if (w_.tp.world_size > 1) {
+                                                comm_.send_step(kOpDf2Propose);
+                                                int32_t hdr[3] = {22, K4, 1};
+                                                comm_.bcast_step(hdr, sizeof(hdr));
+                                                comm_.bcast_step(p4_ids, sizeof(p4_ids));
+                                            }
+                                            std::vector<int32_t> df2_draft4;
+                                            std::vector<float>   df2_probs4;
+                                            df2_.propose(p4_ids, 22, K4, 0.0f, 0.0f, 0ULL, cur_kv_len_ + 21,
+                                                         df2_draft4, nullptr, nullptr, &df2_probs4, stream_);
+                                            df2_draft.insert(df2_draft.end(), df2_draft4.begin(), df2_draft4.end());
+                                            df2_probs.insert(df2_probs.end(), df2_probs4.begin(), df2_probs4.end());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1899,11 +1933,11 @@ int Glm54Engine::generate(
             }
             auto td_s1 = std::chrono::steady_clock::now();
 
-            int32_t v_toks[24]{};
-            int32_t v_pos[24]{};
-            int32_t v_kv_slot[24]{};
-            int32_t v_tree_par[24]{};
-            int32_t v_greedy[24]{};
+            int32_t v_toks[64]{};
+            int32_t v_pos[64]{};
+            int32_t v_kv_slot[64]{};
+            int32_t v_tree_par[64]{};
+            int32_t v_greedy[64]{};
             const int Mv = K + 1;
             const int base_kv = cur_kv_len_;
             int trunk_len = K;
