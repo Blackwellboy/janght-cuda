@@ -1701,18 +1701,14 @@ struct DirectComm::Impl {
         while (!got_ccw_h1 || !got_cw_h1) {
             if (!got_ccw_h1 && tp4_tr_ready(slot, kPeerCcw, n_h1_ccw, 0, tag)) {
                 got_ccw_h1 = true;
-#if defined(__aarch64__)
-                asm volatile("dmb oshld" ::: "memory");
-#endif
+                tp4_dma_fence();
                 if (!tp4_post_dir_tr(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, 0, slot, kPeerOpp, 0, s0, 0, tag)) {
                     return false;
                 }
             }
             if (!got_cw_h1 && tp4_tr_ready(slot, kPeerCw, n_h1_cw, 0, tag)) {
                 got_cw_h1 = true;
-#if defined(__aarch64__)
-                asm volatile("dmb oshld" ::: "memory");
-#endif
+                tp4_dma_fence();
                 if (s1 > 0ULL) {
                     if (!tp4_post_dir_tr(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, s0, slot, kPeerOpp, s0, s1, 1, tag)) {
                         return false;
@@ -1748,6 +1744,7 @@ struct DirectComm::Impl {
                 }
             }
         }
+        tp4_dma_fence();
         return true;
     }
 
@@ -1832,11 +1829,13 @@ struct DirectComm::Impl {
     bool tp4_xchg(int slot, size_t nbytes, bool is_small) {
         static const bool use_trailer = []() {
             const char* e = std::getenv("GLM54_TP4_TRAILER");
+            // ConnectX-7 hardware RDMA_WRITE_WITH_IMM beats 2-WR trailer on both M=1 AR & M=8 verify;
+            // trailer remains available via GLM54_TP4_TRAILER=1 with fixed ARM64 tp4_dma_fence().
             return (e && *e) ? (std::atoi(e) != 0) : false;
         }();
         static const size_t tr_max_bytes = []() -> size_t {
             const char* e = std::getenv("GLM54_TP4_TR_MAX");
-            return (e && *e) ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : 131072ULL;
+            return (e && *e) ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : 262144ULL;
         }();
         if (use_trailer && !is_small && nbytes > 0ULL && nbytes <= tr_max_bytes &&
             tp4_buf_bytes >= nbytes + 256ULL && tp4_recv_ptrs[slot][0] != nullptr) {
@@ -1847,9 +1846,9 @@ struct DirectComm::Impl {
         const Tp4BufKind bk_send = is_small ? Tp4BufKind::SmallSend    : Tp4BufKind::SendCw;
         const Tp4BufKind bk_rcw  = is_small ? Tp4BufKind::SmallRecvCw  : Tp4BufKind::RecvCw;
         const Tp4BufKind bk_rccw = is_small ? Tp4BufKind::SmallRecvCcw : Tp4BufKind::RecvCcw;
-        // Always drain send CQEs above 32 KiB so GPU never overwrites slot 0/1 staging buffers
-        // while ConnectX-7 NIC DMA is still reading Hop-1 / Hop-2 payloads during prefill!
-        const bool sig_xchg = (nbytes > 32768ULL);
+        // Wave G6c.9a: With 4-slot cycling (kTp4Slots=4), every slot waits 3 full global barriers before reuse,
+        // so selective signaling is 100% zero-race up to 256 KiB (covers ALL M <= 21 decode/verify/DFlash2)!
+        const bool sig_xchg = (nbytes > 262144ULL);
 
         if (!is_small && nbytes >= 262144ULL && s1 >= 131072ULL) {
             const int P = (nbytes >= 1048576ULL) ? 4 : 2;

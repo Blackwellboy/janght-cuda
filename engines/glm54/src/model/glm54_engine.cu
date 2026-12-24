@@ -290,7 +290,7 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     const int H = w_.tp.heads_count;
     const int I_moe = w_.tp.moe_i_count;
     const int I_den = w_.tp.dense_i_count;
-    const size_t split_slots = std::max(static_cast<size_t>(32) * kNumHeads * 4,
+    const size_t split_slots = std::max(static_cast<size_t>(64) * kNumHeads * 4,
                                         static_cast<size_t>(32) * kNumHeads * max_splits_);
 
     bool ok = true;
@@ -487,10 +487,10 @@ bool Glm54Engine::run_physical_layer(
     __nv_bfloat16* kv_write_dst = (cycle == 1) ? kv_swa : kv_bank0;
     const int kv_write_cap = (cycle == 1) ? local_swa_cap_ : local_ctx_;
 
-    const int32_t* kv_slot_arg  = (!dcp_active_ && M >= 2 && M <= 32) ? d_kv_slot_ : nullptr;
-    const int32_t* tree_par_arg = (!dcp_active_ && M >= 2 && M <= 32) ? d_tree_parent_ : nullptr;
+    const int32_t* kv_slot_arg  = (!dcp_active_ && M >= 2 && M <= 64) ? d_kv_slot_ : nullptr;
+    const int32_t* tree_par_arg = (!dcp_active_ && M >= 2 && M <= 64) ? d_tree_parent_ : nullptr;
 
-    const bool fp16_mirror_ok = (M >= 1 && M <= 32 && gh_.d_x_fp16 != nullptr);
+    const bool fp16_mirror_ok = (M >= 1 && M <= 64 && gh_.d_x_fp16 != nullptr);
     bool did_fused_ag_qkv = false;
     bool q_resid_fp16_ready = false;
     if (w_.tp.world_size > 1) {
@@ -509,7 +509,7 @@ bool Glm54Engine::run_physical_layer(
                 static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
                 d_q_resid_, kv_write_dst, d_pos_1d_, cycle == 1, stream_,
                 dcp_rank_, dcp_world_, q_res_h)) ||
-            (M >= 2 && M <= 32 && comm_.allgather_qkv_norm_rope_cache_small_m(
+            (M >= 2 && M <= 64 && comm_.allgather_qkv_norm_rope_cache_small_m(
                 d_qkv_shard_,
                 static_cast<const __nv_bfloat16*>(lw.attn.q_a_norm),
                 static_cast<const __nv_bfloat16*>(lw.attn.kv_a_norm),
@@ -547,9 +547,9 @@ bool Glm54Engine::run_physical_layer(
         if (do_p) { cudaEventRecord(pa.ev[2], stream_); cudaEventRecord(pa.ev[3], stream_); }
     }
 
-    // Wave G6d.2: Race-free linear Cycle-1 SWA prefill scratch for M > 32 (100% exact Cycle-1 SWA-128 for ALL M tokens!)
+    // Wave G6d.2+G6c.9a: Race-free linear Cycle-1 SWA prefill scratch for M > 64 (kLoopSwaCap=8192 -> 100% exact!)
     const int pf_pos0 = total_kv_after - M;
-    const bool use_linear_swa_pf = (cycle == 1 && kv_swa != nullptr && M > 32 && d_total_kv_ptr == nullptr && d_swa_pf_scratch_ != nullptr);
+    const bool use_linear_swa_pf = (cycle == 1 && kv_swa != nullptr && M > 64 && d_total_kv_ptr == nullptr && d_swa_pf_scratch_ != nullptr);
     const int swa_lin_base = use_linear_swa_pf ? std::max(0, pf_pos0 - kLoopSwaWindow) : -1;
     const int swa_lin_len  = use_linear_swa_pf ? (total_kv_after - swa_lin_base) : 0;
     if (use_linear_swa_pf && pf_pos0 > 0) {
@@ -783,7 +783,7 @@ bool Glm54Engine::run_physical_layer(
     if ((M == 1 && comm_.allreduce_add_rmsnorm_bf16_m1(
             d_h_, d_branch_, static_cast<const __nv_bfloat16*>(lw.post_norm),
             d_norm_, kRmsNormEps, stream_, post_norm_h)) ||
-        (M >= 2 && M <= 32 && comm_.allreduce_add_rmsnorm_bf16_small_m(
+        (M >= 2 && M <= 64 && comm_.allreduce_add_rmsnorm_bf16_small_m(
             d_h_, d_branch_, static_cast<const __nv_bfloat16*>(lw.post_norm),
             d_norm_, M, kRmsNormEps, stream_, post_norm_h))) {
         post_norm_fp16_ready = (post_norm_h != nullptr);
@@ -840,7 +840,7 @@ bool Glm54Engine::run_physical_layer(
     __half* next_norm_h = (fp16_mirror_ok && next_norm_out != nullptr) ? gh_.d_x_fp16 : nullptr;
     if ((M == 1 && comm_.allreduce_add_rmsnorm_bf16_m1(
             d_h_, d_branch_, next_norm_w, next_norm_out, kRmsNormEps, stream_, next_norm_h)) ||
-        (M >= 2 && M <= 32 && comm_.allreduce_add_rmsnorm_bf16_small_m(
+        (M >= 2 && M <= 64 && comm_.allreduce_add_rmsnorm_bf16_small_m(
             d_h_, d_branch_, next_norm_w, next_norm_out, M, kRmsNormEps, stream_, next_norm_h))) {
         next_norm_fp16_ready = (next_norm_h != nullptr);
         if (do_p) { cudaEventRecord(pa.ev[12], stream_); }
@@ -1123,15 +1123,16 @@ void Glm54Engine::forward_106_layers(
     int32_t* out_greedy,
     float* out_logits_full_r0,
     const int32_t* h_kv_slot,
-    const int32_t* h_tree_parent)
+    const int32_t* h_tree_parent,
+    bool allow_graph)
 {
     static const bool prof_on = (std::getenv("GLM54_PROFILE") != nullptr);
-    const bool can_graph = !prof_on && (cfg_.enable_cuda_graphs != 0) &&
-                           (M >= 1 && M <= 32) && compute_logits &&
+    const bool can_graph = allow_graph && !prof_on && (cfg_.enable_cuda_graphs != 0) &&
+                           (M >= 1 && M <= 64) && compute_logits &&
                            (out_logits_full_r0 == nullptr) &&
                            (!comm_.is_distributed() || comm_.ring_active());
 
-    if (M >= 1 && M <= 32) {
+    if (M >= 1 && M <= 64) {
         for (int m = 0; m < M; ++m) {
             h_kv_slot_pin_[m]     = h_kv_slot     ? h_kv_slot[m]     : h_pos_1d[m];
             h_tree_parent_pin_[m] = h_tree_parent ? h_tree_parent[m] : -1;
@@ -1208,12 +1209,12 @@ void Glm54Engine::forward_106_layers(
             cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
             struct Pair { float v; int32_t id; };
-            Pair local[32]{};
+            Pair local[64]{};
             for (int m = 0; m < M; ++m) local[m] = {h_arg_val_pin_[m], h_arg_idx_pin_[m]};
             if (w_.tp.world_size == 1) {
                 for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
             } else {
-                Pair all[4 * 32]{};
+                Pair all[4 * 64]{};
                 comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
                 for (int m = 0; m < M; ++m) {
                     Pair best = all[m];
@@ -1431,7 +1432,7 @@ int Glm54Engine::worker_loop() {
             if (!comm_.bcast_step(toks.data(), static_cast<size_t>(M) * sizeof(int32_t))) break;
             if (!comm_.bcast_step(poss.data(), static_cast<size_t>(M) * sizeof(int32_t))) break;
             int32_t kv_slots[64]{}, tree_pars[64]{};
-            if (has_tree && M <= 32) {
+            if (has_tree && M <= 64) {
                 if (!comm_.bcast_step(kv_slots,  static_cast<size_t>(M) * sizeof(int32_t))) break;
                 if (!comm_.bcast_step(tree_pars, static_cast<size_t>(M) * sizeof(int32_t))) break;
             }
@@ -1441,7 +1442,8 @@ int Glm54Engine::worker_loop() {
                                do_logits ? greedy_out : nullptr,
                                full_logits ? dummy_logits.data() : nullptr,
                                has_tree ? kv_slots : nullptr,
-                               has_tree ? tree_pars : nullptr);
+                               has_tree ? tree_pars : nullptr,
+                               /*allow_graph=*/(op != kOpPrefillStep));
             // Save pre-norm hidden states for MTP drafting + final_h[0] for prefix cache checkpoint!
             if (op == kOpPrefillStep) {
                 if (M > 1) {
@@ -1604,7 +1606,7 @@ int Glm54Engine::generate(
                               int M, int tot_kv, bool do_logits, bool full_logits,
                               int32_t* greedy_out, float* logits_out,
                               const int32_t* kv_slots = nullptr, const int32_t* tree_pars = nullptr) {
-        const bool has_tree = (kv_slots != nullptr && tree_pars != nullptr && M <= 32);
+        const bool has_tree = (kv_slots != nullptr && tree_pars != nullptr && M <= 64);
         if (w_.tp.world_size > 1) {
             if (op == kOpDecodeStep && M == 1 && !has_tree) {
                 comm_.send_step(kOpDecodeM1);
@@ -1640,7 +1642,8 @@ int Glm54Engine::generate(
                 }
             }
         }
-        forward_106_layers(toks, poss, M, tot_kv, do_logits, greedy_out, logits_out, kv_slots, tree_pars);
+        forward_106_layers(toks, poss, M, tot_kv, do_logits, greedy_out, logits_out, kv_slots, tree_pars,
+                           /*allow_graph=*/(op != kOpPrefillStep));
         if (op == kOpPrefillStep) {
             if (M > 1) {
                 cudaMemcpyAsync(d_final_h_, d_final_h_ + static_cast<size_t>(M - 1) * kHiddenSize,

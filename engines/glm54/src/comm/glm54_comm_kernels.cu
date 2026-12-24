@@ -2950,7 +2950,7 @@ bool DirectComm::allreduce_add_rmsnorm_bf16_m1(
     }
     static const bool extra_fence = []() {
         const char* e = std::getenv("GLM54_RING_FENCE");
-        return (e && *e) ? (std::atoi(e) != 0) : true;
+        return (e && *e) ? (std::atoi(e) != 0) : false;
     }();
     if (extra_fence) {
         k_comm_ring_ar4_add_rmsnorm_m1<true><<<1, 256, 0, stream>>>(
@@ -2980,7 +2980,7 @@ bool DirectComm::allreduce_add_rmsnorm_bf16_small_m(
     cudaStream_t stream,
     __half* d_norm_fp16)
 {
-    if (M < 2 || M > 32 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
+    if (M < 2 || M > 64 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
     const int slot = next_slot_ & 1;
     next_slot_ ^= 1;
     cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
@@ -3037,7 +3037,7 @@ bool DirectComm::allreduce_add_rmsnorm_bf16_small_m(
 }
 
 bool DirectComm::allreduce_bf16_mxfp8_small(__nv_bfloat16* d_buf, int M, cudaStream_t stream, bool force_mxfp8) {
-    if (M < 1 || M > 32 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
+    if (M < 1 || M > 64 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
     const int slot = next_slot_ & 1;
     next_slot_ ^= 1;
     cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
@@ -3093,7 +3093,7 @@ bool DirectComm::allgather_qkv_norm_rope_cache_small_m(
     const int32_t* d_kv_slot,
     __half* d_q_resid_fp16)
 {
-    if (M < 2 || M > 32 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
+    if (M < 2 || M > 64 || !is_roce_tp4() || !ring_active_ || !d_ring_ctrl_) return false;
     const int slot = next_slot_ & 1;
     next_slot_ ^= 1;
     cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
@@ -3157,7 +3157,7 @@ bool DirectComm::allgather_qkv_norm_rope_cache_m1(
     }
     static const bool extra_fence = []() {
         const char* e = std::getenv("GLM54_RING_FENCE");
-        return (e && *e) ? (std::atoi(e) != 0) : true;
+        return (e && *e) ? (std::atoi(e) != 0) : false;
     }();
     if (extra_fence) {
         k_comm_ring_ag4_qkv_nr_m1<true><<<1, 256, 0, stream>>>(

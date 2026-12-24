@@ -287,10 +287,11 @@ public:
     const void* peer_recv_buf(int slot, int peer_rank) const noexcept {
         if (is_roce_tp4()) {
             const int d = (peer_rank - rank_ + 4) & 3;
-            if (d == 1) return h_tp4_recv_[slot & 1][0];
-            if (d == 3) return h_tp4_recv_[slot & 1][1];
-            if (d == 2) return h_tp4_recv_[slot & 1][2];
-            return h_send_[slot & 1];
+            const int s = slot & 3;
+            if (d == 1) return h_tp4_recv_[s][0];
+            if (d == 3) return h_tp4_recv_[s][1];
+            if (d == 2) return h_tp4_recv_[s][2];
+            return h_send_[s];
         }
         return (peer_rank == rank_) ? h_send_[slot] : h_recv_[slot];
     }

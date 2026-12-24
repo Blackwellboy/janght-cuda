@@ -108,7 +108,8 @@ private:
         int32_t* out_greedy,
         float* out_logits_full_r0 = nullptr,
         const int32_t* h_kv_slot = nullptr,
-        const int32_t* h_tree_parent = nullptr);
+        const int32_t* h_tree_parent = nullptr,
+        bool allow_graph = true);
 
     // Run a single physical layer (either prelude, loop cycle 0, loop cycle 1 dual-bank, coda, or MTP L78!)
     // Returns true if `next_norm_out` also wrote its FP16 mirror into `gh_.d_x_fp16`.

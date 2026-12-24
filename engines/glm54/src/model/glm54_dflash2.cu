@@ -1845,7 +1845,7 @@ void DFlash2Runtime::propose(
         const int slot_par  = (comm_ && comm_->is_distributed()) ? comm_->next_slot() : 0;
         const uint64_t gkey = (static_cast<uint64_t>(prefix_len) << 24)
                             | (static_cast<uint64_t>(depth) << 16)
-                            | (static_cast<uint64_t>(want_alt ? 1 : 0) << 5)
+                            | (static_cast<uint64_t>(want_alt ? 1 : 0) << 8)
                             | (static_cast<uint64_t>(slot_par) << 4)
                             | static_cast<uint64_t>(kv_bucket);
         auto it = propose_graphs_.find(gkey);
