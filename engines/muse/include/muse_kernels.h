@@ -182,6 +182,31 @@ void fp8_prefill_prefetch_weight(const LinearWeight& w, cudaStream_t main_stream
 void fp8_prefill_get_x_buf(int M, int K, void** out_x_fp8, float** out_sx, int* out_M_pad);
 void fp8_prefill_mark_x_ready(const __nv_bfloat16* tag_ptr, int M, int K, bool is_h32);
 
+// Raw unscaled FP8 cuBLASLt output descriptor for zero-d_o fused distributed AllReduce!
+struct Fp8PrefillRaw {
+    const __nv_bfloat16* d_c0     = nullptr;
+    const float*         d_sx     = nullptr;
+    const float*         d_sw     = nullptr;
+    void*                d_x_fp8  = nullptr;
+    float*               d_sx_alt = nullptr;
+    int                  M_pad    = 0;
+    int                  sw_slot  = 0;
+};
+
+bool fp8_prefill_linear_raw(
+    const LinearWeight&  w,
+    const __nv_bfloat16* d_in,
+    int M, bool in_is_h32,
+    Fp8PrefillRaw& out,
+    cudaStream_t stream,
+    const LinearWeight*  next_prefetch_w = nullptr);
+
+void fp8_prefill_finish_raw(
+    const Fp8PrefillRaw& raw,
+    const __nv_bfloat16* next_tag_ptr,
+    int M, int K, bool next_is_h32, bool wrote_fp8,
+    cudaStream_t stream);
+
 bool fp8_prefill_linear(
     const LinearWeight&  w,
     const __nv_bfloat16* d_x,
@@ -313,7 +338,8 @@ void gated_gqa_attention(
     const uint32_t*      d_tree_mask      = nullptr, // optional [M] bitmask of visible block rows (for Tree Verify!)
     int                  block_ctx_len    = -1,      // for non-causal DFlash2 block attn: context len before block (-2 => *d_start_pos)
     const int32_t*       d_start_pos      = nullptr, // optional GPU scalar start_pos (CUDA-Graph safe!)
-    int                  force_num_splits = 0);      // >0 overrides split count for graph-stable grid!
+    int                  force_num_splits = 0,       // >0 overrides split count for graph-stable grid!
+    const int32_t*       d_pos            = nullptr);// optional [M] logical positions (enables exact 0-ULP Tree Fork CTAs!)
 
 // ============================================================================
 // 4. Deterministic Seeded Philox4x32 Gumbel-Max & Single-Exchange TP=2 Sampler
@@ -343,12 +369,14 @@ void sample_shard_rows(
     int top_k, float top_p, float min_p,
     TopKCand*        d_best_out,   // [M] local best (greedy or Gumbel-Max)
     RowFilterPacket* d_pkt_out,    // optional [M] when filtered sampling (top_k/top_p/min_p) active
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int vocab_b16_ws = 1,          // >1 => Block-16 cyclic global_id = ((loc>>4)*ws + rank)*16 + (loc&15)
+    int vocab_b16_rank = 0);
 
-// Merge rank 0 & rank 1 RowFilterPackets (or single-rank) on GPU/CPU to produce exact sampled token IDs!
+// Merge 1, 2, or 4 rank RowFilterPackets on host to produce exact sampled token ID!
 int32_t merge_filter_packets_host(
-    const RowFilterPacket& p0,
-    const RowFilterPacket* p1, // nullptr for TP=1
+    const RowFilterPacket* pkts,
+    int num_pkts,
     float temperature,
     int top_k, float top_p, float min_p,
     uint64_t seed, int step_pos);
@@ -366,6 +394,34 @@ void dflash2_grouped_conv_bf16(
     int rows, int hidden, int taps, int group_size, int side,
     cudaStream_t stream);
 
+// Fused DFlash2 conv(side=0) + inline INT8 Q8 g64 quantization (eliminates Q8 launch & d_prep DRAM read!)
+void dflash2_grouped_conv0_q8(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_delta,
+    const __nv_bfloat16* d_base,
+    __nv_bfloat16*       d_out,
+    int8_t*              d_xq,
+    float*               d_dx,
+    float*               d_sx,
+    int rows, int hidden, int taps, int group_size,
+    cudaStream_t stream);
+
+// Fused DFlash2 conv(side=1) + residual add (`h += conv(y)`) + next RMSNorm + inline INT8 Q8 g64!
+// When `skip_row0_norm == true` (final layer), normalizes rows `1..rows-1` into `d_next_x[0..rows-2]`!
+void dflash2_grouped_conv1_add_rms_q8(
+    __nv_bfloat16*       d_h,
+    const __nv_bfloat16* d_y,
+    const __nv_bfloat16* d_delta,       // nullable if d_base == nullptr
+    const __nv_bfloat16* d_base,        // nullable => plain residual add
+    const __nv_bfloat16* d_next_norm_w, // [hidden]
+    __nv_bfloat16*       d_next_x,      // [out_rows, hidden]
+    int8_t*              d_next_xq,     // [out_rows, hidden]
+    float*               d_next_dx,     // [out_rows, hidden/64]
+    float*               d_next_sx,     // [out_rows, hidden/64]
+    int rows, int hidden, int taps, int group_size, float eps,
+    bool skip_row0_norm,
+    cudaStream_t stream);
+
 // DFlash2 GPU top-K candidate extraction per row from local vocab shard `[depth, vocab_loc]`:
 // extracts top-16 `(logit, global_id)` pairs per row into `d_top16 [depth, 16]`.
 // When `d_row_ids != nullptr`, maps column `i` to `vocab_off + d_row_ids[i]`!
@@ -374,7 +430,9 @@ void dflash2_extract_top16_shard(
     int depth, int vocab_loc, int vocab_off,
     TopKCand*      d_top16,  // [depth, 16]
     cudaStream_t stream,
-    const int32_t* d_row_ids = nullptr);
+    const int32_t* d_row_ids = nullptr,
+    int vocab_b16_ws = 1,
+    int vocab_b16_rank = 0);
 
 struct DFlash2StepMeta {
     int32_t  anchor_id;
@@ -402,12 +460,14 @@ void dflash2_markov_select(
     cudaStream_t stream,
     const DFlash2StepMeta* d_meta = nullptr);
 
-// Capture hidden taps `[M, hidden]` into concatenated `[M, num_taps * hidden]` at slot `tap_idx`.
+// Capture hidden taps `[M, hidden]` into rank-local RowParallel slice `[tap_k_off .. tap_k_off + tap_k_loc)`!
 void copy_tap_slice_bf16(
     const __nv_bfloat16* d_x,
     __nv_bfloat16*       d_taps_all,
     int M, int hidden, int tap_idx, int num_taps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int tap_k_off = 0,
+    int tap_k_loc = 0);
 
 // Copy one KV slot `(src_pos -> dst_pos)` for a layer (used only on Tree Verify hit!).
 void copy_kv_slot_bf16(

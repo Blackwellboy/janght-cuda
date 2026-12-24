@@ -120,6 +120,8 @@ public:
     bool active() const noexcept { return initialized_; }
     int  block_size() const noexcept { return weights_ ? weights_->cfg.block_size : 0; }
     int  num_taps() const noexcept { return weights_ ? static_cast<int>(weights_->cfg.target_layer_ids.size()) : 0; }
+    int  tap_k_off() const noexcept { return weights_ ? weights_->fc_k_off : 0; }
+    int  tap_k_loc() const noexcept { return weights_ ? weights_->fc_k_loc : 0; }
     int  kv_len() const noexcept { return kv_len_; }
 
     // Commit target hidden taps `[n_new, num_taps * hidden]` for newly committed target tokens
@@ -215,7 +217,7 @@ private:
     float*         d_sx_        = nullptr;
     // Candidate selector buffers
     void*          d_top16_loc_ = nullptr; // TopKCand [max_rows, 16]
-    void*          d_top16_peer_= nullptr; // TopKCand [max_rows, 16] (TP=2)
+    void*          d_top16_all_ = nullptr; // TopKCand [kMaxWorld, max_rows, 16] (TP=2 & TP=4)
     void*          d_top16_mrg_ = nullptr; // TopKCand [max_rows, 16]
     int32_t*       d_out_ids_   = nullptr; // [max_rows]
     int32_t*       d_alt_ids_   = nullptr; // [max_rows]

@@ -308,9 +308,9 @@ bool load_bf16_tensor(const SafeTensorDir& dir, const std::string& name, size_t 
     return true;
 }
 
-enum class ShardMode { Replicated, ColParallel, RowParallel };
+enum class ShardMode { Replicated, ColParallel, RowParallel, ColParallelBlock16 };
 
-// Load ANY linear projection (`jang_affine`, `jangh/tq2`, or `BF16/F16`) with exact TP=1 or TP=2 slicing!
+// Load ANY linear projection (`jang_affine`, `jangh/tq2`, or `BF16/F16`) with exact TP=1, 2, or 4 slicing!
 // Precomputes zero-centered bias `d_zbias = bias + (1 << (bits - 1)) * scale` for Affine so
 // Blackwell INT8 Tensor Core (`s32.s8.s8.s32`) and DP4A kernels run with ZERO bias-shift overhead!
 bool load_linear(
@@ -323,8 +323,10 @@ bool load_linear(
     std::string* err)
 {
     out = LinearWeight{};
+    const bool is_col = (shard == ShardMode::ColParallel || shard == ShardMode::ColParallelBlock16);
+    const bool is_b16 = (shard == ShardMode::ColParallelBlock16 && world_size > 1);
     const int n0 = (shard == ShardMode::ColParallel) ? (full_N / world_size) * rank : 0;
-    const int n_loc = (shard == ShardMode::ColParallel) ? (full_N / world_size) : full_N;
+    const int n_loc = is_col ? (full_N / world_size) : full_N;
     const int k0 = (shard == ShardMode::RowParallel) ? (full_K / world_size) * rank : 0;
     const int k_loc = (shard == ShardMode::RowParallel) ? (full_K / world_size) : full_K;
 
@@ -425,7 +427,23 @@ bool load_linear(
         std::vector<uint16_t> h_sc(static_cast<size_t>(n_loc) * loc_grps);
         std::vector<uint16_t> h_bi(static_cast<size_t>(n_loc) * loc_grps);
 
-        if (shard == ShardMode::RowParallel && world_size > 1) {
+        if (is_b16) {
+            std::vector<uint8_t> fw, fs, fb;
+            if (!dir.read_all(prefix + ".weight", fw, err)) return false;
+            if (!dir.read_all(prefix + ".scales", fs, err)) return false;
+            if (!dir.read_all(prefix + ".biases", fb, err)) return false;
+            const uint32_t* sw = reinterpret_cast<const uint32_t*>(fw.data());
+            const uint16_t* ss = reinterpret_cast<const uint16_t*>(fs.data());
+            const uint16_t* sb = reinterpret_cast<const uint16_t*>(fb.data());
+            const int n_blks = n_loc / 16;
+            for (int b = 0; b < n_blks; ++b) {
+                const int src_r0 = (b * world_size + rank) * 16;
+                const int dst_r0 = b * 16;
+                std::memcpy(h_w.data()  + static_cast<size_t>(dst_r0) * loc_words, sw + static_cast<size_t>(src_r0) * full_words, static_cast<size_t>(16) * loc_words * 4);
+                std::memcpy(h_sc.data() + static_cast<size_t>(dst_r0) * loc_grps,  ss + static_cast<size_t>(src_r0) * full_grps,  static_cast<size_t>(16) * loc_grps  * 2);
+                std::memcpy(h_bi.data() + static_cast<size_t>(dst_r0) * loc_grps,  sb + static_cast<size_t>(src_r0) * full_grps,  static_cast<size_t>(16) * loc_grps  * 2);
+            }
+        } else if (shard == ShardMode::RowParallel && world_size > 1) {
             std::vector<uint8_t> fw, fs, fb;
             if (!dir.read_all(prefix + ".weight", fw, err)) return false;
             if (!dir.read_all(prefix + ".scales", fs, err)) return false;
@@ -485,7 +503,17 @@ bool load_linear(
     // 3. Dense BF16 / F16 weight
     if (pw->dtype == "BF16" || pw->dtype == "F16") {
         std::vector<uint16_t> h_w(static_cast<size_t>(n_loc) * k_loc);
-        if (shard == ShardMode::RowParallel && world_size > 1) {
+        if (is_b16) {
+            std::vector<uint8_t> fw;
+            if (!dir.read_all(prefix + ".weight", fw, err)) return false;
+            const uint16_t* sw = reinterpret_cast<const uint16_t*>(fw.data());
+            const int n_blks = n_loc / 16;
+            for (int b = 0; b < n_blks; ++b) {
+                const int src_r0 = (b * world_size + rank) * 16;
+                const int dst_r0 = b * 16;
+                std::memcpy(h_w.data() + static_cast<size_t>(dst_r0) * k_loc, sw + static_cast<size_t>(src_r0) * full_K, static_cast<size_t>(16) * k_loc * 2);
+            }
+        } else if (shard == ShardMode::RowParallel && world_size > 1) {
             std::vector<uint8_t> fw;
             if (!dir.read_all(prefix + ".weight", fw, err)) return false;
             const uint16_t* sw = reinterpret_cast<const uint16_t*>(fw.data());
@@ -793,33 +821,39 @@ bool load_muse_weights(
         for (int i = 0; i < c.num_layers; ++i) c.layer_rope_theta[i] = lrt->as_arr()[i].as_num(0.0);
     }
 
-    if (world_size != 1 && world_size != 2) {
-        if (err) *err = "MuseEngine supports world_size in {1, 2}";
+    if (world_size != 1 && world_size != 2 && world_size != 4) {
+        if (err) *err = "MuseEngine supports world_size in {1, 2, 4}";
         return false;
     }
-    if (c.num_attention_heads % world_size != 0 || c.num_key_value_heads % world_size != 0 ||
+    if (c.num_attention_heads % world_size != 0 ||
+        (c.num_key_value_heads >= world_size ? (c.num_key_value_heads % world_size != 0) : (world_size % c.num_key_value_heads != 0)) ||
         c.intermediate_size % world_size != 0 || c.vocab_size % world_size != 0) {
         if (err) *err = "Model dimensions not divisible by world_size=" + std::to_string(world_size);
         return false;
     }
 
-    out.q_heads_loc  = c.num_attention_heads / world_size;
-    out.kv_heads_loc = c.num_key_value_heads / world_size;
-    out.q_out_loc    = out.q_heads_loc * c.head_dim;
-    out.kv_out_loc   = out.kv_heads_loc * c.head_dim;
-    out.inter_loc    = c.intermediate_size / world_size;
-    out.vocab_loc    = c.vocab_size / world_size;
-    out.vocab_off    = out.vocab_loc * rank;
+    const int kv_ws   = std::min(world_size, c.num_key_value_heads);
+    const int kv_rank = rank / (world_size / kv_ws); // TP=4 with 2 KV heads: r0,r1->KV0; r2,r3->KV1 (0 KV comm!)
+
+    out.q_heads_loc   = c.num_attention_heads / world_size;
+    out.kv_heads_loc  = c.num_key_value_heads / kv_ws;
+    out.q_out_loc     = out.q_heads_loc * c.head_dim;
+    out.kv_out_loc    = out.kv_heads_loc * c.head_dim;
+    out.inter_loc     = c.intermediate_size / world_size;
+    out.vocab_loc     = c.vocab_size / world_size;
+    out.vocab_block16 = (world_size > 1) && ((c.vocab_size % (16 * world_size)) == 0);
+    out.vocab_off     = out.vocab_block16 ? 0 : (out.vocab_loc * rank);
 
     const float ln_add = c.zero_centered_layer_norms ? 1.0f : 0.0f;
     const float fn_add = c.zero_centered_final_norm  ? 1.0f : 0.0f;
 
-    // Load embedding (replicated!), lm_head (vocab-sharded!), and final norm
+    // Load embedding (replicated!), lm_head (block-16 cyclic vocab-sharded for balanced DFlash2 active vocab!), and final norm
+    const ShardMode head_shard = out.vocab_block16 ? ShardMode::ColParallelBlock16 : ShardMode::ColParallel;
     if (!load_linear(st, c.weight_prefix + "embed_tokens", c.vocab_size, c.hidden_size, ShardMode::Replicated, rank, world_size, out.embed_tokens, out.total_gpu_bytes, err)) return false;
     if (st.contains(c.lm_head_name + ".weight") || st.contains(c.lm_head_name + ".tq2_packed")) {
-        if (!load_linear(st, c.lm_head_name, c.vocab_size, c.hidden_size, ShardMode::ColParallel, rank, world_size, out.lm_head, out.total_gpu_bytes, err)) return false;
+        if (!load_linear(st, c.lm_head_name, c.vocab_size, c.hidden_size, head_shard, rank, world_size, out.lm_head, out.total_gpu_bytes, err)) return false;
     } else {
-        if (!load_linear(st, c.weight_prefix + "embed_tokens", c.vocab_size, c.hidden_size, ShardMode::ColParallel, rank, world_size, out.lm_head, out.total_gpu_bytes, err)) return false;
+        if (!load_linear(st, c.weight_prefix + "embed_tokens", c.vocab_size, c.hidden_size, head_shard, rank, world_size, out.lm_head, out.total_gpu_bytes, err)) return false;
     }
     if (!load_norm_bf16(st, c.weight_prefix + "norm.weight", c.hidden_size, fn_add, out.d_final_norm, out.total_gpu_bytes, err)) return false;
 
@@ -849,10 +883,10 @@ bool load_muse_weights(
             if (!load_norm_bf16(st, a + ".k_norm.weight", c.head_dim, ln_add, l.d_k_norm, out.total_gpu_bytes, err)) return false;
         }
 
-        if (!load_linear(st, a + ".q_proj",    q_out_full,  c.hidden_size, ShardMode::ColParallel, rank, world_size, l.q_proj,     out.total_gpu_bytes, err)) return false;
-        if (!load_linear(st, a + ".k_proj",    kv_out_full, c.hidden_size, ShardMode::ColParallel, rank, world_size, l.k_proj,     out.total_gpu_bytes, err)) return false;
-        if (!load_linear(st, a + ".v_proj",    kv_out_full, c.hidden_size, ShardMode::ColParallel, rank, world_size, l.v_proj,     out.total_gpu_bytes, err)) return false;
-        if (!load_linear(st, a + ".gate_proj", q_out_full,  c.hidden_size, ShardMode::ColParallel, rank, world_size, l.agate_proj, out.total_gpu_bytes, err)) return false;
+        if (!load_linear(st, a + ".q_proj",    q_out_full,  c.hidden_size, ShardMode::ColParallel, rank,    world_size, l.q_proj,     out.total_gpu_bytes, err)) return false;
+        if (!load_linear(st, a + ".k_proj",    kv_out_full, c.hidden_size, ShardMode::ColParallel, kv_rank, kv_ws,      l.k_proj,     out.total_gpu_bytes, err)) return false;
+        if (!load_linear(st, a + ".v_proj",    kv_out_full, c.hidden_size, ShardMode::ColParallel, kv_rank, kv_ws,      l.v_proj,     out.total_gpu_bytes, err)) return false;
+        if (!load_linear(st, a + ".gate_proj", q_out_full,  c.hidden_size, ShardMode::ColParallel, rank,    world_size, l.agate_proj, out.total_gpu_bytes, err)) return false;
         if (!load_linear(st, a + ".o_proj",    c.hidden_size, q_out_full,  ShardMode::RowParallel, rank, world_size, l.o_proj,     out.total_gpu_bytes, err)) return false;
         if (!load_linear(st, m + ".gate_proj", c.intermediate_size, c.hidden_size, ShardMode::ColParallel, rank, world_size, l.gate_proj, out.total_gpu_bytes, err)) return false;
         if (!load_linear(st, m + ".up_proj",   c.intermediate_size, c.hidden_size, ShardMode::ColParallel, rank, world_size, l.up_proj,   out.total_gpu_bytes, err)) return false;
@@ -958,7 +992,11 @@ bool load_dflash2_weights(
     out.d_inv_freq   = make_inv_freq_gpu(c.head_dim, c.rope_theta);
 
     const int n_taps = static_cast<int>(c.target_layer_ids.size());
-    if (!load_linear(st, "fc", c.hidden_size, n_taps * c.hidden_size, ShardMode::Replicated, rank, world_size, out.fc, out.total_gpu_bytes, err)) return false;
+    const int tap_w_full = n_taps * c.hidden_size;
+    const bool shard_fc = (world_size > 1) && ((tap_w_full % (world_size * 64)) == 0);
+    out.fc_k_loc = shard_fc ? (tap_w_full / world_size) : tap_w_full;
+    out.fc_k_off = shard_fc ? (out.fc_k_loc * rank) : 0;
+    if (!load_linear(st, "fc", c.hidden_size, tap_w_full, shard_fc ? ShardMode::RowParallel : ShardMode::Replicated, rank, world_size, out.fc, out.total_gpu_bytes, err)) return false;
     if (!load_norm_bf16(st, "hidden_norm.weight", c.hidden_size, 0.0f, out.d_hidden_norm, out.total_gpu_bytes, err)) return false;
     if (!load_norm_bf16(st, "norm.weight",        c.hidden_size, 0.0f, out.d_final_norm,  out.total_gpu_bytes, err)) return false;
 

@@ -18,12 +18,13 @@ struct EngineOptions {
     std::string model_dir;
     std::string drafter_dir;            // optional explicit dflash2 dir (auto-discovered if empty)
     int   rank            = 0;
-    int   world_size      = 1;          // 1 or 2
-    std::string peer_ip;                // for world_size == 2
+    int   world_size      = 1;          // 1, 2, or 4
+    std::string peer_ip;                // for world_size == 2 or rank 0 IP
+    std::vector<std::string> all_peer_ips; // rank-ordered IPs for world_size == 4
     int   tcp_port        = 29720;
     std::vector<std::string> ib_devs;
     int   max_ctx         = 65536;      // full-attention KV capacity (scales cleanly up to 262K+ on 128GB UMA!)
-    int   prefill_chunk   = 2048;       // prefill chunk size (auto-tuned up to 4096 on 2x Spark)
+    int   prefill_chunk   = 0;          // 0 = auto (2048 on 1x, 4096 on 2x, 8192 on 4x Spark)
     bool  enable_dflash2  = true;       // enable DFlash2 adaptive speculative decoding
     bool  enable_tree     = true;       // enable DFlash2 top-2 tree branching when confidence dips
     bool  enable_lookup   = true;       // enable zero-cost verbatim prompt-lookup/SAM drafting

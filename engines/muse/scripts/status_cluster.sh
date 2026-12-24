@@ -27,7 +27,7 @@ RANK0_HOST="${RANK0_SSH##*@}"
 printf "%-6s %-22s %-24s %-18s %-14s %-14s\n" "RANK" "HOSTNAME" "SSH_HOST" "DAEMON" "MEM_AVAIL" "GPU_CLOCK"
 printf "%s\n" "----------------------------------------------------------------------------------------------------"
 
-for r in 0 1; do
+for r in 0 1 2 3; do
   ssh_var="RANK${r}_SSH"
   host="${!ssh_var:-}"
   [[ -n "$host" ]] || continue

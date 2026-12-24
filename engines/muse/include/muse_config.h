@@ -193,6 +193,7 @@ struct MuseWeights {
     int inter_loc    = 19968;
     int vocab_off    = 0;
     int vocab_loc    = 202048;
+    bool vocab_block16 = false;      // true => local row `i` maps to global `((i>>4)*world_size + rank)*16 + (i&15)`
 
     LinearWeight embed_tokens;       // replicated [vocab, hidden] (0 embed AllReduce!)
     LinearWeight lm_head;            // vocab-sharded [vocab_loc, hidden]
@@ -234,6 +235,8 @@ struct DFlash2Weights {
     int q_out_loc    = 4096;
     int kv_out_loc   = 1024;
     int inter_loc    = 19968;
+    int fc_k_off     = 0;            // RowParallel K-slice offset into [num_taps * hidden]
+    int fc_k_loc     = 0;            // RowParallel K-slice width (equals num_taps*hidden when TP=1)
 
     LinearWeight fc;                 // [hidden, num_taps * hidden] (replicated)
     void* d_hidden_norm = nullptr;   // bf16 [hidden]

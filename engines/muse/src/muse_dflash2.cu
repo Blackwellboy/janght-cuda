@@ -277,31 +277,26 @@ void AdaptiveDraftController::observe_spec(
 
 namespace {
 
-__global__ void __launch_bounds__(256, 4) k_add_inplace_bf16(
-    __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, size_t n)
-{
-    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) a[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
-}
-
-// Merge top-16 candidates from Rank 0 & Rank 1 into global top-16 per row (TP=2)
-__global__ void __launch_bounds__(32, 1) k_merge_top16_tp2(
-    const kernels::TopKCand* __restrict__ a,
-    const kernels::TopKCand* __restrict__ b,
+// Merge top-16 candidates from WS in {2, 4} ranks into global top-16 per row (TP=2 & TP=4)
+__global__ void __launch_bounds__(32, 1) k_merge_top16_multi(
+    const kernels::TopKCand* __restrict__ all_ranks, // [ws, depth, 16]
     kernels::TopKCand*       __restrict__ out,
-    int depth)
+    int depth, int ws)
 {
+    __shared__ kernels::TopKCand buf[64];
     const int row = blockIdx.x;
-    if (row >= depth || threadIdx.x != 0) return;
-    kernels::TopKCand buf[32];
-    for (int i = 0; i < 16; ++i) {
-        buf[i]      = a[row * 16 + i];
-        buf[16 + i] = b[row * 16 + i];
+    if (row >= depth) return;
+    const int total = ws * 16;
+    for (int i = threadIdx.x; i < total; i += 32) {
+        const int r = i >> 4;
+        const int c = i & 15;
+        buf[i] = all_ranks[(static_cast<size_t>(r) * depth + row) * 16 + c];
     }
-    // Simple partial selection of top 16 (32 elements -> < 1 us!)
+    __syncthreads();
+    if (threadIdx.x != 0) return;
     for (int k = 0; k < 16; ++k) {
         int best = k;
-        for (int j = k + 1; j < 32; ++j) {
+        for (int j = k + 1; j < total; ++j) {
             if (buf[j].id >= 0 && (buf[best].id < 0 || buf[j].val > buf[best].val ||
                 (buf[j].val == buf[best].val && buf[j].id < buf[best].id))) {
                 best = j;
@@ -334,7 +329,7 @@ bool DFlash2Runtime::init(
     comm_    = comm;
 
     const auto& c = weights.cfg;
-    kv_cap_ = c.sliding_window + 64; // 2112
+    kv_cap_ = c.sliding_window + 128; // 2176 (ample headroom for 2048 window + block draft rows!)
     max_rows_ = 64;
     commit_chunk_ = 512; // 512-row FP8 prefill commit_taps (cuts 2K commit from ~115ms -> ~15ms!)
     kv_len_ = 0;
@@ -348,9 +343,8 @@ bool DFlash2Runtime::init(
     }
 
     const int h = c.hidden_size;
-    const int n_taps = static_cast<int>(c.target_layer_ids.size());
     const int conv_out = (c.conv_kernel_size > 0) ? (2 * c.conv_kernel_size * (h / c.conv_group_size)) : 1;
-    const int max_k = std::max(n_taps * h, weights.inter_loc);
+    const int max_k = std::max(weights.fc_k_loc, weights.inter_loc);
 
     MUSE_CUDA_CHECK(cudaMalloc(&d_ids_,    max_rows_ * sizeof(int32_t)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_h_,      static_cast<size_t>(commit_chunk_) * h * 2));
@@ -372,9 +366,9 @@ bool DFlash2Runtime::init(
     MUSE_CUDA_CHECK(cudaMalloc(&d_dx_, static_cast<size_t>(max_rows_) * (max_k / 32 + 1) * sizeof(float)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_sx_, static_cast<size_t>(max_rows_) * (max_k / 32 + 1) * sizeof(float)));
 
-    MUSE_CUDA_CHECK(cudaMalloc(&d_top16_loc_,  static_cast<size_t>(max_rows_) * 16 * sizeof(kernels::TopKCand)));
-    MUSE_CUDA_CHECK(cudaMalloc(&d_top16_peer_, static_cast<size_t>(max_rows_) * 16 * sizeof(kernels::TopKCand)));
-    MUSE_CUDA_CHECK(cudaMalloc(&d_top16_mrg_,  static_cast<size_t>(max_rows_) * 16 * sizeof(kernels::TopKCand)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_top16_loc_, static_cast<size_t>(max_rows_) * 16 * sizeof(kernels::TopKCand)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_top16_all_, static_cast<size_t>(comm::kMaxWorld) * max_rows_ * 16 * sizeof(kernels::TopKCand)));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_top16_mrg_, static_cast<size_t>(max_rows_) * 16 * sizeof(kernels::TopKCand)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_out_ids_,    max_rows_ * sizeof(int32_t)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_alt_ids_,    max_rows_ * sizeof(int32_t)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_margins_,    max_rows_ * sizeof(float)));
@@ -410,9 +404,7 @@ void DFlash2Runtime::invalidate_graphs() {
 
 void DFlash2Runtime::reset_active_vocab() {
     if (!target_) return;
-    const int shard_lo  = target_->vocab_off;
     const int vocab_loc = target_->vocab_loc;
-    const int shard_hi  = shard_lo + vocab_loc;
     const int full      = target_->cfg.vocab_size;
 
     h_active_rows_.clear();
@@ -425,45 +417,48 @@ void DFlash2Runtime::reset_active_vocab() {
         return;
     }
 
-    // Seed with base common BPE vocabulary [0 .. active_base_vocab_) intersecting this shard
-    const int base_hi = std::min(shard_hi, active_base_vocab_);
-    if (base_hi > shard_lo) {
-        const int cnt = base_hi - shard_lo;
-        h_active_rows_.reserve(cnt + 2048);
-        for (int i = 0; i < cnt; ++i) {
-            h_active_rows_.push_back(i);
-            h_active_bitmap_[i] = 1;
+    auto try_add = [&](int tok) {
+        if (tok < 0 || tok >= full) return;
+        int loc = -1;
+        if (target_->vocab_block16) {
+            const int gb = tok >> 4;
+            if ((gb % target_->world_size) != target_->rank) return;
+            loc = (gb / target_->world_size) * 16 + (tok & 15);
+        } else {
+            const int shard_lo = target_->vocab_off;
+            if (tok < shard_lo || tok >= shard_lo + vocab_loc) return;
+            loc = tok - shard_lo;
         }
-    }
-    // Always include essential Muse-Glimmer control tokens [200000..200032) if owned by this shard
-    // so DFlash2 can cleanly draft <|eot|>, <|end|>, <|message|>, etc.!
-    for (int tok = 200000; tok < std::min(full, 200032); ++tok) {
-        if (tok >= shard_lo && tok < shard_hi) {
-            const int loc = tok - shard_lo;
-            if (!h_active_bitmap_[loc]) {
-                h_active_bitmap_[loc] = 1;
-                h_active_rows_.push_back(loc);
-            }
+        if (loc >= 0 && loc < vocab_loc && !h_active_bitmap_[loc]) {
+            h_active_bitmap_[loc] = 1;
+            h_active_rows_.push_back(loc);
         }
-    }
-    for (int e : target_->cfg.eos_token_ids) {
-        if (e >= shard_lo && e < shard_hi) {
-            const int loc = e - shard_lo;
-            if (!h_active_bitmap_[loc]) {
-                h_active_bitmap_[loc] = 1;
-                h_active_rows_.push_back(loc);
-            }
-        }
-    }
+    };
+
+    // Seed with base common BPE vocabulary [0 .. active_base_vocab_) — balanced 1/WS per rank under block16!
+    const int base_lim = std::min(full, active_base_vocab_);
+    h_active_rows_.reserve(static_cast<size_t>(base_lim / std::max(1, target_->world_size)) + 2048);
+    for (int tok = 0; tok < base_lim; ++tok) try_add(tok);
+
+    // Always include essential Muse-Glimmer control tokens [200000..200032) & EOS tokens
+    for (int tok = 200000; tok < std::min(full, 200032); ++tok) try_add(tok);
+    for (int e : target_->cfg.eos_token_ids) try_add(e);
 }
 
 void DFlash2Runtime::note_token(int32_t tok) {
     if (!target_ || active_base_vocab_ >= target_->cfg.vocab_size) return;
-    const int shard_lo = target_->vocab_off;
-    const int shard_hi = shard_lo + target_->vocab_loc;
-    if (tok < shard_lo || tok >= shard_hi) return;
-    const int loc = tok - shard_lo;
-    if (!h_active_bitmap_[loc]) {
+    if (tok < 0 || tok >= target_->cfg.vocab_size) return;
+    int loc = -1;
+    if (target_->vocab_block16) {
+        const int gb = tok >> 4;
+        if ((gb % target_->world_size) != target_->rank) return;
+        loc = (gb / target_->world_size) * 16 + (tok & 15);
+    } else {
+        const int shard_lo = target_->vocab_off;
+        if (tok < shard_lo || tok >= shard_lo + target_->vocab_loc) return;
+        loc = tok - shard_lo;
+    }
+    if (loc >= 0 && loc < target_->vocab_loc && !h_active_bitmap_[loc]) {
         h_active_bitmap_[loc] = 1;
         h_active_rows_.push_back(loc);
         active_rows_dirty_ = true;
@@ -484,7 +479,7 @@ void DFlash2Runtime::destroy() {
     cf(d_ids_); cf(d_h_); cf(d_x_); cf(d_prep_); cf(d_y_); cf(d_fin_); cf(d_delta_);
     cf(d_q_); cf(d_k_); cf(d_v_); cf(d_attn_); cf(d_act_); cf(d_sel_h_);
     cf(d_logits_); cf(d_split_buf_); cf(d_xq_); cf(d_dx_); cf(d_sx_);
-    cf(d_top16_loc_); cf(d_top16_peer_); cf(d_top16_mrg_);
+    cf(d_top16_loc_); cf(d_top16_all_); cf(d_top16_mrg_);
     cf(d_out_ids_); cf(d_alt_ids_); cf(d_margins_); cf(d_active_rows_);
     cf(d_kv_len_); cf(d_meta_);
     auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
@@ -501,10 +496,11 @@ void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStr
     const auto& c = weights_->cfg;
     const int h = c.hidden_size;
     const int n_taps = static_cast<int>(c.target_layer_ids.size());
-    const int tap_w = n_taps * h;
+    const int tap_w = weights_->fc_k_loc;
+    const bool fc_sharded = (comm_ && comm_->is_distributed() && tap_w < n_taps * h);
 
     // DFlash2 only attends to its trailing `sliding_window` (2048) tokens!
-    // Drop any leading taps strictly outside the window (e.g. on 4096-row TP=2 prefill chunks!).
+    // Drop any leading taps strictly outside the window (e.g. on 4096-row TP=2/4 prefill chunks!).
     if (n_new > c.sliding_window) {
         const int drop = n_new - c.sliding_window;
         d_taps += static_cast<size_t>(drop) * tap_w;
@@ -512,7 +508,7 @@ void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStr
         n_new = c.sliding_window;
     }
 
-    // Wave M4: Use 512-row FP8 prefill chunks when n_new >= 64 (cuts 2K commit from ~115ms -> ~15ms!)
+    // Wave M4/M5b: 512-row FP8 prefill commit_taps + RowParallel sharded `fc` (4x faster on TP=4!)
     const bool use_fp8 = (n_new >= 64) && kernels::fp8_prefill_enabled();
     const int step = use_fp8 ? commit_chunk_ : max_rows_;
 
@@ -524,6 +520,7 @@ void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStr
         if (fp8_now) {
             kernels::fp8_prefill_invalidate_x_cache();
             kernels::fp8_prefill_linear(weights_->fc, src, d_h_, nullptr, n, 1.0f, 0.0f, false, false, stream, &weights_->layers[0].k_proj);
+            if (fc_sharded) comm_->allreduce_bf16_inplace(d_h_, static_cast<size_t>(n) * h, stream);
             kernels::rms_norm_bf16(d_h_, static_cast<const __nv_bfloat16*>(weights_->d_hidden_norm), d_x_, n, h, c.rms_norm_eps, stream);
             for (int i = 0; i < c.num_layers; ++i) {
                 const auto& l = weights_->layers[i];
@@ -539,9 +536,10 @@ void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStr
             }
             kernels::fp8_prefill_invalidate_x_cache();
         } else {
-            // Small decode/verify commit (n <= 16): Q8 + fused K+V!
+            // Small decode/verify commit (n <= 16): RowParallel sharded `fc` + fused K+V!
             kernels::quantize_bf16_to_q8(src, d_xq_, d_dx_, d_sx_, n, tap_w, 64, stream);
             kernels::linear_forward(weights_->fc, src, d_h_, n, stream, d_xq_, d_dx_, d_sx_, 64, false);
+            if (fc_sharded) comm_->allreduce_bf16_inplace(d_h_, static_cast<size_t>(n) * h, stream);
             kernels::rms_norm_bf16(d_h_, static_cast<const __nv_bfloat16*>(weights_->d_hidden_norm), d_x_, n, h, c.rms_norm_eps, stream, d_xq_, d_dx_, d_sx_, 64, false);
             for (int i = 0; i < c.num_layers; ++i) {
                 const auto& l = weights_->layers[i];
@@ -572,21 +570,22 @@ void DFlash2Runtime::propose_body(
     // 2. Shared target embed + weightless RMSNorm (Muse-Glimmer uses weightless embed RMSNorm!)
     kernels::embed_and_rms_norm(target_->embed_tokens, d_ids_, d_h_, rows, target_->cfg.rms_norm_eps, stream);
 
-    // 3. 5 DFlash2 Qwen3 layers (with block-local grouped dynamic conv + non-causal block attention!)
+    // 3. 5 DFlash2 Qwen3 layers (fused conv0+Q8 & conv1+add+rms_norm+Q8 -> 30 fewer launches!)
     const size_t rh_elems = static_cast<size_t>(rows) * h;
-    const int add_grid = static_cast<int>((rh_elems + 255) / 256);
+    kernels::rms_norm_bf16(
+        d_h_, static_cast<const __nv_bfloat16*>(weights_->layers[0].d_in_norm),
+        d_x_, rows, h, c.rms_norm_eps, stream, d_xq_, d_dx_, d_sx_, 64, false);
 
     for (int i = 0; i < c.num_layers; ++i) {
         const auto& l = weights_->layers[i];
-        kernels::rms_norm_bf16(d_h_, static_cast<const __nv_bfloat16*>(l.d_in_norm), d_x_, rows, h, c.rms_norm_eps, stream, d_xq_, d_dx_, d_sx_, 64, false);
 
         const __nv_bfloat16* attn_in = d_x_;
         if (l.d_attn_conv_base) {
             kernels::linear_forward(l.attn_conv_proj, d_x_, d_delta_, rows, stream, d_xq_, d_dx_, d_sx_, 64, false);
-            kernels::dflash2_grouped_conv_bf16(d_x_, d_delta_, static_cast<const __nv_bfloat16*>(l.d_attn_conv_base),
-                                               d_prep_, rows, h, c.conv_kernel_size, c.conv_group_size, /*side=*/0, stream);
+            kernels::dflash2_grouped_conv0_q8(
+                d_x_, d_delta_, static_cast<const __nv_bfloat16*>(l.d_attn_conv_base),
+                d_prep_, d_xq_, d_dx_, d_sx_, rows, h, c.conv_kernel_size, c.conv_group_size, stream);
             attn_in = d_prep_;
-            kernels::quantize_bf16_to_q8(attn_in, d_xq_, d_dx_, d_sx_, rows, h, 64, stream);
         }
 
         kernels::fused_qkv_forward(l.q_proj, l.k_proj, l.v_proj, attn_in, d_q_, d_k_, d_v_, rows, stream, d_xq_, d_dx_, d_sx_, 64);
@@ -613,22 +612,23 @@ void DFlash2Runtime::propose_body(
             comm_->allreduce_bf16_inplace(d_y_, rh_elems, stream);
         }
 
-        const __nv_bfloat16* attn_out = d_y_;
-        if (l.d_attn_conv_base) {
-            kernels::dflash2_grouped_conv_bf16(d_y_, d_delta_, static_cast<const __nv_bfloat16*>(l.d_attn_conv_base),
-                                               d_fin_, rows, h, c.conv_kernel_size, c.conv_group_size, /*side=*/1, stream);
-            attn_out = d_fin_;
-        }
-        k_add_inplace_bf16<<<add_grid, 256, 0, stream>>>(d_h_, attn_out, rh_elems);
+        // Fused conv(side=1) + residual add + post_attn_norm + Q8!
+        kernels::dflash2_grouped_conv1_add_rms_q8(
+            d_h_, d_y_,
+            l.d_attn_conv_base ? d_delta_ : nullptr,
+            static_cast<const __nv_bfloat16*>(l.d_attn_conv_base),
+            static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
+            d_x_, d_xq_, d_dx_, d_sx_,
+            rows, h, c.conv_kernel_size, c.conv_group_size, c.rms_norm_eps,
+            /*skip_row0_norm=*/false, stream);
 
-        kernels::rms_norm_bf16(d_h_, static_cast<const __nv_bfloat16*>(l.d_post_attn_norm), d_x_, rows, h, c.rms_norm_eps, stream, d_xq_, d_dx_, d_sx_, 64, false);
         const __nv_bfloat16* mlp_in = d_x_;
         if (l.d_mlp_conv_base) {
             kernels::linear_forward(l.mlp_conv_proj, d_x_, d_delta_, rows, stream, d_xq_, d_dx_, d_sx_, 64, false);
-            kernels::dflash2_grouped_conv_bf16(d_x_, d_delta_, static_cast<const __nv_bfloat16*>(l.d_mlp_conv_base),
-                                               d_prep_, rows, h, c.conv_kernel_size, c.conv_group_size, /*side=*/0, stream);
+            kernels::dflash2_grouped_conv0_q8(
+                d_x_, d_delta_, static_cast<const __nv_bfloat16*>(l.d_mlp_conv_base),
+                d_prep_, d_xq_, d_dx_, d_sx_, rows, h, c.conv_kernel_size, c.conv_group_size, stream);
             mlp_in = d_prep_;
-            kernels::quantize_bf16_to_q8(mlp_in, d_xq_, d_dx_, d_sx_, rows, h, 64, stream);
         }
 
         kernels::fused_gate_up_swiglu_forward(
@@ -639,20 +639,21 @@ void DFlash2Runtime::propose_body(
             comm_->allreduce_bf16_inplace(d_y_, rh_elems, stream);
         }
 
-        const __nv_bfloat16* mlp_out = d_y_;
-        if (l.d_mlp_conv_base) {
-            kernels::dflash2_grouped_conv_bf16(d_y_, d_delta_, static_cast<const __nv_bfloat16*>(l.d_mlp_conv_base),
-                                               d_fin_, rows, h, c.conv_kernel_size, c.conv_group_size, /*side=*/1, stream);
-            mlp_out = d_fin_;
-        }
-        k_add_inplace_bf16<<<add_grid, 256, 0, stream>>>(d_h_, mlp_out, rh_elems);
+        // Fused conv(side=1) + residual add + next in_norm (or final_norm skipping row 0!) + Q8!
+        const bool is_last = (i + 1 == c.num_layers);
+        const __nv_bfloat16* next_nw = is_last
+            ? static_cast<const __nv_bfloat16*>(weights_->d_final_norm)
+            : static_cast<const __nv_bfloat16*>(weights_->layers[i + 1].d_in_norm);
+        kernels::dflash2_grouped_conv1_add_rms_q8(
+            d_h_, d_y_,
+            l.d_mlp_conv_base ? d_delta_ : nullptr,
+            static_cast<const __nv_bfloat16*>(l.d_mlp_conv_base),
+            next_nw, d_x_, d_xq_, d_dx_, d_sx_,
+            rows, h, c.conv_kernel_size, c.conv_group_size, c.rms_norm_eps,
+            /*skip_row0_norm=*/is_last, stream);
     }
 
-    // 4. Final RMSNorm on draft rows [1 .. depth] (skip row 0 anchor!)
-    kernels::rms_norm_bf16(d_h_ + h, static_cast<const __nv_bfloat16*>(weights_->d_final_norm),
-                           d_x_, depth, h, c.rms_norm_eps, stream, d_xq_, d_dx_, d_sx_, 64, false);
-
-    // 5. Shared target lm_head with Dynamic Row-Indexed Active Draft Vocab (~33K rows -> ~1.0 ms!)
+    // 5. Shared target lm_head with Dynamic Row-Indexed Active Draft Vocab (~33K rows -> ~0.3 ms on TP=4!)
     const float pre_cap = c.softcap_after_corr ? 0.0f : c.final_logit_softcapping;
     const int shard_lo = target_->vocab_off;
 
@@ -660,28 +661,30 @@ void DFlash2Runtime::propose_body(
         kernels::linear_forward(weights_->sel_hidden_proj, d_x_, d_sel_h_, depth, stream, d_xq_, d_dx_, d_sx_, 64, false);
     }
 
-    auto* top_loc  = static_cast<kernels::TopKCand*>(d_top16_loc_);
-    auto* top_peer = static_cast<kernels::TopKCand*>(d_top16_peer_);
-    auto* top_mrg  = static_cast<kernels::TopKCand*>(d_top16_mrg_);
+    auto* top_loc = static_cast<kernels::TopKCand*>(d_top16_loc_);
+    auto* top_all = static_cast<kernels::TopKCand*>(d_top16_all_);
+    auto* top_mrg = static_cast<kernels::TopKCand*>(d_top16_mrg_);
+    const int b16_ws   = target_->vocab_block16 ? target_->world_size : 1;
+    const int b16_rank = target_->vocab_block16 ? target_->rank       : 0;
 
     if (!use_indexed) {
         kernels::lm_head_forward_f32(
             target_->lm_head, d_x_, d_logits_, depth,
             c.output_multiplier, pre_cap, stream, d_xq_, d_dx_, d_sx_, 64);
-        kernels::dflash2_extract_top16_shard(d_logits_, depth, target_->vocab_loc, shard_lo, top_loc, stream, nullptr);
+        kernels::dflash2_extract_top16_shard(d_logits_, depth, target_->vocab_loc, shard_lo, top_loc, stream, nullptr, b16_ws, b16_rank);
     } else if (d_active_count_ > 0) {
         kernels::lm_head_forward_indexed_f32(
             target_->lm_head, d_active_rows_, d_active_count_, d_x_, d_logits_, depth,
             c.output_multiplier, pre_cap, stream, d_xq_, d_dx_, d_sx_, 64);
-        kernels::dflash2_extract_top16_shard(d_logits_, depth, d_active_count_, shard_lo, top_loc, stream, d_active_rows_);
+        kernels::dflash2_extract_top16_shard(d_logits_, depth, d_active_count_, shard_lo, top_loc, stream, d_active_rows_, b16_ws, b16_rank);
     } else {
         MUSE_CUDA_CHECK(cudaMemsetAsync(top_loc, 0xFF, static_cast<size_t>(depth) * 16 * sizeof(kernels::TopKCand), stream));
     }
 
     const kernels::TopKCand* final_top16 = top_loc;
     if (comm_ && comm_->is_distributed()) {
-        comm_->ring_exchange_raw(top_loc, top_peer, static_cast<size_t>(depth) * 16 * sizeof(kernels::TopKCand), stream);
-        k_merge_top16_tp2<<<depth, 32, 0, stream>>>(top_loc, top_peer, top_mrg, depth);
+        comm_->ring_allgather_raw(top_loc, top_all, static_cast<size_t>(depth) * 16 * sizeof(kernels::TopKCand), stream);
+        k_merge_top16_multi<<<depth, 32, 0, stream>>>(top_all, top_mrg, depth, comm_->world_size());
         final_top16 = top_mrg;
     }
 
@@ -746,15 +749,15 @@ void DFlash2Runtime::propose(
     MUSE_CUDA_CHECK(cudaMemcpyAsync(d_kv_len_, h_kv_len_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     MUSE_CUDA_CHECK(cudaMemcpyAsync(d_meta_,   h_meta_pin_,   sizeof(kernels::DFlash2StepMeta), cudaMemcpyHostToDevice, stream));
 
-    // Full-Model DFlash2 CUDA Graph Capture & Replay (works identically on 1x AND 2x Spark!)
+    // Full-Model DFlash2 CUDA Graph Capture & Replay (works identically on 1x, 2x, AND 4x Spark!)
     if (enable_graphs_ && (!comm_ || !comm_->is_distributed() || comm_->ring_bulk_ok())) {
         const int kv_bucket = (kv_len_ < 512) ? 0 : 1;
-        const int kv_splits = (kv_bucket == 0) ? 1 : 4;
+        const int kv_splits = (kv_bucket == 0) ? 2 : 8;
         const int slot_par  = (comm_ && comm_->is_distributed()) ? comm_->next_slot() : 0;
-        const uint64_t gkey = (static_cast<uint64_t>(depth) << 32)
-                            | (static_cast<uint64_t>(use_indexed ? d_active_count_ : 0) << 8)
-                            | (static_cast<uint64_t>(want_alt ? 1 : 0) << 5)
-                            | (static_cast<uint64_t>(slot_par) << 4)
+        const uint64_t gkey = (static_cast<uint64_t>(depth) << 36)
+                            | (static_cast<uint64_t>(use_indexed ? d_active_count_ : 0) << 10)
+                            | (static_cast<uint64_t>(want_alt ? 1 : 0) << 6)
+                            | (static_cast<uint64_t>(slot_par & 3) << 2)
                             | static_cast<uint64_t>(kv_bucket);
         auto it = propose_graphs_.find(gkey);
         if (it == propose_graphs_.end()) {

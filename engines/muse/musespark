@@ -7,9 +7,9 @@ shift || true
 
 usage() {
   cat <<'EOF'
-musespark — 1x & 2x NVIDIA DGX Spark CLI for Muse-Glimmer-1.5-30B (All JANG Quants + DFlash2)
+musespark — 1x, 2x & 4x NVIDIA DGX Spark CLI for Muse-Glimmer-1.5-30B (All JANG Quants + DFlash2)
 
-Supports ALL Muse-Glimmer JANG quants on 1x Spark (TP=1) AND 2x Spark (TP=2 RoCEv2):
+Supports ALL Muse-Glimmer JANG quants on 1x (TP=1), 2x (TP=2), AND 4x (TP=4 800Gbps RoCEv2):
   - Muse-Glimmer-1.5-30B-UNCENSORED-JANG_6M    (6/8-bit + DFlash2)
   - Muse-Glimmer-1.5-30B-UNCENSORED-JANG_4M    (4/6/8-bit + DFlash2)
   - Muse-Glimmer-1.5-30B-UNCENSORED-JANGH2     (2-bit H32 Odd-Cubic + DFlash2)
@@ -17,20 +17,20 @@ Supports ALL Muse-Glimmer JANG quants on 1x Spark (TP=1) AND 2x Spark (TP=2 RoCE
   - Dense BF16 checkpoints
 
 Usage:
-  ./musespark discover [--nodes host0[,host1]] [--out fleet.conf]
-      Auto-detect 1 or 2 DGX Sparks and dual-rail ConnectX-7 RoCEv2 ports, writing fleet.conf.
+  ./musespark discover [--nodes host0[,host1[,host2,host3]]] [--out fleet.conf]
+      Auto-detect 1, 2, or 4 DGX Sparks and ConnectX-7 RoCEv2 topology, writing fleet.conf.
 
   ./musespark build [--arch 121a] [--remote host]
       Build libmusej.so, muse_bench, muse_worker, and muse_server via CMake.
 
   ./musespark start --model <path-to-model-dir> [options]
-      Boot muse_server (+ muse_worker on rank 1 when --tp 2) + OpenAI/Anthropic SSE HTTP frontend.
+      Boot muse_server (+ muse_worker on ranks 1..TP-1) + OpenAI/Anthropic SSE HTTP frontend.
       Options:
-        --tp <1|2>              Tensor parallel world size (default: from fleet.conf or 1)
+        --tp <1|2|4>            Tensor parallel world size (default: from fleet.conf or 1)
         --port <port>           Public OpenAI/Anthropic HTTP port (default: 8000)
         --backend-port <port>   Internal muse_server token-SSE port (default: 8090)
         --max-ctx <tokens>      Full-attention KV capacity (default: 65536; supports up to 262144+)
-        --chunk <tokens>        Prefill chunk size (default: 2048 on 1x, 4096 on 2x)
+        --chunk <tokens>        Prefill chunk size (default: 2048 on 1x, 4096 on 2x, 8192 on 4x)
         --model-name <id>       Exposed API model ID (default: basename of --model)
         --api-key <key>         Optional Bearer / x-api-key authentication
         --effort <level>        Default reasoning_effort: low|medium|high|xhigh (default: medium)
@@ -46,11 +46,11 @@ Usage:
   ./musespark status [--port 8000]
       Show per-Spark daemon status, MemAvailable, GPU clocks, and API /health telemetry.
 
-  ./musespark logs [0|1|http]
-      Show recent logs from rank 0 (muse_server), rank 1 (muse_worker), or HTTP frontend.
+  ./musespark logs [0|1|2|3|http]
+      Show recent logs from rank 0..3 (muse_server / muse_worker) or HTTP frontend.
 
-  ./musespark bench --model <path-to-model-dir> [--tp 1|2] [--max-tokens 128] [--prefill-len 8192]
-      Run muse_bench (AR + DFlash2 + cold prefill) on 1x or 2x Spark.
+  ./musespark bench --model <path-to-model-dir> [--tp 1|2|4] [--max-tokens 128] [--prefill-len 8192]
+      Run muse_bench (AR + DFlash2 + cold prefill) on 1x, 2x, or 4x Spark.
 EOF
 }
 
@@ -95,8 +95,9 @@ case "$CMD" in
     TARGET="${1:-0}"
     if [[ "$TARGET" == "http" || "$TARGET" == "front" ]]; then
       exec ssh -n -o StrictHostKeyChecking=no "$RANK0_SSH" "tail -n 60 $LOG_DIR/http.log"
-    elif [[ "$TARGET" == "1" ]]; then
-      exec ssh -n -o StrictHostKeyChecking=no "${RANK1_SSH:?RANK1_SSH not configured}" "tail -n 60 $LOG_DIR/rank1.log"
+    elif [[ "$TARGET" =~ ^[1-3]$ ]]; then
+      _var="RANK${TARGET}_SSH"
+      exec ssh -n -o StrictHostKeyChecking=no "${!_var:?${_var} not configured}" "tail -n 60 $LOG_DIR/rank${TARGET}.log"
     else
       exec ssh -n -o StrictHostKeyChecking=no "$RANK0_SSH" "tail -n 60 $LOG_DIR/rank0.log"
     fi

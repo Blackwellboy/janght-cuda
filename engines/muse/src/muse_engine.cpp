@@ -78,23 +78,24 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
     if (const char* e = std::getenv("MUSE_NO_GRAPHS")) {
         if (std::strcmp(e, "1") == 0) opts_.enable_graphs = false;
     }
-    if (opts_.world_size != 1 && opts_.world_size != 2) {
-        if (err) *err = "MuseEngine supports world_size in {1, 2}";
+    if (opts_.world_size != 1 && opts_.world_size != 2 && opts_.world_size != 4) {
+        if (err) *err = "MuseEngine supports world_size in {1, 2, 4}";
         return false;
     }
 
     MUSE_CUDA_CHECK(cudaSetDevice(0));
     MUSE_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
 
-    // 1. Initialize 1x or 2x Spark ConnectX-7 RoCEv2 transport FIRST
-    if (opts_.world_size == 2) {
+    // 1. Initialize 1x, 2x, or 4x Spark ConnectX-7 RoCEv2 transport FIRST
+    if (opts_.world_size > 1) {
         comm::CommConfig ccfg;
-        ccfg.rank       = opts_.rank;
-        ccfg.world_size = opts_.world_size;
-        ccfg.peer_ip    = opts_.peer_ip;
-        ccfg.tcp_port   = opts_.tcp_port;
-        ccfg.ib_devs    = opts_.ib_devs;
-        ccfg.max_buf_bytes = comm::kDefaultBufBytes;
+        ccfg.rank         = opts_.rank;
+        ccfg.world_size   = opts_.world_size;
+        ccfg.peer_ip      = opts_.peer_ip;
+        ccfg.all_peer_ips = opts_.all_peer_ips;
+        ccfg.tcp_port     = opts_.tcp_port;
+        ccfg.ib_devs      = opts_.ib_devs;
+        ccfg.max_buf_bytes = (opts_.world_size == 4) ? comm::kTp4BufBytes : comm::kDefaultBufBytes;
         if (!comm_.init(ccfg, err)) {
             destroy();
             return false;
@@ -131,11 +132,20 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
         }
     }
 
-    // 4. Allocate KV cache:
-    //    - 39 SWA layers: circular ring [kv_heads_loc, swa_cap_, 128] (~39 MiB/rank on TP=2!)
-    //    - 13 Full NoPE layers: linear [kv_heads_loc, full_cap_, 128] (~6.5 MiB per 1K tok/rank!)
+    // 4. Determine prefill chunk size BEFORE allocating KV caches so SWA ring capacity
+    //    strictly exceeds `sliding_window + max_chunk_` (zero intra-chunk ring overwrite!).
+    if (opts_.prefill_chunk <= 0) {
+        opts_.prefill_chunk = (opts_.world_size == 4) ? 8192 : ((opts_.world_size == 2) ? 4096 : 2048);
+    }
+    max_chunk_ = std::max(64, opts_.prefill_chunk);
+
+    // 5. Allocate KV cache:
+    //    - 39 SWA layers: circular ring [kv_heads_loc, swa_cap_, 128]
+    //      Capacity = `sliding_window + max_chunk_ + 64` so a single prefill chunk NEVER
+    //      overwrites its own earlier tokens before FlashAttention reads them!
+    //    - 13 Full NoPE layers: linear [kv_heads_loc, full_cap_, 128] (~3.3 MiB per 1K tok/rank on TP=4!)
     const auto& c = weights_.cfg;
-    swa_cap_  = c.sliding_window + 64; // 2112
+    swa_cap_  = c.sliding_window + max_chunk_ + 64;
     full_cap_ = std::max(4096, opts_.max_ctx);
     d_k_cache_.resize(c.num_layers, nullptr);
     d_v_cache_.resize(c.num_layers, nullptr);
@@ -148,17 +158,11 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
         kv_bytes += 2 * nb;
     }
 
-    // 5. Allocate activation & INT8 pre-quantization scratch
-    //    On 2x Spark TP=2, auto-bump default 2048 chunk -> 4096 so FP8 GEMMs saturate peak 202 TFLOPS
-    //    on half-width N=9984 and halve RoCE barrier count (fits cleanly inside 64 MiB RoCE slot = 54.5 MiB!)
-    if (opts_.world_size == 2 && opts_.prefill_chunk == 2048) {
-        opts_.prefill_chunk = 4096;
-    }
-    max_chunk_ = std::max(64, opts_.prefill_chunk);
+    // 6. Allocate activation & INT8 pre-quantization scratch
     const int h = c.hidden_size;
     const int max_k = std::max(h, weights_.inter_loc);
     const int max_verify = 32;
-    const int n_taps = dflash2_.active() ? dflash2_.num_taps() : 1;
+    const int tap_w_loc = dflash2_.active() ? dflash2_.tap_k_loc() : h;
 
     MUSE_CUDA_CHECK(cudaMalloc(&d_tokens_,    max_chunk_ * sizeof(int32_t)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_positions_, max_chunk_ * sizeof(int32_t)));
@@ -172,7 +176,7 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
     MUSE_CUDA_CHECK(cudaMalloc(&d_attn_,      static_cast<size_t>(max_chunk_) * weights_.q_out_loc * 2));
     MUSE_CUDA_CHECK(cudaMalloc(&d_o_,         static_cast<size_t>(max_chunk_) * h * 2));
     MUSE_CUDA_CHECK(cudaMalloc(&d_act_,       static_cast<size_t>(max_chunk_) * weights_.inter_loc * 2));
-    MUSE_CUDA_CHECK(cudaMalloc(&d_taps_,      static_cast<size_t>(max_chunk_) * n_taps * h * 2));
+    MUSE_CUDA_CHECK(cudaMalloc(&d_taps_,      static_cast<size_t>(max_chunk_) * tap_w_loc * 2));
     MUSE_CUDA_CHECK(cudaMalloc(&d_logits_,    static_cast<size_t>(max_verify) * weights_.vocab_loc * sizeof(float)));
     MUSE_CUDA_CHECK(cudaMalloc(&d_split_buf_, static_cast<size_t>(max_verify) * weights_.q_heads_loc * 32 * 130 * sizeof(float)));
 
@@ -262,6 +266,21 @@ void MuseEngine::forward_rows_body(
     const float attn_scale = c.qk_scale_factor / std::sqrt(static_cast<float>(c.head_dim));
     const int n_taps = dflash2_.active() ? dflash2_.num_taps() : 0;
 
+    static const bool do_prof = []() {
+        const char* e = std::getenv("MUSE_PROFILE");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool prof = do_prof && (d_start_pos_ptr == nullptr) && (opts_.rank == 0);
+    double t_emb = 0, t_qkva = 0, t_rope = 0, t_attn = 0, t_oproj = 0, t_ar1 = 0, t_mlp = 0, t_down = 0, t_ar2 = 0, t_taps = 0, t_head = 0;
+    auto mark = [&](double& acc, Clock::time_point& tp) {
+        if (!prof) return;
+        cudaStreamSynchronize(stream_);
+        auto now = Clock::now();
+        acc += std::chrono::duration<double, std::milli>(now - tp).count();
+        tp = now;
+    };
+    Clock::time_point tp = prof ? Clock::now() : Clock::time_point{};
+
     const bool use_fp8_prefill = (M >= 64) && kernels::fp8_prefill_enabled();
     if (use_fp8_prefill) kernels::fp8_prefill_invalidate_x_cache();
 
@@ -275,6 +294,7 @@ void MuseEngine::forward_rows_body(
         use_fp8_prefill ? nullptr : d_xq_,
         use_fp8_prefill ? nullptr : d_dx_,
         use_fp8_prefill ? nullptr : d_sx_, 64, false);
+    mark(t_emb, tp);
 
     // 2. 52 Muse-Glimmer Transformer Layers
     for (int i = 0; i < c.num_layers; ++i) {
@@ -295,6 +315,7 @@ void MuseEngine::forward_rows_body(
                 use_fp8_prefill ? nullptr : d_dx_,
                 use_fp8_prefill ? nullptr : d_sx_, 64);
         }
+        mark(t_qkva, tp);
 
         // 2b. Fused Per-Head QK-Norm + Half-Split RoPE (or NoPE) + Circular/Linear KV Store!
         const int kv_cap = l.is_sliding ? swa_cap_ : full_cap_;
@@ -307,15 +328,18 @@ void MuseEngine::forward_rows_body(
             d_k_cache_[i], d_v_cache_[i],
             M, weights_.q_heads_loc, weights_.kv_heads_loc, c.head_dim,
             kv_cap, l.is_sliding, c.rms_norm_eps, stream_, d_start_pos_ptr);
+        mark(t_rope, tp);
 
-        // 2c. Fused GQA Attention (Blackwell TC Flash Prefill / Split-KV Decode / Tree Verify) + Sigmoid Gate!
+        // 2c. Fused GQA Attention (Blackwell TC Flash Prefill / Split-KV Decode / Exact 0-ULP Tree Verify) + Sigmoid Gate!
         kernels::gated_gqa_attention(
             d_q_, d_k_cache_[i], d_v_cache_[i], d_agate_, d_attn_, d_split_buf_,
             M, weights_.q_heads_loc, weights_.kv_heads_loc, c.head_dim,
             kv_cap, start_pos, l.is_sliding ? c.sliding_window : 0,
             l.is_sliding, /*is_causal=*/true, attn_scale, stream_,
             has_tree_mask ? d_tree_mask_ : nullptr, /*block_ctx_len=*/-1,
-            d_start_pos_ptr, l.is_sliding ? swa_splits : full_splits);
+            d_start_pos_ptr, l.is_sliding ? swa_splits : full_splits,
+            has_positions ? d_positions_ : nullptr);
+        mark(t_attn, tp);
 
         // 2d + 2e. O projection + Dual-Eps Sandwich Residual Norm #1 + Pre-FF Norm
         const bool mlp_is_jangh = (l.gate_proj.kind == QuantKind::Jangh);
@@ -328,23 +352,25 @@ void MuseEngine::forward_rows_body(
                 d_norm_, M, c.post_norm_eps, c.rms_norm_eps,
                 /*in_is_h32=*/false, /*next_is_h32=*/mlp_is_jangh,
                 /*write_fp8=*/true, stream_, &l.gate_proj)) {
-            // 1x Spark: Fused O-GEMM + Sandwich #1 -> Direct FP8 (+ H32!) + prefetched gate_proj!
+            mark(t_oproj, tp);
         } else if (use_fp8_prefill && comm_.is_distributed() && comm_.ring_bulk_ok()) {
-            // 2x Spark Zero-Copy RoCE + Fused Reduce+Sandwich -> Direct FP8 (+ H32!) + prefetched gate_proj!
-            const size_t nbytes = static_cast<size_t>(M) * h * sizeof(__nv_bfloat16);
-            __nv_bfloat16* o_dst = comm_.ring_send_bf16(nbytes);
-            if (!o_dst) o_dst = d_o_;
-            kernels::fp8_prefill_linear(l.o_proj, d_attn_, o_dst, nullptr, M, 1.0f, 0.0f, false, false, stream_, &l.gate_proj);
-            void* x_fp8 = nullptr; float* sx_fp8 = nullptr; int M_pad = 0;
-            kernels::fp8_prefill_get_x_buf(M, h, &x_fp8, &sx_fp8, &M_pad);
-            if (comm_.allreduce_sandwich_norm_to_fp8(
-                    o_dst, d_x_,
+            kernels::Fp8PrefillRaw raw{};
+            if (kernels::fp8_prefill_linear_raw(l.o_proj, d_attn_, M, false, raw, stream_, &l.gate_proj)) {
+                mark(t_oproj, tp);
+                const bool ar_ok = comm_.allreduce_sandwich_norm_to_fp8(
+                    raw.d_c0, d_x_,
                     static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
                     static_cast<const __nv_bfloat16*>(l.d_pre_ff_norm),
-                    d_norm_, x_fp8, sx_fp8, M, M_pad, h,
-                    c.post_norm_eps, c.rms_norm_eps, mlp_is_jangh, /*write_fp8=*/true, stream_)) {
-                kernels::fp8_prefill_mark_x_ready(d_norm_, M, h, mlp_is_jangh);
+                    d_norm_, raw.d_x_fp8, raw.d_sx_alt, M, raw.M_pad, h,
+                    c.post_norm_eps, c.rms_norm_eps, mlp_is_jangh, /*write_fp8=*/true, stream_,
+                    raw.d_sx, raw.d_sw);
+                kernels::fp8_prefill_finish_raw(raw, d_norm_, M, h, mlp_is_jangh, ar_ok, stream_);
             } else {
+                const size_t nbytes = static_cast<size_t>(M) * h * sizeof(__nv_bfloat16);
+                __nv_bfloat16* o_dst = comm_.ring_send_bf16(nbytes);
+                if (!o_dst) o_dst = d_o_;
+                kernels::fp8_prefill_linear(l.o_proj, d_attn_, o_dst, nullptr, M, 1.0f, 0.0f, false, false, stream_, &l.gate_proj);
+                mark(t_oproj, tp);
                 comm_.allreduce_sandwich_norm_bf16(
                     o_dst, d_x_,
                     static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
@@ -352,6 +378,7 @@ void MuseEngine::forward_rows_body(
                     d_norm_, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
                     nullptr, nullptr, nullptr, 64, false);
             }
+            mark(t_ar1, tp);
         } else {
             if (!use_fp8_prefill) {
                 kernels::quantize_bf16_to_q8(d_attn_, d_xq_, d_dx_, d_sx_, M, weights_.q_out_loc, 64, stream_);
@@ -364,6 +391,7 @@ void MuseEngine::forward_rows_body(
                     use_fp8_prefill ? nullptr : d_dx_,
                     use_fp8_prefill ? nullptr : d_sx_, 64, false);
             }
+            mark(t_oproj, tp);
             comm_.allreduce_sandwich_norm_bf16(
                 d_o_, d_x_,
                 static_cast<const __nv_bfloat16*>(l.d_post_attn_norm),
@@ -371,6 +399,7 @@ void MuseEngine::forward_rows_body(
                 d_norm_, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
                 mlp_need_q8 ? d_xq_ : nullptr, mlp_need_q8 ? d_dx_ : nullptr, mlp_need_q8 ? d_sx_ : nullptr,
                 64, /*next_h32=*/(!use_fp8_prefill) && mlp_is_jangh);
+            mark(t_ar1, tp);
         }
 
         // 2f. Fused Gate + Up + SwiGLU (Wave M3c: overlaps down_proj dequant behind up_proj GEMM + SwiGLU!)
@@ -389,6 +418,7 @@ void MuseEngine::forward_rows_body(
                 /*fuse_out_h32=*/down_is_jangh,
                 down_need_q8 ? d_xq_ : nullptr, down_need_q8 ? d_dx_ : nullptr, down_need_q8 ? d_sx_ : nullptr, 64);
         }
+        mark(t_mlp, tp);
 
         // 2g + 2h. Down projection + Dual-Eps Sandwich Residual Norm #2 + Next in_norm (or final_norm!)
         const __nv_bfloat16* next_nw = nullptr;
@@ -411,29 +441,31 @@ void MuseEngine::forward_rows_body(
                 next_nw, next_no, M, c.post_norm_eps, c.rms_norm_eps,
                 /*in_is_h32=*/down_is_jangh, /*next_is_h32=*/false,
                 /*write_fp8=*/has_next_layer, stream_, next_q)) {
-            // 1x Spark: Fused Down-GEMM + Sandwich #2 -> Direct FP8 for layer i+1 (or BF16 final_norm) + prefetched next q_proj!
+            mark(t_down, tp);
         } else if (use_fp8_prefill && comm_.is_distributed() && comm_.ring_bulk_ok()) {
-            // 2x Spark Zero-Copy RoCE + Fused Reduce+Sandwich #2 -> Direct FP8 for layer i+1 + prefetched next q_proj!
-            const size_t nbytes = static_cast<size_t>(M) * h * sizeof(__nv_bfloat16);
-            __nv_bfloat16* o_dst = comm_.ring_send_bf16(nbytes);
-            if (!o_dst) o_dst = d_o_;
-            kernels::fp8_prefill_linear(l.down_proj, d_act_, o_dst, nullptr, M, 1.0f, 0.0f, down_is_jangh, false, stream_, next_q);
-            void* x_fp8 = nullptr; float* sx_fp8 = nullptr; int M_pad = 0;
-            kernels::fp8_prefill_get_x_buf(M, h, &x_fp8, &sx_fp8, &M_pad);
-            if (comm_.allreduce_sandwich_norm_to_fp8(
-                    o_dst, d_x_,
+            kernels::Fp8PrefillRaw raw{};
+            if (kernels::fp8_prefill_linear_raw(l.down_proj, d_act_, M, down_is_jangh, raw, stream_, next_q)) {
+                mark(t_down, tp);
+                const bool ar_ok = comm_.allreduce_sandwich_norm_to_fp8(
+                    raw.d_c0, d_x_,
                     static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
-                    next_nw, next_no, x_fp8, sx_fp8, M, M_pad, h,
-                    c.post_norm_eps, c.rms_norm_eps, /*next_h32=*/false, /*write_fp8=*/has_next_layer, stream_)) {
-                if (has_next_layer) kernels::fp8_prefill_mark_x_ready(d_norm_, M, h, false);
-                else                kernels::fp8_prefill_invalidate_x_cache();
+                    next_nw, next_no, raw.d_x_fp8, raw.d_sx_alt, M, raw.M_pad, h,
+                    c.post_norm_eps, c.rms_norm_eps, /*next_h32=*/false, /*write_fp8=*/has_next_layer, stream_,
+                    raw.d_sx, raw.d_sw);
+                kernels::fp8_prefill_finish_raw(raw, has_next_layer ? d_norm_ : nullptr, M, h, false, ar_ok && has_next_layer, stream_);
             } else {
+                const size_t nbytes = static_cast<size_t>(M) * h * sizeof(__nv_bfloat16);
+                __nv_bfloat16* o_dst = comm_.ring_send_bf16(nbytes);
+                if (!o_dst) o_dst = d_o_;
+                kernels::fp8_prefill_linear(l.down_proj, d_act_, o_dst, nullptr, M, 1.0f, 0.0f, down_is_jangh, false, stream_, next_q);
+                mark(t_down, tp);
                 comm_.allreduce_sandwich_norm_bf16(
                     o_dst, d_x_,
                     static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
                     next_nw, next_no, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
                     nullptr, nullptr, nullptr, 64, false);
             }
+            mark(t_ar2, tp);
         } else {
             if (!(use_fp8_prefill && kernels::fp8_prefill_linear(
                       l.down_proj, d_act_, d_o_, nullptr, M, 1.0f, 0.0f, down_is_jangh, false, stream_, next_q))) {
@@ -442,11 +474,13 @@ void MuseEngine::forward_rows_body(
                     down_need_q8 ? d_xq_ : nullptr, down_need_q8 ? d_dx_ : nullptr, down_need_q8 ? d_sx_ : nullptr,
                     64, /*x_is_h32=*/(!use_fp8_prefill) && down_is_jangh);
             }
+            mark(t_down, tp);
             comm_.allreduce_sandwich_norm_bf16(
                 d_o_, d_x_,
                 static_cast<const __nv_bfloat16*>(l.d_post_ff_norm),
                 next_nw, next_no, M, h, c.post_norm_eps, c.rms_norm_eps, stream_,
                 n_q8, n_dx, n_sx, 64, false);
+            mark(t_ar2, tp);
         }
 
         // 2i. Capture DFlash2 target tap if layer `i` is in `target_layer_ids`!
@@ -454,15 +488,18 @@ void MuseEngine::forward_rows_body(
             const auto& tids = dflash_weights_.cfg.target_layer_ids;
             for (int ti = 0; ti < n_taps; ++ti) {
                 if (tids[ti] == i) {
-                    kernels::copy_tap_slice_bf16(d_x_, d_taps_, M, h, ti, n_taps, stream_);
+                    kernels::copy_tap_slice_bf16(
+                        d_x_, d_taps_, M, h, ti, n_taps, stream_,
+                        dflash2_.tap_k_off(), dflash2_.tap_k_loc());
                     break;
                 }
             }
         }
+        mark(t_taps, tp);
     }
     if (use_fp8_prefill) kernels::fp8_prefill_invalidate_x_cache();
 
-    // 3. LM-Head on last `need_logits` rows (sharded TP=2 vocab + fused output_multiplier + softcap!)
+    // 3. LM-Head on last `need_logits` rows (sharded vocab + fused output_multiplier + softcap!)
     if (need_logits > 0) {
         const int row_off = M - need_logits;
         const __nv_bfloat16* h_head = d_norm_ + static_cast<size_t>(row_off) * h;
@@ -471,6 +508,13 @@ void MuseEngine::forward_rows_body(
             weights_.lm_head, h_head, d_logits_, need_logits,
             c.output_multiplier, c.final_logit_softcapping, stream_,
             d_xq_, d_dx_, d_sx_, 64);
+    }
+    mark(t_head, tp);
+    if (prof) {
+        double tot = t_emb + t_qkva + t_rope + t_attn + t_oproj + t_ar1 + t_mlp + t_down + t_ar2 + t_taps + t_head;
+        std::printf("  [PROF M=%4d pos=%5d] tot=%6.1fms | emb=%.1f qkva=%.1f rope=%.1f attn=%.1f o=%.1f ar1=%.1f mlp=%.1f dn=%.1f ar2=%.1f tap=%.1f head=%.1f\n",
+                    M, start_pos, tot, t_emb, t_qkva, t_rope, t_attn, t_oproj, t_ar1, t_mlp, t_down, t_ar2, t_taps, t_head);
+        std::fflush(stdout);
     }
 }
 
@@ -506,12 +550,12 @@ void MuseEngine::forward_rows(
             : ((bucket == 0) ? 4 : ((bucket == 1) ? 8 : ((bucket == 2) ? 12 : 16)));
 
         const int slot_par = comm_.is_distributed() ? comm_.next_slot() : 0;
-        const uint64_t gkey = (static_cast<uint64_t>(M) << 20)
-                            | (static_cast<uint64_t>(need_logits) << 12)
-                            | (static_cast<uint64_t>(capture_taps ? 1 : 0) << 11)
-                            | (static_cast<uint64_t>(h_positions ? 1 : 0) << 10)
-                            | (static_cast<uint64_t>(h_tree_mask ? 1 : 0) << 9)
-                            | (static_cast<uint64_t>(slot_par) << 8)
+        const uint64_t gkey = (static_cast<uint64_t>(M) << 24)
+                            | (static_cast<uint64_t>(need_logits) << 16)
+                            | (static_cast<uint64_t>(capture_taps ? 1 : 0) << 15)
+                            | (static_cast<uint64_t>(h_positions ? 1 : 0) << 14)
+                            | (static_cast<uint64_t>(h_tree_mask ? 1 : 0) << 13)
+                            | (static_cast<uint64_t>(slot_par & 3) << 8)
                             | static_cast<uint64_t>(bucket);
 
         auto it = fwd_graphs_.find(gkey);
@@ -559,25 +603,31 @@ void MuseEngine::sample_rows(
     auto* d_pkt  = static_cast<kernels::RowFilterPacket*>(d_pkt_);
     auto* h_best = static_cast<kernels::TopKCand*>(h_best_);
     auto* h_pkt  = static_cast<kernels::RowFilterPacket*>(h_pkt_);
+    const int b16_ws   = weights_.vocab_block16 ? weights_.world_size : 1;
+    const int b16_rank = weights_.vocab_block16 ? weights_.rank       : 0;
 
     kernels::sample_shard_rows(
         d_logits_ + static_cast<size_t>(logit_row_off) * weights_.vocab_loc,
         M, weights_.vocab_loc, weights_.vocab_off,
         params.temperature, params.seed, start_step_pos,
         params.top_k, params.top_p, params.min_p,
-        d_best, filtered ? d_pkt : nullptr, stream_);
+        d_best, filtered ? d_pkt : nullptr, stream_, b16_ws, b16_rank);
 
+    const int ws = comm_.world_size();
     if (!filtered) {
         MUSE_CUDA_CHECK(cudaMemcpyAsync(h_best, d_best, M * sizeof(kernels::TopKCand), cudaMemcpyDeviceToHost, stream_));
         MUSE_CUDA_CHECK(cudaStreamSynchronize(stream_));
         h_out_tokens.resize(M);
         if (comm_.is_distributed()) {
-            std::vector<kernels::TopKCand> peer(M);
-            comm_.exchange_small(h_best, peer.data(), M * sizeof(kernels::TopKCand));
+            std::vector<kernels::TopKCand> all_best(static_cast<size_t>(ws) * M);
+            comm_.allgather_small(h_best, all_best.data(), static_cast<size_t>(M) * sizeof(kernels::TopKCand));
             for (int r = 0; r < M; ++r) {
-                const auto& a = (opts_.rank == 0) ? h_best[r] : peer[r];
-                const auto& b = (opts_.rank == 0) ? peer[r]   : h_best[r];
-                h_out_tokens[r] = (b.val > a.val || (b.val == a.val && b.id < a.id)) ? b.id : a.id;
+                kernels::TopKCand best = all_best[r];
+                for (int rk = 1; rk < ws; ++rk) {
+                    const auto& c = all_best[static_cast<size_t>(rk) * M + r];
+                    if (c.val > best.val || (c.val == best.val && c.id < best.id)) best = c;
+                }
+                h_out_tokens[r] = best.id;
             }
         } else {
             for (int r = 0; r < M; ++r) h_out_tokens[r] = h_best[r].id;
@@ -587,18 +637,18 @@ void MuseEngine::sample_rows(
         MUSE_CUDA_CHECK(cudaStreamSynchronize(stream_));
         h_out_tokens.resize(M);
         if (comm_.is_distributed()) {
-            std::vector<kernels::RowFilterPacket> peer(M);
-            comm_.exchange_small(h_pkt, peer.data(), M * sizeof(kernels::RowFilterPacket));
+            std::vector<kernels::RowFilterPacket> all_pkts(static_cast<size_t>(ws) * M);
+            comm_.allgather_small(h_pkt, all_pkts.data(), static_cast<size_t>(M) * sizeof(kernels::RowFilterPacket));
+            kernels::RowFilterPacket row_pkts[comm::kMaxWorld];
             for (int r = 0; r < M; ++r) {
-                const auto& p0 = (opts_.rank == 0) ? h_pkt[r] : peer[r];
-                const auto& p1 = (opts_.rank == 0) ? peer[r]  : h_pkt[r];
+                for (int rk = 0; rk < ws; ++rk) row_pkts[rk] = all_pkts[static_cast<size_t>(rk) * M + r];
                 h_out_tokens[r] = kernels::merge_filter_packets_host(
-                    p0, &p1, params.temperature, params.top_k, params.top_p, params.min_p, params.seed, start_step_pos + r);
+                    row_pkts, ws, params.temperature, params.top_k, params.top_p, params.min_p, params.seed, start_step_pos + r);
             }
         } else {
             for (int r = 0; r < M; ++r) {
                 h_out_tokens[r] = kernels::merge_filter_packets_host(
-                    h_pkt[r], nullptr, params.temperature, params.top_k, params.top_p, params.min_p, params.seed, start_step_pos + r);
+                    &h_pkt[r], 1, params.temperature, params.top_k, params.top_p, params.min_p, params.seed, start_step_pos + r);
             }
         }
     }
@@ -614,7 +664,7 @@ void MuseEngine::promote_tree_fork(int pos, int src_row, int dst_row, bool has_t
             pos + src_row, pos + dst_row, weights_.layers[i].is_sliding, stream_);
     }
     if (has_taps && dflash2_.active()) {
-        const size_t row_bytes = static_cast<size_t>(dflash2_.num_taps()) * c.hidden_size * sizeof(__nv_bfloat16);
+        const size_t row_bytes = static_cast<size_t>(dflash2_.tap_k_loc()) * sizeof(__nv_bfloat16);
         MUSE_CUDA_CHECK(cudaMemcpyAsync(
             reinterpret_cast<uint8_t*>(d_taps_) + static_cast<size_t>(dst_row) * row_bytes,
             reinterpret_cast<const uint8_t*>(d_taps_) + static_cast<size_t>(src_row) * row_bytes,

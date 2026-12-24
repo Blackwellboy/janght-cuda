@@ -16,6 +16,21 @@ static std::vector<std::string> split_csv(const std::string& s) {
     return out;
 }
 
+static void parse_peers_arg(const std::string& s, muse::EngineOptions& opts) {
+    auto items = split_csv(s);
+    opts.all_peer_ips.clear();
+    for (const auto& it : items) {
+        size_t col = it.find(':');
+        if (col != std::string::npos) {
+            opts.all_peer_ips.push_back(it.substr(0, col));
+            opts.tcp_port = std::atoi(it.substr(col + 1).c_str());
+        } else {
+            opts.all_peer_ips.push_back(it);
+        }
+    }
+    if (!opts.all_peer_ips.empty() && opts.peer_ip.empty()) opts.peer_ip = opts.all_peer_ips[0];
+}
+
 int main(int argc, char** argv) {
     muse::EngineOptions opts;
     opts.rank = 1;
@@ -29,6 +44,7 @@ int main(int argc, char** argv) {
         else if (a == "--rank")       opts.rank = std::atoi(next().c_str());
         else if (a == "--world-size") opts.world_size = std::atoi(next().c_str());
         else if (a == "--peer-ip")    opts.peer_ip = next();
+        else if (a == "--peers")      parse_peers_arg(next(), opts);
         else if (a == "--tcp-port")   opts.tcp_port = std::atoi(next().c_str());
         else if (a == "--verbs")      opts.ib_devs = split_csv(next());
         else if (a == "--max-ctx")    opts.max_ctx = std::atoi(next().c_str());
@@ -37,7 +53,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.model_dir.empty()) {
-        std::fprintf(stderr, "Usage: muse_worker --model <dir> --rank 1 --world-size 2 --peer-ip <r0_ip> [--tcp-port 29720] [--verbs dev0,dev1]\n");
+        std::fprintf(stderr, "Usage: muse_worker --model <dir> --rank <1..3> --world-size <2|4> (--peer-ip <r0_ip> | --peers ip0:p,...) [--tcp-port 29720] [--verbs dev0,dev1]\n");
         return 2;
     }
 

@@ -109,16 +109,20 @@ while IFS= read -r _l || [[ -n "$_l" ]]; do
 done < "$FLEET_CONF"
 
 TP="${TP_OVERRIDE:-$WORLD_SIZE}"
-if [[ "$TP" != "1" && "$TP" != "2" ]]; then
-  echo "Error: --tp must be 1 or 2 (got $TP)" >&2
+if [[ "$TP" != "1" && "$TP" != "2" && "$TP" != "4" ]]; then
+  echo "Error: --tp must be 1, 2, or 4 (got $TP)" >&2
   exit 1
 fi
 if [[ "$TP" == "2" && -z "${RANK1_SSH:-}" ]]; then
   echo "Error: --tp 2 requires RANK1_SSH in $FLEET_CONF" >&2
   exit 1
 fi
+if [[ "$TP" == "4" && ( -z "${RANK1_SSH:-}" || -z "${RANK2_SSH:-}" || -z "${RANK3_SSH:-}" ) ]]; then
+  echo "Error: --tp 4 requires RANK0_SSH..RANK3_SSH in $FLEET_CONF" >&2
+  exit 1
+fi
 
-CHUNK_VAL="${PREFILL_CHUNK:-$([[ "$TP" == "2" ]] && echo 4096 || echo 2048)}"
+CHUNK_VAL="${PREFILL_CHUNK:-$([[ "$TP" == "4" ]] && echo 8192 || ([[ "$TP" == "2" ]] && echo 4096 || echo 2048))}"
 RANK0_HOST="${RANK0_SSH##*@}"
 REMOTE_MODEL_DIR="${MODEL_DIR/#\~\//\$HOME/}"
 echo "$HTTP_PORT" > "$ROOT_DIR/.last_http_port" 2>/dev/null || true
@@ -128,7 +132,8 @@ DF_FLAG=""
 
 echo "[musespark] Syncing binaries & stopping any prior Muse processes (TP=${TP})..."
 HOSTS=("$RANK0_SSH")
-[[ "$TP" == "2" ]] && HOSTS+=("$RANK1_SSH")
+[[ "$TP" -ge 2 ]] && HOSTS+=("$RANK1_SSH")
+[[ "$TP" == "4" ]] && HOSTS+=("$RANK2_SSH" "$RANK3_SSH")
 
 PIDS=()
 for idx in "${!HOSTS[@]}"; do
@@ -155,9 +160,19 @@ done
 for p in "${PIDS[@]}"; do wait "$p"; done
 
 T0=$SECONDS
-if [[ "$TP" == "2" ]]; then
+if [[ "$TP" == "4" ]]; then
+  R0_IP="${RANK0_CTRL_IP:-${RANK1_PEER_IP:-$RANK0_HOST}}"
+  for r in 1 2 3; do
+    _v="RANK${r}_SSH"
+    ssh -n -f -o StrictHostKeyChecking=no "${!_v}" \
+      "LD_LIBRARY_PATH=$BIN_DIR:\${LD_LIBRARY_PATH:-} setsid $BIN_DIR/muse_worker --model \"$REMOTE_MODEL_DIR\" --rank $r --world-size 4 --peer-ip $R0_IP --tcp-port $TCP_PORT --max-ctx $MAX_CTX --chunk $CHUNK_VAL $DF_FLAG > $LOG_DIR/rank${r}.log 2>&1 < /dev/null & echo \$! > $RUN_DIR/rank${r}.pid" >/dev/null 2>&1
+  done
+  sleep 0.5
+  ssh -n -f -o StrictHostKeyChecking=no "$RANK0_SSH" \
+    "LD_LIBRARY_PATH=$BIN_DIR:\${LD_LIBRARY_PATH:-} setsid $BIN_DIR/muse_server --model \"$REMOTE_MODEL_DIR\" --rank 0 --world-size 4 --peer-ip $R0_IP --tcp-port $TCP_PORT --max-ctx $MAX_CTX --chunk $CHUNK_VAL --host 127.0.0.1 --port $BACKEND_PORT --model-name \"$MODEL_NAME\" $DF_FLAG > $LOG_DIR/rank0.log 2>&1 < /dev/null & echo \$! > $RUN_DIR/rank0.pid" >/dev/null 2>&1
+elif [[ "$TP" == "2" ]]; then
   ssh -n -f -o StrictHostKeyChecking=no "$RANK1_SSH" \
-    "LD_LIBRARY_PATH=$BIN_DIR:\${LD_LIBRARY_PATH:-} setsid $BIN_DIR/muse_worker --model \"$REMOTE_MODEL_DIR\" --world-size 2 --peer-ip $RANK1_PEER_IP --tcp-port $TCP_PORT --verbs $RANK1_VERBS --max-ctx $MAX_CTX --chunk $CHUNK_VAL $DF_FLAG > $LOG_DIR/rank1.log 2>&1 < /dev/null & echo \$! > $RUN_DIR/rank1.pid" >/dev/null 2>&1
+    "LD_LIBRARY_PATH=$BIN_DIR:\${LD_LIBRARY_PATH:-} setsid $BIN_DIR/muse_worker --model \"$REMOTE_MODEL_DIR\" --rank 1 --world-size 2 --peer-ip $RANK1_PEER_IP --tcp-port $TCP_PORT --verbs $RANK1_VERBS --max-ctx $MAX_CTX --chunk $CHUNK_VAL $DF_FLAG > $LOG_DIR/rank1.log 2>&1 < /dev/null & echo \$! > $RUN_DIR/rank1.pid" >/dev/null 2>&1
   sleep 0.5
   ssh -n -f -o StrictHostKeyChecking=no "$RANK0_SSH" \
     "LD_LIBRARY_PATH=$BIN_DIR:\${LD_LIBRARY_PATH:-} setsid $BIN_DIR/muse_server --model \"$REMOTE_MODEL_DIR\" --world-size 2 --peer-ip $RANK0_PEER_IP --tcp-port $TCP_PORT --verbs $RANK0_VERBS --max-ctx $MAX_CTX --chunk $CHUNK_VAL --host 127.0.0.1 --port $BACKEND_PORT --model-name \"$MODEL_NAME\" $DF_FLAG > $LOG_DIR/rank0.log 2>&1 < /dev/null & echo \$! > $RUN_DIR/rank0.pid" >/dev/null 2>&1

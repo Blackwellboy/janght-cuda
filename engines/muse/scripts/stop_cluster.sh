@@ -17,7 +17,7 @@ while IFS= read -r _l || [[ -n "$_l" ]]; do
   [[ "$_l" =~ ^[[:space:]]*([A-Z0-9_]+)=([^[:space:]]+)[[:space:]]*$ ]] && printf -v "${BASH_REMATCH[1]}" '%s' "${BASH_REMATCH[2]}"
 done < "$FLEET_CONF"
 
-for r in 0 1; do
+for r in 0 1 2 3; do
   ssh_var="RANK${r}_SSH"
   host="${!ssh_var:-}"
   [[ -n "$host" ]] || continue

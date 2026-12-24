@@ -387,11 +387,12 @@ static __device__ __forceinline__ float block_sum_256_f(float v) {
 }
 
 // ============================================================================
-// 4b. Wave M3c: Vectorized Fused SwiGLU + RowRescale -> Direct Row-FP8!
-//     - Affine (!apply_h32): uint4 BF16 reads + float4 scale reads + uint2 (8B) FP8 writes!
-//     - JANGH2 (apply_h32):  warp-register H32 + 4B coalesced packed FP8 writes!
+// 4b. Wave M5c: SMEM-Cached Single-Pass Vectorized Fused SwiGLU -> Row-FP8!
+//     - N <= 10240 (TP=2 N=9984 & TP=4 N=4992): computes silu(g)*u (+ H32!) ONCE
+//       into SMEM (20 KiB), eliminating BOTH second cg/cu DRAM read AND second expf()!
+//     - N > 10240 (TP=1 N=19968): falls back cleanly to 2-pass vectorized path.
 // ============================================================================
-__global__ void __launch_bounds__(256, 4) k_fp8_fused_swiglu_to_row_fp8(
+__global__ void __launch_bounds__(256, 3) k_fp8_fused_swiglu_to_row_fp8(
     const __nv_bfloat16* __restrict__ cg,
     const __nv_bfloat16* __restrict__ cu,
     const float*         __restrict__ s_x_in,
@@ -414,9 +415,11 @@ __global__ void __launch_bounds__(256, 4) k_fp8_fused_swiglu_to_row_fp8(
         return;
     }
 
+    __shared__ __align__(16) __nv_bfloat16 s_act[10240]; // 20 KiB -> fits TP=2 (9984) & TP=4 (4992)!
     const __nv_bfloat16* cgr = cg + static_cast<i64>(row) * N;
     const __nv_bfloat16* cur = cu + static_cast<i64>(row) * N;
     const float sx = s_x_in[row];
+    const bool use_smem = (N <= 10240);
 
     if (!apply_h32) {
         const int n8 = N >> 3;
@@ -432,6 +435,8 @@ __global__ void __launch_bounds__(256, 4) k_fp8_fused_swiglu_to_row_fp8(
             const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&ur);
             const float sg[8] = {sg0.x, sg0.y, sg0.z, sg0.w, sg1.x, sg1.y, sg1.z, sg1.w};
             const float su[8] = {su0.x, su0.y, su0.z, su0.w, su1.x, su1.y, su1.z, su1.w};
+            uint4 act_u4;
+            __nv_bfloat162* a2 = reinterpret_cast<__nv_bfloat162*>(&act_u4);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float gv0 = __bfloat162float(g2[j].x) * sx * sg[2 * j];
@@ -440,13 +445,32 @@ __global__ void __launch_bounds__(256, 4) k_fp8_fused_swiglu_to_row_fp8(
                 float gv1 = __bfloat162float(g2[j].y) * sx * sg[2 * j + 1];
                 float uv1 = __bfloat162float(u2[j].y) * sx * su[2 * j + 1];
                 float av1 = (gv1 / (1.0f + expf(-gv1))) * uv1;
-                amax = fmaxf(amax, fmaxf(fabsf(av0), fabsf(av1)));
+                __nv_bfloat162 bf2 = __floats2bfloat162_rn(av0, av1);
+                a2[j] = bf2;
+                amax = fmaxf(amax, fmaxf(fabsf(__bfloat162float(bf2.x)), fabsf(__bfloat162float(bf2.y))));
             }
+            if (use_smem) *reinterpret_cast<uint4*>(&s_act[i * 8]) = act_u4;
         }
         const float row_amax = block_max_256(amax);
         const float sc    = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
         const float inv_s = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
         if (threadIdx.x == 0) out_s_x[row] = sc;
+
+        if (use_smem) {
+            for (int i = threadIdx.x; i < n8; i += 256) {
+                const uint4 sv = *reinterpret_cast<const uint4*>(&s_act[i * 8]);
+                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+                uint2 out8;
+                out8.x = pack4_fp8(
+                    __bfloat162float(b2[0].x) * inv_s, __bfloat162float(b2[0].y) * inv_s,
+                    __bfloat162float(b2[1].x) * inv_s, __bfloat162float(b2[1].y) * inv_s);
+                out8.y = pack4_fp8(
+                    __bfloat162float(b2[2].x) * inv_s, __bfloat162float(b2[2].y) * inv_s,
+                    __bfloat162float(b2[3].x) * inv_s, __bfloat162float(b2[3].y) * inv_s);
+                *reinterpret_cast<uint2*>(dst + i * 8) = out8;
+            }
+            return;
+        }
 
         for (int i = threadIdx.x; i < n8; i += 256) {
             const uint4 gr = *reinterpret_cast<const uint4*>(cgr + i * 8);
@@ -477,7 +501,7 @@ __global__ void __launch_bounds__(256, 4) k_fp8_fused_swiglu_to_row_fp8(
         return;
     }
 
-    // JANGH2 path: warp-register H32 + coalesced 4-byte packed FP8 store!
+    // JANGH2 path: warp-register H32 (+ single-pass SMEM cache when N <= 10240!)
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n_blk = N >> 5;
@@ -493,12 +517,31 @@ __global__ void __launch_bounds__(256, 4) k_fp8_fused_swiglu_to_row_fp8(
             av = (lane & mask) ? (partner - av) : (av + partner);
         }
         av *= 0.1767766952966369f;
-        amax = fmaxf(amax, fabsf(av));
+        const __nv_bfloat16 bf = __float2bfloat16(av);
+        if (use_smem) s_act[d] = bf;
+        amax = fmaxf(amax, fabsf(__bfloat162float(bf)));
     }
     const float row_amax = block_max_256(amax);
     const float sc    = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
     const float inv_s = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
     if (threadIdx.x == 0) out_s_x[row] = sc;
+
+    if (use_smem) {
+        const int n8 = N >> 3;
+        for (int i = threadIdx.x; i < n8; i += 256) {
+            const uint4 sv = *reinterpret_cast<const uint4*>(&s_act[i * 8]);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+            uint2 out8;
+            out8.x = pack4_fp8(
+                __bfloat162float(b2[0].x) * inv_s, __bfloat162float(b2[0].y) * inv_s,
+                __bfloat162float(b2[1].x) * inv_s, __bfloat162float(b2[1].y) * inv_s);
+            out8.y = pack4_fp8(
+                __bfloat162float(b2[2].x) * inv_s, __bfloat162float(b2[2].y) * inv_s,
+                __bfloat162float(b2[3].x) * inv_s, __bfloat162float(b2[3].y) * inv_s);
+            *reinterpret_cast<uint2*>(dst + i * 8) = out8;
+        }
+        return;
+    }
 
     for (int b = wid; b < n_blk; b += 8) {
         const int d = (b << 5) + lane;
@@ -940,6 +983,81 @@ void fp8_prefill_mark_x_ready(const __nv_bfloat16* tag_ptr, int M, int K, bool i
     st.last_x_M   = M;
     st.last_x_K   = K;
     st.last_x_h32 = is_h32;
+}
+
+bool fp8_prefill_linear_raw(
+    const LinearWeight&  w,
+    const __nv_bfloat16* d_in,
+    int M, bool in_is_h32,
+    Fp8PrefillRaw& out,
+    cudaStream_t stream,
+    const LinearWeight*  next_prefetch_w)
+{
+    if (!fp8_prefill_enabled() || M < 64 || (w.K & 15) != 0 || (w.N & 15) != 0 || w.N > 8192) {
+        return false;
+    }
+    const int M_pad = (M + 15) & ~15;
+    auto& st = fp8_state();
+    const bool need_h32 = (w.kind == QuantKind::Jangh);
+    const int max_n = next_prefetch_w ? std::max(w.N, next_prefetch_w->N) : w.N;
+    const int max_k = next_prefetch_w ? std::max(w.K, next_prefetch_w->K) : w.K;
+    st.ensure(M_pad, max_n, max_k, need_h32 && !in_is_h32);
+    const LtPlan* plan = st.get_plan(M_pad, w.N, w.K);
+    if (!plan) return false;
+
+    int w_slot = 0, sw_slot = 0;
+    if (st.pref_w_ptr == w.d_weight && st.pref_w_slot >= 0) {
+        w_slot  = st.pref_w_slot;
+        sw_slot = st.pref_sw_slot;
+        st.pref_w_ptr = nullptr;
+    } else {
+        st.launch_async_deq(w, 0, 0);
+        st.pref_w_ptr = nullptr;
+    }
+
+    const bool hit_prequant = (st.last_x_ptr == d_in && st.last_x_M == M && st.last_x_K == w.K && st.last_x_h32 == need_h32);
+    st.prepare_x(d_in, M, M_pad, w.K, need_h32, in_is_h32, !hit_prequant, stream);
+
+    MUSE_CUDA_CHECK(cudaStreamWaitEvent(stream, st.ev_deq_done[w_slot], 0));
+    if (next_prefetch_w && (next_prefetch_w->K & 15) == 0 && (next_prefetch_w->N & 15) == 0) {
+        const int nw_slot  = w_slot ^ 1;
+        const int nsw_slot = (sw_slot == 0) ? 1 : 0;
+        st.launch_async_deq(*next_prefetch_w, nw_slot, nsw_slot);
+    }
+
+    const float alpha = 1.0f, beta = 0.0f;
+    if (cublasLtMatmul(st.lt, plan->op, &alpha, st.d_w_fp8[w_slot], plan->lA, st.d_x_fp8, plan->lB,
+                       &beta, st.d_c0, plan->lC, st.d_c0, plan->lC, &plan->algo, st.d_ws, st.ws_bytes, stream)
+        != CUBLAS_STATUS_SUCCESS) return false;
+    MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[w_slot], stream));
+
+    out.d_c0     = st.d_c0;
+    out.d_sx     = st.d_sx;
+    out.d_sw     = st.d_sw[sw_slot];
+    out.d_x_fp8  = st.d_x_fp8;
+    out.d_sx_alt = st.d_sx_alt;
+    out.M_pad    = M_pad;
+    out.sw_slot  = sw_slot;
+    return true;
+}
+
+void fp8_prefill_finish_raw(
+    const Fp8PrefillRaw& raw,
+    const __nv_bfloat16* next_tag_ptr,
+    int M, int K, bool next_is_h32, bool wrote_fp8,
+    cudaStream_t stream)
+{
+    auto& st = fp8_state();
+    MUSE_CUDA_CHECK(cudaEventRecord(st.ev_sw_done[raw.sw_slot], stream));
+    if (wrote_fp8 && next_tag_ptr) {
+        std::swap(st.d_sx, st.d_sx_alt);
+        st.last_x_ptr = next_tag_ptr;
+        st.last_x_M   = M;
+        st.last_x_K   = K;
+        st.last_x_h32 = next_is_h32;
+    } else {
+        st.last_x_ptr = nullptr;
+    }
 }
 
 bool fp8_prefill_linear(
