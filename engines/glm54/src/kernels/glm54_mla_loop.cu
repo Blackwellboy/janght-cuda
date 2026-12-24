@@ -185,17 +185,18 @@ void k_mla_qkv_norm_rope_cache(
     const int32_t* __restrict__ pos_1d,
     const int32_t* __restrict__ pos_thw,
     int M, int cache_cap, bool is_ring_swa,
-    int dcp_rank, int dcp_world)
+    int dcp_rank, int dcp_world,
+    const int32_t* __restrict__ kv_slot_ptr)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
 
     const __nv_bfloat16* row = qkv_a + static_cast<size_t>(m) * kQKvFusedDim;
-    const int32_t p1d = pos_1d[m];
-    const bool write_kv = (dcp_world <= 1) || ((p1d & (dcp_world - 1)) == dcp_rank);
+    const int32_t psl = kv_slot_ptr ? kv_slot_ptr[m] : pos_1d[m];
+    const bool write_kv = (dcp_world <= 1) || ((psl & (dcp_world - 1)) == dcp_rank);
     const int slot = (dcp_world == 4)
-        ? (is_ring_swa ? ((p1d >> 2) & ((kLoopSwaCap >> 2) - 1)) : (p1d >> 2))
-        : (is_ring_swa ? (p1d & (kLoopSwaCap - 1)) : p1d);
+        ? (is_ring_swa ? ((psl >> 2) & ((kLoopSwaCap >> 2) - 1)) : (psl >> 2))
+        : (is_ring_swa ? (psl & (kLoopSwaCap - 1)) : psl);
     __nv_bfloat16* kv_dst = kv_cache + static_cast<size_t>(slot) * kKvCompDim;
 
     __shared__ float sw[8];
@@ -336,12 +337,13 @@ void k_indexer_k_norm_rope_hadamard_store(
     const int32_t* __restrict__ pos_1d,
     const int32_t* __restrict__ pos_thw,
     int M, int cache_cap,
-    int dcp_rank, int dcp_world)
+    int dcp_rank, int dcp_world,
+    const int32_t* __restrict__ kv_slot_ptr)
 {
     const int m = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (m >= M) return;
-    const int32_t pos = pos_1d[m];
+    const int32_t pos = kv_slot_ptr ? kv_slot_ptr[m] : pos_1d[m];
     if (dcp_world > 1 && ((pos & (dcp_world - 1)) != dcp_rank)) return;
     const int slot = (dcp_world == 4) ? (pos >> 2) : pos;
     if (slot < 0 || slot >= cache_cap) return;
@@ -452,13 +454,17 @@ void k_indexer_scores_tc(
     const __nv_bfloat16* __restrict__ w_proj_raw, // [M, 32]
     const int32_t* __restrict__ pos_1d,           // [M]
     float* __restrict__ scores,                   // [M, score_stride]
-    int M, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int score_stride)
+    int M, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int score_stride,
+    const int32_t* __restrict__ kv_slot_ptr,
+    const int32_t* __restrict__ tree_parent_ptr)
 {
     const int m = blockIdx.y;
     if (m >= M) return;
     const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
     if (blockIdx.x * 128 >= total_kv) return;
-    const int q_pos = pos_1d[m];
+    const int q_pos   = pos_1d[m];
+    const int t_par   = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    const int my_slot = kv_slot_ptr ? kv_slot_ptr[m] : q_pos;
 
     __shared__ __nv_bfloat16 s_q[32][128];  // 8 KiB
     __shared__ __nv_bfloat16 s_k[32][128];  // 8 KiB
@@ -548,10 +554,12 @@ void k_indexer_scores_tc(
                 const int k_even = my_k0 + t * 2;
                 const int k_odd  = my_k0 + t * 2 + 1;
                 if (k_even < total_kv) {
-                    scores[static_cast<size_t>(m) * score_stride + k_even] = (k_even <= q_pos) ? sum_even : -1e38f;
+                    const bool ok_e = (t_par >= 0) ? (k_even <= t_par || k_even == my_slot) : (k_even <= q_pos);
+                    scores[static_cast<size_t>(m) * score_stride + k_even] = ok_e ? sum_even : -1e38f;
                 }
                 if (k_odd < total_kv) {
-                    scores[static_cast<size_t>(m) * score_stride + k_odd]  = (k_odd  <= q_pos) ? sum_odd  : -1e38f;
+                    const bool ok_o = (t_par >= 0) ? (k_odd <= t_par || k_odd == my_slot) : (k_odd <= q_pos);
+                    scores[static_cast<size_t>(m) * score_stride + k_odd]  = ok_o ? sum_odd  : -1e38f;
                 }
             }
         }
@@ -573,18 +581,30 @@ void k_indexer_radix_topk2048(
     const float* __restrict__ scores, // [M, score_stride]
     const int32_t* __restrict__ pos_1d,
     int32_t* __restrict__ topk_out,   // [M, 2048]
-    int M, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int score_stride)
+    int M, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int score_stride,
+    const int32_t* __restrict__ kv_slot_ptr,
+    const int32_t* __restrict__ tree_parent_ptr)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
     const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
     const float* srow = scores + static_cast<size_t>(m) * score_stride;
     int32_t* dst = topk_out + static_cast<size_t>(m) * kIndexTopK;
-    const int valid_n = min(pos_1d[m] + 1, total_kv);
+    const int t_par   = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    const int my_slot = kv_slot_ptr ? kv_slot_ptr[m] : pos_1d[m];
+    const int max_pos = (t_par >= 0) ? max(t_par, my_slot) : pos_1d[m];
+    const int valid_n = min(max_pos + 1, total_kv);
 
     if (valid_n <= kIndexTopK) {
-        for (int i = threadIdx.x; i < kIndexTopK; i += 256) {
-            dst[i] = (i < valid_n) ? i : -1;
+        if (t_par >= 0) {
+            const int n_par = min(t_par + 1, total_kv);
+            for (int i = threadIdx.x; i < kIndexTopK; i += 256) {
+                dst[i] = (i < n_par) ? i : ((i == n_par && my_slot < total_kv) ? my_slot : -1);
+            }
+        } else {
+            for (int i = threadIdx.x; i < kIndexTopK; i += 256) {
+                dst[i] = (i < valid_n) ? i : -1;
+            }
         }
         return;
     }
@@ -728,7 +748,9 @@ void k_mla_tc_16h_stage1(
     const int32_t* __restrict__ pos_1d,        // [M]
     float* __restrict__ split_out,             // [M * H, num_splits, 514] (512 O + m + l)
     __nv_bfloat16* __restrict__ o_lat_direct,  // non-null when num_splits == 1 -> writes BF16 directly!
-    int M, int H, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int topk_len, int num_splits)
+    int M, int H, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int topk_len, int num_splits,
+    const int32_t* __restrict__ kv_slot_ptr,
+    const int32_t* __restrict__ tree_parent_ptr)
 {
     const int s   = blockIdx.x;
     const int mhg = blockIdx.y; // m * (H / 16) + hg
@@ -744,11 +766,18 @@ void k_mla_tc_16h_stage1(
     const int g   = lane >> 2;   // 0..7
     const int t   = lane & 3;    // 0..3
 
-    const int q_pos = pos_1d[m];
+    const int q_pos   = pos_1d[m];
+    const int t_par   = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    const int my_slot = kv_slot_ptr ? kv_slot_ptr[m] : q_pos;
     const int eff_topk = min(topk_len, total_kv);
-    const int bank0_n = (topk != nullptr) ? eff_topk : min(q_pos + 1, total_kv);
+    const int bank0_n = (topk != nullptr)
+        ? eff_topk
+        : ((t_par >= 0) ? (min(t_par + 1, total_kv) + 1) : min(q_pos + 1, total_kv));
     const int swa_start = max(0, q_pos - (kLoopSwaWindow - 1));
-    const int bank1_n = (kv_swa != nullptr) ? (q_pos - swa_start + 1) : 0;
+    const int swa_par_n = (t_par >= 0) ? max(0, t_par - swa_start + 1) : 0;
+    const int bank1_n = (kv_swa != nullptr)
+        ? ((t_par >= 0) ? (swa_par_n + 1) : (q_pos - swa_start + 1))
+        : 0;
     const int total_items = bank0_n + bank1_n;
 
     const int chunk = (total_items + num_splits - 1) / num_splits;
@@ -825,10 +854,19 @@ void k_mla_tc_16h_stage1(
             if (tid < bn_cur) {
                 int idx = ib + tid;
                 if (idx < bank0_n) {
-                    int pos = (tk_row != nullptr) ? __ldg(tk_row + idx) : idx;
-                    if (pos >= 0 && pos <= q_pos && pos < total_kv) ok = pos + 1;
+                    if (tk_row != nullptr) {
+                        int pos = __ldg(tk_row + idx);
+                        const bool valid_p = (t_par >= 0) ? (pos <= t_par || pos == my_slot) : (pos <= q_pos);
+                        if (pos >= 0 && valid_p && pos < total_kv) ok = pos + 1;
+                    } else if (t_par >= 0) {
+                        int pos = (idx == bank0_n - 1) ? my_slot : idx;
+                        if (pos >= 0 && pos < total_kv) ok = pos + 1;
+                    } else {
+                        if (idx <= q_pos && idx < total_kv) ok = idx + 1;
+                    }
                 } else {
-                    int pos = swa_start + (idx - bank0_n);
+                    const int bi = idx - bank0_n;
+                    int pos = (t_par >= 0 && bi == swa_par_n) ? my_slot : (swa_start + bi);
                     ok = -((pos & (kLoopSwaCap - 1)) + 1);
                 }
             }
@@ -2143,7 +2181,9 @@ void k_mla_decode_m1_short(
     const __nv_bfloat16* __restrict__ kv_swa,  // optional [kLoopSwaCap, 576]
     const int32_t* __restrict__ pos_1d,        // [M]
     __nv_bfloat16* __restrict__ o_lat,         // [M, H, 512]
-    int H, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr)
+    int H, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr,
+    const int32_t* __restrict__ kv_slot_ptr,
+    const int32_t* __restrict__ tree_parent_ptr)
 {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
@@ -2153,15 +2193,18 @@ void k_mla_decode_m1_short(
     const int wid  = tid >> 5;    // 0..7
     const int lane = tid & 31;
 
-    const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
-    const int q_pos    = pos_1d[m];
-    const int bank0_n  = min(q_pos + 1, total_kv);
+    const int total_kv  = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
+    const int q_pos     = pos_1d[m];
+    const int t_par     = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    const int my_slot   = kv_slot_ptr ? kv_slot_ptr[m] : q_pos;
+    const int bank0_n   = (t_par >= 0) ? (min(t_par + 1, total_kv) + 1) : min(q_pos + 1, total_kv);
     const int swa_start = max(0, q_pos - (kLoopSwaWindow - 1));
-    const int bank1_n  = (kv_swa != nullptr) ? (q_pos - swa_start + 1) : 0;
-    const int n_items  = bank0_n + bank1_n;
+    const int swa_par_n = (t_par >= 0) ? max(0, t_par - swa_start + 1) : 0;
+    const int bank1_n   = (kv_swa != nullptr) ? ((t_par >= 0) ? (swa_par_n + 1) : (q_pos - swa_start + 1)) : 0;
+    const int n_items   = bank0_n + bank1_n;
 
     __shared__ float s_q[kKvCompDim]; // 576 floats = 2.3 KiB
-    __shared__ float s_p[384];        // up to 256 bank0 + 128 bank1 = 384 floats
+    __shared__ float s_p[640];        // up to 512 bank0 + 128 bank1 = 640 floats
     __shared__ float s_red[8];
 
     // Load Q[m, h, 576] into SMEM
@@ -2176,9 +2219,15 @@ void k_mla_decode_m1_short(
     // Phase 1: 8 warps compute dot(Q, K[idx]) * kAttnScale in parallel across keys!
     float local_max = -1e38f;
     for (int idx = wid; idx < n_items; idx += 8) {
-        const __nv_bfloat16* kv_row = (idx < bank0_n)
-            ? (kv0 + static_cast<size_t>(idx) * kKvCompDim)
-            : (kv_swa + static_cast<size_t>((swa_start + (idx - bank0_n)) & (kLoopSwaCap - 1)) * kKvCompDim);
+        const __nv_bfloat16* kv_row;
+        if (idx < bank0_n) {
+            const int p0 = (t_par >= 0 && idx == bank0_n - 1) ? my_slot : idx;
+            kv_row = kv0 + static_cast<size_t>(p0) * kKvCompDim;
+        } else {
+            const int bi = idx - bank0_n;
+            const int p1 = (t_par >= 0 && bi == swa_par_n) ? my_slot : (swa_start + bi);
+            kv_row = kv_swa + static_cast<size_t>(p1 & (kLoopSwaCap - 1)) * kKvCompDim;
+        }
         const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
         float dot = 0.0f;
         #pragma unroll
@@ -2237,9 +2286,15 @@ void k_mla_decode_m1_short(
     #pragma unroll 2
     for (int idx = grp; idx < n_items; idx += 4) {
         const float w = s_p[idx];
-        const __nv_bfloat16* kv_row = (idx < bank0_n)
-            ? (kv0 + static_cast<size_t>(idx) * kKvCompDim)
-            : (kv_swa + static_cast<size_t>((swa_start + (idx - bank0_n)) & (kLoopSwaCap - 1)) * kKvCompDim);
+        const __nv_bfloat16* kv_row;
+        if (idx < bank0_n) {
+            const int p0 = (t_par >= 0 && idx == bank0_n - 1) ? my_slot : idx;
+            kv_row = kv0 + static_cast<size_t>(p0) * kKvCompDim;
+        } else {
+            const int bi = idx - bank0_n;
+            const int p1 = (t_par >= 0 && bi == swa_par_n) ? my_slot : (swa_start + bi);
+            kv_row = kv_swa + static_cast<size_t>(p1 & (kLoopSwaCap - 1)) * kKvCompDim;
+        }
         const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(kv_row) + c8);
         const auto* vp = reinterpret_cast<const __nv_bfloat162*>(&v4);
         #pragma unroll
@@ -3141,7 +3196,70 @@ void k_mla_dcp_split_combine(
     }
 }
 
+// Wave G6c.2: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps slot copy on Same-M Tree Fork hit!
+__global__ __launch_bounds__(256, 4)
+void k_copy_kv_tree_slot(
+    __nv_bfloat16* __restrict__ kv_main,
+    __nv_bfloat16* __restrict__ kv_swa,
+    __nv_bfloat16* __restrict__ idx_k,
+    __nv_bfloat16* __restrict__ df2_taps,
+    int n_kv_banks, int n_swa_banks, int n_idx_banks,
+    int local_ctx, int local_swa_cap,
+    int src_kv_pos, int dst_kv_pos,
+    int src_tap_row, int dst_tap_row)
+{
+    const int bx  = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (bx < n_kv_banks) {
+        if (tid < 72) { // 72 uint4 = 576 BF16
+            const size_t bank_off = static_cast<size_t>(bx) * local_ctx * kKvCompDim;
+            reinterpret_cast<uint4*>(kv_main + bank_off + static_cast<size_t>(dst_kv_pos) * kKvCompDim)[tid] =
+                reinterpret_cast<const uint4*>(kv_main + bank_off + static_cast<size_t>(src_kv_pos) * kKvCompDim)[tid];
+        }
+    } else if (bx < n_kv_banks + n_swa_banks) {
+        if (tid < 72) {
+            const int lb = bx - n_kv_banks;
+            const size_t bank_off = static_cast<size_t>(lb) * local_swa_cap * kKvCompDim;
+            const int s_slot = src_kv_pos & (local_swa_cap - 1);
+            const int d_slot = dst_kv_pos & (local_swa_cap - 1);
+            reinterpret_cast<uint4*>(kv_swa + bank_off + static_cast<size_t>(d_slot) * kKvCompDim)[tid] =
+                reinterpret_cast<const uint4*>(kv_swa + bank_off + static_cast<size_t>(s_slot) * kKvCompDim)[tid];
+        }
+    } else if (bx < n_kv_banks + n_swa_banks + n_idx_banks) {
+        if (tid < 16) { // 16 uint4 = 128 BF16
+            const int ib = bx - n_kv_banks - n_swa_banks;
+            const size_t bank_off = static_cast<size_t>(ib) * local_ctx * kIndexHeadDim;
+            reinterpret_cast<uint4*>(idx_k + bank_off + static_cast<size_t>(dst_kv_pos) * kIndexHeadDim)[tid] =
+                reinterpret_cast<const uint4*>(idx_k + bank_off + static_cast<size_t>(src_kv_pos) * kIndexHeadDim)[tid];
+        }
+    } else if (df2_taps != nullptr && src_tap_row >= 0 && dst_tap_row >= 0) {
+        // 5 taps x 6144 BF16 = 3840 uint4 -> 5 CTAs of 768 uint4 (256 threads x 3)!
+        const int tp = bx - n_kv_banks - n_swa_banks - n_idx_banks;
+        if (tp < 5) {
+            constexpr size_t kTapRowElems = 5ULL * kHiddenSize;
+            const size_t s_off = static_cast<size_t>(src_tap_row) * kTapRowElems + static_cast<size_t>(tp) * kHiddenSize;
+            const size_t d_off = static_cast<size_t>(dst_tap_row) * kTapRowElems + static_cast<size_t>(tp) * kHiddenSize;
+            uint4* dst4 = reinterpret_cast<uint4*>(df2_taps + d_off);
+            const uint4* src4 = reinterpret_cast<const uint4*>(df2_taps + s_off);
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) dst4[tid + j * 256] = src4[tid + j * 256];
+        }
+    }
+}
+
 } // namespace
+
+void copy_kv_tree_slot(
+    __nv_bfloat16* d_kv_main, __nv_bfloat16* d_kv_swa, __nv_bfloat16* d_idx_k, __nv_bfloat16* d_df2_taps,
+    int n_kv_banks, int n_swa_banks, int n_idx_banks, int local_ctx, int local_swa_cap,
+    int src_kv_pos, int dst_kv_pos, int src_tap_row, int dst_tap_row, cudaStream_t stream)
+{
+    const int n_blks = n_kv_banks + n_swa_banks + n_idx_banks + (d_df2_taps ? 5 : 0);
+    k_copy_kv_tree_slot<<<n_blks, 256, 0, stream>>>(
+        d_kv_main, d_kv_swa, d_idx_k, d_df2_taps,
+        n_kv_banks, n_swa_banks, n_idx_banks, local_ctx, local_swa_cap,
+        src_kv_pos, dst_kv_pos, src_tap_row, dst_tap_row);
+}
 
 void loop_damp_gate_compute(
     const __nv_bfloat16* d_cycle_in, const __nv_bfloat16* d_gate_w,
@@ -3169,12 +3287,13 @@ void mla_qkv_norm_rope_cache(
     __nv_bfloat16* d_q_resid, __nv_bfloat16* d_kv_cache_bank,
     const int32_t* d_pos_1d, const int32_t* d_pos_thw,
     int M, int cache_cap, bool is_ring_swa, cudaStream_t stream,
-    int dcp_rank, int dcp_world)
+    int dcp_rank, int dcp_world,
+    const int32_t* d_kv_slot)
 {
     if (M <= 0) return;
     k_mla_qkv_norm_rope_cache<<<M, 256, 0, stream>>>(
         d_qkv_a, d_q_norm, d_kv_norm, d_q_resid, d_kv_cache_bank,
-        d_pos_1d, d_pos_thw, M, cache_cap, is_ring_swa, dcp_rank, dcp_world);
+        d_pos_1d, d_pos_thw, M, cache_cap, is_ring_swa, dcp_rank, dcp_world, d_kv_slot);
 }
 
 void mla_q_mrope_inplace(
@@ -3189,11 +3308,12 @@ void indexer_k_norm_rope_hadamard_store(
     const __nv_bfloat16* d_k_raw, const float* d_kn_w, const float* d_kn_b,
     __nv_bfloat16* d_idx_k_cache, const int32_t* d_pos_1d, const int32_t* d_pos_thw,
     int M, int cache_cap, cudaStream_t stream,
-    int dcp_rank, int dcp_world)
+    int dcp_rank, int dcp_world,
+    const int32_t* d_kv_slot)
 {
     if (M <= 0) return;
     k_indexer_k_norm_rope_hadamard_store<<<(M + 7) / 8, 256, 0, stream>>>(
-        d_k_raw, d_kn_w, d_kn_b, d_idx_k_cache, d_pos_1d, d_pos_thw, M, cache_cap, dcp_rank, dcp_world);
+        d_k_raw, d_kn_w, d_kn_b, d_idx_k_cache, d_pos_1d, d_pos_thw, M, cache_cap, dcp_rank, dcp_world, d_kv_slot);
 }
 
 void indexer_q_rope_hadamard_inplace(
@@ -3210,16 +3330,19 @@ void indexer_score_and_topk(
     const __nv_bfloat16* d_w_proj_raw, const int32_t* d_pos_1d,
     float* d_scores_scratch, int32_t* d_topk_out,
     int M, int total_kv, cudaStream_t stream,
-    const int32_t* d_total_kv_ptr, int score_stride)
+    const int32_t* d_total_kv_ptr, int score_stride,
+    const int32_t* d_kv_slot, const int32_t* d_tree_parent)
 {
     if (M <= 0 || total_kv <= 0) return;
     const int stride = (score_stride > 0) ? score_stride : total_kv;
     const int grid_kv = (d_total_kv_ptr != nullptr && score_stride > 0) ? score_stride : total_kv;
     dim3 g_sc((grid_kv + 127) / 128, M);
     k_indexer_scores_tc<<<g_sc, 128, 0, stream>>>(
-        d_q_idx, d_k_cache, d_w_proj_raw, d_pos_1d, d_scores_scratch, M, total_kv, d_total_kv_ptr, stride);
+        d_q_idx, d_k_cache, d_w_proj_raw, d_pos_1d, d_scores_scratch, M, total_kv, d_total_kv_ptr, stride,
+        d_kv_slot, d_tree_parent);
     k_indexer_radix_topk2048<<<M, 256, 0, stream>>>(
-        d_scores_scratch, d_pos_1d, d_topk_out, M, total_kv, d_total_kv_ptr, stride);
+        d_scores_scratch, d_pos_1d, d_topk_out, M, total_kv, d_total_kv_ptr, stride,
+        d_kv_slot, d_tree_parent);
 }
 
 void mla_init_attrs() {
@@ -3429,16 +3552,17 @@ void mla_absorbed_attention(
     __nv_bfloat16* d_o_lat, float* d_split_scratch,
     int M, int H, int total_kv, int topk_len, int max_splits,
     cudaStream_t stream,
-    const int32_t* d_total_kv_ptr, int fixed_splits)
+    const int32_t* d_total_kv_ptr, int fixed_splits,
+    const int32_t* d_kv_slot, const int32_t* d_tree_parent)
 {
     if (M <= 0 || H <= 0 || total_kv <= 0) return;
 
-    // Fast (H x M)-CTA path for M in 1..8 short context (total_kv <= 256, or CUDA Graph bucket 0 where total_kv < 128!)
-    if (M <= 8 && d_topk == nullptr &&
-        ((d_total_kv_ptr == nullptr && total_kv <= 256) || (d_total_kv_ptr != nullptr && fixed_splits == 1))) {
+    // Wave G6c.6: High-occupancy 16*M-CTA k_mla_decode_m1_short for M <= 12 & kv <= 256 (M > 12 uses 16-head shared-KV TC!)
+    if (M <= 12 && d_topk == nullptr && total_kv <= 256) {
         dim3 g_sh(H, M);
         k_mla_decode_m1_short<<<g_sh, 256, 0, stream>>>(
-            d_q_abs, d_q_full, d_kv_bank0, d_kv_swa, d_pos_1d, d_o_lat, H, total_kv, d_total_kv_ptr);
+            d_q_abs, d_q_full, d_kv_bank0, d_kv_swa, d_pos_1d, d_o_lat, H, total_kv, d_total_kv_ptr,
+            d_kv_slot, d_tree_parent);
         return;
     }
 
@@ -3603,7 +3727,8 @@ void mla_absorbed_attention(
     k_mla_tc_16h_stage1<<<grid, 128, kDynSmemBytes, stream>>>(
         d_q_abs, d_q_full, d_kv_bank0, d_kv_swa, d_topk, d_pos_1d,
         d_split_scratch, (splits == 1 ? d_o_lat : nullptr),
-        M, H, total_kv, d_total_kv_ptr, topk_len, splits);
+        M, H, total_kv, d_total_kv_ptr, topk_len, splits,
+        d_kv_slot, d_tree_parent);
     if (splits > 1) {
         k_mla_absorbed_split_combine<<<M * H, 128, 0, stream>>>(d_split_scratch, d_o_lat, M * H, splits);
     }

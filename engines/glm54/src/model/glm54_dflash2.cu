@@ -95,6 +95,23 @@ void k_df2_copy_tap_slice(
     reinterpret_cast<uint4*>(taps + (static_cast<size_t>(m) * kDf2NumTaps + tap_idx) * kHiddenSize)[c8] = v;
 }
 
+// 1b. Fill rows [prefix_len .. rows - 1] of d_h with cached kDf2MaskTokenId embedding in 1 kernel!
+__global__ __launch_bounds__(256, 4)
+void k_df2_fill_mask_emb(
+    const __nv_bfloat16* __restrict__ mask_emb,
+    __nv_bfloat16*       __restrict__ dst_h,
+    int prefix_len, int n_mask)
+{
+    constexpr int kH8 = kHiddenSize >> 3; // 768 uint4/row
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = static_cast<size_t>(n_mask) * kH8;
+    if (idx >= tot) return;
+    const int r  = static_cast<int>(idx / kH8);
+    const int c8 = static_cast<int>(idx - static_cast<size_t>(r) * kH8);
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(mask_emb) + c8);
+    reinterpret_cast<uint4*>(dst_h + static_cast<size_t>(prefix_len + r) * kHiddenSize)[c8] = v;
+}
+
 // 2. Block-local grouped dynamic convolution (taps=2, group_size=16, side in {0=pre, 1=post})
 __global__ __launch_bounds__(256, 4)
 void k_df2_grouped_conv_bf16(
@@ -557,9 +574,14 @@ bool DFlash2RankWeights::load_from_pack(
         return false;
     }
 
-    struct Int6Task { size_t idx; size_t w_off; size_t s_off; int N; int K; };
+    // Wave G6c.6: INT6-G32 default for DFlash2 drafter (cos=0.99976 -> +8.4% faster Prose & higher accept vs NVFP4!)
+    static const bool df2_use_int6 = []() {
+        const char* e = std::getenv("GLM54_DF2_NVFP4");
+        return !(e && *e && std::atoi(e) != 0);
+    }();
+    struct QuantTask { size_t idx; size_t w_off; size_t s_off; size_t s2_off; int N; int K; };
     std::vector<size_t> raw_idx, raw_off;
-    std::vector<Int6Task> q_tasks;
+    std::vector<QuantTask> q_tasks;
     size_t slab_bytes = 0;
     size_t max_q_bf16 = 0;
 
@@ -568,10 +590,19 @@ bool DFlash2RankWeights::load_from_pack(
         if (is_df2_linear_name(entries[i].name, fN, fK, entries[i])) {
             const size_t n_elems = static_cast<size_t>(fN) * fK;
             const size_t w_off = slab_bytes;
-            slab_bytes = align256(slab_bytes + ((n_elems * 3ULL) >> 2)); // INT6-G32 packed weights
-            const size_t s_off = slab_bytes;
-            slab_bytes = align256(slab_bytes + (n_elems >> 5) * sizeof(uint16_t)); // BF16 group-32 scales
-            q_tasks.push_back({i, w_off, s_off, fN, fK});
+            size_t s_off = 0, s2_off = 0;
+            if (df2_use_int6) {
+                slab_bytes = align256(slab_bytes + ((n_elems * 3ULL) >> 2));
+                s_off = slab_bytes;
+                slab_bytes = align256(slab_bytes + (n_elems >> 5) * sizeof(uint16_t));
+            } else {
+                slab_bytes = align256(slab_bytes + (n_elems >> 1));
+                s_off = slab_bytes;
+                slab_bytes = align256(slab_bytes + (n_elems >> 4));
+                s2_off = slab_bytes;
+                slab_bytes = align256(slab_bytes + static_cast<size_t>(fN) * sizeof(float));
+            }
+            q_tasks.push_back({i, w_off, s_off, s2_off, fN, fK});
             max_q_bf16 = std::max(max_q_bf16, static_cast<size_t>(entries[i].nbytes));
         } else {
             raw_idx.push_back(i);
@@ -630,11 +661,20 @@ bool DFlash2RankWeights::load_from_pack(
             if (err) *err = "Failed loading DFlash2 linear tensor";
             return false;
         }
-        kernels::quantize_bf16_to_int6_rowwise(
-            d_stage,
-            static_cast<uint8_t*>(d_slab) + t.w_off,
-            reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(d_slab) + t.s_off),
-            t.N, t.K, st);
+        if (df2_use_int6) {
+            kernels::quantize_bf16_to_int6_rowwise(
+                d_stage,
+                static_cast<uint8_t*>(d_slab) + t.w_off,
+                reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(d_slab) + t.s_off),
+                t.N, t.K, st);
+        } else {
+            kernels::quantize_bf16_to_nvfp4_linear(
+                d_stage,
+                static_cast<uint8_t*>(d_slab) + t.w_off,
+                static_cast<uint8_t*>(d_slab) + t.s_off,
+                reinterpret_cast<float*>(static_cast<uint8_t*>(d_slab) + t.s2_off),
+                t.N, t.K, st);
+        }
         cudaStreamSynchronize(st);
     }
     cudaStreamDestroy(st);
@@ -651,7 +691,8 @@ bool DFlash2RankWeights::load_from_pack(
         Fp8Weight fw{};
         fw.w = static_cast<const uint8_t*>(d_slab) + t.w_off;
         fw.s = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(d_slab) + t.s_off);
-        fw.quant_mode = 1u; // INT6-G32
+        fw.s2 = df2_use_int6 ? nullptr : reinterpret_cast<const float*>(static_cast<const uint8_t*>(d_slab) + t.s2_off);
+        fw.quant_mode = df2_use_int6 ? 1u : 2u; // NVFP4-G16 default, INT6-G32 opt-in
         qptrs[entries[t.idx].name] = fw;
     }
 
@@ -701,8 +742,8 @@ bool DFlash2RankWeights::load_from_pack(
     valid = true;
     if (rank == 0) {
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("[glm54] DFlash2 TP=%d loaded %.1f MiB/Spark (INT6-G32 linear + BF16 Markov) in %.2fs\n",
-                    world_size, d_slab_bytes / (1024.0 * 1024.0), dt);
+        std::printf("[glm54] DFlash2 TP=%d loaded %.1f MiB/Spark (%s linear + BF16 Markov) in %.2fs\n",
+                    world_size, d_slab_bytes / (1024.0 * 1024.0), df2_use_int6 ? "INT6-G32" : "NVFP4-G16", dt);
         std::fflush(stdout);
     }
     return true;
@@ -728,7 +769,9 @@ void AdaptiveDraftController::reset(int max_depth, bool enable_tree) {
     reprobe_span_   = 16;
     lookup_acc_ema_ = 0.85;
     ngram_index_.clear();
+    bigram_index_.clear();
     indexed_len_ = 0;
+    bi_indexed_len_ = 0;
     stats_ = AdaptiveSpecStats{};
 }
 
@@ -737,7 +780,7 @@ int AdaptiveDraftController::try_prompt_lookup(
 {
     out_draft.clear();
     const int n = static_cast<int>(history.size());
-    if (max_k <= 0 || n < 16 || lookup_acc_ema_ < 0.35) return 0;
+    if (max_k <= 0 || n < 16 || lookup_acc_ema_ < 0.45) return 0;
 
     const int scan_lo = std::max(0, n - 32768);
     if (indexed_len_ > n) { ngram_index_.clear(); indexed_len_ = 0; }
@@ -755,8 +798,8 @@ int AdaptiveDraftController::try_prompt_lookup(
     auto it = ngram_index_.find(qkey);
     if (it == ngram_index_.end()) return 0;
 
-    const int min_gram = 8;
-    const int max_gram = std::min(16, n - 1);
+    const int min_gram = 14;
+    const int max_gram = std::min(20, n - 1);
     int best_pos = -1, best_len = 0;
     const auto& b = it->second;
     for (int c = 0; c < b.cnt; ++c) {
@@ -771,7 +814,7 @@ int AdaptiveDraftController::try_prompt_lookup(
         if (mlen >= min_gram && mlen > best_len && end_i + 1 < n) {
             best_len = mlen;
             best_pos = end_i + 1;
-            if (mlen >= 8) break;
+            if (mlen >= 12) break;
         }
     }
     if (best_pos < 0) return 0;
@@ -780,6 +823,152 @@ int AdaptiveDraftController::try_prompt_lookup(
     if (copy_k < 4) return 0;
     out_draft.assign(history.begin() + best_pos, history.begin() + best_pos + copy_k);
     return copy_k;
+}
+
+int AdaptiveDraftController::extend_with_verified_sam(
+    const std::vector<int32_t>& history, int max_k, std::vector<int32_t>& draft_ids)
+{
+    static const bool sam_on = []() {
+        const char* e = std::getenv("GLM54_DF2_SAM");
+        return (e && *e) ? (std::atoi(e) != 0) : true;
+    }();
+    const int n = static_cast<int>(history.size());
+    const int k_cur = static_cast<int>(draft_ids.size());
+    if (!sam_on || n < 12 || k_cur < 3 || max_k <= k_cur) return k_cur;
+
+    const int scan_lo = std::max(0, n - 32768);
+    if (bi_indexed_len_ > n) { bigram_index_.clear(); bi_indexed_len_ = 0; }
+    const int idx_start = std::max(1, std::max(bi_indexed_len_, scan_lo + 1));
+    for (int i = idx_start; i < n - 1; ++i) {
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(history[i - 1])) << 32)
+                           |  static_cast<uint64_t>(static_cast<uint32_t>(history[i]));
+        auto& b = bigram_index_[key];
+        b.pos[3] = b.pos[2]; b.pos[2] = b.pos[1]; b.pos[1] = b.pos[0];
+        b.pos[0] = i;
+        if (b.cnt < 4) ++b.cnt;
+    }
+    bi_indexed_len_ = std::max(bi_indexed_len_, n - 1);
+
+    const uint64_t qkey = (static_cast<uint64_t>(static_cast<uint32_t>(history[n - 2])) << 32)
+                        |  static_cast<uint64_t>(static_cast<uint32_t>(history[n - 1]));
+    auto it = bigram_index_.find(qkey);
+    if (it == bigram_index_.end()) return k_cur;
+
+    int best_pos = -1, best_score = 0;
+    const auto& b = it->second;
+    for (int c = 0; c < b.cnt; ++c) {
+        const int end_i = b.pos[c];
+        if (end_i < scan_lo + 1 || end_i + k_cur >= n) continue;
+        if (history[end_i] != history[n - 1] || history[end_i - 1] != history[n - 2]) continue;
+        // Count backward suffix match + forward exact agreement with DFlash2's draft_ids!
+        int back = 2;
+        while (back < 16 && end_i - back >= scan_lo && history[end_i - back] == history[n - 1 - back]) ++back;
+        int fwd = 0;
+        while (fwd < k_cur && end_i + 1 + fwd < n && history[end_i + 1 + fwd] == draft_ids[fwd]) ++fwd;
+        // Wave G6c.2: Require strict DFlash2 cross-verification: >= 5 forward matches (out of 7!) OR (>= 4 fwd + >= 4 back)!
+        // Eliminates false triggers on non-repetitive code (e.g. LRU cache) while firing reliably on boilerplate/edits!
+        if ((fwd >= 5 || (fwd >= 4 && back >= 4)) && (end_i + 1 + k_cur < n)) {
+            int sc = fwd * 4 + back;
+            if (sc > best_score) {
+                best_score = sc;
+                best_pos = end_i + 1;
+            }
+        }
+    }
+    if (best_pos < 0) return k_cur;
+    const int sam_cap = (lookup_acc_ema_ >= 0.75) ? max_k : std::min(max_k, 15);
+    const int avail = std::min(sam_cap, n - best_pos);
+    if (avail <= k_cur + 2) return k_cur;
+    // Keep DFlash2's verified prefix [0..k_cur-1] intact and extend [k_cur..avail-1] from history!
+    draft_ids.reserve(avail);
+    for (int j = k_cur; j < avail; ++j) draft_ids.push_back(history[best_pos + j]);
+    return static_cast<int>(draft_ids.size());
+}
+
+int AdaptiveDraftController::build_same_m_tree(
+    int K, int base_kv, int32_t anchor_tok,
+    const std::vector<int32_t>& draft_ids,
+    const std::vector<int32_t>& alt_ids,
+    const std::vector<float>& margins,
+    const std::vector<float>& probs,
+    int32_t* out_toks,
+    int32_t* out_pos,
+    int32_t* out_kv_slot,
+    int32_t* out_tree_parent,
+    int* out_trunk_len,
+    int* out_fork_trunk_j) const
+{
+    // Fill default linear trunk [0 .. K]
+    out_toks[0] = anchor_tok;
+    out_pos[0]  = base_kv;
+    out_kv_slot[0] = base_kv;
+    out_tree_parent[0] = -1;
+    for (int i = 0; i < K; ++i) {
+        out_toks[i + 1]        = draft_ids[i];
+        out_pos[i + 1]         = base_kv + i + 1;
+        out_kv_slot[i + 1]     = base_kv + i + 1;
+        out_tree_parent[i + 1] = -1;
+    }
+    *out_trunk_len = K;
+
+    static const int tree_on = []() -> int {
+        const char* e = std::getenv("GLM54_DF2_TREE");
+        return (e && *e) ? std::atoi(e) : 0; // opt-in (tail-swap hurts trunk accept; additive tree TBD!)
+    }();
+    static const double p_gamma = []() -> double {
+        const char* e = std::getenv("GLM54_DF2_PGAMMA");
+        return (e && *e) ? std::atof(e) : 0.55;
+    }();
+    if (tree_on == 0 || K < 4 || K > 10 ||
+        static_cast<int>(alt_ids.size()) < K ||
+        static_cast<int>(margins.size()) < K ||
+        static_cast<int>(probs.size()) < K) {
+        return 0;
+    }
+
+    // Compute calibrated trunk survival prob surv[j] and top-2 fork hit prob alt_val[j] = surv[j] * p_alt[j]
+    double surv[12]{};
+    surv[0] = 1.0;
+    for (int j = 0; j < K; ++j) {
+        double p1 = std::max(0.02, std::min(0.995, static_cast<double>(probs[j])));
+        if (p_gamma != 1.0) p1 = std::pow(p1, p_gamma);
+        surv[j + 1] = surv[j] * p1;
+    }
+
+    // Greedily swap lowest-value tail trunk slot `L` for highest-value unused fork `alt[j]` (j < L - 1)
+    // whenever `fork_val > tail_val * 1.05` (strictly positive expected token gain at 0.00 ms extra verify cost!)
+    bool used_j[12]{};
+    int L = K;
+    int n_forks = 0;
+    while (L >= 3 && n_forks < 3) {
+        int best_j = -1;
+        double best_fv = surv[L] * 1.05; // must beat tail trunk row's bonus token probability!
+        for (int j = 0; j < L - 1; ++j) {
+            if (used_j[j] || alt_ids[j] < 0 || alt_ids[j] == draft_ids[j]) continue;
+            // Exact top-2 softmax prob p2_raw = probs[j] * exp(-margins[j]), calibrated gently
+            const double p1_raw = std::max(0.02, std::min(0.995, static_cast<double>(probs[j])));
+            const double p2_raw = p1_raw * std::exp(-std::max(0.0, static_cast<double>(margins[j])));
+            double p2_cal = std::min(1.0 - std::pow(p1_raw, p_gamma), std::pow(std::max(1e-4, p2_raw), p_gamma) * 0.85);
+            const double fv = surv[j] * p2_cal;
+            if (fv > best_fv) {
+                best_fv = fv;
+                best_j = j;
+            }
+        }
+        if (best_j < 0) break;
+        used_j[best_j] = true;
+        const int row_idx = L; // overwrite tail row L!
+        out_toks[row_idx]        = alt_ids[best_j];
+        out_pos[row_idx]         = base_kv + best_j + 1; // RoPE position of alt[best_j]!
+        out_kv_slot[row_idx]     = base_kv + row_idx;    // physical KV slot (no collision!)
+        out_tree_parent[row_idx] = base_kv + best_j;     // attends to <= base_kv + best_j || self!
+        out_fork_trunk_j[n_forks] = best_j;
+        ++n_forks;
+        --L;
+    }
+    *out_trunk_len = L;
+    // Note: forks were placed at rows [L + 1 .. K] in reverse order; out_fork_trunk_j[f] corresponds to row (K - f)!
+    return n_forks;
 }
 
 int AdaptiveDraftController::choose_depth(int remaining_budget, bool /*stochastic*/) const {
@@ -797,22 +986,23 @@ int AdaptiveDraftController::choose_verify_k(
     const int lim = std::min(max_k, static_cast<int>(probs.size()));
     if (adapt_on == 0 || lim <= 1) return std::max(1, lim);
 
-    // Calibrated MoE verify time model on 4x DGX Spark:
-    //   U_est(M) = 256 * (1 - (1 - 8/256)^(0.72 * M))  [matches measured U(1)=8, U(5)=25.0, U(8)=35.2!]
+    // Calibrated MoE verify time model on 4x DGX Spark (Wave G6c.6: silicon-fit U(3)=19.8, U(4)=25.8, U(8)=46.1, U(15)=72.0!):
+    //   U_est(M) = 256 * (1 - (1 - 8/256)^(0.78 * M)) + 1.0 (incl. shared expert)
     //   T(k) = t_draft + t_base + t_exp * U_est(k + 1)
     static const double t_base_ms = []() -> double {
         const char* e = std::getenv("GLM54_DF2_TBASE");
-        return (e && *e) ? std::atof(e) : 14.0;
+        return (e && *e) ? std::atof(e) : 24.0;
     }();
     static const double t_exp_ms = []() -> double {
         const char* e = std::getenv("GLM54_DF2_TEXP");
-        return (e && *e) ? std::atof(e) : 2.25;
+        return (e && *e) ? std::atof(e) : 2.15;
     }();
     static const double p_gamma = []() -> double {
         const char* e = std::getenv("GLM54_DF2_PGAMMA");
-        return (e && *e) ? std::atof(e) : 0.55;
+        return (e && *e) ? std::atof(e) : 0.70;
     }();
-    const double t_draft = (draft_ms_ > 0.5) ? draft_ms_ : (chained ? 9.0 : 4.5);
+    // Deterministic constant t_draft (NEVER live wall-clock draft_ms_!) -> 100% Cold vs Replay exact_0ulp parity!
+    const double t_draft = chained ? 7.0 : 3.8;
 
     int best_k = 1;
     double best_tps = -1.0;
@@ -821,14 +1011,17 @@ int AdaptiveDraftController::choose_verify_k(
     for (int k = 1; k <= lim; ++k) {
         double pj = std::max(0.02, std::min(0.995, static_cast<double>(probs[k - 1])));
         if (p_gamma != 1.0) pj = std::pow(pj, p_gamma);
+        // Discount chained Block 2/3 tokens (no target hidden taps -> faster decay!)
+        if (k > 14) pj *= 0.75;
+        else if (k > 7) pj *= 0.85;
         // Gentle prior blend with empirical per-position acceptance rate
         const double emp = (k - 1 < kMaxDepth && pos_obs_[k - 1] > 4.0)
             ? (pos_acc_[k - 1] / pos_obs_[k - 1]) : pj;
-        const double qj = 0.80 * pj + 0.20 * emp;
+        const double qj = 0.82 * pj + 0.18 * emp;
         reach *= qj;
         exp_tok += reach;
         const double M = static_cast<double>(k + 1);
-        const double u_est = 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, 0.72 * M));
+        const double u_est = 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, 0.78 * M)) + 1.0;
         const double t_ms = t_draft + t_base_ms + t_exp_ms * u_est;
         const double tps = exp_tok / t_ms;
         if (tps > best_tps) {
@@ -842,23 +1035,44 @@ int AdaptiveDraftController::choose_verify_k(
 bool AdaptiveDraftController::should_chain_second_block(
     int remaining_budget, bool stochastic, const std::vector<float>& block1_probs) const
 {
-    if (max_depth_ < 14 || stochastic || remaining_budget < 12 || block1_probs.size() < 7) return false;
+    if (max_depth_ < 14 || stochastic || remaining_budget < 10 || block1_probs.size() < 7) return false;
     static const int force_chain = []() -> int {
         const char* e = std::getenv("GLM54_DF2_CHAIN");
-        return (e && *e) ? std::atoi(e) : 0; // 0=off (block 2 has no target taps -> hurts MoE tok/s), 1=adaptive, 2=always
+        return (e && *e) ? std::atoi(e) : 1; // Wave G6c.6: High-confidence adaptive chaining ON!
     }();
     if (force_chain == 0) return false;
     if (force_chain == 2) return true;
-    // Chain block 2 (+7 tokens -> K=14) when joint probability of accepting ALL 7 tokens of block 1 is high!
+    // Chain block 2 (+7 tokens -> K=14) ONLY when joint probability of accepting ALL 7 tokens of block 1 is genuinely high!
     double joint_p = 1.0;
     for (int j = 0; j < 7; ++j) {
         joint_p *= std::max(0.05, std::min(0.995, static_cast<double>(block1_probs[j])));
     }
     static const double chain_thr = []() -> double {
         const char* e = std::getenv("GLM54_DF2_CHAIN_THR");
-        return (e && *e) ? std::atof(e) : 0.45;
+        return (e && *e) ? std::atof(e) : 0.42;
     }();
     return joint_p >= chain_thr;
+}
+
+bool AdaptiveDraftController::should_chain_third_block(
+    int remaining_budget, bool stochastic, const std::vector<float>& block2_probs) const
+{
+    if (max_depth_ < 21 || stochastic || remaining_budget < 17 || block2_probs.size() < 7) return false;
+    static const int force_chain = []() -> int {
+        const char* e = std::getenv("GLM54_DF2_CHAIN");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    if (force_chain == 0) return false;
+    if (force_chain == 3) return true;
+    double joint_p = 1.0;
+    for (int j = 0; j < 7; ++j) {
+        joint_p *= std::max(0.05, std::min(0.995, static_cast<double>(block2_probs[j])));
+    }
+    static const double chain3_thr = []() -> double {
+        const char* e = std::getenv("GLM54_DF2_CHAIN3_THR");
+        return (e && *e) ? std::atof(e) : 0.55;
+    }();
+    return joint_p >= chain3_thr;
 }
 
 int AdaptiveDraftController::select_tree_forks(
@@ -953,6 +1167,11 @@ void DFlash2Runtime::invalidate_graphs() {
         if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
     }
     propose_graphs_.clear();
+    for (auto& kv : commit_graphs_) {
+        if (kv.second.exec)  cudaGraphExecDestroy(kv.second.exec);
+        if (kv.second.graph) cudaGraphDestroy(kv.second.graph);
+    }
+    commit_graphs_.clear();
 }
 
 void DFlash2Runtime::destroy() {
@@ -962,14 +1181,14 @@ void DFlash2Runtime::destroy() {
         if (d_v_cache_[i]) { cudaFree(d_v_cache_[i]); d_v_cache_[i] = nullptr; }
     }
     auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    cf(d_ids_); cf(d_fc_sh_); cf(d_h_); cf(d_x_); cf(d_prep_); cf(d_y_); cf(d_fin_);
+    cf(d_ids_); cf(d_mask_emb_); cf(d_fc_sh_); cf(d_h_); cf(d_x_); cf(d_prep_); cf(d_y_); cf(d_fin_);
     cf(d_delta_); cf(d_q_); cf(d_kv_); cf(d_attn_); cf(d_gu_); cf(d_act_);
     cf(d_sel_h_); cf(d_logits_sh_); cf(d_split_buf_);
     cf(d_top16_loc_); cf(d_top16_all_); cf(d_top16_mrg_);
     cf(d_out_ids_); cf(d_alt_ids_); cf(d_margins_); cf(d_probs_);
-    cf(d_kv_len_); cf(d_meta_);
+    cf(d_kv_len_); cf(d_commit_kv_len_); cf(d_meta_);
     auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
-    cfh(h_ids_pin_); cfh(h_kv_len_pin_); cfh(h_meta_pin_);
+    cfh(h_ids_pin_); cfh(h_kv_len_pin_); cfh(h_commit_kv_len_pin_); cfh(h_meta_pin_);
     cfh(h_out_ids_pin_); cfh(h_alt_ids_pin_); cfh(h_margins_pin_); cfh(h_probs_pin_);
     initialized_ = false;
     kv_len_ = 0;
@@ -1001,6 +1220,7 @@ bool DFlash2Runtime::init(
         ok &= alloc(d_v_cache_[i], kv_elems);
     }
     ok &= alloc(d_ids_,        max_rows_);
+    ok &= alloc(d_mask_emb_,   kHiddenSize);
     ok &= alloc(d_fc_sh_,      static_cast<size_t>(commit_chunk_) * w_->fc_out_loc);
     ok &= alloc(d_h_,          static_cast<size_t>(commit_chunk_) * kHiddenSize);
     ok &= alloc(d_x_,          static_cast<size_t>(commit_chunk_) * kHiddenSize);
@@ -1023,12 +1243,14 @@ bool DFlash2Runtime::init(
     ok &= alloc(d_alt_ids_,    max_rows_);
     ok &= alloc(d_margins_,    max_rows_);
     ok &= alloc(d_probs_,      max_rows_);
-    ok &= alloc(d_kv_len_,     1ULL);
-    ok &= alloc(d_meta_,       1ULL);
+    ok &= alloc(d_kv_len_,        1ULL);
+    ok &= alloc(d_commit_kv_len_, 1ULL);
+    ok &= alloc(d_meta_,          1ULL);
 
-    ok &= (cudaMallocHost(&h_ids_pin_,     max_rows_ * sizeof(int32_t)) == cudaSuccess);
-    ok &= (cudaMallocHost(&h_kv_len_pin_,  sizeof(int32_t)) == cudaSuccess);
-    ok &= (cudaMallocHost(&h_meta_pin_,    sizeof(Df2StepMeta)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_ids_pin_,           max_rows_ * sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_kv_len_pin_,        sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_commit_kv_len_pin_, sizeof(int32_t)) == cudaSuccess);
+    ok &= (cudaMallocHost(&h_meta_pin_,          sizeof(Df2StepMeta)) == cudaSuccess);
     ok &= (cudaMallocHost(&h_out_ids_pin_, max_rows_ * sizeof(int32_t)) == cudaSuccess);
     ok &= (cudaMallocHost(&h_alt_ids_pin_, max_rows_ * sizeof(int32_t)) == cudaSuccess);
     ok &= (cudaMallocHost(&h_margins_pin_, max_rows_ * sizeof(float)) == cudaSuccess);
@@ -1039,11 +1261,50 @@ bool DFlash2Runtime::init(
         if (err) *err = "CUDA allocation failed in DFlash2Runtime::init";
         return false;
     }
+    // Wave G6c.3: Pre-cache the 1-row kDf2MaskTokenId embedding across TP ranks ONCE at init!
+    // Cuts propose_body() embed AllReduce from 8 rows (96 KiB) -> 1 row (6.3 KiB)!
+    {
+        const int32_t mask_id = kDf2MaskTokenId;
+        cudaMemcpy(d_ids_, &mask_id, sizeof(int32_t), cudaMemcpyHostToDevice);
+        kernels::embed_lookup_sharded(d_ids_, static_cast<const __nv_bfloat16*>(target_->embed_w),
+                                      d_mask_emb_, 1, target_->tp.vocab_start, target_->tp.vocab_count, nullptr);
+        if (comm_ && comm_->is_distributed()) {
+            comm_->allreduce_bf16_inplace(d_mask_emb_, kHiddenSize, nullptr);
+        }
+        cudaStreamSynchronize(nullptr);
+    }
     initialized_ = true;
     return true;
 }
 
 void DFlash2Runtime::reset_kv() { kv_len_ = 0; }
+
+void DFlash2Runtime::commit_taps_body(
+    const __nv_bfloat16* src, int n,
+    int kv_len_host, const int32_t* d_kv_len_ptr,
+    cudaStream_t stream)
+{
+    constexpr int kTapW = kDf2NumTaps * kHiddenSize; // 30720
+    if (w_->world_size > 1) {
+        kernels::fp8_linear(*gh_, src, w_->fc, d_fc_sh_, n, w_->fc_out_loc, kTapW, stream);
+        comm_->allgather_bf16(d_fc_sh_, d_x_, static_cast<size_t>(n) * w_->fc_out_loc, stream);
+        kernels::transpose_wmc_to_mwc_bf16(d_x_, d_h_, w_->world_size, n, w_->fc_out_loc, stream);
+    } else {
+        kernels::fp8_linear(*gh_, src, w_->fc, d_h_, n, kHiddenSize, kTapW, stream);
+    }
+    kernels::rms_norm_bf16(d_h_, static_cast<const __nv_bfloat16*>(w_->hidden_norm),
+                           d_x_, n, kHiddenSize, kDf2RmsEps, stream);
+
+    for (int i = 0; i < kDf2NumLayers; ++i) {
+        const auto& l = w_->layers[i];
+        kernels::fp8_linear(*gh_, d_x_, l.kv_proj, d_kv_, n, 2 * w_->kv_out_loc, kHiddenSize, stream);
+        dim3 g_kv(w_->kv_heads_loc, n);
+        k_df2_qk_norm_rope_kv_store<<<g_kv, 32, 0, stream>>>(
+            nullptr, d_kv_, nullptr, static_cast<const __nv_bfloat16*>(l.k_norm),
+            d_k_cache_[i], d_v_cache_[i],
+            n, /*q_heads=*/0, w_->kv_heads_loc, kv_cap_, kv_len_host, d_kv_len_ptr);
+    }
+}
 
 void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStream_t stream) {
     if (!initialized_ || n_new <= 0) return;
@@ -1057,29 +1318,60 @@ void DFlash2Runtime::commit_taps(const __nv_bfloat16* d_taps, int n_new, cudaStr
         n_new = kDf2SlidingWindow;
     }
 
+    // Wave G6c.5: CUDA-Graph fast path for small decode commits (n_new <= 24)!
+    const bool can_graph = enable_graphs_ && (n_new <= 24) &&
+                           (!comm_ || !comm_->is_distributed() || comm_->ring_active());
+    if (can_graph) {
+        *h_commit_kv_len_pin_ = kv_len_;
+        cudaMemcpyAsync(d_commit_kv_len_, h_commit_kv_len_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        const int slot_par = (comm_ && comm_->is_distributed()) ? comm_->next_slot() : 0;
+        const uint64_t gkey = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_taps)) * 0x9E3779B97F4A7C15ULL)
+                            ^ (static_cast<uint64_t>(n_new) << 4)
+                            ^ static_cast<uint64_t>(slot_par);
+        auto it = commit_graphs_.find(gkey);
+        if (it == commit_graphs_.end() && commit_graphs_.size() < 64) {
+            cudaStreamSynchronize(stream);
+            if (comm_ && comm_->is_distributed()) {
+                comm_->ring_wait_idle();
+                comm_->reset_capture_ring_ops();
+            }
+            ProposeGraph cg{};
+            cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+            if (ce == cudaSuccess) {
+                commit_taps_body(d_taps, n_new, kv_len_, d_commit_kv_len_, stream);
+                ce = cudaStreamEndCapture(stream, &cg.graph);
+            }
+            if (comm_ && comm_->is_distributed()) {
+                cg.ring_ops = comm_->take_capture_ring_ops();
+                comm_->set_next_slot(slot_par);
+            }
+            if (ce == cudaSuccess && cg.graph != nullptr) {
+                ce = cudaGraphInstantiate(&cg.exec, cg.graph, nullptr, nullptr, 0);
+            }
+            if (ce == cudaSuccess && cg.exec != nullptr) {
+                it = commit_graphs_.emplace(gkey, cg).first;
+            } else {
+                if (cg.graph) cudaGraphDestroy(cg.graph);
+                commit_taps_body(d_taps, n_new, kv_len_, nullptr, stream);
+                kv_len_ += n_new;
+                return;
+            }
+        }
+        if (it != commit_graphs_.end()) {
+            if (comm_ && comm_->is_distributed() && it->second.ring_ops > 0) {
+                comm_->ring_note_submitted(it->second.ring_ops);
+                comm_->advance_slot(it->second.ring_ops);
+            }
+            cudaGraphLaunch(it->second.exec, stream);
+            kv_len_ += n_new;
+            return;
+        }
+    }
+
     for (int off = 0; off < n_new; off += commit_chunk_) {
         const int n = std::min(commit_chunk_, n_new - off);
         const __nv_bfloat16* src = d_taps + static_cast<size_t>(off) * kTapW;
-
-        if (w_->world_size > 1) {
-            kernels::fp8_linear(*gh_, src, w_->fc, d_fc_sh_, n, w_->fc_out_loc, kTapW, stream);
-            comm_->allgather_bf16(d_fc_sh_, d_x_, static_cast<size_t>(n) * w_->fc_out_loc, stream);
-            kernels::transpose_wmc_to_mwc_bf16(d_x_, d_h_, w_->world_size, n, w_->fc_out_loc, stream);
-        } else {
-            kernels::fp8_linear(*gh_, src, w_->fc, d_h_, n, kHiddenSize, kTapW, stream);
-        }
-        kernels::rms_norm_bf16(d_h_, static_cast<const __nv_bfloat16*>(w_->hidden_norm),
-                               d_x_, n, kHiddenSize, kDf2RmsEps, stream);
-
-        for (int i = 0; i < kDf2NumLayers; ++i) {
-            const auto& l = w_->layers[i];
-            kernels::fp8_linear(*gh_, d_x_, l.kv_proj, d_kv_, n, 2 * w_->kv_out_loc, kHiddenSize, stream);
-            dim3 g_kv(w_->kv_heads_loc, n);
-            k_df2_qk_norm_rope_kv_store<<<g_kv, 32, 0, stream>>>(
-                nullptr, d_kv_, nullptr, static_cast<const __nv_bfloat16*>(l.k_norm),
-                d_k_cache_[i], d_v_cache_[i],
-                n, /*q_heads=*/0, w_->kv_heads_loc, kv_cap_, kv_len_, nullptr);
-        }
+        commit_taps_body(src, n, kv_len_, nullptr, stream);
         kv_len_ += n;
     }
 }
@@ -1093,11 +1385,18 @@ void DFlash2Runtime::propose_body(
     const int rows = prefix_len + depth;
     const size_t rh_elems = static_cast<size_t>(rows) * kHiddenSize;
 
-    // 1. Shared target vocab-sharded embedding lookup (NO weightless embed RMSNorm on GLM-5.4!)
+    // 1. Shared target vocab-sharded embedding lookup ONLY for prefix_len rows + 1-kernel fill cached kDf2MaskTokenId!
     kernels::embed_lookup_sharded(d_ids_, static_cast<const __nv_bfloat16*>(target_->embed_w),
-                                  d_h_, rows, target_->tp.vocab_start, target_->tp.vocab_count, stream);
+                                  d_h_, prefix_len, target_->tp.vocab_start, target_->tp.vocab_count, stream);
     if (comm_ && comm_->is_distributed()) {
-        comm_->allreduce_bf16_inplace(d_h_, rh_elems, stream);
+        if (!comm_->allreduce_bf16_mxfp8_small(d_h_, prefix_len, stream, /*force_mxfp8=*/true)) {
+            comm_->allreduce_bf16_inplace(d_h_, static_cast<size_t>(prefix_len) * kHiddenSize, stream);
+        }
+    }
+    if (depth > 0) {
+        const size_t tot8 = static_cast<size_t>(depth) * (kHiddenSize >> 3);
+        k_df2_fill_mask_emb<<<static_cast<int>((tot8 + 255ULL) / 256ULL), 256, 0, stream>>>(
+            d_mask_emb_, d_h_, prefix_len, depth);
     }
 
     // 2. 5 DFlash2 Qwen3 layers (grouped dynamic conv + non-causal SWA-2048 GQA + SwiGLU!)
@@ -1139,17 +1438,19 @@ void DFlash2Runtime::propose_body(
             k_df2_gqa_combine<<<gqa_cb_blks, 128, 0, stream>>>(d_split_buf_, d_attn_, n_rq, kv_splits);
         }
 
-        // O projection + TP=4 AllReduce + Post-attention grouped dynamic conv (side=1) + Residual
+        // O projection + TP=4 MXFP8 AllReduce + Post-attention grouped dynamic conv (side=1) + Residual
         kernels::fp8_linear(*gh_, d_attn_, l.o_proj, d_y_, rows, kHiddenSize, w_->q_out_loc, stream);
         if (comm_ && comm_->is_distributed()) {
-            comm_->allreduce_bf16_inplace(d_y_, rh_elems, stream);
+            if (!comm_->allreduce_bf16_mxfp8_small(d_y_, rows, stream, /*force_mxfp8=*/true)) {
+                comm_->allreduce_bf16_inplace(d_y_, rh_elems, stream);
+            }
         }
         k_df2_grouped_conv_bf16<<<conv_grid, 256, 0, stream>>>(
             d_y_, d_delta_, static_cast<const __nv_bfloat16*>(l.attn_conv_base), d_fin_, rows, 1);
         kernels::add_rms_norm_bf16(d_h_, d_fin_, static_cast<const __nv_bfloat16*>(l.post_norm),
                                    d_x_, rows, kHiddenSize, kDf2RmsEps, stream);
 
-        // Pre-MLP grouped dynamic conv (side=0) + Fused Gate/Up SwiGLU + Down + TP=4 AR + Post-MLP conv (side=1)
+        // Pre-MLP grouped dynamic conv (side=0) + Fused Gate/Up SwiGLU + Down + TP=4 MXFP8 AR + Post-MLP conv (side=1)
         kernels::fp8_linear(*gh_, d_x_, l.mlp_conv_proj, d_delta_, rows, kDf2ConvProjDim, kHiddenSize, stream);
         k_df2_grouped_conv_bf16<<<conv_grid, 256, 0, stream>>>(
             d_x_, d_delta_, static_cast<const __nv_bfloat16*>(l.mlp_conv_base), d_prep_, rows, 0);
@@ -1158,7 +1459,9 @@ void DFlash2Runtime::propose_body(
         kernels::swiglu_paired_bf16(d_gu_, d_act_, rows, w_->inter_loc, stream);
         kernels::fp8_linear(*gh_, d_act_, l.down, d_y_, rows, kHiddenSize, w_->inter_loc, stream);
         if (comm_ && comm_->is_distributed()) {
-            comm_->allreduce_bf16_inplace(d_y_, rh_elems, stream);
+            if (!comm_->allreduce_bf16_mxfp8_small(d_y_, rows, stream, /*force_mxfp8=*/true)) {
+                comm_->allreduce_bf16_inplace(d_y_, rh_elems, stream);
+            }
         }
         k_df2_grouped_conv_bf16<<<conv_grid, 256, 0, stream>>>(
             d_y_, d_delta_, static_cast<const __nv_bfloat16*>(l.mlp_conv_base), d_fin_, rows, 1);

@@ -10,6 +10,7 @@
 
 #if defined(__CUDACC__) || defined(GLM54_WITH_CUDA)
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -309,16 +310,17 @@ public:
     // Exact rank-ordered (r0 + r1 [+ r2 + r3] in FP32) BF16 AllReduce in-place on GPU buffer.
     void allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
 
-    // Wave G2.8 Extreme M=1 Fusion: 1-kernel TP=4 AllReduce(d_branch) + Residual(d_h += branch) + RMSNorm(d_h, d_norm_w) -> d_norm_out!
+    // Wave G2.8+G6c.4 Extreme M=1 Fusion: 1-kernel TP=4 AllReduce(d_branch) + Residual(d_h += branch) + RMSNorm(d_h, d_norm_w) -> d_norm_out (+ optional d_norm_fp16)!
     bool allreduce_add_rmsnorm_bf16_m1(
         __nv_bfloat16* d_h,
         const __nv_bfloat16* d_branch,
         const __nv_bfloat16* d_norm_w,
         __nv_bfloat16* d_norm_out,
         float eps,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        __half* d_norm_fp16 = nullptr);
 
-    // Wave G4.2: 1-kernel TP=4 AllReduce(d_branch) + Residual(d_h += branch) + RMSNorm for M in 2..16 (MXFP8 or exact BF16 wire!)
+    // Wave G4.2+G6c.4: TP=4 AllReduce(d_branch) + Residual(d_h += branch) + RMSNorm for M in 2..24 (exact BF16 default + optional d_norm_fp16!)
     bool allreduce_add_rmsnorm_bf16_small_m(
         __nv_bfloat16* d_h,
         const __nv_bfloat16* d_branch,
@@ -326,10 +328,13 @@ public:
         __nv_bfloat16* d_norm_out,
         int M,
         float eps,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        __half* d_norm_fp16 = nullptr);
 
-    // Wave G2.8 Extreme M=1 Fusion: 1-kernel TP=4 AllGather(qkv_a_shard[656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store!
-    // Supports DCP=4 KV sharding (writes KV iff (pos & (dcp_world-1)) == dcp_rank at slot pos >> 2)!
+    // Wave G6b+G6c.4+G6c.5: Fast TP=4 AllReduce in-place for [M, 6144] (exact BF16 default; force_mxfp8 for DFlash2 drafter!)
+    bool allreduce_bf16_mxfp8_small(__nv_bfloat16* d_buf, int M, cudaStream_t stream, bool force_mxfp8 = false);
+
+    // Wave G2.8+G6c.4 Extreme M=1 Fusion: 1-kernel TP=4 AllGather(qkv_a_shard[656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store (+ optional d_q_resid_fp16)!
     bool allgather_qkv_norm_rope_cache_m1(
         const __nv_bfloat16* d_qkv_shard,
         const __nv_bfloat16* d_q_norm,
@@ -340,9 +345,10 @@ public:
         bool is_ring_swa,
         cudaStream_t stream,
         int dcp_rank = 0,
-        int dcp_world = 1);
+        int dcp_world = 1,
+        __half* d_q_resid_fp16 = nullptr);
 
-    // Wave G5.2b: 1-kernel TP=4 AllGather(qkv_a_shard[M, 656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store for M in 2..16!
+    // Wave G5.2b+G6c.4: Multi-CTA TP=4 AllGather(qkv_a_shard[M, 656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store (+ optional d_q_resid_fp16) for M in 2..24!
     bool allgather_qkv_norm_rope_cache_small_m(
         const __nv_bfloat16* d_qkv_shard,
         const __nv_bfloat16* d_q_norm,
@@ -354,7 +360,9 @@ public:
         bool is_ring_swa,
         cudaStream_t stream,
         int dcp_rank = 0,
-        int dcp_world = 1);
+        int dcp_world = 1,
+        const int32_t* d_kv_slot = nullptr,
+        __half* d_q_resid_fp16 = nullptr);
 
     // Exact 4-rank uint32_t AllReduce in-place (for DCP=4 Distributed Indexer batched radix histograms; CUDA-Graph safe!)
     void allreduce_u32_inplace(uint32_t* d_buf, size_t count, cudaStream_t stream);
@@ -450,6 +458,7 @@ private:
     void* h_small_recv_[kCommSlots]{};
     void* h_ring_ctrl_ = nullptr;
     void* d_ring_ctrl_ = nullptr;
+    uint32_t* d_ring_bar_ = nullptr;
     bool  ring_active_ = false;
     uint64_t ring_expected_seq_ = 0;
     uint64_t capture_ring_ops_  = 0;

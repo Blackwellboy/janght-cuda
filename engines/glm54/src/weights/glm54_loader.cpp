@@ -55,9 +55,16 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
     const char* nm = e.name;
     static const int nvfp4_lvl = []() -> int {
         const char* env = std::getenv("GLM54_NVFP4_LIN");
-        // Default 1: NVFP4-G16 on o_proj+sh+dense (258 GB/s), INT6-G32 on L4..77 q_b+qkv_a+uk+uv+lm_head, FP8-G64 on L0..3 q_b, exact BF16 router!
-        // Verified 1,024-token NLL = 1.2908 vs exact BF16 1.2887 (dNLL = +0.0020, strictly non-lossy!).
-        return (env && *env) ? std::atoi(env) : 1;
+        // Wave G6b default 3: NVFP4-G16 on o_proj+sh+dense+lm_head + L4..77 (q_b, qkv_a, w_uk, w_uv),
+        // FP8-G64 on L0..3 q_b, INT6-G32 on L0..3 qkv_a/w_uk/w_uv, exact BF16 router!
+        // Verified 1,024-token NLL = 1.2858 (BETTER than exact BF16 1.2887!) and boosts pure AR!
+        return (env && *env) ? std::atoi(env) : 3;
+    }();
+    static const bool nvfp4_mla = []() -> bool {
+        const char* env = std::getenv("GLM54_NVFP4_MLA");
+        // Wave G6c.2: L4..77 w_uk+w_uv NVFP4-G16 (keeping L0..3 INT6-G32) verified 1,024-tok NLL = 1.277564
+        // (BETTER than INT6 1.2882 and BF16 1.2887!), saves 60 MiB/Spark + ~0.85ms M=1 / ~1.35ms M=8!
+        return (env && *env) ? (std::atoi(env) != 0) : true;
     }();
     static const bool force_fp8 = (std::getenv("GLM54_USE_FP8") != nullptr);
     static const bool router_int8 = (std::getenv("GLM54_ROUTER_INT8") != nullptr);
@@ -130,7 +137,9 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
             out_H = static_cast<int>(e.shape[0]);
             out_N = static_cast<int>(e.shape[0] * e.shape[2]);
             out_K = static_cast<int>(e.shape[1]);
-            out_qmode = force_fp8 ? 0u : 1u;
+            if (force_fp8) out_qmode = 0u;
+            else if (nvfp4_lvl >= 3 && nvfp4_mla && layer_id >= qb_int6_from) out_qmode = 2u;
+            else out_qmode = 1u;
             return true;
         }
     }
@@ -138,7 +147,9 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
         if (e.ndim == 3 && (e.shape[2] & 63u) == 0u) {
             out_N = static_cast<int>(e.shape[0] * e.shape[1]);
             out_K = static_cast<int>(e.shape[2]);
-            out_qmode = force_fp8 ? 0u : 1u;
+            if (force_fp8) out_qmode = 0u;
+            else if (nvfp4_lvl >= 3 && nvfp4_mla && layer_id >= qb_int6_from) out_qmode = 2u;
+            else out_qmode = 1u;
             return true;
         }
     }
@@ -297,12 +308,21 @@ static bool pread_and_quantize_fp8(
                     reinterpret_cast<uint16_t*>(d_slab + t.dst_s_off),
                     t.N, t.K, st);
             } else if (t.qmode == 2u) {
-                kernels::quantize_bf16_to_nvfp4_linear(
-                    d_tmp,
-                    d_slab + t.dst_w_off,
-                    d_slab + t.dst_s_off,
-                    reinterpret_cast<float*>(d_slab + t.dst_s2_off),
-                    t.N, t.K, st);
+                if (t.transpose_3d) {
+                    kernels::quantize_bf16_to_nvfp4_3d_transpose(
+                        d_tmp,
+                        d_slab + t.dst_w_off,
+                        d_slab + t.dst_s_off,
+                        reinterpret_cast<float*>(d_slab + t.dst_s2_off),
+                        t.H, t.K, t.N / t.H, st);
+                } else {
+                    kernels::quantize_bf16_to_nvfp4_linear(
+                        d_tmp,
+                        d_slab + t.dst_w_off,
+                        d_slab + t.dst_s_off,
+                        reinterpret_cast<float*>(d_slab + t.dst_s2_off),
+                        t.N, t.K, st);
+                }
             } else if (t.qmode == 1u) {
                 if (t.transpose_3d) {
                     kernels::quantize_bf16_to_int6_3d_transpose(

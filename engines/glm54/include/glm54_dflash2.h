@@ -40,6 +40,11 @@ public:
     // Zero-cost O(1) verbatim 3-gram suffix lookup over up to 32,768 tokens of history.
     int try_prompt_lookup(const std::vector<int32_t>& history, int max_k, std::vector<int32_t>& out_draft);
 
+    // DFlash2-Verified Suffix Automaton: if history matches [h_{n-2}, h_{n-1}] AND agrees
+    // verbatim with DFlash2 on d[0..2], extend draft up to max_k (<= 23) at 0.0 ms cost!
+    int extend_with_verified_sam(const std::vector<int32_t>& history, int max_k,
+                                 std::vector<int32_t>& draft_ids);
+
     // Choose whether to run 1 block (K=7), 2 chained blocks (K=14), or fallback AR (K=0).
     int choose_depth(int remaining_budget, bool stochastic) const;
 
@@ -49,6 +54,25 @@ public:
     // Decide whether to chain a 2nd DFlash2 block (+7 tokens => K=14) based on block-1 confidence probabilities.
     bool should_chain_second_block(int remaining_budget, bool stochastic,
                                    const std::vector<float>& block1_probs) const;
+
+    // Decide whether to chain a 3rd DFlash2 block (+7 tokens => K=21) based on block-2 confidence probabilities.
+    bool should_chain_third_block(int remaining_budget, bool stochastic,
+                                  const std::vector<float>& block2_probs) const;
+
+    // Wave G6c.2: Bayes-optimal Zero-Cost Same-M Tree Builder (swaps low-prob tail trunk slots for high-prob alt[j] forks!)
+    // Returns number of fork leaves placed at rows [L + 1 .. Mv - 1], with trunk rows [0 .. L] (L + 1 + n_forks == K + 1).
+    int build_same_m_tree(int K, int base_kv,
+                          int32_t anchor_tok,
+                          const std::vector<int32_t>& draft_ids,
+                          const std::vector<int32_t>& alt_ids,
+                          const std::vector<float>& margins,
+                          const std::vector<float>& probs,
+                          int32_t* out_toks,
+                          int32_t* out_pos,
+                          int32_t* out_kv_slot,
+                          int32_t* out_tree_parent,
+                          int* out_trunk_len,
+                          int* out_fork_trunk_j) const;
 
     // Select up to 2 early-position Top-2 tree forks (inside M <= 16 target verify tile!).
     int select_tree_forks(int depth, bool stochastic,
@@ -64,8 +88,8 @@ public:
     AdaptiveSpecStats stats() const noexcept { return stats_; }
 
 private:
-    static constexpr int kMaxDepth = 15;
-    int  max_depth_      = 14;
+    static constexpr int kMaxDepth = 23;
+    int  max_depth_      = 23;
     bool enable_tree_    = true;
     double pos_acc_[kMaxDepth]{};
     double pos_obs_[kMaxDepth]{};
@@ -83,7 +107,9 @@ private:
         int8_t  cnt = 0;
     };
     std::unordered_map<uint64_t, PosBucket> ngram_index_;
+    std::unordered_map<uint64_t, PosBucket> bigram_index_;
     int indexed_len_ = 0;
+    int bi_indexed_len_ = 0;
     AdaptiveSpecStats stats_{};
 };
 
@@ -164,6 +190,11 @@ private:
         uint64_t        ring_ops = 0;
     };
 
+    void commit_taps_body(
+        const __nv_bfloat16* src, int n,
+        int kv_len_host, const int32_t* d_kv_len_ptr,
+        cudaStream_t stream);
+
     void propose_body(
         int prefix_len, int depth, bool want_alt, int kv_splits,
         const int32_t* d_kv_len_ptr, const Df2StepMeta* d_meta_ptr,
@@ -178,7 +209,7 @@ private:
     bool enable_graphs_ = true;
     int  kv_len_        = 0;
     int  kv_cap_        = kDf2SlidingWindow + 64; // 2112
-    int  max_rows_      = 16;
+    int  max_rows_      = 24;
     int  commit_chunk_  = 512;
 
     // Persistent SWA-2048 KV cache: [5][kv_heads_loc, kv_cap, 64] BF16 (~4.0 MiB total!)
@@ -187,6 +218,7 @@ private:
 
     // Fixed-address GPU scratch (CUDA-Graph safe!)
     int32_t*       d_ids_        = nullptr; // [16]
+    __nv_bfloat16* d_mask_emb_   = nullptr; // [6144] cached TP-allreduced kDf2MaskTokenId embedding!
     __nv_bfloat16* d_fc_sh_      = nullptr; // [commit_chunk, fc_out_loc]
     __nv_bfloat16* d_h_          = nullptr; // [commit_chunk, 6144]
     __nv_bfloat16* d_x_          = nullptr; // [commit_chunk, 6144]
@@ -209,18 +241,21 @@ private:
     int32_t*       d_alt_ids_    = nullptr; // [16]
     float*         d_margins_    = nullptr; // [16]
     float*         d_probs_      = nullptr; // [16]
-    int32_t*       d_kv_len_     = nullptr; // [1]
-    Df2StepMeta*   d_meta_       = nullptr; // [1]
+    int32_t*       d_kv_len_        = nullptr; // [1]
+    int32_t*       d_commit_kv_len_ = nullptr; // [1]
+    Df2StepMeta*   d_meta_          = nullptr; // [1]
 
-    int32_t*       h_ids_pin_    = nullptr;
-    int32_t*       h_kv_len_pin_ = nullptr;
-    Df2StepMeta*   h_meta_pin_   = nullptr;
-    int32_t*       h_out_ids_pin_= nullptr;
-    int32_t*       h_alt_ids_pin_= nullptr;
-    float*         h_margins_pin_= nullptr;
-    float*         h_probs_pin_  = nullptr;
+    int32_t*       h_ids_pin_           = nullptr;
+    int32_t*       h_kv_len_pin_        = nullptr;
+    int32_t*       h_commit_kv_len_pin_ = nullptr;
+    Df2StepMeta*   h_meta_pin_          = nullptr;
+    int32_t*       h_out_ids_pin_       = nullptr;
+    int32_t*       h_alt_ids_pin_       = nullptr;
+    float*         h_margins_pin_       = nullptr;
+    float*         h_probs_pin_         = nullptr;
 
     std::unordered_map<uint64_t, ProposeGraph> propose_graphs_;
+    std::unordered_map<uint64_t, ProposeGraph> commit_graphs_;
 };
 
 } // namespace glm54

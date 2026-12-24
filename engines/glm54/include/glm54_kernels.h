@@ -4,6 +4,7 @@
 #include "glm54_pack.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublasLt.h>
 #include <cstdint>
@@ -23,6 +24,7 @@ struct GemmHandle {
     float*           d_fp8_x_scale = nullptr; // [1024] FP32
     float*           d_fp8_out_f32 = nullptr; // [1024 * 6144] = 24 MiB
     __nv_bfloat16*   d_fp8_w_tmp = nullptr;   // [16 * 256 * 512] = 4 MiB (for w_uk/w_uv prefill)
+    __half*          d_x_fp16 = nullptr;      // [24 * 6144] = 288 KiB pre-converted FP16 activations for NVFP4 decode!
 
     bool init(size_t ws_bytes = 32ULL << 20);
     void destroy();
@@ -71,6 +73,15 @@ void quantize_bf16_to_nvfp4_linear(
     int N, int K,
     cudaStream_t stream);
 
+// On-GPU streaming 3D transpose + NVFP4-G16: BF16 [H, M_in, N_out] -> [H * N_out, M_in/2] + s + s2
+void quantize_bf16_to_nvfp4_3d_transpose(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint8_t* d_dst_s,
+    float* d_dst_s2,
+    int H, int M_in, int N_out,
+    cudaStream_t stream);
+
 // On-GPU streaming BF16 -> Exact Signed INT8-G32 ([N, K] int8_t + [N, K/32] BF16 scale, cos=0.99999!)
 void quantize_bf16_to_int8_rowwise(
     const __nv_bfloat16* d_src,
@@ -97,13 +108,15 @@ void fp8_linear_f32_out(
 // Y[M, N] = X[M, K] @ (W_fp8[N, K] * s[N])^T
 // Uses coalesced 16-elem/lane W8A16 GEMV for M <= 16 (CUDA-Graph safe, 0 activation loss!)
 // and Blackwell FP8 W8A8 Tensor Core cuBLASLt for M > 16!
+// When `x_fp16_in_gh` is true, `gh.d_x_fp16` already holds FP16(d_x) [M, K] (skips BF16->FP16 conversion!).
 void fp8_linear(
     GemmHandle& gh,
     const __nv_bfloat16* d_x,
     const Fp8Weight& w,
     __nv_bfloat16* d_y,
     int M, int N, int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool x_fp16_in_gh = false);
 
 // FP8 Absorbed MLA Q/O projections (2x less weight BW than BF16!)
 // When `d_pos_1d_mrope != nullptr`, also fuses 1D interleaved RoPE onto q_rot[192..255] in-place (0 extra launch!)
@@ -123,7 +136,8 @@ void mla_o_project_fp8(
     const Fp8Weight& w_uv,
     __nv_bfloat16* d_o_out,
     int M, int H,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    __half* d_o_out_fp16 = nullptr);
 
 // Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias[N], optional accumulate into Y)
 // Uses fast coalesced warp-burst GEMV for M <= 8 and cuBLASLt BF16 TC for M > 8.
@@ -263,11 +277,12 @@ void mla_qkv_norm_rope_cache(
     const __nv_bfloat16* d_kv_norm,  // [512]
     __nv_bfloat16* d_q_resid,        // [M, 2048]
     __nv_bfloat16* d_kv_cache_bank,  // [cache_cap, 576] BF16
-    const int32_t* d_pos_1d,         // [M] physical KV slot / sequence position
+    const int32_t* d_pos_1d,         // [M] RoPE position
     const int32_t* d_pos_thw,        // optional [3, M] MRoPE positions (nullptr -> 1D text)
     int M, int cache_cap, bool is_ring_swa,
     cudaStream_t stream,
-    int dcp_rank = 0, int dcp_world = 1);
+    int dcp_rank = 0, int dcp_world = 1,
+    const int32_t* d_kv_slot = nullptr);
 
 // Apply interleaved 3D MRoPE in-place to q_rot slice (offset 192..255 of each head) in q_b [M, H, 256]
 void mla_q_mrope_inplace(
@@ -288,7 +303,8 @@ void indexer_k_norm_rope_hadamard_store(
     const int32_t* d_pos_thw,
     int M, int cache_cap,
     cudaStream_t stream,
-    int dcp_rank = 0, int dcp_world = 1);
+    int dcp_rank = 0, int dcp_world = 1,
+    const int32_t* d_kv_slot = nullptr);
 
 // Indexer Q pipeline: q_raw[M, 32, 128] -> interleaved MRoPE on [0..63] -> 128-pt orthonormal Hadamard (in-place!)
 void indexer_q_rope_hadamard_inplace(
@@ -312,7 +328,9 @@ void indexer_score_and_topk(
     int M, int total_kv,
     cudaStream_t stream,
     const int32_t* d_total_kv_ptr = nullptr,
-    int score_stride = 0);
+    int score_stride = 0,
+    const int32_t* d_kv_slot = nullptr,
+    const int32_t* d_tree_parent = nullptr);
 
 void mla_init_attrs();
 
@@ -328,7 +346,21 @@ void mla_absorbed_attention(
     int M, int H, int total_kv, int topk_len, int max_splits,
     cudaStream_t stream,
     const int32_t* d_total_kv_ptr = nullptr,
-    int fixed_splits = 0);
+    int fixed_splits = 0,
+    const int32_t* d_kv_slot = nullptr,
+    const int32_t* d_tree_parent = nullptr);
+
+// Wave G6c.2: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps slot copy on Same-M Tree Fork hit!
+void copy_kv_tree_slot(
+    __nv_bfloat16* d_kv_main,
+    __nv_bfloat16* d_kv_swa,
+    __nv_bfloat16* d_idx_k,
+    __nv_bfloat16* d_df2_taps,
+    int n_kv_banks, int n_swa_banks, int n_idx_banks,
+    int local_ctx, int local_swa_cap,
+    int src_kv_pos, int dst_kv_pos,
+    int src_tap_row, int dst_tap_row,
+    cudaStream_t stream);
 
 // ============================================================================
 // Wave G2.9d Zero-Duplication DCP=TP=4 Distributed Indexer & FlashMLA Kernels
@@ -454,7 +486,8 @@ void moe_forward(
     MoeScratch& sc,
     int M, int moe_i_count,
     bool force_w4a4,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool x_fp16_in_gh = false);
 
 // Standalone unit-test entry points for exact PyTorch parity verification
 void quant_bf16_to_nvfp4_rows(

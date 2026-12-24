@@ -30,6 +30,9 @@ enum WorkerOp : uint32_t {
     kOpDf2Commit   = 9u, // commit verified target taps into DFlash2 SWA-2048 KV cache
     kOpDf2Propose  = 10u,// run TP=4 CUDA-Graphed DFlash2 masked-block draft proposal
     kOpDf2Reset    = 11u,// reset/truncate DFlash2 KV length
+    kOpDf2ResetCommit = 12u, // fused ResetKv + Df2Commit in 1 control RPC!
+    kOpDecodeM1       = 13u, // packed M=1 decode (1 inline RDMA write: {tot_kv, do_logits, full_logits, tok, pos})
+    kOpDecodeSmall    = 14u, // packed M<=24 no-tree decode (1 inline RDMA write: {hdr[5], toks[24], pos[24]})
 };
 
 struct PrefixSnapshot {
@@ -103,10 +106,13 @@ private:
         int total_kv_after,
         bool compute_logits,
         int32_t* out_greedy,
-        float* out_logits_full_r0 = nullptr);
+        float* out_logits_full_r0 = nullptr,
+        const int32_t* h_kv_slot = nullptr,
+        const int32_t* h_tree_parent = nullptr);
 
     // Run a single physical layer (either prelude, loop cycle 0, loop cycle 1 dual-bank, coda, or MTP L78!)
-    void run_physical_layer(
+    // Returns true if `next_norm_out` also wrote its FP16 mirror into `gh_.d_x_fp16`.
+    bool run_physical_layer(
         const LayerWeights& lw,
         int layer_idx,
         int cycle,               // 0 for prelude/cycle0/coda/mtp; 1 for loop cycle 1 dual-bank!
@@ -125,7 +131,8 @@ private:
         bool force_sparse_indexer = false,
         bool skip_in_norm = false,
         const __nv_bfloat16* next_norm_w = nullptr,
-        __nv_bfloat16* next_norm_out = nullptr);
+        __nv_bfloat16* next_norm_out = nullptr,
+        bool in_norm_fp16_ready = false);
 
     // Run MTP Layer 78 draft step for 1 token (tok_id, prev_hidden_bf16, pos_id) -> returns drafted next token!
     int32_t run_mtp_step(int32_t tok_id, const __nv_bfloat16* d_prev_hidden, int pos_id, int total_kv_after);
@@ -138,7 +145,8 @@ private:
         const __nv_bfloat16* d_norm_h,
         int M,
         int32_t* out_greedy,
-        float* out_logits_full_r0);
+        float* out_logits_full_r0,
+        bool norm_fp16_ready = false);
 
     int32_t sample_from_logits(
         const float* logits_full,
@@ -233,12 +241,16 @@ private:
     __nv_bfloat16* d_logits_sh_   = nullptr; // [16, vocab_count]
     float*         d_arg_val_     = nullptr; // [16]
     int32_t*       d_arg_idx_     = nullptr; // [16]
-    int32_t*       d_total_kv_    = nullptr; // [1] dynamic total_kv_after for CUDA Graphs!
-    int32_t*       h_tokens_pin_  = nullptr; // [16] pinned
-    int32_t*       h_pos_pin_     = nullptr; // [16] pinned
-    int32_t*       h_total_kv_pin_= nullptr; // [1] pinned
-    float*         h_arg_val_pin_ = nullptr; // [16] pinned
-    int32_t*       h_arg_idx_pin_ = nullptr; // [16] pinned
+    int32_t*       d_total_kv_       = nullptr; // [1] dynamic total_kv_after for CUDA Graphs!
+    int32_t*       d_kv_slot_        = nullptr; // [24] physical KV slot for Same-M Tree Forking
+    int32_t*       d_tree_parent_    = nullptr; // [24] -1 for trunk, base_kv+j for fork leaf
+    int32_t*       h_tokens_pin_     = nullptr; // [24] pinned
+    int32_t*       h_pos_pin_        = nullptr; // [24] pinned
+    int32_t*       h_kv_slot_pin_    = nullptr; // [24] pinned
+    int32_t*       h_tree_parent_pin_= nullptr; // [24] pinned
+    int32_t*       h_total_kv_pin_   = nullptr; // [1] pinned
+    float*         h_arg_val_pin_    = nullptr; // [24] pinned
+    int32_t*       h_arg_idx_pin_    = nullptr; // [24] pinned
     std::vector<uint16_t> h_logits_sh_;
 
     struct DecodeGraph {
