@@ -1,0 +1,322 @@
+#pragma once
+
+#include "hy41_config.h"
+
+#include <cstddef>
+#include <cstdint>
+
+#if defined(__CUDACC__) || defined(HY41_WITH_CUDA)
+#include <cublasLt.h>
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#endif
+
+namespace hy41::kernels {
+
+#if defined(__CUDACC__) || defined(HY41_WITH_CUDA)
+
+// ============================================================================
+// 1. Core Ops: Embeddings, RMSNorm, iHC (Super-iHC), Engram, M-RoPE, Router, SwiGLU
+// ============================================================================
+
+void launch_embed_broadcast_hc(
+    const int32_t* d_ids, const __nv_bfloat16* d_embed,
+    __nv_bfloat16* d_hc_out, int M, int hidden, cudaStream_t stream);
+
+void launch_embed_rows(
+    const int32_t* d_ids, const __nv_bfloat16* d_embed,
+    __nv_bfloat16* d_out, int M, int hidden, cudaStream_t stream);
+
+void launch_rms_norm(
+    const __nv_bfloat16* d_in, const __nv_bfloat16* d_w,
+    __nv_bfloat16* d_out, int M, int dim, float eps, cudaStream_t stream);
+
+void launch_add_rms_norm(
+    const __nv_bfloat16* d_a, const __nv_bfloat16* d_b,
+    const __nv_bfloat16* d_w, __nv_bfloat16* d_out,
+    int M, int dim, float eps, cudaStream_t stream);
+
+void launch_add_bf16(
+    const __nv_bfloat16* d_a, const __nv_bfloat16* d_b,
+    __nv_bfloat16* d_out, size_t n, cudaStream_t stream);
+
+// iHC Pre-reduce + RMSNorm: collapses [M, 4, hidden] -> normed [M, hidden], writes post_gates [M, 4] (if gates==8).
+void launch_ihc_pre_norm(
+    const __nv_bfloat16* d_hc_in,
+    const float* d_fn, const float* d_base, const float* d_scale,
+    const __nv_bfloat16* d_norm_w,
+    __nv_bfloat16* d_normed_out,
+    float* d_post_gates, // nullable when gates==4 (hc_head)
+    float* d_scratch,    // [M * 9 * 64] F32
+    int M, int dim, int gates,
+    float rms_eps, float gate_eps, float magnitude, float norm_eps,
+    cudaStream_t stream);
+
+// Standalone iHC Post-expand: hc_out[m, c, d] = hc_in[m, c, d] + post[m, c] * branch[m, d]
+void launch_ihc_post(
+    const __nv_bfloat16* d_hc_in, const __nv_bfloat16* d_branch,
+    const float* d_post_gates, __nv_bfloat16* d_hc_out,
+    int M, int dim, cudaStream_t stream);
+
+// Cross-sublayer Super-iHC: fuses old post_expand -> hc_out + next pre_reduce + next RMSNorm!
+void launch_super_ihc_post_pre_norm(
+    const __nv_bfloat16* d_hc_in, const __nv_bfloat16* d_branch,
+    const float* d_old_post,
+    const float* d_next_fn, const float* d_next_base, const float* d_next_scale,
+    const __nv_bfloat16* d_next_norm_w,
+    __nv_bfloat16* d_hc_out,
+    __nv_bfloat16* d_normed_out,
+    float* d_new_post,   // nullable when next_gates==4 (hc_head)
+    float* d_scratch,    // [M * 9 * 64] F32
+    int M, int dim, int next_gates,
+    float rms_eps, float gate_eps, float magnitude, float norm_eps,
+    cudaStream_t stream);
+
+// Engram per-head RMSNorm [M, 16, 96] -> [M, 1536] (eps = FLT_EPSILON)
+void launch_engram_head_norm(
+    const __nv_bfloat16* d_raw, const __nv_bfloat16* d_head_w,
+    __nv_bfloat16* d_out, int M, cudaStream_t stream);
+
+// Engram 4-stream signed-sqrt gated residual add: hc_in -> hc_out [M, 4, 3072]
+void launch_engram_gate_add(
+    const __nv_bfloat16* d_hc_in,
+    const __nv_bfloat16* d_val,          // [M, 3072]
+    const __nv_bfloat16* d_keys,         // [M, 4, 3072]
+    const __nv_bfloat16* d_pre_gamma,    // [3072]
+    const __nv_bfloat16* d_norm_key_w,   // [4, 3072]
+    const __nv_bfloat16* d_norm_query_w, // [4, 3072]
+    const __nv_bfloat16* d_per_hc_scales,// [4, 3072]
+    const uint8_t*       d_valid_mask,   // [M]
+    __nv_bfloat16*       d_hc_out,       // [M, 4, 3072]
+    int M, int dim, cudaStream_t stream);
+
+// Unclamped SwiGLU on fused [M, 2*inter] -> [M, inter] (Dense L0, Shared Expert, DFly2.1)
+void launch_swiglu_fused(
+    const __nv_bfloat16* d_gu, __nv_bfloat16* d_out,
+    int M, int inter, cudaStream_t stream);
+
+// Clamped SwiGLU (limit=10.0) on fused [M, 2*inter] -> [M, inter]
+void launch_clamped_swiglu(
+    const __nv_bfloat16* d_gu, __nv_bfloat16* d_out,
+    int M, int inter, float limit, cudaStream_t stream);
+
+// Sigmoid elementwise gate multiply: attn_out *= sigmoid(gate_out)
+void launch_sigmoid_mul_inplace(
+    __nv_bfloat16* d_x, const __nv_bfloat16* d_gate, size_t n, cudaStream_t stream);
+
+// Exact FP32 Sigmoid + bias Top-16 Router with pre-bias L1 renorm * routed_scaling_factor
+void launch_moe_router_topk16(
+    const __nv_bfloat16* d_x,       // [M, 3072]
+    const __nv_bfloat16* d_router_w,// [512, 3072]
+    const float*         d_bias,    // [512]
+    int32_t*             d_ids,     // [M, 16]
+    float*               d_weights, // [M, 16]
+    int M, float scale_factor,
+    cublasHandle_t cublas, float* d_logits_scratch, // [M, 512] F32
+    cudaStream_t stream);
+
+// Vocab-sharded local argmax -> (max_val, global_tok_id)
+struct ArgmaxPair { float val; int32_t id; };
+void launch_local_argmax_f32(
+    const float* d_logits, // [M, vocab_loc]
+    ArgmaxPair*  d_out,    // [M]
+    int M, int vocab_loc, int vocab_off, cudaStream_t stream);
+
+// ============================================================================
+// 2. BF16 GEMV (M=1..16 Coalesced Streaming) + cuBLAS BF16 TC GEMM (M>16)
+// ============================================================================
+
+// General BF16 linear: Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias[N])
+void launch_bf16_linear(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w,
+    const __nv_bfloat16* d_bias, // nullable
+    __nv_bfloat16*       d_y,
+    int M, int N, int K,
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+// BF16 linear with FP32 output (for lm_head: Y_f32[M, N] = X[M, K] @ W[N, K]^T)
+void launch_bf16_linear_f32_out(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w,
+    float*               d_y_f32,
+    int M, int N, int K,
+    cublasHandle_t cublas,
+    cudaStream_t stream);
+
+// Accumulate scaled BF16 linear into existing FP32 buffer: Y_f32[1, N] += scale * (X[1, K] @ W[N, K]^T)
+void launch_bf16_gemv_f32_accum(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w,
+    float*               d_y_f32,
+    const __nv_bfloat16* d_scale_ptr, // device scalar BF16 (slot_scale[slot])
+    int N, int K, cudaStream_t stream);
+
+// Fused Q/KV/Gate split + Q_a/KV_a norms + Q_b prep helpers:
+// Splits qkvl [M, 1600 + H_loc*256] -> q_c [M, 1024] (RMSNormed), c_kv [M, 512] (RMSNormed),
+// k_pe [M, 64] (interleaved RoPE applied!), and gate [M, H_loc*256].
+void launch_split_qkvl_norm_rope(
+    const __nv_bfloat16* d_qkvl,
+    const __nv_bfloat16* d_qa_norm_w,
+    const __nv_bfloat16* d_kva_norm_w,
+    const float*         d_inv_freq,
+    __nv_bfloat16*       d_q_c,
+    __nv_bfloat16*       d_c_kv,
+    __nv_bfloat16*       d_k_pe,
+    __nv_bfloat16*       d_gate,
+    int M, int H_loc, int pos_offset, float eps,
+    cudaStream_t stream);
+
+// Batched Head Matmul for Absorbed MLA:
+// 1. q_b [M, H, 256] -> split + RoPE on q_pe[M, H, 64] + q_abs[M, H, 512] = q_nope @ W_UK[H, 512, 192]^T
+void launch_mla_q_absorb_rope(
+    const __nv_bfloat16* d_q_b,      // [M, H, 256]
+    const __nv_bfloat16* d_w_uk,     // [H, 512, 192]
+    const float*         d_inv_freq, // [32]
+    __nv_bfloat16*       d_q_abs,    // [M, H, 512]
+    __nv_bfloat16*       d_q_pe,     // [M, H, 64]
+    int M, int H, int pos_offset,
+    cublasHandle_t cublas,
+    __nv_bfloat16* d_q_nope_tmp,     // [H, M, 192] scratch (for M>16 cuBLAS)
+    __nv_bfloat16* d_q_abs_tmp,      // [H, M, 512] scratch (for M>16 cuBLAS)
+    cudaStream_t stream);
+
+// 2. out_lat [M, H, 512] -> attn_out [M, H, 256] = (out_lat @ W_UV[H, 256, 512]^T) * sigmoid(gate[M, H, 256])
+void launch_mla_v_unembed_gate(
+    const __nv_bfloat16* d_out_lat,  // [M, H, 512]
+    const __nv_bfloat16* d_w_uv,     // [H, 256, 512]
+    const __nv_bfloat16* d_gate,     // [M, H, 256]
+    __nv_bfloat16*       d_attn_out, // [M, H, 256]
+    int M, int H,
+    cublasHandle_t cublas,
+    __nv_bfloat16* d_lat_tmp,        // [H, M, 512] scratch
+    __nv_bfloat16* d_out_tmp,        // [H, M, 256] scratch
+    cudaStream_t stream);
+
+// ============================================================================
+// 3. Compressed Indexer + Sparse/SWA Absorbed FlashMLA (with Learnable Sinks)
+// ============================================================================
+
+// FP32 4-token Gated IndexPool + RMSNorm + trailing interleaved RoPE at pos = base_pos + grp*4
+void launch_index_pool_r4(
+    const __nv_bfloat16* d_tok_keys,  // [groups * 4, 128]
+    const float*         d_val_w,     // [128, 128]
+    const float*         d_gate_w,    // [128, 128]
+    const float*         d_ape,       // [4, 128]
+    const float*         d_key_norm_w,// [128]
+    const float*         d_inv_freq,  // [32]
+    __nv_bfloat16*       d_grp_out,   // [groups, 128]
+    int groups, int base_pos, float eps, cudaStream_t stream);
+
+// In-place interleaved RoPE on Indexer Q [M, 16, 128] (trailing 64 dims)
+void launch_indexer_q_rope(
+    __nv_bfloat16* d_q, const float* d_inv_freq,
+    int M, int pos_offset, cudaStream_t stream);
+
+// Compressed Indexer ReLU-MQA Scoring + Top-511 Historical Groups + Expand to 2048 Token IDs
+void launch_indexer_score_topk_expand(
+    const __nv_bfloat16* d_ix_q,      // [M, 16, 128]
+    const __nv_bfloat16* d_ix_w,      // [M, 16]
+    const __nv_bfloat16* d_grp_keys,  // [g_total, 128]
+    float*               d_scores,    // [M, g_total] F32 scratch
+    int32_t*             d_tok_ids,   // [M, out_topk] output token indices (-1 masked)
+    int M, int prev_len, int g_total, int hist_k,
+    cudaStream_t stream);
+
+// Absorbed FlashMLA with Learnable Sinks:
+// Supports BOTH:
+//  - Dense/SWA mode (`d_sparse_ids == nullptr`): attends to [max(0, q_pos - window + 1) .. q_pos]
+//    with optional circular ring wrap (`ring_cap > 0` for SWA, `ring_cap == 0` for DSA dense)
+//  - Sparse mode (`d_sparse_ids != nullptr`): attends to `d_sparse_ids[m, 0..topk)`!
+void launch_absorbed_flash_mla(
+    const __nv_bfloat16* d_q_abs,      // [M, H, 512]
+    const __nv_bfloat16* d_q_pe,       // [M, H, 64]
+    const __nv_bfloat16* d_c_kv_cache, // [cache_cap, 512]
+    const __nv_bfloat16* d_k_pe_cache, // [cache_cap, 64]
+    const __nv_bfloat16* d_sinks,      // [H]
+    const int32_t*       d_sparse_ids, // [M, topk] or nullptr
+    __nv_bfloat16*       d_out_lat,    // [M, H, 512]
+    float*               d_split_scratch, // split-K scratch for M=1..16 decode/verify
+    int M, int H, int prev_len, int topk, int window, int ring_cap,
+    float scale, cudaStream_t stream);
+
+// Append [M, 512] & [M, 64] into KV cache (linear when ring_cap==0, modulo ring_cap when ring_cap>0)
+void launch_kv_append(
+    const __nv_bfloat16* d_c_kv_cur, const __nv_bfloat16* d_k_pe_cur,
+    __nv_bfloat16* d_c_kv_cache, __nv_bfloat16* d_k_pe_cache,
+    int M, int prev_len, int ring_cap, cudaStream_t stream);
+
+// ============================================================================
+// 4. Blackwell NVFP4 LatentMoE (Exact W4A16 M=1..16 + W4A4 TC m16n8k64 Prefill)
+// ============================================================================
+
+struct Nvfp4MoeScratch {
+    __nv_bfloat16* d_mid          = nullptr; // [M_max * 16, inter_loc]
+    int32_t*       d_exp_counts   = nullptr; // [512]
+    int32_t*       d_exp_offsets  = nullptr; // [513]
+    int32_t*       d_sorted_pairs = nullptr; // [M_max * 16] (tok*16 + k)
+    int32_t*       d_active_exps  = nullptr; // [512]
+    int32_t*       d_num_active   = nullptr; // [1]
+    // W4A4 prefill quantized activation buffers
+    uint8_t*       d_act_fp4      = nullptr; // [M_max * 16, max(1536, inter_loc)/2]
+    uint8_t*       d_act_sf       = nullptr; // [M_max * 16, max(1536, inter_loc)/16]
+    float*         d_act_row_s2   = nullptr; // [M_max * 16]
+    float*         d_out_f32      = nullptr; // [M_max, 1536]
+    float*         d_pair_out     = nullptr; // [16 * 16, 1536] deterministic M=2..16 down reduce
+};
+
+void launch_nvfp4_latent_moe(
+    const __nv_bfloat16* d_latent_in, // [M, 1536]
+    const int32_t*       d_route_ids, // [M, 16]
+    const float*         d_route_w,   // [M, 16]
+    const uint8_t*       d_gu_w,      // [512, 2*inter_loc, 768]
+    const uint8_t*       d_gu_s,      // [512, 2*inter_loc, 96]
+    const float*         d_g_s2,      // [512]
+    const float*         d_u_s2,      // [512]
+    const uint8_t*       d_dn_w,      // [512, 1536, inter_loc/2]
+    const uint8_t*       d_dn_s,      // [512, 1536, inter_loc/16]
+    const float*         d_dn_s2,     // [512]
+    __nv_bfloat16*       d_latent_out,// [M, 1536]
+    Nvfp4MoeScratch&     sc,
+    int M, int inter_loc, float swiglu_limit,
+    cudaStream_t stream);
+
+// ============================================================================
+// 5. DFly2.1 Helpers (MTP fuse012, KV/Index share gather, Logit Correction, Confidence)
+// ============================================================================
+
+void launch_dfly_mtp_fuse(
+    __nv_bfloat16*       d_h,          // [W, 3072] (modified in-place on slot 0, and 1/2 if fuse012)
+    const __nv_bfloat16* d_eh_out,     // [3, 3072] or [1, 3072]
+    const __nv_bfloat16* d_gate,       // [3072]
+    const __nv_bfloat16* d_gate1,      // [3072] nullable
+    const __nv_bfloat16* d_gate2,      // [3072] nullable
+    int W, int hidden, bool fuse012, cudaStream_t stream);
+
+void launch_dfly_cat_norms(
+    const __nv_bfloat16* d_a, const __nv_bfloat16* d_wa,
+    const __nv_bfloat16* d_b, const __nv_bfloat16* d_wb,
+    __nv_bfloat16*       d_cat_out, // [rows, 2*hidden]
+    int rows, int hidden, float eps, cudaStream_t stream);
+
+void launch_dfly_gather_kv_and_ids(
+    const __nv_bfloat16* d_src_kv,  const __nv_bfloat16* d_src_pe,
+    const int32_t*       d_ctx_ids, // [ctx_k] or nullptr (dense 0..ctx_len-1)
+    const __nv_bfloat16* d_blk_kv,  const __nv_bfloat16* d_blk_pe,
+    __nv_bfloat16*       d_dst_kv,  __nv_bfloat16*       d_dst_pe,
+    int32_t*             d_out_ids, // [W, ctx_k + W]
+    int ctx_len, int ctx_k, int W, bool sparse, cudaStream_t stream);
+
+void launch_dfly_confidence_scalar(
+    const __nv_bfloat16* d_h_slot,   // [3072]
+    const __nv_bfloat16* d_lc_feat,  // [128]
+    const __nv_bfloat16* d_conf_w,   // [3200]
+    const __nv_bfloat16* d_conf_b,   // [1]
+    float*               d_out_prob, // [1]
+    cudaStream_t stream);
+
+#endif
+
+} // namespace hy41::kernels

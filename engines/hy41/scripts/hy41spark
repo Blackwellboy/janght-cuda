@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# ============================================================================
+# hy41spark — 1-Command CLI for Hy4.1-flash NVFP4 on 2x or 4x NVIDIA DGX Spark
+#
+# Usage:
+#   hy41spark discover
+#   hy41spark pack  --model <hf_dir> --out <pack_dir> --tp <2|4> [--skip-engram]
+#   hy41spark start --pack <pack_dir> --tp <2|4> [--peers r0,r1,...] [--port 8000]
+#   hy41spark stop  [--peers r0,r1,...]
+#   hy41spark status [--port 8000]
+#   hy41spark bench --pack <pack_dir> --tp <2|4> [--peers r0,r1,...] [--all]
+# ============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENG_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BIN_DIR="${HY41_BIN_DIR:-$ENG_DIR/bin/dgx-spark}"
+if [[ ! -x "$BIN_DIR/hy41_serve" && -x "$ENG_DIR/build/hy41_serve" ]]; then
+  BIN_DIR="$ENG_DIR/build"
+fi
+
+CMD="${1:-help}"
+shift || true
+
+TP=4
+PACK_DIR=""
+ENGRAM_DIR=""
+MODEL_DIR=""
+PORT=8000
+TCP_PORT=29740
+MAX_SEQ=65536
+DRAFT_K=7
+PEERS_STR="${HY41_PEERS:-rk1,rk2,rk3,rk4}"
+PEER_IPS_STR="${HY41_PEER_IPS:-10.10.100.1,10.10.100.2,10.10.100.3,10.10.100.4}"
+EXTRA_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tp)         TP="$2"; shift 2 ;;
+    --pack|--out) PACK_DIR="$2"; shift 2 ;;
+    --engram-dir) ENGRAM_DIR="$2"; shift 2 ;;
+    --model)      MODEL_DIR="$2"; shift 2 ;;
+    --port)       PORT="$2"; shift 2 ;;
+    --tcp-port)   TCP_PORT="$2"; shift 2 ;;
+    --max-seq)    MAX_SEQ="$2"; shift 2 ;;
+    --draft-k)    DRAFT_K="$2"; shift 2 ;;
+    --hosts)      PEERS_STR="$2"; shift 2 ;;
+    --peers)      PEER_IPS_STR="$2"; shift 2 ;;
+    *)            EXTRA_ARGS+=("$1"); shift ;;
+  esac
+done
+
+IFS=',' read -r -a HOSTS <<< "$PEERS_STR"
+IFS=',' read -r -a IPS   <<< "$PEER_IPS_STR"
+
+build_peers_arg() {
+  local out=""
+  for ((i=0; i<TP; i++)); do
+    [[ -n "$out" ]] && out+=","
+    out+="${IPS[$i]}"
+  done
+  echo "$out"
+}
+
+case "$CMD" in
+  discover)
+    echo "=== DGX Spark ConnectX-7 RoCEv2 & GPU Discovery ==="
+    nvidia-smi --query-gpu=name,memory.total,memory.free,clocks.gr,temperature.gpu,power.draw --format=csv
+    ibv_devices 2>/dev/null || true
+    ;;
+
+  pack)
+    [[ -z "$MODEL_DIR" || -z "$PACK_DIR" ]] && { echo "Need --model <dir> --out <dir> --tp <2|4>"; exit 1; }
+    ARGS=(--model "$MODEL_DIR" --out "$PACK_DIR" --tp "$TP")
+    [[ -n "$ENGRAM_DIR" ]] && ARGS+=(--engram-dir "$ENGRAM_DIR")
+    exec "$BIN_DIR/hy41_pack" "${ARGS[@]}" "${EXTRA_ARGS[@]}"
+    ;;
+
+  stop)
+    for ((i=0; i<TP; i++)); do
+      h="${HOSTS[$i]}"
+      if [[ $i -eq 0 ]]; then
+        pkill -x hy41_serve 2>/dev/null || true
+        pkill -x hy41_bench 2>/dev/null || true
+      else
+        ssh -n "$h" "pkill -x hy41_worker 2>/dev/null || true" || true
+      fi
+    done
+    echo "[hy41spark] Stopped all TP=$TP ranks."
+    ;;
+
+  start)
+    [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <2|4>"; exit 1; }
+    PEERS_ARG="$(build_peers_arg)"
+    E_ARG=()
+    [[ -n "$ENGRAM_DIR" ]] && E_ARG=(--engram-dir "$ENGRAM_DIR")
+
+    for ((r=1; r<TP; r++)); do
+      h="${HOSTS[$r]}"
+      echo "[hy41spark] Launching worker rank $r/$TP on $h..."
+      ssh -n "$h" "nohup $BIN_DIR/hy41_worker --pack $PACK_DIR ${E_ARG[*]} --rank $r --tp $TP --peers $PEERS_ARG --peer-ip ${IPS[0]} --tcp-port $TCP_PORT --max-seq $MAX_SEQ --draft-k $DRAFT_K </dev/null >/tmp/hy41_worker_r${r}.log 2>&1 &"
+    done
+    echo "[hy41spark] Launching Rank 0 server on :$PORT (TP=$TP)..."
+    exec "$BIN_DIR/hy41_serve" --pack "$PACK_DIR" "${E_ARG[@]}" --tp "$TP" --peers "$PEERS_ARG" --peer-ip "${IPS[0]}" --tcp-port "$TCP_PORT" --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" --port "$PORT" "${EXTRA_ARGS[@]}"
+    ;;
+
+  bench)
+    [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <2|4>"; exit 1; }
+    PEERS_ARG="$(build_peers_arg)"
+    E_ARG=()
+    [[ -n "$ENGRAM_DIR" ]] && E_ARG=(--engram-dir "$ENGRAM_DIR")
+
+    for ((r=1; r<TP; r++)); do
+      h="${HOSTS[$r]}"
+      ssh -n "$h" "pkill -x hy41_worker 2>/dev/null || true" || true
+      ssh -n "$h" "nohup $BIN_DIR/hy41_worker --pack $PACK_DIR ${E_ARG[*]} --rank $r --tp $TP --peers $PEERS_ARG --peer-ip ${IPS[0]} --tcp-port $TCP_PORT --max-seq $MAX_SEQ --draft-k $DRAFT_K </dev/null >/tmp/hy41_worker_r${r}.log 2>&1 &"
+    done
+    "$BIN_DIR/hy41_bench" --pack "$PACK_DIR" "${E_ARG[@]}" --tp "$TP" --peers "$PEERS_ARG" --peer-ip "${IPS[0]}" --tcp-port "$TCP_PORT" --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" "${EXTRA_ARGS[@]}"
+    ;;
+
+  status)
+    curl -s "http://127.0.0.1:${PORT}/health" && echo "" || echo "not running"
+    ;;
+
+  *)
+    echo "Usage: hy41spark <discover|pack|start|stop|status|bench> --tp <2|4> ..."
+    exit 1
+    ;;
+esac

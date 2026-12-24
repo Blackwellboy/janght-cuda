@@ -1,0 +1,231 @@
+#pragma once
+
+#include "hy41_comm.h"
+#include "hy41_config.h"
+#include "hy41_engram.h"
+#include "hy41_kernels.h"
+#include "hy41_weights.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if defined(__CUDACC__) || defined(HY41_WITH_CUDA)
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#endif
+
+namespace hy41 {
+
+struct EngineConfig {
+    std::string pack_dir;
+    std::string engram_dir;         // defaults to pack_dir if empty
+    int         rank           = 0;
+    int         world_size     = 1; // 1, 2, or 4
+    int         max_seq_len    = 65536;
+    int         prefill_chunk  = 512;
+    bool        enable_dfly2   = true;
+    int         dfly_draft_k   = 7;    // 1..7 (default 7 for DFly2.1)
+    bool        dfly_fuse012   = true;
+    float       dfly_conf_stop = 0.0f; // >0 enables confidence-head adaptive early exit
+    bool        enable_graphs  = true;
+    bool        enable_engram  = true;
+    size_t      engram_lru_mb  = 512;
+    bool        profile_layers = false;
+    comm::CommConfig comm_cfg;
+};
+
+struct SamplingParams {
+    float    temperature = 0.0f; // 0 = greedy argmax (0-ULP deterministic)
+    float    top_p       = 1.0f;
+    int      top_k       = -1;
+    uint64_t seed        = 42;
+    int      max_tokens  = 256;
+    bool     use_dfly2   = true;
+    std::vector<int32_t> stop_tokens;
+};
+
+struct StepTiming {
+    double prefill_ms        = 0.0;
+    double decode_ms         = 0.0;
+    int    prompt_tokens     = 0;
+    int    cached_tokens     = 0;
+    int    generated_tokens  = 0;
+    int    dfly_steps        = 0;
+    int    dfly_accepted     = 0;
+    int    dfly_drafted      = 0;
+    double ttft_ms           = 0.0;
+    double avg_accept_len    = 0.0;
+    double prefill_tps       = 0.0;
+    double decode_tps        = 0.0;
+};
+
+struct LayerProfile {
+    double engram_ms = 0.0;
+    double ihc_ms    = 0.0;
+    double attn_ms   = 0.0;
+    double comm_ms   = 0.0;
+    double moe_ms    = 0.0;
+    double lm_ms     = 0.0;
+    double dfly_ms   = 0.0;
+    int    steps     = 0;
+};
+
+// ============================================================================
+// Sequence KV + Compressed Indexer + Engram Tail State (with O(1) rollback!)
+// ============================================================================
+struct DsaLayerState {
+    __nv_bfloat16* d_c_kv          = nullptr; // [max_seq_len, 512]
+    __nv_bfloat16* d_k_pe          = nullptr; // [max_seq_len, 64]
+    __nv_bfloat16* d_grp_keys      = nullptr; // [max_seq_len / 4 + 16, 128]
+    __nv_bfloat16* d_tail_keys     = nullptr; // [4, 128]
+    int32_t*       d_last_topk_row = nullptr; // [2048] sparse token IDs for DFly2.1 KV share!
+    int            len             = 0;
+    int            group_count     = 0;
+    int            tail_len        = 0;
+    int            tail_base_pos   = 0;
+    int            last_topk_k     = 0;
+
+    // O(1) DFly2.1 verify rollback snapshot
+    __nv_bfloat16* d_saved_tok_keys = nullptr; // [16, 128]
+    int32_t*       d_saved_topk_rows= nullptr; // [8, 2048]
+    int32_t*       d_prev_topk_row  = nullptr; // [2048]
+    int            saved_len        = 0;
+    int            saved_grp_count  = 0;
+    int            saved_tail_len   = 0;
+    int            saved_tail_base  = 0;
+    int            saved_topk_k     = 0;
+    int            prev_topk_k      = 0;
+};
+
+struct SwaLayerState {
+    static constexpr int kRingCap = 2048; // >= 512 + max_chunk(1024) + 64 (zero overwrite!)
+    __nv_bfloat16* d_c_kv = nullptr;      // [kRingCap, 512]
+    __nv_bfloat16* d_k_pe = nullptr;      // [kRingCap, 64]
+    int            len    = 0;
+};
+
+struct SeqState {
+    int seq_len = 0;
+    std::vector<int32_t> token_history;
+    engram::EngramTail engram_tail{};
+    std::array<DsaLayerState, 12> dsa;
+    std::array<SwaLayerState, 30> swa;
+};
+
+// ============================================================================
+// Hy4.1-flash Native Blackwell Engine (TP=1 / TP=2 / TP=4 + DFly2.1 + Prefix Cache)
+// ============================================================================
+class Hy41Engine {
+public:
+    Hy41Engine();
+    ~Hy41Engine();
+    Hy41Engine(const Hy41Engine&) = delete;
+    Hy41Engine& operator=(const Hy41Engine&) = delete;
+
+    bool init(const EngineConfig& cfg, std::string* err = nullptr);
+    void destroy();
+
+    int  rank() const noexcept { return cfg_.rank; }
+    int  world_size() const noexcept { return cfg_.world_size; }
+    bool has_dfly2() const noexcept { return weights_.dfly.present && cfg_.enable_dfly2; }
+    const ModelWeights& weights() const noexcept { return weights_; }
+    const comm::DirectComm& comm() const noexcept { return comm_; }
+    const engram::EngramProvider& engram() const noexcept { return engram_; }
+
+    // Reset active sequence state (clears prefix cache history on explicit reset if requested)
+    void reset_sequence();
+
+    // Forward `n` tokens, updating KV/Indexer/Engram state, writing FP32 logits for the last
+    // `logit_rows` tokens (`1..n`) into `out_logits_f32` (on rank 0 if non-null, full vocab [logit_rows, 120832]).
+    // When `record_rollback` is true, records O(1) DFly2.1 verify journal so caller can call `commit_verify(accepted)`.
+    bool forward_tokens(
+        const int32_t* tokens, int n, int logit_rows,
+        float* out_logits_f32_host,
+        bool record_rollback = false,
+        int32_t* out_greedy_toks = nullptr);
+
+    // Commit `retained` tokens (`1..verify_n`) from the last `record_rollback=true` forward,
+    // rolling back KV/Indexer/Engram tail in O(1) GPU time!
+    bool rollback_verify(int retained, int verify_n);
+
+    // High-level generation (Rank 0 drives; ranks 1..TP-1 run `run_worker_loop()`).
+    // Supports automatic prefix-cache reuse (exact Replay TTFT!) + DFly2.1 speculative decoding!
+    bool generate(
+        const std::vector<int32_t>& prompt_ids,
+        const SamplingParams& params,
+        std::vector<int32_t>& out_ids,
+        StepTiming* timing = nullptr,
+        std::function<bool(int32_t)> on_token = nullptr);
+
+    // Worker main loop for ranks 1..TP-1 (blocks until shutdown signal from Rank 0)
+    int run_worker_loop();
+    // Rank 0 sends shutdown to workers
+    void stop_workers();
+
+    // Profiling
+    void reset_profile();
+    LayerProfile get_profile() const;
+
+    // Internal DFly2.1 accessors (implemented in hy41_dfly2.cu)
+    bool dfly2_init(std::string* err);
+    void dfly2_destroy();
+    bool dfly2_propose(
+        int32_t anchor_tok,
+        const __nv_bfloat16* d_target_post_norm_hidden, // [3072]
+        int draft_k,
+        float temperature, float top_p, uint64_t& rng_state,
+        std::vector<int32_t>& out_draft_toks,
+        std::vector<float>* out_draft_probs = nullptr);
+
+private:
+    EngineConfig           cfg_;
+    ModelWeights           weights_;
+    comm::DirectComm       comm_;
+    engram::EngramProvider engram_;
+    SeqState               state_;
+    LayerProfile           prof_{};
+
+    cudaStream_t   stream_ = nullptr;
+    cublasHandle_t cublas_ = nullptr;
+
+    // Pre-computed RoPE inverse frequencies on GPU
+    float* d_inv_freq_dsa_ = nullptr; // [32]
+    float* d_inv_freq_swa_ = nullptr; // [32]
+
+    // Target workspace buffers (sized for max_chunk = cfg_.prefill_chunk)
+    struct Workspace;
+    std::unique_ptr<Workspace> ws_;
+
+    // DFly2.1 workspace buffers (defined in hy41_dfly2.cu)
+    struct DflyWorkspace;
+    DflyWorkspace* dfly_ws_ = nullptr;
+
+    // Last post-norm hidden state [3072] for DFly2.1 anchor!
+    __nv_bfloat16* d_last_post_norm_ = nullptr;
+
+    // Last Engram span for rollback
+    engram::EngramHashSpan last_engram_span_;
+
+    // Prefix cache snapshot (reuses exact prefix if new prompt extends/shares existing state)
+    int prefix_match_len(const std::vector<int32_t>& prompt_ids) const;
+    bool truncate_sequence_to(int keep_len);
+
+    // Internal step execution (all ranks execute identically!)
+    bool execute_forward_impl(
+        const int32_t* tokens, int n, int logit_rows,
+        bool record_rollback, bool need_full_logits,
+        float* h_full_logits_out, int32_t* h_greedy_out);
+
+    bool sample_token_from_logits(
+        const float* logits, int vocab,
+        const SamplingParams& params, uint64_t& rng_state,
+        int32_t& out_tok, float* out_prob = nullptr);
+};
+
+} // namespace hy41

@@ -1,0 +1,197 @@
+#pragma once
+
+#include "hy41_config.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#if defined(__CUDACC__) || defined(HY41_WITH_CUDA)
+#include <cuda_bf16.h>
+#endif
+
+namespace hy41 {
+
+struct IhcWeights {
+    const float* fn    = nullptr; // F32 [8, 4*3072] (or [4, 4*3072] for hc_head)
+    const float* base  = nullptr; // F32 [8] (or [4])
+    const float* scale = nullptr; // F32 [2] (or [1])
+};
+
+struct EngramLayerWeights {
+    const uint16_t* head_norms    = nullptr; // BF16 [16, 96]
+    const uint16_t* val_w         = nullptr; // BF16 [3072, 1536]
+    const uint16_t* val_b         = nullptr; // BF16 [3072]
+    const uint16_t* key_w         = nullptr; // BF16 [4, 3072, 1536] stacked!
+    const uint16_t* key_b         = nullptr; // BF16 [4, 3072] stacked!
+    const uint16_t* norm_key_w    = nullptr; // BF16 [4, 3072] stacked!
+    const uint16_t* norm_query_w  = nullptr; // BF16 [4, 3072] stacked!
+    const uint16_t* pre_gamma     = nullptr; // BF16 [3072]
+    const uint16_t* per_hc_scales = nullptr; // BF16 [4, 3072] stacked!
+};
+
+struct IndexerWeights {
+    const uint16_t* q_proj_w       = nullptr; // BF16 [16*128=2048, 1024]
+    const uint16_t* head_w_proj_w  = nullptr; // BF16 [16, 3072]
+    const uint16_t* tok_k_proj_w   = nullptr; // BF16 [128, 3072]
+    const uint16_t* tok_k_norm_w   = nullptr; // BF16 [128]
+    const float*    key_val_w      = nullptr; // F32 [128, 128]
+    const float*    key_gate_w     = nullptr; // F32 [128, 128]
+    const float*    key_norm_w     = nullptr; // F32 [128]
+    const float*    intra_ape      = nullptr; // F32 [4, 128]
+};
+
+struct AttnWeights {
+    bool is_dsa     = false;
+    int  heads_loc  = 0; // H / TP
+
+    // Fused input projection sharing `normed [M, 3072]`:
+    // rows [0 .. 1024)                    = q_a_proj        [1024, 3072]
+    // rows [1024 .. 1600)                 = kv_a_proj       [576,  3072]
+    // rows [1600 .. 1600 + H_loc*256)     = linear_gate_loc [H_loc*256, 3072]
+    const uint16_t* qkvl_w         = nullptr; // BF16 [1600 + H_loc*256, 3072]
+    const uint16_t* q_a_norm_w     = nullptr; // BF16 [1024]
+    const uint16_t* q_b_w          = nullptr; // BF16 [H_loc*256, 1024]
+    const uint16_t* kv_a_norm_w    = nullptr; // BF16 [512]
+    const uint16_t* w_uk           = nullptr; // BF16 [H_loc, 512, 192]
+    const uint16_t* w_uv           = nullptr; // BF16 [H_loc, 256, 512]
+    const uint16_t* sinks          = nullptr; // BF16 [H_loc]
+    const uint16_t* o_proj_w       = nullptr; // BF16 [3072, H_loc*256]
+    const uint16_t* post_proj_norm = nullptr; // BF16 [3072]
+
+    IndexerWeights  indexer;
+};
+
+struct DenseMlpWeights {
+    int inter_loc = 0;                       // 13824 / TP
+    const uint16_t* gu_w          = nullptr; // BF16 [2*inter_loc, 3072] (gate then up)
+    const uint16_t* dn_w          = nullptr; // BF16 [3072, inter_loc]
+    const uint16_t* post_fc2_norm = nullptr; // BF16 [3072]
+};
+
+struct LatentMoeWeights {
+    int inter_loc = 0;                       // 1536 / TP (768 on TP=2, 384 on TP=4)
+    const uint16_t* router_w      = nullptr; // BF16 [512, 3072]
+    const float*    router_bias   = nullptr; // F32  [512]
+    const uint16_t* lat_dn_w      = nullptr; // BF16 [1536, 3072]
+    const uint16_t* lat_up_w      = nullptr; // BF16 [3072, 1536]
+    const uint16_t* sh_gu_w       = nullptr; // BF16 [2*inter_loc, 3072]
+    const uint16_t* sh_dn_w       = nullptr; // BF16 [3072, inter_loc]
+    const uint16_t* combine_norm  = nullptr; // BF16 [3072]
+
+    // NVFP4 Routed Experts (E=512, inter_loc = 1536/TP, latent = 1536):
+    // Gate+Up fused per expert: [512, 2*inter_loc, 768] U8 + [512, 2*inter_loc, 96] FP8
+    const uint8_t*  exp_gu_w      = nullptr;
+    const uint8_t*  exp_gu_s      = nullptr;
+    const float*    exp_g_s2      = nullptr; // F32 [512] = 1.0f / gate.weight_global_scale
+    const float*    exp_u_s2      = nullptr; // F32 [512] = 1.0f / up.weight_global_scale
+    const float*    exp_gu_in_gs  = nullptr; // F32 [512] = gate.input_global_scale
+
+    // Down per expert: [512, 1536, inter_loc/2] U8 + [512, 1536, inter_loc/16] FP8
+    const uint8_t*  exp_dn_w      = nullptr;
+    const uint8_t*  exp_dn_s      = nullptr;
+    const float*    exp_dn_s2     = nullptr; // F32 [512] = 1.0f / down.weight_global_scale
+    const float*    exp_dn_in_gs  = nullptr; // F32 [512] = down.input_global_scale
+};
+
+struct LayerWeights {
+    bool is_moe     = false;
+    bool has_engram = false;
+
+    IhcWeights         hc_attn;
+    IhcWeights         hc_mlp;
+    const uint16_t*    input_norm     = nullptr; // BF16 [3072]
+    const uint16_t*    post_attn_norm = nullptr; // BF16 [3072]
+
+    EngramLayerWeights engram;
+    AttnWeights        attn;
+    DenseMlpWeights    dense;
+    LatentMoeWeights   moe;
+};
+
+struct DflyLayerWeights {
+    int heads_loc = 0; // 32 / TP
+    int inter_loc = 0; // 9216 / TP
+    const uint16_t* input_norm     = nullptr; // BF16 [3072]
+    const uint16_t* post_attn_norm = nullptr; // BF16 [3072]
+    const uint16_t* qkvl_w         = nullptr; // BF16 [1600 + heads_loc*256, 3072]
+    const uint16_t* q_a_norm_w     = nullptr; // BF16 [1024]
+    const uint16_t* q_b_w          = nullptr; // BF16 [heads_loc*256, 1024]
+    const uint16_t* kv_a_norm_w    = nullptr; // BF16 [512]
+    const uint16_t* w_uk           = nullptr; // BF16 [heads_loc, 512, 192]
+    const uint16_t* w_uv           = nullptr; // BF16 [heads_loc, 256, 512]
+    const uint16_t* sinks          = nullptr; // BF16 [heads_loc]
+    const uint16_t* o_proj_w       = nullptr; // BF16 [3072, heads_loc*256]
+    const uint16_t* post_proj_norm = nullptr; // BF16 [3072]
+    const uint16_t* mlp_gu_w       = nullptr; // BF16 [2*inter_loc, 3072]
+    const uint16_t* mlp_dn_w       = nullptr; // BF16 [3072, inter_loc]
+};
+
+struct DflyWeights {
+    bool present = false;
+    // mtp_fusion (fuse012)
+    const uint16_t* enorm      = nullptr; // BF16 [3072]
+    const uint16_t* hnorm      = nullptr; // BF16 [3072]
+    const uint16_t* eh_proj_w  = nullptr; // BF16 [3072, 6144]
+    const uint16_t* gate       = nullptr; // BF16 [3072]
+    const uint16_t* gate1      = nullptr; // BF16 [3072]
+    const uint16_t* gate2      = nullptr; // BF16 [3072]
+    // 5 dense MLA layers
+    std::array<DflyLayerWeights, kDflyNumLayers> layers;
+    const uint16_t* final_norm = nullptr; // BF16 [3072]
+    // logit_correction (DFly2.1)
+    const uint16_t* lc_hidden_norm = nullptr; // BF16 [3072]
+    const uint16_t* lc_embed_norm  = nullptr; // BF16 [3072]
+    const uint16_t* lc_gu_w        = nullptr; // BF16 [2*3072, 6144] (replicated; 75 MB -> fast!)
+    const uint16_t* lc_dn_w        = nullptr; // BF16 [128, 3072]
+    const uint16_t* lc_out_w       = nullptr; // BF16 [vocab_loc, 128] vocab-sharded!
+    const uint16_t* lc_slot_scale  = nullptr; // BF16 [7]
+    // confidence_head
+    const uint16_t* conf_w         = nullptr; // BF16 [1, 3200]
+    const uint16_t* conf_b         = nullptr; // BF16 [1]
+};
+
+class ModelWeights {
+public:
+    ModelWeights() = default;
+    ~ModelWeights();
+    ModelWeights(const ModelWeights&) = delete;
+    ModelWeights& operator=(const ModelWeights&) = delete;
+
+    // Fast O_DIRECT parallel loader for `rank{r}.hy41` pack into single GPU allocation.
+    bool load(const std::string& pack_path, int expected_rank, int expected_world, std::string* err = nullptr);
+    void destroy();
+
+    int tp_rank()  const noexcept { return tp_rank_; }
+    int tp_world() const noexcept { return tp_world_; }
+    int vocab_loc() const noexcept { return vocab_loc_; }
+    int vocab_off() const noexcept { return vocab_off_; }
+    size_t gpu_bytes() const noexcept { return arena_bytes_; }
+    double load_seconds() const noexcept { return load_secs_; }
+
+    // Global trunk
+    const uint16_t* embed_tokens = nullptr; // BF16 [120832, 3072]
+    const uint16_t* lm_head_w    = nullptr; // BF16 [vocab_loc, 3072] (vocab-sharded!)
+    const uint16_t* final_norm_w = nullptr; // BF16 [3072]
+    IhcWeights      hc_head;
+
+    std::array<LayerWeights, kNumLayers> layers;
+    DflyWeights dfly;
+
+    // CPU-side Engram metadata loaded from pack
+    std::vector<int32_t> engram_lookup_table;
+    std::array<std::array<int64_t, kEngramHeads>, kNumEngramLayers> engram_head_primes{};
+
+private:
+    void*  d_arena_     = nullptr;
+    size_t arena_bytes_ = 0;
+    int    tp_rank_     = 0;
+    int    tp_world_    = 1;
+    int    vocab_loc_   = kVocab;
+    int    vocab_off_   = 0;
+    double load_secs_   = 0.0;
+};
+
+} // namespace hy41
