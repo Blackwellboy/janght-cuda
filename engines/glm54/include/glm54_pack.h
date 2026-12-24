@@ -28,6 +28,7 @@ inline constexpr size_t   kPackAlign      = 4096ULL;
 inline constexpr uint32_t kPackFlagHasMtp     = (1u << 0);
 inline constexpr uint32_t kPackFlagMtpNvfp4   = (1u << 1); // MTP L78 routed experts packed to NVFP4 (saves 3.23 GiB/rank, 0-ULP target!)
 inline constexpr uint32_t kPackFlagHasVision  = (1u << 2); // Rank 0 embeds model.visual.* weights
+inline constexpr uint32_t kPackFlagDFlash2    = (1u << 3); // Sidecar Inferact/GLM-5.4-DFlash2 TP-sharded drafter pack
 
 enum TensorDtype : uint32_t {
     kDtypeBF16   = 0,
@@ -69,14 +70,15 @@ static_assert(sizeof(PackEntry) == 152, "PackEntry size check");
 inline constexpr int kFp8GroupSize = 64; // 96x finer than per-row -> near-0 NLL delta!
 
 struct Fp8Weight {
-    const uint8_t*  w    = nullptr; // 0(FP8-G64): [N,K] u8 | 1(INT6-G32): [N,3*(K/64)] u4 | 2(NVFP4-G16): [N,K/2] u8
-    const uint16_t* s    = nullptr; // 0(FP8-G64): [N,K/64] bf16 | 1(INT6-G32): [N,K/32] bf16 | 2(NVFP4-G16): [N,K/16] ue4m3 (as u8)
+    const uint8_t*  w    = nullptr; // 0(FP8-G64): [N,K] u8 | 1(INT6-G32): [N,3*(K/64)] u4 | 2(NVFP4-G16): [N,K/2] u8 | 3(INT8-G32): [N,K] s8
+    const uint16_t* s    = nullptr; // 0(FP8-G64): [N,K/64] bf16 | 1(INT6-G32): [N,K/32] bf16 | 2(NVFP4-G16): [N,K/16] ue4m3 | 3(INT8-G32): [N,K/32] bf16
     const float*    s2   = nullptr; // 2(NVFP4-G16) only: [N] FP32 per-row global scale
-    uint8_t         quant_mode = 0; // 0 = FP8-G64, 1 = Contiguous INT6-G32 (234 GB/s), 2 = NVFP4-G16 (258 GB/s!)
+    uint8_t         quant_mode = 0; // 0 = FP8-G64, 1 = Contiguous INT6-G32, 2 = NVFP4-G16, 3 = Exact INT8-G32
     bool            transposed = false; // true for w_uk stored as [H, 512, 192]
     bool valid()   const noexcept { return w != nullptr && s != nullptr; }
     bool is_int6() const noexcept { return quant_mode == 1; }
     bool is_nvfp4()const noexcept { return quant_mode == 2; }
+    bool is_int8() const noexcept { return quant_mode == 3; }
 };
 
 struct AttnWeights {
@@ -233,6 +235,76 @@ struct LoadedRankWeights {
         int dev_id = 0,
         bool fp8_linear = false);
 
+    void destroy();
+};
+
+// ============================================================================
+// Sidecar Inferact/GLM-5.4-DFlash2 TP=1/2/4 Drafter Constants & Weights
+// ============================================================================
+inline constexpr int   kDf2NumLayers     = 5;
+inline constexpr int   kDf2NumTaps       = 5;       // aux_hidden_state_layer_ids = [82, 88, 94, 100, 106]
+inline constexpr int   kDf2BlockSize     = 8;       // 1 anchor + 7 masked draft tokens
+inline constexpr int   kDf2MaskTokenId   = 154856;
+inline constexpr int   kDf2QHeads        = 96;      // 24/rank @ TP=4
+inline constexpr int   kDf2KvHeads       = 12;      // 3/rank  @ TP=4
+inline constexpr int   kDf2HeadDim       = 64;
+inline constexpr int   kDf2InterSize     = 12288;   // 3072/rank @ TP=4
+inline constexpr int   kDf2ConvTaps      = 2;
+inline constexpr int   kDf2ConvGroup     = 16;
+inline constexpr int   kDf2ConvProjDim   = 2 * kDf2ConvTaps * (kHiddenSize / kDf2ConvGroup); // 1536
+inline constexpr int   kDf2SelRank       = 256;
+inline constexpr int   kDf2SelTopK       = 16;
+inline constexpr int   kDf2SlidingWindow = 2048;
+inline constexpr float kDf2RopeTheta     = 8000000.0f;
+inline constexpr float kDf2RmsEps        = 1e-5f;
+
+struct DFlash2LayerWeights {
+    const void* in_norm        = nullptr; // [6144] BF16
+    const void* post_norm      = nullptr; // [6144] BF16
+    const void* attn_conv_base = nullptr; // [2, 2, 6144] BF16
+    const void* mlp_conv_base  = nullptr; // [2, 2, 6144] BF16
+    const void* q_norm         = nullptr; // [64] BF16
+    const void* k_norm         = nullptr; // [64] BF16
+
+    Fp8Weight   attn_conv_proj{};         // [1536, 6144] INT6-G32 (replicated)
+    Fp8Weight   mlp_conv_proj{};          // [1536, 6144] INT6-G32 (replicated)
+    Fp8Weight   q_proj{};                 // [q_out_loc, 6144] INT6-G32 (TP row-sharded)
+    Fp8Weight   kv_proj{};                // [2 * kv_out_loc, 6144] INT6-G32 (TP row-sharded [K; V])
+    Fp8Weight   o_proj{};                 // [6144, q_out_loc] INT6-G32 (TP col-sharded)
+    Fp8Weight   gate_up{};                // [2 * inter_loc, 6144] INT6-G32 (TP row-sharded [gate; up])
+    Fp8Weight   down{};                   // [6144, inter_loc] INT6-G32 (TP col-sharded)
+};
+
+struct DFlash2RankWeights {
+    int    device_id   = 0;
+    int    rank        = 0;
+    int    world_size  = 1;
+    int    fc_out_loc  = kHiddenSize;   // 1536 @ TP=4
+    int    q_heads_loc = kDf2QHeads;    // 24 @ TP=4
+    int    kv_heads_loc= kDf2KvHeads;   // 3 @ TP=4
+    int    q_out_loc   = kDf2QHeads * kDf2HeadDim;  // 1536 @ TP=4
+    int    kv_out_loc  = kDf2KvHeads * kDf2HeadDim; // 192 @ TP=4
+    int    inter_loc   = kDf2InterSize; // 3072 @ TP=4
+    bool   valid       = false;
+
+    void*  d_slab       = nullptr;
+    size_t d_slab_bytes = 0;
+
+    Fp8Weight   fc{};                       // [fc_out_loc, 5 * 6144] INT6-G32 (TP row-sharded)
+    const void* hidden_norm = nullptr;      // [6144] BF16
+    const void* final_norm  = nullptr;      // [6144] BF16
+    const void* sel_proj_w  = nullptr;      // [256, 6144] BF16
+    const void* sel_pred_cb = nullptr;      // [154880, 256] BF16
+    const void* sel_succ_cb = nullptr;      // [154880, 256] BF16
+    DFlash2LayerWeights layers[kDf2NumLayers]{};
+
+    DFlash2RankWeights() = default;
+    ~DFlash2RankWeights();
+    DFlash2RankWeights(const DFlash2RankWeights&) = delete;
+    DFlash2RankWeights& operator=(const DFlash2RankWeights&) = delete;
+
+    bool load_from_pack(const std::string& pack_path, int expected_rank, int expected_world,
+                        std::string* err = nullptr, int dev_id = 0);
     void destroy();
 };
 

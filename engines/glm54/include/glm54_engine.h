@@ -3,6 +3,7 @@
 #include "glm54_capi.h"
 #include "glm54_comm.h"
 #include "glm54_config.h"
+#include "glm54_dflash2.h"
 #include "glm54_kernels.h"
 #include "glm54_pack.h"
 
@@ -26,6 +27,9 @@ enum WorkerOp : uint32_t {
     kOpSavePrefix  = 6u, // save exact prefix checkpoint (last hidden + token list)
     kOpLoadPrefix  = 7u, // restore exact prefix checkpoint
     kOpEvalNll     = 8u, // teacher-forced prompt NLL evaluation
+    kOpDf2Commit   = 9u, // commit verified target taps into DFlash2 SWA-2048 KV cache
+    kOpDf2Propose  = 10u,// run TP=4 CUDA-Graphed DFlash2 masked-block draft proposal
+    kOpDf2Reset    = 11u,// reset/truncate DFlash2 KV length
 };
 
 struct PrefixSnapshot {
@@ -247,6 +251,12 @@ private:
 
     // MoE workspace
     kernels::MoeScratch moe_sc_{};
+
+    // Native TP=1/2/4 DFlash2 Speculative Drafter (Inferact/GLM-5.4-DFlash2)
+    DFlash2RankWeights      df2_w_{};
+    DFlash2Runtime          df2_{};
+    AdaptiveDraftController df2_ctrl_{};
+    __nv_bfloat16*          d_df2_taps_ = nullptr; // [2048, 5 * 6144] BF16 (120 MiB)
 
     // Exact prefix cache (single hot checkpoint for multi-turn / 32K prompt replay!)
     PrefixSnapshot prefix_{};

@@ -60,6 +60,16 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
         return (env && *env) ? std::atoi(env) : 1;
     }();
     static const bool force_fp8 = (std::getenv("GLM54_USE_FP8") != nullptr);
+    static const bool router_int8 = (std::getenv("GLM54_ROUTER_INT8") != nullptr);
+    static const int qb_int6_from = []() -> int {
+        const char* env = std::getenv("GLM54_QB_INT6_FROM");
+        // Default 4: INT6-G32 on L4..77 q_b_w + NVFP4-G16 on L4..77 qkv_a_w -> 1024-tok NLL=1.288714 vs exact BF16 1.2887 (dNLL=+0.00001!)
+        return (env && *env) ? std::atoi(env) : 4;
+    }();
+    static const int qkva_nvfp4_from = []() -> int {
+        const char* env = std::getenv("GLM54_QKVA_NVFP4_FROM");
+        return (env && *env) ? std::atoi(env) : 4;
+    }();
     if (std::strcmp(nm, "lm_head") == 0) {
         if (fp8_only_allows("lm_head") && e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
             out_N = static_cast<int>(e.shape[0]);
@@ -72,9 +82,18 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
     const char* dot = std::strchr(nm, '.');
     if (!dot) return false;
     if (nm[0] != 'L' && std::strncmp(nm, "mtp.", 4) != 0) return false;
+    const int layer_id = (nm[0] == 'L') ? std::atoi(nm + 1) : -1;
     const char* suf = dot + 1;
     if (!fp8_only_allows(suf)) return false;
-    // Router stays EXACT BF16 (proven essential for NLL: 1.2917 vs 1.3046!)
+    // Router stays EXACT BF16 by default (even INT8-G32 flips top-8 expert selection: NLL 1.2908 -> 1.2964!)
+    if (std::strcmp(suf, "router_w") == 0 && router_int8) {
+        if (e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
+            out_N = static_cast<int>(e.shape[0]);
+            out_K = static_cast<int>(e.shape[1]);
+            out_qmode = 3u;
+            return true;
+        }
+    }
     if (std::strcmp(suf, "qkv_a_w") == 0 ||
         std::strcmp(suf, "q_b_w") == 0 ||
         std::strcmp(suf, "o_proj_w") == 0 ||
@@ -86,15 +105,18 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
         if (e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
             out_N = static_cast<int>(e.shape[0]);
             out_K = static_cast<int>(e.shape[1]);
-            if (force_fp8 || std::strcmp(suf, "q_b_w") == 0) {
-                out_qmode = 0u; // q_b_w RoPE channels stay FP8-G64 (1024-tok NLL 1.2908 vs exact BF16 1.2887, dNLL=+0.0020!)
+            if (force_fp8) {
+                out_qmode = 0u;
+            } else if (std::strcmp(suf, "q_b_w") == 0) {
+                if (nvfp4_lvl >= 3 && layer_id >= qb_int6_from) out_qmode = 2u;
+                else out_qmode = (layer_id >= qb_int6_from) ? 1u : 0u;
             } else if (nvfp4_lvl >= 1 && (std::strcmp(suf, "o_proj_w") == 0 ||
                                           std::strcmp(suf, "sh_gate_up_w") == 0 ||
                                           std::strcmp(suf, "sh_down_w") == 0 ||
                                           std::strcmp(suf, "dense_gate_up_w") == 0 ||
                                           std::strcmp(suf, "dense_down_w") == 0)) {
                 out_qmode = 2u; // NVFP4-G16 (258 GB/s!)
-            } else if (nvfp4_lvl >= 2 && std::strcmp(suf, "qkv_a_w") == 0) {
+            } else if (std::strcmp(suf, "qkv_a_w") == 0 && (nvfp4_lvl >= 2 || layer_id >= qkva_nvfp4_from)) {
                 out_qmode = 2u;
             } else {
                 out_qmode = 1u; // Contiguous Row-Packed INT6-G32 (cos=0.99976!)
@@ -268,7 +290,13 @@ static bool pread_and_quantize_fp8(
                 failed.store(true);
                 break;
             }
-            if (t.qmode == 2u) {
+            if (t.qmode == 3u) {
+                kernels::quantize_bf16_to_int8_rowwise(
+                    d_tmp,
+                    d_slab + t.dst_w_off,
+                    reinterpret_cast<uint16_t*>(d_slab + t.dst_s_off),
+                    t.N, t.K, st);
+            } else if (t.qmode == 2u) {
                 kernels::quantize_bf16_to_nvfp4_linear(
                     d_tmp,
                     d_slab + t.dst_w_off,
@@ -406,7 +434,12 @@ bool LoadedRankWeights::load_from_pack(
         if (fp8_linear && is_fp8_linear_candidate(entries[i], fN, fK, fT3d, fH, fQm)) {
             const size_t n_elems = static_cast<size_t>(fN) * fK;
             size_t w_off = core_bytes, s_off = 0, s2_off = 0;
-            if (fQm == 2u) {
+            if (fQm == 3u) {
+                // Exact Signed INT8-G32: [N, K] int8_t + [N, K/32] BF16 scales
+                core_bytes = align256(core_bytes + n_elems);
+                s_off = core_bytes;
+                core_bytes = align256(core_bytes + (n_elems >> 5) * sizeof(uint16_t));
+            } else if (fQm == 2u) {
                 any_nvfp4 = true;
                 // NVFP4-G16: [N, K/2] u8 E2M1 + [N, K/16] u8 UE4M3 + [N] FP32 row scale
                 core_bytes = align256(core_bytes + (n_elems >> 1));

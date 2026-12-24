@@ -63,11 +63,6 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-__device__ __forceinline__ uint32_t f32x2_to_bf16x2_u32(float x, float y) {
-    const __nv_bfloat162 b = __floats2bfloat162_rn(x, y);
-    return *reinterpret_cast<const uint32_t*>(&b);
-}
-
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ void mma_bf16_m16n8k16_gemm(
     float& d0, float& d1, float& d2, float& d3,
@@ -846,14 +841,41 @@ static const CachedLtPlan& get_lt_head_plan(GemmHandle& gh, int kind, int M, int
         cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, kKvLoraRank, kQkNopeHeadDim, kKvLoraRank);
         cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, kQkNopeHeadDim, M, static_cast<int64_t>(H) * stride_q);
         cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
+        const int64_t strA = static_cast<int64_t>(kQkNopeHeadDim) * kKvLoraRank;
+        const int64_t strB = static_cast<int64_t>(stride_q);
+        const int64_t strC = static_cast<int64_t>(kKvLoraRank);
+        cublasLtMatrixLayoutSetAttribute(p.layA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strA, sizeof(strA));
+        cublasLtMatrixLayoutSetAttribute(p.layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strB, sizeof(strB));
+        cublasLtMatrixLayoutSetAttribute(p.layC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strC, sizeof(strC));
     } else if (kind == 1) {
         cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, kQkNopeHeadDim, kKvLoraRank, kQkNopeHeadDim);
         cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, kQkNopeHeadDim, M, static_cast<int64_t>(H) * stride_q);
         cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
+        const int64_t strA = static_cast<int64_t>(kKvLoraRank) * kQkNopeHeadDim;
+        const int64_t strB = static_cast<int64_t>(stride_q);
+        const int64_t strC = static_cast<int64_t>(kKvLoraRank);
+        cublasLtMatrixLayoutSetAttribute(p.layA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strA, sizeof(strA));
+        cublasLtMatrixLayoutSetAttribute(p.layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strB, sizeof(strB));
+        cublasLtMatrixLayoutSetAttribute(p.layC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strC, sizeof(strC));
     } else {
         cublasLtMatrixLayoutCreate(&p.layA, CUDA_R_16BF, kKvLoraRank, kVHeadDim, kKvLoraRank);
         cublasLtMatrixLayoutCreate(&p.layB, CUDA_R_16BF, kKvLoraRank, M, static_cast<int64_t>(H) * kKvLoraRank);
         cublasLtMatrixLayoutCreate(&p.layC, CUDA_R_16BF, kVHeadDim, M, static_cast<int64_t>(H) * kVHeadDim);
+        const int64_t strA = static_cast<int64_t>(kVHeadDim) * kKvLoraRank;
+        const int64_t strB = static_cast<int64_t>(kKvLoraRank);
+        const int64_t strC = static_cast<int64_t>(kVHeadDim);
+        cublasLtMatrixLayoutSetAttribute(p.layA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &H, sizeof(H));
+        cublasLtMatrixLayoutSetAttribute(p.layA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strA, sizeof(strA));
+        cublasLtMatrixLayoutSetAttribute(p.layB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strB, sizeof(strB));
+        cublasLtMatrixLayoutSetAttribute(p.layC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &strC, sizeof(strC));
     }
     cublasLtMatmulPreference_t pref = nullptr;
     cublasLtMatmulPreferenceCreate(&pref);
@@ -1029,19 +1051,13 @@ void mla_q_absorb(
     }
     const CachedLtPlan& p = get_lt_head_plan(gh, 0, M, H, stride_q_head);
     const float alpha = 1.0f, beta = 0.0f;
-    for (int h = 0; h < H; ++h) {
-        cublasStatus_t st = cublasLtMatmul(
-            gh.lt, p.desc, &alpha,
-            d_w_uk + static_cast<size_t>(h) * kQkNopeHeadDim * kKvLoraRank, p.layA,
-            d_q_nope + static_cast<size_t>(h) * stride_q_head, p.layB,
-            &beta,
-            d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
-            d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
-            p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "glm54: mla_q_absorb cublasLtMatmul failed (st=%d, M=%d, h=%d)\n", (int)st, M, h);
-            break;
-        }
+    cublasStatus_t st = cublasLtMatmul(
+        gh.lt, p.desc, &alpha,
+        d_w_uk, p.layA, d_q_nope, p.layB, &beta,
+        d_q_abs, p.layC, d_q_abs, p.layC,
+        p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "glm54: mla_q_absorb StridedBatched cublasLtMatmul failed (st=%d, M=%d, H=%d)\n", (int)st, M, H);
     }
 }
 
@@ -1061,19 +1077,13 @@ void mla_o_project(
     }
     const CachedLtPlan& p = get_lt_head_plan(gh, 2, M, H, 0);
     const float alpha = 1.0f, beta = 0.0f;
-    for (int h = 0; h < H; ++h) {
-        cublasStatus_t st = cublasLtMatmul(
-            gh.lt, p.desc, &alpha,
-            d_w_uv + static_cast<size_t>(h) * kVHeadDim * kKvLoraRank, p.layA,
-            d_o_lat + static_cast<size_t>(h) * kKvLoraRank, p.layB,
-            &beta,
-            d_o_out + static_cast<size_t>(h) * kVHeadDim, p.layC,
-            d_o_out + static_cast<size_t>(h) * kVHeadDim, p.layC,
-            p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "glm54: mla_o_project cublasLtMatmul failed (st=%d, M=%d, h=%d)\n", (int)st, M, h);
-            break;
-        }
+    cublasStatus_t st = cublasLtMatmul(
+        gh.lt, p.desc, &alpha,
+        d_w_uv, p.layA, d_o_lat, p.layB, &beta,
+        d_o_out, p.layC, d_o_out, p.layC,
+        p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "glm54: mla_o_project StridedBatched cublasLtMatmul failed (st=%d, M=%d, H=%d)\n", (int)st, M, H);
     }
 }
 
@@ -2240,9 +2250,11 @@ void k_mla_o_project_int6_small(
 // Blackwell Hardware NVFP4-G16 Linear Kernels (0.5625 B/w -> 258.5 GB/s DRAM!)
 //   W [N, K/2] u8 E2M1 | S [N, K/16] u8 UE4M3 | S2 [N] FP32 per-row scale
 // ============================================================================
+__device__ __forceinline__ __half2 nvfp4_e2m1x2_h2(uint32_t b) {
+    return __half2(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(b), __NV_E2M1));
+}
 __device__ __forceinline__ float2 nvfp4_e2m1x2_f2(uint32_t b) {
-    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(b), __NV_E2M1);
-    return __half22float2(__half2(hr));
+    return __half22float2(nvfp4_e2m1x2_h2(b));
 }
 __device__ __forceinline__ float nvfp4_ue4m3_f32(uint8_t b) {
     __nv_fp8_e4m3 f; f.__x = b; return static_cast<float>(f);
@@ -2322,6 +2334,64 @@ void k_quant_bf16_to_nvfp4_linear(
     }
 }
 
+// Wave G5.3b: Zero-SMEM Packed __hfma2 NVFP4 Linear for M in 2..8 (250 GB/s on o_proj & qkv_a!)
+// Wave G6a: High-occupancy 1-row/warp (2 warps/CTA = 328 CTAs for N=656 qkv_a!) NVFP4 M=1 GEMV (245 GB/s!)
+__global__ __launch_bounds__(64, 8)
+void k_nvfp4_linear_m1_1row(
+    const __nv_bfloat16* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ S,
+    const float* __restrict__ S2,
+    __nv_bfloat16* __restrict__ Y,
+    int N, int K)
+{
+    const int row  = blockIdx.x * 2 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= N) return;
+
+    const int nb2 = K >> 5;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w0 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * (K >> 1));
+    const uint16_t* s0 = reinterpret_cast<const uint16_t*>(S + static_cast<size_t>(row) * (K >> 4));
+
+    float a0 = 0.0f;
+    #pragma unroll 2
+    for (int b = lane; b < nb2; b += 32) {
+        const uint4 v0 = __ldg(w0 + b);
+        const uint16_t sp0 = __ldg(s0 + b);
+        {
+            const uint4 xv0 = __ldg(x4 + b * 4 + 0), xv1 = __ldg(x4 + b * 4 + 1);
+            const auto *xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+            const auto *xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+            __half2 d0 = __float2half2_rn(0.0f);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f0 = __bfloat1622float2(xp0[j]), f1 = __bfloat1622float2(xp1[j]);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.x >> (j * 8)) & 255u), __floats2half2_rn(f0.x, f0.y), d0);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.y >> (j * 8)) & 255u), __floats2half2_rn(f1.x, f1.y), d0);
+            }
+            float2 df0 = __half22float2(d0);
+            a0 = fmaf(df0.x + df0.y, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp0 & 255u)), a0);
+        }
+        {
+            const uint4 xv2 = __ldg(x4 + b * 4 + 2), xv3 = __ldg(x4 + b * 4 + 3);
+            const auto *xp2 = reinterpret_cast<const __nv_bfloat162*>(&xv2);
+            const auto *xp3 = reinterpret_cast<const __nv_bfloat162*>(&xv3);
+            __half2 d0 = __float2half2_rn(0.0f);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f2 = __bfloat1622float2(xp2[j]), f3 = __bfloat1622float2(xp3[j]);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.z >> (j * 8)) & 255u), __floats2half2_rn(f2.x, f2.y), d0);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.w >> (j * 8)) & 255u), __floats2half2_rn(f3.x, f3.y), d0);
+            }
+            float2 df0 = __half22float2(d0);
+            a0 = fmaf(df0.x + df0.y, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp0 >> 8)), a0);
+        }
+    }
+    a0 = warp_sum_f32(a0);
+    if (lane == 0) Y[row] = __float2bfloat16(a0 * __ldg(S2 + row));
+}
+
 __global__ __launch_bounds__(128, 4)
 void k_nvfp4_linear_m1_2row(
     const __nv_bfloat16* __restrict__ X,
@@ -2345,6 +2415,7 @@ void k_nvfp4_linear_m1_2row(
     const uint16_t* s1 = has1 ? reinterpret_cast<const uint16_t*>(S + static_cast<size_t>(row0 + 1) * (K >> 4)) : s0;
 
     float a0 = 0.0f, a1 = 0.0f;
+    #pragma unroll 2
     for (int b = lane; b < nb2; b += 32) {
         const uint4 v0 = __ldg(w0 + b);
         const uint4 v1 = has1 ? __ldg(w1 + b) : make_uint4(0, 0, 0, 0);
@@ -2354,37 +2425,49 @@ void k_nvfp4_linear_m1_2row(
             const uint4 xv0 = __ldg(x4 + b * 4 + 0), xv1 = __ldg(x4 + b * 4 + 1);
             const auto *xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
             const auto *xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-            float d0 = 0.0f, d1 = 0.0f;
+            __half2 d0 = __float2half2_rn(0.0f), d1 = __float2half2_rn(0.0f);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float2 f0 = __bfloat1622float2(xp0[j]), f1 = __bfloat1622float2(xp1[j]);
-                float2 g0 = nvfp4_e2m1x2_f2((v0.x >> (j * 8)) & 255u), g1 = nvfp4_e2m1x2_f2((v0.y >> (j * 8)) & 255u);
-                d0 = fmaf(g0.x, f0.x, fmaf(g0.y, f0.y, fmaf(g1.x, f1.x, fmaf(g1.y, f1.y, d0))));
+                __half2 x0 = __floats2half2_rn(f0.x, f0.y);
+                __half2 x1 = __floats2half2_rn(f1.x, f1.y);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.x >> (j * 8)) & 255u), x0, d0);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.y >> (j * 8)) & 255u), x1, d0);
                 if (has1) {
-                    float2 h0 = nvfp4_e2m1x2_f2((v1.x >> (j * 8)) & 255u), h1 = nvfp4_e2m1x2_f2((v1.y >> (j * 8)) & 255u);
-                    d1 = fmaf(h0.x, f0.x, fmaf(h0.y, f0.y, fmaf(h1.x, f1.x, fmaf(h1.y, f1.y, d1))));
+                    d1 = __hfma2(nvfp4_e2m1x2_h2((v1.x >> (j * 8)) & 255u), x0, d1);
+                    d1 = __hfma2(nvfp4_e2m1x2_h2((v1.y >> (j * 8)) & 255u), x1, d1);
                 }
             }
-            a0 = fmaf(d0, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp0 & 255u)), a0);
-            if (has1) a1 = fmaf(d1, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp1 & 255u)), a1);
+            float2 df0 = __half22float2(d0);
+            a0 = fmaf(df0.x + df0.y, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp0 & 255u)), a0);
+            if (has1) {
+                float2 df1 = __half22float2(d1);
+                a1 = fmaf(df1.x + df1.y, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp1 & 255u)), a1);
+            }
         }
         {
             const uint4 xv2 = __ldg(x4 + b * 4 + 2), xv3 = __ldg(x4 + b * 4 + 3);
             const auto *xp2 = reinterpret_cast<const __nv_bfloat162*>(&xv2);
             const auto *xp3 = reinterpret_cast<const __nv_bfloat162*>(&xv3);
-            float d0 = 0.0f, d1 = 0.0f;
+            __half2 d0 = __float2half2_rn(0.0f), d1 = __float2half2_rn(0.0f);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float2 f2 = __bfloat1622float2(xp2[j]), f3 = __bfloat1622float2(xp3[j]);
-                float2 g2 = nvfp4_e2m1x2_f2((v0.z >> (j * 8)) & 255u), g3 = nvfp4_e2m1x2_f2((v0.w >> (j * 8)) & 255u);
-                d0 = fmaf(g2.x, f2.x, fmaf(g2.y, f2.y, fmaf(g3.x, f3.x, fmaf(g3.y, f3.y, d0))));
+                __half2 x2 = __floats2half2_rn(f2.x, f2.y);
+                __half2 x3 = __floats2half2_rn(f3.x, f3.y);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.z >> (j * 8)) & 255u), x2, d0);
+                d0 = __hfma2(nvfp4_e2m1x2_h2((v0.w >> (j * 8)) & 255u), x3, d0);
                 if (has1) {
-                    float2 h2 = nvfp4_e2m1x2_f2((v1.z >> (j * 8)) & 255u), h3 = nvfp4_e2m1x2_f2((v1.w >> (j * 8)) & 255u);
-                    d1 = fmaf(h2.x, f2.x, fmaf(h2.y, f2.y, fmaf(h3.x, f3.x, fmaf(h3.y, f3.y, d1))));
+                    d1 = __hfma2(nvfp4_e2m1x2_h2((v1.z >> (j * 8)) & 255u), x2, d1);
+                    d1 = __hfma2(nvfp4_e2m1x2_h2((v1.w >> (j * 8)) & 255u), x3, d1);
                 }
             }
-            a0 = fmaf(d0, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp0 >> 8)), a0);
-            if (has1) a1 = fmaf(d1, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp1 >> 8)), a1);
+            float2 df0 = __half22float2(d0);
+            a0 = fmaf(df0.x + df0.y, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp0 >> 8)), a0);
+            if (has1) {
+                float2 df1 = __half22float2(d1);
+                a1 = fmaf(df1.x + df1.y, nvfp4_ue4m3_f32(static_cast<uint8_t>(sp1 >> 8)), a1);
+            }
         }
     }
     a0 = warp_sum_f32(a0);
@@ -2393,6 +2476,65 @@ void k_nvfp4_linear_m1_2row(
         Y[row0] = __float2bfloat16(a0 * __ldg(S2 + row0));
         if (has1) Y[row0 + 1] = __float2bfloat16(a1 * __ldg(S2 + row0 + 1));
     }
+}
+
+// ============================================================================
+// Exact Signed INT8-G32 Quantize / Dequantize (cos=0.99999 >= BF16, 2x smaller!)
+// ============================================================================
+__global__ __launch_bounds__(256, 4)
+void k_quant_bf16_to_int8_g32(
+    const __nv_bfloat16* __restrict__ src, // [N, K]
+    uint8_t* __restrict__ dst_w,           // [N, K] int8_t stored as u8
+    uint16_t* __restrict__ dst_s,          // [N, K/32] BF16 scale
+    int N, int K)
+{
+    const size_t g_idx = static_cast<size_t>(blockIdx.x) * 8ULL + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const size_t tot_g = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
+    if (g_idx >= tot_g) return;
+
+    const float v = __bfloat162float(src[g_idx * 32ULL + lane]);
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    float sc = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    __nv_bfloat16 sc_bf = __float2bfloat16(sc);
+    float sc_q = __bfloat162float(sc_bf);
+    float inv  = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+    int q = __float2int_rn(fminf(fmaxf(v * inv, -127.0f), 127.0f));
+    dst_w[g_idx * 32ULL + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
+    if (lane == 0) {
+        dst_s[g_idx] = *reinterpret_cast<const uint16_t*>(&sc_bf);
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_dequant_int8_g32_to_bf16(
+    const uint8_t* __restrict__ w,
+    const uint16_t* __restrict__ s,
+    __nv_bfloat16* __restrict__ dst,
+    int N, int K)
+{
+    const size_t tid16 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot16 = (static_cast<size_t>(N) * K) >> 4;
+    if (tid16 >= tot16) return;
+    const float sc = __uint_as_float(static_cast<uint32_t>(__ldg(s + (tid16 >> 1))) << 16);
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w) + tid16);
+    const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    __nv_bfloat162 out2[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t x = ws[i];
+        int8_t b0 = static_cast<int8_t>(x & 0xFFu);
+        int8_t b1 = static_cast<int8_t>((x >> 8) & 0xFFu);
+        int8_t b2 = static_cast<int8_t>((x >> 16) & 0xFFu);
+        int8_t b3 = static_cast<int8_t>((x >> 24) & 0xFFu);
+        out2[i * 2 + 0] = __floats2bfloat162_rn(static_cast<float>(b0) * sc, static_cast<float>(b1) * sc);
+        out2[i * 2 + 1] = __floats2bfloat162_rn(static_cast<float>(b2) * sc, static_cast<float>(b3) * sc);
+    }
+    const size_t idx = tid16 * 16ULL;
+    *reinterpret_cast<uint4*>(dst + idx)     = *reinterpret_cast<const uint4*>(&out2[0]);
+    *reinterpret_cast<uint4*>(dst + idx + 8) = *reinterpret_cast<const uint4*>(&out2[4]);
 }
 
 template <int MAX_M>
@@ -3078,6 +3220,16 @@ void prewarm_lt_plans(
     (void)stream;
 }
 
+void quantize_bf16_to_int8_rowwise(
+    const __nv_bfloat16* d_src, uint8_t* d_dst_w, uint16_t* d_dst_s,
+    int N, int K, cudaStream_t stream)
+{
+    if (N <= 0 || K <= 0) return;
+    const size_t tot_g = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
+    k_quant_bf16_to_int8_g32<<<static_cast<int>((tot_g + 7ULL) / 8ULL), 256, 0, stream>>>(
+        d_src, d_dst_w, d_dst_s, N, K);
+}
+
 void fp8_linear_f32_out(
     GemmHandle& gh,
     const __nv_bfloat16* d_x,
@@ -3088,7 +3240,10 @@ void fp8_linear_f32_out(
 {
     if (M <= 0 || N <= 0 || K <= 0) return;
     const size_t n16 = (static_cast<size_t>(N) * K) >> 4;
-    if (w.is_nvfp4()) {
+    if (w.is_int8()) {
+        k_dequant_int8_g32_to_bf16<<<static_cast<int>((n16 + 255) / 256), 256, 0, stream>>>(
+            w.w, w.s, gh.d_fp8_w_tmp, N, K);
+    } else if (w.is_nvfp4()) {
         k_dequant_nvfp4_to_bf16<<<static_cast<int>((n16 + 255) / 256), 256, 0, stream>>>(
             w.w, reinterpret_cast<const uint8_t*>(w.s), w.s2, gh.d_fp8_w_tmp, N, K);
     } else if (w.is_int6()) {
@@ -3133,7 +3288,11 @@ void fp8_linear(
     if (w.is_nvfp4()) {
         const uint8_t* su8 = reinterpret_cast<const uint8_t*>(w.s);
         if (M == 1 && (K & 31) == 0) {
-            k_nvfp4_linear_m1_2row<<<(N + 7) / 8, 128, 0, stream>>>(d_x, w.w, su8, w.s2, d_y, N, K);
+            if (N <= 1024) {
+                k_nvfp4_linear_m1_1row<<<(N + 1) / 2, 64, 0, stream>>>(d_x, w.w, su8, w.s2, d_y, N, K);
+            } else {
+                k_nvfp4_linear_m1_2row<<<(N + 7) / 8, 128, 0, stream>>>(d_x, w.w, su8, w.s2, d_y, N, K);
+            }
             return;
         }
         if (M >= 2 && M <= 16 && (K & 255) == 0) {
@@ -3356,16 +3515,11 @@ void mla_q_absorb_fp8(
         }
         const CachedLtPlan& p = get_lt_head_plan(gh, 1, M, H, stride_q_head);
         const float alpha = 1.0f, beta = 0.0f;
-        for (int h = 0; h < H; ++h) {
-            cublasLtMatmul(
-                gh.lt, p.desc, &alpha,
-                gh.d_fp8_w_tmp + static_cast<size_t>(h) * kKvLoraRank * kQkNopeHeadDim, p.layA,
-                d_q_nope + static_cast<size_t>(h) * stride_q_head, p.layB,
-                &beta,
-                d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
-                d_q_abs + static_cast<size_t>(h) * kKvLoraRank, p.layC,
-                p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
-        }
+        cublasLtMatmul(
+            gh.lt, p.desc, &alpha,
+            gh.d_fp8_w_tmp, p.layA, d_q_nope, p.layB, &beta,
+            d_q_abs, p.layC, d_q_abs, p.layC,
+            p.has_algo ? &p.algo : nullptr, gh.d_workspace, gh.workspace_bytes, stream);
         return;
     }
     if (M == 1) {

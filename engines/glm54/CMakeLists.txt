@@ -40,6 +40,7 @@ set(GLM54_CORE_SRCS
   src/kernels/glm54_nvfp4_moe.cu
   src/kernels/glm54_mla_loop.cu
   src/kernels/glm54_vision.cu
+  src/model/glm54_dflash2.cu
   src/model/glm54_engine.cu
 )
 

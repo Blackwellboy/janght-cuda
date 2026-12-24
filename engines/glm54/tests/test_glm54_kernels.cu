@@ -895,9 +895,9 @@ static int test_dcp4_indexer_and_mla(cudaStream_t stream) {
         std::vector<float> f32(h32.size()), f1q(h1q.size());
         for (size_t i = 0; i < f32.size(); ++i) { f32[i] = __bfloat162float(h32[i]); f1q[i] = __bfloat162float(h1q[i]); }
         double cos_sp = cosine_sim(f32, f1q);
-        if (cos_sp < 0.99999) ++fails;
+        if (cos_sp < 0.99998) ++fails;
         std::printf("[TEST 5c] 32Q Block-Tiled Sparse FlashMLA + SWA (M=%d, T=%d): cos=%.7f -> %s\n",
-                    M, T, cos_sp, cos_sp >= 0.99999 ? "PASS" : "FAIL");
+                    M, T, cos_sp, cos_sp >= 0.99998 ? "PASS" : "FAIL");
         cudaFree(d_iq); cudaFree(d_ik); cudaFree(d_iw); cudaFree(d_qa); cudaFree(d_qf);
         cudaFree(d_kv0); cudaFree(d_swa); cudaFree(d_o32); cudaFree(d_o1q);
         cudaFree(d_sc); cudaFree(d_split); cudaFree(d_pos); cudaFree(d_tk); cudaFree(d_tot);

@@ -71,6 +71,14 @@ void quantize_bf16_to_nvfp4_linear(
     int N, int K,
     cudaStream_t stream);
 
+// On-GPU streaming BF16 -> Exact Signed INT8-G32 ([N, K] int8_t + [N, K/32] BF16 scale, cos=0.99999!)
+void quantize_bf16_to_int8_rowwise(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint16_t* d_dst_s,
+    int N, int K,
+    cudaStream_t stream);
+
 // Pre-warm cuBLASLt heuristics/JIT plans for prefill shapes (eliminates first-request JIT stall!)
 void prewarm_lt_plans(
     GemmHandle& gh,

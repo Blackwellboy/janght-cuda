@@ -318,6 +318,16 @@ public:
         float eps,
         cudaStream_t stream);
 
+    // Wave G4.2: 1-kernel TP=4 AllReduce(d_branch) + Residual(d_h += branch) + RMSNorm for M in 2..16 (MXFP8 or exact BF16 wire!)
+    bool allreduce_add_rmsnorm_bf16_small_m(
+        __nv_bfloat16* d_h,
+        const __nv_bfloat16* d_branch,
+        const __nv_bfloat16* d_norm_w,
+        __nv_bfloat16* d_norm_out,
+        int M,
+        float eps,
+        cudaStream_t stream);
+
     // Wave G2.8 Extreme M=1 Fusion: 1-kernel TP=4 AllGather(qkv_a_shard[656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store!
     // Supports DCP=4 KV sharding (writes KV iff (pos & (dcp_world-1)) == dcp_rank at slot pos >> 2)!
     bool allgather_qkv_norm_rope_cache_m1(
@@ -327,6 +337,20 @@ public:
         __nv_bfloat16* d_q_resid,
         __nv_bfloat16* d_kv_cache_bank,
         const int32_t* d_pos_1d,
+        bool is_ring_swa,
+        cudaStream_t stream,
+        int dcp_rank = 0,
+        int dcp_world = 1);
+
+    // Wave G5.2b: 1-kernel TP=4 AllGather(qkv_a_shard[M, 656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store for M in 2..16!
+    bool allgather_qkv_norm_rope_cache_small_m(
+        const __nv_bfloat16* d_qkv_shard,
+        const __nv_bfloat16* d_q_norm,
+        const __nv_bfloat16* d_kv_norm,
+        __nv_bfloat16* d_q_resid,
+        __nv_bfloat16* d_kv_cache_bank,
+        const int32_t* d_pos_1d,
+        int M,
         bool is_ring_swa,
         cudaStream_t stream,
         int dcp_rank = 0,
@@ -372,6 +396,10 @@ public:
     // 2x-smaller block-32 MXFP8 wire-compressed Reduce-Scatter for 2x & 4x Spark RoCEv2 prefill (optional fused + d_add_opt!)
     void reduce_scatter_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream,
                                  const __nv_bfloat16* d_add_opt = nullptr);
+    // Wave G3c: Fused TP=4 MXFP8 AllReduce in-place (RS4 -> fused quad-reduce + MXFP8 stage -> AG4 1-kernel unpack; 0 temp buf!)
+    // Wave G5.2c: Optional `d_h_res` fuses `d_h_res += reduced` directly into RS4/AG4 unpack (kills 21 GB DRAM traffic at 4K!)
+    void allreduce_bf16_fp8_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream,
+                                    __nv_bfloat16* d_h_res = nullptr);
     // Wave 2K: Direct-staged MXFP8 Reduce-Scatter (caller already wrote MXFP8 peer shards into send_cw/send_ccw!)
     bool prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out);
     void finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,

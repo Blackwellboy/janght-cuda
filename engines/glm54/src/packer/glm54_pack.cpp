@@ -1039,6 +1039,192 @@ static bool dispatch_tensor(
     return true;
 }
 
+// ============================================================================
+// Sidecar Inferact/GLM-5.4-DFlash2 TP=1/2/4 Packer (--dflash2-dir <hf_dir>)
+// ============================================================================
+static int pack_dflash2_model(const std::string& df2_dir, const std::string& out_dir, int world_size, int single_rank) {
+    auto t0 = std::chrono::steady_clock::now();
+    const std::string st_path = df2_dir + "/model.safetensors";
+    int fd = ::open(st_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        std::fprintf(stderr, "Error: cannot open %s\n", st_path.c_str());
+        return 1;
+    }
+    uint64_t data_base = 0;
+    std::unordered_map<std::string, StTensorMeta> metas;
+    if (!read_safetensors_header(fd, data_base, metas)) {
+        ::close(fd);
+        std::fprintf(stderr, "Error: failed reading safetensors header in %s\n", st_path.c_str());
+        return 1;
+    }
+    struct stat st{};
+    ::fstat(fd, &st);
+    const size_t payload_bytes = static_cast<size_t>(st.st_size) - static_cast<size_t>(data_base);
+    std::vector<uint8_t> raw_all(payload_bytes);
+    if (!pread_all(fd, raw_all.data(), payload_bytes, data_base)) {
+        ::close(fd);
+        std::fprintf(stderr, "Error: failed reading payload of %s\n", st_path.c_str());
+        return 1;
+    }
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+
+    const int fc_loc   = kHiddenSize / world_size;                      // 1536 @ TP=4
+    const int q_loc    = (kDf2QHeads * kDf2HeadDim) / world_size;       // 1536 @ TP=4
+    const int kv_loc   = (kDf2KvHeads * kDf2HeadDim) / world_size;      //  192 @ TP=4
+    const int i_loc    = kDf2InterSize / world_size;                    // 3072 @ TP=4
+
+    auto get_tensor = [&](const std::string& name, const uint8_t*& out_ptr, size_t& out_bytes) -> bool {
+        auto it = metas.find(name);
+        if (it == metas.end()) {
+            std::fprintf(stderr, "Error: missing DFlash2 tensor '%s'\n", name.c_str());
+            return false;
+        }
+        out_ptr   = raw_all.data() + it->second.off_begin;
+        out_bytes = static_cast<size_t>(it->second.off_end - it->second.off_begin);
+        return true;
+    };
+
+    ::mkdir(out_dir.c_str(), 0755);
+    const int r_lo = (single_rank >= 0) ? single_rank : 0;
+    const int r_hi = (single_rank >= 0) ? (single_rank + 1) : world_size;
+
+    for (int r = r_lo; r < r_hi; ++r) {
+        struct DfEntry {
+            PackEntry e{};
+            std::vector<uint8_t> data;
+        };
+        std::vector<DfEntry> items;
+        auto add_item = [&](const std::string& name, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t ndim,
+                            const void* src, size_t nb) {
+            DfEntry it{};
+            std::snprintf(it.e.name, sizeof(it.e.name), "%s", name.c_str());
+            it.e.dtype = kDtypeBF16;
+            it.e.ndim  = ndim;
+            it.e.shape[0] = d0; it.e.shape[1] = d1; it.e.shape[2] = d2; it.e.shape[3] = 0;
+            it.e.nbytes = nb;
+            it.data.resize(nb);
+            std::memcpy(it.data.data(), src, nb);
+            items.push_back(std::move(it));
+        };
+        auto slice_rows = [&](const std::string& dst_name, const std::string& src_name, int rows_loc, int cols) -> bool {
+            const uint8_t* p = nullptr; size_t nb = 0;
+            if (!get_tensor(src_name, p, nb)) return false;
+            const size_t row_b = static_cast<size_t>(cols) * 2ULL;
+            const size_t sh_b  = static_cast<size_t>(rows_loc) * row_b;
+            add_item(dst_name, rows_loc, cols, 0, 2, p + static_cast<size_t>(r) * sh_b, sh_b);
+            return true;
+        };
+        auto slice_cols = [&](const std::string& dst_name, const std::string& src_name, int rows, int cols_tot, int cols_loc) -> bool {
+            const uint8_t* p = nullptr; size_t nb = 0;
+            if (!get_tensor(src_name, p, nb)) return false;
+            std::vector<uint8_t> tmp(static_cast<size_t>(rows) * cols_loc * 2ULL);
+            const size_t src_stride = static_cast<size_t>(cols_tot) * 2ULL;
+            const size_t dst_stride = static_cast<size_t>(cols_loc) * 2ULL;
+            const size_t col_off    = static_cast<size_t>(r) * dst_stride;
+            for (int row = 0; row < rows; ++row) {
+                std::memcpy(tmp.data() + static_cast<size_t>(row) * dst_stride,
+                            p + static_cast<size_t>(row) * src_stride + col_off, dst_stride);
+            }
+            add_item(dst_name, rows, cols_loc, 0, 2, tmp.data(), tmp.size());
+            return true;
+        };
+        auto copy_rep = [&](const std::string& dst_name, const std::string& src_name,
+                            uint32_t d0, uint32_t d1, uint32_t d2, uint32_t ndim) -> bool {
+            const uint8_t* p = nullptr; size_t nb = 0;
+            if (!get_tensor(src_name, p, nb)) return false;
+            add_item(dst_name, d0, d1, d2, ndim, p, nb);
+            return true;
+        };
+        auto fuse_two_row_shards = [&](const std::string& dst_name, const std::string& a_name,
+                                       const std::string& b_name, int rows_loc, int cols) -> bool {
+            const uint8_t *pa = nullptr, *pb = nullptr; size_t na = 0, nb = 0;
+            if (!get_tensor(a_name, pa, na) || !get_tensor(b_name, pb, nb)) return false;
+            const size_t sh_b = static_cast<size_t>(rows_loc) * static_cast<size_t>(cols) * 2ULL;
+            std::vector<uint8_t> tmp(2ULL * sh_b);
+            std::memcpy(tmp.data(),        pa + static_cast<size_t>(r) * sh_b, sh_b);
+            std::memcpy(tmp.data() + sh_b, pb + static_cast<size_t>(r) * sh_b, sh_b);
+            add_item(dst_name, 2 * rows_loc, cols, 0, 2, tmp.data(), tmp.size());
+            return true;
+        };
+
+        if (!slice_rows("df2.fc_w",       "fc.weight",                               fc_loc, kDf2NumTaps * kHiddenSize) ||
+            !copy_rep("df2.hidden_norm",  "hidden_norm.weight",                      kHiddenSize, 0, 0, 1) ||
+            !copy_rep("df2.final_norm",   "norm.weight",                             kHiddenSize, 0, 0, 1) ||
+            !copy_rep("df2.sel_proj_w",   "candidate_selector.hidden_projection.weight", kDf2SelRank, kHiddenSize, 0, 2) ||
+            !copy_rep("df2.sel_pred_cb",  "candidate_selector.predecessor_codebook", kVocabSize, kDf2SelRank, 0, 2) ||
+            !copy_rep("df2.sel_succ_cb",  "candidate_selector.successor_codebook",   kVocabSize, kDf2SelRank, 0, 2)) {
+            return 1;
+        }
+        for (int i = 0; i < kDf2NumLayers; ++i) {
+            const std::string hp = "layers." + std::to_string(i);
+            const std::string dp = "df2.L" + std::to_string(i);
+            if (!copy_rep(dp + ".in_norm",        hp + ".input_layernorm.weight",               kHiddenSize, 0, 0, 1) ||
+                !copy_rep(dp + ".post_norm",      hp + ".post_attention_layernorm.weight",      kHiddenSize, 0, 0, 1) ||
+                !copy_rep(dp + ".attn_conv_base", hp + ".attention_conv.base_kernel",           2, kDf2ConvTaps, kHiddenSize, 3) ||
+                !copy_rep(dp + ".attn_conv_proj", hp + ".attention_conv.kernel_projection.weight", kDf2ConvProjDim, kHiddenSize, 0, 2) ||
+                !copy_rep(dp + ".mlp_conv_base",  hp + ".mlp_conv.base_kernel",                 2, kDf2ConvTaps, kHiddenSize, 3) ||
+                !copy_rep(dp + ".mlp_conv_proj",  hp + ".mlp_conv.kernel_projection.weight",    kDf2ConvProjDim, kHiddenSize, 0, 2) ||
+                !copy_rep(dp + ".q_norm",         hp + ".self_attn.q_norm.weight",              kDf2HeadDim, 0, 0, 1) ||
+                !copy_rep(dp + ".k_norm",         hp + ".self_attn.k_norm.weight",              kDf2HeadDim, 0, 0, 1) ||
+                !slice_rows(dp + ".q_proj_w",     hp + ".self_attn.q_proj.weight",              q_loc, kHiddenSize) ||
+                !fuse_two_row_shards(dp + ".kv_proj_w", hp + ".self_attn.k_proj.weight", hp + ".self_attn.v_proj.weight", kv_loc, kHiddenSize) ||
+                !slice_cols(dp + ".o_proj_w",     hp + ".self_attn.o_proj.weight",              kHiddenSize, kDf2QHeads * kDf2HeadDim, q_loc) ||
+                !fuse_two_row_shards(dp + ".gate_up_w", hp + ".mlp.gate_proj.weight", hp + ".mlp.up_proj.weight", i_loc, kHiddenSize) ||
+                !slice_cols(dp + ".down_w",       hp + ".mlp.down_proj.weight",                 kHiddenSize, kDf2InterSize, i_loc)) {
+                return 1;
+            }
+        }
+
+        const uint64_t table_bytes = items.size() * sizeof(PackEntry);
+        const uint64_t data_off    = align_up(sizeof(PackHeader) + table_bytes, kPackAlign);
+        uint64_t cur = data_off;
+        std::vector<PackEntry> table(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            items[i].e.offset = cur;
+            table[i] = items[i].e;
+            cur = align_up(cur + items[i].e.nbytes, kPackAlign);
+        }
+
+        const std::string opath = out_dir + "/dflash2_rank" + std::to_string(r) + ".glm54";
+        int ofd = ::open(opath.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+        if (ofd < 0 || ::ftruncate(ofd, static_cast<off_t>(cur)) != 0) {
+            std::fprintf(stderr, "Error: cannot create %s\n", opath.c_str());
+            if (ofd >= 0) ::close(ofd);
+            return 1;
+        }
+        PackHeader hdr{};
+        std::memcpy(hdr.magic, kPackMagic, 8);
+        hdr.version      = kPackVersion;
+        hdr.rank         = static_cast<uint32_t>(r);
+        hdr.world_size   = static_cast<uint32_t>(world_size);
+        hdr.flags        = kPackFlagDFlash2;
+        hdr.num_entries  = static_cast<uint32_t>(items.size());
+        hdr.table_offset = sizeof(PackHeader);
+        hdr.data_offset  = data_off;
+        hdr.total_bytes  = cur;
+        if (!pwrite_all(ofd, &hdr, sizeof(hdr), 0) ||
+            !pwrite_all(ofd, table.data(), table_bytes, sizeof(PackHeader))) {
+            ::close(ofd);
+            return 1;
+        }
+        for (const auto& it : items) {
+            if (!pwrite_all(ofd, it.data.data(), it.data.size(), it.e.offset)) {
+                ::close(ofd);
+                return 1;
+            }
+        }
+        ::fsync(ofd);
+        ::posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(ofd);
+        std::printf("[glm54_pack] Wrote %s: %.2f MiB (%zu tensors)\n",
+                    opath.c_str(), cur / (1024.0 * 1024.0), items.size());
+    }
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[glm54_pack] DFlash2 SUCCESS in %.2fs!\n", dt);
+    return 0;
+}
+
 } // namespace
 } // namespace glm54::packer
 
@@ -1047,6 +1233,7 @@ int main(int argc, char** argv) {
     using namespace glm54::packer;
 
     std::string model_dir;
+    std::string dflash2_dir;
     std::string out_dir;
     int world_size = 4;
     int single_rank = -1; // -1 = emit all ranks [0..world_size-1]
@@ -1058,20 +1245,28 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
-        if      (a == "--model-dir") model_dir = next();
-        else if (a == "--out-dir")   out_dir = next();
-        else if (a == "--tp")        world_size = std::atoi(next().c_str());
-        else if (a == "--rank")      single_rank = std::atoi(next().c_str());
-        else if (a == "--threads")   threads = std::max(1, std::atoi(next().c_str()));
-        else if (a == "--no-mtp")    include_mtp = false;
-        else if (a == "--mtp-bf16")  mtp_nvfp4 = false;
-        else if (a == "--mtp-nvfp4") mtp_nvfp4 = true;
-        else if (a == "--no-vision") include_vision = false;
+        if      (a == "--model-dir")   model_dir = next();
+        else if (a == "--dflash2-dir") dflash2_dir = next();
+        else if (a == "--out-dir")     out_dir = next();
+        else if (a == "--tp")          world_size = std::atoi(next().c_str());
+        else if (a == "--rank")        single_rank = std::atoi(next().c_str());
+        else if (a == "--threads")     threads = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--no-mtp")      include_mtp = false;
+        else if (a == "--mtp-bf16")    mtp_nvfp4 = false;
+        else if (a == "--mtp-nvfp4")   mtp_nvfp4 = true;
+        else if (a == "--no-vision")   include_vision = false;
         else if (a == "-h" || a == "--help") {
-            std::printf("Usage: glm54_pack --model-dir <hf_dir> --out-dir <pack_dir> "
+            std::printf("Usage: glm54_pack (--model-dir <hf_dir> | --dflash2-dir <df2_dir>) --out-dir <pack_dir> "
                         "[--tp 4] [--rank -1] [--threads 8] [--mtp-nvfp4|--mtp-bf16|--no-mtp] [--no-vision]\n");
             return 0;
         }
+    }
+    if (!dflash2_dir.empty()) {
+        if (out_dir.empty() || (world_size != 1 && world_size != 2 && world_size != 4)) {
+            std::fprintf(stderr, "Error: --dflash2-dir, --out-dir required and --tp must be 1, 2, or 4\n");
+            return 1;
+        }
+        return pack_dflash2_model(dflash2_dir, out_dir, world_size, single_rank);
     }
     if (model_dir.empty() || out_dir.empty() || (world_size != 1 && world_size != 2 && world_size != 4)) {
         std::fprintf(stderr, "Error: --model-dir, --out-dir required and --tp must be 1, 2, or 4\n");

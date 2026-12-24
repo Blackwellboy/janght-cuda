@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
     cfg.enable_vision       = 0;
     cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
-    cfg.enable_fp8_attn     = 0;
+    cfg.enable_fp8_attn     = 1;
     cfg.enable_dcp          = 2;
 
     std::string pack_path, dflash2_path, peers, verbs, prompt_ids_csv;
@@ -139,9 +139,10 @@ int main(int argc, char** argv) {
         ? (1000.0 * (st_main.generated_tokens - 1) / st_main.decode_ms) : 0.0;
     double acc_pct = (st_main.mtp_drafted > 0) ? (100.0 * st_main.mtp_accepted / st_main.mtp_drafted) : 0.0;
 
-    std::printf("\n[GLM-5.4 COLD] prompt=%u tok | prefill=%.1f ms (%.1f tok/s) | gen=%u tok | decode=%.1f ms (%.2f tok/s) | MTP %u/%u (%.1f%%)\n",
+    std::printf("\n[GLM-5.4 COLD] prompt=%u tok | prefill=%.1f ms (%.1f tok/s) | gen=%u tok | decode=%.1f ms (%.2f tok/s) | %s %u/%u (%.1f%%)\n",
                 st_main.prompt_tokens, st_main.prefill_ms, pf_tps,
                 st_main.generated_tokens, st_main.decode_ms, dec_tps,
+                dflash2_path.empty() ? "MTP" : "DFlash2",
                 st_main.mtp_accepted, st_main.mtp_drafted, acc_pct);
     std::printf("[GLM-5.4 OUT_IDS] ");
     for (size_t i = 0; i < out_main.size(); ++i) std::printf("%s%d", i ? "," : "", out_main[i]);

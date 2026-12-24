@@ -827,7 +827,7 @@ int main(int argc, char** argv) {
     cfg.enable_vision       = 0;
     cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
-    cfg.enable_fp8_attn     = 0;
+    cfg.enable_fp8_attn     = 1;
     cfg.enable_dcp          = 2;
 
     std::string pack_path, dflash2_path, peers, verbs, tok_path;
