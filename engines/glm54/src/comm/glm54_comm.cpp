@@ -1435,6 +1435,71 @@ struct Tp4Rail {
         return true;
     }
 
+    // Wave G6c.9b: Chained 2-WR RDMA_WRITE_WITH_IMM (hop0 + hop2 in 1 PCIe MMIO doorbell for Relay-First P=1!)
+    bool post_write_imm_mr_pair(Tp4BufKind src_kind, int src_slot,
+                                size_t src_off0, size_t dst_off0, size_t len0, uint32_t imm0,
+                                size_t src_off1, size_t dst_off1, size_t len1, uint32_t imm1,
+                                int dst_slot, int dst_peer, bool force_sig = false) {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (pending_send_cqe >= 10) {
+            if (!poll_once()) return false;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm tp4] TIMEOUT in post_write_imm_mr_pair on %s\n", dev_name.c_str());
+                    return false;
+                }
+            }
+        }
+        struct ibv_sge sge[2]{};
+        struct ibv_send_wr wr[2]{}, *bad = nullptr;
+        struct ibv_mr* smr = mr_of(src_kind, src_slot);
+        const uint64_t rbase = remote_info.raddr_recv[dst_slot][dst_peer];
+        const uint32_t rkey  = remote_info.rkey_recv[dst_slot][dst_peer];
+
+        sge[0].addr   = reinterpret_cast<uint64_t>(smr->addr) + src_off0;
+        sge[0].length = static_cast<uint32_t>(len0);
+        sge[0].lkey   = smr->lkey;
+        wr[0].wr_id   = 0x1000ULL;
+        wr[0].sg_list = &sge[0];
+        wr[0].num_sge = 1;
+        wr[0].opcode  = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr[0].imm_data = htonl(imm0);
+        ++send_cnt;
+        const bool sig0 = force_sig || ((send_cnt & 7u) == 0u);
+        wr[0].send_flags = (sig0 ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u)
+                         | ((len0 <= max_inline) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u);
+        wr[0].wr.rdma.remote_addr = rbase + dst_off0;
+        wr[0].wr.rdma.rkey        = rkey;
+        wr[0].next = &wr[1];
+
+        sge[1].addr   = reinterpret_cast<uint64_t>(smr->addr) + src_off1;
+        sge[1].length = static_cast<uint32_t>(len1);
+        sge[1].lkey   = smr->lkey;
+        wr[1].wr_id   = 0x1000ULL;
+        wr[1].sg_list = &sge[1];
+        wr[1].num_sge = 1;
+        wr[1].opcode  = IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr[1].imm_data = htonl(imm1);
+        ++send_cnt;
+        const bool sig1 = force_sig || ((send_cnt & 7u) == 0u);
+        wr[1].send_flags = (sig1 ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u)
+                         | ((len1 <= max_inline) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u);
+        wr[1].wr.rdma.remote_addr = rbase + dst_off1;
+        wr[1].wr.rdma.rkey        = rkey;
+        wr[1].next = nullptr;
+
+        if (ibv_post_send(qp, &wr[0], &bad) != 0) {
+            std::fprintf(stderr, "[ds41j_comm tp4] ibv_post_send(pair) failed errno=%d on %s\n", errno, dev_name.c_str());
+            return false;
+        }
+        if (sig0) ++pending_send_cqe;
+        if (sig1) ++pending_send_cqe;
+        return true;
+    }
+
     // Plain RDMA write (no remote CQE) of `len` bytes at `off` in small slot `slot` -> remote `dst_peer`.
     bool post_write_small_at(int slot, int dst_peer, size_t off, size_t len) {
         uint64_t spins = 0;
@@ -1748,6 +1813,27 @@ struct DirectComm::Impl {
         return true;
     }
 
+    bool tp4_post_dir_pair(Tp4Rail* dr, int dir_nr, Tp4BufKind src_kind, int src_slot,
+                           size_t off0, size_t len0, uint32_t hop0,
+                           size_t off1, size_t len1, uint32_t hop1,
+                           int dst_slot, int dst_peer, bool force_sig) {
+        const uint32_t imm0 = ((seq++) << 2) | (hop0 & 3u);
+        const uint32_t imm1 = ((seq++) << 2) | (hop1 & 3u);
+        const int nr0 = tp4_rail_count_for(dir_nr, len0, false);
+        const int nr1 = tp4_rail_count_for(dir_nr, len1, false);
+        if (nr0 == 2 && nr1 == 2) {
+            const size_t a0 = (len0 / 2ULL) & ~63ULL, a1 = len0 - a0;
+            const size_t b0 = (len1 / 2ULL) & ~63ULL, b1 = len1 - b0;
+            return dr[0].post_write_imm_mr_pair(src_kind, src_slot, off0, off0, a0, imm0, off1, off1, b0, imm1, dst_slot, dst_peer, force_sig) &&
+                   dr[1].post_write_imm_mr_pair(src_kind, src_slot, off0 + a0, off0 + a0, a1, imm0, off1 + b0, off1 + b0, b1, imm1, dst_slot, dst_peer, force_sig);
+        }
+        if (nr0 == 1 && nr1 == 1) {
+            return dr[0].post_write_imm_mr_pair(src_kind, src_slot, off0, off0, len0, imm0, off1, off1, len1, imm1, dst_slot, dst_peer, force_sig);
+        }
+        return tp4_post_dir(dr, dir_nr, src_kind, src_slot, off0, dst_slot, dst_peer, off0, len0, hop0, false, force_sig) &&
+               tp4_post_dir(dr, dir_nr, src_kind, src_slot, off1, dst_slot, dst_peer, off1, len1, hop1, false, force_sig);
+    }
+
     bool tp4_post_dir(Tp4Rail* dr, int dir_nr, Tp4BufKind src_kind, int src_slot, size_t src_off,
                       int dst_slot, int dst_peer, size_t dst_off, size_t len, uint32_t hop,
                       bool is_small = false, bool force_sig = true) {
@@ -1846,12 +1932,17 @@ struct DirectComm::Impl {
         const Tp4BufKind bk_send = is_small ? Tp4BufKind::SmallSend    : Tp4BufKind::SendCw;
         const Tp4BufKind bk_rcw  = is_small ? Tp4BufKind::SmallRecvCw  : Tp4BufKind::RecvCw;
         const Tp4BufKind bk_rccw = is_small ? Tp4BufKind::SmallRecvCcw : Tp4BufKind::RecvCcw;
-        // Wave G6c.9a: With 4-slot cycling (kTp4Slots=4), every slot waits 3 full global barriers before reuse,
-        // so selective signaling is 100% zero-race up to 256 KiB (covers ALL M <= 21 decode/verify/DFlash2)!
-        const bool sig_xchg = (nbytes > 262144ULL);
+        // Wave G6c.9b: Every tp4_xchg is a global 4-rank barrier, so on 2-slot ping-pong selective signaling
+        // is 100% zero-race up to 1 MiB (covers ALL M <= 64 decode/verify/lookup without tp4_drain_all_sends)!
+        const bool sig_xchg = (nbytes > 1048576ULL);
 
-        if (!is_small && nbytes >= 262144ULL && s1 >= 131072ULL) {
-            const int P = (nbytes >= 1048576ULL) ? 4 : 2;
+        // Wave G6c.9b: Relay-First pipelining down to 24 KiB (M >= 2, P=1 for 24..256 KiB overlaps Hop 2 behind Hop 1b -> -33% wire time!)
+        static const size_t rf_min_bytes = []() -> size_t {
+            const char* e = std::getenv("GLM54_TP4_RF_MIN");
+            return (e && *e) ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : 24576ULL;
+        }();
+        if (!is_small && nbytes >= rf_min_bytes && s0 >= 4096ULL && s1 >= 4096ULL) {
+            const int P = (nbytes >= 1048576ULL) ? 4 : ((nbytes >= 262144ULL) ? 2 : 1);
             size_t off0[4], len0[4], off1[4], len1[4];
             const size_t c0 = (s0 / static_cast<size_t>(P)) & ~63ULL;
             const size_t c1 = (s1 / static_cast<size_t>(P)) & ~63ULL;
@@ -1861,15 +1952,22 @@ struct DirectComm::Impl {
                 off1[p] = static_cast<size_t>(p) * c1;
                 len1[p] = (p + 1 < P) ? c1 : (s1 - off1[p]);
             }
-            for (int p = 0; p < P; ++p) {
-                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, off0[p],      slot, kPeerCcw, off0[p],      len0[p], 0u, false, sig_xchg) ||
-                    !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, s0 + off1[p], slot, kPeerCw,  s0 + off1[p], len1[p], 0u, false, sig_xchg)) {
+            if (P == 1) {
+                if (!tp4_post_dir_pair(cw_rails,  tp4_cw_n,  bk_send, slot, 0,  s0, 0u, s0, s1, 2u, slot, kPeerCcw, sig_xchg) ||
+                    !tp4_post_dir_pair(ccw_rails, tp4_ccw_n, bk_send, slot, s0, s1, 0u, 0,  s0, 2u, slot, kPeerCw,  sig_xchg)) {
                     return false;
                 }
-            }
-            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, s0, slot, kPeerCcw, s0, s1, 2u, false, sig_xchg) ||
-                !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, 0,  slot, kPeerCw,  0,  s0, 2u, false, sig_xchg)) {
-                return false;
+            } else {
+                for (int p = 0; p < P; ++p) {
+                    if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, off0[p],      slot, kPeerCcw, off0[p],      len0[p], 0u, false, sig_xchg) ||
+                        !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, s0 + off1[p], slot, kPeerCw,  s0 + off1[p], len1[p], 0u, false, sig_xchg)) {
+                        return false;
+                    }
+                }
+                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  bk_send, slot, s0, slot, kPeerCcw, s0, s1, 2u, false, sig_xchg) ||
+                    !tp4_post_dir(ccw_rails, tp4_ccw_n, bk_send, slot, 0,  slot, kPeerCw,  0,  s0, 2u, false, sig_xchg)) {
+                    return false;
+                }
             }
             int rel_cw = 0, rel_ccw = 0;
             uint64_t spins = 0;

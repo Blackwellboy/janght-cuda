@@ -364,7 +364,7 @@ void mla_absorbed_attention(
     int swa_linear_base = -1,
     int swa_linear_len = 0);
 
-// Wave G6c.2: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps slot copy on Same-M Tree Fork hit!
+// Wave G6c.2+G6c.9b: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps span copy on Speculative Tree Branch hit!
 void copy_kv_tree_slot(
     __nv_bfloat16* d_kv_main,
     __nv_bfloat16* d_kv_swa,
@@ -374,7 +374,8 @@ void copy_kv_tree_slot(
     int local_ctx, int local_swa_cap,
     int src_kv_pos, int dst_kv_pos,
     int src_tap_row, int dst_tap_row,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int n_slots = 1);
 
 // ============================================================================
 // Wave G2.9d Zero-Duplication DCP=TP=4 Distributed Indexer & FlashMLA Kernels

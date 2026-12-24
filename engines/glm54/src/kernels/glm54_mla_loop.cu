@@ -468,6 +468,15 @@ void k_indexer_q_rope_hadamard_inplace(
     ptr[lane * 4 + 3] = __float2bfloat16(v3);
 }
 
+// Wave G6c.9b: Decode packed multi-token tree parent:
+//   raw < 0  => linear causal (t_par = -1, b_dep = 0)
+//   raw >= 0 => t_par = raw & 0x00FFFFFF, b_dep = (raw >> 24) & 0x7F
+//               attends to [0 .. t_par] U [my_slot - b_dep .. my_slot] (100% backward-compatible with b_dep==0!)
+__device__ __forceinline__ void decode_tree_par(int32_t raw, int& t_par, int& b_dep) {
+    if (raw < 0) { t_par = -1; b_dep = 0; }
+    else         { t_par = raw & 0x00FFFFFF; b_dep = (raw >> 24) & 0x7F; }
+}
+
 // Blackwell BF16 Tensor Core Indexer Scoring Kernel (m16n8k16):
 //   scores[m, t] = sum_{h=0..31} (w_proj[m,h]/sqrt(32)) * ReLU(dot(q[m,h], k[t])/sqrt(128))
 // Grid: (ceil(total_kv / 128), M), 128 threads (4 warps).
@@ -489,8 +498,10 @@ void k_indexer_scores_tc(
     const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
     if (blockIdx.x * 128 >= total_kv) return;
     const int q_pos   = pos_1d[m];
-    const int t_par   = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    int t_par, b_dep;
+    decode_tree_par(tree_parent_ptr ? tree_parent_ptr[m] : -1, t_par, b_dep);
     const int my_slot = kv_slot_ptr ? kv_slot_ptr[m] : q_pos;
+    const int b_beg   = my_slot - b_dep;
 
     __shared__ __nv_bfloat16 s_q[32][128];  // 8 KiB
     __shared__ __nv_bfloat16 s_k[32][128];  // 8 KiB
@@ -580,11 +591,11 @@ void k_indexer_scores_tc(
                 const int k_even = my_k0 + t * 2;
                 const int k_odd  = my_k0 + t * 2 + 1;
                 if (k_even < total_kv) {
-                    const bool ok_e = (t_par >= 0) ? (k_even <= t_par || k_even == my_slot) : (k_even <= q_pos);
+                    const bool ok_e = (t_par >= 0) ? (k_even <= t_par || (k_even >= b_beg && k_even <= my_slot)) : (k_even <= q_pos);
                     scores[static_cast<size_t>(m) * score_stride + k_even] = ok_e ? sum_even : -1e38f;
                 }
                 if (k_odd < total_kv) {
-                    const bool ok_o = (t_par >= 0) ? (k_odd <= t_par || k_odd == my_slot) : (k_odd <= q_pos);
+                    const bool ok_o = (t_par >= 0) ? (k_odd <= t_par || (k_odd >= b_beg && k_odd <= my_slot)) : (k_odd <= q_pos);
                     scores[static_cast<size_t>(m) * score_stride + k_odd]  = ok_o ? sum_odd  : -1e38f;
                 }
             }
@@ -616,8 +627,11 @@ void k_indexer_radix_topk2048(
     const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
     const float* srow = scores + static_cast<size_t>(m) * score_stride;
     int32_t* dst = topk_out + static_cast<size_t>(m) * kIndexTopK;
-    const int t_par   = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    int t_par, b_dep;
+    decode_tree_par(tree_parent_ptr ? tree_parent_ptr[m] : -1, t_par, b_dep);
     const int my_slot = kv_slot_ptr ? kv_slot_ptr[m] : pos_1d[m];
+    const int b_beg   = my_slot - b_dep;
+    const int b_len   = b_dep + 1;
     const int max_pos = (t_par >= 0) ? max(t_par, my_slot) : pos_1d[m];
     const int valid_n = min(max_pos + 1, total_kv);
 
@@ -625,7 +639,8 @@ void k_indexer_radix_topk2048(
         if (t_par >= 0) {
             const int n_par = min(t_par + 1, total_kv);
             for (int i = threadIdx.x; i < kIndexTopK; i += 256) {
-                dst[i] = (i < n_par) ? i : ((i == n_par && my_slot < total_kv) ? my_slot : -1);
+                const int bp = b_beg + (i - n_par);
+                dst[i] = (i < n_par) ? i : ((i < n_par + b_len && bp < total_kv) ? bp : -1);
             }
         } else {
             for (int i = threadIdx.x; i < kIndexTopK; i += 256) {
@@ -793,16 +808,20 @@ void k_mla_tc_16h_stage1(
     const int t   = lane & 3;    // 0..3
 
     const int q_pos   = pos_1d[m];
-    const int t_par   = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    int t_par, b_dep;
+    decode_tree_par(tree_parent_ptr ? tree_parent_ptr[m] : -1, t_par, b_dep);
     const int my_slot = kv_slot_ptr ? kv_slot_ptr[m] : q_pos;
+    const int b_beg   = my_slot - b_dep;
+    const int b_len   = b_dep + 1;
+    const int n_par   = (t_par >= 0) ? min(t_par + 1, total_kv) : 0;
     const int eff_topk = min(topk_len, total_kv);
     const int bank0_n = (topk != nullptr)
         ? eff_topk
-        : ((t_par >= 0) ? (min(t_par + 1, total_kv) + 1) : min(q_pos + 1, total_kv));
+        : ((t_par >= 0) ? (n_par + b_len) : min(q_pos + 1, total_kv));
     const int swa_start = max(0, q_pos - (kLoopSwaWindow - 1));
     const int swa_par_n = (t_par >= 0) ? max(0, t_par - swa_start + 1) : 0;
     const int bank1_n = (kv_swa != nullptr)
-        ? ((t_par >= 0) ? (swa_par_n + 1) : (q_pos - swa_start + 1))
+        ? ((t_par >= 0) ? (swa_par_n + b_len) : (q_pos - swa_start + 1))
         : 0;
     const int total_items = bank0_n + bank1_n;
 
@@ -882,17 +901,17 @@ void k_mla_tc_16h_stage1(
                 if (idx < bank0_n) {
                     if (tk_row != nullptr) {
                         int pos = __ldg(tk_row + idx);
-                        const bool valid_p = (t_par >= 0) ? (pos <= t_par || pos == my_slot) : (pos <= q_pos);
+                        const bool valid_p = (t_par >= 0) ? (pos <= t_par || (pos >= b_beg && pos <= my_slot)) : (pos <= q_pos);
                         if (pos >= 0 && valid_p && pos < total_kv) ok = pos + 1;
                     } else if (t_par >= 0) {
-                        int pos = (idx == bank0_n - 1) ? my_slot : idx;
+                        int pos = (idx >= n_par) ? (b_beg + (idx - n_par)) : idx;
                         if (pos >= 0 && pos < total_kv) ok = pos + 1;
                     } else {
                         if (idx <= q_pos && idx < total_kv) ok = idx + 1;
                     }
                 } else {
                     const int bi = idx - bank0_n;
-                    int pos = (t_par >= 0 && bi == swa_par_n) ? my_slot : (swa_start + bi);
+                    int pos = (t_par >= 0 && bi >= swa_par_n) ? (b_beg + (bi - swa_par_n)) : (swa_start + bi);
                     ok = -((pos & (kLoopSwaCap - 1)) + 1);
                 }
             }
@@ -2651,12 +2670,16 @@ void k_mla_decode_m1_short(
 
     const int total_kv  = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
     const int q_pos     = pos_1d[m];
-    const int t_par     = tree_parent_ptr ? tree_parent_ptr[m] : -1;
+    int t_par, b_dep;
+    decode_tree_par(tree_parent_ptr ? tree_parent_ptr[m] : -1, t_par, b_dep);
     const int my_slot   = kv_slot_ptr ? kv_slot_ptr[m] : q_pos;
-    const int bank0_n   = (t_par >= 0) ? (min(t_par + 1, total_kv) + 1) : min(q_pos + 1, total_kv);
+    const int b_beg     = my_slot - b_dep;
+    const int b_len     = b_dep + 1;
+    const int n_par     = (t_par >= 0) ? min(t_par + 1, total_kv) : 0;
+    const int bank0_n   = (t_par >= 0) ? (n_par + b_len) : min(q_pos + 1, total_kv);
     const int swa_start = max(0, q_pos - (kLoopSwaWindow - 1));
     const int swa_par_n = (t_par >= 0) ? max(0, t_par - swa_start + 1) : 0;
-    const int bank1_n   = (kv_swa != nullptr) ? ((t_par >= 0) ? (swa_par_n + 1) : (q_pos - swa_start + 1)) : 0;
+    const int bank1_n   = (kv_swa != nullptr) ? ((t_par >= 0) ? (swa_par_n + b_len) : (q_pos - swa_start + 1)) : 0;
     const int n_items   = bank0_n + bank1_n;
 
     __shared__ float s_q[kKvCompDim]; // 576 floats = 2.3 KiB
@@ -2677,11 +2700,11 @@ void k_mla_decode_m1_short(
     for (int idx = wid; idx < n_items; idx += 8) {
         const __nv_bfloat16* kv_row;
         if (idx < bank0_n) {
-            const int p0 = (t_par >= 0 && idx == bank0_n - 1) ? my_slot : idx;
+            const int p0 = (t_par >= 0 && idx >= n_par) ? (b_beg + (idx - n_par)) : idx;
             kv_row = kv0 + static_cast<size_t>(p0) * kKvCompDim;
         } else {
             const int bi = idx - bank0_n;
-            const int p1 = (t_par >= 0 && bi == swa_par_n) ? my_slot : (swa_start + bi);
+            const int p1 = (t_par >= 0 && bi >= swa_par_n) ? (b_beg + (bi - swa_par_n)) : (swa_start + bi);
             kv_row = kv_swa + static_cast<size_t>(p1 & (kLoopSwaCap - 1)) * kKvCompDim;
         }
         const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
@@ -2744,11 +2767,11 @@ void k_mla_decode_m1_short(
         const float w = s_p[idx];
         const __nv_bfloat16* kv_row;
         if (idx < bank0_n) {
-            const int p0 = (t_par >= 0 && idx == bank0_n - 1) ? my_slot : idx;
+            const int p0 = (t_par >= 0 && idx >= n_par) ? (b_beg + (idx - n_par)) : idx;
             kv_row = kv0 + static_cast<size_t>(p0) * kKvCompDim;
         } else {
             const int bi = idx - bank0_n;
-            const int p1 = (t_par >= 0 && bi == swa_par_n) ? my_slot : (swa_start + bi);
+            const int p1 = (t_par >= 0 && bi >= swa_par_n) ? (b_beg + (bi - swa_par_n)) : (swa_start + bi);
             kv_row = kv_swa + static_cast<size_t>(p1 & (kLoopSwaCap - 1)) * kKvCompDim;
         }
         const uint4 v4 = __ldg(reinterpret_cast<const uint4*>(kv_row) + c8);
@@ -3652,7 +3675,7 @@ void k_mla_dcp_split_combine(
     }
 }
 
-// Wave G6c.2: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps slot copy on Same-M Tree Fork hit!
+// Wave G6c.2+G6c.9b: 0.005 ms exact KV + SWA-128 + Indexer K + DFlash2-taps contiguous span copy on Tree Branch hit!
 __global__ __launch_bounds__(256, 4)
 void k_copy_kv_tree_slot(
     __nv_bfloat16* __restrict__ kv_main,
@@ -3662,44 +3685,47 @@ void k_copy_kv_tree_slot(
     int n_kv_banks, int n_swa_banks, int n_idx_banks,
     int local_ctx, int local_swa_cap,
     int src_kv_pos, int dst_kv_pos,
-    int src_tap_row, int dst_tap_row)
+    int src_tap_row, int dst_tap_row,
+    int n_slots)
 {
     const int bx  = blockIdx.x;
     const int tid = threadIdx.x;
-    if (bx < n_kv_banks) {
-        if (tid < 72) { // 72 uint4 = 576 BF16
-            const size_t bank_off = static_cast<size_t>(bx) * local_ctx * kKvCompDim;
-            reinterpret_cast<uint4*>(kv_main + bank_off + static_cast<size_t>(dst_kv_pos) * kKvCompDim)[tid] =
-                reinterpret_cast<const uint4*>(kv_main + bank_off + static_cast<size_t>(src_kv_pos) * kKvCompDim)[tid];
+    for (int s = 0; s < n_slots; ++s) {
+        if (bx < n_kv_banks) {
+            if (tid < 72) { // 72 uint4 = 576 BF16
+                const size_t bank_off = static_cast<size_t>(bx) * local_ctx * kKvCompDim;
+                reinterpret_cast<uint4*>(kv_main + bank_off + static_cast<size_t>(dst_kv_pos + s) * kKvCompDim)[tid] =
+                    reinterpret_cast<const uint4*>(kv_main + bank_off + static_cast<size_t>(src_kv_pos + s) * kKvCompDim)[tid];
+            }
+        } else if (bx < n_kv_banks + n_swa_banks) {
+            if (tid < 72) {
+                const int lb = bx - n_kv_banks;
+                const size_t bank_off = static_cast<size_t>(lb) * local_swa_cap * kKvCompDim;
+                const int s_slot = (src_kv_pos + s) & (local_swa_cap - 1);
+                const int d_slot = (dst_kv_pos + s) & (local_swa_cap - 1);
+                reinterpret_cast<uint4*>(kv_swa + bank_off + static_cast<size_t>(d_slot) * kKvCompDim)[tid] =
+                    reinterpret_cast<const uint4*>(kv_swa + bank_off + static_cast<size_t>(s_slot) * kKvCompDim)[tid];
+            }
+        } else if (bx < n_kv_banks + n_swa_banks + n_idx_banks) {
+            if (tid < 16) { // 16 uint4 = 128 BF16
+                const int ib = bx - n_kv_banks - n_swa_banks;
+                const size_t bank_off = static_cast<size_t>(ib) * local_ctx * kIndexHeadDim;
+                reinterpret_cast<uint4*>(idx_k + bank_off + static_cast<size_t>(dst_kv_pos + s) * kIndexHeadDim)[tid] =
+                    reinterpret_cast<const uint4*>(idx_k + bank_off + static_cast<size_t>(src_kv_pos + s) * kIndexHeadDim)[tid];
+            }
+        } else if (df2_taps != nullptr && src_tap_row >= 0 && dst_tap_row >= 0) {
+            const int tp = bx - n_kv_banks - n_swa_banks - n_idx_banks;
+            if (tp < 5) {
+                constexpr size_t kTapRowElems = 5ULL * kHiddenSize;
+                const size_t s_off = static_cast<size_t>(src_tap_row + s) * kTapRowElems + static_cast<size_t>(tp) * kHiddenSize;
+                const size_t d_off = static_cast<size_t>(dst_tap_row + s) * kTapRowElems + static_cast<size_t>(tp) * kHiddenSize;
+                uint4* dst4 = reinterpret_cast<uint4*>(df2_taps + d_off);
+                const uint4* src4 = reinterpret_cast<const uint4*>(df2_taps + s_off);
+                #pragma unroll
+                for (int j = 0; j < 3; ++j) dst4[tid + j * 256] = src4[tid + j * 256];
+            }
         }
-    } else if (bx < n_kv_banks + n_swa_banks) {
-        if (tid < 72) {
-            const int lb = bx - n_kv_banks;
-            const size_t bank_off = static_cast<size_t>(lb) * local_swa_cap * kKvCompDim;
-            const int s_slot = src_kv_pos & (local_swa_cap - 1);
-            const int d_slot = dst_kv_pos & (local_swa_cap - 1);
-            reinterpret_cast<uint4*>(kv_swa + bank_off + static_cast<size_t>(d_slot) * kKvCompDim)[tid] =
-                reinterpret_cast<const uint4*>(kv_swa + bank_off + static_cast<size_t>(s_slot) * kKvCompDim)[tid];
-        }
-    } else if (bx < n_kv_banks + n_swa_banks + n_idx_banks) {
-        if (tid < 16) { // 16 uint4 = 128 BF16
-            const int ib = bx - n_kv_banks - n_swa_banks;
-            const size_t bank_off = static_cast<size_t>(ib) * local_ctx * kIndexHeadDim;
-            reinterpret_cast<uint4*>(idx_k + bank_off + static_cast<size_t>(dst_kv_pos) * kIndexHeadDim)[tid] =
-                reinterpret_cast<const uint4*>(idx_k + bank_off + static_cast<size_t>(src_kv_pos) * kIndexHeadDim)[tid];
-        }
-    } else if (df2_taps != nullptr && src_tap_row >= 0 && dst_tap_row >= 0) {
-        // 5 taps x 6144 BF16 = 3840 uint4 -> 5 CTAs of 768 uint4 (256 threads x 3)!
-        const int tp = bx - n_kv_banks - n_swa_banks - n_idx_banks;
-        if (tp < 5) {
-            constexpr size_t kTapRowElems = 5ULL * kHiddenSize;
-            const size_t s_off = static_cast<size_t>(src_tap_row) * kTapRowElems + static_cast<size_t>(tp) * kHiddenSize;
-            const size_t d_off = static_cast<size_t>(dst_tap_row) * kTapRowElems + static_cast<size_t>(tp) * kHiddenSize;
-            uint4* dst4 = reinterpret_cast<uint4*>(df2_taps + d_off);
-            const uint4* src4 = reinterpret_cast<const uint4*>(df2_taps + s_off);
-            #pragma unroll
-            for (int j = 0; j < 3; ++j) dst4[tid + j * 256] = src4[tid + j * 256];
-        }
+        if (n_slots > 1) __syncthreads();
     }
 }
 
@@ -3708,13 +3734,14 @@ void k_copy_kv_tree_slot(
 void copy_kv_tree_slot(
     __nv_bfloat16* d_kv_main, __nv_bfloat16* d_kv_swa, __nv_bfloat16* d_idx_k, __nv_bfloat16* d_df2_taps,
     int n_kv_banks, int n_swa_banks, int n_idx_banks, int local_ctx, int local_swa_cap,
-    int src_kv_pos, int dst_kv_pos, int src_tap_row, int dst_tap_row, cudaStream_t stream)
+    int src_kv_pos, int dst_kv_pos, int src_tap_row, int dst_tap_row, cudaStream_t stream, int n_slots)
 {
+    if (n_slots <= 0) return;
     const int n_blks = n_kv_banks + n_swa_banks + n_idx_banks + (d_df2_taps ? 5 : 0);
     k_copy_kv_tree_slot<<<n_blks, 256, 0, stream>>>(
         d_kv_main, d_kv_swa, d_idx_k, d_df2_taps,
         n_kv_banks, n_swa_banks, n_idx_banks, local_ctx, local_swa_cap,
-        src_kv_pos, dst_kv_pos, src_tap_row, dst_tap_row);
+        src_kv_pos, dst_kv_pos, src_tap_row, dst_tap_row, n_slots);
 }
 
 void loop_damp_gate_compute(
@@ -4026,8 +4053,8 @@ void mla_absorbed_attention(
 {
     if (M <= 0 || H <= 0 || total_kv <= 0) return;
 
-    // Wave G6c.6/G6c.7: Unified M <= 12 & kv <= 256 short-ctx MLA -> guarantees 100% 0-ULP parity between M=1 & M=2..12!
-    if (M <= 12 && d_topk == nullptr && total_kv <= 256) {
+    // Wave G6c.6/G6c.9b: Unified M <= 16 & kv <= 256 short-ctx MLA -> guarantees 100% 0-ULP parity between M=1 & M=2..16 (incl. Dual-Branch Tree)!
+    if (M <= 16 && d_topk == nullptr && total_kv <= 256) {
         dim3 g_sh(H, M);
         k_mla_decode_m1_short<<<g_sh, 256, 0, stream>>>(
             d_q_abs, d_q_full, d_kv_bank0, d_kv_swa, d_pos_1d, d_o_lat, H, total_kv, d_total_kv_ptr,

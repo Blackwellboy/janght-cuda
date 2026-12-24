@@ -241,8 +241,10 @@ private:
 
     // LM head & argmax scratch
     __nv_bfloat16* d_logits_sh_   = nullptr; // [16, vocab_count]
-    float*         d_arg_val_     = nullptr; // [16]
-    int32_t*       d_arg_idx_     = nullptr; // [16]
+    float*         d_arg_val_     = nullptr; // [64]
+    int32_t*       d_arg_idx_     = nullptr; // [64]
+    uint64_t*      d_arg_pair_loc_= nullptr; // [64] packed (float v, int32 id) for in-graph GPU AllGather!
+    uint64_t*      d_arg_pair_all_= nullptr; // [256] [4, 64] gathered across TP=4!
     int32_t*       d_total_kv_       = nullptr; // [1] dynamic total_kv_after for CUDA Graphs!
     int32_t*       d_kv_slot_        = nullptr; // [32] physical KV slot for Same-M Tree Forking
     int32_t*       d_tree_parent_    = nullptr; // [32] -1 for trunk, base_kv+j for fork leaf

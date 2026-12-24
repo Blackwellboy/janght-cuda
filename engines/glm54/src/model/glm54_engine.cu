@@ -99,6 +99,34 @@ static void free_dev(T*& ptr) {
 
 } // namespace
 
+__global__ __launch_bounds__(64, 1)
+void k_pack_argmax_pairs(const float* __restrict__ vals, const int32_t* __restrict__ idxs, uint64_t* __restrict__ out, int M) {
+    const int m = threadIdx.x;
+    if (m < M) {
+        const uint32_t vb = __float_as_uint(vals[m]);
+        const uint32_t ib = static_cast<uint32_t>(idxs[m]);
+        out[m] = static_cast<uint64_t>(vb) | (static_cast<uint64_t>(ib) << 32);
+    } else if (m < ((M + 1) & ~1)) {
+        out[m] = 0ULL;
+    }
+}
+
+__global__ __launch_bounds__(64, 1)
+void k_merge_argmax_pairs_tp(const uint64_t* __restrict__ all_pairs, int32_t* __restrict__ out_idx, int M, int stride_pairs, int world) {
+    const int m = threadIdx.x;
+    if (m >= M) return;
+    const uint64_t p0 = all_pairs[m];
+    float   bv = __uint_as_float(static_cast<uint32_t>(p0 & 0xFFFFFFFFULL));
+    int32_t bi = static_cast<int32_t>(p0 >> 32);
+    for (int r = 1; r < world; ++r) {
+        const uint64_t pr = all_pairs[r * stride_pairs + m];
+        const float   cv = __uint_as_float(static_cast<uint32_t>(pr & 0xFFFFFFFFULL));
+        const int32_t ci = static_cast<int32_t>(pr >> 32);
+        if (cv > bv || (cv == bv && ci < bi)) { bv = cv; bi = ci; }
+    }
+    out_idx[m] = bi;
+}
+
 Glm54Engine::~Glm54Engine() { destroy(); }
 
 void Glm54Engine::invalidate_graphs() {
@@ -165,6 +193,8 @@ void Glm54Engine::destroy() {
     free_dev(d_logits_sh_);
     free_dev(d_arg_val_);
     free_dev(d_arg_idx_);
+    free_dev(d_arg_pair_loc_);
+    free_dev(d_arg_pair_all_);
     free_dev(d_total_kv_);
     free_dev(d_kv_slot_);
     free_dev(d_tree_parent_);
@@ -350,6 +380,8 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     ok &= alloc_dev(d_logits_sh_, 64ULL * w_.tp.vocab_count);
     ok &= alloc_dev(d_arg_val_,   64ULL);
     ok &= alloc_dev(d_arg_idx_,   64ULL);
+    ok &= alloc_dev(d_arg_pair_loc_, 64ULL);
+    ok &= alloc_dev(d_arg_pair_all_, 256ULL);
     ok &= alloc_dev(d_total_kv_,    1ULL);
     ok &= alloc_dev(d_kv_slot_,     64ULL);
     ok &= alloc_dev(d_tree_parent_, 64ULL);
@@ -941,24 +973,34 @@ void Glm54Engine::lm_head_and_select(
 
     if (out_greedy != nullptr) {
         kernels::argmax_rows_bf16(d_logits_sh_, d_arg_val_, d_arg_idx_, M, V_sh, w_.tp.vocab_start, stream_);
-        struct Pair { float v; int32_t id; };
-        Pair local[64]{};
-        cudaMemcpyAsync(h_arg_val_pin_, d_arg_val_, static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        cudaStreamSynchronize(stream_);
-        for (int m = 0; m < M; ++m) local[m] = {h_arg_val_pin_[m], h_arg_idx_pin_[m]};
-        if (w_.tp.world_size == 1) {
-            for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
+        if (w_.tp.world_size > 1 && M <= 64 && comm_.ring_active() && d_arg_pair_loc_ && d_arg_pair_all_) {
+            const int stride_p = (M + 1) & ~1;
+            k_pack_argmax_pairs<<<1, 64, 0, stream_>>>(d_arg_val_, d_arg_idx_, d_arg_pair_loc_, M);
+            comm_.allgather_bytes_gpu(d_arg_pair_loc_, d_arg_pair_all_, static_cast<size_t>(stride_p) * sizeof(uint64_t), stream_);
+            k_merge_argmax_pairs_tp<<<1, 64, 0, stream_>>>(d_arg_pair_all_, d_arg_idx_, M, stride_p, w_.tp.world_size);
+            cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            for (int m = 0; m < M; ++m) out_greedy[m] = h_arg_idx_pin_[m];
         } else {
-            Pair all[4 * 64]{};
-            comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
-            for (int m = 0; m < M; ++m) {
-                Pair best = all[m];
-                for (int r = 1; r < w_.tp.world_size; ++r) {
-                    Pair cand = all[r * M + m];
-                    if (cand.v > best.v || (cand.v == best.v && cand.id < best.id)) best = cand;
+            struct Pair { float v; int32_t id; };
+            Pair local[64]{};
+            cudaMemcpyAsync(h_arg_val_pin_, d_arg_val_, static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            for (int m = 0; m < M; ++m) local[m] = {h_arg_val_pin_[m], h_arg_idx_pin_[m]};
+            if (w_.tp.world_size == 1) {
+                for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
+            } else {
+                Pair all[4 * 64]{};
+                comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
+                for (int m = 0; m < M; ++m) {
+                    Pair best = all[m];
+                    for (int r = 1; r < w_.tp.world_size; ++r) {
+                        Pair cand = all[r * M + m];
+                        if (cand.v > best.v || (cand.v == best.v && cand.id < best.id)) best = cand;
+                    }
+                    out_greedy[m] = best.id;
                 }
-                out_greedy[m] = best.id;
             }
         }
     }
@@ -1103,6 +1145,12 @@ void Glm54Engine::forward_106_layers_body(
                                      d_logits_sh_, M, V_sh, kHiddenSize, stream_);
             }
             kernels::argmax_rows_bf16(d_logits_sh_, d_arg_val_, d_arg_idx_, M, V_sh, w_.tp.vocab_start, stream_);
+            if (w_.tp.world_size > 1 && d_arg_pair_loc_ && d_arg_pair_all_) {
+                const int stride_p = (M + 1) & ~1; // 16-byte aligned (even # of uint64 pairs!)
+                k_pack_argmax_pairs<<<1, 64, 0, stream_>>>(d_arg_val_, d_arg_idx_, d_arg_pair_loc_, M);
+                comm_.allgather_bytes_gpu(d_arg_pair_loc_, d_arg_pair_all_, static_cast<size_t>(stride_p) * sizeof(uint64_t), stream_);
+                k_merge_argmax_pairs_tp<<<1, 64, 0, stream_>>>(d_arg_pair_all_, d_arg_idx_, M, stride_p, w_.tp.world_size);
+            }
         } else if (M <= 64) {
             lm_head_and_select(d_final_h_, M, out_greedy, out_logits_full_r0, norm_fp16_ready);
         } else {
@@ -1205,26 +1253,9 @@ void Glm54Engine::forward_106_layers(
         cudaGraphLaunch(gs->g.exec, stream_);
 
         if (out_greedy != nullptr) {
-            cudaMemcpyAsync(h_arg_val_pin_, d_arg_val_, static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
             cudaMemcpyAsync(h_arg_idx_pin_, d_arg_idx_, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
-            struct Pair { float v; int32_t id; };
-            Pair local[64]{};
-            for (int m = 0; m < M; ++m) local[m] = {h_arg_val_pin_[m], h_arg_idx_pin_[m]};
-            if (w_.tp.world_size == 1) {
-                for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
-            } else {
-                Pair all[4 * 64]{};
-                comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
-                for (int m = 0; m < M; ++m) {
-                    Pair best = all[m];
-                    for (int r = 1; r < w_.tp.world_size; ++r) {
-                        Pair cand = all[r * M + m];
-                        if (cand.v > best.v || (cand.v == best.v && cand.id < best.id)) best = cand;
-                    }
-                    out_greedy[m] = best.id;
-                }
-            }
+            for (int m = 0; m < M; ++m) out_greedy[m] = h_arg_idx_pin_[m];
         }
         return;
     }
@@ -1563,14 +1594,14 @@ int Glm54Engine::worker_loop() {
             if (!comm_.bcast_step(&new_kv, sizeof(new_kv))) break;
             if (df2_.active()) df2_.truncate_kv(new_kv);
         } else if (op == kOpDf2ResetCommit) {
-            int32_t hdr[6]{}; // {new_kv, n_commit, copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap}
+            int32_t hdr[7]{}; // {new_kv, n_commit, copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap, copy_n_slots}
             if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
-            if (hdr[2] >= 0 && hdr[3] >= 0) {
+            if (hdr[2] >= 0 && hdr[3] >= 0 && hdr[6] > 0) {
                 kernels::copy_kv_tree_slot(
                     d_kv_main_, d_kv_swa_, d_idx_k_, df2_.active() ? d_df2_taps_ : nullptr,
                     kNumPhysicalLayers, kLoopCoreLayers, kNumFullIndexers,
                     local_ctx_, local_swa_cap_,
-                    hdr[2], hdr[3], hdr[4], hdr[5], stream_);
+                    hdr[2], hdr[3], hdr[4], hdr[5], stream_, hdr[6]);
             }
             if (hdr[0] >= 0) {
                 cur_kv_len_ = hdr[0];
@@ -1983,6 +2014,83 @@ int Glm54Engine::generate(
                     K = df2_ctrl_.choose_verify_k(df2_probs, static_cast<int>(df2_draft.size()), chained);
                 }
             }
+            // Wave G6c.9b: True Multi-Token Dual-Branch Speculative Tree!
+            // When Block 1 did not chain and an early trunk position j* (0..max_j) has high alt probability
+            // (surv[j*] * p2[j*] >= btree_thr), draft a depth-B continuation of alt[j*] (~2.4 ms) and verify
+            // BOTH trunk AND alt continuation in ONE single target pass (100% 0-ULP bit-exact, M <= 16!).
+            int btree_j = -1;
+            int btree_len = 0; // total branch rows incl. alt[btree_j]
+            std::vector<int32_t> btree_ids;
+            {
+                static const int btree_on = []() -> int {
+                    const char* e = std::getenv("GLM54_DF2_BTREE");
+                    return (e && *e) ? std::atoi(e) : 0; // opt-in (sparse MoE extra rows cost +10-15ms!)
+                }();
+                static const double btree_thr = []() -> double {
+                    const char* e = std::getenv("GLM54_DF2_BTREE_THR");
+                    return (e && *e) ? std::atof(e) : 0.14;
+                }();
+                static const int btree_depth = []() -> int {
+                    const char* e = std::getenv("GLM54_DF2_BDEPTH");
+                    return (e && *e) ? std::max(1, std::min(7, std::atoi(e))) : 4;
+                }();
+                static const int btree_maxj = []() -> int {
+                    const char* e = std::getenv("GLM54_DF2_BTREE_MAXJ");
+                    return (e && *e) ? std::max(0, std::min(4, std::atoi(e))) : 2;
+                }();
+                if (btree_on != 0 && !dcp_active_ && !used_lookup && !chained &&
+                    K >= 2 && K <= 7 &&
+                    static_cast<int>(df2_alt.size()) >= K &&
+                    static_cast<int>(df2_margins.size()) >= K &&
+                    static_cast<int>(df2_probs.size()) >= K) {
+                    double surv = 1.0;
+                    double best_score = btree_thr;
+                    int scan_hi = std::min(K - 1, btree_maxj);
+                    for (int j = 0; j <= scan_hi; ++j) {
+                        const double p1 = std::max(0.02, std::min(0.995, static_cast<double>(df2_probs[j])));
+                        const double p2 = p1 * std::exp(-std::max(0.0, static_cast<double>(df2_margins[j])));
+                        if (df2_alt[j] >= 0 && df2_alt[j] != df2_draft[j]) {
+                            const double sc = surv * p2;
+                            if (sc > best_score) {
+                                best_score = sc;
+                                btree_j = j;
+                            }
+                        }
+                        surv *= p1;
+                    }
+                    if (btree_j >= 0 && rem > btree_j + 2) {
+                        const int max_b_extra = std::min({btree_depth, rem - btree_j - 2, 16 - (K + 1) - 1});
+                        btree_ids.clear();
+                        btree_ids.push_back(df2_alt[btree_j]);
+                        if (max_b_extra >= 1) {
+                            int32_t pb_ids[8]{};
+                            pb_ids[0] = next_tok;
+                            for (int q = 0; q < btree_j; ++q) pb_ids[q + 1] = df2_draft[q];
+                            pb_ids[btree_j + 1] = df2_alt[btree_j];
+                            const int pb_len = btree_j + 2;
+                            if (w_.tp.world_size > 1) {
+                                comm_.send_step(kOpDf2Propose);
+                                int32_t hdr[3] = {pb_len, max_b_extra, 1};
+                                comm_.bcast_step(hdr, sizeof(hdr));
+                                comm_.bcast_step(pb_ids, static_cast<size_t>(pb_len) * sizeof(int32_t));
+                            }
+                            std::vector<int32_t> bd_out;
+                            std::vector<float>   bd_probs;
+                            df2_.propose(pb_ids, pb_len, max_b_extra, 0.0f, 0.0f, 0ULL, cur_kv_len_ + btree_j + 1,
+                                         bd_out, nullptr, nullptr, &bd_probs, stream_);
+                            // Keep continuation tokens whose cumulative survival justifies their extra verify row
+                            double br_surv = 1.0;
+                            for (int q = 0; q < static_cast<int>(bd_out.size()); ++q) {
+                                const double qp = std::max(0.02, std::min(0.995, static_cast<double>(bd_probs[q])));
+                                br_surv *= qp;
+                                if (q > 0 && br_surv < 0.25) break;
+                                btree_ids.push_back(bd_out[q]);
+                            }
+                        }
+                        btree_len = static_cast<int>(btree_ids.size());
+                    }
+                }
+            }
             auto td_s1 = std::chrono::steady_clock::now();
 
             int32_t v_toks[64]{};
@@ -1990,15 +2098,37 @@ int Glm54Engine::generate(
             int32_t v_kv_slot[64]{};
             int32_t v_tree_par[64]{};
             int32_t v_greedy[64]{};
-            const int Mv = K + 1;
+            int Mv = K + 1;
             const int base_kv = cur_kv_len_;
             int trunk_len = K;
             int fork_trunk_j[4]{};
             int n_forks = 0;
-            if (!dcp_active_ && !used_lookup && !chained) {
+            bool has_tree_verify = false;
+            if (btree_j >= 0 && btree_len > 0) {
+                has_tree_verify = true;
+                v_toks[0] = next_tok;
+                v_pos[0]  = base_kv;
+                v_kv_slot[0] = base_kv;
+                v_tree_par[0] = -1;
+                for (int i = 0; i < K; ++i) {
+                    v_toks[i + 1]     = df2_draft[i];
+                    v_pos[i + 1]      = base_kv + i + 1;
+                    v_kv_slot[i + 1]  = base_kv + i + 1;
+                    v_tree_par[i + 1] = -1;
+                }
+                for (int r = 0; r < btree_len; ++r) {
+                    const int row = K + 1 + r;
+                    v_toks[row]     = btree_ids[r];
+                    v_pos[row]      = base_kv + btree_j + 1 + r;
+                    v_kv_slot[row]  = base_kv + row;
+                    v_tree_par[row] = (r << 24) | ((base_kv + btree_j) & 0x00FFFFFF);
+                }
+                Mv = K + 1 + btree_len;
+            } else if (!dcp_active_ && !used_lookup && !chained) {
                 n_forks = df2_ctrl_.build_same_m_tree(
                     K, base_kv, next_tok, df2_draft, df2_alt, df2_margins, df2_probs,
                     v_toks, v_pos, v_kv_slot, v_tree_par, &trunk_len, fork_trunk_j);
+                has_tree_verify = (n_forks > 0);
             } else {
                 v_toks[0] = next_tok;
                 v_pos[0]  = base_kv;
@@ -2012,12 +2142,12 @@ int Glm54Engine::generate(
                 }
             }
             bcast_step_run(kOpDecodeStep, v_toks, v_pos, Mv, base_kv + Mv, true, false, v_greedy, nullptr,
-                           (n_forks > 0) ? v_kv_slot : nullptr, (n_forks > 0) ? v_tree_par : nullptr);
+                           has_tree_verify ? v_kv_slot : nullptr, has_tree_verify ? v_tree_par : nullptr);
             auto td_s2 = std::chrono::steady_clock::now();
 
             int accepted = 0;
             int reset_kv = -1;
-            int copy_src_kv = -1, copy_dst_kv = -1, copy_src_tap = -1, copy_dst_tap = -1;
+            int copy_src_kv = -1, copy_dst_kv = -1, copy_src_tap = -1, copy_dst_tap = -1, copy_n_slots = 0;
             bool tree_hit = false;
             bool stopped = false;
             for (int i = 0; i < trunk_len; ++i) {
@@ -2025,6 +2155,37 @@ int Glm54Engine::generate(
                     ++accepted;
                     ++mtp_accepted;
                     if (emit(v_toks[i + 1])) { stopped = true; break; }
+                } else if (btree_j == i && btree_len > 0 && v_greedy[i] == v_toks[K + 1]) {
+                    // Multi-token Dual-Branch Tree HIT! Walk the entire matching continuation!
+                    tree_hit = true;
+                    int b_acc = 0;
+                    for (int r = 0; r < btree_len; ++r) {
+                        const int row = K + 1 + r;
+                        ++b_acc;
+                        ++accepted;
+                        ++mtp_accepted;
+                        if (emit(v_toks[row])) {
+                            reset_kv = base_kv + i + 1;
+                            cur_kv_len_ = reset_kv;
+                            stopped = true;
+                            break;
+                        }
+                        if (r + 1 < btree_len && v_greedy[row] == v_toks[row + 1]) {
+                            continue;
+                        }
+                        // Bonus token from last matched branch node!
+                        next_tok     = v_greedy[row];
+                        copy_src_kv  = base_kv + K + 1;
+                        copy_dst_kv  = base_kv + i + 1;
+                        copy_src_tap = K + 1;
+                        copy_dst_tap = i + 1;
+                        copy_n_slots = b_acc;
+                        reset_kv     = base_kv + i + 1 + b_acc;
+                        cur_kv_len_  = reset_kv;
+                        if (emit(next_tok)) stopped = true;
+                        break;
+                    }
+                    break;
                 } else {
                     // Check if any zero-cost Same-M tree fork attached to trunk node `i` matched `v_greedy[i]`!
                     int hit_row = -1;
@@ -2049,6 +2210,7 @@ int Glm54Engine::generate(
                         copy_dst_kv  = base_kv + i + 1;
                         copy_src_tap = hit_row;
                         copy_dst_tap = i + 1;
+                        copy_n_slots = 1;
                         reset_kv     = base_kv + i + 2;
                         cur_kv_len_  = reset_kv;
                         if (emit(next_tok)) stopped = true;
@@ -2063,13 +2225,13 @@ int Glm54Engine::generate(
             }
             if (!stopped && !tree_hit && accepted == trunk_len) {
                 next_tok = v_greedy[trunk_len];
-                if (n_forks > 0) {
+                if (has_tree_verify) {
                     reset_kv = base_kv + trunk_len + 1;
                     cur_kv_len_ = reset_kv;
                 }
                 if (emit(next_tok)) stopped = true;
             }
-            mtp_drafted += static_cast<uint32_t>(K);
+            mtp_drafted += static_cast<uint32_t>(Mv - 1);
 
             const double draft_ms  = std::chrono::duration<double, std::milli>(td_s1 - td_s0).count();
             const double verify_ms = std::chrono::duration<double, std::milli>(td_s2 - td_s1).count();
@@ -2082,19 +2244,19 @@ int Glm54Engine::generate(
                 }
                 break;
             }
-            // Fused CopyTreeSlot + ResetKv + Commit `accepted + 1` verified target taps in 1 single RPC!
+            // Fused CopyTreeSpan + ResetKv + Commit `accepted + 1` verified target taps in 1 single RPC!
             const int n_commit = accepted + 1;
             if (w_.tp.world_size > 1) {
                 comm_.send_step(kOpDf2ResetCommit);
-                int32_t hdr[6] = {reset_kv, n_commit, copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap};
+                int32_t hdr[7] = {reset_kv, n_commit, copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap, copy_n_slots};
                 comm_.bcast_step(hdr, sizeof(hdr));
             }
-            if (copy_src_kv >= 0 && copy_dst_kv >= 0) {
+            if (copy_src_kv >= 0 && copy_dst_kv >= 0 && copy_n_slots > 0) {
                 kernels::copy_kv_tree_slot(
                     d_kv_main_, d_kv_swa_, d_idx_k_, df2_.active() ? d_df2_taps_ : nullptr,
                     kNumPhysicalLayers, kLoopCoreLayers, kNumFullIndexers,
                     local_ctx_, local_swa_cap_,
-                    copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap, stream_);
+                    copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap, stream_, copy_n_slots);
             }
             df2_.commit_taps(d_df2_taps_, n_commit, stream_);
         } else if (mtp_k == 0) {
