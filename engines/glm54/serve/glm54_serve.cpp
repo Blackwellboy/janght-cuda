@@ -825,10 +825,11 @@ int main(int argc, char** argv) {
     cfg.mtp_draft_steps     = 3;
     cfg.enable_prefix_cache = 1;
     cfg.enable_vision       = 0;
-    cfg.enable_cuda_graphs  = 0;
+    cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
+    cfg.enable_fp8_attn     = 0;
 
-    std::string pack_path, peers, verbs, tok_path;
+    std::string pack_path, dflash2_path, peers, verbs, tok_path;
     std::string host = "0.0.0.0";
     std::string model_name = "RadixArk/GLM-5.4-NVFP4";
     int port = 8080;
@@ -837,6 +838,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
         if      (a == "--pack")       pack_path = next();
+        else if (a == "--dflash2")    dflash2_path = next();
         else if (a == "--peers")      peers = next();
         else if (a == "--verbs")      verbs = next();
         else if (a == "--tokenizer")  tok_path = next();
@@ -848,9 +850,15 @@ int main(int argc, char** argv) {
         else if (a == "--model-name") model_name = next();
         else if (a == "--vision")     cfg.enable_vision = 1;
         else if (a == "--w4a4")       cfg.force_w4a4_decode = 1;
+        else if (a == "--fp8-attn")   cfg.enable_fp8_attn = 1;
+        else if (a == "--bf16-attn")  cfg.enable_fp8_attn = 0;
+        else if (a == "--cuda-graphs") cfg.enable_cuda_graphs = 1;
+        else if (a == "--no-graphs")  cfg.enable_cuda_graphs = 0;
         else if (a == "-h" || a == "--help") {
             std::printf("Usage: glm54_serve --pack <rank0.glm54> --tokenizer <tokenizer.json> "
-                        "[--tp 4] [--peers ip0:p,ip1:p,ip2:p,ip3:p] [--max-ctx 16384] [--mtp 3] [--host 0.0.0.0] [--port 8080]\n");
+                        "[--tp 4] [--peers ip0:p,ip1:p,ip2:p,ip3:p] [--max-ctx 16384] [--mtp 3] "
+                        "[--fp8-attn|--bf16-attn] [--cuda-graphs|--no-graphs] [--dflash2 <path>] "
+                        "[--host 0.0.0.0] [--port 8080]\n");
             return 0;
         }
     }
@@ -858,9 +866,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "glm54_serve: --pack and --tokenizer are required\n");
         return 1;
     }
-    cfg.pack_path = pack_path.c_str();
-    cfg.peers     = peers.empty() ? nullptr : peers.c_str();
-    cfg.verbs     = verbs.empty() ? nullptr : verbs.c_str();
+    cfg.pack_path         = pack_path.c_str();
+    cfg.dflash2_pack_path = dflash2_path.empty() ? nullptr : dflash2_path.c_str();
+    cfg.peers             = peers.empty() ? nullptr : peers.c_str();
+    cfg.verbs             = verbs.empty() ? nullptr : verbs.c_str();
 
     HfBpeTokenizer tok;
     if (!tok.load(tok_path)) {

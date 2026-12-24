@@ -175,12 +175,14 @@ static int test_nvfp4_moe_and_bw(GemmHandle& gh, cudaStream_t stream) {
     cudaMalloc(&sc.d_inter_fp4, M * 8 * (I / 2));
     cudaMalloc(&sc.d_inter_sf,  M * 8 * (I / 16));
     cudaMalloc(&sc.d_inter_gs,  M * 8 * 4);
-    cudaMalloc(&sc.d_out_f32,   M * kHiddenSize * 4);
+    cudaMalloc(&sc.d_out_f32,   M * 8 * kHiddenSize * 4);
     cudaMalloc(&sc.d_exp_counts, 256 * 4);
     cudaMalloc(&sc.d_exp_offsets, 257 * 4);
     cudaMalloc(&sc.d_sorted_pairs, M * 8 * 4);
     cudaMalloc(&sc.d_active_exps, 256 * 4);
     cudaMalloc(&sc.d_num_active, 4);
+    cudaMalloc(&sc.d_rt_done, 4);
+    cudaMemset(sc.d_rt_done, 0, 4);
     cudaMalloc(&sc.d_sh_gu, M * 2 * I * 2);
     cudaMalloc(&sc.d_sh_inter, M * I * 2);
 
@@ -277,7 +279,7 @@ static int test_nvfp4_moe_and_bw(GemmHandle& gh, cudaStream_t stream) {
     cudaFree(sc.d_topk_ids); cudaFree(sc.d_topk_w); cudaFree(sc.d_inter_bf16);
     cudaFree(sc.d_x_fp4); cudaFree(sc.d_x_sf); cudaFree(sc.d_x_gs);
     cudaFree(sc.d_inter_fp4); cudaFree(sc.d_inter_sf); cudaFree(sc.d_inter_gs);
-    cudaFree(sc.d_out_f32); cudaFree(sc.d_exp_counts); cudaFree(sc.d_exp_offsets);
+    cudaFree(sc.d_out_f32); cudaFree(sc.d_exp_counts); cudaFree(sc.d_exp_offsets); cudaFree(sc.d_rt_done);
     cudaFree(sc.d_sorted_pairs); cudaFree(sc.d_active_exps); cudaFree(sc.d_num_active);
     cudaFree(sc.d_sh_gu); cudaFree(sc.d_sh_inter);
     cudaFree(d_x); cudaFree(d_y1); cudaFree(d_y2);
@@ -292,7 +294,7 @@ static int test_dual_bank_mla_and_indexer(cudaStream_t stream) {
     const int T = 300;
     const int q_pos = T - 1;
 
-    std::vector<__nv_bfloat16> h_qa(H * 512), h_qf(H * 256), h_kv0(T * 576), h_swa(128 * 576);
+    std::vector<__nv_bfloat16> h_qa(H * 512), h_qf(H * 256), h_kv0(T * 576), h_swa(kLoopSwaCap * 576);
     for (auto& v : h_qa)  v = __float2bfloat16(nd(rng));
     for (auto& v : h_qf)  v = __float2bfloat16(nd(rng));
     for (auto& v : h_kv0) v = __float2bfloat16(nd(rng));
@@ -331,7 +333,7 @@ static int test_dual_bank_mla_and_indexer(cudaStream_t stream) {
         for (int idx = 0; idx < T + 128; ++idx) {
             const __nv_bfloat16* kv = (idx < T)
                 ? (h_kv0.data() + idx * 576)
-                : (h_swa.data() + ((T - 128 + (idx - T)) & 127) * 576);
+                : (h_swa.data() + ((T - 128 + (idx - T)) & (kLoopSwaCap - 1)) * 576);
             double dot = 0;
             for (int d = 0; d < 512; ++d) dot += __bfloat162float(h_qa[h * 512 + d]) * __bfloat162float(kv[d]);
             for (int d = 0; d < 64; ++d)  dot += __bfloat162float(h_qf[h * 256 + 192 + d]) * __bfloat162float(kv[512 + d]);
@@ -345,7 +347,7 @@ static int test_dual_bank_mla_and_indexer(cudaStream_t stream) {
             for (int idx = 0; idx < T + 128; ++idx) {
                 const __nv_bfloat16* kv = (idx < T)
                     ? (h_kv0.data() + idx * 576)
-                    : (h_swa.data() + ((T - 128 + (idx - T)) & 127) * 576);
+                    : (h_swa.data() + ((T - 128 + (idx - T)) & (kLoopSwaCap - 1)) * 576);
                 acc += (sc[idx] / sum) * __bfloat162float(kv[d]);
             }
             fr[h * 512 + d] = static_cast<float>(acc);
@@ -358,6 +360,118 @@ static int test_dual_bank_mla_and_indexer(cudaStream_t stream) {
     return cos > 0.99999 ? 0 : 1;
 }
 
+static int test_fp8_linear_and_mla(GemmHandle& gh, cudaStream_t stream) {
+    std::mt19937 rng(999);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    int fails = 0;
+
+    // 1. Test fp8_linear across decode (M=1,4,8,12) and prefill W8A8 TC (M=64)
+    const int N = 1024, K = 6144;
+    const int M_max = 64;
+    std::vector<__nv_bfloat16> h_w(static_cast<size_t>(N) * K), h_x(static_cast<size_t>(M_max) * K);
+    for (auto& v : h_w) v = __float2bfloat16(nd(rng));
+    for (auto& v : h_x) v = __float2bfloat16(nd(rng));
+
+    __nv_bfloat16 *d_w, *d_x, *d_y_ref, *d_y_fp8;
+    uint8_t* d_wf8;
+    cudaMalloc(&d_w, h_w.size() * 2);
+    cudaMalloc(&d_x, h_x.size() * 2);
+    cudaMalloc(&d_y_ref, static_cast<size_t>(M_max) * N * 2);
+    cudaMalloc(&d_y_fp8, static_cast<size_t>(M_max) * N * 2);
+    cudaMalloc(&d_wf8, static_cast<size_t>(N) * K);
+    uint16_t* d_ws;
+    cudaMalloc(&d_ws, (static_cast<size_t>(N) * (K >> 6)) * sizeof(uint16_t));
+    cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+
+    quantize_bf16_to_fp8_rowwise(d_w, d_wf8, d_ws, N, K, stream);
+    Fp8Weight fw{d_wf8, d_ws, false};
+
+    int ms_list[] = {1, 4, 8, 12, 64};
+    for (int M : ms_list) {
+        bf16_linear(gh, d_x, d_w, d_y_ref, M, N, K, stream);
+        fp8_linear(gh, d_x, fw, d_y_fp8, M, N, K, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<__nv_bfloat16> href(static_cast<size_t>(M) * N), hfp8(static_cast<size_t>(M) * N);
+        cudaMemcpy(href.data(), d_y_ref, href.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hfp8.data(), d_y_fp8, hfp8.size() * 2, cudaMemcpyDeviceToHost);
+        std::vector<float> fr(href.size()), ff(hfp8.size());
+        for (size_t i = 0; i < href.size(); ++i) { fr[i] = __bfloat162float(href[i]); ff[i] = __bfloat162float(hfp8[i]); }
+        double c = cosine_sim(fr, ff);
+        double min_c = (M <= 16) ? 0.999 : 0.998;
+        if (c < min_c) ++fails;
+        std::printf("[TEST 4a] FP8 Linear M=%2d (N=%d, K=%d): cos=%.6f -> %s\n", M, N, K, c, c >= min_c ? "PASS" : "FAIL");
+    }
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_y_ref); cudaFree(d_y_fp8); cudaFree(d_wf8); cudaFree(d_ws);
+
+    // 2. Test mla_q_absorb_fp8 & mla_o_project_fp8 (M=1, 8, 64)
+    const int H = 16;
+    std::vector<__nv_bfloat16> h_q(static_cast<size_t>(M_max) * H * 256);
+    std::vector<__nv_bfloat16> h_uk(static_cast<size_t>(H) * 192 * 512);
+    std::vector<__nv_bfloat16> h_uv(static_cast<size_t>(H) * 256 * 512);
+    std::vector<__nv_bfloat16> h_olat(static_cast<size_t>(M_max) * H * 512);
+    for (auto& v : h_q) v = __float2bfloat16(nd(rng));
+    for (auto& v : h_uk) v = __float2bfloat16(nd(rng));
+    for (auto& v : h_uv) v = __float2bfloat16(nd(rng));
+    for (auto& v : h_olat) v = __float2bfloat16(nd(rng));
+
+    __nv_bfloat16 *d_q, *d_uk, *d_uv, *d_olat, *d_qa_ref, *d_qa_f8, *d_oo_ref, *d_oo_f8;
+    uint8_t *d_uk8, *d_uv8;
+    uint16_t *d_uks, *d_uvs;
+    cudaMalloc(&d_q, h_q.size() * 2);
+    cudaMalloc(&d_uk, h_uk.size() * 2);
+    cudaMalloc(&d_uv, h_uv.size() * 2);
+    cudaMalloc(&d_olat, h_olat.size() * 2);
+    cudaMalloc(&d_qa_ref, static_cast<size_t>(M_max) * H * 512 * 2);
+    cudaMalloc(&d_qa_f8,  static_cast<size_t>(M_max) * H * 512 * 2);
+    cudaMalloc(&d_oo_ref, static_cast<size_t>(M_max) * H * 256 * 2);
+    cudaMalloc(&d_oo_f8,  static_cast<size_t>(M_max) * H * 256 * 2);
+    cudaMalloc(&d_uk8, h_uk.size()); cudaMalloc(&d_uks, (h_uk.size() >> 6) * sizeof(uint16_t));
+    cudaMalloc(&d_uv8, h_uv.size()); cudaMalloc(&d_uvs, (h_uv.size() >> 6) * sizeof(uint16_t));
+    cudaMemcpy(d_q, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_uk, h_uk.data(), h_uk.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_uv, h_uv.data(), h_uv.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_olat, h_olat.data(), h_olat.size() * 2, cudaMemcpyHostToDevice);
+
+    quantize_bf16_to_fp8_rowwise(d_uk, d_uk8, d_uks, H * 192, 512, stream);
+    quantize_bf16_to_fp8_rowwise(d_uv, d_uv8, d_uvs, H * 256, 512, stream);
+    uint8_t* d_ukt8; uint16_t* d_ukts;
+    cudaMalloc(&d_ukt8, h_uk.size()); cudaMalloc(&d_ukts, (h_uk.size() >> 6) * sizeof(uint16_t));
+    quantize_bf16_to_fp8_3d_transpose(d_uk, d_ukt8, d_ukts, H, 192, 512, stream);
+    Fp8Weight fuk{d_uk8, d_uks, false}, fukt{d_ukt8, d_ukts, true}, fuv{d_uv8, d_uvs, false};
+
+    int mla_ms[] = {1, 8, 64};
+    for (int M : mla_ms) {
+        mla_q_absorb(gh, d_q, 256, d_uk, d_qa_ref, M, H, stream);
+        mla_q_absorb_fp8(gh, d_q, 256, fuk, d_qa_f8, M, H, stream);
+        mla_o_project(gh, d_olat, d_uv, d_oo_ref, M, H, stream);
+        mla_o_project_fp8(gh, d_olat, fuv, d_oo_f8, M, H, stream);
+        cudaStreamSynchronize(stream);
+
+        auto cmp = [&](const __nv_bfloat16* a, const __nv_bfloat16* b, size_t cnt) {
+            std::vector<__nv_bfloat16> ha(cnt), hb(cnt);
+            cudaMemcpy(ha.data(), a, cnt * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hb.data(), b, cnt * 2, cudaMemcpyDeviceToHost);
+            std::vector<float> fa(cnt), fb(cnt);
+            for (size_t i = 0; i < cnt; ++i) { fa[i] = __bfloat162float(ha[i]); fb[i] = __bfloat162float(hb[i]); }
+            return cosine_sim(fa, fb);
+        };
+        double cq = cmp(d_qa_ref, d_qa_f8, static_cast<size_t>(M) * H * 512);
+        mla_q_absorb_fp8(gh, d_q, 256, fukt, d_qa_f8, M, H, stream);
+        cudaStreamSynchronize(stream);
+        double cqt = cmp(d_qa_ref, d_qa_f8, static_cast<size_t>(M) * H * 512);
+        double co = cmp(d_oo_ref, d_oo_f8, static_cast<size_t>(M) * H * 256);
+        if (cq < 0.999 || cqt < 0.999 || co < 0.999) ++fails;
+        std::printf("[TEST 4b] FP8 MLA M=%2d: q_absorb cos=%.6f | q_absorb_T cos=%.6f | o_proj cos=%.6f -> %s\n",
+                    M, cq, cqt, co, (cq >= 0.999 && cqt >= 0.999 && co >= 0.999) ? "PASS" : "FAIL");
+    }
+    cudaFree(d_ukt8); cudaFree(d_ukts);
+    cudaFree(d_q); cudaFree(d_uk); cudaFree(d_uv); cudaFree(d_olat);
+    cudaFree(d_qa_ref); cudaFree(d_qa_f8); cudaFree(d_oo_ref); cudaFree(d_oo_f8);
+    cudaFree(d_uk8); cudaFree(d_uks); cudaFree(d_uv8); cudaFree(d_uvs);
+    return fails;
+}
+
 } // namespace
 
 int main() {
@@ -365,11 +479,13 @@ int main() {
     cudaStreamCreate(&stream);
     GemmHandle gh{};
     gh.init(32ULL << 20);
+    mla_init_attrs();
 
     int fails = 0;
     fails += test_damp_gate(stream);
     fails += test_nvfp4_moe_and_bw(gh, stream);
     fails += test_dual_bank_mla_and_indexer(stream);
+    fails += test_fp8_linear_and_mla(gh, stream);
 
     gh.destroy();
     cudaStreamDestroy(stream);

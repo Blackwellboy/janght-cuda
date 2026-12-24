@@ -25,6 +25,7 @@ enum WorkerOp : uint32_t {
     kOpResetKv     = 5u, // reset KV length to specified prefix position
     kOpSavePrefix  = 6u, // save exact prefix checkpoint (last hidden + token list)
     kOpLoadPrefix  = 7u, // restore exact prefix checkpoint
+    kOpEvalNll     = 8u, // teacher-forced prompt NLL evaluation
 };
 
 struct PrefixSnapshot {
@@ -70,11 +71,24 @@ public:
 
     void clear_prefix_cache();
 
+    int eval_nll(const int32_t* tokens, size_t len, double* out_mean_nll);
+
     const LoadedRankWeights& weights() const noexcept { return w_; }
     const comm::DirectComm&  comm()    const noexcept { return comm_; }
 
 private:
-    // Run the complete 106-effective-layer GLM-5.4 forward pass for M tokens at positions `h_pos[0..M-1]`.
+    void forward_106_layers_body(
+        int M,
+        int total_kv_after,
+        const int32_t* d_total_kv_ptr,
+        int fixed_mla_splits,
+        bool run_sparse_indexer,
+        bool compute_logits,
+        int32_t* out_greedy,
+        float* out_logits_full_r0,
+        bool graph_capturing);
+
+    void invalidate_graphs();
     // Inputs: `h_tokens[0..M-1]`, `total_kv_after` (total valid KV positions after writing this chunk).
     // Outputs: `d_final_h_ [M, 6144]` (post-norm), `d_h_ [M, 6144]` (pre-norm for MTP), and optional
     //          global greedy token IDs `out_greedy[0..M-1]` via TP=4 vocab-sharded lm_head!
@@ -99,7 +113,13 @@ private:
         int total_kv_after,
         const int32_t* d_topk_in,
         int32_t* d_topk_out,
-        bool save_cycle0_topk);
+        bool save_cycle0_topk,
+        const int32_t* d_total_kv_ptr = nullptr,
+        int fixed_mla_splits = 0,
+        bool force_sparse_indexer = false,
+        bool skip_in_norm = false,
+        const __nv_bfloat16* next_norm_w = nullptr,
+        __nv_bfloat16* next_norm_out = nullptr);
 
     // Run MTP Layer 78 draft step for 1 token (tok_id, prev_hidden_bf16, pos_id) -> returns drafted next token!
     int32_t run_mtp_step(int32_t tok_id, const __nv_bfloat16* d_prev_hidden, int pos_id, int total_kv_after);
@@ -182,10 +202,24 @@ private:
     __nv_bfloat16* d_mtp_norm_h_  = nullptr; // [1, 6144]
 
     // LM head & argmax scratch
-    __nv_bfloat16* d_logits_sh_   = nullptr; // [8, vocab_count]
-    float*         d_arg_val_     = nullptr; // [8]
-    int32_t*       d_arg_idx_     = nullptr; // [8]
+    __nv_bfloat16* d_logits_sh_   = nullptr; // [16, vocab_count]
+    float*         d_arg_val_     = nullptr; // [16]
+    int32_t*       d_arg_idx_     = nullptr; // [16]
+    int32_t*       d_total_kv_    = nullptr; // [1] dynamic total_kv_after for CUDA Graphs!
+    int32_t*       h_tokens_pin_  = nullptr; // [16] pinned
+    int32_t*       h_pos_pin_     = nullptr; // [16] pinned
+    int32_t*       h_total_kv_pin_= nullptr; // [1] pinned
+    float*         h_arg_val_pin_ = nullptr; // [16] pinned
+    int32_t*       h_arg_idx_pin_ = nullptr; // [16] pinned
     std::vector<uint16_t> h_logits_sh_;
+
+    struct DecodeGraph {
+        cudaGraph_t     graph    = nullptr;
+        cudaGraphExec_t exec     = nullptr;
+        uint64_t        ring_ops = 0;
+    };
+    struct GraphSlot { uint64_t key = 0; DecodeGraph g{}; };
+    std::vector<GraphSlot> decode_graphs_;
 
     // MoE workspace
     kernels::MoeScratch moe_sc_{};

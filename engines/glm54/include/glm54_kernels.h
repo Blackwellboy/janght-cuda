@@ -18,10 +18,62 @@ struct GemmHandle {
     cublasLtHandle_t lt = nullptr;
     void*            d_workspace = nullptr;
     size_t           workspace_bytes = 0;
+    // Scratch for Blackwell FP8 W8A8 TC prefill & FP8->BF16 small head dequant
+    uint8_t*         d_fp8_x = nullptr;       // [1024 * 6144] = 6 MiB
+    float*           d_fp8_x_scale = nullptr; // [1024] FP32
+    float*           d_fp8_out_f32 = nullptr; // [1024 * 6144] = 24 MiB
+    __nv_bfloat16*   d_fp8_w_tmp = nullptr;   // [16 * 256 * 512] = 4 MiB (for w_uk/w_uv prefill)
 
     bool init(size_t ws_bytes = 32ULL << 20);
     void destroy();
 };
+
+// On-GPU streaming per-64-group quantization: BF16 [N, K] -> FP8 E4M3FN [N, K] + FP16 scale [N, K/64]
+void quantize_bf16_to_fp8_rowwise(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint16_t* d_dst_s,
+    int N, int K,
+    cudaStream_t stream);
+
+// On-GPU streaming 3D transpose + per-64-group quantization: BF16 [H, M_in, N_out] -> FP8 [H, N_out, M_in] + FP16 scale [H * N_out, M_in/64]
+void quantize_bf16_to_fp8_3d_transpose(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint16_t* d_dst_s,
+    int H, int M_in, int N_out,
+    cudaStream_t stream);
+
+// Y[M, N] = X[M, K] @ (W_fp8[N, K] * s[N])^T
+// Uses coalesced 16-elem/lane W8A16 GEMV for M <= 16 (CUDA-Graph safe, 0 activation loss!)
+// and Blackwell FP8 W8A8 Tensor Core cuBLASLt for M > 16!
+void fp8_linear(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_x,
+    const Fp8Weight& w,
+    __nv_bfloat16* d_y,
+    int M, int N, int K,
+    cudaStream_t stream);
+
+// FP8 Absorbed MLA Q/O projections (2x less weight BW than BF16!)
+// When `d_pos_1d_mrope != nullptr`, also fuses 1D interleaved RoPE onto q_rot[192..255] in-place (0 extra launch!)
+void mla_q_absorb_fp8(
+    GemmHandle& gh,
+    __nv_bfloat16* d_q_nope,
+    int stride_q_head,
+    const Fp8Weight& w_uk,
+    __nv_bfloat16* d_q_abs,
+    int M, int H,
+    cudaStream_t stream,
+    const int32_t* d_pos_1d_mrope = nullptr);
+
+void mla_o_project_fp8(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_o_lat,
+    const Fp8Weight& w_uv,
+    __nv_bfloat16* d_o_out,
+    int M, int H,
+    cudaStream_t stream);
 
 // Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias[N], optional accumulate into Y)
 // Uses fast coalesced warp-burst GEMV for M <= 8 and cuBLASLt BF16 TC for M > 8.
@@ -37,14 +89,16 @@ void bf16_linear(
 
 // Batched per-head GEMM for Absorbed MLA:
 //   q_abs[M, H, 512] = q_nope[M, H, 192] @ W_UK[H, 192, 512]
+// When `d_pos_1d_mrope != nullptr`, also fuses 1D interleaved RoPE onto q_rot[192..255] in-place!
 void mla_q_absorb(
     GemmHandle& gh,
-    const __nv_bfloat16* d_q_nope, // [M, H, 192] (strided in [M, H, 256] via stride_q!)
+    __nv_bfloat16* d_q_nope,       // [M, H, 192] (strided in [M, H, 256] via stride_q!)
     int stride_q_head,             // 256 (full qk_head_dim)
     const __nv_bfloat16* d_w_uk,   // [H, 192, 512]
     __nv_bfloat16* d_q_abs,        // [M, H, 512]
     int M, int H,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_1d_mrope = nullptr);
 
 // Batched per-head GEMM for Absorbed MLA Output:
 //   o_out[M, H, 256] = o_lat[M, H, 512] @ W_UV[H, 256, 512]^T
@@ -192,18 +246,15 @@ void indexer_score_and_topk(
     const __nv_bfloat16* d_k_cache,     // [total_kv, 128]
     const __nv_bfloat16* d_w_proj_raw,  // [M, 32] (output of weights_proj(h))
     const int32_t* d_pos_1d,            // [M] causal position of each query
-    float* d_scores_scratch,            // [M, total_kv] FP32 scratch
+    float* d_scores_scratch,            // [M, score_stride] FP32 scratch
     int32_t* d_topk_out,                // [M, 2048] int32
     int M, int total_kv,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_total_kv_ptr = nullptr,
+    int score_stride = 0);
 
-// Unified Absorbed MLA Attention (Supports Single-Bank AND Cycle-1 Dual-Bank SWA-128 + Sparse Top-2048!):
-//   - Bank 0: `d_kv_bank0` [cache_cap, 576]:
-//       if `d_topk != nullptr` (sparse mode, total_kv > 2048): attends over `d_topk[m, 0..k_len-1]` (skipping <0)
-//       else (dense causal mode, total_kv <= 2048): attends over `t = 0 .. min(q_pos[m], total_kv-1)`
-//   - Bank 1 (optional, Cycle 1 only when `d_kv_swa != nullptr`):
-//       attends over `t = max(0, q_pos[m] - 127) .. q_pos[m]`, reading `d_kv_swa[t % 128]`
-//       in the SAME single softmax as Bank 0 (overlapping positions appear in both banks, matching modeling_glm_loop.py!).
+void mla_init_attrs();
+
 void mla_absorbed_attention(
     const __nv_bfloat16* d_q_abs,       // [M, H, 512]
     const __nv_bfloat16* d_q_full,      // [M, H, 256] (reads rope slice [192..255])
@@ -214,7 +265,9 @@ void mla_absorbed_attention(
     __nv_bfloat16* d_o_lat,             // [M, H, 512]
     float* d_split_scratch,             // split-KV scratch: [M * H * max_splits * (512 + 2)] FP32
     int M, int H, int total_kv, int topk_len, int max_splits,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_total_kv_ptr = nullptr,
+    int fixed_splits = 0);
 
 // ============================================================================
 // Blackwell sm_121a NVFP4 MoE Kernels (glm54_nvfp4_moe.cu)
@@ -252,6 +305,7 @@ struct MoeScratch {
     int32_t*       d_sorted_pairs = nullptr; // [M_max * 8] (tok_idx << 3) | k_slot
     int32_t*       d_active_exps  = nullptr; // [256]
     int32_t*       d_num_active   = nullptr; // [1]
+    int32_t*       d_rt_done      = nullptr; // [1] zero-init atomic CTA barrier for fused router+topk
     // Shared expert scratch
     __nv_bfloat16* d_sh_gu        = nullptr; // [M_max, 2 * moe_i_count]
     __nv_bfloat16* d_sh_inter     = nullptr; // [M_max, moe_i_count]

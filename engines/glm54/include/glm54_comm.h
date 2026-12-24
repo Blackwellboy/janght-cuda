@@ -267,8 +267,11 @@ public:
     bool rdma_post_pinned(int slot, size_t nbytes);
     bool rdma_wait_pinned(int slot, size_t nbytes);
 
-    // GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 only -> unlocks full 11-segment CUDA Graphs!)
+    // GPU-Direct Host-Proxy RoCE Ring (DGX Spark TP=2 & TP=4 -> unlocks full 106-layer CUDA Graphs!)
     bool ring_active() const noexcept { return ring_active_; }
+    int  next_slot() const noexcept { return next_slot_ & 1; }
+    void set_next_slot(int s) noexcept { next_slot_ = s & 1; }
+    void advance_slot(uint64_t n_ops) noexcept { next_slot_ = (next_slot_ + static_cast<int>(n_ops & 1ULL)) & 1; }
     void ring_note_submitted(uint64_t n_ops) noexcept { ring_expected_seq_ += n_ops; }
     void reset_capture_ring_ops() noexcept { capture_ring_ops_ = 0; }
     uint64_t take_capture_ring_ops() noexcept { uint64_t v = capture_ring_ops_; capture_ring_ops_ = 0; return v; }
@@ -305,6 +308,26 @@ public:
     void ring_exchange_raw(const void* d_local, void* d_peer, size_t nbytes, cudaStream_t stream);
     // Exact rank-ordered (r0 + r1 [+ r2 + r3] in FP32) BF16 AllReduce in-place on GPU buffer.
     void allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cudaStream_t stream);
+
+    // Wave G2.8 Extreme M=1 Fusion: 1-kernel TP=4 AllReduce(d_branch) + Residual(d_h += branch) + RMSNorm(d_h, d_norm_w) -> d_norm_out!
+    bool allreduce_add_rmsnorm_bf16_m1(
+        __nv_bfloat16* d_h,
+        const __nv_bfloat16* d_branch,
+        const __nv_bfloat16* d_norm_w,
+        __nv_bfloat16* d_norm_out,
+        float eps,
+        cudaStream_t stream);
+
+    // Wave G2.8 Extreme M=1 Fusion: 1-kernel TP=4 AllGather(qkv_a_shard[656]) + q_a_norm + kv_a_norm + k_rot MRoPE + KV store!
+    bool allgather_qkv_norm_rope_cache_m1(
+        const __nv_bfloat16* d_qkv_shard,
+        const __nv_bfloat16* d_q_norm,
+        const __nv_bfloat16* d_kv_norm,
+        __nv_bfloat16* d_q_resid,
+        __nv_bfloat16* d_kv_cache_bank,
+        const int32_t* d_pos_1d,
+        bool is_ring_swa,
+        cudaStream_t stream);
 
     // Exact rank-ordered FP32 AllReduce in-place on GPU buffer.
     void allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t stream);

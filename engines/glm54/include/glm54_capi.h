@@ -24,9 +24,11 @@ typedef struct glm54_config_t {
     uint32_t    mtp_draft_steps;    // 0 = pure AR; 1..5 = built-in MTP Layer 78 EAGLE drafting
     uint8_t     enable_prefix_cache;// 1 = exact 0-ULP prefix caching + 100% prompt replay
     uint8_t     enable_vision;      // 1 = load native GlmLoopVisionModel on Rank 0
-    uint8_t     enable_cuda_graphs; // 1 = capture decode graphs
+    uint8_t     enable_cuda_graphs; // 1 = capture full 106-layer decode/verify CUDA graphs
     uint8_t     force_w4a4_decode;  // 0 = exact-activation W4A16 decode, 1 = W4A4 TC decode
+    uint8_t     enable_fp8_attn;    // 1 = stream-quantize BF16 Attn+Shared+Dense to per-row FP8 E4M3FN (~2x faster, saves ~5 GiB/rank)
     const char* pack_path;          // path to rank{r}.glm54
+    const char* dflash2_pack_path;  // optional sidecar dflash2_rank{r}.glm54 (Inferact/GLM-5.4-DFlash2)
     const char* peers;              // CSV "ip0:port,ip1:port,ip2:port,ip3:port"
     const char* verbs;              // optional ConnectX-7 HCA CSV
 } glm54_config_t;
@@ -85,6 +87,13 @@ int  glm54_engine_bench_batch(
 
 // Reset prefix cache
 void glm54_engine_clear_cache(glm54_engine_t* eng);
+
+// Exact teacher-forced mean NLL over `tokens[0..len-1]` (for non-lossy quality verification!)
+int glm54_engine_eval_nll(
+    glm54_engine_t* eng,
+    const int32_t* tokens,
+    size_t len,
+    double* out_mean_nll);
 
 #ifdef __cplusplus
 }

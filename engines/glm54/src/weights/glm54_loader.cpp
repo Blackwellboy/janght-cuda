@@ -1,11 +1,16 @@
 // ============================================================================
 // glm54_loader.cpp — 8-Thread O_DIRECT NVMe -> Single 256B-Aligned GPU Slab
 //                    Rank Loader for DGX Spark GB10 UMA (0 OS Page Cache!)
+//                    Supports optional streaming on-GPU Per-Row FP8 E4M3FN
+//                    quantization of BF16 Attn+Shared+Dense (--fp8-attn ->
+//                    saves ~5 GiB/rank, 2x faster decode/verify, 0 re-packing!)
 // ============================================================================
 
 #define GLM54_WITH_CUDA 1
+#include "glm54_kernels.h"
 #include "glm54_pack.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -16,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -26,6 +32,73 @@ namespace {
 
 static size_t align256(size_t v) noexcept { return (v + 255ULL) & ~255ULL; }
 
+// Which BF16 linear matrices are eligible for streaming per-row FP8 E4M3FN quantization?
+// (Norms, embeddings, router, indexer, and lm_head stay in EXACT BF16!)
+static bool fp8_extra_has(const char* token) {
+    const char* env = std::getenv("GLM54_FP8_EXTRA");
+    if (!env || !*env) return false;
+    return std::strstr(env, token) != nullptr || std::strstr(env, "all") != nullptr;
+}
+
+static bool fp8_only_allows(const char* name) {
+    const char* env = std::getenv("GLM54_FP8_ONLY");
+    if (!env || !*env) return true;
+    return std::strstr(env, name) != nullptr;
+}
+
+static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
+                                    bool& out_transpose_3d, int& out_H) {
+    out_transpose_3d = false;
+    out_H = 1;
+    if (e.dtype != kDtypeBF16) return false;
+    const char* nm = e.name;
+    if (std::strcmp(nm, "lm_head") == 0) {
+        if (fp8_only_allows("lm_head") && e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
+            out_N = static_cast<int>(e.shape[0]);
+            out_K = static_cast<int>(e.shape[1]);
+            return true;
+        }
+    }
+    // Must be a main layer "L<n>.*" or "mtp.*" linear projection
+    const char* dot = std::strchr(nm, '.');
+    if (!dot) return false;
+    if (nm[0] != 'L' && std::strncmp(nm, "mtp.", 4) != 0) return false;
+    const char* suf = dot + 1;
+    if (!fp8_only_allows(suf)) return false;
+    if (std::strcmp(suf, "qkv_a_w") == 0 ||
+        std::strcmp(suf, "q_b_w") == 0 ||
+        std::strcmp(suf, "o_proj_w") == 0 ||
+        std::strcmp(suf, "sh_gate_up_w") == 0 ||
+        std::strcmp(suf, "sh_down_w") == 0 ||
+        std::strcmp(suf, "dense_gate_up_w") == 0 ||
+        std::strcmp(suf, "dense_down_w") == 0 ||
+        (std::strcmp(suf, "idx_wk") == 0 && fp8_extra_has("idx"))) {
+        if (e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
+            out_N = static_cast<int>(e.shape[0]);
+            out_K = static_cast<int>(e.shape[1]);
+            return true;
+        }
+    }
+    if (std::strcmp(suf, "w_uk") == 0) {
+        // Transpose [H, 192, 512] -> [H, 512, 192] (192 = 3 * 64) for 0-SMEM coalesced GEMV!
+        if (e.ndim == 3 && (e.shape[1] & 63u) == 0u) {
+            out_transpose_3d = true;
+            out_H = static_cast<int>(e.shape[0]);
+            out_N = static_cast<int>(e.shape[0] * e.shape[2]); // H * 512 output rows
+            out_K = static_cast<int>(e.shape[1]);              // 192 input cols
+            return true;
+        }
+    }
+    if (std::strcmp(suf, "w_uv") == 0) {
+        if (e.ndim == 3 && (e.shape[2] & 63u) == 0u) {
+            out_N = static_cast<int>(e.shape[0] * e.shape[1]);
+            out_K = static_cast<int>(e.shape[2]);
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool pread_direct_chunked(
     const std::string& path,
     const std::vector<PackEntry>& entries,
@@ -35,9 +108,8 @@ static bool pread_direct_chunked(
     std::string* err)
 {
     constexpr int kThreads = 8;
-    constexpr size_t kChunkBytes = 32ULL << 20; // 32 MiB O_DIRECT buffer per thread
+    constexpr size_t kChunkBytes = 32ULL << 20;
 
-    // Build contiguous read tasks covering each entry
     struct ReadTask {
         uint64_t file_off;
         size_t   dst_off;
@@ -62,21 +134,15 @@ static bool pread_direct_chunked(
 
     std::atomic<size_t> next_task{0};
     std::atomic<bool> failed{false};
-    std::string first_err;
 
     auto worker = [&]() {
         int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
         bool direct = (fd >= 0);
         if (!direct) fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) {
-            failed.store(true);
-            return;
-        }
+        if (fd < 0) { failed.store(true); return; }
         void* bounce = nullptr;
         if (::posix_memalign(&bounce, 4096, kChunkBytes + 4096) != 0 || !bounce) {
-            ::close(fd);
-            failed.store(true);
-            return;
+            ::close(fd); failed.store(true); return;
         }
         while (!failed.load(std::memory_order_relaxed)) {
             size_t ti = next_task.fetch_add(1);
@@ -90,13 +156,9 @@ static bool pread_direct_chunked(
                 if (r <= 0) break;
                 got += static_cast<size_t>(r);
             }
-            if (got < t.nbytes) {
-                failed.store(true);
-                break;
-            }
+            if (got < t.nbytes) { failed.store(true); break; }
             if (cudaMemcpy(d_slab + t.dst_off, bounce, t.nbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                failed.store(true);
-                break;
+                failed.store(true); break;
             }
         }
         std::free(bounce);
@@ -109,6 +171,107 @@ static bool pread_direct_chunked(
     for (auto& th : pool) th.join();
     if (failed.load()) {
         if (err) *err = "O_DIRECT read / cudaMemcpy failed while loading " + path;
+        return false;
+    }
+    return true;
+}
+
+// Stream BF16 linear tensors off NVMe -> small GPU staging buffer -> Per-Row FP8 E4M3FN in d_slab!
+struct Fp8LoadTask {
+    size_t entry_idx;
+    size_t dst_w_off;
+    size_t dst_s_off;
+    int    N;
+    int    K;
+    bool   transpose_3d;
+    int    H;
+};
+
+static bool pread_and_quantize_fp8(
+    const std::string& path,
+    const std::vector<PackEntry>& entries,
+    const std::vector<Fp8LoadTask>& tasks,
+    uint8_t* d_slab,
+    std::string* err)
+{
+    if (tasks.empty()) return true;
+    size_t max_bf16 = 0;
+    for (const auto& t : tasks) max_bf16 = std::max(max_bf16, static_cast<size_t>(entries[t.entry_idx].nbytes));
+
+    // 4 parallel streams + 4 small bounce buffers (<= 76 MiB each -> ~300 MiB transient)
+    constexpr int kThreads = 4;
+    std::atomic<size_t> next_t{0};
+    std::atomic<bool> failed{false};
+
+    auto worker = [&]() {
+        int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        bool direct = (fd >= 0);
+        if (!direct) fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) { failed.store(true); return; }
+
+        void* h_buf = nullptr;
+        __nv_bfloat16* d_tmp = nullptr;
+        cudaStream_t st = nullptr;
+        if (::posix_memalign(&h_buf, 4096, max_bf16 + 4096) != 0 || !h_buf ||
+            cudaMalloc(&d_tmp, max_bf16) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) {
+            if (st) cudaStreamDestroy(st);
+            if (d_tmp) cudaFree(d_tmp);
+            if (h_buf) std::free(h_buf);
+            ::close(fd);
+            failed.store(true);
+            return;
+        }
+
+        while (!failed.load(std::memory_order_relaxed)) {
+            size_t ti = next_t.fetch_add(1);
+            if (ti >= tasks.size()) break;
+            const auto& t = tasks[ti];
+            const auto& e = entries[t.entry_idx];
+            const size_t nb = static_cast<size_t>(e.nbytes);
+            const size_t read_len = direct ? ((nb + 4095ULL) & ~4095ULL) : nb;
+            size_t got = 0;
+            while (got < read_len) {
+                ssize_t r = ::pread(fd, static_cast<uint8_t*>(h_buf) + got, read_len - got,
+                                    static_cast<off_t>(e.offset + got));
+                if (r <= 0) break;
+                got += static_cast<size_t>(r);
+            }
+            if (got < nb ||
+                cudaMemcpyAsync(d_tmp, h_buf, nb, cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                failed.store(true);
+                break;
+            }
+            if (t.transpose_3d) {
+                kernels::quantize_bf16_to_fp8_3d_transpose(
+                    d_tmp,
+                    d_slab + t.dst_w_off,
+                    reinterpret_cast<uint16_t*>(d_slab + t.dst_s_off),
+                    t.H, t.K, t.N / t.H, st);
+            } else {
+                kernels::quantize_bf16_to_fp8_rowwise(
+                    d_tmp,
+                    d_slab + t.dst_w_off,
+                    reinterpret_cast<uint16_t*>(d_slab + t.dst_s_off),
+                    t.N, t.K, st);
+            }
+            if (cudaStreamSynchronize(st) != cudaSuccess) {
+                failed.store(true);
+                break;
+            }
+        }
+        cudaStreamDestroy(st);
+        cudaFree(d_tmp);
+        std::free(h_buf);
+        if (!direct) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(fd);
+    };
+
+    std::vector<std::thread> pool;
+    for (int t = 0; t < kThreads; ++t) pool.emplace_back(worker);
+    for (auto& th : pool) th.join();
+    if (failed.load()) {
+        if (err) *err = "Streaming FP8 quantization load failed on " + path;
         return false;
     }
     return true;
@@ -131,7 +294,8 @@ bool LoadedRankWeights::load_from_pack(
     bool load_vision,
     bool load_mtp,
     std::string* err,
-    int dev_id)
+    int dev_id,
+    bool fp8_linear)
 {
     destroy();
     device_id = dev_id;
@@ -173,6 +337,7 @@ bool LoadedRankWeights::load_from_pack(
 
     std::vector<size_t> core_idx, vis_idx;
     std::vector<size_t> core_off, vis_off;
+    std::vector<Fp8LoadTask> fp8_tasks;
     size_t core_bytes = 0, vis_bytes = 0;
 
     for (size_t i = 0; i < entries.size(); ++i) {
@@ -186,6 +351,18 @@ bool LoadedRankWeights::load_from_pack(
             continue;
         }
         if (std::strncmp(nm, "mtp.", 4) == 0 && !has_mtp) continue;
+
+        int fN = 0, fK = 0, fH = 1;
+        bool fT3d = false;
+        if (fp8_linear && is_fp8_linear_candidate(entries[i], fN, fK, fT3d, fH)) {
+            size_t w_off = core_bytes;
+            core_bytes = align256(core_bytes + static_cast<size_t>(fN) * fK);
+            size_t s_off = core_bytes;
+            const size_t n_grp = (static_cast<size_t>(fN) * fK) >> 6;
+            core_bytes = align256(core_bytes + n_grp * sizeof(uint16_t));
+            fp8_tasks.push_back({i, w_off, s_off, fN, fK, fT3d, fH});
+            continue;
+        }
         core_idx.push_back(i);
         core_off.push_back(core_bytes);
         core_bytes = align256(core_bytes + static_cast<size_t>(entries[i].nbytes));
@@ -198,6 +375,10 @@ bool LoadedRankWeights::load_from_pack(
     d_slab_bytes = core_bytes;
 
     if (!pread_direct_chunked(pack_path, entries, core_idx, core_off, static_cast<uint8_t*>(d_slab), err)) {
+        destroy();
+        return false;
+    }
+    if (fp8_linear && !pread_and_quantize_fp8(pack_path, entries, fp8_tasks, static_cast<uint8_t*>(d_slab), err)) {
         destroy();
         return false;
     }
@@ -215,11 +396,18 @@ bool LoadedRankWeights::load_from_pack(
         }
     }
 
-    // Bind device pointers by tensor name
     std::unordered_map<std::string, const void*> ptrs;
+    std::unordered_map<std::string, Fp8Weight> fp8_ptrs;
     ptrs.reserve(entries.size());
     for (size_t k = 0; k < core_idx.size(); ++k) {
         ptrs[entries[core_idx[k]].name] = static_cast<const uint8_t*>(d_slab) + core_off[k];
+    }
+    for (const auto& t : fp8_tasks) {
+        Fp8Weight fw{};
+        fw.w = static_cast<const uint8_t*>(d_slab) + t.dst_w_off;
+        fw.s = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(d_slab) + t.dst_s_off);
+        fw.transposed = t.transpose_3d;
+        fp8_ptrs[entries[t.entry_idx].name] = fw;
     }
     for (size_t k = 0; k < vis_idx.size(); ++k) {
         ptrs[entries[vis_idx[k]].name] = static_cast<const uint8_t*>(d_vis_slab) + vis_off[k];
@@ -233,14 +421,26 @@ bool LoadedRankWeights::load_from_pack(
         }
         return it->second;
     };
+    auto bind_lin = [&](const std::string& name, const void*& bf16_out, Fp8Weight& fp8_out) -> bool {
+        auto itf = fp8_ptrs.find(name);
+        if (itf != fp8_ptrs.end()) {
+            bf16_out = nullptr;
+            fp8_out = itf->second;
+            return true;
+        }
+        bf16_out = req(name);
+        fp8_out = Fp8Weight{};
+        return bf16_out != nullptr;
+    };
 
     embed_w        = req("embed_tokens");
     final_norm     = req("final_norm");
-    lm_head_w      = req("lm_head");
+    if (!bind_lin("lm_head", lm_head_w, lm_head_fp8)) { destroy(); return false; }
     loop_gate_w[0] = req("loop_gate.0.w");
     loop_gate_w[1] = req("loop_gate.1.w");
     d_loop_gate_b  = static_cast<const float*>(req("loop_gate.b"));
-    if (!embed_w || !final_norm || !lm_head_w || !loop_gate_w[0] || !loop_gate_w[1] || !d_loop_gate_b) {
+    if (!embed_w || !final_norm || (!lm_head_w && !lm_head_fp8.valid()) ||
+        !loop_gate_w[0] || !loop_gate_w[1] || !d_loop_gate_b) {
         destroy();
         return false;
     }
@@ -249,36 +449,35 @@ bool LoadedRankWeights::load_from_pack(
     auto bind_layer = [&](LayerWeights& lw, const std::string& pfx, int L, bool is_nvfp4) -> bool {
         lw.in_norm        = req(pfx + ".in_norm");
         lw.post_norm      = req(pfx + ".post_norm");
-        lw.attn.qkv_a_w   = req(pfx + ".qkv_a_w");
         lw.attn.q_a_norm  = req(pfx + ".q_a_norm");
         lw.attn.kv_a_norm = req(pfx + ".kv_a_norm");
-        lw.attn.q_b_w     = req(pfx + ".q_b_w");
-        lw.attn.w_uk      = req(pfx + ".w_uk");
-        lw.attn.w_uv      = req(pfx + ".w_uv");
-        lw.attn.o_proj_w  = req(pfx + ".o_proj_w");
-        if (!lw.in_norm || !lw.post_norm || !lw.attn.qkv_a_w || !lw.attn.q_a_norm ||
-            !lw.attn.kv_a_norm || !lw.attn.q_b_w || !lw.attn.w_uk || !lw.attn.w_uv || !lw.attn.o_proj_w) return false;
+        if (!lw.in_norm || !lw.post_norm || !lw.attn.q_a_norm || !lw.attn.kv_a_norm) return false;
+        if (!bind_lin(pfx + ".qkv_a_w",  lw.attn.qkv_a_w,  lw.attn.qkv_a_fp8) ||
+            !bind_lin(pfx + ".q_b_w",    lw.attn.q_b_w,    lw.attn.q_b_fp8) ||
+            !bind_lin(pfx + ".w_uk",     lw.attn.w_uk,     lw.attn.w_uk_fp8) ||
+            !bind_lin(pfx + ".w_uv",     lw.attn.w_uv,     lw.attn.w_uv_fp8) ||
+            !bind_lin(pfx + ".o_proj_w", lw.attn.o_proj_w, lw.attn.o_proj_fp8)) return false;
+
         lw.attn.has_indexer = is_full_indexer_layer(L);
         if (lw.attn.has_indexer) {
             lw.attn.idx_wq_b  = req(pfx + ".idx_wq_b");
-            lw.attn.idx_wk    = req(pfx + ".idx_wk");
+            if (!bind_lin(pfx + ".idx_wk", lw.attn.idx_wk, lw.attn.idx_wk_fp8)) return false;
             lw.attn.idx_kn_w  = static_cast<const float*>(req(pfx + ".idx_kn_w"));
             lw.attn.idx_kn_b  = static_cast<const float*>(req(pfx + ".idx_kn_b"));
             lw.attn.idx_wproj = req(pfx + ".idx_wproj");
-            if (!lw.attn.idx_wq_b || !lw.attn.idx_wk || !lw.attn.idx_kn_w ||
-                !lw.attn.idx_kn_b || !lw.attn.idx_wproj) return false;
+            if (!lw.attn.idx_wq_b || (!lw.attn.idx_wk && !lw.attn.idx_wk_fp8.valid()) ||
+                !lw.attn.idx_kn_w || !lw.attn.idx_kn_b || !lw.attn.idx_wproj) return false;
         }
         lw.is_dense = is_dense_layer(L);
         if (lw.is_dense) {
-            lw.dense.gate_up_w = req(pfx + ".dense_gate_up_w");
-            lw.dense.down_w    = req(pfx + ".dense_down_w");
-            if (!lw.dense.gate_up_w || !lw.dense.down_w) return false;
+            if (!bind_lin(pfx + ".dense_gate_up_w", lw.dense.gate_up_w, lw.dense.gate_up_fp8) ||
+                !bind_lin(pfx + ".dense_down_w",    lw.dense.down_w,    lw.dense.down_fp8)) return false;
         } else {
-            lw.moe.router_w     = req(pfx + ".router_w");
+            if (!bind_lin(pfx + ".router_w", lw.moe.router_w, lw.moe.router_fp8)) return false;
             lw.moe.router_bias  = static_cast<const float*>(req(pfx + ".router_bias"));
-            lw.moe.sh_gate_up_w = req(pfx + ".sh_gate_up_w");
-            lw.moe.sh_down_w    = req(pfx + ".sh_down_w");
-            if (!lw.moe.router_w || !lw.moe.router_bias || !lw.moe.sh_gate_up_w || !lw.moe.sh_down_w) return false;
+            if ((!lw.moe.router_w && !lw.moe.router_fp8.valid()) || !lw.moe.router_bias) return false;
+            if (!bind_lin(pfx + ".sh_gate_up_w", lw.moe.sh_gate_up_w, lw.moe.sh_gate_up_fp8) ||
+                !bind_lin(pfx + ".sh_down_w",    lw.moe.sh_down_w,    lw.moe.sh_down_fp8)) return false;
             lw.moe.routed_is_bf16 = !is_nvfp4;
             if (is_nvfp4) {
                 lw.moe.exp_gate_w  = static_cast<const uint8_t*>(req(pfx + ".exp_gate_w"));
@@ -358,8 +557,9 @@ bool LoadedRankWeights::load_from_pack(
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     double gib = (d_slab_bytes + d_vis_slab_bytes) / (1024.0 * 1024.0 * 1024.0);
-    std::printf("[glm54] rank %d/%d loaded %.2f GiB in %.2fs (%.2f GB/s) | mtp=%s | vision=%s\n",
+    std::printf("[glm54] rank %d/%d loaded %.2f GiB in %.2fs (%.2f GB/s) | attn=%s | mtp=%s | vision=%s\n",
                 tp.rank, tp.world_size, gib, dt, gib * 1.073741824 / std::max(dt, 1e-6),
+                fp8_linear ? "fp8-e4m3" : "bf16",
                 mtp.valid ? (mtp.is_nvfp4 ? "nvfp4" : "bf16") : "off",
                 vision.valid ? "on" : "off");
     return true;

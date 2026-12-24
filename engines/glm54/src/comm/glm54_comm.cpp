@@ -1654,7 +1654,9 @@ struct DirectComm::Impl {
         const Tp4BufKind bk_send = is_small ? Tp4BufKind::SmallSend    : Tp4BufKind::SendCw;
         const Tp4BufKind bk_rcw  = is_small ? Tp4BufKind::SmallRecvCw  : Tp4BufKind::RecvCw;
         const Tp4BufKind bk_rccw = is_small ? Tp4BufKind::SmallRecvCcw : Tp4BufKind::RecvCcw;
-        const bool sig_xchg = (nbytes > 4194304ULL);
+        // Always drain send CQEs above 32 KiB so GPU never overwrites slot 0/1 staging buffers
+        // while ConnectX-7 NIC DMA is still reading Hop-1 / Hop-2 payloads during prefill!
+        const bool sig_xchg = (nbytes > 32768ULL);
 
         if (!is_small && nbytes >= 262144ULL && s1 >= 131072ULL) {
             const int P = (nbytes >= 1048576ULL) ? 4 : 2;

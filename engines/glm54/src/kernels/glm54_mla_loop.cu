@@ -172,7 +172,7 @@ void k_mla_qkv_norm_rope_cache(
 
     const __nv_bfloat16* row = qkv_a + static_cast<size_t>(m) * kQKvFusedDim;
     const int32_t p1d = pos_1d[m];
-    const int slot = is_ring_swa ? (p1d & (kLoopSwaWindow - 1)) : p1d;
+    const int slot = is_ring_swa ? (p1d & (kLoopSwaCap - 1)) : p1d;
     __nv_bfloat16* kv_dst = kv_cache + static_cast<size_t>(slot) * kKvCompDim;
 
     __shared__ float sw[8];
@@ -425,11 +425,13 @@ void k_indexer_scores_tc(
     const __nv_bfloat16* __restrict__ k_cache,    // [total_kv, 128]
     const __nv_bfloat16* __restrict__ w_proj_raw, // [M, 32]
     const int32_t* __restrict__ pos_1d,           // [M]
-    float* __restrict__ scores,                   // [M, total_kv]
-    int M, int total_kv)
+    float* __restrict__ scores,                   // [M, score_stride]
+    int M, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int score_stride)
 {
     const int m = blockIdx.y;
     if (m >= M) return;
+    const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
+    if (blockIdx.x * 128 >= total_kv) return;
     const int q_pos = pos_1d[m];
 
     __shared__ __nv_bfloat16 s_q[32][128];  // 8 KiB
@@ -520,10 +522,10 @@ void k_indexer_scores_tc(
                 const int k_even = my_k0 + t * 2;
                 const int k_odd  = my_k0 + t * 2 + 1;
                 if (k_even < total_kv) {
-                    scores[static_cast<size_t>(m) * total_kv + k_even] = (k_even <= q_pos) ? sum_even : -1e38f;
+                    scores[static_cast<size_t>(m) * score_stride + k_even] = (k_even <= q_pos) ? sum_even : -1e38f;
                 }
                 if (k_odd < total_kv) {
-                    scores[static_cast<size_t>(m) * total_kv + k_odd]  = (k_odd  <= q_pos) ? sum_odd  : -1e38f;
+                    scores[static_cast<size_t>(m) * score_stride + k_odd]  = (k_odd  <= q_pos) ? sum_odd  : -1e38f;
                 }
             }
         }
@@ -542,14 +544,15 @@ __device__ __forceinline__ uint32_t float_to_sortable_u32(float f) {
 // AND improves L2/DRAM sequential locality during sparse MLA attention!
 __global__ __launch_bounds__(256, 2)
 void k_indexer_radix_topk2048(
-    const float* __restrict__ scores, // [M, total_kv]
+    const float* __restrict__ scores, // [M, score_stride]
     const int32_t* __restrict__ pos_1d,
     int32_t* __restrict__ topk_out,   // [M, 2048]
-    int M, int total_kv)
+    int M, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int score_stride)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
-    const float* srow = scores + static_cast<size_t>(m) * total_kv;
+    const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
+    const float* srow = scores + static_cast<size_t>(m) * score_stride;
     int32_t* dst = topk_out + static_cast<size_t>(m) * kIndexTopK;
     const int valid_n = min(pos_1d[m] + 1, total_kv);
 
@@ -700,13 +703,14 @@ void k_mla_tc_16h_stage1(
     const int32_t* __restrict__ pos_1d,        // [M]
     float* __restrict__ split_out,             // [M * H, num_splits, 514] (512 O + m + l)
     __nv_bfloat16* __restrict__ o_lat_direct,  // non-null when num_splits == 1 -> writes BF16 directly!
-    int M, int H, int total_kv, int topk_len, int num_splits)
+    int M, int H, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr, int topk_len, int num_splits)
 {
     const int s   = blockIdx.x;
     const int mhg = blockIdx.y; // m * (H / 16) + hg
     const int n_hg = H >> 4;
     if (s >= num_splits || mhg >= M * n_hg) return;
 
+    const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
     const int m   = mhg / n_hg;
     const int h0  = (mhg % n_hg) * 16;
     const int tid = threadIdx.x; // 0..127
@@ -716,7 +720,8 @@ void k_mla_tc_16h_stage1(
     const int t   = lane & 3;    // 0..3
 
     const int q_pos = pos_1d[m];
-    const int bank0_n = (topk != nullptr) ? topk_len : min(q_pos + 1, total_kv);
+    const int eff_topk = min(topk_len, total_kv);
+    const int bank0_n = (topk != nullptr) ? eff_topk : min(q_pos + 1, total_kv);
     const int swa_start = max(0, q_pos - (kLoopSwaWindow - 1));
     const int bank1_n = (kv_swa != nullptr) ? (q_pos - swa_start + 1) : 0;
     const int total_items = bank0_n + bank1_n;
@@ -799,7 +804,7 @@ void k_mla_tc_16h_stage1(
                     if (pos >= 0 && pos <= q_pos && pos < total_kv) ok = pos + 1;
                 } else {
                     int pos = swa_start + (idx - bank0_n);
-                    ok = -((pos & (kLoopSwaWindow - 1)) + 1);
+                    ok = -((pos & (kLoopSwaCap - 1)) + 1);
                 }
             }
             s_valid[tid] = ok;
@@ -1041,7 +1046,7 @@ void k_mla_prefill_tc_32q(
                 uint4 v = make_uint4(0, 0, 0, 0);
                 if (r < bn_cur) {
                     int pos = kb + r;
-                    int slot = is_swa ? (pos & (kLoopSwaWindow - 1)) : pos;
+                    int slot = is_swa ? (pos & (kLoopSwaCap - 1)) : pos;
                     v = __ldg(reinterpret_cast<const uint4*>(kv_bank + static_cast<size_t>(slot) * kKvCompDim) + c8);
                 }
                 *reinterpret_cast<uint4*>(s_kv + r * kMlaStride + c8 * 8) = v;
@@ -1160,6 +1165,117 @@ void k_mla_prefill_tc_32q(
     }
 }
 
+// Wave G2.8 Dedicated 16-CTA Short-Ctx M == 1 MLA Attention (total_items <= 384, 0 dynamic SMEM!)
+// Launches 16 CTAs (1 per head) across SMs instead of starving 1 SM -> 5x faster short-ctx MLA!
+__global__ __launch_bounds__(256, 4)
+void k_mla_decode_m1_short(
+    const __nv_bfloat16* __restrict__ q_abs,   // [1, H, 512]
+    const __nv_bfloat16* __restrict__ q_full,  // [1, H, 256] (rope at +192)
+    const __nv_bfloat16* __restrict__ kv0,     // [cache_cap, 576]
+    const __nv_bfloat16* __restrict__ kv_swa,  // optional [kLoopSwaCap, 576]
+    const int32_t* __restrict__ pos_1d,        // [1]
+    __nv_bfloat16* __restrict__ o_lat,         // [1, H, 512]
+    int H, int total_kv_host, const int32_t* __restrict__ d_total_kv_ptr)
+{
+    const int h = blockIdx.x;
+    if (h >= H) return;
+    const int tid  = threadIdx.x; // 0..255
+    const int wid  = tid >> 5;    // 0..7
+    const int lane = tid & 31;
+
+    const int total_kv = d_total_kv_ptr ? *d_total_kv_ptr : total_kv_host;
+    const int q_pos    = pos_1d[0];
+    const int bank0_n  = min(q_pos + 1, total_kv);
+    const int swa_start = max(0, q_pos - (kLoopSwaWindow - 1));
+    const int bank1_n  = (kv_swa != nullptr) ? (q_pos - swa_start + 1) : 0;
+    const int n_items  = bank0_n + bank1_n;
+
+    __shared__ float s_q[kKvCompDim]; // 576 floats = 2.3 KiB
+    __shared__ float s_p[384];        // up to 256 bank0 + 128 bank1 = 384 floats
+    __shared__ float s_red[8];
+
+    // Load Q[h, 576] into SMEM
+    for (int i = tid; i < kKvLoraRank; i += 256) {
+        s_q[i] = __bfloat162float(__ldg(q_abs + static_cast<size_t>(h) * kKvLoraRank + i));
+    }
+    if (tid < kQkRopeHeadDim) {
+        s_q[kKvLoraRank + tid] = __bfloat162float(__ldg(q_full + static_cast<size_t>(h) * kQkHeadDim + kQkNopeHeadDim + tid));
+    }
+    __syncthreads();
+
+    // Phase 1: 8 warps compute dot(Q, K[idx]) * kAttnScale in parallel across keys!
+    float local_max = -1e38f;
+    for (int idx = wid; idx < n_items; idx += 8) {
+        const __nv_bfloat16* kv_row = (idx < bank0_n)
+            ? (kv0 + static_cast<size_t>(idx) * kKvCompDim)
+            : (kv_swa + static_cast<size_t>((swa_start + (idx - bank0_n)) & (kLoopSwaCap - 1)) * kKvCompDim);
+        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int c8 = lane; c8 < 72; c8 += 32) {
+            const uint4 v = __ldg(kv4 + c8);
+            const auto* vp = reinterpret_cast<const __nv_bfloat162*>(&v);
+            const int d0 = c8 * 8;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 kf = __bfloat1622float2(vp[j]);
+                dot = fmaf(s_q[d0 + j * 2 + 0], kf.x, fmaf(s_q[d0 + j * 2 + 1], kf.y, dot));
+            }
+        }
+        dot = warp_sum_f32(dot) * kAttnScale;
+        if (lane == 0) {
+            s_p[idx] = dot;
+            local_max = fmaxf(local_max, dot);
+        }
+    }
+    if (lane == 0) s_red[wid] = local_max;
+    __syncthreads();
+
+    // Phase 2: Exact softmax across s_p[0..n_items-1]
+    if (tid == 0) {
+        float m = s_red[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) m = fmaxf(m, s_red[w]);
+        s_red[0] = m;
+    }
+    __syncthreads();
+    const float gmax = s_red[0];
+    float lsum = 0.0f;
+    for (int idx = tid; idx < n_items; idx += 256) {
+        float w = expf(s_p[idx] - gmax);
+        s_p[idx] = w;
+        lsum += w;
+    }
+    lsum = warp_sum_f32(lsum);
+    if (lane == 0) s_red[wid] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        s_red[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_l = s_red[0];
+
+    // Phase 3: Zero-SMEM coalesced V accumulation across all 256 threads (2 BF16 dims/thread = 512 dims!)
+    const int d0 = tid * 2;
+    float o0 = 0.0f, o1 = 0.0f;
+    #pragma unroll 4
+    for (int idx = 0; idx < n_items; ++idx) {
+        const float w = s_p[idx];
+        const __nv_bfloat16* kv_row = (idx < bank0_n)
+            ? (kv0 + static_cast<size_t>(idx) * kKvCompDim)
+            : (kv_swa + static_cast<size_t>((swa_start + (idx - bank0_n)) & (kLoopSwaCap - 1)) * kKvCompDim);
+        const __nv_bfloat162 v2 = __ldg(reinterpret_cast<const __nv_bfloat162*>(kv_row + d0));
+        const float2 vf = __bfloat1622float2(v2);
+        o0 = fmaf(w, vf.x, o0);
+        o1 = fmaf(w, vf.y, o1);
+    }
+    __nv_bfloat16* dst = o_lat + static_cast<size_t>(h) * kKvLoraRank;
+    reinterpret_cast<__nv_bfloat162*>(dst)[tid] = __floats2bfloat162_rn(o0 * inv_l, o1 * inv_l);
+}
+
 __global__ __launch_bounds__(128, 4)
 void k_mla_absorbed_split_combine(
     const float* __restrict__ split_out, // [M * H, num_splits, 514]
@@ -1260,12 +1376,36 @@ void indexer_score_and_topk(
     const __nv_bfloat16* d_q_idx, const __nv_bfloat16* d_k_cache,
     const __nv_bfloat16* d_w_proj_raw, const int32_t* d_pos_1d,
     float* d_scores_scratch, int32_t* d_topk_out,
-    int M, int total_kv, cudaStream_t stream)
+    int M, int total_kv, cudaStream_t stream,
+    const int32_t* d_total_kv_ptr, int score_stride)
 {
     if (M <= 0 || total_kv <= 0) return;
-    dim3 g_sc((total_kv + 127) / 128, M);
-    k_indexer_scores_tc<<<g_sc, 128, 0, stream>>>(d_q_idx, d_k_cache, d_w_proj_raw, d_pos_1d, d_scores_scratch, M, total_kv);
-    k_indexer_radix_topk2048<<<M, 256, 0, stream>>>(d_scores_scratch, d_pos_1d, d_topk_out, M, total_kv);
+    const int stride = (score_stride > 0) ? score_stride : total_kv;
+    const int grid_kv = (d_total_kv_ptr != nullptr && score_stride > 0) ? score_stride : total_kv;
+    dim3 g_sc((grid_kv + 127) / 128, M);
+    k_indexer_scores_tc<<<g_sc, 128, 0, stream>>>(
+        d_q_idx, d_k_cache, d_w_proj_raw, d_pos_1d, d_scores_scratch, M, total_kv, d_total_kv_ptr, stride);
+    k_indexer_radix_topk2048<<<M, 256, 0, stream>>>(
+        d_scores_scratch, d_pos_1d, d_topk_out, M, total_kv, d_total_kv_ptr, stride);
+}
+
+void mla_init_attrs() {
+    constexpr size_t kPfSmemBytes =
+        static_cast<size_t>(kPfBm * kMlaStride) * 2 +
+        static_cast<size_t>(kPfBn * kMlaStride) * 2 +
+        static_cast<size_t>(kPfBm * kPfBn) * 4 +
+        static_cast<size_t>(kPfBm * kPfBn) * 2 +
+        512;
+    constexpr size_t kDynSmemBytes =
+        static_cast<size_t>(16 * kMlaStride) * 2 +
+        static_cast<size_t>(kMlaBn * kMlaStride) * 2 +
+        static_cast<size_t>(16 * kMlaBn) * 4 +
+        static_cast<size_t>(16 * kMlaBn) * 2 +
+        512;
+    cudaFuncSetAttribute(k_mla_prefill_tc_32q, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(kPfSmemBytes));
+    cudaFuncSetAttribute(k_mla_tc_16h_stage1, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         static_cast<int>(kDynSmemBytes));
 }
 
 void mla_absorbed_attention(
@@ -1274,12 +1414,21 @@ void mla_absorbed_attention(
     const int32_t* d_topk, const int32_t* d_pos_1d,
     __nv_bfloat16* d_o_lat, float* d_split_scratch,
     int M, int H, int total_kv, int topk_len, int max_splits,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const int32_t* d_total_kv_ptr, int fixed_splits)
 {
     if (M <= 0 || H <= 0 || total_kv <= 0) return;
 
+    // Fast 16-CTA path for M == 1 short context (total_kv <= 256, or CUDA Graph bucket 0 where total_kv < 128!)
+    if (M == 1 && d_topk == nullptr &&
+        ((d_total_kv_ptr == nullptr && total_kv <= 256) || (d_total_kv_ptr != nullptr && fixed_splits == 1))) {
+        k_mla_decode_m1_short<<<H, 256, 0, stream>>>(
+            d_q_abs, d_q_full, d_kv_bank0, d_kv_swa, d_pos_1d, d_o_lat, H, total_kv, d_total_kv_ptr);
+        return;
+    }
+
     // Fast path for Dense Causal Prefill (M >= 64, d_topk == nullptr): 32 queries per KV tile!
-    if (M >= 64 && d_topk == nullptr) {
+    if (M >= 64 && d_topk == nullptr && d_total_kv_ptr == nullptr) {
         constexpr size_t kPfSmemBytes =
             static_cast<size_t>(kPfBm * kMlaStride) * 2 +
             static_cast<size_t>(kPfBn * kMlaStride) * 2 +
@@ -1312,16 +1461,20 @@ void mla_absorbed_attention(
     }
 
     const int n_hg = H >> 4;
-    const int eff_items = (d_topk != nullptr ? topk_len : total_kv) + (d_kv_swa != nullptr ? kLoopSwaWindow : 0);
-    int splits = 1;
-    if (M * n_hg < 96 && eff_items >= 128) {
-        splits = std::min(max_splits, std::max(1, std::min(eff_items / 64, 96 / (M * n_hg))));
+    int splits = fixed_splits;
+    if (splits <= 0) {
+        const int eff_items = (d_topk != nullptr ? topk_len : total_kv) + (d_kv_swa != nullptr ? kLoopSwaWindow : 0);
+        splits = 1;
+        if (M * n_hg < 96 && eff_items >= 128) {
+            splits = std::min(max_splits, std::max(1, std::min(eff_items / 64, 96 / (M * n_hg))));
+        }
     }
+    splits = std::max(1, std::min(max_splits, splits));
     dim3 grid(splits, M * n_hg);
     k_mla_tc_16h_stage1<<<grid, 128, kDynSmemBytes, stream>>>(
         d_q_abs, d_q_full, d_kv_bank0, d_kv_swa, d_topk, d_pos_1d,
         d_split_scratch, (splits == 1 ? d_o_lat : nullptr),
-        M, H, total_kv, topk_len, splits);
+        M, H, total_kv, d_total_kv_ptr, topk_len, splits);
     if (splits > 1) {
         k_mla_absorbed_split_combine<<<M * H, 128, 0, stream>>>(d_split_scratch, d_o_lat, M * H, splits);
     }

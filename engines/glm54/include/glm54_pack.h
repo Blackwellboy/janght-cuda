@@ -66,6 +66,15 @@ static_assert(sizeof(PackEntry) == 152, "PackEntry size check");
 // Device Weight View Structs (populated by LoadedRankWeights::load_from_pack)
 // ============================================================================
 
+inline constexpr int kFp8GroupSize = 64; // 96x finer than per-row -> near-0 NLL delta!
+
+struct Fp8Weight {
+    const uint8_t*  w = nullptr; // [N, K]       FP8 E4M3FN
+    const uint16_t* s = nullptr; // [N, K / 64]  BF16 per-64-group scale (full FP32 exponent, 1-cycle shift decode!)
+    bool            transposed = false; // true for w_uk_fp8 stored as [H, 512, 192]
+    bool valid() const noexcept { return w != nullptr && s != nullptr; }
+};
+
 struct AttnWeights {
     const void* qkv_a_w   = nullptr; // [qkv_a_count, 6144] BF16 (TP row-sharded fused [q_a; kv_a])
     const void* q_a_norm  = nullptr; // [2048] BF16
@@ -75,6 +84,13 @@ struct AttnWeights {
     const void* w_uv      = nullptr; // [heads_count, 256, 512] BF16 (absorbed V projection)
     const void* o_proj_w  = nullptr; // [6144, heads_count * 256] BF16 (TP col-sharded)
 
+    // Optional streaming per-row FP8 E4M3FN projections (--fp8-attn -> 2x faster, saves ~5 GiB/rank!)
+    Fp8Weight   qkv_a_fp8{};
+    Fp8Weight   q_b_fp8{};
+    Fp8Weight   w_uk_fp8{};
+    Fp8Weight   w_uv_fp8{};
+    Fp8Weight   o_proj_fp8{};
+
     // Full DSA Indexer weights (non-null ONLY when is_full_indexer_layer(layer))
     bool        has_indexer = false;
     const void* idx_wq_b    = nullptr; // [4096, 2048] BF16
@@ -82,21 +98,27 @@ struct AttnWeights {
     const float* idx_kn_w   = nullptr; // [128] FP32
     const float* idx_kn_b   = nullptr; // [128] FP32
     const void* idx_wproj   = nullptr; // [32, 6144] BF16
+    Fp8Weight   idx_wk_fp8{};
 };
 
 struct DenseMlpWeights {
     const void* gate_up_w = nullptr; // [2 * dense_i_count, 6144] BF16 (row-sharded [gate; up])
     const void* down_w    = nullptr; // [6144, dense_i_count] BF16 (col-sharded)
+    Fp8Weight   gate_up_fp8{};
+    Fp8Weight   down_fp8{};
 };
 
 struct MoeLayerWeights {
     // Router (replicated, FP32 logits per config.moe_router_dtype="float32")
     const void*  router_w    = nullptr; // [256, 6144] BF16
     const float* router_bias = nullptr; // [256] FP32 (e_score_correction_bias)
+    Fp8Weight    router_fp8{};
 
-    // Shared expert (TP sharded, BF16)
+    // Shared expert (TP sharded, BF16 or optional per-row FP8 E4M3FN)
     const void*  sh_gate_up_w = nullptr; // [2 * moe_i_count, 6144] BF16 ([gate; up])
     const void*  sh_down_w    = nullptr; // [6144, moe_i_count] BF16
+    Fp8Weight    sh_gate_up_fp8{};
+    Fp8Weight    sh_down_fp8{};
 
     // 256 Routed Experts (TP sharded, NVFP4 W4A4 group_size=16)
     bool           routed_is_bf16 = false; // true ONLY if MTP layer packed with --mtp-bf16
@@ -185,6 +207,7 @@ struct LoadedRankWeights {
     const void*  embed_w       = nullptr; // [vocab_count, 6144] BF16
     const void*  final_norm    = nullptr; // [6144] BF16
     const void*  lm_head_w     = nullptr; // [vocab_count, 6144] BF16
+    Fp8Weight    lm_head_fp8{};
     const void*  loop_gate_w[kLoopCycles]{}; // [6144] BF16
     float        loop_gate_b[kLoopCycles]{}; // scalar FP32 bias (also copied to GPU if needed)
     const float* d_loop_gate_b = nullptr;    // [2] FP32 on device
@@ -203,7 +226,8 @@ struct LoadedRankWeights {
         bool load_vision,
         bool load_mtp,
         std::string* err = nullptr,
-        int dev_id = 0);
+        int dev_id = 0,
+        bool fp8_linear = false);
 
     void destroy();
 };

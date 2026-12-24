@@ -33,19 +33,22 @@ int main(int argc, char** argv) {
     cfg.mtp_draft_steps     = 3;
     cfg.enable_prefix_cache = 1;
     cfg.enable_vision       = 0;
-    cfg.enable_cuda_graphs  = 0;
+    cfg.enable_cuda_graphs  = 1;
     cfg.force_w4a4_decode   = 0;
+    cfg.enable_fp8_attn     = 0;
 
-    std::string pack_path, peers, verbs, prompt_ids_csv;
+    std::string pack_path, dflash2_path, peers, verbs, prompt_ids_csv;
     int gen_tokens = 64;
     int prefill_len = 0;
     int test_batch = 0;
     int ignore_eos = 1;
+    int eval_nll = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
         if      (a == "--pack")       pack_path = next();
+        else if (a == "--dflash2")    dflash2_path = next();
         else if (a == "--peers")      peers = next();
         else if (a == "--verbs")      verbs = next();
         else if (a == "--tp")         cfg.world_size = static_cast<uint32_t>(std::atoi(next().c_str()));
@@ -56,16 +59,23 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-len")prefill_len = std::atoi(next().c_str());
         else if (a == "--batch")      test_batch = std::atoi(next().c_str());
         else if (a == "--w4a4")       cfg.force_w4a4_decode = 1;
+        else if (a == "--fp8-attn")   cfg.enable_fp8_attn = 1;
+        else if (a == "--bf16-attn")  cfg.enable_fp8_attn = 0;
+        else if (a == "--cuda-graphs") cfg.enable_cuda_graphs = 1;
+        else if (a == "--no-graphs")  cfg.enable_cuda_graphs = 0;
+        else if (a == "--eval-nll")   eval_nll = 1;
         else if (a == "--stop-eos")   ignore_eos = 0;
     }
     if (pack_path.empty()) {
         std::fprintf(stderr, "Usage: glm54_bench --pack <rank0.glm54> [--tp 4] [--peers ...] "
-                             "[--max-ctx 16384] [--mtp 3] [--gen 64] [--prompt-ids 1,2,3] [--prefill-len 4096] [--batch 8]\n");
+                             "[--max-ctx 16384] [--mtp 3] [--fp8-attn|--bf16-attn] [--cuda-graphs|--no-graphs] "
+                             "[--gen 64] [--prompt-ids 1,2,3] [--prefill-len 4096] [--batch 8] [--eval-nll]\n");
         return 1;
     }
-    cfg.pack_path = pack_path.c_str();
-    cfg.peers     = peers.empty() ? nullptr : peers.c_str();
-    cfg.verbs     = verbs.empty() ? nullptr : verbs.c_str();
+    cfg.pack_path         = pack_path.c_str();
+    cfg.dflash2_pack_path = dflash2_path.empty() ? nullptr : dflash2_path.c_str();
+    cfg.peers             = peers.empty() ? nullptr : peers.c_str();
+    cfg.verbs             = verbs.empty() ? nullptr : verbs.c_str();
 
     glm54_engine_t* eng = nullptr;
     if (glm54_engine_open(&cfg, &eng) != 0) return 1;
@@ -96,6 +106,21 @@ int main(int argc, char** argv) {
     sp.seed = 42;
     sp.max_tokens = gen_tokens;
     sp.ignore_eos = static_cast<uint8_t>(ignore_eos);
+
+    // 0. Optional Exact Teacher-Forced Prompt NLL (for non-lossy quality gate!)
+    if (eval_nll) {
+        double mean_nll = 0.0;
+        if (glm54_engine_eval_nll(eng, prompt.data(), prompt.size(), &mean_nll) != 0) {
+            std::fprintf(stderr, "ERROR: eval_nll failed\n");
+            ++failures;
+        } else {
+            std::printf("[GLM-5.4 NLL] tokens=%zu | mean_nll=%.6f\n", prompt.size(), mean_nll);
+        }
+        std::printf("ALL_DONE failures=%d\n", failures);
+        std::fflush(stdout);
+        glm54_engine_close(eng);
+        return failures ? 1 : 0;
+    }
 
     // 1. Run with MTP (if enabled) OR AR
     std::vector<int32_t> out_main;
@@ -133,7 +158,7 @@ int main(int argc, char** argv) {
     // 3. Optional Batched Decode Benchmark (B=2,4,8)
     if (test_batch > 1) {
         double bp = 0, bd = 0;
-        int32_t first[8]{};
+        int32_t first[16]{};
         glm54_engine_bench_batch(eng, test_batch, prompt.data(), std::min<size_t>(prompt.size(), 64),
                                  32, &bp, &bd, first);
         double agg_tps = (bd > 0.0) ? (1000.0 * (32 * test_batch) / bd) : 0.0;
