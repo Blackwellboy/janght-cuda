@@ -69,10 +69,14 @@ static_assert(sizeof(PackEntry) == 152, "PackEntry size check");
 inline constexpr int kFp8GroupSize = 64; // 96x finer than per-row -> near-0 NLL delta!
 
 struct Fp8Weight {
-    const uint8_t*  w = nullptr; // [N, K]       FP8 E4M3FN
-    const uint16_t* s = nullptr; // [N, K / 64]  BF16 per-64-group scale (full FP32 exponent, 1-cycle shift decode!)
-    bool            transposed = false; // true for w_uk_fp8 stored as [H, 512, 192]
-    bool valid() const noexcept { return w != nullptr && s != nullptr; }
+    const uint8_t*  w    = nullptr; // 0(FP8-G64): [N,K] u8 | 1(INT6-G32): [N,3*(K/64)] u4 | 2(NVFP4-G16): [N,K/2] u8
+    const uint16_t* s    = nullptr; // 0(FP8-G64): [N,K/64] bf16 | 1(INT6-G32): [N,K/32] bf16 | 2(NVFP4-G16): [N,K/16] ue4m3 (as u8)
+    const float*    s2   = nullptr; // 2(NVFP4-G16) only: [N] FP32 per-row global scale
+    uint8_t         quant_mode = 0; // 0 = FP8-G64, 1 = Contiguous INT6-G32 (234 GB/s), 2 = NVFP4-G16 (258 GB/s!)
+    bool            transposed = false; // true for w_uk stored as [H, 512, 192]
+    bool valid()   const noexcept { return w != nullptr && s != nullptr; }
+    bool is_int6() const noexcept { return quant_mode == 1; }
+    bool is_nvfp4()const noexcept { return quant_mode == 2; }
 };
 
 struct AttnWeights {

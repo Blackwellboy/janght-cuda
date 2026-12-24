@@ -1565,8 +1565,11 @@ struct DirectComm::Impl {
     std::thread       proxy_th;
 
     static inline int tp4_rail_count_for(int dir_nr, size_t len, bool is_small) noexcept {
-        // Keep M=1..6 decode (10..60 KiB) on low-latency single rail; stripe >=64 KiB across BOTH dual rails!
-        constexpr size_t kTp4DualRailMin = 65536ULL;
+        // Stripe >= 4 KiB (incl. 12 KiB M=1 hidden AllReduce!) across BOTH 200GbE dual rails -> 0-ULP faster!
+        static const size_t kTp4DualRailMin = []() -> size_t {
+            const char* e = std::getenv("GLM54_TP4_DUAL_MIN");
+            return (e && *e) ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : 4096ULL;
+        }();
         return (!is_small && dir_nr == 2 && len >= kTp4DualRailMin) ? 2 : 1;
     }
 

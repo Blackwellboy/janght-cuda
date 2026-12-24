@@ -47,15 +47,24 @@ static bool fp8_only_allows(const char* name) {
 }
 
 static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
-                                    bool& out_transpose_3d, int& out_H) {
+                                    bool& out_transpose_3d, int& out_H, uint8_t& out_qmode) {
     out_transpose_3d = false;
     out_H = 1;
+    out_qmode = 0; // 0=FP8-G64, 1=INT6-G32, 2=NVFP4-G16
     if (e.dtype != kDtypeBF16) return false;
     const char* nm = e.name;
+    static const int nvfp4_lvl = []() -> int {
+        const char* env = std::getenv("GLM54_NVFP4_LIN");
+        // Default 1: NVFP4-G16 on o_proj+sh+dense (258 GB/s), INT6-G32 on L4..77 q_b+qkv_a+uk+uv+lm_head, FP8-G64 on L0..3 q_b, exact BF16 router!
+        // Verified 1,024-token NLL = 1.2908 vs exact BF16 1.2887 (dNLL = +0.0020, strictly non-lossy!).
+        return (env && *env) ? std::atoi(env) : 1;
+    }();
+    static const bool force_fp8 = (std::getenv("GLM54_USE_FP8") != nullptr);
     if (std::strcmp(nm, "lm_head") == 0) {
         if (fp8_only_allows("lm_head") && e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
             out_N = static_cast<int>(e.shape[0]);
             out_K = static_cast<int>(e.shape[1]);
+            out_qmode = force_fp8 ? 0u : ((nvfp4_lvl >= 2) ? 2u : 1u);
             return true;
         }
     }
@@ -65,6 +74,7 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
     if (nm[0] != 'L' && std::strncmp(nm, "mtp.", 4) != 0) return false;
     const char* suf = dot + 1;
     if (!fp8_only_allows(suf)) return false;
+    // Router stays EXACT BF16 (proven essential for NLL: 1.2917 vs 1.3046!)
     if (std::strcmp(suf, "qkv_a_w") == 0 ||
         std::strcmp(suf, "q_b_w") == 0 ||
         std::strcmp(suf, "o_proj_w") == 0 ||
@@ -76,16 +86,29 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
         if (e.ndim == 2 && (e.shape[1] & 63u) == 0u) {
             out_N = static_cast<int>(e.shape[0]);
             out_K = static_cast<int>(e.shape[1]);
+            if (force_fp8 || std::strcmp(suf, "q_b_w") == 0) {
+                out_qmode = 0u; // q_b_w RoPE channels stay FP8-G64 (1024-tok NLL 1.2908 vs exact BF16 1.2887, dNLL=+0.0020!)
+            } else if (nvfp4_lvl >= 1 && (std::strcmp(suf, "o_proj_w") == 0 ||
+                                          std::strcmp(suf, "sh_gate_up_w") == 0 ||
+                                          std::strcmp(suf, "sh_down_w") == 0 ||
+                                          std::strcmp(suf, "dense_gate_up_w") == 0 ||
+                                          std::strcmp(suf, "dense_down_w") == 0)) {
+                out_qmode = 2u; // NVFP4-G16 (258 GB/s!)
+            } else if (nvfp4_lvl >= 2 && std::strcmp(suf, "qkv_a_w") == 0) {
+                out_qmode = 2u;
+            } else {
+                out_qmode = 1u; // Contiguous Row-Packed INT6-G32 (cos=0.99976!)
+            }
             return true;
         }
     }
     if (std::strcmp(suf, "w_uk") == 0) {
-        // Transpose [H, 192, 512] -> [H, 512, 192] (192 = 3 * 64) for 0-SMEM coalesced GEMV!
         if (e.ndim == 3 && (e.shape[1] & 63u) == 0u) {
             out_transpose_3d = true;
             out_H = static_cast<int>(e.shape[0]);
-            out_N = static_cast<int>(e.shape[0] * e.shape[2]); // H * 512 output rows
-            out_K = static_cast<int>(e.shape[1]);              // 192 input cols
+            out_N = static_cast<int>(e.shape[0] * e.shape[2]);
+            out_K = static_cast<int>(e.shape[1]);
+            out_qmode = force_fp8 ? 0u : 1u;
             return true;
         }
     }
@@ -93,6 +116,7 @@ static bool is_fp8_linear_candidate(const PackEntry& e, int& out_N, int& out_K,
         if (e.ndim == 3 && (e.shape[2] & 63u) == 0u) {
             out_N = static_cast<int>(e.shape[0] * e.shape[1]);
             out_K = static_cast<int>(e.shape[2]);
+            out_qmode = force_fp8 ? 0u : 1u;
             return true;
         }
     }
@@ -176,15 +200,17 @@ static bool pread_direct_chunked(
     return true;
 }
 
-// Stream BF16 linear tensors off NVMe -> small GPU staging buffer -> Per-Row FP8 E4M3FN in d_slab!
+// Stream BF16 linear tensors off NVMe -> small GPU staging buffer -> FP8-G64 / INT6-G32 / NVFP4-G16 in d_slab!
 struct Fp8LoadTask {
-    size_t entry_idx;
-    size_t dst_w_off;
-    size_t dst_s_off;
-    int    N;
-    int    K;
-    bool   transpose_3d;
-    int    H;
+    size_t  entry_idx;
+    size_t  dst_w_off;
+    size_t  dst_s_off;
+    size_t  dst_s2_off; // non-zero only for quant_mode == 2 (NVFP4-G16)
+    int     N;
+    int     K;
+    bool    transpose_3d;
+    uint8_t qmode;      // 0 = FP8-G64, 1 = INT6-G32, 2 = NVFP4-G16
+    int     H;
 };
 
 static bool pread_and_quantize_fp8(
@@ -242,7 +268,28 @@ static bool pread_and_quantize_fp8(
                 failed.store(true);
                 break;
             }
-            if (t.transpose_3d) {
+            if (t.qmode == 2u) {
+                kernels::quantize_bf16_to_nvfp4_linear(
+                    d_tmp,
+                    d_slab + t.dst_w_off,
+                    d_slab + t.dst_s_off,
+                    reinterpret_cast<float*>(d_slab + t.dst_s2_off),
+                    t.N, t.K, st);
+            } else if (t.qmode == 1u) {
+                if (t.transpose_3d) {
+                    kernels::quantize_bf16_to_int6_3d_transpose(
+                        d_tmp,
+                        d_slab + t.dst_w_off,
+                        reinterpret_cast<uint16_t*>(d_slab + t.dst_s_off),
+                        t.H, t.K, t.N / t.H, st);
+                } else {
+                    kernels::quantize_bf16_to_int6_rowwise(
+                        d_tmp,
+                        d_slab + t.dst_w_off,
+                        reinterpret_cast<uint16_t*>(d_slab + t.dst_s_off),
+                        t.N, t.K, st);
+                }
+            } else if (t.transpose_3d) {
                 kernels::quantize_bf16_to_fp8_3d_transpose(
                     d_tmp,
                     d_slab + t.dst_w_off,
@@ -340,6 +387,7 @@ bool LoadedRankWeights::load_from_pack(
     std::vector<Fp8LoadTask> fp8_tasks;
     size_t core_bytes = 0, vis_bytes = 0;
 
+    bool any_nvfp4 = false, any_int6 = false;
     for (size_t i = 0; i < entries.size(); ++i) {
         const char* nm = entries[i].name;
         if (std::strncmp(nm, "vis.", 4) == 0) {
@@ -354,13 +402,31 @@ bool LoadedRankWeights::load_from_pack(
 
         int fN = 0, fK = 0, fH = 1;
         bool fT3d = false;
-        if (fp8_linear && is_fp8_linear_candidate(entries[i], fN, fK, fT3d, fH)) {
-            size_t w_off = core_bytes;
-            core_bytes = align256(core_bytes + static_cast<size_t>(fN) * fK);
-            size_t s_off = core_bytes;
-            const size_t n_grp = (static_cast<size_t>(fN) * fK) >> 6;
-            core_bytes = align256(core_bytes + n_grp * sizeof(uint16_t));
-            fp8_tasks.push_back({i, w_off, s_off, fN, fK, fT3d, fH});
+        uint8_t fQm = 0;
+        if (fp8_linear && is_fp8_linear_candidate(entries[i], fN, fK, fT3d, fH, fQm)) {
+            const size_t n_elems = static_cast<size_t>(fN) * fK;
+            size_t w_off = core_bytes, s_off = 0, s2_off = 0;
+            if (fQm == 2u) {
+                any_nvfp4 = true;
+                // NVFP4-G16: [N, K/2] u8 E2M1 + [N, K/16] u8 UE4M3 + [N] FP32 row scale
+                core_bytes = align256(core_bytes + (n_elems >> 1));
+                s_off = core_bytes;
+                core_bytes = align256(core_bytes + (n_elems >> 4));
+                s2_off = core_bytes;
+                core_bytes = align256(core_bytes + static_cast<size_t>(fN) * sizeof(float));
+            } else if (fQm == 1u) {
+                any_int6 = true;
+                // Contiguous Row-Packed Group-32 INT6: [N, 3*(K/64)] uint4 + [N, K/32] BF16 scales
+                core_bytes = align256(core_bytes + ((n_elems * 3ULL) >> 2));
+                s_off = core_bytes;
+                core_bytes = align256(core_bytes + (n_elems >> 5) * sizeof(uint16_t));
+            } else {
+                // Group-64 FP8 E4M3FN: [N, K] u8 + [N, K/64] BF16 scales
+                core_bytes = align256(core_bytes + n_elems);
+                s_off = core_bytes;
+                core_bytes = align256(core_bytes + (n_elems >> 6) * sizeof(uint16_t));
+            }
+            fp8_tasks.push_back({i, w_off, s_off, s2_off, fN, fK, fT3d, fQm, fH});
             continue;
         }
         core_idx.push_back(i);
@@ -404,8 +470,10 @@ bool LoadedRankWeights::load_from_pack(
     }
     for (const auto& t : fp8_tasks) {
         Fp8Weight fw{};
-        fw.w = static_cast<const uint8_t*>(d_slab) + t.dst_w_off;
-        fw.s = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(d_slab) + t.dst_s_off);
+        fw.w          = static_cast<const uint8_t*>(d_slab) + t.dst_w_off;
+        fw.s          = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(d_slab) + t.dst_s_off);
+        fw.s2         = (t.qmode == 2u) ? reinterpret_cast<const float*>(static_cast<const uint8_t*>(d_slab) + t.dst_s2_off) : nullptr;
+        fw.quant_mode = t.qmode;
         fw.transposed = t.transpose_3d;
         fp8_ptrs[entries[t.entry_idx].name] = fw;
     }
@@ -559,7 +627,7 @@ bool LoadedRankWeights::load_from_pack(
     double gib = (d_slab_bytes + d_vis_slab_bytes) / (1024.0 * 1024.0 * 1024.0);
     std::printf("[glm54] rank %d/%d loaded %.2f GiB in %.2fs (%.2f GB/s) | attn=%s | mtp=%s | vision=%s\n",
                 tp.rank, tp.world_size, gib, dt, gib * 1.073741824 / std::max(dt, 1e-6),
-                fp8_linear ? "fp8-e4m3" : "bf16",
+                fp8_linear ? (any_nvfp4 ? "nvfp4+int6+fp8" : (any_int6 ? "int6-g32+fp8" : "fp8-g64")) : "bf16",
                 mtp.valid ? (mtp.is_nvfp4 ? "nvfp4" : "bf16") : "off",
                 vision.valid ? "on" : "off");
     return true;

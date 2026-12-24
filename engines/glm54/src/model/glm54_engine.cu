@@ -168,6 +168,7 @@ void Glm54Engine::destroy() {
     free_dev(moe_sc_.d_inter_sf);
     free_dev(moe_sc_.d_inter_gs);
     free_dev(moe_sc_.d_out_f32);
+    free_dev(moe_sc_.d_pair_bf16);
     free_dev(moe_sc_.d_exp_counts);
     free_dev(moe_sc_.d_exp_offsets);
     free_dev(moe_sc_.d_sorted_pairs);
@@ -192,7 +193,7 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
         return false;
     }
     max_ctx_ = std::max(2048, static_cast<int>(cfg.max_ctx_len ? cfg.max_ctx_len : 16384u));
-    max_chunk_ = 1024;
+    max_chunk_ = 3072;
     max_splits_ = 32;
 
     // 1. Initialize TP transport (RoCEv2 TP=4 / TP=2 or TP=1)
@@ -303,7 +304,8 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
     ok &= alloc_dev(moe_sc_.d_inter_fp4,    static_cast<size_t>(max_chunk_) * kNumExpertsPerTok * (I_moe / 2));
     ok &= alloc_dev(moe_sc_.d_inter_sf,     static_cast<size_t>(max_chunk_) * kNumExpertsPerTok * (I_moe / 16));
     ok &= alloc_dev(moe_sc_.d_inter_gs,     static_cast<size_t>(max_chunk_) * kNumExpertsPerTok);
-    ok &= alloc_dev(moe_sc_.d_out_f32,      static_cast<size_t>(max_chunk_) * kNumExpertsPerTok * kHiddenSize);
+    ok &= alloc_dev(moe_sc_.d_out_f32,      static_cast<size_t>(max_chunk_) * kNumRoutedExperts);
+    ok &= alloc_dev(moe_sc_.d_pair_bf16,    static_cast<size_t>(max_chunk_) * kNumExpertsPerTok * kHiddenSize);
     ok &= alloc_dev(moe_sc_.d_exp_counts,   kNumRoutedExperts);
     ok &= alloc_dev(moe_sc_.d_exp_offsets,  kNumRoutedExperts + 1);
     ok &= alloc_dev(moe_sc_.d_sorted_pairs, static_cast<size_t>(max_chunk_) * kNumExpertsPerTok);
@@ -324,6 +326,9 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
         comm_.loading_tp4(false);
         comm_.tcp_barrier();
     }
+
+    // Pre-warm cuBLASLt heuristic plans for prefill shapes (eliminates first-request JIT stall!)
+    kernels::prewarm_lt_plans(gh_, w_.tp.qkv_a_count, H * kQkHeadDim, I_moe, I_den, stream_);
 
     const double kv_gib = (kv_main_elems + kv_swa_elems + idx_k_elems) * 2.0 / (1024.0 * 1024.0 * 1024.0);
     if (cfg_.rank == 0) {
@@ -531,7 +536,7 @@ void Glm54Engine::run_physical_layer(
             if (M >= 64 && (M % 16) == 0 && w_.tp.world_size == 4) {
                 const size_t per_rank = static_cast<size_t>(M / 4) * kHiddenSize;
                 comm_.reduce_scatter_bf16_fp8(d_branch_, d_dense_gu_, per_rank, stream_);
-                comm_.allgather_bf16(d_dense_gu_, d_branch_, per_rank, stream_);
+                comm_.allgather_bf16_fp8(d_dense_gu_, d_branch_, per_rank, stream_);
             } else {
                 comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
             }
@@ -570,7 +575,7 @@ void Glm54Engine::run_physical_layer(
             if (M >= 64 && (M % 16) == 0 && w_.tp.world_size == 4) {
                 const size_t per_rank = static_cast<size_t>(M / 4) * kHiddenSize;
                 comm_.reduce_scatter_bf16_fp8(d_branch_, d_dense_gu_, per_rank, stream_);
-                comm_.allgather_bf16(d_dense_gu_, d_branch_, per_rank, stream_);
+                comm_.allgather_bf16_fp8(d_dense_gu_, d_branch_, per_rank, stream_);
             } else {
                 comm_.allreduce_bf16_inplace(d_branch_, static_cast<size_t>(M) * kHiddenSize, stream_);
             }

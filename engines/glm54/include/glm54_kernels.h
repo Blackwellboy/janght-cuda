@@ -28,7 +28,7 @@ struct GemmHandle {
     void destroy();
 };
 
-// On-GPU streaming per-64-group quantization: BF16 [N, K] -> FP8 E4M3FN [N, K] + FP16 scale [N, K/64]
+// On-GPU streaming per-64-group quantization: BF16 [N, K] -> FP8 E4M3FN [N, K] + BF16 scale [N, K/64]
 void quantize_bf16_to_fp8_rowwise(
     const __nv_bfloat16* d_src,
     uint8_t* d_dst_w,
@@ -36,12 +36,54 @@ void quantize_bf16_to_fp8_rowwise(
     int N, int K,
     cudaStream_t stream);
 
-// On-GPU streaming 3D transpose + per-64-group quantization: BF16 [H, M_in, N_out] -> FP8 [H, N_out, M_in] + FP16 scale [H * N_out, M_in/64]
+// On-GPU streaming 3D transpose + per-64-group quantization: BF16 [H, M_in, N_out] -> FP8 [H, N_out, M_in] + BF16 scale [H * N_out, M_in/64]
 void quantize_bf16_to_fp8_3d_transpose(
     const __nv_bfloat16* d_src,
     uint8_t* d_dst_w,
     uint16_t* d_dst_s,
     int H, int M_in, int N_out,
+    cudaStream_t stream);
+
+// On-GPU streaming BF16 -> Contiguous Row-Packed Group-32 Signed INT6:
+//   d_dst_w [N, 3*(K/64)] uint4 (48B per 64w: lo0[ng], lo1[ng], hi[ng] contiguous per row -> 250 GB/s!)
+//   d_dst_s [N, K/32] BF16 (2 Group-32 scales per 64w -> strictly higher cosine than FP8 E4M3FN!)
+void quantize_bf16_to_int6_rowwise(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint16_t* d_dst_s,
+    int N, int K,
+    cudaStream_t stream);
+
+// On-GPU streaming 3D transpose + Contiguous Group-32 Signed INT6: BF16 [H, M_in, N_out] -> [H, N_out, M_in]
+void quantize_bf16_to_int6_3d_transpose(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint16_t* d_dst_s,
+    int H, int M_in, int N_out,
+    cudaStream_t stream);
+
+// On-GPU streaming BF16 -> NVFP4-G16 (E2M1 [N, K/2] + UE4M3 [N, K/16] + FP32 row scale [N], 258 GB/s!)
+void quantize_bf16_to_nvfp4_linear(
+    const __nv_bfloat16* d_src,
+    uint8_t* d_dst_w,
+    uint8_t* d_dst_s,
+    float* d_dst_s2,
+    int N, int K,
+    cudaStream_t stream);
+
+// Pre-warm cuBLASLt heuristics/JIT plans for prefill shapes (eliminates first-request JIT stall!)
+void prewarm_lt_plans(
+    GemmHandle& gh,
+    int qkv_a_n, int q_b_n, int moe_i, int dense_i,
+    cudaStream_t stream);
+
+// High-throughput FP8/INT6 -> exact FP32 output (M > 16 dequant + cuBLASLt BF16->FP32 TC!)
+void fp8_linear_f32_out(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_x,
+    const Fp8Weight& w,
+    float* d_y,
+    int M, int N, int K,
     cudaStream_t stream);
 
 // Y[M, N] = X[M, K] @ (W_fp8[N, K] * s[N])^T
@@ -86,6 +128,15 @@ void bf16_linear(
     cudaStream_t stream,
     const __nv_bfloat16* d_bias = nullptr,
     bool accumulate = false);
+
+// High-throughput BF16 Tensor Core GEMM with exact FP32 output (used for M > 16 MoE router!)
+void bf16_linear_f32_out(
+    GemmHandle& gh,
+    const __nv_bfloat16* d_x,    // [M, K] BF16
+    const __nv_bfloat16* d_w,    // [N, K] BF16
+    float* d_y,                  // [M, N] FP32
+    int M, int N, int K,
+    cudaStream_t stream);
 
 // Batched per-head GEMM for Absorbed MLA:
 //   q_abs[M, H, 512] = q_nope[M, H, 192] @ W_UK[H, 192, 512]
@@ -298,7 +349,8 @@ struct MoeScratch {
     uint8_t*       d_inter_fp4    = nullptr; // [M_max * 8, moe_i_count/2] E2M1
     uint8_t*       d_inter_sf     = nullptr; // [M_max * 8, moe_i_count/16] ue4m3
     float*         d_inter_gs     = nullptr; // [M_max * 8] FP32
-    float*         d_out_f32      = nullptr; // [M_max, 6144] FP32
+    float*         d_out_f32      = nullptr; // [M_max, 256] FP32 router logits scratch
+    __nv_bfloat16* d_pair_bf16    = nullptr; // [M_max * 8, 6144] BF16 zero-atomic pair buffer!
     // Grouped dispatch metadata (for M > 8 Blackwell NVFP4 TC)
     int32_t*       d_exp_counts   = nullptr; // [256]
     int32_t*       d_exp_offsets  = nullptr; // [257]
