@@ -1771,7 +1771,7 @@ int Glm54Engine::generate(
     glm54_gen_stats_t* out_stats)
 {
     if (!initialized_ || cfg_.rank != 0 || !prompt_tokens || prompt_len == 0) return -1;
-    if (static_cast<int>(prompt_len) + params.max_tokens >= max_ctx_) {
+    if (static_cast<int64_t>(prompt_len) + params.max_tokens >= max_ctx_) {
         std::fprintf(stderr, "glm54: prompt_len(%zu) + max_tokens(%d) exceeds max_ctx(%d)\n",
                      prompt_len, params.max_tokens, max_ctx_);
         return -2;
