@@ -9,6 +9,7 @@ use crate::tokenizer::ModelTokenizer;
 use crate::vision::RawImageSource;
 use rand::Rng as _;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 pub const MAX_JSON_DEPTH: usize = 64;
@@ -990,6 +991,84 @@ fn parse_content_blocks(
     Ok(blocks)
 }
 
+/// The order that puts tool results in the order of their calls, or `None` if they already are
+/// (or a result does not name one of the calls, so there is nothing to go by).
+fn call_order(results: &[Option<&str>], calls: &[&str]) -> Option<Vec<usize>> {
+    let pos: Vec<usize> = results
+        .iter()
+        .map(|r| r.and_then(|id| calls.iter().position(|c| *c == id)))
+        .collect::<Option<_>>()?;
+    if pos.windows(2).all(|w| w[0] <= w[1]) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..pos.len()).collect();
+    order.sort_by_key(|&i| pos[i]);
+    Some(order)
+}
+
+/// Clients may send the results of parallel tool calls in any order and link each one to its call by
+/// id. The prompt has no ids, so the model matches results to calls by position: put them in the
+/// order of the calls. Handles chat `tool` messages, Anthropic `tool_result` blocks and Responses items.
+fn tool_results_in_call_order(items: &[Value]) -> Cow<'_, [Value]> {
+    fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+        v.get(key).and_then(|x| x.as_str()).unwrap_or("")
+    }
+    fn result_id(v: &Value) -> Option<&str> {
+        let key = if str_of(v, "role") == "tool" { "tool_call_id" } else { "call_id" };
+        v.get(key).and_then(|x| x.as_str())
+    }
+    let is_result = |v: &Value| str_of(v, "role") == "tool" || str_of(v, "type") == "function_call_output";
+
+    let mut out = Cow::Borrowed(items);
+    let mut calls: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let item = &items[i];
+        if is_result(item) {
+            let end = i + items[i..].iter().take_while(|v| is_result(v)).count();
+            let ids: Vec<Option<&str>> = items[i..end].iter().map(result_id).collect();
+            if let Some(order) = call_order(&ids, &calls) {
+                for (k, from) in order.into_iter().enumerate() {
+                    out.to_mut()[i + k] = items[i + from].clone();
+                }
+            }
+            i = end;
+            continue;
+        }
+        let content = item.get("content").and_then(|v| v.as_array());
+        if str_of(item, "type") == "function_call" {
+            if i == 0 || str_of(&items[i - 1], "type") != "function_call" {
+                calls.clear();
+            }
+            calls.push(str_of(item, "call_id"));
+        } else if str_of(item, "role") == "assistant" {
+            let openai = item.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten();
+            let anthropic = content.into_iter().flatten().filter(|b| str_of(b, "type") == "tool_use");
+            let ids: Vec<&str> = anthropic.chain(openai).map(|c| str_of(c, "id")).collect();
+            if !ids.is_empty() {
+                calls = ids;
+            }
+        } else if let Some(blocks) = content {
+            let at: Vec<usize> = (0..blocks.len())
+                .filter(|&b| str_of(&blocks[b], "type") == "tool_result")
+                .collect();
+            let ids: Vec<Option<&str>> = at
+                .iter()
+                .map(|&b| blocks[b].get("tool_use_id").and_then(|x| x.as_str()))
+                .collect();
+            if let Some(order) = call_order(&ids, &calls) {
+                let mut sorted = blocks.clone();
+                for (k, from) in order.into_iter().enumerate() {
+                    sorted[at[k]] = blocks[at[from]].clone();
+                }
+                out.to_mut()[i]["content"] = Value::Array(sorted);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 pub struct ParsedChatConversation {
     pub messages: Vec<ChatMessage>,
     pub images: Vec<RawImageSource>,
@@ -1038,6 +1117,7 @@ pub fn parse_chat_conversation(
         return Err("messages must be a non-empty array".to_string());
     }
 
+    let msg_arr = tool_results_in_call_order(msg_arr);
     let mut last_msg_prefix_flag = false;
 
     for (idx, item) in msg_arr.iter().enumerate() {
@@ -1186,7 +1266,7 @@ pub fn parse_responses_input(
             if items.is_empty() {
                 return Err("responses 'input' array must not be empty".to_string());
             }
-            for (idx, item) in items.iter().enumerate() {
+            for (idx, item) in tool_results_in_call_order(items).iter().enumerate() {
                 let obj = item
                     .as_object()
                     .ok_or_else(|| format!("input[{idx}] must be an object"))?;

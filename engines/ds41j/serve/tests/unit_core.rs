@@ -12,8 +12,8 @@ use janght_serve::dsml::{
 };
 use janght_serve::params::{
     clamp_max_tokens_to_context, default_openai_max_tokens, hash_cache_salt, parse_chat_conversation,
-    parse_json_strict, parse_sampling, parse_tool_choice, parse_tools, resolve_anthropic_thinking,
-    resolve_openai_thinking,
+    parse_json_strict, parse_responses_input, parse_sampling, parse_tool_choice, parse_tools,
+    resolve_anthropic_thinking, resolve_openai_thinking,
 };
 use janght_serve::template::{
     encode_messages_1214, strip_billing_headers, ChatMessage, ChatRole, ContentBlock,
@@ -764,4 +764,54 @@ fn test_pr53_completion_auto_breakpoint() {
     assert_eq!(completion_breakpoint_for(0, 1024, false, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, true, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, false, 500, 32768), 500);
+}
+
+#[test]
+fn test_parallel_tool_results_follow_the_order_of_their_calls() {
+    let render = |msgs: &[ChatMessage]| {
+        encode_messages_1214(msgs, &[], &ToolChoiceMode::Auto, false, 0, false).unwrap().prompt.text
+    };
+    let chat = |v: Value| render(&parse_chat_conversation(v.as_object().unwrap(), false, true).unwrap().messages);
+    let responses = |v: Value| render(&parse_responses_input(v.as_object().unwrap(), false).unwrap().0);
+    let want = "<tool_result>18C</tool_result>\n\n<tool_result>31C</tool_result>";
+
+    // The model asked for Paris, then Cairo. Cairo answered first.
+    let call = |id: &str, city: &str| json!({"id": id, "type": "function", "function": {
+        "name": "weather", "arguments": json!({"city": city}).to_string()}});
+    let openai = |results: [(&str, &str); 2]| {
+        let mut m = vec![
+            json!({"role": "user", "content": "Paris and Cairo?"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [call("p", "Paris"), call("c", "Cairo")]}),
+        ];
+        m.extend(results.iter().map(|(id, t)| json!({"role": "tool", "tool_call_id": id, "content": t})));
+        chat(json!({"messages": m}))
+    };
+    let in_order = openai([("p", "18C"), ("c", "31C")]);
+    assert!(in_order.contains(want), "{in_order}");
+    assert_eq!(openai([("c", "31C"), ("p", "18C")]), in_order);
+    // An id that matches no call leaves the client's order alone.
+    assert!(openai([("x", "31C"), ("p", "18C")]).contains("31C</tool_result>\n\n<tool_result>18C"));
+
+    // Anthropic: blocks of one user message. Text around the results stays where it is.
+    let text = chat(json!({"messages": [
+        {"role": "user", "content": "Paris and Cairo?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "p", "name": "weather", "input": {"city": "Paris"}},
+            {"type": "tool_use", "id": "c", "name": "weather", "input": {"city": "Cairo"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "c", "content": "31C"},
+            {"type": "tool_result", "tool_use_id": "p", "content": [{"type": "text", "text": "18C"}]},
+            {"type": "text", "text": "Which is warmer?"}]}
+    ]}));
+    assert!(text.contains(&format!("{want}\n\nWhich is warmer?")), "{text}");
+
+    // Responses: calls and outputs are separate items.
+    let text = responses(json!({"input": [
+        {"role": "user", "content": "Paris and Cairo?"},
+        {"type": "function_call", "call_id": "p", "name": "weather", "arguments": "{\"city\":\"Paris\"}"},
+        {"type": "function_call", "call_id": "c", "name": "weather", "arguments": "{\"city\":\"Cairo\"}"},
+        {"type": "function_call_output", "call_id": "c", "output": "31C"},
+        {"type": "function_call_output", "call_id": "p", "output": "18C"}
+    ]}));
+    assert!(text.contains(want), "{text}");
 }
