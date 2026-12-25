@@ -1492,8 +1492,10 @@ int32_t Glm54Engine::sample_from_logits(
 {
     std::vector<float> buf(logits, logits + kVocabSize);
     if (params.repetition_penalty != 1.0f && params.repetition_penalty > 0.0f) {
+        std::vector<bool> seen(kVocabSize, false); // once per token, however often it occurs
         for (int32_t t : history) {
-            if (t >= 0 && t < kVocabSize) {
+            if (t >= 0 && t < kVocabSize && !seen[t]) {
+                seen[t] = true;
                 buf[t] = (buf[t] > 0.0f) ? (buf[t] / params.repetition_penalty) : (buf[t] * params.repetition_penalty);
             }
         }
@@ -1843,6 +1845,8 @@ int Glm54Engine::generate(
     int cached = 0;
     const bool use_cache = (cfg_.enable_prefix_cache != 0 && params.bypass_cache == 0);
     bool exact_replay = false;
+    // The last request wrote up to 63 rejected draft rows past cur_kv_len_: rows more than one ring back are gone.
+    swa_lo_ = std::max(swa_lo_, cur_kv_len_ + 64 - kLoopSwaCap);
     if (use_cache && !prefix_.tokens.empty()) {
         size_t max_cmp = std::min(prompt_len, prefix_.tokens.size());
         while (cached < static_cast<int>(max_cmp) && prefix_.tokens[cached] == prompt_tokens[cached]) {
@@ -1858,6 +1862,8 @@ int Glm54Engine::generate(
             if (cached > 0 && cached < cur_kv_len_) {
                 cached = std::max(0, cached - kLoopSwaWindow);
             }
+            // Cycle 1 needs the window before `cached`. If the ring has wrapped over it, read the prompt from the start.
+            if (std::max(0, cached - kLoopSwaWindow) < swa_lo_) cached = 0;
         }
     }
 
@@ -1876,6 +1882,7 @@ int Glm54Engine::generate(
             comm_.bcast_step(hdr, sizeof(hdr));
         }
         cur_kv_len_ = cached;
+        swa_lo_ = prefix_.swa_lo;
         const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
         if (!prefix_.swa_ring.empty()) {
             cudaMemcpyAsync(d_kv_swa_, prefix_.swa_ring.data(), swa_elems * 2, cudaMemcpyHostToDevice, stream_);
@@ -1897,6 +1904,7 @@ int Glm54Engine::generate(
         }
         cur_kv_len_ = cached;
         cur_mtp_kv_ = 0;
+        if (cached == 0) swa_lo_ = 0;
         if (df2_.active()) df2_.truncate_kv(cached);
 
         // Wave G4.4: Single-Chunk M = 4096 Cold Raw Prefill (140 GB MoE read ONCE instead of TWICE -> -1.05s at 4K, -2.5s at 32K!)
@@ -1984,6 +1992,7 @@ int Glm54Engine::generate(
             if (w_.tp.world_size > 1) comm_.send_step(kOpSavePrefix);
             prefix_.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
             prefix_.kv_len = static_cast<int>(prompt_len);
+            prefix_.swa_lo = std::max(swa_lo_, static_cast<int>(prompt_len) - kLoopSwaCap);
             prefix_.last_final_h.resize(kHiddenSize);
             prefix_.last_raw_h.resize(kHiddenSize);
             prefix_.swa_ring.resize(swa_elems);

@@ -23,13 +23,13 @@ Prebuilt stripped dual-architecture (`sm_120a;sm_121a`) `aarch64` binaries ship 
 ```bash
 # 1. One-time streaming TP=4 pack (~98.25 GiB/Spark target + ~566 MiB/Spark DFlash2)
 bin/dgx-spark/glm54_pack \
-  --model /home/eric/models/GLM-5.4-NVFP4 \
+  --model-dir /home/eric/models/GLM-5.4-NVFP4 \
   --out-dir /home/eric/models/glm54-tp4 \
   --tp 4
 
 # Optional: pack native TP=4 Inferact/GLM-5.4-DFlash2 drafter
 bin/dgx-spark/glm54_pack \
-  --dflash2-model /home/eric/models/GLM-5.4-DFlash2 \
+  --dflash2-dir /home/eric/models/GLM-5.4-DFlash2 \
   --out-dir /home/eric/models/glm54-tp4 \
   --tp 4
 

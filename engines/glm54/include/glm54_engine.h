@@ -42,6 +42,7 @@ struct PrefixSnapshot {
     std::vector<uint16_t> last_raw_h;   // [6144] BF16 (pre-final-norm hidden for MTP!)
     std::vector<uint16_t> swa_ring;     // [28 * 128 * 576] BF16 = 4.13 MiB (exact Cycle-1 SWA state!)
     int32_t               next_greedy_tok = -1;
+    int                   swa_lo = 0;   // first position whose Cycle-1 row is still in swa_ring
 };
 
 class Glm54Engine {
@@ -278,6 +279,7 @@ private:
     PrefixSnapshot prefix_{};
     int            cur_kv_len_  = 0;
     int            cur_mtp_kv_  = 0;
+    int            swa_lo_      = 0;     // rank 0: first position whose Cycle-1 row is still in the SWA ring
     bool           initialized_ = false;
 };
 

@@ -93,6 +93,25 @@ static void append_utf8(std::string& out, uint32_t cp) {
     }
 }
 
+// Takes the finished UTF-8 characters out of `buf` and leaves a character that is still missing bytes for the next token.
+// With `last`, and for bytes that are not UTF-8, U+FFFD is written instead: JSON must be valid UTF-8.
+static std::string take_utf8(std::string& buf, bool last) {
+    std::string out;
+    size_t i = 0;
+    while (i < buf.size()) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        const size_t len = (c < 0x80) ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
+        size_t k = 1;
+        while (k < len && i + k < buf.size() && (static_cast<unsigned char>(buf[i + k]) & 0xC0) == 0x80) ++k;
+        if (k < len && i + k == buf.size() && !last) break;
+        if (len != 0 && k == len) out.append(buf, i, len);
+        else out += "\xEF\xBF\xBD";
+        i += k;
+    }
+    buf.erase(0, i);
+    return out;
+}
+
 static uint32_t parse_hex4(const std::string& s, size_t i) {
     uint32_t v = 0;
     for (int k = 0; k < 4 && i + k < s.size(); ++k) {
@@ -166,6 +185,32 @@ static void skip_jval(const std::string& s, size_t& i) {
         return;
     }
     while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\n' && s[i] != '\r') ++i;
+}
+
+// Text given as a string, a list of strings, or a list of parts like {"type":"text","text":"..."}. Anything else is skipped.
+static void parse_text(const std::string& s, size_t& i, std::string& out) {
+    out.clear();
+    if (i < s.size() && s[i] == '"') { parse_jstr(s, i, out); return; }
+    if (i >= s.size() || s[i] != '[') { skip_jval(s, i); return; }
+    const size_t beg = i;
+    skip_jval(s, i); // one past the closing bracket
+    size_t p = beg + 1;
+    std::string k, v;
+    bool in_part = false;
+    while (p < i) {
+        skip_ws(s, p);
+        if (p >= i) break;
+        if (s[p] == '{' && !in_part) { in_part = true; ++p; continue; }
+        if (s[p] == '}') { in_part = false; ++p; continue; }
+        if (s[p] != '"') { const size_t at = p; skip_jval(s, p); if (p == at) ++p; continue; }
+        if (!parse_jstr(s, p, k)) break;
+        if (!in_part) { out += k; continue; }
+        skip_ws(s, p);
+        if (p < i && s[p] == ':') ++p;
+        skip_ws(s, p);
+        if (k == "text" && p < i && s[p] == '"') { if (parse_jstr(s, p, v)) out += v; }
+        else skip_jval(s, p);
+    }
 }
 
 // ============================================================================
@@ -529,8 +574,9 @@ static ParsedReq parse_openai_req(const std::string& body) {
         if (i < body.size() && body[i] == ':') ++i;
         skip_ws(body, i);
 
-        if      (k == "model")            parse_jstr(body, i, r.model);
-        else if (k == "prompt")           parse_jstr(body, i, r.prompt);
+        if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
+        else if (k == "model")            parse_jstr(body, i, r.model);
+        else if (k == "prompt")           parse_text(body, i, r.prompt);
         else if (k == "reasoning_effort") parse_jstr(body, i, r.reasoning_effort);
         else if (k == "stream")          { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking") { r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
@@ -561,10 +607,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     if (i < body.size() && body[i] == ':') ++i;
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
-                    else if (mk == "content") {
-                        if (i < body.size() && body[i] == '"') parse_jstr(body, i, cm.content);
-                        else skip_jval(body, i);
-                    } else skip_jval(body, i);
+                    else if (mk == "content") parse_text(body, i, cm.content);
+                    else skip_jval(body, i);
                 }
                 r.messages.push_back(std::move(cm));
             }
@@ -619,7 +663,7 @@ static std::string format_glm54_chat(const ParsedReq& req) {
                "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
     }
     for (const auto& m : req.messages) {
-        if      (m.role == "system")    out += "<|system|>" + m.content;
+        if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
         else if (m.role == "user")      out += "<|user|>" + m.content;
         else if (m.role == "assistant") out += "<|assistant|>" + m.content;
         else if (m.role == "tool")      out += "<|observation|><tool_response>" + m.content + "</tool_response>";
@@ -680,6 +724,13 @@ static void split_reasoning_and_tools(
         tool_calls.push_back({fname, args});
         pos = end_tc + 12;
     }
+}
+
+// The k-th tool call of reply `cid`, without the opening brace (a stream puts an "index" first).
+static std::string tool_call_fields(const std::string& cid, size_t k, const std::pair<std::string, std::string>& tc) {
+    return "\"id\":\"call_" + cid.substr(cid.rfind('-') + 1) + "_" + std::to_string(k) +
+           "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.first) +
+           "\",\"arguments\":\"" + json_escape(tc.second) + "\"}}";
 }
 
 static bool send_all(int fd, const void* data, size_t n) {
@@ -787,13 +838,17 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 bool is_chat;
                 bool in_think;
                 bool client_gone;
-            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false};
+                std::string partial; // bytes of a character split across tokens
+                std::string held; // answer text that may be, or is, an unfinished <tool_call> block
+                size_t n_tools;
+            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0};
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
                 auto* ctx = static_cast<StreamCtx*>(u);
                 if (ctx->client_gone) return 1;
-                std::string piece = ctx->tok->decode_token(tid, true);
-                if (!piece.empty()) {
+                ctx->partial += ctx->tok->decode_token(tid, true);
+                std::string piece = take_utf8(ctx->partial, fin != 0);
+                if (!piece.empty() || (fin && !ctx->held.empty())) {
                     if (ctx->is_chat) {
                         std::string r_part, c_part;
                         if (ctx->in_think) {
@@ -808,11 +863,48 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         } else {
                             c_part = piece;
                         }
+                        // Hold a <tool_call> back until it is complete, then send it as tool_calls instead of text.
+                        std::string calls;
+                        ctx->held += c_part;
+                        c_part.clear();
+                        while (!ctx->held.empty()) {
+                            static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
+                            size_t at = ctx->held.find(kOpen);
+                            if (at == std::string::npos) {
+                                at = ctx->held.size();
+                                for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !fin; --n) {
+                                    if (ctx->held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
+                                }
+                                c_part += ctx->held.substr(0, at);
+                                ctx->held.erase(0, at);
+                                break;
+                            }
+                            c_part += ctx->held.substr(0, at);
+                            ctx->held.erase(0, at);
+                            const size_t end = ctx->held.find(kClose);
+                            if (end == std::string::npos) {
+                                if (fin) { c_part += ctx->held; ctx->held.clear(); }
+                                break;
+                            }
+                            std::string reasoning, content;
+                            std::vector<std::pair<std::string, std::string>> tcs;
+                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, reasoning, content, tcs);
+                            ctx->held.erase(0, end + kClose.size());
+                            for (const auto& tc : tcs) {
+                                if (!calls.empty()) calls += ",";
+                                calls += "{\"index\":" + std::to_string(ctx->n_tools) + "," + tool_call_fields(ctx->cid, ctx->n_tools, tc);
+                                ++ctx->n_tools;
+                            }
+                        }
                         std::string delta;
                         if (!r_part.empty()) delta += "\"reasoning_content\":\"" + json_escape(r_part) + "\"";
                         if (!c_part.empty()) {
                             if (!delta.empty()) delta += ",";
                             delta += "\"content\":\"" + json_escape(c_part) + "\"";
+                        }
+                        if (!calls.empty()) {
+                            if (!delta.empty()) delta += ",";
+                            delta += "\"tool_calls\":[" + calls + "]";
                         }
                         if (!delta.empty()) {
                             std::string ev = "data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
@@ -828,11 +920,12 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     }
                 }
                 if (fin) {
+                    const std::string fr = ctx->n_tools ? "tool_calls" : (glm54::is_eos_token(tid) ? "stop" : "length");
                     std::string fin_ev = ctx->is_chat
                         ? ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n")
                         : ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
-                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n");
                     send_all(ctx->cfd, fin_ev.data(), fin_ev.size());
                 }
                 return 0;
@@ -847,7 +940,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             };
             glm54_gen_stats_t st{};
             glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &out_ids, &st);
-            std::string text = tok.decode(out_ids, true);
+            std::string raw = tok.decode(out_ids, true);
+            std::string text = take_utf8(raw, true);
 
             if (is_chat) {
                 std::string reasoning, content;
@@ -861,8 +955,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     oss << ",\"tool_calls\":[";
                     for (size_t k = 0; k < tcs.size(); ++k) {
                         if (k) oss << ",";
-                        oss << "{\"id\":\"call_" << k << "\",\"type\":\"function\",\"function\":{\"name\":\""
-                            << json_escape(tcs[k].first) << "\",\"arguments\":\"" << json_escape(tcs[k].second) << "\"}}";
+                        oss << "{" << tool_call_fields(cid, k, tcs[k]);
                     }
                     oss << "]";
                 }
