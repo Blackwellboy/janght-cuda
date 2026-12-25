@@ -226,10 +226,12 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     let mut raw = Vec::with_capacity(4096);
 
     // 1. Read until \r\n\r\n
+    let mut scanned = 0usize; // look at each byte once, however long the headers get
     let header_end = loop {
-        if let Some(pos) = find_header_end(&raw) {
-            break pos;
+        if let Some(pos) = find_header_end(&raw[scanned..]) {
+            break scanned + pos;
         }
+        scanned = raw.len().saturating_sub(3);
         if raw.len() > max_bytes {
             return Err(HttpReadError::PayloadTooLarge);
         }

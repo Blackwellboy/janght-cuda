@@ -1239,4 +1239,28 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
         }
     }
     drv.shutdown();
+#[tokio::test]
+async fn test_endless_headers_are_read_in_linear_time() {
+    let (mut c, mut s) = UnixStream::pair().unwrap();
+    let writer = tokio::spawn(async move {
+        let _ = c.write_all(b"GET / HTTP/1.1\r\nX: ").await;
+        let _ = c.write_all(&vec![b'a'; 5 * 1024 * 1024]).await;
+    });
+    // Rescanning everything on each read does not finish in time.
+    let err = read_http_request(&mut s, 4 * 1024 * 1024, Duration::from_secs(5)).await.unwrap_err();
+    assert_eq!(err, HttpReadError::PayloadTooLarge);
+    drop(s);
+    writer.await.unwrap();
+
+    // The end marker is found wherever the reads split it.
+    for cut in 1..=4 {
+        let (mut c, mut s) = UnixStream::pair().unwrap();
+        let reader = tokio::spawn(async move { read_http_request(&mut s, 1024, READ_TIMEOUT).await });
+        let raw = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let (a, b) = raw.split_at(raw.len() - cut);
+        c.write_all(a).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        c.write_all(b).await.unwrap();
+        assert_eq!(reader.await.unwrap().unwrap().path, "/health");
+    }
 }
