@@ -1573,7 +1573,11 @@ void EngramStore::hash_span(
     if (!impl_ || n_tokens <= 0) return;
     const auto& m = impl_->meta;
     const int vsize = static_cast<int>(m.token_map.size());
+    // DeepSeek's engram.py: an n-gram never reaches across an image. Each one stops at the first image token, itself included,
+    // and is padded from there.
+    constexpr int64_t kStop = -1;
     auto map_tok = [&](int32_t t) -> int64_t {
+        if (t == kImageTokenId) return kStop;
         if (t < 0 || t >= vsize) return m.pad_id;
         return static_cast<int64_t>(m.token_map[static_cast<size_t>(t)]);
     };
@@ -1601,7 +1605,13 @@ void EngramStore::hash_span(
             const int64_t t1 = get_hist(base - 1);
             const int64_t t2 = get_hist(base - 2);
             const int64_t t3 = get_hist(base - 3);
-            const int64_t tks[4] = {t0, t1, t2, t3};
+            int64_t tks[4] = {t0, t1, t2, t3};
+            for (int j = 0; j < 4; ++j) {
+                if (tks[j] == kStop) {
+                    std::fill(tks + j, tks + 4, static_cast<int64_t>(m.pad_id));
+                    break;
+                }
+            }
 
             for (int l = 0; l < 2; ++l) {
                 if (!outs[l]) continue;
