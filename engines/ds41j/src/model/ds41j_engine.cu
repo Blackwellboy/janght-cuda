@@ -1135,6 +1135,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     if (weights_.is_uma && comm_.is_distributed() && !comm_.is_pcie_p2p() && weights_.embed.valid()) {
         const auto& em = weights_.embed;
         const size_t W = static_cast<size_t>(weights_.world_size);
+        int slot = 0;   // the peer writes our buffer without waiting for us: alternate, so it never hits a piece still being copied out
         auto allgather_bytes = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
             if (comm_.is_roce_tp4()) {
                 comm_.allgather_bytes_gpu(d_src, d_dst, rank_b, stream_);
@@ -1147,13 +1148,14 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             const size_t cap = comm_.slot_capacity();
             for (size_t off = 0; off < rank_b; off += cap) {
                 const size_t cur = std::min(cap, rank_b - off);
-                CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(0),
+                CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(slot),
                                            static_cast<const uint8_t*>(d_src) + off,
                                            cur, cudaMemcpyDeviceToDevice, stream_));
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
-                if (!comm_.rdma_exchange_pinned(0, cur)) die("Startup embed replication RDMA failed");
+                if (!comm_.rdma_exchange_pinned(slot, cur)) die("Startup embed replication RDMA failed");
                 CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(peer_r) * rank_b + off,
-                                           comm_.d_recv_bf16(0), cur, cudaMemcpyDeviceToDevice, stream_));
+                                           comm_.d_recv_bf16(slot), cur, cudaMemcpyDeviceToDevice, stream_));
+                slot ^= 1;
             }
         };
         if (em.bits == 16) {
@@ -1298,6 +1300,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         int32_t all_h[comm::kMaxWorld]{};
         if (!comm_.allgather_small(&have, all_h, sizeof(int32_t))) die("Full attention consensus failed");
         if (std::count(all_h, all_h + W_i, 1) == W_i) {
+            int slot = 0;   // the peer writes our buffer without waiting for us: alternate, so it never hits a piece still being copied out
             auto ag_startup = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
                 if (comm_.is_roce_tp4()) {
                     comm_.allgather_bytes_gpu(d_src, d_dst, rank_b, stream_);
@@ -1310,13 +1313,14 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                 const size_t cap = comm_.slot_capacity();
                 for (size_t off = 0; off < rank_b; off += cap) {
                     const size_t cur = std::min(cap, rank_b - off);
-                    CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(0),
+                    CUDA_CHECK(cudaMemcpyAsync(comm_.d_send_bf16(slot),
                                                static_cast<const uint8_t*>(d_src) + off,
                                                cur, cudaMemcpyDeviceToDevice, stream_));
                     CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    if (!comm_.rdma_exchange_pinned(0, cur)) die("Startup full_attn replication RDMA failed");
+                    if (!comm_.rdma_exchange_pinned(slot, cur)) die("Startup full_attn replication RDMA failed");
                     CUDA_CHECK(cudaMemcpyAsync(d_dst + static_cast<size_t>(peer_r) * rank_b + off,
-                                               comm_.d_recv_bf16(0), cur, cudaMemcpyDeviceToDevice, stream_));
+                                               comm_.d_recv_bf16(slot), cur, cudaMemcpyDeviceToDevice, stream_));
+                    slot ^= 1;
                 }
             };
             gather_full_attn(with_shared, want_nvfp4, ag_startup);
