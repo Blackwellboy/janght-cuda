@@ -593,6 +593,28 @@ pub async fn write_simple_error<S: AsyncWrite + Unpin>(
     write_json_response(stream, status, &body).await
 }
 
+/// Answer a request that could not be read. The client may still be sending its body: closing now would
+/// reset the connection and it would never see the answer, so read and drop the rest first.
+pub async fn answer_read_error<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, err: HttpReadError) {
+    let (status, msg) = match err {
+        HttpReadError::EofOrIo => return,
+        HttpReadError::Timeout => {
+            let _ = write_simple_error(stream, 408, "request read timeout").await;
+            return;
+        }
+        HttpReadError::PayloadTooLarge => (413, "request payload too large"),
+        HttpReadError::BadRequest(msg) => (400, msg),
+    };
+    if write_simple_error(stream, status, msg).await.is_err() || stream.shutdown().await.is_err() {
+        return;
+    }
+    let mut rest = [0u8; 8192];
+    let _ = tokio::time::timeout(READ_TIMEOUT, async {
+        while matches!(stream.read(&mut rest).await, Ok(n) if n > 0) {}
+    })
+    .await;
+}
+
 /// Non-blocking EOF / RST check so long prefills cancel promptly when the peer disconnects.
 pub trait PeerDisconnectCheck {
     fn is_peer_closed(&self) -> bool;

@@ -15,7 +15,7 @@ use janght_serve::ffi::{
     JANGHT_GLP_PRE_ENGRAM_FOLD, JANGHT_STOP_EOS, JANGHT_STOP_LIMIT, JANGHT_STOP_NONE,
 };
 use janght_serve::http::{
-    is_valid_loopback_host_header, read_http_request, write_all_deadline, HttpConnGuard,
+    answer_read_error, is_valid_loopback_host_header, read_http_request, write_all_deadline, HttpConnGuard,
     HttpReadError, MAX_REQ_BYTES, READ_TIMEOUT,
 };
 use janght_serve::tokenizer::ModelTokenizer;
@@ -1263,4 +1263,26 @@ async fn test_endless_headers_are_read_in_linear_time() {
         c.write_all(b).await.unwrap();
         assert_eq!(reader.await.unwrap().unwrap().path, "/health");
     }
+#[tokio::test]
+async fn test_too_large_upload_is_told_so_instead_of_a_reset() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Like most HTTP clients: send the whole body, then look for the answer.
+    let client = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(addr)?;
+        c.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16777216\r\n\r\n")?;
+        c.write_all(&vec![b'x'; 16 * 1024 * 1024])?;
+        let mut resp = String::new();
+        c.read_to_string(&mut resp)?;
+        std::io::Result::Ok(resp)
+    });
+    {
+        let (mut server, _) = listener.accept().await.unwrap();
+        let err = read_http_request(&mut server, 1024 * 1024, READ_TIMEOUT).await.unwrap_err();
+        assert_eq!(err, HttpReadError::PayloadTooLarge);
+        answer_read_error(&mut server, err).await;
+    }
+    let resp = client.join().unwrap().expect("the client lost the answer");
+    assert!(resp.starts_with("HTTP/1.1 413 ") && resp.ends_with("request payload too large\"}"), "{resp}");
 }
