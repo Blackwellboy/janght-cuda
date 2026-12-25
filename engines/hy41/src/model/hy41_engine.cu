@@ -592,16 +592,16 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
         kernels::mxfp8_swz_scale_bytes(max_swa_kv, kKvLoraRank)});
     HY41_CUDA_CHECK(cudaMalloc(&ws_->mx_ws.d_act_sc_swz, act_sc_bytes));
 
-    // Wave 6C DP-Prefill & Blackwell FP8 FlashMLA + Unabsorbed SWA workspace (~230 MB)
+    // Wave 6C DP-Prefill & Blackwell FP8 FlashMLA + Unabsorbed SWA workspace (enabled on TP=1/2/4!)
     alloc(ws_->d_kv_f8, static_cast<size_t>(max_seq) * (kKvLoraRank + kQkRopeDim));
     alloc(ws_->d_kv_sc, static_cast<size_t>(max_seq));
+    alloc(ws_->d_dp_swa_kv_win, static_cast<size_t>(max_m + kSlidingWindow) * (kKvLoraRank + kQkRopeDim));
+    alloc(ws_->d_dp_swa_ckv, static_cast<size_t>(max_swa_kv) * kKvLoraRank);
+    alloc(ws_->d_dp_swa_kpe, static_cast<size_t>(max_swa_kv) * kQkRopeDim);
+    alloc(ws_->d_dp_swa_k_nope, static_cast<size_t>(max_swa_kv) * kSwaHeads * kQkNopeDim);
+    alloc(ws_->d_dp_swa_v, static_cast<size_t>(max_swa_kv) * kSwaHeads * kVHeadDim);
     if (cfg_.world_size > 1) {
         alloc(ws_->d_dp_swa_kv_loc, static_cast<size_t>(max_m_loc) * (kKvLoraRank + kQkRopeDim));
-        alloc(ws_->d_dp_swa_kv_win, static_cast<size_t>(max_m + kSlidingWindow) * (kKvLoraRank + kQkRopeDim));
-        alloc(ws_->d_dp_swa_ckv, static_cast<size_t>(max_swa_kv) * kKvLoraRank);
-        alloc(ws_->d_dp_swa_kpe, static_cast<size_t>(max_swa_kv) * kQkRopeDim);
-        alloc(ws_->d_dp_swa_k_nope, static_cast<size_t>(max_swa_kv) * kSwaHeads * kQkNopeDim);
-        alloc(ws_->d_dp_swa_v, static_cast<size_t>(max_swa_kv) * kSwaHeads * kVHeadDim);
         alloc(ws_->d_dp_dsa_pack_loc, static_cast<size_t>(max_m_loc) * (kKvLoraRank + kQkRopeDim + kIdxHeadDim));
         alloc(ws_->d_dp_dsa_pack_all, static_cast<size_t>(max_m) * (kKvLoraRank + kQkRopeDim + kIdxHeadDim));
         alloc(ws_->d_dp_moe_pack_loc, static_cast<size_t>(max_m_loc) * kernels::kMoeAgPackBytes);
@@ -1910,11 +1910,21 @@ bool Hy41Engine::execute_forward_impl(
         kernels::launch_mxfp8_linear(
             ws_->d_q_c, L.attn.q_b_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.q_b_w), nullptr,
             ws_->d_q_b, n, H_loc * kQkHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
-        kernels::launch_mla_q_absorb_rope_mxfp8(
-            ws_->d_q_b, L.attn.w_uk_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk),
-            L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
-            ws_->d_q_abs, ws_->d_q_pe, n, H_loc, prev_len,
-            cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+        const char* ex_env_a     = std::getenv("HY41_EXACT_BF16");
+        const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
+        const bool  ex_bf16_a    = (ex_env_a != nullptr && std::atoi(ex_env_a) != 0);
+        const bool  use_swa_unab = (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+        const bool  do_swa_unab  = (cfg_.world_size == 1) && (!L.attn.is_dsa) && (n > 16) && !ex_bf16_a && use_swa_unab &&
+                                   L.attn.w_uk_t_full_mx.valid() && L.attn.w_uv_full_mx.valid();
+        if (do_swa_unab) {
+            kernels::launch_rope_qb_inplace(ws_->d_q_b, d_inv_freq_swa_, n, H_loc, prev_len, stream_);
+        } else {
+            kernels::launch_mla_q_absorb_rope_mxfp8(
+                ws_->d_q_b, L.attn.w_uk_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk),
+                L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
+                ws_->d_q_abs, ws_->d_q_pe, n, H_loc, prev_len,
+                cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+        }
 
         if (L.attn.is_dsa) {
             DsaLayerState& dsa = state_.dsa[dsa_cursor++];
@@ -2015,10 +2025,27 @@ bool Hy41Engine::execute_forward_impl(
             kernels::launch_kv_append(ws_->d_c_kv_cur, ws_->d_k_pe_cur, swa.d_c_kv, swa.d_k_pe, n, prev_len, SwaLayerState::kRingCap, stream_);
             swa.len = prev_len + n;
             const char* fp8_env = std::getenv("HY41_MLA_FP8");
-            const char* ex_env  = std::getenv("HY41_EXACT_BF16");
-            const bool ex_bf16  = (ex_env != nullptr && std::atoi(ex_env) != 0);
-            const bool use_mla_fp8 = (n > 16) && !ex_bf16 && (fp8_env == nullptr || std::atoi(fp8_env) != 0);
-            if (use_mla_fp8) {
+            const bool use_mla_fp8 = (n > 16) && !ex_bf16_a && (fp8_env == nullptr || std::atoi(fp8_env) != 0);
+            if (do_swa_unab) {
+                const int win_pre = std::min(prev_len, kSlidingWindow);
+                const int kv_rows = win_pre + n;
+                kernels::launch_gather_swa_ring_to_packed(
+                    swa.d_c_kv, swa.d_k_pe, ws_->d_dp_swa_kv_win,
+                    prev_len - win_pre, kv_rows, SwaLayerState::kRingCap, stream_);
+                kernels::launch_unpack_swa_kv_split(
+                    ws_->d_dp_swa_kv_win, ws_->d_dp_swa_ckv, ws_->d_dp_swa_kpe, kv_rows, stream_);
+                kernels::launch_mxfp8_quantize_act(ws_->d_dp_swa_ckv, ws_->mx_ws, kv_rows, kKvLoraRank, stream_);
+                kernels::launch_mxfp8_linear(
+                    ws_->d_dp_swa_ckv, L.attn.w_uk_t_full_mx, nullptr, nullptr,
+                    ws_->d_dp_swa_k_nope, kv_rows, H_loc * kQkNopeDim, kKvLoraRank, ws_->mx_ws, cublas_, stream_, true);
+                kernels::launch_mxfp8_linear(
+                    ws_->d_dp_swa_ckv, L.attn.w_uv_full_mx, nullptr, nullptr,
+                    ws_->d_dp_swa_v, kv_rows, H_loc * kVHeadDim, kKvLoraRank, ws_->mx_ws, cublas_, stream_, true);
+                kernels::launch_swa_unabsorbed_fa_bf16(
+                    ws_->d_q_b, ws_->d_dp_swa_k_nope, ws_->d_dp_swa_kpe, ws_->d_dp_swa_v,
+                    reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks), ws_->d_gate, ws_->d_attn_out,
+                    n, H_loc, win_pre, kv_rows, kSlidingWindow, kMlaSoftmaxScale, stream_);
+            } else if (use_mla_fp8) {
                 const int win_pre = std::min(prev_len, kSlidingWindow);
                 kernels::launch_quant_kv_bf16_to_fp8(
                     swa.d_c_kv, swa.d_k_pe, ws_->d_kv_f8, ws_->d_kv_sc,
@@ -2037,9 +2064,11 @@ bool Hy41Engine::execute_forward_impl(
             }
         }
 
-        kernels::launch_mla_v_unembed_gate_mxfp8(
-            ws_->d_out_lat, L.attn.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), ws_->d_gate,
-            ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+        if (!do_swa_unab) {
+            kernels::launch_mla_v_unembed_gate_mxfp8(
+                ws_->d_out_lat, L.attn.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), ws_->d_gate,
+                ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+        }
         kernels::launch_mxfp8_linear(
             ws_->d_attn_out, L.attn.o_proj_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.o_proj_w), nullptr,
             ws_->d_branch_local, n, kHidden, H_loc * kVHeadDim, ws_->mx_ws, cublas_, stream_);
@@ -2503,7 +2532,7 @@ bool Hy41Engine::generate(
             const int rem_toks = params.max_tokens - static_cast<int>(out_ids.size());
             if (use_sam && rem_toks >= 5) {
                 sam.sync(state_.token_history);
-                const int sam_k = std::min(15, rem_toks);
+                const int sam_k = std::min((cfg_.world_size == 1) ? 7 : 15, rem_toks);
                 if (sam.propose(state_.token_history, next_tok, sam_min_match, sam_k, draft_toks) >= 5) {
                     used_sam = true;
                 }

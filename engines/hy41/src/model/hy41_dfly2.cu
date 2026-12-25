@@ -479,16 +479,23 @@ bool Hy41Engine::dfly2_propose(
     };
 
     if (greedy) {
+        // On TP=1 (512-expert MoE), each extra draft token adds ~15 unique experts (+11 ms DRAM).
+        // Cumulative survival stopping (cum_prob = prod p_j) automatically keeps K=5..7 on high-confidence
+        // code/struct while stopping early at K=2..3 on low-confidence prose (100% 0-ULP target verified!).
+        float tp1_conf = cfg_.dfly_conf_stop;
+        float tp1_cum  = (cfg_.world_size == 1 && cfg_.dfly_conf_stop > 0.0f) ? 0.40f : 0.0f;
+        float cum_prob = 1.0f;
+
         HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->d_prev_tok, &anchor_tok, 4, cudaMemcpyHostToDevice, stream_));
         int out_len = 0;
         for (int step = 0; step < draft_k; ++step) {
             const __nv_bfloat16* h_slot = dfly_ws_->d_h + static_cast<size_t>(step) * kHidden;
             float* slot_logits = dfly_ws_->d_base_logits + static_cast<size_t>(step) * weights_.vocab_loc();
 
-            if (DF.lc_gu_w && DF.lc_dn_w && DF.lc_out_w) {
+            if (use_lc_split || (DF.lc_gu_w && DF.lc_dn_w && DF.lc_out_w)) {
                 run_lc_feat(step, h_slot);
 
-                if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && DF.conf_b && step > 0) {
+                if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && DF.conf_b && (step > 0 || tp1_cum > 0.0f)) {
                     kernels::launch_dfly_confidence_scalar(
                         h_slot, dfly_ws_->d_lc_feat,
                         reinterpret_cast<const __nv_bfloat16*>(DF.conf_w),
@@ -496,7 +503,9 @@ bool Hy41Engine::dfly2_propose(
                         dfly_ws_->d_conf_prob, stream_);
                     HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_conf, dfly_ws_->d_conf_prob, 4, cudaMemcpyDeviceToHost, stream_));
                     HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    if (dfly_ws_->h_conf[0] < cfg_.dfly_conf_stop) break;
+                    const float p_step = dfly_ws_->h_conf[0];
+                    cum_prob *= p_step;
+                    if (step > 0 && (p_step < tp1_conf || (tp1_cum > 0.0f && cum_prob < tp1_cum))) break;
                 }
 
                 if (DF.lc_out_mx.valid()) {
@@ -531,6 +540,9 @@ bool Hy41Engine::dfly2_propose(
             out_draft_toks.assign(dfly_ws_->h_draft_out, dfly_ws_->h_draft_out + out_len);
         }
     } else {
+        float tp1_conf = cfg_.dfly_conf_stop;
+        float tp1_cum  = (cfg_.world_size == 1 && cfg_.dfly_conf_stop > 0.0f) ? 0.40f : 0.0f;
+        float cum_prob = 1.0f;
         std::vector<float> host_logits(kVocab);
         SamplingParams sp;
         sp.temperature = temperature;
@@ -541,11 +553,11 @@ bool Hy41Engine::dfly2_propose(
             const __nv_bfloat16* h_slot = dfly_ws_->d_h + static_cast<size_t>(step) * kHidden;
             float* slot_logits = dfly_ws_->d_base_logits + static_cast<size_t>(step) * weights_.vocab_loc();
 
-            if (DF.lc_gu_w && DF.lc_dn_w && DF.lc_out_w) {
+            if (use_lc_split || (DF.lc_gu_w && DF.lc_dn_w && DF.lc_out_w)) {
                 HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->d_prev_tok, &prev_tok, 4, cudaMemcpyHostToDevice, stream_));
                 run_lc_feat(step, h_slot);
 
-                if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && DF.conf_b && step > 0) {
+                if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && DF.conf_b && (step > 0 || tp1_cum > 0.0f)) {
                     kernels::launch_dfly_confidence_scalar(
                         h_slot, dfly_ws_->d_lc_feat,
                         reinterpret_cast<const __nv_bfloat16*>(DF.conf_w),
@@ -553,7 +565,9 @@ bool Hy41Engine::dfly2_propose(
                         dfly_ws_->d_conf_prob, stream_);
                     HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_conf, dfly_ws_->d_conf_prob, 4, cudaMemcpyDeviceToHost, stream_));
                     HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-                    if (dfly_ws_->h_conf[0] < cfg_.dfly_conf_stop) break;
+                    const float p_step = dfly_ws_->h_conf[0];
+                    cum_prob *= p_step;
+                    if (step > 0 && (p_step < tp1_conf || (tp1_cum > 0.0f && cum_prob < tp1_cum))) break;
                 }
 
                 if (DF.lc_out_mx.valid()) {

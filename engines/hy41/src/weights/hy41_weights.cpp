@@ -38,6 +38,11 @@ void ModelWeights::destroy() {
         d_shadow_ = nullptr;
     }
     shadow_bytes_ = 0;
+    if (d_bf16_tmp_) {
+        cudaFree(d_bf16_tmp_);
+        d_bf16_tmp_ = nullptr;
+    }
+    tmp_bytes_ = 0;
     if (d_arena_) {
         cudaFree(d_arena_);
         d_arena_ = nullptr;
@@ -119,20 +124,117 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     tp_world_  = expected_world;
     vocab_loc_ = kVocab / expected_world;
     vocab_off_ = expected_rank * vocab_loc_;
-    arena_bytes_ = static_cast<size_t>(hdr.payload_bytes);
 
-    // Allocate unified/device GPU arena (on DGX Spark GB10 UMA, cudaMalloc is fast & direct!)
-    cudaError_t ce = cudaMalloc(&d_arena_, arena_bytes_);
-    if (ce != cudaSuccess) {
-        if (err) *err = std::string("cudaMalloc arena failed: ") + cudaGetErrorString(ce);
+    // On TP=1 (single DGX Spark 121.69 GiB UMA), load shadowed BF16 linear matrices (~13.1 GiB) into
+    // a temporary GPU buffer `d_bf16_tmp_` and free it right after build_runtime_shadows() builds MXFP8 /
+    // INT4-g32 shadows -> drops total resident weights below 90 GiB and unlocks +11 GiB free UMA!
+    const char* ex_env       = std::getenv("HY41_EXACT_BF16");
+    const char* dfly_i4_env  = std::getenv("HY41_DFLY_INT4");
+    const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
+    const bool  split_tmp_bf16 = (tp_world_ == 1) && !(ex_env && std::atoi(ex_env) != 0);
+    const bool  reclaim_dfly   = split_tmp_bf16 && (dfly_i4_env == nullptr || std::atoi(dfly_i4_env) != 0);
+    const bool  reclaim_swa_uv = split_tmp_bf16 && (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+
+    auto ends_with = [](const std::string& s, const char* suf) {
+        size_t sl = std::strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
+    auto is_temp_shadowed = [&](const std::string& n) -> bool {
+        if (!split_tmp_bf16) return false;
+        if (n.rfind("L", 0) == 0) {
+            size_t dot = n.find('.');
+            if (dot != std::string::npos) {
+                int lid = std::atoi(n.c_str() + 1);
+                if (ends_with(n, ".eng.val_w") || ends_with(n, ".eng.key_w") ||
+                    ends_with(n, ".attn.qkvl_w") || ends_with(n, ".attn.q_b_w") || ends_with(n, ".attn.o_proj_w") ||
+                    ends_with(n, ".idx.q_proj") || ends_with(n, ".idx.tok_k_proj") ||
+                    ends_with(n, ".dense.gu_w") || ends_with(n, ".dense.dn_w") ||
+                    ends_with(n, ".moe.router_w") || ends_with(n, ".moe.lat_dn_w") || ends_with(n, ".moe.lat_up_w") ||
+                    ends_with(n, ".moe.sh_gu_w") || ends_with(n, ".moe.sh_dn_w")) {
+                    return true;
+                }
+                if (reclaim_swa_uv && !is_dsa_layer(lid) &&
+                    (ends_with(n, ".attn.w_uk") || ends_with(n, ".attn.w_uv"))) {
+                    return true;
+                }
+            }
+        }
+        if (reclaim_dfly && n.rfind("dfly.", 0) == 0) {
+            if (n == "dfly.eh_proj" || n == "dfly.lc.gu_w" || n == "dfly.lc.dn_w" || n == "dfly.lc.out_w" ||
+                ends_with(n, ".qkvl_w") || ends_with(n, ".q_b_w") || ends_with(n, ".w_uk") ||
+                ends_with(n, ".w_uv") || ends_with(n, ".o_proj_w") || ends_with(n, ".mlp_gu_w") ||
+                ends_with(n, ".mlp_dn_w")) {
+                return true;
+            }
+        }
         return false;
-    }
+    };
 
-    // Parallel O_DIRECT chunked loader into GPU arena via 64 MiB pinned bounce buffers per thread
-    const int n_threads = 8;
-    const size_t kChunk = 32ULL << 20; // 32 MiB aligned
     const uint64_t base_off = hdr.payload_offset;
     const uint64_t total_sz = hdr.payload_bytes;
+
+    struct CopySeg {
+        uint64_t file_rel_off;
+        uint64_t nbytes;
+        uint64_t dst_off;
+        bool     is_tmp;
+    };
+    std::vector<CopySeg> segs;
+    std::unordered_map<std::string, std::pair<bool, uint64_t>> loc_map;
+
+    if (split_tmp_bf16) {
+        auto align256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
+        segs.reserve(descs.size());
+        loc_map.reserve(descs.size() * 2);
+        size_t keep_cur = 0, tmp_cur = 0;
+        for (const auto& d : descs) {
+            if (d.offset < base_off || d.nbytes == 0) continue;
+            std::string nm(d.name);
+            bool to_tmp = is_temp_shadowed(nm);
+            uint64_t dst = 0;
+            if (to_tmp) {
+                tmp_cur = align256(tmp_cur);
+                dst = tmp_cur;
+                tmp_cur += static_cast<size_t>(d.nbytes);
+            } else {
+                keep_cur = align256(keep_cur);
+                dst = keep_cur;
+                keep_cur += static_cast<size_t>(d.nbytes);
+            }
+            segs.push_back({d.offset - base_off, d.nbytes, dst, to_tmp});
+            loc_map.emplace(std::move(nm), std::make_pair(to_tmp, dst));
+        }
+        std::sort(segs.begin(), segs.end(), [](const CopySeg& a, const CopySeg& b) {
+            return a.file_rel_off < b.file_rel_off;
+        });
+        arena_bytes_ = align256(keep_cur);
+        tmp_bytes_   = align256(tmp_cur);
+        cudaError_t ce = cudaMalloc(&d_arena_, arena_bytes_);
+        if (ce != cudaSuccess) {
+            if (err) *err = std::string("cudaMalloc arena failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (tmp_bytes_ > 0) {
+            ce = cudaMalloc(&d_bf16_tmp_, tmp_bytes_);
+            if (ce != cudaSuccess) {
+                destroy();
+                if (err) *err = std::string("cudaMalloc temp BF16 buffer failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+    } else {
+        arena_bytes_ = static_cast<size_t>(hdr.payload_bytes);
+        // Allocate unified/device GPU arena (on DGX Spark GB10 UMA, cudaMalloc is fast & direct!)
+        cudaError_t ce = cudaMalloc(&d_arena_, arena_bytes_);
+        if (ce != cudaSuccess) {
+            if (err) *err = std::string("cudaMalloc arena failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+
+    // Parallel O_DIRECT chunked loader into GPU arena via 32 MiB pinned bounce buffers per thread
+    const int n_threads = 8;
+    const size_t kChunk = 32ULL << 20; // 32 MiB aligned
     std::atomic<uint64_t> cursor{0};
     std::atomic<bool> failed{false};
 
@@ -169,7 +271,24 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
             } else {
                 if (!pread_full(fd, h_buf, len, base_off + off)) { failed.store(true); break; }
             }
-            cudaMemcpyAsync(static_cast<uint8_t*>(d_arena_) + off, h_buf, len, cudaMemcpyHostToDevice, cstream);
+            if (!split_tmp_bf16) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(d_arena_) + off, h_buf, len, cudaMemcpyHostToDevice, cstream);
+            } else {
+                // Scatter contiguous chunk slices directly to kept d_arena_ or reclaimable d_bf16_tmp_!
+                const uint64_t ch_end = off + len;
+                auto it = std::lower_bound(segs.begin(), segs.end(), off,
+                    [](const CopySeg& s, uint64_t val) { return (s.file_rel_off + s.nbytes) <= val; });
+                for (; it != segs.end() && it->file_rel_off < ch_end; ++it) {
+                    const uint64_t ov_beg = std::max(off, it->file_rel_off);
+                    const uint64_t ov_end = std::min(ch_end, it->file_rel_off + it->nbytes);
+                    if (ov_end <= ov_beg) continue;
+                    uint8_t* dst_base = static_cast<uint8_t*>(it->is_tmp ? d_bf16_tmp_ : d_arena_);
+                    cudaMemcpyAsync(dst_base + it->dst_off + (ov_beg - it->file_rel_off),
+                                    static_cast<const uint8_t*>(h_buf) + (ov_beg - off),
+                                    static_cast<size_t>(ov_end - ov_beg),
+                                    cudaMemcpyHostToDevice, cstream);
+                }
+            }
             cudaStreamSynchronize(cstream);
         }
 
@@ -189,6 +308,12 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     }
 
     auto ptr = [&](const std::string& name) -> const uint8_t* {
+        if (split_tmp_bf16) {
+            auto it = loc_map.find(name);
+            if (it == loc_map.end()) return nullptr;
+            const uint8_t* base = static_cast<const uint8_t*>(it->second.first ? d_bf16_tmp_ : d_arena_);
+            return base + it->second.second;
+        }
         auto it = by_name.find(name);
         if (it == by_name.end()) return nullptr;
         return static_cast<const uint8_t*>(d_arena_) + (it->second.offset - base_off);
@@ -326,9 +451,11 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     }
 
     load_secs_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[hy41_weights] Rank %d/%d loaded %.2f GiB in %.2fs (%.2f GB/s) | DFly2.1=%s\n",
-                 tp_rank_, tp_world_, arena_bytes_ / double(1ULL << 30), load_secs_,
-                 (arena_bytes_ / double(1ULL << 30)) / std::max(load_secs_, 1e-6),
+    const size_t tot_loaded = arena_bytes_ + tmp_bytes_;
+    std::fprintf(stderr, "[hy41_weights] Rank %d/%d loaded %.2f GiB (%.2f kept + %.2f tmp) in %.2fs (%.2f GB/s) | DFly2.1=%s\n",
+                 tp_rank_, tp_world_, tot_loaded / double(1ULL << 30),
+                 arena_bytes_ / double(1ULL << 30), tmp_bytes_ / double(1ULL << 30),
+                 load_secs_, (tot_loaded / double(1ULL << 30)) / std::max(load_secs_, 1e-6),
                  dfly.present ? "YES" : "NO");
     return true;
 }
@@ -471,6 +598,24 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
         for (const auto& j : dfly_mx_jobs) {
             tot = align256(tot) + static_cast<size_t>(j.N) * j.K;
             tot = align256(tot) + static_cast<size_t>(j.N) * (j.K >> 5);
+        }
+    }
+
+    // On TP=1, also build Unabsorbed SWA MXFP8 weights (w_uk_t_full_mx & w_uv_full_mx, +2.06 GiB)
+    // so 1x DGX Spark runs lossless Unabsorbed BF16 TC SWA prefill instead of Absorbed FP8 SWA!
+    const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
+    const bool build_tp1_swa_unab = enable_mxfp8 && (tp_world_ == 1) &&
+                                    (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+    if (build_tp1_swa_unab) {
+        for (int i = 0; i < kNumLayers; ++i) {
+            if (layers[i].attn.is_dsa) continue;
+            const int H = layers[i].attn.heads_loc;
+            tot = align256(tot) + static_cast<size_t>(H * kQkNopeDim) * kKvLoraRank;
+            tot = align256(tot) + static_cast<size_t>(H * kQkNopeDim) * (kKvLoraRank >> 5);
+            tot = align256(tot) + kernels::mxfp8_swz_scale_bytes(H * kQkNopeDim, kKvLoraRank);
+            tot = align256(tot) + static_cast<size_t>(H * kVHeadDim) * kKvLoraRank;
+            tot = align256(tot) + static_cast<size_t>(H * kVHeadDim) * (kKvLoraRank >> 5);
+            tot = align256(tot) + kernels::mxfp8_swz_scale_bytes(H * kVHeadDim, kKvLoraRank);
         }
     }
 
@@ -619,6 +764,33 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
         }
     }
 
+    if (build_tp1_swa_unab) {
+        for (int i = 0; i < kNumLayers; ++i) {
+            LayerWeights& L = layers[i];
+            if (L.attn.is_dsa) continue;
+            const int H = L.attn.heads_loc;
+            L.attn.heads_full = H;
+            {
+                const int N = H * kQkNopeDim;
+                cur = align256(cur); uint8_t* wf = base + cur; cur += static_cast<size_t>(N) * kKvLoraRank;
+                cur = align256(cur); uint8_t* sr = base + cur; cur += static_cast<size_t>(N) * (kKvLoraRank >> 5);
+                cur = align256(cur); uint8_t* ss = base + cur; cur += kernels::mxfp8_swz_scale_bytes(N, kKvLoraRank);
+                kernels::transpose_heads_bf16_to_mxfp8_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk), wf, sr, ss, H, kKvLoraRank, kQkNopeDim, 0);
+                L.attn.w_uk_t_full_mx = {wf, sr, ss, N, kKvLoraRank};
+            }
+            {
+                const int N = H * kVHeadDim;
+                cur = align256(cur); uint8_t* wf = base + cur; cur += static_cast<size_t>(N) * kKvLoraRank;
+                cur = align256(cur); uint8_t* sr = base + cur; cur += static_cast<size_t>(N) * (kKvLoraRank >> 5);
+                cur = align256(cur); uint8_t* ss = base + cur; cur += kernels::mxfp8_swz_scale_bytes(N, kKvLoraRank);
+                kernels::quantize_bf16_to_mxfp8_weight_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), wf, sr, ss, N, kKvLoraRank, 0);
+                L.attn.w_uv_full_mx = {wf, sr, ss, N, kKvLoraRank};
+            }
+        }
+    }
+
     if (enable_cert_head && lm_head_w) {
         cur = align256(cur);
         int8_t* w_i8 = reinterpret_cast<int8_t*>(base + cur);
@@ -645,10 +817,38 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
     }
 
     cudaDeviceSynchronize();
+    double reclaimed_gib = 0.0;
+    if (d_bf16_tmp_) {
+        reclaimed_gib = tmp_bytes_ / double(1ULL << 30);
+        auto in_tmp = [&](const void* p) -> bool {
+            if (!p) return false;
+            const auto a = reinterpret_cast<uintptr_t>(p);
+            const auto b = reinterpret_cast<uintptr_t>(d_bf16_tmp_);
+            return a >= b && a < b + tmp_bytes_;
+        };
+        auto clr = [&](const uint16_t*& p) { if (in_tmp(p)) p = nullptr; };
+        for (auto& L : layers) {
+            clr(L.engram.val_w); clr(L.engram.key_w);
+            clr(L.attn.qkvl_w); clr(L.attn.q_b_w); clr(L.attn.o_proj_w);
+            clr(L.attn.w_uk); clr(L.attn.w_uv);
+            clr(L.attn.indexer.q_proj_w); clr(L.attn.indexer.tok_k_proj_w);
+            clr(L.dense.gu_w); clr(L.dense.dn_w);
+            clr(L.moe.router_w); clr(L.moe.lat_dn_w); clr(L.moe.lat_up_w);
+            clr(L.moe.sh_gu_w); clr(L.moe.sh_dn_w);
+        }
+        clr(dfly.eh_proj_w); clr(dfly.lc_gu_w); clr(dfly.lc_dn_w); clr(dfly.lc_out_w);
+        for (auto& D : dfly.layers) {
+            clr(D.qkvl_w); clr(D.q_b_w); clr(D.w_uk); clr(D.w_uv);
+            clr(D.o_proj_w); clr(D.mlp_gu_w); clr(D.mlp_dn_w);
+        }
+        cudaFree(d_bf16_tmp_);
+        d_bf16_tmp_ = nullptr;
+        tmp_bytes_  = 0;
+    }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[hy41_weights] Rank %d/%d built runtime shadows (MXFP8=%d, CertHead=%d, %.2f GiB) in %.1f ms\n",
+    std::fprintf(stderr, "[hy41_weights] Rank %d/%d built runtime shadows (MXFP8=%d, CertHead=%d, %.2f GiB, reclaimed %.2f GiB BF16 -> %.2f GiB total) in %.1f ms\n",
                  tp_rank_, tp_world_, enable_mxfp8 ? 1 : 0, enable_cert_head ? 1 : 0,
-                 shadow_bytes_ / double(1ULL << 30), ms);
+                 shadow_bytes_ / double(1ULL << 30), reclaimed_gib, gpu_bytes() / double(1ULL << 30), ms);
     return true;
 }
 

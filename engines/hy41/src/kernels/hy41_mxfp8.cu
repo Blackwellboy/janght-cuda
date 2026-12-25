@@ -122,10 +122,8 @@ __device__ __forceinline__ float ue8m0_to_f32(uint8_t s) {
     return (s == 0u || s == 255u) ? 0.0f : __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
-// Dot 8 FP8 weights (uint2 = 8 bytes) with 8 BF16 activations (uint4 = 16 bytes)
-__device__ __forceinline__ float dot8_fp8_bf16(uint2 w8, uint4 x8) {
-    float xf[8];
-    unpack8_bf16(x8, xf);
+// Dot 8 FP8 weights (uint2 = 8 bytes) with 8 unpacked FP32 activations
+__device__ __forceinline__ float dot8_fp8_f32x8(uint2 w8, const float (&xf)[8]) {
     float2 p0 = e4m3x2_to_f32x2(w8.x & 0xFFFFu);
     float2 p1 = e4m3x2_to_f32x2(w8.x >> 16);
     float2 p2 = e4m3x2_to_f32x2(w8.y & 0xFFFFu);
@@ -140,6 +138,13 @@ __device__ __forceinline__ float dot8_fp8_bf16(uint2 w8, uint4 x8) {
     s = fmaf(p3.x, xf[6], s);
     s = fmaf(p3.y, xf[7], s);
     return s;
+}
+
+// Dot 8 FP8 weights (uint2 = 8 bytes) with 8 BF16 activations (uint4 = 16 bytes)
+__device__ __forceinline__ float dot8_fp8_bf16(uint2 w8, uint4 x8) {
+    float xf[8];
+    unpack8_bf16(x8, xf);
+    return dot8_fp8_f32x8(w8, xf);
 }
 
 // Dot 32 FP8 weights (2 x uint4) with 32 BF16 activations (4 x uint4) scaled by UE8M0
@@ -295,15 +300,35 @@ void k_mxfp8_gemv_m1(
     float acc0 = 0.0f, acc1 = 0.0f;
     for (int b = lane; b < k_blk; b += 32) {
         const uint4* xp = x_u4 + b * 4;
-        uint4 w0_lo = ld_cs_u4(&wp0[b * 2]);
-        uint4 w0_hi = ld_cs_u4(&wp0[b * 2 + 1]);
-        uint8_t s0  = __ldg(&sp0[b]);
-        acc0 = __fadd_rn(acc0, dot32_mxfp8_bf16(w0_lo, w0_hi, s0, xp));
+        // Issue BOTH rows' weight & scale loads upfront to double DRAM MLP!
+        const uint4   w0_lo = ld_cs_u4(&wp0[b * 2]);
+        const uint4   w0_hi = ld_cs_u4(&wp0[b * 2 + 1]);
+        const uint8_t s0    = __ldg(&sp0[b]);
+        const uint4   w1_lo = has_n1 ? ld_cs_u4(&wp1[b * 2])     : make_uint4(0u, 0u, 0u, 0u);
+        const uint4   w1_hi = has_n1 ? ld_cs_u4(&wp1[b * 2 + 1]) : make_uint4(0u, 0u, 0u, 0u);
+        const uint8_t s1    = has_n1 ? __ldg(&sp1[b])            : 0u;
+
+        // Unpack each 8-BF16 chunk ONCE and reuse for BOTH row 0 and row 1 (bit-identical tree to dot32_mxfp8_bf16!)
+        float xf[8];
+        unpack8_bf16(__ldg(&xp[0]), xf);
+        float p0_0 = dot8_fp8_f32x8(make_uint2(w0_lo.x, w0_lo.y), xf);
+        float p1_0 = has_n1 ? dot8_fp8_f32x8(make_uint2(w1_lo.x, w1_lo.y), xf) : 0.0f;
+
+        unpack8_bf16(__ldg(&xp[1]), xf);
+        float p0_1 = dot8_fp8_f32x8(make_uint2(w0_lo.z, w0_lo.w), xf);
+        float p1_1 = has_n1 ? dot8_fp8_f32x8(make_uint2(w1_lo.z, w1_lo.w), xf) : 0.0f;
+
+        unpack8_bf16(__ldg(&xp[2]), xf);
+        float p0_2 = dot8_fp8_f32x8(make_uint2(w0_hi.x, w0_hi.y), xf);
+        float p1_2 = has_n1 ? dot8_fp8_f32x8(make_uint2(w1_hi.x, w1_hi.y), xf) : 0.0f;
+
+        unpack8_bf16(__ldg(&xp[3]), xf);
+        float p0_3 = dot8_fp8_f32x8(make_uint2(w0_hi.z, w0_hi.w), xf);
+        float p1_3 = has_n1 ? dot8_fp8_f32x8(make_uint2(w1_hi.z, w1_hi.w), xf) : 0.0f;
+
+        acc0 = __fadd_rn(acc0, __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(p0_0, p0_1), p0_2), p0_3), ue8m0_to_f32(s0)));
         if (has_n1) {
-            uint4 w1_lo = ld_cs_u4(&wp1[b * 2]);
-            uint4 w1_hi = ld_cs_u4(&wp1[b * 2 + 1]);
-            uint8_t s1  = __ldg(&sp1[b]);
-            acc1 = __fadd_rn(acc1, dot32_mxfp8_bf16(w1_lo, w1_hi, s1, xp));
+            acc1 = __fadd_rn(acc1, __fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(p1_0, p1_1), p1_2), p1_3), ue8m0_to_f32(s1)));
         }
     }
     acc0 = warp_sum(acc0);
@@ -321,8 +346,8 @@ void k_mxfp8_gemv_m1(
 }
 
 // ============================================================================
-// 3. M == 2..16 Weight-Reusing MXFP8 GEMM (Reads W ONCE for all MT rows!)
-//    Bit-exact same per-lane K-block accumulation order as k_mxfp8_gemv_m1!
+// 3. M == 2..16 Weight-Reusing MXFP8 GEMM (Reads & Dequantizes W ONCE for all MT rows!)
+//    Bit-exact same per-lane K-block accumulation order as k_mxfp8_gemv_m1 -> 0-ULP!
 // ============================================================================
 
 template <int MT, typename OutT, bool HAS_BIAS>
@@ -351,15 +376,53 @@ void k_mxfp8_gemm_small_m(
     #pragma unroll
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
+    auto unpack8_fp8 = [](uint2 w8, float (&wf)[8]) {
+        float2 p0 = e4m3x2_to_f32x2(w8.x & 0xFFFFu);
+        float2 p1 = e4m3x2_to_f32x2(w8.x >> 16);
+        float2 p2 = e4m3x2_to_f32x2(w8.y & 0xFFFFu);
+        float2 p3 = e4m3x2_to_f32x2(w8.y >> 16);
+        wf[0] = p0.x; wf[1] = p0.y; wf[2] = p1.x; wf[3] = p1.y;
+        wf[4] = p2.x; wf[5] = p2.y; wf[6] = p3.x; wf[7] = p3.y;
+    };
+
     for (int b = lane; b < k_blk; b += 32) {
         const uint4 w_lo = ld_cs_u4(&wp[b * 2]);
         const uint4 w_hi = ld_cs_u4(&wp[b * 2 + 1]);
-        const uint8_t sc = __ldg(&sp[b]);
+        const float sc   = ue8m0_to_f32(__ldg(&sp[b]));
+
+        float blk_sum[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) blk_sum[m] = 0.0f;
+
+        // Dequantize each 8-FP8 chunk ONCE and dot against ALL MT rows (MTx fewer FP8->F32 converts!)
+        #pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            uint2 w8;
+            if (ch == 0)      w8 = make_uint2(w_lo.x, w_lo.y);
+            else if (ch == 1) w8 = make_uint2(w_lo.z, w_lo.w);
+            else if (ch == 2) w8 = make_uint2(w_hi.x, w_hi.y);
+            else              w8 = make_uint2(w_hi.z, w_hi.w);
+            float wf[8];
+            unpack8_fp8(w8, wf);
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m0 + m < M) {
+                    const uint4 x8 = __ldg(&x_u4[static_cast<size_t>(m0 + m) * k8 + b * 4 + ch]);
+                    float xf[8];
+                    unpack8_bf16(x8, xf);
+                    float d = 0.0f;
+                    d = fmaf(wf[0], xf[0], d); d = fmaf(wf[1], xf[1], d);
+                    d = fmaf(wf[2], xf[2], d); d = fmaf(wf[3], xf[3], d);
+                    d = fmaf(wf[4], xf[4], d); d = fmaf(wf[5], xf[5], d);
+                    d = fmaf(wf[6], xf[6], d); d = fmaf(wf[7], xf[7], d);
+                    blk_sum[m] = (ch == 0) ? d : __fadd_rn(blk_sum[m], d);
+                }
+            }
+        }
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             if (m0 + m < M) {
-                const uint4* xp = x_u4 + static_cast<size_t>(m0 + m) * k8 + b * 4;
-                acc[m] = __fadd_rn(acc[m], dot32_mxfp8_bf16(w_lo, w_hi, sc, xp));
+                acc[m] = __fadd_rn(acc[m], __fmul_rn(blk_sum[m], sc));
             }
         }
     }
@@ -1464,6 +1527,18 @@ void launch_mxfp8_linear(
         else        k_mxfp8_gemm_small_m<5, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y, M, N, K);
         return;
     }
+    if (M == 6) {
+        dim3 grid((N + 3) / 4, 1);
+        if (d_bias) k_mxfp8_gemm_small_m<6, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, d_bias, d_y, M, N, K);
+        else        k_mxfp8_gemm_small_m<6, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y, M, N, K);
+        return;
+    }
+    if (M == 7) {
+        dim3 grid((N + 3) / 4, 1);
+        if (d_bias) k_mxfp8_gemm_small_m<7, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, d_bias, d_y, M, N, K);
+        else        k_mxfp8_gemm_small_m<7, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y, M, N, K);
+        return;
+    }
     if (M <= 16) {
         dim3 grid((N + 3) / 4, (M + 7) / 8);
         if (d_bias) k_mxfp8_gemm_small_m<8, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, d_bias, d_y, M, N, K);
@@ -1510,6 +1585,14 @@ void launch_mxfp8_linear_f32_out(
     }
     if (M == 5) {
         k_mxfp8_gemm_small_m<5, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y_f32, M, N, K);
+        return;
+    }
+    if (M == 6) {
+        k_mxfp8_gemm_small_m<6, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y_f32, M, N, K);
+        return;
+    }
+    if (M == 7) {
+        k_mxfp8_gemm_small_m<7, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y_f32, M, N, K);
         return;
     }
     if (M <= 16) {

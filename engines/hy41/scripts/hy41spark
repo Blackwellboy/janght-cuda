@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ============================================================================
-# hy41spark — 1-Command CLI for Hy4.1-flash NVFP4 on 2x or 4x NVIDIA DGX Spark
+# hy41spark — 1-Command CLI for Hy4.1-flash NVFP4 on 1x, 2x, or 4x NVIDIA DGX Spark
 #
 # Usage:
 #   hy41spark discover
-#   hy41spark pack  --model <hf_dir> --out <pack_dir> --tp <2|4> [--skip-engram]
-#   hy41spark start --pack <pack_dir> --tp <2|4> [--peers r0,r1,...] [--port 8000]
-#   hy41spark stop  [--peers r0,r1,...]
+#   hy41spark pack  --model <hf_dir> --out <pack_dir> --tp <1|2|4> [--skip-engram]
+#   hy41spark start --pack <pack_dir> --tp <1|2|4> [--peers r0,r1,...] [--port 8000]
+#   hy41spark stop  [--tp <1|2|4>] [--peers r0,r1,...]
 #   hy41spark status [--port 8000]
-#   hy41spark bench --pack <pack_dir> --tp <2|4> [--peers r0,r1,...] [--all]
+#   hy41spark bench --pack <pack_dir> --tp <1|2|4> [--peers r0,r1,...] [--all]
 # ============================================================================
 set -euo pipefail
 
@@ -72,7 +72,7 @@ case "$CMD" in
     ;;
 
   pack)
-    [[ -z "$MODEL_DIR" || -z "$PACK_DIR" ]] && { echo "Need --model <dir> --out <dir> --tp <2|4>"; exit 1; }
+    [[ -z "$MODEL_DIR" || -z "$PACK_DIR" ]] && { echo "Need --model <dir> --out <dir> --tp <1|2|4>"; exit 1; }
     ARGS=(--model "$MODEL_DIR" --out "$PACK_DIR" --tp "$TP")
     [[ -n "$ENGRAM_DIR" ]] && ARGS+=(--engram-dir "$ENGRAM_DIR")
     exec "$BIN_DIR/hy41_pack" "${ARGS[@]}" "${EXTRA_ARGS[@]}"
@@ -92,11 +92,15 @@ case "$CMD" in
     ;;
 
   start)
-    [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <2|4>"; exit 1; }
-    PEERS_ARG="$(build_peers_arg)"
-    R0_PEER_IP="${IPS[1]:-${IPS[0]}}"
+    [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <1|2|4>"; exit 1; }
     E_ARG=()
     [[ -n "$ENGRAM_DIR" ]] && E_ARG=(--engram-dir "$ENGRAM_DIR")
+    if [[ "$TP" -le 1 ]]; then
+      echo "[hy41spark] Launching single-node server on :$PORT (TP=1)..."
+      exec "$BIN_DIR/hy41_serve" --pack "$PACK_DIR" "${E_ARG[@]}" --tp 1 --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" --conf-stop "$CONF_STOP" --port "$PORT" "${EXTRA_ARGS[@]}"
+    fi
+    PEERS_ARG="$(build_peers_arg)"
+    R0_PEER_IP="${IPS[1]:-${IPS[0]}}"
 
     for ((r=1; r<TP; r++)); do
       h="${HOSTS[$r]}"
@@ -108,11 +112,14 @@ case "$CMD" in
     ;;
 
   bench)
-    [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <2|4>"; exit 1; }
-    PEERS_ARG="$(build_peers_arg)"
-    R0_PEER_IP="${IPS[1]:-${IPS[0]}}"
+    [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <1|2|4>"; exit 1; }
     E_ARG=()
     [[ -n "$ENGRAM_DIR" ]] && E_ARG=(--engram-dir "$ENGRAM_DIR")
+    if [[ "$TP" -le 1 ]]; then
+      exec "$BIN_DIR/hy41_bench" --pack "$PACK_DIR" "${E_ARG[@]}" --tp 1 --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" --conf-stop "$CONF_STOP" "${EXTRA_ARGS[@]}"
+    fi
+    PEERS_ARG="$(build_peers_arg)"
+    R0_PEER_IP="${IPS[1]:-${IPS[0]}}"
 
     for ((r=1; r<TP; r++)); do
       h="${HOSTS[$r]}"
@@ -127,7 +134,7 @@ case "$CMD" in
     ;;
 
   *)
-    echo "Usage: hy41spark <discover|pack|start|stop|status|bench> --tp <2|4> ..."
+    echo "Usage: hy41spark <discover|pack|start|stop|status|bench> --tp <1|2|4> ..."
     exit 1
     ;;
 esac

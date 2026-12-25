@@ -613,11 +613,15 @@ bool EngramProvider::init(
             }
             ++ssd_cnt;
         }
-        // If any slot remains on SSD and we have extra RAM, bump LRU up to 4 GiB!
-        if (ssd_cnt > 0 && avail >= (12ULL << 30) && cfg.lru_bytes < (4ULL << 30)) {
-            const size_t big_lru = 4ULL << 30;
-            const size_t per_sh = (big_lru / (kRowBytes + 48)) / Impl::kLruShards;
-            for (int i = 0; i < Impl::kLruShards; ++i) impl_->lru[i].cap_rows = per_sh;
+        // If any slot remains on SSD and we have extra RAM, scale LRU dynamically (up to 6 GiB on TP=1)!
+        size_t active_lru_bytes = cfg.lru_bytes;
+        if (ssd_cnt > 0 && avail >= (12ULL << 30)) {
+            const size_t target_lru = (avail >= (16ULL << 30)) ? (6ULL << 30) : (4ULL << 30);
+            if (target_lru > active_lru_bytes) {
+                active_lru_bytes = target_lru;
+                const size_t per_sh = (active_lru_bytes / (kRowBytes + 48)) / Impl::kLruShards;
+                for (int i = 0; i < Impl::kLruShards; ++i) impl_->lru[i].cap_rows = per_sh;
+            }
         }
         if (ssd_cnt > 0) {
             int n_th = std::max(2, std::min(cfg.io_threads, 8));
@@ -627,10 +631,10 @@ bool EngramProvider::init(
             impl_->keepalive_thread = std::thread([this]() { impl_->keepalive_loop(); });
         }
         double ram_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ram0).count();
-        std::fprintf(stderr, "[hy41_engram] Rank %d/%d Engram ready: %d RAM-resident (%.1f GiB in %.2fs) + %d SSD io_uring\n",
+        std::fprintf(stderr, "[hy41_engram] Rank %d/%d Engram ready: %d RAM-resident (%.1f GiB in %.2fs) + %d SSD io_uring (LRU %.1f GiB)\n",
                      cfg.rank, cfg.world_size, ram_cnt,
                      (impl_->ram_bytes[0] + impl_->ram_bytes[1] + impl_->ram_bytes[2] + impl_->ram_bytes[3]) / double(1ULL << 30),
-                     ram_s, ssd_cnt);
+                     ram_s, ssd_cnt, active_lru_bytes / double(1ULL << 30));
     }
     active_ = true;
     return true;

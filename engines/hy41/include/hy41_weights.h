@@ -258,7 +258,7 @@ public:
     int tp_world() const noexcept { return tp_world_; }
     int vocab_loc() const noexcept { return vocab_loc_; }
     int vocab_off() const noexcept { return vocab_off_; }
-    size_t gpu_bytes() const noexcept { return arena_bytes_ + shadow_bytes_ + dp_bytes_; }
+    size_t gpu_bytes() const noexcept { return arena_bytes_ + tmp_bytes_ + shadow_bytes_ + dp_bytes_; }
     double load_seconds() const noexcept { return load_secs_; }
 
     // Global trunk
@@ -278,6 +278,8 @@ public:
 private:
     void*  d_arena_      = nullptr;
     size_t arena_bytes_  = 0;
+    void*  d_bf16_tmp_   = nullptr;
+    size_t tmp_bytes_    = 0;
     void*  d_shadow_     = nullptr;
     size_t shadow_bytes_ = 0;
     void*  d_dp_arena_   = nullptr;
