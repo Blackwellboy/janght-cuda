@@ -1218,8 +1218,8 @@ struct DirectComm::Impl {
                 off1[p] = static_cast<size_t>(p) * c1; len1[p] = (p + 1 < P) ? c1 : (s1 - off1[p]);
             }
             for (int p = 0; p < P; ++p) {
-                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, S + off0[p], slot, kPeerCcw, S + off0[p], len0[p], 0u, false, true) ||
-                    !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, S + off1[p], slot, kPeerCw,  S + off1[p], len1[p], 0u, false, true)) return false;
+                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, S + off0[p], slot, kPeerCcw, S + off0[p], len0[p], 0u, false, false) ||
+                    !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, S + off1[p], slot, kPeerCw,  S + off1[p], len1[p], 0u, false, false)) return false;
             }
             if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, S, 2u, false, true) ||
                 !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, S, 2u, false, true)) return false;
@@ -1230,7 +1230,7 @@ struct DirectComm::Impl {
                     if (tp4_dir_has_hop(ccw_rails, tp4_ccw_n, len0[rel_cw], 0u, false)) {
                         if (!tp4_dir_consume_hop(ccw_rails, tp4_ccw_n, len0[rel_cw], 0u, false)) return false;
                         dma_fence();
-                        if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S + off0[rel_cw], slot, kPeerOpp, off0[rel_cw], len0[rel_cw], 1u, false, true)) return false;
+                        if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S + off0[rel_cw], slot, kPeerOpp, off0[rel_cw], len0[rel_cw], 1u, false, rel_cw == P - 1)) return false;
                         ++rel_cw;
                     }
                 }
@@ -1239,7 +1239,7 @@ struct DirectComm::Impl {
                     if (tp4_dir_has_hop(cw_rails, tp4_cw_n, len1[rel_ccw], 0u, false)) {
                         if (!tp4_dir_consume_hop(cw_rails, tp4_cw_n, len1[rel_ccw], 0u, false)) return false;
                         dma_fence();
-                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S + off1[rel_ccw], slot, kPeerOpp, s0 + off1[rel_ccw], len1[rel_ccw], 1u, false, true)) return false;
+                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S + off1[rel_ccw], slot, kPeerOpp, s0 + off1[rel_ccw], len1[rel_ccw], 1u, false, rel_ccw == P - 1)) return false;
                         ++rel_ccw;
                     }
                 }
