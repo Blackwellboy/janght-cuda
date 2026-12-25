@@ -2969,9 +2969,11 @@ void launch_absorbed_flash_mla(
         int num_splits = 16;
         if (!d_pos_ptr && !d_topk_ptr) {
             int max_k = d_sparse_ids ? topk : ((window > 0) ? min(prev_len + M, window) : (prev_len + M));
+            // Rows of one step pick their stride alone: a first row still at <=512 KV (stride 32) needs all 16 splits when the last row is past 512
+            int min_k = d_sparse_ids ? topk : ((window > 0) ? min(prev_len + 1, window) : (prev_len + 1));
             num_splits = (max_k <= 512)
                 ? std::max(1, std::min(16, (max_k + 31) / 32))
-                : ((max_k <= 2048) ? std::max(1, std::min(16, (max_k + 127) / 128)) : 16);
+                : ((min_k > 512 && max_k <= 2048) ? std::max(1, std::min(16, (max_k + 127) / 128)) : 16);
         }
         k_mla_splitk_pass1<<<dim3(num_splits, H, M), 256, 0, stream>>>(
             d_q_abs, d_q_pe, d_c_kv_cache, d_k_pe_cache, d_sparse_ids, d_split_scratch,
