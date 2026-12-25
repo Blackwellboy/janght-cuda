@@ -7,41 +7,47 @@ Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4** on 
 ## Highlights
 
 - **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills across both `sm_120a` and `sm_121a`, prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
-- **Full Hy4.1-flash Architecture (100% Lossless):**
-  - 42 layers with 4-stream **Super-iHC** (fused cross-sublayer post-expand + pre-reduce + RMSNorm)
+- **Full Hy4.1-flash Architecture (Strictly Non-Lossy):**
+  - 42 layers with 4-stream **Super-iHC** (1-kernel fused BF16 cross-sublayer post-expand + pre-reduce + RMSNorm for `M≤16` and 1-CTA 384-thread fused prefill)
   - Hybrid **Gated MLA Attention** (12 Sparse **DSA** layers with 4:1 FP32 Gated **Compressed Indexer** + 30 **SWA-512** layers, learnable attention sinks)
   - Dense Layer 0 + 41 **NVFP4 LatentMoE** layers (`512` routed experts, `top-16`, `1536` latent bottleneck, clamped SwiGLU + shared expert)
-  - **Sharded SSD `io_uring` Engram** conditional memory (`4 × 29.5 GiB` tables at layers `[1, 11, 21, 31]` sharded `1 table/Spark` on `TP=4` and `2 tables/Spark` on `TP=2`, `O_DIRECT`, 512 MiB LRU cache, overlapped with GPU execution)
-  - **Inline Zero-KV DFly2.1 Speculative Drafter** (5 dense MLA layers sharing target DSA KV & sparse indices, `fuse012` MTP fusion, sequential rank-128 `logit_correction`, and trained `confidence_head` adaptive early exit with **0-ULP greedy exact parity**)
-- **Blackwell Kernel & Distributed Optimizations:**
-  - **5-Subgraph Distributed CUDA Graphs** for `M=1` AR and `M=2..8` DFly2.1 verify (device-side `GraphStepMeta` + on-GPU DSA tail/pool prep), reaching **88%–92% of hardware DRAM + RoCEv2 wire speed-of-light**
-  - **`M=128 / K=128` Single-Pass W4A4 FP4 Tensor Core Grouped MoE** (`mma.sync.aligned.m16n8k64.kind::mxf4nvf4.block_scale.scale_vec::4X.ue4m3`) with **L2-swizzled Down `atomicAdd`** (`1 MiB` L2-resident column slices)
-  - **Blackwell BF16 Tensor Core Absorbed FlashMLA**: head-swizzled `BQ=32` `cp.async.cg.16` double-buffered SWA + transposed `K@Q^T` / `V^T@P^T` `H≤8` Sparse DSA (3 CTAs/SM) + `N=128` TC Indexer scoring
-  - **Direct ConnectX-7 RoCEv2 Transport**: Switchless 2-hop 4×200GbE (`800 Gbps`/node) lossless exact BF16 `RS4+AG4` on `TP=4` and dual-rail 400GbE on `TP=2`, with lock-free trailer-poll active-spin proxy
+  - **Auto RAM-Resident + SSD `io_uring` Engram** conditional memory (`4 × 29.5 GiB` tables at layers `[1, 11, 21, 31]` sharded `1 table/Spark` on `TP=4` -> **100% RAM-resident, 0 SSD reads, monolithic 1-Graph decode**; `2 tables/Spark` on `TP=2` -> 1 RAM-resident + 1 `O_DIRECT` `io_uring` SSD with 512 MiB LRU) + K-sharded Engram projections
+  - **Inline Zero-KV DFly2.1 + SAM Speculative Drafter** (5 dense MLA layers in DP4A `INT4-g32` sharing target DSA KV & sparse indices, `fuse012` MTP fusion, split/TP-sharded rank-128 `logit_correction`, 1-shot Distributed CUDA Graph of the DFly2.1 trunk, `{4,7}` adaptive draft hysteresis + `min_match=10` Suffix Automaton with **0-ULP greedy exact parity**)
+- **Blackwell Kernel & Distributed Optimizations (Wave 6):**
+  - **Block-32 MXFP8 Runtime Weight Shadows + 0-ULP Certified INT8-g32 Target LM Head**: `cuBLASLt` MXFP8 Tensor Core prefill + 2-rows/warp bandwidth-bound MXFP8 GEMV decode + exact BF16 certified verification on top candidates (`0-ULP` argmax identical to BF16)
+  - **Monolithic 1-Graph (`TP=4`) / 5-Subgraph (`TP=2`) Distributed CUDA Graphs** for `M=1` AR and `M=2..8` DFly2.1 verify, with 0%-idle 1-pass `M=1` NVFP4 MoE (`384`/`768`) and 0%-idle sub-warp verify MoE Down
+  - **DP-Prefill + Unabsorbed BF16 SWA + 2-CTA/SM 32-Head FP8 FlashMLA + Persistent-W NVFP4 MoE**:
+    - Sequence-parallel DP-Prefill (`0` attention AllReduces, SWA boundary shift, `976 B/tok` NVFP4 MoE AllGather, MXFP8 ReduceScatter) overlapped on a high-priority `comm_stream_` with `q_b`, `o_proj`, and shared-expert GEMMs
+    - Lossless **Unabsorbed BF16 TC SWA** (`BM=32, BN=16`, query-major L2-resident grid, `ldmatrix.x4/.x2/.x2.trans`, `exp2f`, `2 CTAs/SM`)
+    - Zero-spill **`2 CTAs/SM` 32-Head Sparse DSA FP8 `m16n8k32` FlashMLA** (`47.2 KiB` SMEM via 2-half `kOffSc` VT pipeline, deterministic `-1` tile compaction)
+    - **Persistent-SMEM Weight NVFP4 TC MoE Down** (`k_moe_tc_down_persist<3/6>`, 4-`n_tile` L2 swizzle, Blackwell `red.relaxed.gpu.global.add.v4.f32`)
+  - **Direct ConnectX-7 RoCEv2 Transport**: Switchless 2-hop 4×200GbE (`800 Gbps`/node) on `TP=4` and dual-rail 400GbE on `TP=2`, with lock-free trailer-poll active-spin proxy
 - **Zero-Dependency HTTP/1.1 + SSE Server (`hy41_serve`):** OpenAI `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`: `no_think` / `low` / `medium` / `high` with `reasoning_content`), `/v1/completions`, Anthropic `/v1/messages` (streaming & non-streaming), `/health`, `/v1/models`, and automatic multi-turn prefix-cache reuse.
 
 ---
 
 ## Verified DGX Spark (`GB10`, `sm_121a`) Performance
 
-Measured on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB LPDDR5X UMA, 244.93 GB/s STREAM)** with full SSD `io_uring` Engram active, lossless exact BF16 KV/comm, and dual-arch `sm_120a;sm_121a` release binaries (`hy41_bench --all --max-tokens 128`, default `K=7, conf=0.45`):
+Measured on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB LPDDR5X UMA, 244.93 GB/s STREAM)** with full Engram active, strictly non-lossy Block-32 MXFP8 + 0-ULP Certified INT8-g32 LM Head, and dual-arch `sm_120a;sm_121a` release binaries (`hy41_bench --all --max-tokens 128`, default `K=7, conf=0.55`):
 
 | Metric | **4× DGX Spark (`TP=4`)** | **2× DGX Spark (`TP=2`)** |
 |---|---:|---:|
-| **Weight Pack / Rank (Load Time)** | `24.87 GiB` (`3.49 s`, `7.13 GB/s`) | `47.41 GiB` (`6.42 s`, `7.39 GB/s`) |
-| **Free UMA Memory / Rank (64K MaxCtx)** | `86.73 / 121.69 GiB` | `63.23 / 121.69 GiB` |
-| **SSD Engram Ownership (`L1, L11, L21, L31`)** | `[0, 1, 2, 3]` (1 table / Spark) | `[0, 1, 0, 1]` (2 tables / Spark) |
-| **Pure Single-Stream AR (`M=1`)** | **`36.51 – 36.61 tok/s`** | **`23.52 – 23.55 tok/s`** |
-| **DFly2.1 Speculative Prose** *(0-ULP Exact)* | **`52.92 tok/s`** (`accept=2.33`) | **`32.61 tok/s`** (`accept=2.29`) |
-| **DFly2.1 Speculative Code** *(0-ULP Exact)* | **`65.13 tok/s`** (`accept=3.10`) | **`43.72 tok/s`** (`accept=3.66`) |
-| **0-ULP Greedy Parity (Prose & Code)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
-| **Cold Raw Prefill — `4K`** | **`3,412.1 tok/s`** (`TTFT 1.20 s`) | **`2,323.3 tok/s`** (`TTFT 1.76 s`) |
-| **Cold Raw Prefill — `8K`** | **`3,386.9 tok/s`** (`TTFT 2.42 s`) | **`2,319.6 tok/s`** (`TTFT 3.53 s`) |
-| **Cold Raw Prefill — `16K`** | **`3,304.6 tok/s`** (`TTFT 4.96 s`) | **`2,278.9 tok/s`** (`TTFT 7.19 s`) |
-| **Cold Raw Prefill — `32K`** | **`3,219.4 tok/s`** (`TTFT 10.18 s`) | **`2,230.9 tok/s`** (`TTFT 14.69 s`) |
-| **Exact Prefix-Cache Replay TTFT (`4K / 8K / 16K / 32K`)** | **`0.049 / 0.049 / 0.052 / 0.057 s`** | **`0.076 / 0.078 / 0.078 / 0.086 s`** |
-| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`3,312.8 tok/s`** (`9.54 s`) · Decode **`64.40 tok/s`** | **PASS** · Prefill **`2,320.4 tok/s`** (`13.62 s`) · Decode **`38.71 tok/s`** |
-| **GPU SM Clock / Temp / Power** | `2,398–2,411 MHz` · `59–61 °C` · `12.5–14.4 W` | `2,392–2,398 MHz` · `65 °C` · `14.3–14.8 W` |
+| **Weight Pack + Shadows / Rank** | `24.87` + `8.90 GiB` (`3.61 s` load) | `47.41` + `10.47 GiB` (`6.39 s` load) |
+| **Free UMA Memory / Rank (64K MaxCtx)** | `45.09 / 121.69 GiB` *(incl. 29.5 GiB RAM Engram)* | `19.79 / 121.69 GiB` *(incl. 29.5 GiB RAM Engram)* |
+| **Engram Ownership (`L1, L11, L21, L31`)** | `[0, 1, 2, 3]` (**100% RAM**, 0 SSD reads, **1-Graph**) | `[0, 1, 0, 1]` (1 RAM + 1 SSD `io_uring`, 5-Sub) |
+| **Pure Single-Stream AR (`M=1`)** | **`57.08 – 58.19 tok/s`** | **`36.86 – 37.46 tok/s`** |
+| **DFly2.1 Speculative Prose** *(0-ULP Exact)* | **`83.79 tok/s`** (`accept=2.21`) | **`53.78 tok/s`** (`accept=2.31`) |
+| **DFly2.1 Speculative Code** *(0-ULP Exact)* | **`101.14 tok/s`** (`accept=3.05`) | **`63.01 tok/s`** (`accept=3.05`) |
+| **DFly2.1 + SAM Struct / Edit** *(0-ULP Exact)* | **`162.09 tok/s`** (`accept=6.68`) | **`88.45 tok/s`** (`accept=6.35`) |
+| **0-ULP Greedy Parity (Prose / Code / Struct)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
+| **Cold Raw Prefill — `4K`** | **`7,825.3 tok/s`** (`TTFT 0.52 s`) | **`4,319.6 tok/s`** (`TTFT 0.95 s`) |
+| **Cold Raw Prefill — `8K`** | **`8,311.6 tok/s`** (`TTFT 0.99 s`) | **`4,572.2 tok/s`** (`TTFT 1.79 s`) |
+| **Cold Raw Prefill — `16K`** | **`8,293.1 tok/s`** (`TTFT 1.98 s`) | **`4,558.5 tok/s`** (`TTFT 3.59 s`) |
+| **Cold Raw Prefill — `32K`** | **`8,136.3 tok/s`** (`TTFT 4.03 s`) | **`4,495.8 tok/s`** (`TTFT 7.29 s`) |
+| **Exact Prefix-Cache Replay TTFT (`4K / 8K / 16K / 32K`)** | **`0.037 / 0.037 / 0.037 / 0.043 s`** | **`0.056 / 0.056 / 0.058 / 0.065 s`** |
+| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`8,409.8 tok/s`** (`3.76 s`) · Decode **`107.79 tok/s`** | **PASS** · Prefill **`4,607.2 tok/s`** (`6.86 s`) · Decode **`46.53 tok/s`** |
+| **Active-Load GPU SM Clock / Temp / Power** | `2,463–2,496 MHz` · `61–63 °C` · `66–73 W` (`96%`) | `2,450–2,457 MHz` · `69–71 °C` · `75–78 W` (`96%`) |
+| **Live `hy41_serve` HTTP + SSE E2E** | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) | **PASS** (`/health`, streaming SSE) |
 
 ---
 

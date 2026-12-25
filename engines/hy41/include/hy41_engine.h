@@ -28,7 +28,7 @@ struct EngineConfig {
     int         rank           = 0;
     int         world_size     = 1; // 1, 2, or 4
     int         max_seq_len    = 65536;
-    int         prefill_chunk  = 4096;
+    int         prefill_chunk  = 8192;
     bool        enable_dfly2   = true;
     int         dfly_draft_k   = 7;    // Max adaptive draft K (1..7; auto-scales 3..K from acceptance + conf_stop!)
     bool        dfly_fuse012   = true;
@@ -106,14 +106,15 @@ struct DsaLayerState {
 };
 
 struct SwaLayerState {
-    static constexpr int kRingCap = 8192; // >= 512 + max_chunk(4096) + 64 (zero overwrite!)
-    __nv_bfloat16* d_c_kv = nullptr;      // [kRingCap, 512]
-    __nv_bfloat16* d_k_pe = nullptr;      // [kRingCap, 64]
+    static constexpr int kRingCap = 16384; // >= 512 + max_chunk(8192) + 64 (zero overwrite!)
+    __nv_bfloat16* d_c_kv = nullptr;       // [kRingCap, 512]
+    __nv_bfloat16* d_k_pe = nullptr;       // [kRingCap, 64]
     int            len    = 0;
 };
 
 struct SeqState {
     int seq_len = 0;
+    int swa_valid_from = 0; // Earliest SWA ring position guaranteed populated across all ranks
     std::vector<int32_t> token_history;
     engram::EngramTail engram_tail{};
     std::array<DsaLayerState, 12> dsa;
@@ -150,7 +151,8 @@ public:
         const int32_t* tokens, int n, int logit_rows,
         float* out_logits_f32_host,
         bool record_rollback = false,
-        int32_t* out_greedy_toks = nullptr);
+        int32_t* out_greedy_toks = nullptr,
+        bool gather_all_hidden = false);
 
     // Commit `retained` tokens (`1..verify_n`) from the last `record_rollback=true` forward,
     // rolling back KV/Indexer/Engram tail in O(1) GPU time!
@@ -196,8 +198,11 @@ private:
     SeqState               state_;
     LayerProfile           prof_{};
 
-    cudaStream_t   stream_ = nullptr;
-    cublasHandle_t cublas_ = nullptr;
+    cudaStream_t   stream_          = nullptr;
+    cudaStream_t   comm_stream_     = nullptr;
+    cudaEvent_t    ev_comp_to_comm_ = nullptr;
+    cudaEvent_t    ev_comm_to_comp_ = nullptr;
+    cublasHandle_t cublas_          = nullptr;
 
     // Pre-computed RoPE inverse frequencies on GPU
     float* d_inv_freq_dsa_ = nullptr; // [32]
@@ -226,7 +231,13 @@ private:
         const int32_t* tokens, int n, int logit_rows,
         bool record_rollback, bool need_full_logits,
         float* h_full_logits_out, int32_t* h_greedy_out,
-        bool allow_graph = true);
+        bool allow_graph = true, bool gather_all_hidden = false);
+
+    // Wave 6C: Sequence-Parallel DP-Prefill + Blackwell FP8 FlashMLA + NVFP4 MoE AG + MXFP8 RS!
+    bool execute_dp_prefill_impl(
+        const int32_t* tokens, int n, int logit_rows,
+        bool gather_all_hidden, bool need_full_logits,
+        float* h_full_logits_out, int32_t* h_greedy_out);
 
     bool sample_token_from_logits(
         const float* logits, int vocab,

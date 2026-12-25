@@ -331,6 +331,26 @@ void quantize_bf16_kslice_to_mxfp8_gpu(
     uint8_t* d_fp8, uint8_t* d_sc_raw,
     int N, int K_full, int k_off, int k_loc, cudaStream_t stream);
 
+// Wave 6C DP-Prefill weight assembly helpers (build 128x4 swizzled scales + stitch column/gate-up MXFP8 shards!)
+void swizzle_mxfp8_scales_gpu(
+    const uint8_t* d_sc_raw, uint8_t* d_sc_swz, int N, int K, cudaStream_t stream);
+
+void stitch_col_mxfp8_gpu(
+    const uint8_t* d_src_ranks_fp8, const uint8_t* d_src_ranks_sc,
+    uint8_t* d_dst_fp8, uint8_t* d_dst_sc_raw,
+    int N, int K_loc, int world, cudaStream_t stream);
+
+void stitch_gate_up_mxfp8_gpu(
+    const uint8_t* d_src_ranks_fp8, const uint8_t* d_src_ranks_sc,
+    uint8_t* d_dst_fp8, uint8_t* d_dst_sc_raw,
+    int inter_loc, int K, int world, cudaStream_t stream);
+
+// Transpose [H, R, D] BF16 -> [H*D, R] MXFP8 (for SWA unabsorbed K_nope = c_kv @ W_uk_T^T!)
+void transpose_heads_bf16_to_mxfp8_gpu(
+    const __nv_bfloat16* d_src_hrd,
+    uint8_t* d_fp8, uint8_t* d_sc_raw, uint8_t* d_sc_swz,
+    int H, int R, int D, cudaStream_t stream);
+
 void launch_mxfp8_linear_kslice_small(
     const __nv_bfloat16* d_x_full,
     int x_stride_k, int k_off,
@@ -342,6 +362,7 @@ void prewarm_cublaslt_mxfp8(
     MxFp8Workspace& ws,
     const ModelWeights& weights,
     __nv_bfloat16* d_tmp_out,
+    size_t tmp_out_bytes,
     cudaStream_t stream);
 
 void build_f32_to_bf16_gpu(
@@ -491,6 +512,77 @@ void launch_kv_append(
     int M, int prev_len, int ring_cap, cudaStream_t stream,
     const int32_t* d_pos_ptr = nullptr);
 
+// Wave 6C: Dual-scale E4M3 FP8 KV quantization + Blackwell FP8 m16n8k32 Absorbed FlashMLA Prefill!
+void launch_quant_kv_bf16_to_fp8(
+    const __nv_bfloat16* d_c_kv_cache, // [cap, 512]
+    const __nv_bfloat16* d_k_pe_cache, // [cap, 64]
+    uint8_t*             d_kv_f8,      // [n_rows, 576] E4M3
+    float2*              d_kv_sc,      // [n_rows] (sc_nope, sc_rope)
+    int n_rows, int start_pos, int ring_cap, cudaStream_t stream);
+
+void launch_quant_packed_kv_bf16_to_fp8(
+    const __nv_bfloat16* d_packed_kv,  // [n_rows, 576] contiguous [c_kv(512), k_pe(64)]
+    uint8_t*             d_kv_f8,      // [n_rows, 576] E4M3
+    float2*              d_kv_sc,      // [n_rows]
+    int n_rows, cudaStream_t stream);
+
+void launch_absorbed_flash_mla_fp8(
+    const __nv_bfloat16* d_q_abs,      // [H, M, 512]
+    const __nv_bfloat16* d_q_pe,       // [H, M, 64]
+    const uint8_t*       d_kv_f8,      // [kv_rows, 576] E4M3
+    const float2*        d_kv_sc,      // [kv_rows]
+    const __nv_bfloat16* d_sinks,      // [H]
+    const int32_t*       d_sparse_ids, // [M, topk] or nullptr
+    __nv_bfloat16*       d_out_lat,    // [H, M, 512]
+    int M, int H, int prev_len, int kv_rows, int topk, int window,
+    float scale, cudaStream_t stream);
+
+// Wave 6C DP-Prefill SWA & DSA KV pack/unpack helpers
+void launch_pack_swa_kv(
+    const __nv_bfloat16* d_c_kv, const __nv_bfloat16* d_k_pe,
+    __nv_bfloat16* d_packed_576, int M, cudaStream_t stream);
+
+void launch_gather_swa_ring_to_packed(
+    const __nv_bfloat16* d_c_kv_ring, const __nv_bfloat16* d_k_pe_ring,
+    __nv_bfloat16* d_packed_576, int start_pos, int count, int ring_cap, cudaStream_t stream);
+
+void launch_scatter_packed_to_swa_ring(
+    const __nv_bfloat16* d_packed_576,
+    __nv_bfloat16* d_c_kv_ring, __nv_bfloat16* d_k_pe_ring,
+    int start_pos, int count, int ring_cap, cudaStream_t stream);
+
+void launch_pack_dsa_kv_ktok(
+    const __nv_bfloat16* d_c_kv, const __nv_bfloat16* d_k_pe, const __nv_bfloat16* d_ix_ktok,
+    __nv_bfloat16* d_packed_704, int M, cudaStream_t stream);
+
+void launch_unpack_dsa_kv_ktok(
+    const __nv_bfloat16* d_packed_704, // [M_valid, 704]
+    __nv_bfloat16* d_c_kv_cache, __nv_bfloat16* d_k_pe_cache, __nv_bfloat16* d_ix_ktok_all,
+    int M_valid, int prev_len, cudaStream_t stream);
+
+// Wave 6C.2: Unabsorbed SWA Prefill helpers (7.5x faster than Absorbed SWA, 100% lossless BF16 FA!)
+void launch_unpack_swa_kv_split(
+    const __nv_bfloat16* d_packed_576, // [kv_rows, 576]
+    __nv_bfloat16* d_c_kv_out,         // [kv_rows, 512]
+    __nv_bfloat16* d_k_pe_out,         // [kv_rows, 64]
+    int kv_rows, cudaStream_t stream);
+
+void launch_rope_qb_inplace(
+    __nv_bfloat16* d_q_b,      // [M, H, 256] (RoPE applied in-place to trailing 64 dims!)
+    const float*   d_inv_freq, // [32]
+    int M, int H, int pos_offset, cudaStream_t stream);
+
+void launch_swa_unabsorbed_fa_bf16(
+    const __nv_bfloat16* d_q,        // [M, H, 256] (q_nope[192] + q_pe_rope[64])
+    const __nv_bfloat16* d_k_nope,   // [kv_rows, H, 192]
+    const __nv_bfloat16* d_k_pe,     // [kv_rows, 64] (shared across all H heads!)
+    const __nv_bfloat16* d_v,        // [kv_rows, H, 256]
+    const __nv_bfloat16* d_sinks,    // [H]
+    const __nv_bfloat16* d_gate,     // [M, H, 256]
+    __nv_bfloat16*       d_attn_out, // [M, H, 256] (fused * sigmoid(gate)!)
+    int M, int H, int q_start_in_kv, int kv_rows, int window,
+    float scale, cudaStream_t stream);
+
 // ============================================================================
 // 4. Blackwell NVFP4 LatentMoE (Exact W4A16 M=1..16 + W4A4 TC m16n8k64 Prefill)
 // ============================================================================
@@ -522,6 +614,40 @@ void launch_nvfp4_latent_moe(
     const uint8_t*       d_dn_s,      // [512, 1536, inter_loc/16]
     const float*         d_dn_s2,     // [512]
     __nv_bfloat16*       d_latent_out,// [M, 1536]
+    Nvfp4MoeScratch&     sc,
+    int M, int inter_loc, float swiglu_limit,
+    cudaStream_t stream);
+
+// Wave 6C DP-Prefill Quantized NVFP4 MoE Activation Pack (976 B/tok = 3.2x less wire!) + Unpack + Pre-Quantized TC MoE!
+inline constexpr size_t kMoeAgPackBytes = 976ULL; // 768 fp4 + 96 sf + 4 s2 + 32 u16 ids + 64 f32 w + 12 pad
+
+void launch_pack_moe_ag_nvfp4(
+    const __nv_bfloat16* d_latent_in_loc, // [M_loc, 1536]
+    const int32_t*       d_route_ids_loc, // [M_loc, 16]
+    const float*         d_route_w_loc,   // [M_loc, 16]
+    uint8_t*             d_pack_out,      // [M_loc, 976]
+    int M_loc, int valid_loc, cudaStream_t stream);
+
+void launch_unpack_moe_ag_nvfp4(
+    const uint8_t* d_pack_all, // [M_pad, 976]
+    uint8_t*       d_act_fp4,  // [M_pad, 768]
+    uint8_t*       d_act_sf,   // [M_pad, 96]
+    float*         d_act_s2,   // [M_pad]
+    int32_t*       d_route_ids,// [M_pad, 16]
+    float*         d_route_w,  // [M_pad, 16]
+    int M_pad, cudaStream_t stream);
+
+void launch_nvfp4_latent_moe_prequant(
+    const int32_t*       d_route_ids,
+    const float*         d_route_w,
+    const uint8_t*       d_gu_w,
+    const uint8_t*       d_gu_s,
+    const float*         d_g_s2,
+    const float*         d_u_s2,
+    const uint8_t*       d_dn_w,
+    const uint8_t*       d_dn_s,
+    const float*         d_dn_s2,
+    __nv_bfloat16*       d_latent_out,
     Nvfp4MoeScratch&     sc,
     int M, int inter_loc, float swiglu_limit,
     cudaStream_t stream);

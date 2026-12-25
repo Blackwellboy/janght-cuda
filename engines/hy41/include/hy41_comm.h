@@ -121,6 +121,21 @@ public:
     // CUDA-Graph-safe raw AllGather across all ranks -> d_out_all [world_size, nbytes]
     void ring_allgather_raw(const void* d_local, void* d_out_all, size_t nbytes, cudaStream_t stream);
 
+    // Arbitrary-size GPU-direct bulk AllGather across all ranks -> d_out_all [world_size, slice_bytes]
+    void ring_allgather_bulk(const void* d_local, void* d_out_all, size_t slice_bytes, cudaStream_t stream);
+
+    // GPU-direct right-shift: rank r sends d_send_src to (r+1)%TP and receives from (r+TP-1)%TP -> d_recv_dst
+    void ring_shift_right_raw(const void* d_send_src, void* d_recv_dst, size_t nbytes, cudaStream_t stream);
+
+    // Sequence-parallel ReduceScatter: reduces d_full_in [TP * M_loc, D] across ranks -> d_loc_out [M_loc, D]
+    // Uses Block-32 MXFP8 wire compression by default (2x less wire; override HY41_DP_RS_BF16=1 for exact BF16).
+    void ring_reduce_scatter_bf16(
+        const __nv_bfloat16* d_full_in,
+        __nv_bfloat16*       d_loc_out,
+        int                  M_loc,
+        int                  D,
+        cudaStream_t         stream);
+
     // CUDA-Graph-safe GPU-direct Broadcast from `root` -> d_buf [nbytes] on all ranks
     void ring_broadcast_raw(int root, void* d_buf, size_t nbytes, cudaStream_t stream);
 #endif

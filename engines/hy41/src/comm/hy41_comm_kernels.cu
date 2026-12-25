@@ -237,6 +237,70 @@ void k_copy_u4(void* __restrict__ dst, const void* __restrict__ src, size_t n_u4
     if (i < n_u4) st_wt_u4(reinterpret_cast<uint4*>(dst) + i, reinterpret_cast<const uint4*>(src)[i]);
 }
 
+// 100% RDMA-coherent write-through copy (GPU -> pinned RDMA send buffer): handles any alignment & size!
+__global__ __launch_bounds__(256)
+void k_copy_wt_bytes(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * 256;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15ULL) == 0;
+    if (aligned16) {
+        const size_t n_u4 = nbytes >> 4;
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        for (size_t i = tid; i < n_u4; i += stride) st_wt_u4(d4 + i, s4[i]);
+        for (size_t b = (n_u4 << 4) + tid; b < nbytes; b += stride) {
+            uint32_t v = src[b];
+            asm volatile("st.global.wt.u8 [%0], %1;" :: "l"(dst + b), "r"(v));
+        }
+    } else {
+        for (size_t b = tid; b < nbytes; b += stride) {
+            uint32_t v = src[b];
+            asm volatile("st.global.wt.u8 [%0], %1;" :: "l"(dst + b), "r"(v));
+        }
+    }
+}
+
+// 100% RDMA-coherent L2-bypassing copy (pinned RDMA recv buffer -> GPU): eliminates stale L2 reads on GB10!
+__global__ __launch_bounds__(256)
+void k_copy_cv_bytes(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * 256;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15ULL) == 0;
+    if (aligned16) {
+        const size_t n_u4 = nbytes >> 4;
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        for (size_t i = tid; i < n_u4; i += stride) d4[i] = ld_cv_u4(s4 + i);
+        for (size_t b = (n_u4 << 4) + tid; b < nbytes; b += stride) {
+            uint32_t v;
+            asm volatile("ld.global.cv.u8 %0, [%1];" : "=r"(v) : "l"(src + b));
+            dst[b] = static_cast<uint8_t>(v);
+        }
+    } else {
+        for (size_t b = tid; b < nbytes; b += stride) {
+            uint32_t v;
+            asm volatile("ld.global.cv.u8 %0, [%1];" : "=r"(v) : "l"(src + b));
+            dst[b] = static_cast<uint8_t>(v);
+        }
+    }
+}
+
+static inline void launch_copy_wt(void* dst, const void* src, size_t nbytes, cudaStream_t stream) {
+    if (nbytes == 0) return;
+    const size_t units = ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15ULL) == 0
+                       ? ((nbytes + 15ULL) >> 4) : nbytes;
+    const int grid = static_cast<int>(std::min<size_t>(256ULL, std::max<size_t>(1ULL, (units + 255ULL) >> 8)));
+    k_copy_wt_bytes<<<grid, 256, 0, stream>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), nbytes);
+}
+
+static inline void launch_copy_cv(void* dst, const void* src, size_t nbytes, cudaStream_t stream) {
+    if (nbytes == 0) return;
+    const size_t units = ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15ULL) == 0
+                       ? ((nbytes + 15ULL) >> 4) : nbytes;
+    const int grid = static_cast<int>(std::min<size_t>(256ULL, std::max<size_t>(1ULL, (units + 255ULL) >> 8)));
+    k_copy_cv_bytes<<<grid, 256, 0, stream>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), nbytes);
+}
+
 __global__ __launch_bounds__(256)
 void k_add_copy_u4(void* __restrict__ dst, const void* __restrict__ a, const void* __restrict__ b, size_t n_u4) {
     size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -748,6 +812,203 @@ static inline bool use_prefill_ar_mxfp8() {
     return en;
 }
 
+static inline bool use_dp_rs_bf16() {
+    static const bool en = []() {
+        const char* e = std::getenv("HY41_DP_RS_BF16");
+        return (e && std::atoi(e) != 0);
+    }();
+    return en;
+}
+
+// DP-Prefill TP=4 MXFP8 ReduceScatter: scatter rank-destined MXFP8 slices into SendCw & SendCcw for kRingOpRS4!
+__global__ __launch_bounds__(256)
+void k_dp_rs4_pack_mxfp8_scatter(
+    const __nv_bfloat16* __restrict__ d_full_in, // [4 * sub_m, D]
+    uint8_t*             __restrict__ d_send_cw,
+    uint8_t*             __restrict__ d_send_ccw,
+    int sub_m, int D, size_t S, size_t s0, int rank)
+{
+    const int row_idx = blockIdx.x; // 0 .. 3*sub_m - 1 (skip self slice!)
+    if (row_idx >= 3 * sub_m) return;
+    const int dst_kind = row_idx / sub_m; // 0=CW, 1=CCW, 2=OPP
+    const int r_loc    = row_idx - dst_kind * sub_m;
+    const int r_cw     = (rank + 1) & 3;
+    const int r_ccw    = (rank + 3) & 3;
+    const int r_opp    = (rank + 2) & 3;
+    const int src_rk   = (dst_kind == 0) ? r_cw : ((dst_kind == 1) ? r_ccw : r_opp);
+    const int src_row  = src_rk * sub_m + r_loc;
+
+    const int n_blk = D >> 5; // D / 32 (48 for D=1536)
+    const size_t rb = mxfp8_row_bytes(D);
+    const size_t row_byte_off = static_cast<size_t>(r_loc) * rb;
+
+    __shared__ __align__(16) uint8_t s_row[2048]; // D=1536 -> rb=1584 B <= 2048 B!
+    const uint4* rp = reinterpret_cast<const uint4*>(d_full_in) + static_cast<size_t>(src_row) * (D >> 3);
+
+    for (int b = threadIdx.x >> 2; b < n_blk; b += 64) {
+        const int sub = threadIdx.x & 3;
+        float fv[8];
+        unpack8(rp[b * 4 + sub], fv);
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(fv[0]), fabsf(fv[1])), fmaxf(fabsf(fv[2]), fabsf(fv[3]))),
+                           fmaxf(fmaxf(fabsf(fv[4]), fabsf(fv[5])), fmaxf(fabsf(fv[6]), fabsf(fv[7]))));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        uint8_t sc_u8; float inv_sc;
+        calc_ue8m0(amax, sc_u8, inv_sc);
+        uint2 p2;
+        p2.x = pack2_fp8(fv[0] * inv_sc, fv[1] * inv_sc) | (pack2_fp8(fv[2] * inv_sc, fv[3] * inv_sc) << 16);
+        p2.y = pack2_fp8(fv[4] * inv_sc, fv[5] * inv_sc) | (pack2_fp8(fv[6] * inv_sc, fv[7] * inv_sc) << 16);
+        *reinterpret_cast<uint2*>(s_row + b * 32 + sub * 8) = p2;
+        if (sub == 0) s_row[D + b] = sc_u8;
+    }
+    for (int i = D + n_blk + threadIdx.x; i < static_cast<int>(rb); i += 256) s_row[i] = 0u;
+    __syncthreads();
+
+    const size_t rb_u4 = rb >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(s_row);
+    if (dst_kind == 0) {
+        uint4* dst = reinterpret_cast<uint4*>(d_send_cw + row_byte_off);
+        for (size_t i = threadIdx.x; i < rb_u4; i += 256) st_wt_u4(dst + i, s4[i]);
+    } else if (dst_kind == 1) {
+        uint4* dst = reinterpret_cast<uint4*>(d_send_ccw + row_byte_off);
+        for (size_t i = threadIdx.x; i < rb_u4; i += 256) st_wt_u4(dst + i, s4[i]);
+    } else {
+        for (size_t i = threadIdx.x; i < rb_u4; i += 256) {
+            const size_t boff = row_byte_off + (i << 4);
+            if (boff < s0) {
+                st_wt_u4(reinterpret_cast<uint4*>(d_send_cw + S + boff), s4[i]);
+            } else {
+                st_wt_u4(reinterpret_cast<uint4*>(d_send_ccw + S + (boff - s0)), s4[i]);
+            }
+        }
+    }
+}
+
+// DP-Prefill TP=4 MXFP8 ReduceScatter Local Reduce: coalesced 16B ld_cv_u4 -> SMEM (ZERO 1-byte DRAM reads!)
+__global__ __launch_bounds__(256)
+void k_dp_rs4_reduce_mxfp8_local(
+    const __nv_bfloat16* __restrict__ d_self_bf16, // [sub_m, D]
+    const uint8_t*       __restrict__ d_cw,
+    const uint8_t*       __restrict__ d_ccw,
+    const uint8_t*       __restrict__ d_opp,
+    __nv_bfloat16*       __restrict__ d_loc_out,   // [sub_m, D]
+    int sub_m, int D, int rank)
+{
+    const int r = blockIdx.x;
+    if (r >= sub_m) return;
+    const int tid   = threadIdx.x;
+    const int n_blk = D >> 5;
+    const size_t rb    = mxfp8_row_bytes(D);
+    const size_t rb_u4 = rb >> 4;
+    const size_t roff  = static_cast<size_t>(r) * rb;
+
+    __shared__ __align__(16) uint8_t s_peers[3][2048];
+    const uint4* gcw  = reinterpret_cast<const uint4*>(d_cw  + roff);
+    const uint4* gccw = reinterpret_cast<const uint4*>(d_ccw + roff);
+    const uint4* gopp = reinterpret_cast<const uint4*>(d_opp + roff);
+    uint4* scw  = reinterpret_cast<uint4*>(s_peers[0]);
+    uint4* sccw = reinterpret_cast<uint4*>(s_peers[1]);
+    uint4* sopp = reinterpret_cast<uint4*>(s_peers[2]);
+    for (size_t i = tid; i < rb_u4; i += 256) {
+        scw[i]  = ld_cv_u4(gcw  + i);
+        sccw[i] = ld_cv_u4(gccw + i);
+        sopp[i] = ld_cv_u4(gopp + i);
+    }
+    __syncthreads();
+
+    const uint4* self4 = reinterpret_cast<const uint4*>(d_self_bf16) + static_cast<size_t>(r) * (D >> 3);
+    uint4*       out4  = reinterpret_cast<uint4*>(d_loc_out)         + static_cast<size_t>(r) * (D >> 3);
+
+    for (int b = tid >> 2; b < n_blk; b += 64) {
+        const int sub = tid & 3;
+        float sl[8];
+        unpack8(self4[b * 4 + sub], sl);
+
+        auto load_peer = [&](const uint8_t* prow, float (&dst)[8]) {
+            const float sc = ue8m0_f(prow[D + b]);
+            const uint2 p2 = *reinterpret_cast<const uint2*>(prow + b * 32 + sub * 8);
+            float2 a0 = unpack2_fp8(p2.x & 0xFFFFu), a1 = unpack2_fp8(p2.x >> 16);
+            float2 a2 = unpack2_fp8(p2.y & 0xFFFFu), a3 = unpack2_fp8(p2.y >> 16);
+            dst[0] = a0.x * sc; dst[1] = a0.y * sc; dst[2] = a1.x * sc; dst[3] = a1.y * sc;
+            dst[4] = a2.x * sc; dst[5] = a2.y * sc; dst[6] = a3.x * sc; dst[7] = a3.y * sc;
+        };
+        float fcw[8], fccw[8], fopp[8], ov[8];
+        load_peer(s_peers[0], fcw);
+        load_peer(s_peers[1], fccw);
+        load_peer(s_peers[2], fopp);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float r0, r1, r2, r3;
+            if (rank == 0)      { r0 = sl[k];   r1 = fcw[k];  r2 = fopp[k]; r3 = fccw[k]; }
+            else if (rank == 1) { r0 = fccw[k]; r1 = sl[k];   r2 = fcw[k];  r3 = fopp[k]; }
+            else if (rank == 2) { r0 = fopp[k]; r1 = fccw[k]; r2 = sl[k];   r3 = fcw[k];  }
+            else                { r0 = fcw[k];  r1 = fopp[k]; r2 = fccw[k]; r3 = sl[k];   }
+            ov[k] = (r0 + r1) + (r2 + r3);
+        }
+        out4[b * 4 + sub] = pack8(ov);
+    }
+}
+
+// DP-Prefill TP=2 MXFP8 ReduceScatter Local Reduce: coalesced 16B ld_cv_u4 -> SMEM!
+__global__ __launch_bounds__(256)
+void k_dp_rs2_reduce_mxfp8_local(
+    const __nv_bfloat16* __restrict__ d_self_bf16,
+    const uint8_t*       __restrict__ d_peer_mx,
+    __nv_bfloat16*       __restrict__ d_loc_out,
+    int sub_m, int D)
+{
+    const int r = blockIdx.x;
+    if (r >= sub_m) return;
+    const int tid   = threadIdx.x;
+    const int n_blk = D >> 5;
+    const size_t rb    = mxfp8_row_bytes(D);
+    const size_t rb_u4 = rb >> 4;
+
+    __shared__ __align__(16) uint8_t s_peer[2048];
+    const uint4* gp = reinterpret_cast<const uint4*>(d_peer_mx + static_cast<size_t>(r) * rb);
+    uint4*       sp = reinterpret_cast<uint4*>(s_peer);
+    for (size_t i = tid; i < rb_u4; i += 256) sp[i] = ld_cv_u4(gp + i);
+    __syncthreads();
+
+    const uint4* self4 = reinterpret_cast<const uint4*>(d_self_bf16) + static_cast<size_t>(r) * (D >> 3);
+    uint4*       out4  = reinterpret_cast<uint4*>(d_loc_out)         + static_cast<size_t>(r) * (D >> 3);
+
+    for (int b = tid >> 2; b < n_blk; b += 64) {
+        const int sub = tid & 3;
+        float sl[8], ov[8];
+        unpack8(self4[b * 4 + sub], sl);
+        const float sc = ue8m0_f(s_peer[D + b]);
+        const uint2 p2 = *reinterpret_cast<const uint2*>(s_peer + b * 32 + sub * 8);
+        float2 a0 = unpack2_fp8(p2.x & 0xFFFFu), a1 = unpack2_fp8(p2.x >> 16);
+        float2 a2 = unpack2_fp8(p2.y & 0xFFFFu), a3 = unpack2_fp8(p2.y >> 16);
+        ov[0] = sl[0] + a0.x * sc; ov[1] = sl[1] + a0.y * sc;
+        ov[2] = sl[2] + a1.x * sc; ov[3] = sl[3] + a1.y * sc;
+        ov[4] = sl[4] + a2.x * sc; ov[5] = sl[5] + a2.y * sc;
+        ov[6] = sl[6] + a3.x * sc; ov[7] = sl[7] + a3.y * sc;
+        out4[b * 4 + sub] = pack8(ov);
+    }
+}
+
+// DP-Prefill Exact BF16 ReduceScatter Local Reduce (TP=2 & TP=4, optional HY41_DP_RS_BF16=1!)
+template <int WS>
+__global__ __launch_bounds__(256)
+void k_dp_rs_reduce_bf16_local(
+    const __nv_bfloat16* __restrict__ d_self,
+    const void* __restrict__ d_cw, const void* __restrict__ d_ccw, const void* __restrict__ d_opp,
+    __nv_bfloat16* __restrict__ d_loc_out,
+    size_t n_u4, int rank)
+{
+    size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (i >= n_u4) return;
+    const uint4* s4 = reinterpret_cast<const uint4*>(d_self);
+    uint4* o4 = reinterpret_cast<uint4*>(d_loc_out);
+    const uint4* cw4  = reinterpret_cast<const uint4*>(d_cw);
+    const uint4* ccw4 = (WS == 4) ? reinterpret_cast<const uint4*>(d_ccw) : nullptr;
+    const uint4* opp4 = (WS == 4) ? reinterpret_cast<const uint4*>(d_opp) : nullptr;
+    if constexpr (WS == 4) o4[i] = reduce4_ordered_u4(s4[i], ld_cv_u4(cw4 + i), ld_cv_u4(ccw4 + i), ld_cv_u4(opp4 + i), rank);
+    else                   o4[i] = reduce2_ordered_u4(s4[i], ld_cv_u4(cw4 + i), rank);
+}
+
 } // namespace
 
 bool DirectComm::ring_bulk_ok() const noexcept {
@@ -781,18 +1042,182 @@ void DirectComm::ring_allgather_raw(const void* d_local, void* d_out_all, size_t
         return;
     }
 
-    HY41_CUDA_CHECK(cudaMemcpyAsync(d_send_[slot], d_local, nbytes, cudaMemcpyDeviceToDevice, stream));
+    launch_copy_wt(d_send_[slot], d_local, nbytes, stream);
     k_comm_ring_xchg<<<1, 32, 0, stream>>>(static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot),
                                            static_cast<uint32_t>((nbytes + 15ULL) & ~15ULL), kRingOpXchg);
     uint8_t* dst = static_cast<uint8_t*>(d_out_all);
     HY41_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(rank_) * nbytes, d_local, nbytes, cudaMemcpyDeviceToDevice, stream));
     if (is_roce_tp4()) {
-        HY41_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>((rank_ + 1) & 3) * nbytes, d_tp4_recv_[slot][0], nbytes, cudaMemcpyDeviceToDevice, stream));
-        HY41_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>((rank_ + 3) & 3) * nbytes, d_tp4_recv_[slot][1], nbytes, cudaMemcpyDeviceToDevice, stream));
-        HY41_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>((rank_ + 2) & 3) * nbytes, d_tp4_recv_[slot][2], nbytes, cudaMemcpyDeviceToDevice, stream));
+        launch_copy_cv(dst + static_cast<size_t>((rank_ + 1) & 3) * nbytes, d_tp4_recv_[slot][0], nbytes, stream);
+        launch_copy_cv(dst + static_cast<size_t>((rank_ + 3) & 3) * nbytes, d_tp4_recv_[slot][1], nbytes, stream);
+        launch_copy_cv(dst + static_cast<size_t>((rank_ + 2) & 3) * nbytes, d_tp4_recv_[slot][2], nbytes, stream);
     } else {
-        HY41_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(rank_ ^ 1) * nbytes, d_recv_[slot], nbytes, cudaMemcpyDeviceToDevice, stream));
+        launch_copy_cv(dst + static_cast<size_t>(rank_ ^ 1) * nbytes, d_recv_[slot], nbytes, stream);
     }
+}
+
+void DirectComm::ring_allgather_bulk(const void* d_local, void* d_out_all, size_t slice_bytes, cudaStream_t stream) {
+    if (world_size_ <= 1 || slice_bytes == 0) {
+        if (d_local != d_out_all && slice_bytes > 0)
+            HY41_CUDA_CHECK(cudaMemcpyAsync(d_out_all, d_local, slice_bytes, cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    const size_t cap = buf_bytes_ & ~size_t{255};
+    const bool capturing = stream_capturing(stream);
+    const uint8_t* src = static_cast<const uint8_t*>(d_local);
+    uint8_t*       dst = static_cast<uint8_t*>(d_out_all);
+    for (size_t off = 0; off < slice_bytes; off += cap) {
+        const size_t cur = std::min(cap, slice_bytes - off);
+        const uint32_t cur_pad = static_cast<uint32_t>((cur + 15ULL) & ~15ULL);
+        const int slot = next_slot_ & 3;
+        next_slot_ = (next_slot_ + 1) & 3;
+        if (capturing) ++capture_ring_ops_;
+        else           ++ring_expected_seq_;
+
+        launch_copy_wt(d_send_[slot], src + off, cur, stream);
+        k_comm_ring_xchg<<<1, 32, 0, stream>>>(static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot), cur_pad, kRingOpXchg);
+        HY41_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(rank_) * slice_bytes + off, src + off, cur, cudaMemcpyDeviceToDevice, stream));
+        if (is_roce_tp4()) {
+            launch_copy_cv(dst + static_cast<size_t>((rank_ + 1) & 3) * slice_bytes + off, d_tp4_recv_[slot][0], cur, stream);
+            launch_copy_cv(dst + static_cast<size_t>((rank_ + 3) & 3) * slice_bytes + off, d_tp4_recv_[slot][1], cur, stream);
+            launch_copy_cv(dst + static_cast<size_t>((rank_ + 2) & 3) * slice_bytes + off, d_tp4_recv_[slot][2], cur, stream);
+        } else {
+            launch_copy_cv(dst + static_cast<size_t>(rank_ ^ 1) * slice_bytes + off, d_recv_[slot], cur, stream);
+        }
+    }
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += slice_bytes;
+}
+
+void DirectComm::ring_shift_right_raw(const void* d_send_src, void* d_recv_dst, size_t nbytes, cudaStream_t stream) {
+    if (world_size_ <= 1 || nbytes == 0) return;
+    const size_t cap = buf_bytes_ & ~size_t{255};
+    const bool capturing = stream_capturing(stream);
+    const uint8_t* src = static_cast<const uint8_t*>(d_send_src);
+    uint8_t*       dst = static_cast<uint8_t*>(d_recv_dst);
+    for (size_t off = 0; off < nbytes; off += cap) {
+        const size_t cur = std::min(cap, nbytes - off);
+        const uint32_t cur_pad = static_cast<uint32_t>((cur + 15ULL) & ~15ULL);
+        const int slot = next_slot_ & 3;
+        next_slot_ = (next_slot_ + 1) & 3;
+        if (capturing) ++capture_ring_ops_;
+        else           ++ring_expected_seq_;
+
+        launch_copy_wt(d_send_[slot], src + off, cur, stream);
+        k_comm_ring_xchg<<<1, 32, 0, stream>>>(static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot), cur_pad, kRingOpXchg);
+        // Rank (rank_ - 1 + TP) % TP is CCW on TP=4 (d_tp4_recv_[slot][1]) and peer on TP=2 (d_recv_[slot])!
+        const void* peer_src = is_roce_tp4() ? d_tp4_recv_[slot][1] : d_recv_[slot];
+        launch_copy_cv(dst + off, peer_src, cur, stream);
+    }
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += nbytes;
+}
+
+void DirectComm::ring_reduce_scatter_bf16(
+    const __nv_bfloat16* d_full_in,
+    __nv_bfloat16*       d_loc_out,
+    int M_loc, int D, cudaStream_t stream)
+{
+    if (world_size_ <= 1 || M_loc <= 0) {
+        if (d_full_in != d_loc_out && M_loc > 0)
+            HY41_CUDA_CHECK(cudaMemcpyAsync(d_loc_out, d_full_in, static_cast<size_t>(M_loc) * D * 2, cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    const bool capturing = stream_capturing(stream);
+    const bool use_bf16  = use_dp_rs_bf16() || (D > 1920) || ((D & 31) != 0);
+    const size_t rb_mx   = mxfp8_row_bytes(D);
+
+    if (is_roce_tp4()) {
+        if (!use_bf16) {
+            const size_t S  = static_cast<size_t>(M_loc) * rb_mx;
+            const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+            if (S + s0 <= buf_bytes_) {
+                const int slot  = next_slot_ & 3;
+                next_slot_      = (next_slot_ + 1) & 3;
+                if (capturing) ++capture_ring_ops_;
+                else           ++ring_expected_seq_;
+
+                k_dp_rs4_pack_mxfp8_scatter<<<3 * M_loc, 256, 0, stream>>>(
+                    d_full_in, static_cast<uint8_t*>(d_send_[slot]), static_cast<uint8_t*>(d_tp4_send_ccw_[slot]),
+                    M_loc, D, S, s0, rank_);
+                k_comm_ring_xchg<<<1, 32, 0, stream>>>(
+                    static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot),
+                    static_cast<uint32_t>(S), kRingOpRS4);
+                k_dp_rs4_reduce_mxfp8_local<<<M_loc, 256, 0, stream>>>(
+                    d_full_in + static_cast<size_t>(rank_) * M_loc * D,
+                    static_cast<const uint8_t*>(d_tp4_recv_[slot][0]),
+                    static_cast<const uint8_t*>(d_tp4_recv_[slot][1]),
+                    static_cast<const uint8_t*>(d_tp4_recv_[slot][2]),
+                    d_loc_out, M_loc, D, rank_);
+                stats_.allreduce_calls++;
+                stats_.allreduce_bytes += S;
+                return;
+            }
+        }
+        // Exact BF16 RS4 path (also fallback for huge M_loc)
+        const size_t S = static_cast<size_t>(M_loc) * D * sizeof(__nv_bfloat16);
+        const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+        if (S + s0 <= buf_bytes_) {
+            const int slot = next_slot_ & 3;
+            next_slot_ = (next_slot_ + 1) & 3;
+            if (capturing) ++capture_ring_ops_;
+            else           ++ring_expected_seq_;
+            const size_t S_u4 = S >> 4;
+            const int grid = static_cast<int>(std::min<size_t>(192ULL, (S_u4 + 255ULL) / 256ULL));
+            k_bf16_rs4_scatter<<<grid, 256, 0, stream>>>(
+                d_full_in, nullptr, static_cast<uint8_t*>(d_send_[slot]), static_cast<uint8_t*>(d_tp4_send_ccw_[slot]),
+                S, s0, rank_);
+            k_comm_ring_xchg<<<1, 32, 0, stream>>>(
+                static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot),
+                static_cast<uint32_t>(S), kRingOpRS4);
+            k_dp_rs_reduce_bf16_local<4><<<static_cast<int>((S_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+                d_full_in + static_cast<size_t>(rank_) * M_loc * D,
+                d_tp4_recv_[slot][0], d_tp4_recv_[slot][1], d_tp4_recv_[slot][2],
+                d_loc_out, S_u4, rank_);
+            stats_.allreduce_calls++;
+            stats_.allreduce_bytes += S;
+            return;
+        }
+    }
+
+    // TP=2 ReduceScatter (1 single kRingOpXchg exchanging peer's slice!)
+    const int peer_rk = rank_ ^ 1;
+    const __nv_bfloat16* peer_in = d_full_in + static_cast<size_t>(peer_rk) * M_loc * D;
+    const __nv_bfloat16* self_in = d_full_in + static_cast<size_t>(rank_) * M_loc * D;
+    if (!use_bf16 && static_cast<size_t>(M_loc) * rb_mx <= buf_bytes_) {
+        const int slot = next_slot_ & 3;
+        next_slot_ = (next_slot_ + 1) & 3;
+        if (capturing) ++capture_ring_ops_;
+        else           ++ring_expected_seq_;
+        k_pack_mxfp8<<<M_loc, 256, 0, stream>>>(peer_in, nullptr, static_cast<uint8_t*>(d_send_[slot]), M_loc, D);
+        k_comm_ring_xchg<<<1, 32, 0, stream>>>(
+            static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot),
+            static_cast<uint32_t>(static_cast<size_t>(M_loc) * rb_mx), kRingOpXchg);
+        k_dp_rs2_reduce_mxfp8_local<<<M_loc, 256, 0, stream>>>(
+            self_in, static_cast<const uint8_t*>(d_recv_[slot]), d_loc_out, M_loc, D);
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += static_cast<size_t>(M_loc) * rb_mx;
+        return;
+    }
+
+    // Exact BF16 chunked TP=2 ReduceScatter fallback
+    const int max_m = static_cast<int>(buf_bytes_ / (static_cast<size_t>(D) * 2));
+    for (int r0 = 0; r0 < M_loc; r0 += max_m) {
+        const int cur_m = std::min(max_m, M_loc - r0);
+        const size_t cbytes = static_cast<size_t>(cur_m) * D * 2;
+        const size_t n_u4 = cbytes >> 4;
+        const int slot = next_slot_ & 3;
+        next_slot_ = (next_slot_ + 1) & 3;
+        if (capturing) ++capture_ring_ops_;
+        else           ++ring_expected_seq_;
+        k_copy_u4<<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(d_send_[slot], peer_in + static_cast<size_t>(r0) * D, n_u4);
+        k_comm_ring_xchg<<<1, 32, 0, stream>>>(static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot), static_cast<uint32_t>(cbytes), kRingOpXchg);
+        k_dp_rs_reduce_bf16_local<2><<<static_cast<int>((n_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+            self_in + static_cast<size_t>(r0) * D, d_recv_[slot], nullptr, nullptr,
+            d_loc_out + static_cast<size_t>(r0) * D, n_u4, rank_);
+    }
+    stats_.allreduce_calls++;
+    stats_.allreduce_bytes += static_cast<size_t>(M_loc) * D * 2;
 }
 
 void DirectComm::ring_broadcast_raw(int root, void* d_buf, size_t nbytes, cudaStream_t stream) {
@@ -808,7 +1233,7 @@ void DirectComm::ring_broadcast_raw(int root, void* d_buf, size_t nbytes, cudaSt
         else           ++ring_expected_seq_;
 
         if (rank_ == root) {
-            HY41_CUDA_CHECK(cudaMemcpyAsync(d_send_[slot], static_cast<uint8_t*>(d_buf) + off, cur, cudaMemcpyDeviceToDevice, stream));
+            launch_copy_wt(d_send_[slot], static_cast<const uint8_t*>(d_buf) + off, cur, stream);
         }
         k_comm_ring_xchg<<<1, 32, 0, stream>>>(static_cast<CommRingCtrl*>(d_ring_ctrl_), static_cast<uint32_t>(slot), cur_pad, kRingOpXchg);
         if (rank_ != root) {
@@ -819,7 +1244,7 @@ void DirectComm::ring_broadcast_raw(int root, void* d_buf, size_t nbytes, cudaSt
             } else {
                 src = d_recv_[slot];
             }
-            HY41_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(d_buf) + off, src, cur, cudaMemcpyDeviceToDevice, stream));
+            launch_copy_cv(static_cast<uint8_t*>(d_buf) + off, src, cur, stream);
         }
     }
 }

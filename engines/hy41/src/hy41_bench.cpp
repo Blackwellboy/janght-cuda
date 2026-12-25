@@ -173,10 +173,14 @@ int main(int argc, char** argv) {
         std::string nll_txt;
         while (nll_txt.size() < 9000) nll_txt += nll_para;
         auto nll_ids = tok.encode(nll_txt, true);
-        if (nll_ids.size() > 1024) nll_ids.resize(1024);
+        int want_pf = 1024;
+        if (const char* e = std::getenv("HY41_NLL_LEN")) want_pf = std::max(2, std::atoi(e));
+        if (static_cast<int>(nll_ids.size()) > want_pf) nll_ids.resize(want_pf);
         double nll_pf = 0.0, nll_m1 = 0.0;
         engine.compute_prompt_nll(nll_ids, nll_pf, false);
-        std::vector<int32_t> nll_short(nll_ids.begin(), nll_ids.begin() + std::min<size_t>(64, nll_ids.size()));
+        int want_m1 = std::min<int>(64, static_cast<int>(nll_ids.size()));
+        if (const char* e = std::getenv("HY41_NLL_M1_LEN")) want_m1 = std::min<int>(static_cast<int>(nll_ids.size()), std::max(2, std::atoi(e)));
+        std::vector<int32_t> nll_short(nll_ids.begin(), nll_ids.begin() + want_m1);
         engine.compute_prompt_nll(nll_short, nll_m1, true);
         std::printf("[NLL Gate]   Prefill-%zu NLL = %.6f | Decode-M1-%zu NLL = %.6f\n",
                     nll_ids.size(), nll_pf, nll_short.size(), nll_m1);
@@ -285,9 +289,9 @@ int main(int argc, char** argv) {
             engine.reset_sequence();
             engine.reset_profile();
             engine.generate(p, sp, out, &t_cold);
-            if (cfg.profile_layers && plen == prefill_lens[0]) {
+            if (cfg.profile_layers && (plen == 4096 || plen == 8192)) {
                 auto pr = engine.get_profile();
-                std::printf("  [Prefill %d Profile] engram=%.1fms ihc=%.1fms attn=%.1fms moe=%.1fms comm=%.1fms lm=%.1fms (chunks=%d)\n",
+                std::printf("  [Prefill %d Profile] engram=%.1fms ihc=%.1fms attn=%.1fms moe=%.1fms comm=%.1fms lm=%.1fms (steps=%d)\n",
                             plen, pr.engram_ms, pr.ihc_ms, pr.attn_ms, pr.moe_ms, pr.comm_ms, pr.lm_ms, pr.steps);
             }
             // Replay exact same prompt -> hits prefix cache!

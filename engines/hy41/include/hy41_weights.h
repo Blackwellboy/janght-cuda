@@ -14,6 +14,8 @@
 
 namespace hy41 {
 
+namespace comm { class DirectComm; }
+
 struct MxFp8Weight {
     const uint8_t* w_fp8  = nullptr; // [N, K] E4M3 row-major
     const uint8_t* sc_raw = nullptr; // [N, K/32] UE8M0 row-major (M=1..16 GEMV/GEMM)
@@ -100,6 +102,17 @@ struct AttnWeights {
     MxFp8Weight     w_uv_mx;
     MxFp8Weight     o_proj_mx;
 
+    // Wave 6C DP-Prefill full-head weights (gathered once at startup over RoCEv2!)
+    int             heads_full     = 0;
+    MxFp8Weight     qkvl_full_mx;      // [1600 + H_full*256, 3072]
+    MxFp8Weight     q_b_full_mx;       // [H_full*256, 1024]
+    MxFp8Weight     o_proj_full_mx;    // [3072, H_full*256]
+    MxFp8Weight     w_uk_t_full_mx;    // SWA unabsorbed [H_full*192, 512] (K_nope = c_kv @ W_uk_T^T!)
+    MxFp8Weight     w_uv_full_mx;      // SWA unabsorbed [H_full*256, 512] (V = c_kv @ W_uv^T!)
+    const uint16_t* w_uk_full      = nullptr; // BF16 [H_full, 512, 192] (DSA + fallback)
+    const uint16_t* w_uv_full      = nullptr; // BF16 [H_full, 256, 512] (DSA + fallback)
+    const uint16_t* sinks_full     = nullptr; // BF16 [H_full]
+
     IndexerWeights  indexer;
 };
 
@@ -110,6 +123,10 @@ struct DenseMlpWeights {
     const uint16_t* post_fc2_norm = nullptr; // BF16 [3072]
     MxFp8Weight     gu_mx;
     MxFp8Weight     dn_mx;
+    // Wave 6C DP-Prefill full-width L0 dense weights
+    int             inter_full    = 0;
+    MxFp8Weight     gu_full_mx;
+    MxFp8Weight     dn_full_mx;
 };
 
 struct LatentMoeWeights {
@@ -127,6 +144,10 @@ struct LatentMoeWeights {
     MxFp8Weight     lat_up_mx;
     MxFp8Weight     sh_gu_mx;
     MxFp8Weight     sh_dn_mx;
+    // Wave 6C DP-Prefill full-width shared expert weights
+    int             inter_full    = 0;
+    MxFp8Weight     sh_gu_full_mx;
+    MxFp8Weight     sh_dn_full_mx;
 
     // NVFP4 Routed Experts (E=512, inter_loc = 1536/TP, latent = 1536):
     // Gate+Up fused per expert: [512, 2*inter_loc, 768] U8 + [512, 2*inter_loc, 96] FP8
@@ -228,13 +249,16 @@ public:
     bool load(const std::string& pack_path, int expected_rank, int expected_world, std::string* err = nullptr);
     // Build GPU-resident Block-32 MXFP8 linear weights + 100% 0-ULP Certified INT8-g32 LM head + BF16 iHC shadows (~0.04s)
     bool build_runtime_shadows(bool enable_mxfp8, bool enable_cert_head, std::string* err = nullptr);
+    // Wave 6C: Gather full-head Attention + full L0 Dense + full Shared Expert MXFP8 weights (~5.9 GiB in ~0.16s) for DP-Prefill!
+    bool build_dp_prefill_weights(comm::DirectComm& comm, std::string* err = nullptr);
+    bool has_dp_weights() const noexcept { return d_dp_arena_ != nullptr; }
     void destroy();
 
     int tp_rank()  const noexcept { return tp_rank_; }
     int tp_world() const noexcept { return tp_world_; }
     int vocab_loc() const noexcept { return vocab_loc_; }
     int vocab_off() const noexcept { return vocab_off_; }
-    size_t gpu_bytes() const noexcept { return arena_bytes_ + shadow_bytes_; }
+    size_t gpu_bytes() const noexcept { return arena_bytes_ + shadow_bytes_ + dp_bytes_; }
     double load_seconds() const noexcept { return load_secs_; }
 
     // Global trunk
@@ -256,6 +280,8 @@ private:
     size_t arena_bytes_  = 0;
     void*  d_shadow_     = nullptr;
     size_t shadow_bytes_ = 0;
+    void*  d_dp_arena_   = nullptr;
+    size_t dp_bytes_     = 0;
     int    tp_rank_      = 0;
     int    tp_world_     = 1;
     int    vocab_loc_    = kVocab;

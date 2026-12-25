@@ -1134,6 +1134,190 @@ void quantize_bf16_kslice_to_mxfp8_gpu(
         d_bf16, d_fp8, d_sc_raw, N, K_full, k_off, k_loc);
 }
 
+namespace {
+
+__global__ __launch_bounds__(256)
+void k_swizzle_mxfp8_scales(
+    const uint8_t* __restrict__ sc_raw,
+    uint8_t*       __restrict__ sc_swz,
+    int N, int N_pad, int K_blk, int K_blk_pad)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t tot = static_cast<size_t>(N_pad) * K_blk_pad;
+    if (idx >= tot) return;
+    const int r  = static_cast<int>(idx / K_blk_pad);
+    const int kb = static_cast<int>(idx - static_cast<size_t>(r) * K_blk_pad);
+    uint8_t val = (r < N && kb < K_blk) ? sc_raw[static_cast<size_t>(r) * K_blk + kb] : 127u;
+    sc_swz[swz128x4_offset(r, kb, K_blk_pad)] = val;
+}
+
+// Transpose [H, R, D] BF16 -> [H*D, R] MXFP8 (4 threads per block-32 along R -> 0 spills!)
+__global__ __launch_bounds__(256, 4)
+void k_transpose_heads_bf16_to_mxfp8(
+    const __nv_bfloat16* __restrict__ src_hrd,
+    uint8_t*             __restrict__ out_fp8,
+    uint8_t*             __restrict__ out_sc_raw,
+    uint8_t*             __restrict__ out_sc_swz,
+    int H, int R, int D, int N_pad, int K_blk, int K_blk_pad)
+{
+    const int N = H * D;
+    const size_t tid_g  = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t blk_id = tid_g >> 2;
+    const int    sub    = static_cast<int>(tid_g & 3ULL);
+    if (blk_id >= static_cast<size_t>(N_pad) * K_blk_pad) return;
+
+    const int row = static_cast<int>(blk_id / K_blk_pad);
+    const int kb  = static_cast<int>(blk_id - static_cast<size_t>(row) * K_blk_pad);
+    if (row >= N || kb >= K_blk) {
+        if (sub == 0 && out_sc_swz) out_sc_swz[swz128x4_offset(row, kb, K_blk_pad)] = 127u;
+        return;
+    }
+
+    const int h = row / D;
+    const int d = row - h * D;
+    const int r0 = kb * 32 + sub * 8;
+    const __nv_bfloat16* base = src_hrd + (static_cast<size_t>(h) * R + r0) * D + d;
+    float v[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = __bfloat162float(__ldg(base + static_cast<size_t>(j) * D));
+        amax = fmaxf(amax, fabsf(v[j]));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+    const uint8_t sc_u8 = ceil_pow2_ue8m0(amax * (1.0f / 448.0f));
+    const float inv_sc  = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
+
+    uint2 out2;
+    out2.x = f32x2_to_e4m3x2(v[0] * inv_sc, v[1] * inv_sc)
+           | (f32x2_to_e4m3x2(v[2] * inv_sc, v[3] * inv_sc) << 16);
+    out2.y = f32x2_to_e4m3x2(v[4] * inv_sc, v[5] * inv_sc)
+           | (f32x2_to_e4m3x2(v[6] * inv_sc, v[7] * inv_sc) << 16);
+    *reinterpret_cast<uint2*>(out_fp8 + static_cast<size_t>(row) * R + r0) = out2;
+    if (sub == 0) {
+        if (out_sc_raw) out_sc_raw[static_cast<size_t>(row) * K_blk + kb] = sc_u8;
+        if (out_sc_swz) out_sc_swz[swz128x4_offset(row, kb, K_blk_pad)] = sc_u8;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_stitch_col_mxfp8(
+    const uint8_t* __restrict__ src_fp8, // [world, N, K_loc]
+    const uint8_t* __restrict__ src_sc,  // [world, N, K_loc/32]
+    uint8_t*       __restrict__ dst_fp8, // [N, world*K_loc]
+    uint8_t*       __restrict__ dst_sc,  // [N, world*K_loc/32]
+    int N, int K_loc, int world)
+{
+    const int K_full = world * K_loc;
+    const int k_blk_loc  = K_loc >> 5;
+    const int k_blk_full = K_full >> 5;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total_u4 = (static_cast<size_t>(N) * K_full) >> 4; // 16 bytes per thread
+    if (tid < total_u4) {
+        const size_t k_u4_full = static_cast<size_t>(K_full) >> 4;
+        const size_t k_u4_loc  = static_cast<size_t>(K_loc)  >> 4;
+        const size_t r   = tid / k_u4_full;
+        const size_t c   = tid - r * k_u4_full;
+        const size_t rk  = c / k_u4_loc;
+        const size_t cl  = c - rk * k_u4_loc;
+        const uint4* s4  = reinterpret_cast<const uint4*>(src_fp8) + (rk * N + r) * k_u4_loc;
+        reinterpret_cast<uint4*>(dst_fp8)[tid] = s4[cl];
+    }
+    const size_t total_sc = static_cast<size_t>(N) * k_blk_full;
+    if (tid < total_sc) {
+        const size_t r  = tid / k_blk_full;
+        const size_t c  = tid - r * k_blk_full;
+        const size_t rk = c / k_blk_loc;
+        const size_t cl = c - rk * k_blk_loc;
+        dst_sc[tid] = src_sc[(rk * N + r) * k_blk_loc + cl];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_stitch_gate_up_mxfp8(
+    const uint8_t* __restrict__ src_fp8, // [world, 2*inter_loc, K]
+    const uint8_t* __restrict__ src_sc,  // [world, 2*inter_loc, K/32]
+    uint8_t*       __restrict__ dst_fp8, // [2*world*inter_loc, K]
+    uint8_t*       __restrict__ dst_sc,  // [2*world*inter_loc, K/32]
+    int inter_loc, int K, int world)
+{
+    const int inter_full = world * inter_loc;
+    const int k_blk = K >> 5;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t k_u4 = static_cast<size_t>(K) >> 4;
+    const size_t total_u4 = static_cast<size_t>(2 * inter_full) * k_u4;
+    if (tid < total_u4) {
+        const size_t r   = tid / k_u4;
+        const size_t c   = tid - r * k_u4;
+        const size_t is_up = (r >= static_cast<size_t>(inter_full)) ? 1ULL : 0ULL;
+        const size_t r0  = is_up ? (r - inter_full) : r;
+        const size_t rk  = r0 / inter_loc;
+        const size_t rl  = r0 - rk * inter_loc;
+        const size_t src_r = (rk * 2ULL + is_up) * inter_loc + rl;
+        reinterpret_cast<uint4*>(dst_fp8)[tid] = reinterpret_cast<const uint4*>(src_fp8)[src_r * k_u4 + c];
+    }
+    const size_t total_sc = static_cast<size_t>(2 * inter_full) * k_blk;
+    if (tid < total_sc) {
+        const size_t r   = tid / k_blk;
+        const size_t c   = tid - r * k_blk;
+        const size_t is_up = (r >= static_cast<size_t>(inter_full)) ? 1ULL : 0ULL;
+        const size_t r0  = is_up ? (r - inter_full) : r;
+        const size_t rk  = r0 / inter_loc;
+        const size_t rl  = r0 - rk * inter_loc;
+        const size_t src_r = (rk * 2ULL + is_up) * inter_loc + rl;
+        dst_sc[tid] = src_sc[src_r * k_blk + c];
+    }
+}
+
+} // namespace
+
+void swizzle_mxfp8_scales_gpu(
+    const uint8_t* d_sc_raw, uint8_t* d_sc_swz, int N, int K, cudaStream_t stream)
+{
+    const int n_pad  = (N + 127) & ~127;
+    const int k_blk  = K >> 5;
+    const int kb_pad = (k_blk + 3) & ~3;
+    const size_t tot = static_cast<size_t>(n_pad) * kb_pad;
+    k_swizzle_mxfp8_scales<<<static_cast<int>((tot + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_sc_raw, d_sc_swz, N, n_pad, k_blk, kb_pad);
+}
+
+void stitch_col_mxfp8_gpu(
+    const uint8_t* d_src_ranks_fp8, const uint8_t* d_src_ranks_sc,
+    uint8_t* d_dst_fp8, uint8_t* d_dst_sc_raw,
+    int N, int K_loc, int world, cudaStream_t stream)
+{
+    const size_t total_u4 = (static_cast<size_t>(N) * world * K_loc) >> 4;
+    k_stitch_col_mxfp8<<<static_cast<int>((total_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_src_ranks_fp8, d_src_ranks_sc, d_dst_fp8, d_dst_sc_raw, N, K_loc, world);
+}
+
+void stitch_gate_up_mxfp8_gpu(
+    const uint8_t* d_src_ranks_fp8, const uint8_t* d_src_ranks_sc,
+    uint8_t* d_dst_fp8, uint8_t* d_dst_sc_raw,
+    int inter_loc, int K, int world, cudaStream_t stream)
+{
+    const size_t total_u4 = (static_cast<size_t>(2 * world * inter_loc) * K) >> 4;
+    k_stitch_gate_up_mxfp8<<<static_cast<int>((total_u4 + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_src_ranks_fp8, d_src_ranks_sc, d_dst_fp8, d_dst_sc_raw, inter_loc, K, world);
+}
+
+void transpose_heads_bf16_to_mxfp8_gpu(
+    const __nv_bfloat16* d_src_hrd,
+    uint8_t* d_fp8, uint8_t* d_sc_raw, uint8_t* d_sc_swz,
+    int H, int R, int D, cudaStream_t stream)
+{
+    const int N      = H * D;
+    const int n_pad  = (N + 127) & ~127;
+    const int k_blk  = R >> 5;
+    const int kb_pad = (k_blk + 3) & ~3;
+    const size_t total_threads = static_cast<size_t>(n_pad) * kb_pad * 4ULL;
+    k_transpose_heads_bf16_to_mxfp8<<<static_cast<int>((total_threads + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_src_hrd, d_fp8, d_sc_raw, d_sc_swz, H, R, D, n_pad, k_blk, kb_pad);
+}
+
 void launch_mxfp8_linear_kslice_small(
     const __nv_bfloat16* d_x_full, int x_stride_k, int k_off,
     const MxFp8Weight& w_mx, __nv_bfloat16* d_y,
@@ -1156,20 +1340,28 @@ void launch_mxfp8_linear_kslice_small(
 
 void prewarm_cublaslt_mxfp8(
     MxFp8Workspace& ws, const ModelWeights& weights,
-    __nv_bfloat16* d_tmp_out, cudaStream_t stream)
+    __nv_bfloat16* d_tmp_out, size_t tmp_out_bytes, cudaStream_t stream)
 {
     if (!ws.lt || !ws.d_lt_ws || !ws.d_act_fp8 || !ws.d_act_sc_swz || !d_tmp_out) return;
-    constexpr int kWarmM = 256;
+    // Autotune at real prefill M=2048 (not 256!) so large-K o_proj_full_mx picks the peak 145+ TFLOPs tile!
     auto warm = [&](const MxFp8Weight& w, bool out_f32) {
         if (!w.valid() || !w.sc_swz || (w.N & 15) != 0) return;
-        if (static_cast<size_t>(kWarmM) * w.K > ws.act_fp8_bytes) return;
+        const size_t elem_b = out_f32 ? 4ULL : 2ULL;
+        int warm_m = 2048;
+        while (warm_m > 256 &&
+               (static_cast<size_t>(warm_m) * w.K > ws.act_fp8_bytes ||
+                static_cast<size_t>(warm_m) * w.N * elem_b > tmp_out_bytes)) {
+            warm_m >>= 1;
+        }
+        if (static_cast<size_t>(warm_m) * w.K > ws.act_fp8_bytes ||
+            static_cast<size_t>(warm_m) * w.N * elem_b > tmp_out_bytes) return;
         LtAlgoKey key{ws.lt, w.N, w.K, out_f32 ? 1 : 0};
         {
             std::lock_guard<std::mutex> lk(g_lt_mu);
             if (g_lt_cache.find(key) != g_lt_cache.end()) return;
         }
         run_cublaslt_mxfp8(ws, ws.d_act_fp8, ws.d_act_sc_swz, w.w_fp8, w.sc_swz,
-                           d_tmp_out, out_f32, kWarmM, w.N, w.K, stream);
+                           d_tmp_out, out_f32, warm_m, w.N, w.K, stream);
     };
     // Warm every unique shape ONCE (L0=DSA+Dense, L1=DSA+Engram+MoE, L2=SWA+MoE)!
     for (int idx : {0, 1, 2}) {
@@ -1177,6 +1369,11 @@ void prewarm_cublaslt_mxfp8(
         warm(L.attn.qkvl_mx,   false);
         warm(L.attn.q_b_mx,    false);
         warm(L.attn.o_proj_mx, false);
+        warm(L.attn.qkvl_full_mx,   false);
+        warm(L.attn.q_b_full_mx,    false);
+        warm(L.attn.o_proj_full_mx, false);
+        warm(L.attn.w_uk_t_full_mx, false);
+        warm(L.attn.w_uv_full_mx,   false);
         if (L.attn.is_dsa) {
             warm(L.attn.indexer.q_proj_mx, false);
             warm(L.attn.indexer.tok_k_mx,  false);
@@ -1188,12 +1385,16 @@ void prewarm_cublaslt_mxfp8(
         if (!L.is_moe) {
             warm(L.dense.gu_mx, false);
             warm(L.dense.dn_mx, false);
+            warm(L.dense.gu_full_mx, false);
+            warm(L.dense.dn_full_mx, false);
         } else {
             warm(L.moe.router_mx, true);
             warm(L.moe.lat_dn_mx, false);
             warm(L.moe.lat_up_mx, false);
             warm(L.moe.sh_gu_mx,  false);
             warm(L.moe.sh_dn_mx,  false);
+            warm(L.moe.sh_gu_full_mx, false);
+            warm(L.moe.sh_dn_full_mx, false);
         }
     }
     cudaStreamSynchronize(stream);

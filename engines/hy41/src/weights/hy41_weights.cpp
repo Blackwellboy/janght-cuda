@@ -4,6 +4,7 @@
 
 #define HY41_WITH_CUDA 1
 #include "hy41_weights.h"
+#include "hy41_comm.h"
 #include "hy41_kernels.h"
 
 #include <cuda_runtime.h>
@@ -27,6 +28,11 @@ namespace hy41 {
 ModelWeights::~ModelWeights() { destroy(); }
 
 void ModelWeights::destroy() {
+    if (d_dp_arena_) {
+        cudaFree(d_dp_arena_);
+        d_dp_arena_ = nullptr;
+    }
+    dp_bytes_ = 0;
     if (d_shadow_) {
         cudaFree(d_shadow_);
         d_shadow_ = nullptr;
@@ -643,6 +649,228 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
     std::fprintf(stderr, "[hy41_weights] Rank %d/%d built runtime shadows (MXFP8=%d, CertHead=%d, %.2f GiB) in %.1f ms\n",
                  tp_rank_, tp_world_, enable_mxfp8 ? 1 : 0, enable_cert_head ? 1 : 0,
                  shadow_bytes_ / double(1ULL << 30), ms);
+    return true;
+}
+
+bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string* err) {
+    if (d_dp_arena_) { cudaFree(d_dp_arena_); d_dp_arena_ = nullptr; dp_bytes_ = 0; }
+    if (tp_world_ <= 1 || !layers[0].attn.qkvl_mx.valid()) return true;
+
+    const char* dp_env = std::getenv("HY41_DP_PREFILL");
+    if (dp_env && std::atoi(dp_env) == 0) return true;
+
+    // Check UMA RAM headroom across all ranks (requires >= 14 GiB free so >= 8 GiB remains for KV cache!)
+    size_t free_b = 0, tot_b = 0;
+    cudaMemGetInfo(&free_b, &tot_b);
+    uint32_t my_ok = (free_b >= (14ULL << 30)) ? 1u : 0u;
+    uint32_t all_ok[comm::kMaxWorld]{};
+    if (!comm.allgather_small(&my_ok, all_ok, sizeof(uint32_t))) {
+        if (err) *err = "DP-Prefill RAM check allgather failed";
+        return false;
+    }
+    for (int r = 0; r < tp_world_; ++r) {
+        if (!all_ok[r]) {
+            if (tp_rank_ == 0) {
+                std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <14 GiB free UMA)\n", r);
+            }
+            return true;
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
+
+    // 1. Compute exact arena byte size (~5.93 GiB)
+    size_t tot = 0;
+    size_t max_tmp_fp8 = 0, max_tmp_sc = 0;
+    auto add_mx = [&](int N, int K) {
+        tot = align256(tot) + static_cast<size_t>(N) * K;
+        tot = align256(tot) + static_cast<size_t>(N) * (K >> 5);
+        tot = align256(tot) + kernels::mxfp8_swz_scale_bytes(N, K);
+    };
+    for (int i = 0; i < kNumLayers; ++i) {
+        const LayerWeights& L = layers[i];
+        const int H_full = L.attn.heads_loc * tp_world_;
+        const int qkvl_n_full = kQLoraRank + kKvLoraRank + kQkRopeDim + H_full * kVHeadDim;
+        add_mx(qkvl_n_full,        kHidden);
+        add_mx(H_full * kQkHeadDim, kQLoraRank);
+        add_mx(kHidden,            H_full * kVHeadDim);
+        max_tmp_fp8 = std::max(max_tmp_fp8, static_cast<size_t>(kHidden) * H_full * kVHeadDim);
+        max_tmp_sc  = std::max(max_tmp_sc,  static_cast<size_t>(kHidden) * ((H_full * kVHeadDim) >> 5));
+
+        tot = align256(tot) + static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL; // w_uk_full
+        tot = align256(tot) + static_cast<size_t>(H_full) * kVHeadDim * kKvLoraRank * 2ULL;  // w_uv_full
+        tot = align256(tot) + static_cast<size_t>(H_full) * 2ULL;                            // sinks_full
+        if (!L.attn.is_dsa) {
+            // Wave 6C.2: Unabsorbed MXFP8 SWA projections (K_nope = c_kv @ W_uk_T^T, V = c_kv @ W_uv^T!)
+            add_mx(H_full * kQkNopeDim, kKvLoraRank);
+            add_mx(H_full * kVHeadDim,  kKvLoraRank);
+        }
+
+        if (!L.is_moe) {
+            const int inter_full = L.dense.inter_loc * tp_world_;
+            add_mx(2 * inter_full, kHidden);
+            add_mx(kHidden, inter_full);
+            max_tmp_fp8 = std::max(max_tmp_fp8, static_cast<size_t>(2 * inter_full) * kHidden);
+            max_tmp_sc  = std::max(max_tmp_sc,  static_cast<size_t>(2 * inter_full) * (kHidden >> 5));
+        } else {
+            const int inter_full = L.moe.inter_loc * tp_world_;
+            add_mx(2 * inter_full, kHidden);
+            add_mx(kHidden, inter_full);
+            max_tmp_fp8 = std::max(max_tmp_fp8, static_cast<size_t>(2 * inter_full) * kHidden);
+            max_tmp_sc  = std::max(max_tmp_sc,  static_cast<size_t>(2 * inter_full) * (kHidden >> 5));
+        }
+    }
+    tot = align256(tot);
+
+    cudaError_t ce = cudaMalloc(&d_dp_arena_, tot);
+    if (ce != cudaSuccess) {
+        if (err) *err = std::string("cudaMalloc DP-Prefill arena failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    dp_bytes_ = tot;
+
+    uint8_t* d_tmp_fp8 = nullptr;
+    uint8_t* d_tmp_sc  = nullptr;
+    if (cudaMalloc(&d_tmp_fp8, max_tmp_fp8) != cudaSuccess || cudaMalloc(&d_tmp_sc, max_tmp_sc) != cudaSuccess) {
+        if (d_tmp_fp8) cudaFree(d_tmp_fp8);
+        if (d_tmp_sc)  cudaFree(d_tmp_sc);
+        cudaFree(d_dp_arena_); d_dp_arena_ = nullptr; dp_bytes_ = 0;
+        if (err) *err = "cudaMalloc DP-Prefill staging failed";
+        return false;
+    }
+
+    uint8_t* base = static_cast<uint8_t*>(d_dp_arena_);
+    size_t cur = 0;
+    auto alloc_mx = [&](MxFp8Weight& dst, int N, int K, uint8_t*& w_fp8, uint8_t*& sc_raw, uint8_t*& sc_swz) {
+        cur = align256(cur); w_fp8  = base + cur; cur += static_cast<size_t>(N) * K;
+        cur = align256(cur); sc_raw = base + cur; cur += static_cast<size_t>(N) * (K >> 5);
+        cur = align256(cur); sc_swz = base + cur; cur += kernels::mxfp8_swz_scale_bytes(N, K);
+        dst.w_fp8 = w_fp8; dst.sc_raw = sc_raw; dst.sc_swz = sc_swz; dst.N = N; dst.K = K;
+    };
+
+    for (int i = 0; i < kNumLayers; ++i) {
+        LayerWeights& L = layers[i];
+        const int H_loc  = L.attn.heads_loc;
+        const int H_full = H_loc * tp_world_;
+        L.attn.heads_full = H_full;
+
+        // 1. qkvl_full_mx: rows [0..1600) identical; rows [1600..1600+H_full*256) AllGathered!
+        {
+            const int qkvl_prefix = kQLoraRank + kKvLoraRank + kQkRopeDim; // 1600
+            const int gate_loc    = H_loc * kVHeadDim;
+            const int qkvl_n_full = qkvl_prefix + H_full * kVHeadDim;
+            uint8_t *wf, *sr, *ss;
+            alloc_mx(L.attn.qkvl_full_mx, qkvl_n_full, kHidden, wf, sr, ss);
+            cudaMemcpyAsync(wf, L.attn.qkvl_mx.w_fp8,  static_cast<size_t>(qkvl_prefix) * kHidden,        cudaMemcpyDeviceToDevice, 0);
+            cudaMemcpyAsync(sr, L.attn.qkvl_mx.sc_raw, static_cast<size_t>(qkvl_prefix) * (kHidden >> 5), cudaMemcpyDeviceToDevice, 0);
+            comm.ring_allgather_bulk(
+                L.attn.qkvl_mx.w_fp8  + static_cast<size_t>(qkvl_prefix) * kHidden,
+                wf                    + static_cast<size_t>(qkvl_prefix) * kHidden,
+                static_cast<size_t>(gate_loc) * kHidden, 0);
+            comm.ring_allgather_bulk(
+                L.attn.qkvl_mx.sc_raw + static_cast<size_t>(qkvl_prefix) * (kHidden >> 5),
+                sr                    + static_cast<size_t>(qkvl_prefix) * (kHidden >> 5),
+                static_cast<size_t>(gate_loc) * (kHidden >> 5), 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, qkvl_n_full, kHidden, 0);
+        }
+
+        // 2. q_b_full_mx: row-sharded [H_loc*256, 1024] -> [H_full*256, 1024]
+        {
+            uint8_t *wf, *sr, *ss;
+            alloc_mx(L.attn.q_b_full_mx, H_full * kQkHeadDim, kQLoraRank, wf, sr, ss);
+            comm.ring_allgather_bulk(L.attn.q_b_mx.w_fp8,  wf, static_cast<size_t>(H_loc * kQkHeadDim) * kQLoraRank,        0);
+            comm.ring_allgather_bulk(L.attn.q_b_mx.sc_raw, sr, static_cast<size_t>(H_loc * kQkHeadDim) * (kQLoraRank >> 5), 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, H_full * kQkHeadDim, kQLoraRank, 0);
+        }
+
+        // 3. o_proj_full_mx: column-sharded [3072, H_loc*256] -> [3072, H_full*256]
+        {
+            const int k_loc = H_loc * kVHeadDim;
+            uint8_t *wf, *sr, *ss;
+            alloc_mx(L.attn.o_proj_full_mx, kHidden, H_full * kVHeadDim, wf, sr, ss);
+            comm.ring_allgather_bulk(L.attn.o_proj_mx.w_fp8,  d_tmp_fp8, static_cast<size_t>(kHidden) * k_loc,        0);
+            comm.ring_allgather_bulk(L.attn.o_proj_mx.sc_raw, d_tmp_sc,  static_cast<size_t>(kHidden) * (k_loc >> 5), 0);
+            kernels::stitch_col_mxfp8_gpu(d_tmp_fp8, d_tmp_sc, wf, sr, kHidden, k_loc, tp_world_, 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, kHidden, H_full * kVHeadDim, 0);
+        }
+
+        // 4. w_uk_full, w_uv_full, sinks_full (BF16 head-sharded)
+        {
+            cur = align256(cur);
+            uint16_t* dst_uk = reinterpret_cast<uint16_t*>(base + cur);
+            cur += static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL;
+            comm.ring_allgather_bulk(L.attn.w_uk, dst_uk, static_cast<size_t>(H_loc) * kKvLoraRank * kQkNopeDim * 2ULL, 0);
+            L.attn.w_uk_full = dst_uk;
+
+            cur = align256(cur);
+            uint16_t* dst_uv = reinterpret_cast<uint16_t*>(base + cur);
+            cur += static_cast<size_t>(H_full) * kVHeadDim * kKvLoraRank * 2ULL;
+            comm.ring_allgather_bulk(L.attn.w_uv, dst_uv, static_cast<size_t>(H_loc) * kVHeadDim * kKvLoraRank * 2ULL, 0);
+            L.attn.w_uv_full = dst_uv;
+
+            cur = align256(cur);
+            uint16_t* dst_sk = reinterpret_cast<uint16_t*>(base + cur);
+            cur += static_cast<size_t>(H_full) * 2ULL;
+            comm.ring_allgather_bulk(L.attn.sinks, dst_sk, static_cast<size_t>(H_loc) * 2ULL, 0);
+            L.attn.sinks_full = dst_sk;
+
+            if (!L.attn.is_dsa) {
+                uint8_t *wf, *sr, *ss;
+                alloc_mx(L.attn.w_uk_t_full_mx, H_full * kQkNopeDim, kKvLoraRank, wf, sr, ss);
+                kernels::transpose_heads_bf16_to_mxfp8_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(dst_uk), wf, sr, ss, H_full, kKvLoraRank, kQkNopeDim, 0);
+
+                alloc_mx(L.attn.w_uv_full_mx, H_full * kVHeadDim, kKvLoraRank, wf, sr, ss);
+                kernels::quantize_bf16_to_mxfp8_weight_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(dst_uv), wf, sr, ss, H_full * kVHeadDim, kKvLoraRank, 0);
+            }
+        }
+
+        // 5. Full L0 Dense OR Full Shared Expert (Gate+Up stitched + Down col-stitched)
+        if (!L.is_moe) {
+            const int il = L.dense.inter_loc;
+            const int ifull = il * tp_world_;
+            L.dense.inter_full = ifull;
+            uint8_t *wf, *sr, *ss;
+            alloc_mx(L.dense.gu_full_mx, 2 * ifull, kHidden, wf, sr, ss);
+            comm.ring_allgather_bulk(L.dense.gu_mx.w_fp8,  d_tmp_fp8, static_cast<size_t>(2 * il) * kHidden,        0);
+            comm.ring_allgather_bulk(L.dense.gu_mx.sc_raw, d_tmp_sc,  static_cast<size_t>(2 * il) * (kHidden >> 5), 0);
+            kernels::stitch_gate_up_mxfp8_gpu(d_tmp_fp8, d_tmp_sc, wf, sr, il, kHidden, tp_world_, 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, 2 * ifull, kHidden, 0);
+
+            alloc_mx(L.dense.dn_full_mx, kHidden, ifull, wf, sr, ss);
+            comm.ring_allgather_bulk(L.dense.dn_mx.w_fp8,  d_tmp_fp8, static_cast<size_t>(kHidden) * il,        0);
+            comm.ring_allgather_bulk(L.dense.dn_mx.sc_raw, d_tmp_sc,  static_cast<size_t>(kHidden) * (il >> 5), 0);
+            kernels::stitch_col_mxfp8_gpu(d_tmp_fp8, d_tmp_sc, wf, sr, kHidden, il, tp_world_, 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, kHidden, ifull, 0);
+        } else {
+            const int il = L.moe.inter_loc;
+            const int ifull = il * tp_world_;
+            L.moe.inter_full = ifull;
+            uint8_t *wf, *sr, *ss;
+            alloc_mx(L.moe.sh_gu_full_mx, 2 * ifull, kHidden, wf, sr, ss);
+            comm.ring_allgather_bulk(L.moe.sh_gu_mx.w_fp8,  d_tmp_fp8, static_cast<size_t>(2 * il) * kHidden,        0);
+            comm.ring_allgather_bulk(L.moe.sh_gu_mx.sc_raw, d_tmp_sc,  static_cast<size_t>(2 * il) * (kHidden >> 5), 0);
+            kernels::stitch_gate_up_mxfp8_gpu(d_tmp_fp8, d_tmp_sc, wf, sr, il, kHidden, tp_world_, 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, 2 * ifull, kHidden, 0);
+
+            alloc_mx(L.moe.sh_dn_full_mx, kHidden, ifull, wf, sr, ss);
+            comm.ring_allgather_bulk(L.moe.sh_dn_mx.w_fp8,  d_tmp_fp8, static_cast<size_t>(kHidden) * il,        0);
+            comm.ring_allgather_bulk(L.moe.sh_dn_mx.sc_raw, d_tmp_sc,  static_cast<size_t>(kHidden) * (il >> 5), 0);
+            kernels::stitch_col_mxfp8_gpu(d_tmp_fp8, d_tmp_sc, wf, sr, kHidden, il, tp_world_, 0);
+            kernels::swizzle_mxfp8_scales_gpu(sr, ss, kHidden, ifull, 0);
+        }
+    }
+
+    cudaDeviceSynchronize();
+    cudaFree(d_tmp_fp8);
+    cudaFree(d_tmp_sc);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (tp_rank_ == 0) {
+        std::fprintf(stderr, "[hy41_weights] Rank 0/%d gathered DP-Prefill full-head weights (%.2f GiB) in %.1f ms\n",
+                     tp_world_, dp_bytes_ / double(1ULL << 30), ms);
+    }
     return true;
 }
 
