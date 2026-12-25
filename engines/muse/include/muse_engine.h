@@ -48,6 +48,7 @@ struct GenerateResult {
     std::vector<int32_t> tokens;
     int      prompt_tokens  = 0;
     int      cached_tokens  = 0;
+    int      max_tokens     = 0;        // requested max_tokens, lowered to what still fits in the KV cache
     double   ttft_ms        = 0.0;
     double   decode_ms      = 0.0;
     double   total_ms       = 0.0;
