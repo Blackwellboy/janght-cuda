@@ -691,6 +691,7 @@ int main(int argc, char** argv) {
     // Build exact per-rank layouts and pre-allocate output files
     std::vector<PackLayout> layouts(tp);
     std::vector<int> out_fds(tp, -1);
+    std::vector<PackHeader> headers(tp); // written last, so an unfinished pack is never loadable
     for (int r = 0; r < tp; ++r) {
         layouts[r] = build_layout(r, tp, has_dfly2);
         std::string ppath = out_dir + "/rank" + std::to_string(r) + ".hy41";
@@ -703,7 +704,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[hy41_pack] ERROR: ftruncate(%s): %s\n", ppath.c_str(), std::strerror(errno));
             return 1;
         }
-        PackHeader hdr{};
+        PackHeader& hdr = headers[r];
         hdr.magic            = kPackMagic;
         hdr.version          = kPackVersion;
         hdr.tp_rank          = static_cast<uint32_t>(r);
@@ -713,10 +714,9 @@ int main(int argc, char** argv) {
         hdr.payload_offset   = layouts[r].descs[0].offset;
         hdr.payload_bytes    = layouts[r].cur_off - hdr.payload_offset;
         hdr.total_file_bytes = layouts[r].cur_off;
-        if (!pwrite_exact(out_fds[r], &hdr, sizeof(hdr), 0) ||
-            !pwrite_exact(out_fds[r], layouts[r].descs.data(),
+        if (!pwrite_exact(out_fds[r], layouts[r].descs.data(),
                           layouts[r].descs.size() * sizeof(PackTensorDesc), sizeof(hdr))) {
-            std::fprintf(stderr, "[hy41_pack] ERROR: header write failed for rank %d\n", r);
+            std::fprintf(stderr, "[hy41_pack] ERROR: tensor table write failed for rank %d\n", r);
             return 1;
         }
         // Write engram primes (I32[4, 16])
@@ -724,7 +724,10 @@ int main(int argc, char** argv) {
         for (int s = 0; s < kNumEngramLayers; ++s)
             for (int h = 0; h < kEngramHeads; ++h)
                 primes_i32[s][h] = static_cast<int32_t>(primes[s][h]);
-        pwrite_exact(out_fds[r], primes_i32, sizeof(primes_i32), layouts[r].off_of("engram.head_primes"));
+        if (!pwrite_exact(out_fds[r], primes_i32, sizeof(primes_i32), layouts[r].off_of("engram.head_primes"))) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: writing engram.head_primes failed for rank %d\n", r);
+            return 1;
+        }
     }
     std::fprintf(stderr, "[hy41_pack] Per-rank pack size: %.2f GiB (%zu tensors)\n",
                  layouts[0].cur_off / double(1ULL << 30), layouts[0].descs.size());
@@ -1093,19 +1096,35 @@ int main(int argc, char** argv) {
     std::vector<std::thread> pool;
     for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
-    for (int fd : out_fds) if (fd >= 0) ::close(fd);
+    for (int r = 0; r < tp; ++r) {
+        if (!failed.load() && !pwrite_exact(out_fds[r], &headers[r], sizeof(PackHeader), 0)) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: header write failed for rank %d\n", r);
+            failed.store(true);
+        }
+        ::close(out_fds[r]);
+    }
 
     if (failed.load()) {
         std::fprintf(stderr, "[hy41_pack] FAILED!\n");
         return 1;
     }
 
-    // Copy tokenizer.json & config.json to out_dir for self-contained serving
+    // Copy tokenizer.json & config.json to out_dir for self-contained serving.
     for (const char* fname : {"tokenizer.json", "config.json", "chat_template.jinja", "tokenizer_config.json"}) {
+        const std::string dst = out_dir + "/" + fname;
         std::string src = read_whole_file(model_dir + "/" + fname);
-        if (!src.empty()) {
-            int fd = ::open((out_dir + "/" + fname).c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            if (fd >= 0) { pwrite_exact(fd, src.data(), src.size(), 0); ::close(fd); }
+        if (src.empty()) {
+            if (std::strcmp(fname, "tokenizer.json") == 0)
+                std::fprintf(stderr, "[hy41_pack] WARNING: no tokenizer.json in %s: hy41_serve will need --tokenizer\n", model_dir.c_str());
+            continue;
+        }
+        int fd = ::open(dst.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        const bool ok = fd >= 0 && pwrite_exact(fd, src.data(), src.size(), 0);
+        const int why = errno;
+        if (fd >= 0) ::close(fd);
+        if (!ok) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: cannot write %s: %s\n", dst.c_str(), std::strerror(why));
+            return 1;
         }
     }
 

@@ -1177,7 +1177,7 @@ void k_mla_prefill_sparse_h8_tc(
         bool any_valid = false;
         #pragma unroll
         for (int j = 0; j < 16; ++j) if (sm_slot[j] >= 0) any_valid = true;
-        if (!any_valid) continue;
+        if (!any_valid) { __syncthreads(); continue; } // the next tile overwrites sm_slot: wait until every thread has read it
 
         #pragma unroll
         for (int i = tid; i < 16 * 64; i += 256) {
@@ -1372,7 +1372,7 @@ void k_mla_prefill_sparse_tc(
         bool any_valid = false;
         #pragma unroll
         for (int j = 0; j < 16; ++j) if (sm_slot[j] >= 0) any_valid = true;
-        if (!any_valid) continue;
+        if (!any_valid) { __syncthreads(); continue; } // the next tile overwrites sm_slot: wait until every thread has read it
 
         #pragma unroll
         for (int i = tid; i < 16 * 64; i += 256) {
