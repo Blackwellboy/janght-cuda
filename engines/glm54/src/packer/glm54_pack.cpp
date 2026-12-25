@@ -291,6 +291,9 @@ static bool read_safetensors_header(
     std::string hdr(hlen, '\0');
     if (!pread_all(fd, hdr.data(), hlen, 8)) return false;
     data_base = 8 + hlen;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) return false;
+    const uint64_t payload = static_cast<uint64_t>(st.st_size) - data_base;
 
     size_t i = 0;
     skip_ws(hdr, i);
@@ -348,6 +351,10 @@ static bool read_safetensors_header(
             } else {
                 skip_json_val(hdr, i);
             }
+        }
+        if (m.off_end < m.off_begin || m.off_end > payload) {
+            std::fprintf(stderr, "ERR: %s ends past the end of the file (incomplete download?)\n", k.c_str());
+            return false;
         }
         metas.emplace(std::move(k), std::move(m));
     }
@@ -1203,8 +1210,7 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
         hdr.table_offset = sizeof(PackHeader);
         hdr.data_offset  = data_off;
         hdr.total_bytes  = cur;
-        if (!pwrite_all(ofd, &hdr, sizeof(hdr), 0) ||
-            !pwrite_all(ofd, table.data(), table_bytes, sizeof(PackHeader))) {
+        if (!pwrite_all(ofd, table.data(), table_bytes, sizeof(PackHeader))) {
             ::close(ofd);
             return 1;
         }
@@ -1214,7 +1220,12 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
                 return 1;
             }
         }
-        ::fsync(ofd);
+        // The header goes last: without it the loader refuses a file that was cut short.
+        if (::fsync(ofd) != 0 || !pwrite_all(ofd, &hdr, sizeof(hdr), 0) || ::fsync(ofd) != 0) {
+            std::fprintf(stderr, "Error: writing %s\n", opath.c_str());
+            ::close(ofd);
+            return 1;
+        }
         ::posix_fadvise(ofd, 0, 0, POSIX_FADV_DONTNEED);
         ::close(ofd);
         std::printf("[glm54_pack] Wrote %s: %.2f MiB (%zu tensors)\n",
@@ -1259,6 +1270,9 @@ int main(int argc, char** argv) {
             std::printf("Usage: glm54_pack (--model-dir <hf_dir> | --dflash2-dir <df2_dir>) --out-dir <pack_dir> "
                         "[--tp 4] [--rank -1] [--threads 8] [--mtp-nvfp4|--mtp-bf16|--no-mtp] [--no-vision]\n");
             return 0;
+        } else {
+            std::fprintf(stderr, "Error: unknown option %s (see --help)\n", a.c_str());
+            return 1;
         }
     }
     if (!dflash2_dir.empty()) {
@@ -1304,6 +1318,7 @@ int main(int argc, char** argv) {
     const int r_lo = (single_rank >= 0) ? single_rank : 0;
     const int r_hi = (single_rank >= 0) ? (single_rank + 1) : world_size;
     ranks.resize(static_cast<size_t>(r_hi - r_lo));
+    std::vector<PackHeader> hdrs(ranks.size());
     for (int i = 0; i < r_hi - r_lo; ++i) {
         int r = r_lo + i;
         auto& rf = ranks[i];
@@ -1322,7 +1337,7 @@ int main(int argc, char** argv) {
                          rf.path.c_str(), (unsigned long long)rf.total_bytes);
             return 1;
         }
-        PackHeader hdr{};
+        PackHeader& hdr = hdrs[i];
         std::memcpy(hdr.magic, kPackMagic, 8);
         hdr.version = kPackVersion;
         hdr.rank = static_cast<uint32_t>(r);
@@ -1334,9 +1349,8 @@ int main(int argc, char** argv) {
         hdr.total_bytes = rf.total_bytes;
         std::memcpy(hdr.model_hash, model_hash, 32);
 
-        if (!pwrite_all(rf.fd, &hdr, sizeof(hdr), 0) ||
-            !pwrite_all(rf.fd, rf.entries.data(), rf.entries.size() * sizeof(PackEntry), sizeof(PackHeader))) {
-            std::fprintf(stderr, "Error: writing header/table to %s\n", rf.path.c_str());
+        if (!pwrite_all(rf.fd, rf.entries.data(), rf.entries.size() * sizeof(PackEntry), sizeof(PackHeader))) {
+            std::fprintf(stderr, "Error: writing table to %s\n", rf.path.c_str());
             return 1;
         }
         std::printf("[glm54_pack] Pre-allocated %s: %.2f GiB (%zu tensors)\n",
@@ -1347,6 +1361,7 @@ int main(int argc, char** argv) {
     std::atomic<size_t> next_shard{0};
     std::atomic<size_t> done_shards{0};
     std::atomic<uint64_t> handled_tensors{0};
+    std::atomic<size_t> indexed_tensors{0};
     std::atomic<bool> failed{false};
     std::mutex log_mu;
 
@@ -1388,6 +1403,7 @@ int main(int argc, char** argv) {
             ::close(fd);
 
             for (const auto& kv : metas) {
+                indexed_tensors += weight_map.count(kv.first);
                 const uint8_t* raw = buf.data() + kv.second.off_begin;
                 if (!dispatch_tensor(kv.first, kv.second, raw, ranks, include_mtp, mtp_nvfp4, include_vision, handled_tensors)) {
                     std::lock_guard<std::mutex> lk(log_mu);
@@ -1414,9 +1430,20 @@ int main(int argc, char** argv) {
     for (int t = 0; t < threads; ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
 
-    for (auto& rf : ranks) {
+    if (!failed.load() && indexed_tensors.load() < weight_map.size()) {
+        std::fprintf(stderr, "Error: the shards hold %zu of the %zu tensors in the index\n",
+                     indexed_tensors.load(), weight_map.size());
+        failed.store(true);
+    }
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        auto& rf = ranks[i];
         if (rf.fd >= 0) {
-            ::fsync(rf.fd);
+            // The header goes last: without it the loader refuses a file that was cut short.
+            if (::fsync(rf.fd) != 0 ||
+                (!failed.load() && (!pwrite_all(rf.fd, &hdrs[i], sizeof(PackHeader), 0) || ::fsync(rf.fd) != 0))) {
+                std::fprintf(stderr, "Error: writing %s\n", rf.path.c_str());
+                failed.store(true);
+            }
             ::posix_fadvise(rf.fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(rf.fd);
         }
