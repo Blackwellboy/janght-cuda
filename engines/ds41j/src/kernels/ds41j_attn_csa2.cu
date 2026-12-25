@@ -8029,6 +8029,8 @@ bool KvPool::fork_from_checkpoint(int src_slot, int dst_slot, const KvCheckpoint
     const size_t c_elems = 3ULL * kHeadDim;
     const uint16_t* ring_src = ckpt.win_ring_host.data();
     if (h_ring_pin_) {
+        // A restore for another slot may still be copying from this buffer.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         std::memcpy(h_ring_pin_, ckpt.win_ring_host.data(), ring_bytes);
         ring_src = h_ring_pin_;
     }
@@ -8094,6 +8096,8 @@ bool KvPool::fork_from_detached(int dst_slot, const std::vector<int32_t> pages[4
     const size_t c_elems = 3ULL * kHeadDim;
     const uint16_t* ring_src = ckpt.win_ring_host.data();
     if (h_ring_pin_) {
+        // A restore for another slot may still be copying from this buffer.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         std::memcpy(h_ring_pin_, ckpt.win_ring_host.data(), ring_bytes);
         ring_src = h_ring_pin_;
     }
@@ -8258,6 +8262,8 @@ bool KvPool::restore_from_host(int dst_slot, const HostSpilledPages& spill, cons
     const size_t c_elems = 3ULL * kHeadDim;
     const uint16_t* ring_src = ckpt.win_ring_host.data();
     if (h_ring_pin_) {
+        // A restore for another slot may still be copying from this buffer.
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         std::memcpy(h_ring_pin_, ckpt.win_ring_host.data(), ring_bytes);
         ring_src = h_ring_pin_;
     }

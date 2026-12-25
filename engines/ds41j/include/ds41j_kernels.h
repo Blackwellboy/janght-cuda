@@ -334,6 +334,9 @@ void moe_router_1214(
 void janght_moe_prep_ahead(MoeWorkspace& ws, const __nv_bfloat16* x, const ExpertProjWeights& gate,
                            const ExpertProjWeights& up, int M, cudaStream_t main);
 
+// True when the M > 16 prefill below writes Down as MXFP8. Only then does its combine fill rs_h0/rs_h1; BF16 Down leaves them untouched.
+bool pf_down_writes_fp8(const ExpertProjWeights& gate, const ExpertProjWeights& down) noexcept;
+
 // Full routed JANGHT MoE forward (auto-dispatches M=1 lean megakernel, M=2..16 grouped TC megakernel,
 // or M>16 Blackwell FP8 m16n8k32.e4m3 TC prefill!).
 // Adds routed expert output into `y_out [M, 5120]` (or writes if add_to_y == false).

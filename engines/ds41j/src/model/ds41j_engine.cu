@@ -1104,7 +1104,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
 
     // 4b. Allocate Workspaces, Zero-Duplication DCP=TP 890 B/tok Paged FP4 KV Pool,
     //     512B On-The-Fly RoPE inv_freq, and DSpark Drafter!
-    const int Mmax = max_prefill_chunk_;
+    const int Mmax = std::max(max_prefill_chunk_, kMaxVerifyRows);   // writing steps share these buffers
     const int kv_ws   = comm_.is_pcie_p2p() ? weights_.world_size : 1;
     const int kv_rank = comm_.is_pcie_p2p() ? weights_.rank : 0;
     const int max_lin_m = (heads_local_ <= 16) ? 64 : ((heads_local_ <= 32) ? 48 : (weights_.is_uma ? 32 : 16));
@@ -2727,7 +2727,7 @@ void Engine::forward_chunk(
             // Wave 2K: Fused Combine -> Direct NIC MXFP8 RS2/RS4 Staging (deletes k_stage_rs4 + 75% y_out BF16 writes!)
             comm::RsFp8DirectSlot rs_dir[2]{};
             bool rs_dir_ok = false;
-            if (own_shared && use_rs_fp8 && (M & 1) == 0 && M >= 2 &&
+            if (own_shared && use_rs_fp8 && (M & 1) == 0 && M >= 2 && kernels::pf_down_writes_fp8(lw.exp_gate, lw.exp_down) &&
                 static_cast<size_t>(M_h) * kHiddenSize == sh_half_n * static_cast<size_t>(weights_.world_size)) {
                 if (comm_.prepare_rs_bf16_fp8_direct(sh_half_n, stream_comm_, rs_dir[0])) {
                     if (comm_.prepare_rs_bf16_fp8_direct(sh_half_n, stream_comm_, rs_dir[1])) {
@@ -6435,9 +6435,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         int b_neural_k[kMaxBatchSlots]{};
         bool b_used_sam[kMaxBatchSlots]{};
         bool b_chain_diff_ver[kMaxBatchSlots]{};
-        int32_t b_draft_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
-        float   b_draft_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
-        uint8_t b_draft_is_sam[kMaxBatchSlots][kMaxDraftPerSlot]{};
+        // One user's lookup copy may use a whole pass (79 words with two users on two Sparks), more than kMaxDraftPerSlot.
+        int32_t b_draft_toks[kMaxBatchSlots][kMaxVerifyRows]{};
+        float   b_draft_conf[kMaxBatchSlots][kMaxVerifyRows]{};
+        uint8_t b_draft_is_sam[kMaxBatchSlots][kMaxVerifyRows]{};
 
         bool any_temp_or_filter = false;
         for (int b = 0; b < uma_b; ++b) {
@@ -7550,7 +7551,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 if (cfg_.enable_sam_draft) sl.sam.feed_one(tok);
                 bool eos = (!sl.ignore_eos && tok == kEosTokenId);
                 bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                               (sl.tokens.size() >= cfg_.max_ctx_len);
                 finished = eos || hit_max;
                 push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), u_sam || (active_is_sam[j] != 0u));
             }
@@ -7564,7 +7565,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
                 bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
                 bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                               (sl.tokens.size() >= cfg_.max_ctx_len);
                 finished = eos || hit_max;
                 push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
             }
@@ -8035,7 +8036,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             if (cfg_.enable_sam_draft) sl.sam.feed_one(tok);
             bool eos = (!sl.ignore_eos && tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                           (sl.tokens.size() >= cfg_.max_ctx_len);
             finished = eos || hit_max;
             push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), used_sam[b]);
         }
@@ -8050,7 +8051,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
             bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                           (sl.tokens.size() >= cfg_.max_ctx_len);
             finished = eos || hit_max;
             push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
         }
