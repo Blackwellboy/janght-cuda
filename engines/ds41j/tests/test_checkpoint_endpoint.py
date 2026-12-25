@@ -36,6 +36,7 @@ namespace dspark { struct SkeletonSam { void release() {} }; struct AdaptiveDept
 namespace attn {
     struct KvCheckpoint {
         int seq_len, read_by, tag;
+        bool cut = false;
         vector<uint16_t> final_norm_h_host;
         int dspark_win_host, dspark_win_last_pos, dspark_win_valid;
     };
@@ -143,7 +144,9 @@ prefill = source[source.index("// Prefill complete!"):]
 code = (code.replace("@types@", section(header, "enum class SlotState", "// Control plane opcodes"))
         .replace("@methods@", "\n".join(method(name) for name in (
             "free_pool_entry", "maybe_capture_checkpoint", "park_or_free_slot",
-            "demote_parked_slot_to_pool", "cancel_impl")))
+            "demote_parked_slot_to_pool", "cancel_impl")).replace(
+            "demote_parked_slot_to_pool(int slot_idx, bool capture_tip)",
+            "demote_parked_slot_to_pool(int slot_idx, bool capture_tip = true)"))
         .replace("@save@", section(prefill, "if (!sl.bypass_cache", "\n        }\n        }\n        if (is_final_chunk)"))
         .replace("@pending@", section(prefill, "sl.generated = 1;", "if (sl.samp_ext."))
         .replace("@finish@", section(prefill, "bool eos =", "// End-of-prefill")))
