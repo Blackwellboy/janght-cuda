@@ -5658,10 +5658,14 @@ janght_rc_t Engine::submit_impl(
     const std::vector<VlSpanMeta>& vl_metas,
     uint32_t* out_cached_tokens
 ) {
-    if (!initialized_ || !prompt_tokens || prompt_len == 0) return JANGHT_ERR_BAD_ARG;
+    auto reject = [&](janght_rc_t code) {
+        for (const auto& image : vl_metas) if (image.d_embeds) cudaFree(image.d_embeds);
+        return code;
+    };
+    if (!initialized_ || !prompt_tokens || prompt_len == 0) return reject(JANGHT_ERR_BAD_ARG);
     if (prompt_len > cfg_.max_ctx_len) {
         std::fprintf(stderr, "[ds41j] Warning: prompt_len=%zu exceeds max_model_len=%u\n", prompt_len, cfg_.max_ctx_len);
-        return JANGHT_ERR_BAD_ARG;
+        return reject(JANGHT_ERR_BAD_ARG);
     }
 
     enum class MatchKind : uint8_t { None = 0, LiveParkedAdopt, LiveSlotCkpt, PoolGpu, PoolHost };
@@ -5798,7 +5802,7 @@ janght_rc_t Engine::submit_impl(
         dst = allocate_slot(-1);
         pool_protect_id_ = 0;
     }
-    if (dst < 0) return JANGHT_ERR_BUSY;
+    if (dst < 0) return reject(JANGHT_ERR_BUSY);
 
     auto& sl = slots_[dst];
     const bool from_mixed = can_adopt && sl.read_by(best_reuse_len) == 2;
@@ -5919,6 +5923,13 @@ janght_rc_t Engine::submit_impl(
         kv_pool_.free_slot(dst, stream_);
         dspark_.reset_slot(dst);
         prefix_cache_misses_.fetch_add(1);
+    }
+    for (const auto& image : sl.vl_spans) {
+        if (!image.d_embeds && uint64_t(image.span_start) + image.span_len > uint64_t(cached)) {
+            park_or_free_slot(dst, false);
+            if (out_cached_tokens) *out_cached_tokens = 0;
+            return JANGHT_ERR_INTERNAL;
+        }
     }
     if (weights_.is_uma && dspark_.hfd_active()) {
         if (!can_adopt) {
@@ -6043,7 +6054,7 @@ janght_rc_t Engine::submit_ex(
                 probe_cand(ps.tokens, ps.vl_spans, full_len, ps.read_by(full_len), ps.checkpoints);
             }
             for (const auto& pe : parked_pool_) {
-                if (pe.cache_salt_hash != sopts.cache_salt_hash) continue;
+                if (pe.in_host_ram || pe.cache_salt_hash != sopts.cache_salt_hash) continue;
                 probe_cand(pe.tokens, pe.vl_spans, 0, 0, pe.checkpoints);
             }
         }
