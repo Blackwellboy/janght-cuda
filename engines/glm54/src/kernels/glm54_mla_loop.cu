@@ -1333,7 +1333,7 @@ void k_mla_prefill_tc_32q(
                     if (lane == 0) s_mask[32] = any_h;
                 }
                 __syncthreads();
-                if (s_mask[32] == 0u) continue;
+                if (s_mask[32] == 0u) { __syncthreads(); continue; }  // before the next tile overwrites the flag
             }
             // Zero-divide 1-row/warp coalesced KV[32, 576] load (512B + 512B + 128B bursts!)
             #pragma unroll
@@ -1590,6 +1590,7 @@ void k_mla_prefill_2h16q_db(
                 }
                 __syncthreads();
                 if (s_mask[st * 17 + 16] != 0u) return kb;
+                __syncthreads();  // before the next tile overwrites the flag
             }
             return k_end;
         };
@@ -1911,7 +1912,7 @@ void k_mla_prefill_fp8_32q(
                     if (lane == 0) s_mask[32] = any_h;
                 }
                 __syncthreads();
-                if (s_mask[32] == 0u) continue;
+                if (s_mask[32] == 0u) { __syncthreads(); continue; }  // before the next tile overwrites the flag
             }
 
             // 1. Load & dual-scale quantize KV[32, 576] BF16 -> s_kv[32, 576] E4M3 (isolate k_rope outliers from kv_lat/V!)
@@ -2343,7 +2344,7 @@ void k_mla_prefill_4h16q_fp8_bn64(
                     if (lane == 0) MLA4_MASK()[32] = any_h;
                 }
                 __syncthreads();
-                if (MLA4_MASK()[32] == 0u) continue;
+                if (MLA4_MASK()[32] == 0u) { __syncthreads(); continue; }  // before the next tile overwrites the flag
             }
 
             const int bn_cur = min(64, rel_end - kb_rel);

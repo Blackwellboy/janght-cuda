@@ -3751,7 +3751,7 @@ __global__ void __launch_bounds__(128, 8) k_merge_split_topk_512(
             s_skip = (sp_ptr[0].idx < 0 || (s_id[kIndexTopK - 1] >= 0 && top0 < cur512)) ? 1 : 0;
         }
         __syncthreads();
-        if (s_skip) continue;
+        if (s_skip) { __syncthreads(); continue; }  // before thread 0 overwrites s_skip
         // Stage j=512 fused with reversed load: keep max(A[i], B[511-i]) -> bitonic sequence of len 512!
         for (int i = tid; i < kIndexTopK; i += 128) {
             const attn::ScoreIdx it = sp_ptr[kIndexTopK - 1 - i];

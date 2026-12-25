@@ -2809,10 +2809,10 @@ int Glm54Engine::bench_batch(
         int mc = (p == 0 && rem > kIndexTopK) ? kIndexTopK : std::min(max_chunk_, rem);
         bool is_last = (p + mc == static_cast<int>(prompt_len));
         for (int i = 0; i < mc; ++i) pos_buf[i] = p + i;
-        int32_t g_arr[16]{};
+        int32_t g_arr[64]{};  // one entry a row up to 64 rows, then only the last row's
         bcast_run(kOpPrefillStep, prompt_tokens + p, pos_buf.data(), mc, p + mc,
                   is_last, is_last ? g_arr : nullptr);
-        if (is_last) seed_tok = (mc <= 16) ? g_arr[mc - 1] : g_arr[0];
+        if (is_last) seed_tok = (mc <= 64) ? g_arr[mc - 1] : g_arr[0];
         p += mc;
     }
     auto t1 = std::chrono::steady_clock::now();
