@@ -128,7 +128,22 @@ bool LoadedRankWeights::load_from_pack(
     // Read Engram hash metadata on CPU (tiny ~520 KiB)
     std::unordered_map<std::string, size_t> name_to_idx;
     name_to_idx.reserve(entries.size() * 2);
-    for (size_t i = 0; i < entries.size(); ++i) name_to_idx[entries[i].name] = i;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        const std::string name(entry.name, ::strnlen(entry.name, sizeof(entry.name)));
+        // The grouped decode kernels keep 8 outlier columns per row (s_xout[16][8]), prefill keeps 16.
+        // Clamping would change the stride of jt_wout, so refuse.
+        constexpr char suffix[] = ".jt_ocol";
+        constexpr size_t len = sizeof(suffix) - 1;
+        if (name.size() >= len && name.compare(name.size() - len, len, suffix) == 0 &&
+            entry.shape[1] > 8) {
+            ::close(fd_hdr);
+            if (err) *err = "Rank " + std::to_string(rank) + " " + name + " declares " +
+                            std::to_string(entry.shape[1]) + " outlier columns (maximum 8)";
+            return false;
+        }
+        name_to_idx[name] = i;
+    }
 
     auto read_host = [&](const std::string& name, void* dst, size_t nb) -> bool {
         auto it = name_to_idx.find(name);
