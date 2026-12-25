@@ -390,11 +390,37 @@ void k_ihc_splitk_finish_norm(
     const uint4* wp = reinterpret_cast<const uint4*>(norm_w);
     uint4* op = reinterpret_cast<uint4*>(normed_out) + static_cast<size_t>(row) * dim8;
 
-    // dim=3072 -> dim8=384 -> at most 2 iterations per thread (256 threads)
-    uint4 cached[2];
+    // dim=3072 -> dim8=384 -> at most 2 iterations per thread (256 threads); keep in registers (0 local-mem ops)
+    uint4 c0{}, c1{};
     float usq = 0.0f;
-    int slot = 0;
-    for (int i = tid; i < dim8; i += 256, ++slot) {
+    if (tid < dim8) {
+        float x0[8], x1[8], x2[8], x3[8], u[8];
+        unpack8_bf16(xp[0 * dim8 + tid], x0);
+        unpack8_bf16(xp[1 * dim8 + tid], x1);
+        unpack8_bf16(xp[2 * dim8 + tid], x2);
+        unpack8_bf16(xp[3 * dim8 + tid], x3);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
+        c0 = pack8_bf16(u);
+        unpack8_bf16(c0, u);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) usq = fmaf(u[k], u[k], usq);
+    }
+    if (tid + 256 < dim8) {
+        const int i = tid + 256;
+        float x0[8], x1[8], x2[8], x3[8], u[8];
+        unpack8_bf16(xp[0 * dim8 + i], x0);
+        unpack8_bf16(xp[1 * dim8 + i], x1);
+        unpack8_bf16(xp[2 * dim8 + i], x2);
+        unpack8_bf16(xp[3 * dim8 + i], x3);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
+        c1 = pack8_bf16(u);
+        unpack8_bf16(c1, u);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) usq = fmaf(u[k], u[k], usq);
+    }
+    for (int i = tid + 512; i < dim8; i += 256) {
         float x0[8], x1[8], x2[8], x3[8], u[8];
         unpack8_bf16(xp[0 * dim8 + i], x0);
         unpack8_bf16(xp[1 * dim8 + i], x1);
@@ -403,7 +429,6 @@ void k_ihc_splitk_finish_norm(
         #pragma unroll
         for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
         uint4 uv = pack8_bf16(u);
-        if (slot < 2) cached[slot] = uv;
         unpack8_bf16(uv, u);
         #pragma unroll
         for (int k = 0; k < 8; ++k) usq = fmaf(u[k], u[k], usq);
@@ -418,13 +443,35 @@ void k_ihc_splitk_finish_norm(
     __syncthreads();
     const float ninv = sq_sh[0];
 
-    slot = 0;
-    for (int i = tid; i < dim8; i += 256, ++slot) {
+    if (tid < dim8) {
         float uf[8], wv[8], ov[8];
-        unpack8_bf16(cached[slot], uf);
+        unpack8_bf16(c0, uf);
+        unpack8_bf16(__ldg(&wp[tid]), wv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) ov[k] = bf16_round_f32(uf[k] * ninv) * wv[k];
+        op[tid] = pack8_bf16(ov);
+    }
+    if (tid + 256 < dim8) {
+        const int i = tid + 256;
+        float uf[8], wv[8], ov[8];
+        unpack8_bf16(c1, uf);
         unpack8_bf16(__ldg(&wp[i]), wv);
         #pragma unroll
         for (int k = 0; k < 8; ++k) ov[k] = bf16_round_f32(uf[k] * ninv) * wv[k];
+        op[i] = pack8_bf16(ov);
+    }
+    for (int i = tid + 512; i < dim8; i += 256) {
+        float x0[8], x1[8], x2[8], x3[8], u[8], wv[8], ov[8];
+        unpack8_bf16(xp[0 * dim8 + i], x0);
+        unpack8_bf16(xp[1 * dim8 + i], x1);
+        unpack8_bf16(xp[2 * dim8 + i], x2);
+        unpack8_bf16(xp[3 * dim8 + i], x3);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
+        unpack8_bf16(pack8_bf16(u), u);
+        unpack8_bf16(__ldg(&wp[i]), wv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) ov[k] = bf16_round_f32(u[k] * ninv) * wv[k];
         op[i] = pack8_bf16(ov);
     }
 }

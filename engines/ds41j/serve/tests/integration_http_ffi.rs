@@ -1379,3 +1379,55 @@ async fn test_requests_waiting_for_the_engine_do_not_hold_up_other_connections()
     opener.join().unwrap();
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_head_probes_and_echo_logprobs_max_tokens_zero() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let eng = open_mock_engine(4, 4096, false, None, None);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&eng), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+
+    // 1. RFC 9110 HEAD probes return 200 headers with 0-byte body
+    for path in ["/health", "/metrics", "/v1/models"] {
+        let raw_req = format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let (code, _hdrs, body) = dispatch_raw(&st, raw_req.as_bytes()).await;
+        assert_eq!(code, 200, "HEAD {path} failed");
+        assert!(body.is_empty(), "HEAD {path} must have empty body, got {body:?}");
+    }
+
+    // 2. /v1/completions echo:true + logprobs:1 + max_tokens:0 returns complete schema & 0 completion tokens
+    let (code, _hdrs, body) = post_json(
+        &st,
+        "/v1/completions",
+        &json!({
+            "prompt": "hello world",
+            "echo": true,
+            "logprobs": 1,
+            "max_tokens": 0
+        }),
+        "",
+    )
+    .await;
+    assert_eq!(code, 200, "echo+logprobs+max_tokens:0 failed: {body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["usage"]["completion_tokens"], 0);
+    let ptoks = v["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(v["usage"]["total_tokens"].as_u64().unwrap() as usize, ptoks);
+    assert_eq!(v["choices"][0]["text"], "hello world");
+    let lp = &v["choices"][0]["logprobs"];
+    assert_eq!(lp["tokens"].as_array().unwrap().len(), ptoks);
+    assert_eq!(lp["token_logprobs"].as_array().unwrap().len(), ptoks);
+    assert_eq!(lp["text_offset"].as_array().unwrap().len(), ptoks);
+
+    // 3. max_tokens:0 without echo+logprobs still returns 400
+    let (bad_code, _, _) = post_json(
+        &st,
+        "/v1/completions",
+        &json!({ "prompt": "hello", "max_tokens": 0 }),
+        "",
+    )
+    .await;
+    assert_eq!(bad_code, 400);
+
+    drv.shutdown();
+}

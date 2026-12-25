@@ -1961,6 +1961,91 @@ struct DirectComm::Impl {
     }
     bool tp4_bcast_r0(int rank, int slot, size_t S) { return tp4_bcast_root(rank, 0, slot, S); }
 
+    // Race-free host-memory 4-rank RoCE broadcast (for bulk control payloads >= 4 KiB:
+    // 16 KiB JSON Schema FSM bitmasks, 32K-1M prompt token arrays).
+    // Performs 2-hop 0-byte RTR on hop=2 before Rank 0 writes, and completes host memcpy
+    // BEFORE returning completion ACK so slot 0 is 100% safe for both prior & next GPU ops.
+    bool tp4_bcast_host_r0(int rank, int slot, void* buf, size_t nbytes,
+                           size_t buf_bytes, void* h_send_0, void* h_recv_cw, void* h_recv_ccw, void* h_recv_opp) {
+        if (nbytes == 0) return true;
+        // 1. 2-hop Ready-To-Receive (RTR) on hop=2 proves all 4 ranks finished prior GPU ops on slot
+        if (rank == 2) {
+            if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw,  0, 0ULL, 2u, false) ||
+                !tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 2u, false)) {
+                return false;
+            }
+            if (!tp4_drain_all_sends()) return false;
+        } else if (rank == 1) {
+            if (!tp4_wait_hop(cw_rails, tp4_cw_n, 0ULL, 2u, false)) return false;
+            if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 2u, false)) return false;
+            if (!tp4_drain_sends(ccw_rails, tp4_ccw_n)) return false;
+        } else if (rank == 3) {
+            if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, 0ULL, 2u, false)) return false;
+            if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 2u, false)) return false;
+            if (!tp4_drain_sends(cw_rails, tp4_cw_n)) return false;
+        } else { // rank == 0
+            if (!tp4_wait_hop(cw_rails,  tp4_cw_n,  0ULL, 2u, false) ||
+                !tp4_wait_hop(ccw_rails, tp4_ccw_n, 0ULL, 2u, false)) {
+                return false;
+            }
+        }
+        // 2. Chunked 2-hop RDMA broadcast with pre-ACK host memcpy
+        const size_t cap = buf_bytes & ~size_t{255};
+        uint8_t* ptr = static_cast<uint8_t*>(buf);
+        for (size_t off = 0; off < nbytes; off += cap) {
+            const size_t S  = std::min(cap, nbytes - off);
+            const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
+            const size_t s1 = S - s0;
+            if (rank == 0) {
+                std::memcpy(h_send_0, ptr + off, S);
+#if defined(__aarch64__)
+                asm volatile("dsb sy" ::: "memory");
+#endif
+                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, S, 0u, false) ||
+                    !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw,  0, S, 0u, false)) {
+                    return false;
+                }
+                if (!tp4_wait_hop(cw_rails,  tp4_cw_n,  0ULL, 1u, false) ||
+                    !tp4_wait_hop(ccw_rails, tp4_ccw_n, 0ULL, 1u, false)) {
+                    return false;
+                }
+                if (!tp4_drain_all_sends()) return false;
+            } else if (rank == 1) {
+                if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, S, 0u, false)) return false;
+#if defined(__aarch64__)
+                asm volatile("dsb sy" ::: "memory");
+#endif
+                if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, 0, slot, kPeerOpp, 0, s0, 1u, false)) return false;
+                std::memcpy(ptr + off, h_recv_ccw, S);
+                if (!tp4_wait_hop(cw_rails, tp4_cw_n, 0ULL, 1u, false)) return false;
+                if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
+                if (!tp4_drain_all_sends()) return false;
+            } else if (rank == 3) {
+                if (!tp4_wait_hop(cw_rails, tp4_cw_n, S, 0u, false)) return false;
+#if defined(__aarch64__)
+                asm volatile("dsb sy" ::: "memory");
+#endif
+                if (s1 > 0ULL) {
+                    if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, s0, slot, kPeerOpp, s0, s1, 1u, false)) return false;
+                }
+                std::memcpy(ptr + off, h_recv_cw, S);
+                if (s1 > 0ULL && !tp4_drain_sends(ccw_rails, tp4_ccw_n)) return false;
+                if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, 0ULL, 1u, false)) return false;
+                if (!tp4_drain_all_sends()) return false;
+            } else { // rank == 2
+                if (!tp4_wait_hop(ccw_rails, tp4_ccw_n, s0, 1u, false)) return false;
+                if (s1 > 0ULL && !tp4_wait_hop(cw_rails, tp4_cw_n, s1, 1u, false)) return false;
+#if defined(__aarch64__)
+                asm volatile("dsb sy" ::: "memory");
+#endif
+                std::memcpy(ptr + off, h_recv_opp, S);
+                if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw, 0, 0ULL, 1u, false)) return false;
+                if (!tp4_drain_all_sends()) return false;
+            }
+        }
+        return true;
+    }
+
     // 1.5x S/link 2-hop Scatter from arbitrary `root` -> all other ranks (slice size S <= 12 MiB)
     bool tp4_scatter_root(int rank, int root, int slot, size_t S) {
         const int rel = (rank - (root & 3) + 4) & 3;
@@ -2879,24 +2964,50 @@ bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
             if (rank_ == 0) {
                 const uint64_t w = mbox_seq_;
                 for (int r = 1; r < 4; ++r) {
-                    if (!send_exact(impl_->tp4_fds[r], &w, sizeof(w)) ||
-                        !send_exact(impl_->tp4_fds[r], buf, nbytes)) guard.fatal("control write", 1u << r);
+                    if (!send_exact(impl_->tp4_fds[r], &w, sizeof(w))) guard.fatal("control write", 1u << r);
+                }
+            } else {
+                uint64_t w = 0;
+                if (wm_pending_) { w = wm_; wm_pending_ = false; }
+                else if (!recv_exact(impl_->tp4_fds[0], &w, sizeof(w))) guard.fatal("control read", 1u);
+                if (w != mbox_seq_) {
+                    std::fprintf(stderr, "[ds41j_comm r=%d] tp4 control order lost: TCP message after mailbox %llu, at %llu here\n",
+                                 rank_, (unsigned long long)w, (unsigned long long)mbox_seq_);
+                    guard.fatal("control order lost", 1u);
+                }
+            }
+#ifdef DS41J_HAS_IBVERBS
+            if (ring_active_ && nbytes >= 4096ULL) {
+                if (!ring_wait_idle() ||
+                    !impl_->tp4_bcast_host_r0(rank_, 0, buf, nbytes, buf_bytes_,
+                                              h_send_[0], h_tp4_recv_[0][0], h_tp4_recv_[0][1], h_tp4_recv_[0][2])) {
+                    guard.fatal("control rdma bcast", rank_ ? 1u : 14u);
                 }
                 guard.end();
                 return true;
             }
-            uint64_t w = 0;
-            if (wm_pending_) { w = wm_; wm_pending_ = false; }
-            else if (!recv_exact(impl_->tp4_fds[0], &w, sizeof(w))) guard.fatal("control read", 1u);
-            if (w != mbox_seq_) {
-                std::fprintf(stderr, "[ds41j_comm r=%d] tp4 control order lost: TCP message after mailbox %llu, at %llu here\n",
-                             rank_, (unsigned long long)w, (unsigned long long)mbox_seq_);
-                guard.fatal("control order lost", 1u);
+#endif
+            if (rank_ == 0) {
+                for (int r = 1; r < 4; ++r) {
+                    if (!send_exact(impl_->tp4_fds[r], buf, nbytes)) guard.fatal("control write", 1u << r);
+                }
+            } else {
+                if (!recv_exact(impl_->tp4_fds[0], buf, nbytes)) guard.fatal("control read", 1u);
             }
-            if (!recv_exact(impl_->tp4_fds[0], buf, nbytes)) guard.fatal("control read", 1u);
             guard.end();
             return true;
         }
+#ifdef DS41J_HAS_IBVERBS
+        if (ring_active_ && nbytes >= 4096ULL) {
+            if (!ring_wait_idle() ||
+                !impl_->tp4_bcast_host_r0(rank_, 0, buf, nbytes, buf_bytes_,
+                                          h_send_[0], h_tp4_recv_[0][0], h_tp4_recv_[0][1], h_tp4_recv_[0][2])) {
+                guard.fatal("control rdma bcast", rank_ ? 1u : 14u);
+            }
+            guard.end();
+            return true;
+        }
+#endif
         if (rank_ == 0) {
             for (int r = 1; r < 4; ++r) {
                 if (!send_exact(impl_->tp4_fds[r], buf, nbytes)) guard.fatal("control write", 1u << r);

@@ -53,7 +53,7 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
   restoring verbatim OCR and fine spatial detail in native 1214 Vision inference.
 - **`@Blackwellboy`** *(co-authored with Claude Opus / Claude Code)* —
   [PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged),
-  **PRs #35–#66**, and **PRs #68–#101** (84 PRs reviewed, adapted, and verified
+  **PRs #35–#66**, and **PRs #68–#102** (85 PRs reviewed, adapted, and verified
   across `ds41j`, `hy41`, `glm54`, and `muse` on real DGX Spark silicon):
   - **PRs #13–#32:** short-prompt decode-path MoE (#13), 8192-token 2× Spark
     prefill chunks (#14), 1-token prompt-cache parity fix (#15), Spark UMA
@@ -93,10 +93,10 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
     read-failure guard (#62), `pidfd`-verified `janght-spark` lifecycle (`spark_pid.py`)
     (#63), opt-in `DS41J_PF_ALIGN` tail alignment (#64), `DS41_COMPLETION_TAIL=0`
     default (#65), and 16 GiB free-RAM threshold for 16K prefill chunks (#66).
-  - **PRs #68–#101:** 32 reliability, API, parity, and concurrency PRs across
+  - **PRs #68–#102:** 33 reliability, API, parity, barrier, and concurrency PRs across
     `ds41j`/`janght-serve` (#69, #70, #72, #74, #75, #76, #77, #79, #82, #87,
-    #88, #89, #90, #92, #93, #94, #98, #99), `hy41` (#68, #78, #80, #81, #83,
-    #96, #97, #100), `glm54` (#85, #86, #91, #101), and `muse` (#84, #95).
+    #88, #89, #90, #92, #93, #94, #98, #99, #102), `hy41` (#68, #78, #80, #81, #83,
+    #96, #97, #100), `glm54` (#85, #86, #91, #101, #102), and `muse` (#84, #95).
 
 ---
 

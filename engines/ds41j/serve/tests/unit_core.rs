@@ -524,11 +524,18 @@ fn test_dsml_full_and_streaming_exact_parity_across_splits_and_audit_edge_cases(
         assert_eq!(t[1].1, full.tool_calls[1].arguments_json, "split={split}");
     }
 
-    // 2. Tools OFF: DSML tags stay literal text!
+    // 2. Tools OFF: spontaneous `<｜DSML｜ calls>...</｜DSML｜ calls>` blocks are cleanly suppressed (0 leaks!)
     let off = parse_assistant_output(multi, true, false);
     assert!(off.tool_calls.is_empty());
     assert!(!off.truncated_tool_call);
-    assert!(off.content.contains("<｜DSML｜ calls>"));
+    assert!(!off.content.contains("<｜DSML｜"));
+    assert_eq!(off.content, "Let me run tools.\n\n\nTrailing text after tools.");
+    for split in [1, 3, 13] {
+        let (r, c, t, trunc, comp) = collect_stream_events(multi, true, false, split);
+        assert_eq!(r, off.reasoning, "suppress split={split}");
+        assert_eq!(c, off.content, "suppress split={split}");
+        assert!(t.is_empty() && !trunc && comp == 0, "suppress split={split}");
+    }
 
     // 3. >64-byte whitespace run inside prose preserved identically in streaming vs full
     let wide_ws = format!("hello{}world", " ".repeat(100));

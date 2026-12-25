@@ -451,7 +451,12 @@ private:
     std::vector<uint8_t> h_engram_warm_l1_; // End-of-step async next-anchor Engram LRU warm-up buffer
     std::vector<uint8_t> h_engram_warm_l14_;
     cudaEvent_t ev_engram_h2d_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_engram_sc_     = nullptr;
     bool engram_h2d_pending_[2]   = {false, false};
+    bool next_l1_hint_ready_      = false;
+    int  next_l1_hint_slot_       = -1;
+    int  next_l1_hint_pos_        = -1;
+    int  next_l1_hint_len_        = 0;
     std::vector<int64_t> h_rows_l1_;
     std::vector<int64_t> h_rows_l14_;
     uint64_t* d_seeds_ = nullptr;

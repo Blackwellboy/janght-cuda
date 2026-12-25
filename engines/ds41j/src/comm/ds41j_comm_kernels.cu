@@ -335,10 +335,10 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = op;
         ctrl->gpu_arg    = arg;
+        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
-        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -347,15 +347,14 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
-            if (done >= next) return;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
+#endif
             if (done >= next) {
                 __threadfence_system();
                 return;
             }
-#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -411,10 +410,10 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = kRingOpXchg;
         ctrl->gpu_arg    = 0u;
+        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
-        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -423,15 +422,14 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
-            if (done >= next) break;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
+#endif
             if (done >= next) {
                 __threadfence_system();
                 break;
             }
-#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -507,10 +505,10 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = kRingOpXchg;
         ctrl->gpu_arg    = 0u;
+        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
-        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -519,15 +517,14 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
-            if (done >= next) break;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
+#endif
             if (done >= next) {
                 __threadfence_system();
                 break;
             }
-#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -576,15 +573,14 @@ __global__ void __launch_bounds__(32, 1) k_comm_ring_wait(
         uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
-        if (done >= want) return;
 #else
         done = ctrl->cpu_done_seq;
         __threadfence_system();
+#endif
         if (done >= want) {
             __threadfence_system();
             return;
         }
-#endif
         if ((spins & 63u) == 0u) {
             uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700

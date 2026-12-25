@@ -255,6 +255,9 @@ enum ParserMode {
         raw_buf: String,
         scan: ValueScan,
     },
+    /// Request has no active tools (`parse_tools == false`): drop spontaneous `<｜DSML｜ calls>...</｜DSML｜ calls>`
+    /// control blocks cleanly so raw DSML markup never leaks into user prose.
+    SuppressCalls,
     /// The tool-call markup went wrong (a value that never closed, or stray content between
     /// tags). Everything after that point is dropped: guessing where real markup resumes could
     /// turn text the model was writing into a call.
@@ -420,24 +423,15 @@ impl StreamingDsmlParser {
                 }
 
                 ParserMode::Prose => {
-                    if !self.parse_tools {
-                        if !self.buf.is_empty() {
-                            let chunk = std::mem::take(&mut self.buf);
-                            self.emit_prose(&chunk, out);
-                        }
-                        if eof {
-                            // Drop pending trailing whitespace at EOS
-                            self.pending_prose_ws.clear();
-                        }
-                        self.mode = ParserMode::Prose;
-                        break;
-                    }
-
                     if let Some(pos) = self.buf.find(DSML_CALLS_OPEN) {
                         let before = self.buf[..pos].to_string();
                         self.buf.drain(..pos + DSML_CALLS_OPEN.len());
                         self.emit_prose(&before, out);
-                        self.mode = ParserMode::InCalls;
+                        self.mode = if self.parse_tools {
+                            ParserMode::InCalls
+                        } else {
+                            ParserMode::SuppressCalls
+                        };
                         continue;
                     }
 
@@ -446,12 +440,16 @@ impl StreamingDsmlParser {
                         if let Some(pos) = self.buf.find(DSML_ANY_OPEN) {
                             let before = self.buf[..pos].to_string();
                             self.emit_prose(&before, out);
-                            self.truncated_tool_call = true;
+                            if self.parse_tools {
+                                self.truncated_tool_call = true;
+                            }
                             self.buf.clear();
                         } else if suffix_prefix_holdback(&self.buf, &[DSML_CALLS_OPEN])
                             >= DSML_ANY_OPEN.len()
                         {
-                            self.truncated_tool_call = true;
+                            if self.parse_tools {
+                                self.truncated_tool_call = true;
+                            }
                             self.buf.clear();
                         } else {
                             let rest = std::mem::take(&mut self.buf);
@@ -748,6 +746,27 @@ impl StreamingDsmlParser {
                         raw_buf,
                         scan,
                     };
+                    break;
+                }
+
+                ParserMode::SuppressCalls => {
+                    if let Some(pos) = self.buf.find(DSML_CALLS_CLOSE) {
+                        self.buf.drain(..pos + DSML_CALLS_CLOSE.len());
+                        self.mode = ParserMode::Prose;
+                        continue;
+                    }
+                    if eof {
+                        self.buf.clear();
+                        self.pending_prose_ws.clear();
+                        self.mode = ParserMode::SuppressCalls;
+                        break;
+                    }
+                    let keep = suffix_prefix_holdback(&self.buf, &[DSML_CALLS_CLOSE]);
+                    let drop_len = self.buf.len() - keep;
+                    if drop_len > 0 {
+                        self.buf.drain(..drop_len);
+                    }
+                    self.mode = ParserMode::SuppressCalls;
                     break;
                 }
 

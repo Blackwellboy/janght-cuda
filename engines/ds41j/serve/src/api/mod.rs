@@ -12,9 +12,9 @@ use crate::ffi::{
     JANGHT_STOP_EOS,
 };
 use crate::http::{
-    check_api_key, validate_post_host, write_cors_preflight, write_json_response, write_not_found,
-    write_simple_error, write_text_response, ParsedHttpRequest, PeerDisconnectCheck,
-    PEER_CHECK_INTERVAL,
+    check_api_key, validate_post_host, write_cors_preflight, write_head_response,
+    write_json_response, write_not_found, write_simple_error, write_text_response,
+    ParsedHttpRequest, PeerDisconnectCheck, PEER_CHECK_INTERVAL,
 };
 use crate::json_fsm::BitmaskLruCache;
 use crate::params::completion_tail_cfg;
@@ -460,8 +460,9 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
         return;
     }
 
-    // 3. API-key authentication (exempt: GET /health, GET /metrics)
-    let auth_exempt = req.method == "GET" && (req.path == "/health" || req.path == "/metrics");
+    // 3. API-key authentication (exempt: GET/HEAD /health, GET/HEAD /metrics)
+    let auth_exempt = (req.method == "GET" || req.method == "HEAD")
+        && (req.path == "/health" || req.path == "/metrics");
     if !auth_exempt && !check_api_key(req, state.api_key.as_deref()) {
         let body = serde_json::json!({
             "error": {
@@ -529,6 +530,13 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
                 let _ = write_json_response(stream, 503, "{\"status\":\"faulted\"}").await;
             }
         }
+        ("HEAD", "/health") => {
+            if state.driver.is_healthy() {
+                let _ = write_head_response(stream, 200, "application/json", "{\"status\":\"ok\"}".len()).await;
+            } else {
+                let _ = write_head_response(stream, 503, "application/json", "{\"status\":\"faulted\"}".len()).await;
+            }
+        }
         ("GET", "/health_generate") => {
             handle_health_generate(state, stream).await;
         }
@@ -536,7 +544,11 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
             let text = format_prometheus_metrics(state);
             let _ = write_text_response(stream, 200, &text).await;
         }
-        ("GET", "/v1/models") => {
+        ("HEAD", "/metrics") => {
+            let text = format_prometheus_metrics(state);
+            let _ = write_head_response(stream, 200, "text/plain", text.len()).await;
+        }
+        ("GET", "/v1/models") | ("HEAD", "/v1/models") => {
             let model = state.openai_model_name();
             let body = serde_json::json!({
                 "object": "list",
@@ -547,7 +559,11 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
                 }]
             })
             .to_string();
-            let _ = write_json_response(stream, 200, &body).await;
+            if req.method == "HEAD" {
+                let _ = write_head_response(stream, 200, "application/json", body.len()).await;
+            } else {
+                let _ = write_json_response(stream, 200, &body).await;
+            }
         }
         ("POST", "/v1/chat/completions") => {
             openai::handle_chat_completions(state, &req.body, stream).await;

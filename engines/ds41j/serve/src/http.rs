@@ -558,6 +558,19 @@ pub async fn write_cors_preflight<S: AsyncWrite + Unpin>(
     write_all_deadline(stream, resp.as_bytes(), WRITE_TIMEOUT).await
 }
 
+pub async fn write_head_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    content_length: usize,
+) -> std::io::Result<()> {
+    let phrase = status_phrase(status);
+    let hdr = format!(
+        "HTTP/1.1 {status} {phrase}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+    );
+    write_all_deadline(stream, hdr.as_bytes(), WRITE_TIMEOUT).await
+}
+
 pub async fn write_not_found<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
     const RESP: &[u8] =
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";

@@ -271,9 +271,23 @@ void k_index_pool_r4(
             } else {
                 int rd = d - 64;
                 int pair = rd >> 1;
-                float pos = static_cast<float>(base_pos + grp * 4);
-                float s, c;
-                sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
+                const double theta = static_cast<double>(base_pos + grp * 4) * static_cast<double>(__ldg(&inv_freq[pair]));
+                // Zero-stack Cody-Waite FP64 range reduction + degree-11/10 minimax (<0.5 ULP vs sincosf, 0 STL/LDL)
+                constexpr double kInvHalfPi = 0.636619772367581343075535053490057448;
+                constexpr double kHalfPiHi  = 1.570796326734125614166259765625;
+                constexpr double kHalfPiLo  = 6.077100506506192249321226681078772e-11;
+                const double qd = rint(theta * kInvHalfPi);
+                const int q = static_cast<int>(static_cast<long long>(qd)) & 3;
+                const double r = fma(-qd, kHalfPiLo, fma(-qd, kHalfPiHi, theta));
+                const double r2 = r * r;
+                const double s0 = r * fma(r2, fma(r2, fma(r2, fma(r2, fma(r2, -2.5052108385441719e-8,
+                                      2.7557319223985891e-6), -1.9841269841269841e-4), 8.3333333333333332e-3),
+                                      -1.6666666666666666e-1), 1.0);
+                const double c0 = fma(r2, fma(r2, fma(r2, fma(r2, fma(r2, -2.7557319223985891e-7,
+                                      2.4801587301587302e-5), -1.3888888888888889e-3), 4.1666666666666664e-2),
+                                      -0.5), 1.0);
+                const float s = static_cast<float>((q == 0) ? s0 : (q == 1) ? c0 : (q == 2) ? -s0 : -c0);
+                const float c = static_cast<float>((q == 0) ? c0 : (q == 1) ? -s0 : (q == 2) ? -c0 : s0);
                 float xe = pooled_sh[gl][64 + (pair << 1)];
                 float xo = pooled_sh[gl][64 + (pair << 1) + 1];
                 float y = ((rd & 1) == 0) ? (xe * c - xo * s) : (xo * c + xe * s);

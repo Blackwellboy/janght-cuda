@@ -588,11 +588,12 @@ void k_moe_router_and_topk_m1(
     #pragma unroll
     for (int k = 0; k < kNumExpertsPerTok; ++k) {
         float bv = -1e38f;
-        int   bi = 256, b_slot = 0;
+        float b_sig = 0.0f;
+        int   bi = 256;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             if (my_sel[i] > bv || (my_sel[i] == bv && my_id[i] < bi)) {
-                bv = my_sel[i]; bi = my_id[i]; b_slot = i;
+                bv = my_sel[i]; bi = my_id[i]; b_sig = my_sig[i];
             }
         }
         float wv = bv; int wi = bi;
@@ -602,8 +603,11 @@ void k_moe_router_and_topk_m1(
             int   oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
-        float w_sig = warp_sum_f32((bi == wi) ? my_sig[b_slot] : 0.0f);
-        if (bi == wi) my_sel[b_slot] = -1e38f;
+        float w_sig = warp_sum_f32((bi == wi) ? b_sig : 0.0f);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (my_id[i] == wi) my_sel[i] = -1e38f;
+        }
         if (lane == 0) { chosen_id[k] = wi; chosen_sc[k] = w_sig; sum_sc += w_sig; }
     }
     if (lane == 0) {
@@ -839,11 +843,12 @@ void k_moe_router_and_topk_m1_bf16_256cta(
     #pragma unroll
     for (int k = 0; k < kNumExpertsPerTok; ++k) {
         float bv = -1e38f;
-        int   bi = 256, b_slot = 0;
+        float b_sig = 0.0f;
+        int   bi = 256;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             if (my_sel[i] > bv || (my_sel[i] == bv && my_id[i] < bi)) {
-                bv = my_sel[i]; bi = my_id[i]; b_slot = i;
+                bv = my_sel[i]; bi = my_id[i]; b_sig = my_sig[i];
             }
         }
         float wv = bv; int wi = bi;
@@ -853,8 +858,11 @@ void k_moe_router_and_topk_m1_bf16_256cta(
             int   oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
-        float w_sig = warp_sum_f32((bi == wi) ? my_sig[b_slot] : 0.0f);
-        if (bi == wi) my_sel[b_slot] = -1e38f;
+        float w_sig = warp_sum_f32((bi == wi) ? b_sig : 0.0f);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (my_id[i] == wi) my_sel[i] = -1e38f;
+        }
         if (lane == 0) { chosen_id[k] = wi; chosen_sc[k] = w_sig; sum_sc += w_sig; }
     }
     if (lane == 0) {
@@ -3245,8 +3253,9 @@ void k_nvfp4_w4a16_gate_up_swiglu_grouped(
             const float u_sc0 = ue4m3_to_f32_dev(static_cast<uint8_t>(usp & 0xFFu));
             const float u_sc1 = ue4m3_to_f32_dev(static_cast<uint8_t>(usp >> 8));
 
-            #pragma unroll 1
-            for (int c = 0; c < n_tok; ++c) {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                if (c >= n_tok) break;
                 const uint4* x4 = reinterpret_cast<const uint4*>(X + static_cast<size_t>(s_tok[c]) * kHiddenSize);
                 {
                     const uint4 xv0 = __ldg(x4 + b2 * 4 + 0);
@@ -3295,7 +3304,9 @@ void k_nvfp4_w4a16_gate_up_swiglu_grouped(
             }
         }
 
-        for (int c = 0; c < n_tok; ++c) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c >= n_tok) break;
             float g = warp_sum_f32(acc_g[c]) * g_ws2;
             float u = warp_sum_f32(acc_u[c]) * u_ws2;
             if (lane == 0) {
@@ -3371,8 +3382,9 @@ void k_nvfp4_w4a16_down_grouped(
                 wp[r] = __ldg(reinterpret_cast<const uint2*>(w_base + static_cast<size_t>(r) * w_rb) + b);
                 sc[r] = ue4m3_to_f32_dev(__ldg(s_base + static_cast<size_t>(r) * s_rb + b));
             }
-            #pragma unroll 1
-            for (int c = 0; c < n_tok; ++c) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (c >= n_tok) break;
                 const uint4* x4 = reinterpret_cast<const uint4*>(inter + static_cast<size_t>(s_pair[c]) * I);
                 const uint4 xv0 = __ldg(x4 + b * 2 + 0);
                 const uint4 xv1 = __ldg(x4 + b * 2 + 1);
@@ -3400,7 +3412,8 @@ void k_nvfp4_w4a16_down_grouped(
         }
 
         #pragma unroll
-        for (int c = 0; c < n_tok; ++c) {
+        for (int c = 0; c < 4; ++c) {
+            if (c >= n_tok) break;
             const float rw = s_rw[c];
             const size_t pbase = static_cast<size_t>(s_pair[c]) * kHiddenSize + row0;
             #pragma unroll

@@ -841,14 +841,26 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             return;
         }
     };
+    let prompt_lp_mode = (echo && logprobs_on) || prompt_logprobs_on;
     let explicit_max = match parse_explicit_max_tokens(
         root,
         &["max_tokens", "max_completion_tokens", "max_output_tokens"],
     ) {
         Ok(m) => m,
         Err(e) => {
-            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
-            return;
+            // Allow `max_tokens: 0` strictly for prompt-logprobs / echo NLL evaluation
+            let zero_ok = prompt_lp_mode
+                && ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+                    .iter()
+                    .find_map(|k| root.get(*k).filter(|v| !v.is_null()))
+                    .and_then(|v| v.as_i64())
+                    == Some(0);
+            if zero_ok {
+                Some(0)
+            } else {
+                let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+                return;
+            }
         }
     };
 
@@ -856,8 +868,8 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
     let created = unix_timestamp_secs();
     let model = state.openai_model_name();
 
-    // Prompt Logprobs / NLL Mode
-    if (echo && logprobs_on) || prompt_logprobs_on {
+    // Prompt Logprobs / NLL Mode (supports max_tokens: 0 and full OpenAI logprobs schema)
+    if prompt_lp_mode {
         if prompt_len == 0 || prompt_len >= state.max_model_len() {
             let err = ApiParamError::context_exceeded(format!(
                 "prompt length ({prompt_len}) invalid for max_model_len ({})",
@@ -866,19 +878,39 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             let _ = write_json_response(stream, 400, &err.to_openai_json()).await;
             return;
         }
+        let include_next = explicit_max != Some(0);
         let req_id = state.driver.alloc_request_id();
         match state.driver.prompt_logprobs(prompt_ids.clone()) {
             Ok((lps, next_tok, next_lp)) => {
-                let next_text = state.tokenizer.decode(&[next_tok]);
+                let next_text = if include_next {
+                    state.tokenizer.decode(&[next_tok])
+                } else {
+                    String::new()
+                };
                 let out_text = if echo {
                     let ptxt = prompt_text_opt
                         .unwrap_or_else(|| state.tokenizer.decode(&prompt_ids));
                     format!("{ptxt}{next_text}")
                 } else {
-                    next_text
+                    next_text.clone()
                 };
 
-                let mut tok_lps: Vec<Value> = Vec::with_capacity(prompt_len + 1);
+                let total_tok_slots = prompt_len + usize::from(include_next);
+                let mut tok_strs: Vec<String> = Vec::with_capacity(total_tok_slots);
+                let mut text_offsets: Vec<usize> = Vec::with_capacity(total_tok_slots);
+                let mut cur_off = 0usize;
+                for &tid in &prompt_ids {
+                    let s = state.tokenizer.decode(&[tid]);
+                    text_offsets.push(cur_off);
+                    cur_off += s.len();
+                    tok_strs.push(s);
+                }
+                if include_next {
+                    text_offsets.push(cur_off);
+                    tok_strs.push(next_text);
+                }
+
+                let mut tok_lps: Vec<Value> = Vec::with_capacity(total_tok_slots);
                 for &lp in &lps {
                     if lp.is_finite() {
                         let rounded = format!("{lp:.7}");
@@ -889,13 +921,15 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                         tok_lps.push(Value::Null);
                     }
                 }
-                if next_lp.is_finite() {
-                    let rounded = format!("{next_lp:.7}");
-                    tok_lps.push(
-                        serde_json::from_str(&rounded).unwrap_or_else(|_| json!(next_lp)),
-                    );
-                } else {
-                    tok_lps.push(Value::Null);
+                if include_next {
+                    if next_lp.is_finite() {
+                        let rounded = format!("{next_lp:.7}");
+                        tok_lps.push(
+                            serde_json::from_str(&rounded).unwrap_or_else(|_| json!(next_lp)),
+                        );
+                    } else {
+                        tok_lps.push(Value::Null);
+                    }
                 }
 
                 let mut choice = serde_json::Map::new();
@@ -903,7 +937,11 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 choice.insert("text".to_string(), json!(out_text));
                 choice.insert(
                     "logprobs".to_string(),
-                    json!({ "token_logprobs": tok_lps }),
+                    json!({
+                        "tokens": tok_strs,
+                        "token_logprobs": tok_lps,
+                        "text_offset": text_offsets,
+                    }),
                 );
                 if prompt_logprobs_on {
                     let mut plps: Vec<Value> = Vec::with_capacity(prompt_len);
@@ -926,6 +964,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 }
                 choice.insert("finish_reason".to_string(), json!("length"));
 
+                let comp_toks = usize::from(include_next);
                 let resp = json!({
                     "id": format!("cmpl-ds41-{req_id}"),
                     "object": "text_completion",
@@ -934,8 +973,8 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     "choices": [Value::Object(choice)],
                     "usage": {
                         "prompt_tokens": prompt_len,
-                        "completion_tokens": 1,
-                        "total_tokens": prompt_len + 1,
+                        "completion_tokens": comp_toks,
+                        "total_tokens": prompt_len + comp_toks,
                         "prompt_tokens_details": { "cached_tokens": 0 },
                     }
                 });

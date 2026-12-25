@@ -6,7 +6,7 @@ Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4** on 
 
 ## Highlights
 
-- **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills across both `sm_120a` and `sm_121a`, prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
+- **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 372 kernels** (`scripts/audit_blackwell_sass.py`), prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
 - **Full Hy4.1-flash Architecture (Strictly Non-Lossy):**
   - 42 layers with 4-stream **Super-iHC** (1-kernel fused BF16 cross-sublayer post-expand + pre-reduce + RMSNorm for `M≤16` and 1-CTA 384-thread fused prefill)
   - Hybrid **Gated MLA Attention** (12 Sparse **DSA** layers with 4:1 FP32 Gated **Compressed Indexer** + 30 **SWA-512** layers, learnable attention sinks)

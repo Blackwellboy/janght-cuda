@@ -1265,6 +1265,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_engram_h2d_[i], cudaEventDisableTiming));
         engram_h2d_pending_[i] = false;
     }
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_engram_sc_, cudaEventDisableTiming));
     h_rows_l1_.resize(static_cast<size_t>(Mmax) * kEngramRowsPerTok);
     h_rows_l14_.resize(static_cast<size_t>(Mmax) * kEngramRowsPerTok);
     if (engram_mode_ > 0) {
@@ -1480,6 +1481,7 @@ void Engine::destroy() {
         engram_.wait_prefetch(0);
         next_l1_prefetched_ = false;
     }
+    next_l1_hint_ready_ = false;
     if (engram_mode_ > 0) {
         engram_.wait_prefetch(0);
         engram_.wait_prefetch(1);
@@ -1541,6 +1543,7 @@ void Engine::destroy() {
         if (ev_engram_h2d_[i]) { cudaEventDestroy(ev_engram_h2d_[i]); ev_engram_h2d_[i] = nullptr; }
         engram_h2d_pending_[i] = false;
     }
+    if (ev_engram_sc_) { cudaEventDestroy(ev_engram_sc_); ev_engram_sc_ = nullptr; }
 
     dspark_.destroy();
     aws_.destroy();
@@ -1667,6 +1670,11 @@ void Engine::forward_chunk(
         }
         engram_.begin_prefetch_packed_fp8(eslot, rows.data(), m, dst);
     };
+    const bool l1_hit_all = next_l1_hint_ready_ &&
+                            next_l1_hint_slot_ == slot_idx &&
+                            next_l1_hint_pos_  == start_pos &&
+                            next_l1_hint_len_  == M;
+    next_l1_hint_ready_ = false;
     if (fetch_engram_here) {
         const bool l1_hit = next_l1_prefetched_ &&
                             next_l1_slot_ == slot_idx &&
@@ -1865,6 +1873,7 @@ void Engine::forward_chunk(
     bool need_kick_next_l1 = false;
     bool ce_prev_h0_prepared = false;
     bool ce_prev_ffn_rs1_pending = false;
+    bool ce_l1_engram_scattered  = false;
     bool ce_l14_engram_scattered = false;
     bool l20_local_ckv_ready = false;
     bool x_att_swz_ready = false;
@@ -1964,8 +1973,9 @@ void Engine::forward_chunk(
         if ((l == 1 || l == 14) && engram_mode_ > 0 && lw.engram_wkv.valid()) {
             t_start();
             const int eslot = (l == 1) ? 0 : 1;
-            const bool already_scattered = (l == 14 && ce_l14_engram_scattered);
-            if (already_scattered) ce_l14_engram_scattered = false;
+            const bool already_scattered = (l == 1 && ce_l1_engram_scattered) || (l == 14 && ce_l14_engram_scattered);
+            if (l == 1 && ce_l1_engram_scattered) ce_l1_engram_scattered = false;
+            if (l == 14 && ce_l14_engram_scattered) ce_l14_engram_scattered = false;
             if (prof_ce) cudaEventRecord(ev0, stream_);
             if (fetch_engram_here && !already_scattered) {
                 const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2749,10 +2759,43 @@ void Engine::forward_chunk(
                 }
             }
 
-            // Wave 4A: Overlap L14 Engram H2D + RoCE scatter_bytes_from_r0 on stream_comm_ behind L13 MoE!
-            // At l==13, d_q_ (aliased by d_engram_in_) is dead after ev_att_[1] (before ev_ffn_ag_[1]), and
-            // stream_comm_ is 100% idle during L13's ~35 ms MoE until ev_moe_comb_[0]!
-            if (l == 13 && engram_mode_ == 2 && weights_.layers[14].engram_wkv.valid()) {
+            // Wave 4A + Early-L1: Overlap L1 (when prefetched behind previous chunk) AND L14 Engram H2D + RoCE
+            // scatter_bytes_from_r0 on stream_comm_ behind L0 / L13 MoE!
+            // Guard k_moe_combine (which writes rs_dir[0/1]) with wait_before_combine = ev_engram_sc_ so
+            // scatter_bytes_from_r0 never collides with rs_dir[0/1] staging buffers!
+            bool ce_early_eng_sc = false;
+            if (l == 0 && l1_hit_all && engram_mode_ == 2 && weights_.layers[1].engram_wkv.valid()) {
+                if (fetch_engram_here) {
+                    const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    const bool read_ok = engram_.wait_prefetch(0);
+                    if (prof_ce) {
+                        ce_eng_wait_ms[0] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    }
+                    if (!read_ok && logits_mode == LogitsMode::None && comm_.is_distributed()) {
+                        engram::stop_reader(weights_.rank, "Engram table read failed during prompt read");
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_engram_in_, h_engram_l1_,
+                                               static_cast<size_t>(M) * engram::kEngramPackedTokBytes,
+                                               cudaMemcpyHostToDevice, stream_comm_));
+                    CUDA_CHECK(cudaEventRecord(ev_engram_h2d_[0], stream_comm_));
+                    engram_h2d_pending_[0] = true;
+                    // Kick L14 NVMe prefetch 1 full layer earlier!
+                    if (engram_h2d_pending_[1]) {
+                        CUDA_CHECK(cudaEventSynchronize(ev_engram_h2d_[1]));
+                        engram_h2d_pending_[1] = false;
+                    }
+                    begin_engram(1, h_rows_l14_, M, h_engram_l14_);
+                    if (next_tokens != nullptr && next_M > 0) need_kick_next_l1 = true;
+                }
+                uint8_t* d_eb = reinterpret_cast<uint8_t*>(d_engram_in_);
+                const size_t hb = static_cast<size_t>(M_h_loc) * engram::kEngramPackedTokBytes;
+                comm_.scatter_bytes_from_r0(d_eb, d_eb, hb, stream_comm_);
+                comm_.scatter_bytes_from_r0(d_eb + static_cast<size_t>(M_h) * engram::kEngramPackedTokBytes,
+                                            d_eb + hb, hb, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_engram_sc_, stream_comm_));
+                ce_l1_engram_scattered = true;
+                ce_early_eng_sc = true;
+            } else if (l == 13 && engram_mode_ == 2 && weights_.layers[14].engram_wkv.valid()) {
                 if (fetch_engram_here) {
                     const auto tw0 = prof_ce ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     // PR #62 (credit @Blackwellboy): stop prompt read on failed L14 Engram fetch at early scatter.
@@ -2775,14 +2818,16 @@ void Engine::forward_chunk(
                 comm_.scatter_bytes_from_r0(d_eb, d_eb, hb, stream_comm_);
                 comm_.scatter_bytes_from_r0(d_eb + static_cast<size_t>(M_h) * engram::kEngramPackedTokBytes,
                                             d_eb + hb, hb, stream_comm_);
+                CUDA_CHECK(cudaEventRecord(ev_engram_sc_, stream_comm_));
                 ce_l14_engram_scattered = true;
+                ce_early_eng_sc = true;
             }
 
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/!own_shared, stream_,
-                /*wait_before_combine=*/nullptr, /*half0_done_ev=*/ev_moe_comb_[0],
+                /*wait_before_combine=*/ce_early_eng_sc ? ev_engram_sc_ : nullptr, /*half0_done_ev=*/ev_moe_comb_[0],
                 /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/(ce_ffn_fp4_ag || ce_ffn_fp8_ag || ce_ffn_jt_fp4_ag),
                 rs_dir_ok ? &rs_dir[0] : nullptr, rs_dir_ok ? &rs_dir[1] : nullptr);
             CUDA_CHECK(cudaEventRecord(ev_moe_comb_[1], stream_));
@@ -3898,6 +3943,13 @@ void Engine::forward_chunk(
         }
     }
     join_mhc_aux();
+    if (engram_mode_ > 0 && weights_.layers[1].engram_wkv.valid() && weights_.layers[14].engram_wkv.valid() &&
+        next_tokens != nullptr && next_M > 0) {
+        next_l1_hint_ready_ = true;
+        next_l1_hint_slot_  = slot_idx;
+        next_l1_hint_pos_   = next_start_pos;
+        next_l1_hint_len_   = next_M;
+    }
 
     // 3. Advance committed seq_len & compute logits if requested
     kv_pool_.slot(slot_idx).seq_len = start_pos + M;
@@ -6369,6 +6421,9 @@ janght_rc_t Engine::cancel_impl(uint64_t request_id) {
                 engram_.wait_prefetch(0);
                 next_l1_prefetched_ = false;
             }
+            if (next_l1_hint_ready_ && next_l1_hint_slot_ == i) {
+                next_l1_hint_ready_ = false;
+            }
             slots_[i].cut = slots_[i].state == SlotState::Prefill;
             park_or_free_slot(i, /*allow_park=*/true);
             return JANGHT_OK;
@@ -6395,6 +6450,7 @@ janght_rc_t Engine::abort_all_impl() {
         engram_.wait_prefetch(0);
         next_l1_prefetched_ = false;
     }
+    next_l1_hint_ready_ = false;
     if (engram_mode_ > 0) {
         engram_.wait_prefetch(0);
         engram_.wait_prefetch(1);

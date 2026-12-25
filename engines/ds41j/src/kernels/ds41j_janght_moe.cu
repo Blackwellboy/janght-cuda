@@ -699,14 +699,16 @@ __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
 
 // Fast 1-warp-per-token ZERO-SMEM ZERO-BARRIER exact 1214 router top-k selection from FP32 logits [M, E]
 // 8 tokens/CTA (256 threads), 12 experts/lane in registers (E <= 384), 0-ULP ascending tie-break & exact wsum!
+// Templated on kTopK (compile-time register arrays + fixed sorting network -> 0 STL/LDL local-memory ops!)
+template <int kTopK>
 __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
     const float* __restrict__ logits,             // [M, E]
     const float* __restrict__ bias,               // [E]
     const float* __restrict__ bias_vl,            // [E] nullable
     const uint8_t* __restrict__ row_image_mask,   // [M] nullable
-    int32_t* __restrict__ out_ids,                // [M, topk]
-    float* __restrict__ out_wts,                  // [M, topk]
-    int M, int E, int topk, float routed_scale
+    int32_t* __restrict__ out_ids,                // [M, kTopK]
+    float* __restrict__ out_wts,                  // [M, kTopK]
+    int M, int E, float routed_scale
 ) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -732,9 +734,10 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
         }
     }
 
-    int32_t win_ids[8];
-    float   win_wts[8];
-    for (int k = 0; k < topk; ++k) {
+    int32_t win_ids[kTopK];
+    float   win_wts[kTopK];
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
         float best_v = -CUDART_INF_F;
         int32_t best_e = 1000000;
         float best_sc = 0.0f;
@@ -772,21 +775,25 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
 
     if (lane == 0) {
         float wsum = 0.0f;
-        for (int k = 0; k < topk; ++k) wsum += win_wts[k];
-        for (int i = 0; i < topk; ++i) {
-            for (int j = i + 1; j < topk; ++j) {
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) wsum += win_wts[k];
+#pragma unroll
+        for (int i = 0; i < kTopK; ++i) {
+#pragma unroll
+            for (int j = i + 1; j < kTopK; ++j) {
                 if (win_ids[j] < win_ids[i]) {
                     int32_t ti = win_ids[i]; win_ids[i] = win_ids[j]; win_ids[j] = ti;
                     float tw = win_wts[i]; win_wts[i] = win_wts[j]; win_wts[j] = tw;
                 }
             }
         }
-        // Missing winners sort last. Keep topk distinct, in-range slots with no contribution.
-        const bool complete = win_ids[topk - 1] < E && isfinite(wsum);
+        // Missing winners sort last. Keep kTopK distinct, in-range slots with no contribution.
+        const bool complete = win_ids[kTopK - 1] < E && isfinite(wsum);
         const float inv = (wsum > 1e-20f) ? (routed_scale / wsum) : 0.0f;
-        for (int k = 0; k < topk; ++k) {
-            out_ids[m * topk + k] = complete ? win_ids[k] : k;
-            out_wts[m * topk + k] = complete ? win_wts[k] * inv : 0.0f;
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            out_ids[m * kTopK + k] = complete ? win_ids[k] : k;
+            out_wts[m * kTopK + k] = complete ? win_wts[k] * inv : 0.0f;
         }
     }
 }
@@ -11638,10 +11645,14 @@ void moe_router_1214(
             out_ids, out_wts, M, E, topk, routed_scale, sk_splits,
             i32_sk ? gate_s_i8 : nullptr,
             i32_sk ? d_rtr_xs  : nullptr);
-    } else if (E <= 384 && topk <= 8) {
-        k_moe_router_topk_from_logits<<<(M + 7) / 8, 256, 0, s>>>(
+    } else if (E <= 384 && topk == 6) {
+        k_moe_router_topk_from_logits<6><<<(M + 7) / 8, 256, 0, s>>>(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
-            out_ids, out_wts, M, E, topk, routed_scale);
+            out_ids, out_wts, M, E, routed_scale);
+    } else if (E <= 384 && topk == 8) {
+        k_moe_router_topk_from_logits<8><<<(M + 7) / 8, 256, 0, s>>>(
+            d_logits, gate_bias, gate_bias_vl, row_image_mask,
+            out_ids, out_wts, M, E, routed_scale);
     } else {
         k_moe_router_topk_coop<<<M, 256, 0, s>>>(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
