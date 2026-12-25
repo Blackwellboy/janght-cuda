@@ -3,7 +3,7 @@
 //! - Real DeepSeek-V4.1-1214 HuggingFace `tokenizer.json` (when available via env or scratch)
 //!   with serial vs parallel exact 0-diff parity across adversarial corpora, 128K speed timing,
 //!   and 8-thread concurrent busy-guard parity
-//! - Pure-Rust PNG/JPEG decode, JPEG trailing camera bytes, 1214 dynamic grid math,
+//! - Pure-Rust PNG/JPEG/WebP decode, JPEG trailing camera bytes, 1214 dynamic grid math,
 //!   PIL `ImageOps.pad(..., BICUBIC)` >45 dB PSNR parity, RAII `VisionHostGuard`
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -22,9 +22,12 @@ use janght_serve::vision::{
 };
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
+
+/// VisionHostGuard counts for the whole process, so tests that prepare pictures take turns.
+static PICTURES: Mutex<()> = Mutex::new(());
 
 fn make_test_png_bytes(w: u32, h: u32) -> Vec<u8> {
     let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(w, h);
@@ -212,6 +215,7 @@ fn test_real_1214_tokenizer_parallel_parity_anti_injection_and_128k_timing() {
 
 #[test]
 fn test_vision_grid_png_jpeg_trailing_bytes_anti_injection_and_host_guard() {
+    let _turn = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
     // 2x2 PNG -> upscaled to min_pixels=544x544 -> 39x39 ViT / 13x13 LLM / 184 tokens
     let g2 = plan_image_grid_1214(2, 2).unwrap();
     assert_eq!((g2.vit_h, g2.vit_w, g2.llm_h, g2.llm_w, g2.span_tokens), (39, 39, 13, 13, 184));
@@ -260,6 +264,35 @@ fn test_vision_grid_png_jpeg_trailing_bytes_anti_injection_and_host_guard() {
     };
     assert!(prepare_image_1214(&jpg_src).is_ok());
 
+    // A JPEG padded with FF 00 before its end marker decodes
+    let mut padded = make_test_jpeg_bytes(16, 16);
+    assert!(padded.ends_with(&[0xFF, 0xD9]));
+    let eoi = padded.len() - 2;
+    padded.splice(eoi..eoi, [0xFF, 0x00]);
+    let padded_src = RawImageSource::Base64 {
+        media_type: "image/jpeg".to_string(),
+        data: B64.encode(&padded),
+    };
+    assert!(prepare_image_1214(&padded_src).is_ok());
+
+    // WebP decodes to the same patches as the PNG of the same picture; a wrong header fails
+    let picture = ImageBuffer::from_fn(40, 30, |x, y| Rgb([(x * 6) as u8, (y * 8) as u8, 90u8]));
+    let encode = |fmt| {
+        let mut out = Cursor::new(Vec::new());
+        picture.write_to(&mut out, fmt).unwrap();
+        out.into_inner()
+    };
+    let prepare = |mime: &str, bytes: &[u8]| {
+        prepare_image_1214(&RawImageSource::DataUrl(format!("data:{mime};base64,{}", B64.encode(bytes))))
+    };
+    let (png, webp) = (encode(ImageFormat::Png), encode(ImageFormat::WebP));
+    let from_png = prepare("image/png", &png).unwrap();
+    let from_webp = prepare("image/webp", &webp).unwrap();
+    assert_eq!(from_png.patches_f32, from_webp.patches_f32);
+    assert!(matches!(prepare("image/webp", &png), Err(VisionError::BadRequest(_))));
+    assert!(matches!(prepare("image/webp", &webp[..20]), Err(VisionError::BadRequest(_))));
+    drop((from_png, from_webp));
+
     let trunc_jpg = &make_test_jpeg_bytes(8, 8)[..12];
     let trunc_src = RawImageSource::Base64 {
         media_type: "image/jpeg".to_string(),
@@ -287,6 +320,59 @@ fn test_vision_grid_png_jpeg_trailing_bytes_anti_injection_and_host_guard() {
         ));
     }
     let _g2 = VisionHostGuard::try_acquire_with_cap(140, 150).unwrap();
+}
+
+/// Two small broken pictures that stopped the older C decoder (stb_image): a JPEG whose Huffman
+/// table lists 256 codes with the last one past its bit length, and a palette PNG whose pixels
+/// point past the palette. Here each must come back as an answer or an error, never a crash.
+#[test]
+fn test_broken_pictures_do_not_stop_the_server() {
+    let _turn = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    jpg.extend([1u8; 64]);
+    jpg.extend([0xFF, 0xC0, 0, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    jpg.extend([0xFF, 0xC4, 0, 0x14, 0, 1]);
+    jpg.extend([0u8; 16]);
+    let mut counts = [0u8; 16];
+    (counts[7], counts[8]) = (255, 1);
+    jpg.extend([0xFF, 0xC4, 0x01, 0x13, 0x10]);
+    jpg.extend(counts);
+    jpg.extend(0..=255u8);
+    jpg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0, 0x7F, 0x80, 0, 0, 0xFF, 0xD9]);
+    assert_eq!(jpg.len(), 399);
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |crc, &b| {
+            (0..8).fold(crc ^ b as u32, |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg()))
+        })
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    // 1x1, 8 bits, palette of one colour, and the single pixel asks for colour 200.
+    // IDAT is a stored deflate block holding the filter byte 0 and that index.
+    for (kind, data) in [
+        (b"IHDR", vec![0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0]),
+        (b"PLTE", vec![10, 20, 30]),
+        (b"IDAT", vec![0x78, 0x01, 0x01, 2, 0, 0xFD, 0xFF, 0, 200, 0, 202, 0, 201]),
+        (b"IEND", vec![]),
+    ] {
+        png.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(data);
+        png.extend(&body);
+        png.extend(crc32(&body).to_be_bytes());
+    }
+
+    let prepare = |mime: &str, bytes: &[u8]| {
+        prepare_image_1214(&RawImageSource::DataUrl(format!("data:{mime};base64,{}", B64.encode(bytes))))
+    };
+    for (mime, bytes) in [("image/jpeg", &jpg), ("image/png", &png)] {
+        match prepare(mime, bytes) {
+            Ok(p) => assert!(p.patches_f32.iter().all(|v| (-1.0..=1.0).contains(v)), "{mime}"),
+            Err(e) => assert!(matches!(e, VisionError::BadRequest(_)), "{mime}: {e:?}"),
+        }
+    }
+    // A normal picture still works afterwards.
+    assert!(prepare("image/png", &make_test_png_bytes(2, 2)).is_ok());
 }
 
 #[test]

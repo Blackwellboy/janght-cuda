@@ -1,7 +1,7 @@
 //! Native DeepSeek-V4.1-1214 multimodal vision preprocessor (100% pure Rust).
 //!
 //! Built directly from DeepSeek AI's official `inference/image_processor.py`
-//! specification and `image` crate (PNG/JPEG), with zero C dependencies or vendored
+//! specification and `image` crate (PNG/JPEG/WebP), with zero C dependencies or vendored
 //! `stb_image.h`, exact Pillow `ImageOps.pad(..., BICUBIC, (127,127,127))` Keys
 //! bicubic resampling, strict security/resource limits, concurrency semaphore, and
 //! RAII host memory accounting.
@@ -239,19 +239,22 @@ pub fn plan_image_grid_1214(orig_w: u32, orig_h: u32) -> Result<VisionGridPlan, 
     })
 }
 
-fn validate_mime(mime: &str) -> Result<bool, VisionError> {
+fn validate_mime(mime: &str) -> Result<image::ImageFormat, VisionError> {
     let lower = mime.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "image/png" => Ok(true),
-        "image/jpeg" | "image/jpg" => Ok(false),
+        "image/png" => Ok(image::ImageFormat::Png),
+        "image/jpeg" | "image/jpg" => Ok(image::ImageFormat::Jpeg),
+        "image/webp" => Ok(image::ImageFormat::WebP),
         other => Err(VisionError::BadRequest(format!(
-            "unsupported image media_type '{other}' (expected image/png or image/jpeg)"
+            "unsupported image media_type '{other}' (expected image/png, image/jpeg or image/webp)"
         ))),
     }
 }
 
-pub fn decode_image_source_bytes(src: &RawImageSource) -> Result<(Vec<u8>, bool), VisionError> {
-    let (is_png, b64_raw) = match src {
+pub fn decode_image_source_bytes(
+    src: &RawImageSource,
+) -> Result<(Vec<u8>, image::ImageFormat), VisionError> {
+    let (fmt, b64_raw) = match src {
         RawImageSource::DataUrl(url) => {
             let trimmed = url.trim();
             if !trimmed.starts_with("data:") {
@@ -303,16 +306,19 @@ pub fn decode_image_source_bytes(src: &RawImageSource) -> Result<(Vec<u8>, bool)
     }
 
     // Verify magic header bytes
-    if is_png {
-        const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-        if decoded.len() < 8 || &decoded[..8] != PNG_SIG {
-            return Err(VisionError::BadRequest("invalid PNG magic header".to_string()));
-        }
-    } else if decoded.len() < 3 || decoded[0] != 0xFF || decoded[1] != 0xD8 || decoded[2] != 0xFF {
-        return Err(VisionError::BadRequest("invalid JPEG magic header".to_string()));
+    let (name, magic_ok) = match fmt {
+        image::ImageFormat::Png => ("PNG", decoded.starts_with(b"\x89PNG\r\n\x1a\n")),
+        image::ImageFormat::WebP => (
+            "WebP",
+            decoded.len() >= 12 && decoded.starts_with(b"RIFF") && &decoded[8..12] == b"WEBP",
+        ),
+        _ => ("JPEG", decoded.starts_with(&[0xFF, 0xD8, 0xFF])),
+    };
+    if !magic_ok {
+        return Err(VisionError::BadRequest(format!("invalid {name} magic header")));
     }
 
-    Ok((decoded, is_png))
+    Ok((decoded, fmt))
 }
 
 /// Strip benign camera/EXIF trailing bytes past the JPEG EOI (`FF D9`) marker while
@@ -524,18 +530,13 @@ pub fn pad_rgb_bicubic_pil(
 
 /// Decode, plan grid, resize+pad, normalize `[-1, 1]`, and pack CHW 14×14 patches.
 pub fn prepare_image_1214(src: &RawImageSource) -> Result<PreparedImage, VisionError> {
-    let (raw_bytes, is_png) = decode_image_source_bytes(src)?;
+    let (raw_bytes, fmt) = decode_image_source_bytes(src)?;
     let _permit = DecodePermit::acquire();
 
-    let slice = if is_png {
-        raw_bytes.as_slice()
-    } else {
+    let slice = if fmt == image::ImageFormat::Jpeg {
         trim_jpeg_trailing_bytes(&raw_bytes)
-    };
-    let fmt = if is_png {
-        image::ImageFormat::Png
     } else {
-        image::ImageFormat::Jpeg
+        raw_bytes.as_slice()
     };
 
     let mut reader = ImageReader::with_format(Cursor::new(slice), fmt);
