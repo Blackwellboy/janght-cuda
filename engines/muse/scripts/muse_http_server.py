@@ -694,6 +694,30 @@ def _trim_stop_sequence(text: str, stops: List[str]) -> Tuple[str, bool]:
     return text, False
 
 
+class StopStringFilter:
+    """Streaming stop strings: text that may be the start of one waits until the next tokens decide."""
+
+    def __init__(self, stops: List[str]) -> None:
+        self._stops = [s for s in stops if s]
+        self._held = ""
+
+    def push(self, delta: str) -> Tuple[str, bool]:
+        """Returns (text that is safe to send, stop string found)."""
+        text, hit = _trim_stop_sequence(self._held + delta, self._stops)
+        self._held = ""
+        if hit:
+            return text, True
+        for n in range(min(len(text), max(map(len, self._stops), default=0) - 1), 0, -1):
+            if any(s.startswith(text[-n:]) for s in self._stops):
+                text, self._held = text[:-n], text[-n:]
+                break
+        return text, False
+
+    def flush(self) -> str:
+        held, self._held = self._held, ""
+        return held
+
+
 class MuseHTTPHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "musej-http/1.0"
@@ -989,11 +1013,27 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         tc_index = 0
         has_tool_calls = False
         stopped_by_seq = False
-        text_accum = ""
+        stop_filter = StopStringFilter(stops)
+
+        def emit_text(text: str) -> bool:
+            return not text or self._write_sse(
+                {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                }
+            )
+
+        def emit_held() -> bool:
+            return emit_text(stop_filter.flush())
 
         def emit_events(events: List[Tuple[str, Any]]) -> bool:
-            nonlocal tc_index, has_tool_calls, stopped_by_seq, text_accum
+            nonlocal tc_index, has_tool_calls, stopped_by_seq
             for ev_type, ev_val in events:
+                if ev_type != "text" and not emit_held():
+                    return False
                 if ev_type == "thinking":
                     chunk = {
                         "id": req_id,
@@ -1005,24 +1045,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     if not self._write_sse(chunk):
                         return False
                 elif ev_type == "text":
-                    to_send = ev_val
-                    if stops:
-                        prev_len = len(text_accum)
-                        text_accum += ev_val
-                        trimmed, hit = _trim_stop_sequence(text_accum, stops)
-                        if hit:
-                            to_send = trimmed[prev_len:]
-                            stopped_by_seq = True
-                    if to_send:
-                        chunk = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {"content": to_send}, "finish_reason": None}],
-                        }
-                        if not self._write_sse(chunk):
-                            return False
+                    to_send, stopped_by_seq = stop_filter.push(ev_val)
+                    if not emit_text(to_send):
+                        return False
                     if stopped_by_seq:
                         return False
                 elif ev_type == "tool_call":
@@ -1074,7 +1099,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            emit_events(parser.finish())
+            if emit_events(parser.finish()):
+                emit_held()
 
         finish_reason = "tool_calls" if has_tool_calls else ("length" if tok_count >= max_tokens and not stopped_by_seq else "stop")
         final_chunk: Dict[str, Any] = {
@@ -1198,7 +1224,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
 
         self._begin_sse()
-        accum = ""
+        stop_filter = StopStringFilter(stops)
         stopped_by_seq = False
         gen = self.state.backend.stream_tokens(payload)
         for kind, val in gen:
@@ -1214,14 +1240,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tok_count += 1
             delta = dec.push(val)
             if delta:
-                to_send = delta
-                if stops:
-                    prev_len = len(accum)
-                    accum += delta
-                    trimmed, hit = _trim_stop_sequence(accum, stops)
-                    if hit:
-                        to_send = trimmed[prev_len:]
-                        stopped_by_seq = True
+                to_send, stopped_by_seq = stop_filter.push(delta)
                 if to_send:
                     if not self._write_sse(
                         {
@@ -1238,7 +1257,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     gen.close()
                     break
         if not stopped_by_seq:
-            tail = dec.flush()
+            tail, stopped_by_seq = stop_filter.push(dec.flush())
+            if not stopped_by_seq:
+                tail += stop_filter.flush()
             if tail:
                 self._write_sse(
                     {
@@ -1386,7 +1407,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         cur_blk_type: Optional[str] = None
         has_tools = False
         stopped_by_seq = False
-        text_accum = ""
+        stop_filter = StopStringFilter(stops)
         stats = {}
         tok_count = 0
 
@@ -1409,9 +1430,24 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 event="content_block_start",
             )
 
+        def emit_text(text: str) -> bool:
+            if not text:
+                return True
+            if cur_blk_type != "text" and not open_block("text", {"type": "text", "text": ""}):
+                return False
+            return self._write_sse(
+                {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": text}},
+                event="content_block_delta",
+            )
+
+        def emit_held() -> bool:
+            return emit_text(stop_filter.flush())
+
         def emit_events(events: List[Tuple[str, Any]]) -> bool:
-            nonlocal has_tools, stopped_by_seq, text_accum
+            nonlocal has_tools, stopped_by_seq
             for ev_type, ev_val in events:
+                if ev_type != "text" and not emit_held():
+                    return False
                 if ev_type == "thinking":
                     if cur_blk_type != "thinking":
                         if not open_block("thinking", {"type": "thinking", "thinking": ""}):
@@ -1422,23 +1458,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     ):
                         return False
                 elif ev_type == "text":
-                    to_send = ev_val
-                    if stops:
-                        prev_len = len(text_accum)
-                        text_accum += ev_val
-                        trimmed, hit = _trim_stop_sequence(text_accum, stops)
-                        if hit:
-                            to_send = trimmed[prev_len:]
-                            stopped_by_seq = True
-                    if to_send:
-                        if cur_blk_type != "text":
-                            if not open_block("text", {"type": "text", "text": ""}):
-                                return False
-                        if not self._write_sse(
-                            {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": to_send}},
-                            event="content_block_delta",
-                        ):
-                            return False
+                    to_send, stopped_by_seq = stop_filter.push(ev_val)
+                    if not emit_text(to_send):
+                        return False
                     if stopped_by_seq:
                         return False
                 elif ev_type == "tool_call":
@@ -1474,7 +1496,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            emit_events(parser.finish())
+            if emit_events(parser.finish()):
+                emit_held()
         close_block()
 
         stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if tok_count >= max_tokens else "end_turn"))
