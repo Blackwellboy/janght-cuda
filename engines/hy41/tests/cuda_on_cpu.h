@@ -1,6 +1,6 @@
 // Runs CUDA kernels on a CPU: every thread of a block is a fiber, __syncthreads and the warp shuffles are real meeting points,
 // and between two of them the threads run one after another. Lowest number first by default, highest first with cpu::reversed,
-// so a missing __syncthreads shows up as a wrong result. Blocks run one at a time. For tests only: it is slow and not exact GPU arithmetic.
+// so a missing __syncthreads shows up as a wrong result. cpu::eager lets the first threads run on as far as they can before the others move. Blocks run one at a time. For tests only: it is slow and not exact GPU arithmetic.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -54,7 +54,7 @@ template <class T> static inline T __ldg(const T* p) { return *p; }
 template <class T, class U> static inline T atomicAdd(T* p, U v) { T o = *p; *p = o + static_cast<T>(v); return o; }
 
 namespace cpu {
-inline bool reversed = false;
+inline bool reversed = false, eager = false;
 struct Fiber { ucontext_t ctx; jmp_buf at; bool started, done; const int* gate; int gen; std::vector<char> stack; };
 inline std::vector<Fiber> fibers;
 inline ucontext_t home;
@@ -139,6 +139,7 @@ static void cpu_launch(dim3 grid, int threads, const std::function<void()>& fn) 
                     swapcontext(&home, &f.ctx);
                 }
                 if (f.done) --left;
+                if (eager) break;      // back to the first thread that can go on
             }
             if (!moved) {          // some threads have left the kernel while the others wait for them
                 std::printf("STUCK: block (%d, %d, %d): %d threads wait at a __syncthreads that the others never reach\n", x, y, z, left);
