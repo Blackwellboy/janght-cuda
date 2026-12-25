@@ -234,7 +234,7 @@ __host__ __device__ static inline size_t mxfp8_row_bytes(int D) {
 __global__ __launch_bounds__(256)
 void k_copy_u4(void* __restrict__ dst, const void* __restrict__ src, size_t n_u4) {
     size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (i < n_u4) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    if (i < n_u4) st_wt_u4(reinterpret_cast<uint4*>(dst) + i, reinterpret_cast<const uint4*>(src)[i]);
 }
 
 __global__ __launch_bounds__(256)
@@ -248,7 +248,10 @@ void k_add_copy_u4(void* __restrict__ dst, const void* __restrict__ a, const voi
 
 __global__ __launch_bounds__(32)
 void k_comm_ring_xchg(CommRingCtrl* __restrict__ ctrl, uint32_t slot, uint32_t nbytes, uint32_t op) {
-    if (threadIdx.x == 0) ring_signal_and_wait(ctrl, slot, nbytes, op);
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        ring_signal_and_wait(ctrl, slot, nbytes, op);
+    }
 }
 
 // 1-Launch Cooperative-Barrier In-Place BF16 AllReduce (TP=2 & TP=4)
@@ -606,7 +609,10 @@ void k_ring_allgather_small(
     uint4* sp = reinterpret_cast<uint4*>(d_send_dst);
     for (size_t i = threadIdx.x; i < n_u4; i += 256) st_wt_u4(sp + i, lp[i]);
     __syncthreads();
-    if (threadIdx.x == 0) ring_signal_and_wait(ctrl, slot, nbytes, kRingOpXchg);
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        ring_signal_and_wait(ctrl, slot, nbytes, kRingOpXchg);
+    }
     __syncthreads();
     uint4* out = reinterpret_cast<uint4*>(d_out_all);
     for (size_t i = threadIdx.x; i < n_u4; i += 256) {

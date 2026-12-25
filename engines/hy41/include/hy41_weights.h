@@ -14,10 +14,30 @@
 
 namespace hy41 {
 
+struct MxFp8Weight {
+    const uint8_t* w_fp8  = nullptr; // [N, K] E4M3 row-major
+    const uint8_t* sc_raw = nullptr; // [N, K/32] UE8M0 row-major (M=1..16 GEMV/GEMM)
+    const uint8_t* sc_swz = nullptr; // [N_pad, K_blk_pad] 128x4 swizzled UE8M0 (M>16 cuBLASLt)
+    int N = 0;
+    int K = 0;
+    bool valid() const noexcept { return w_fp8 != nullptr && sc_raw != nullptr && N > 0 && K > 0; }
+};
+
+struct CertI8LmHead {
+    const int8_t* w_i8   = nullptr; // [vocab_loc, 3072] signed INT8
+    const void*   s_i8   = nullptr; // __half [vocab_loc, 96] group-32 scales
+    const void*   err_l2 = nullptr; // __half [vocab_loc, 8] 8-chunk Cauchy-Schwarz ||w-w_hat||_2 (rounded UP)
+    const void*   w_l2   = nullptr; // __half [vocab_loc, 8] 8-chunk ||w_hat||_2 (rounded UP)
+    int N = 0;
+    int K = 0;
+    bool valid() const noexcept { return w_i8 != nullptr && s_i8 != nullptr && err_l2 != nullptr && w_l2 != nullptr; }
+};
+
 struct IhcWeights {
-    const float* fn    = nullptr; // F32 [8, 4*3072] (or [4, 4*3072] for hc_head)
-    const float* base  = nullptr; // F32 [8] (or [4])
-    const float* scale = nullptr; // F32 [2] (or [1])
+    const float*    fn      = nullptr; // F32 [8, 4*3072] (or [4, 4*3072] for hc_head)
+    const uint16_t* fn_bf16 = nullptr; // Optional exact BF16 shadow (2x less DRAM!)
+    const float*    base    = nullptr; // F32 [8] (or [4])
+    const float*    scale   = nullptr; // F32 [2] (or [1])
 };
 
 struct EngramLayerWeights {
@@ -30,6 +50,9 @@ struct EngramLayerWeights {
     const uint16_t* norm_query_w  = nullptr; // BF16 [4, 3072] stacked!
     const uint16_t* pre_gamma     = nullptr; // BF16 [3072]
     const uint16_t* per_hc_scales = nullptr; // BF16 [4, 3072] stacked!
+    MxFp8Weight     val_mx;
+    MxFp8Weight     key_mx;
+    MxFp8Weight     vk_shard_mx; // K-sharded [5*3072, 1536/TP] for ultra-fast M<=16 decode!
 };
 
 struct IndexerWeights {
@@ -41,6 +64,8 @@ struct IndexerWeights {
     const float*    key_gate_w     = nullptr; // F32 [128, 128]
     const float*    key_norm_w     = nullptr; // F32 [128]
     const float*    intra_ape      = nullptr; // F32 [4, 128]
+    MxFp8Weight     q_proj_mx;
+    MxFp8Weight     tok_k_mx;
 };
 
 struct AttnWeights {
@@ -61,6 +86,12 @@ struct AttnWeights {
     const uint16_t* o_proj_w       = nullptr; // BF16 [3072, H_loc*256]
     const uint16_t* post_proj_norm = nullptr; // BF16 [3072]
 
+    MxFp8Weight     qkvl_mx;
+    MxFp8Weight     q_b_mx;
+    MxFp8Weight     w_uk_mx;
+    MxFp8Weight     w_uv_mx;
+    MxFp8Weight     o_proj_mx;
+
     IndexerWeights  indexer;
 };
 
@@ -69,6 +100,8 @@ struct DenseMlpWeights {
     const uint16_t* gu_w          = nullptr; // BF16 [2*inter_loc, 3072] (gate then up)
     const uint16_t* dn_w          = nullptr; // BF16 [3072, inter_loc]
     const uint16_t* post_fc2_norm = nullptr; // BF16 [3072]
+    MxFp8Weight     gu_mx;
+    MxFp8Weight     dn_mx;
 };
 
 struct LatentMoeWeights {
@@ -80,6 +113,12 @@ struct LatentMoeWeights {
     const uint16_t* sh_gu_w       = nullptr; // BF16 [2*inter_loc, 3072]
     const uint16_t* sh_dn_w       = nullptr; // BF16 [3072, inter_loc]
     const uint16_t* combine_norm  = nullptr; // BF16 [3072]
+
+    MxFp8Weight     router_mx;
+    MxFp8Weight     lat_dn_mx;
+    MxFp8Weight     lat_up_mx;
+    MxFp8Weight     sh_gu_mx;
+    MxFp8Weight     sh_dn_mx;
 
     // NVFP4 Routed Experts (E=512, inter_loc = 1536/TP, latent = 1536):
     // Gate+Up fused per expert: [512, 2*inter_loc, 768] U8 + [512, 2*inter_loc, 96] FP8
@@ -162,18 +201,21 @@ public:
 
     // Fast O_DIRECT parallel loader for `rank{r}.hy41` pack into single GPU allocation.
     bool load(const std::string& pack_path, int expected_rank, int expected_world, std::string* err = nullptr);
+    // Build GPU-resident Block-32 MXFP8 linear weights + 100% 0-ULP Certified INT8-g32 LM head + BF16 iHC shadows (~0.04s)
+    bool build_runtime_shadows(bool enable_mxfp8, bool enable_cert_head, std::string* err = nullptr);
     void destroy();
 
     int tp_rank()  const noexcept { return tp_rank_; }
     int tp_world() const noexcept { return tp_world_; }
     int vocab_loc() const noexcept { return vocab_loc_; }
     int vocab_off() const noexcept { return vocab_off_; }
-    size_t gpu_bytes() const noexcept { return arena_bytes_; }
+    size_t gpu_bytes() const noexcept { return arena_bytes_ + shadow_bytes_; }
     double load_seconds() const noexcept { return load_secs_; }
 
     // Global trunk
     const uint16_t* embed_tokens = nullptr; // BF16 [120832, 3072]
     const uint16_t* lm_head_w    = nullptr; // BF16 [vocab_loc, 3072] (vocab-sharded!)
+    CertI8LmHead    cert_lm_head;           // Optional 100% 0-ULP Certified INT8-g32 LM Head shadow
     const uint16_t* final_norm_w = nullptr; // BF16 [3072]
     IhcWeights      hc_head;
 
@@ -185,13 +227,15 @@ public:
     std::array<std::array<int64_t, kEngramHeads>, kNumEngramLayers> engram_head_primes{};
 
 private:
-    void*  d_arena_     = nullptr;
-    size_t arena_bytes_ = 0;
-    int    tp_rank_     = 0;
-    int    tp_world_    = 1;
-    int    vocab_loc_   = kVocab;
-    int    vocab_off_   = 0;
-    double load_secs_   = 0.0;
+    void*  d_arena_      = nullptr;
+    size_t arena_bytes_  = 0;
+    void*  d_shadow_     = nullptr;
+    size_t shadow_bytes_ = 0;
+    int    tp_rank_      = 0;
+    int    tp_world_     = 1;
+    int    vocab_loc_    = kVocab;
+    int    vocab_off_    = 0;
+    double load_secs_    = 0.0;
 };
 
 } // namespace hy41

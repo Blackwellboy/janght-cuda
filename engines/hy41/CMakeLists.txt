@@ -38,6 +38,7 @@ set(HY41_CORE_SRCS
   src/weights/hy41_weights.cpp
   src/kernels/hy41_core_ops.cu
   src/kernels/hy41_bf16_gemm.cu
+  src/kernels/hy41_mxfp8.cu
   src/kernels/hy41_nvfp4_moe.cu
   src/kernels/hy41_mla_index.cu
   src/model/hy41_dfly2.cu

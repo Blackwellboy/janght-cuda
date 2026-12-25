@@ -35,6 +35,8 @@ struct EngineConfig {
     float       dfly_conf_stop = 0.45f; // trained DFly2.1 confidence_head adaptive early exit (0=off)
     bool        enable_graphs  = true;
     bool        enable_engram  = true;
+    bool        enable_mxfp8   = true;  // Block-32 OCP MXFP8 (UE8M0) linear shadows (override: HY41_EXACT_BF16=1)
+    bool        enable_cert_lm = true;  // 100% 0-ULP Certified INT8-g32 Target LM head (override: HY41_CERT_HEAD=0)
     size_t      engram_lru_mb  = 512;
     bool        profile_layers = false;
     comm::CommConfig comm_cfg;
@@ -162,6 +164,9 @@ public:
         std::vector<int32_t>& out_ids,
         StepTiming* timing = nullptr,
         std::function<bool(int32_t)> on_token = nullptr);
+
+    // Exact FP64 NLL measurement (both Prefill single-pass & M=1 Decode step-by-step) for lossless verification!
+    bool compute_prompt_nll(const std::vector<int32_t>& tokens, double& out_nll, bool step_by_step_m1 = false);
 
     // Worker main loop for ranks 1..TP-1 (blocks until shutdown signal from Rank 0)
     int run_worker_loop();

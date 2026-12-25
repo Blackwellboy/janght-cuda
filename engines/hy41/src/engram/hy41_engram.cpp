@@ -281,6 +281,8 @@ struct EngramProvider::Impl {
     int dio_fd[kNumEngramLayers] = {-1, -1, -1, -1};
     int buf_fd[kNumEngramLayers] = {-1, -1, -1, -1};
     uint32_t dio_align[kNumEngramLayers] = {4096, 4096, 4096, 4096};
+    uint8_t* ram_table[kNumEngramLayers] = {nullptr, nullptr, nullptr, nullptr};
+    size_t   ram_bytes[kNumEngramLayers] = {0, 0, 0, 0};
 
     static constexpr int kLruShards = 64;
     LruShard lru[kLruShards];
@@ -431,11 +433,80 @@ void EngramProvider::destroy() {
     impl_->workers.clear();
     if (impl_->keepalive_thread.joinable()) impl_->keepalive_thread.join();
     for (int s = 0; s < kNumEngramLayers; ++s) {
+        if (impl_->ram_table[s]) { std::free(impl_->ram_table[s]); impl_->ram_table[s] = nullptr; impl_->ram_bytes[s] = 0; }
         if (impl_->dio_fd[s] >= 0) { ::close(impl_->dio_fd[s]); impl_->dio_fd[s] = -1; }
         if (impl_->buf_fd[s] >= 0) { ::close(impl_->buf_fd[s]); impl_->buf_fd[s] = -1; }
         local_has_[s] = false;
+        ram_loaded_[s] = false;
     }
     active_ = false;
+}
+
+static size_t query_mem_available_bytes() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+            kb = std::strtoull(line + 13, nullptr, 10);
+            break;
+        }
+    }
+    std::fclose(f);
+    return kb * 1024ULL;
+}
+
+static bool load_engram_file_to_ram(const std::string& path, size_t file_sz, uint8_t*& out_buf) {
+    void* mem = nullptr;
+    const size_t alloc_sz = (file_sz + 4095ULL) & ~4095ULL;
+    if (::posix_memalign(&mem, 4096, alloc_sz) != 0 || !mem) return false;
+
+    const int n_threads = 8;
+    const size_t kChunk = 32ULL << 20;
+    std::atomic<size_t> cursor{0};
+    std::atomic<bool> failed{false};
+
+    auto reader = [&]() {
+        int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        bool direct = true;
+        if (fd < 0) { fd = ::open(path.c_str(), O_RDONLY); direct = false; }
+        if (fd < 0) { failed.store(true); return; }
+        while (!failed.load(std::memory_order_relaxed)) {
+            size_t off = cursor.fetch_add(kChunk);
+            if (off >= file_sz) break;
+            size_t len = std::min(kChunk, file_sz - off);
+            uint8_t* dst = static_cast<uint8_t*>(mem) + off;
+            if (direct && (len & 4095ULL) != 0) {
+                int fd2 = ::open(path.c_str(), O_RDONLY);
+                size_t got_tot = 0;
+                while (fd2 >= 0 && got_tot < len) {
+                    ssize_t r = ::pread(fd2, dst + got_tot, len - got_tot, static_cast<off_t>(off + got_tot));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    got_tot += static_cast<size_t>(r);
+                }
+                if (fd2 >= 0) ::close(fd2);
+                if (got_tot != len) { failed.store(true); break; }
+            } else {
+                size_t got_tot = 0;
+                while (got_tot < len) {
+                    ssize_t r = ::pread(fd, dst + got_tot, len - got_tot, static_cast<off_t>(off + got_tot));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    got_tot += static_cast<size_t>(r);
+                }
+                if (got_tot != len) { failed.store(true); break; }
+            }
+        }
+        ::close(fd);
+    };
+    std::vector<std::thread> pool;
+    for (int t = 0; t < n_threads; ++t) pool.emplace_back(reader);
+    for (auto& th : pool) th.join();
+    if (failed.load()) { std::free(mem); return false; }
+    out_buf = static_cast<uint8_t*>(mem);
+    return true;
 }
 
 bool EngramProvider::init(
@@ -514,17 +585,74 @@ bool EngramProvider::init(
     }
 
     if (opened > 0) {
-        int n_th = std::max(2, std::min(cfg.io_threads, 8));
-        for (int t = 0; t < n_th; ++t) {
-            impl_->workers.emplace_back([this]() { impl_->worker_loop(); });
+        // Auto-load locally owned Engram tables into UMA RAM whenever >= 22 GiB headroom remains!
+        // On TP=4 (85 GiB free, 1 table = 29.5 GiB): ALL 4 tables fit 100% in RAM -> 0.00ms SSD wait!
+        // On TP=2 (60 GiB free, 2 tables): 1st table loads 100% in RAM + 4 GiB LRU for 2nd table!
+        const char* ram_env = std::getenv("HY41_ENGRAM_RAM");
+        const bool allow_ram = (ram_env == nullptr || std::atoi(ram_env) != 0);
+        constexpr size_t kMinHeadroom = 22ULL << 30;
+        size_t avail = allow_ram ? query_mem_available_bytes() : 0ULL;
+        int ram_cnt = 0;
+        int ssd_cnt = 0;
+        const auto t_ram0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < kNumEngramLayers; ++s) {
+            if (!local_has_[s]) continue;
+            // Only preload slots this rank will actually serve (or all if world_size==1)
+            const bool is_my_slot = (cfg.world_size == 1) || ((s % cfg.world_size) == cfg.rank) || (opened < 4);
+            struct stat st{};
+            size_t fsz = (::fstat(impl_->buf_fd[s], &st) == 0 && st.st_size > 0) ? static_cast<size_t>(st.st_size) : 0ULL;
+            if (allow_ram && is_my_slot && fsz > 0 && avail >= fsz + kMinHeadroom) {
+                std::string path = cfg.dir + "/engram_L" + std::to_string(kEngramLayerIds[s]) + ".bin";
+                if (load_engram_file_to_ram(path, fsz, impl_->ram_table[s])) {
+                    impl_->ram_bytes[s] = fsz;
+                    ram_loaded_[s] = true;
+                    avail -= fsz;
+                    ++ram_cnt;
+                    continue;
+                }
+            }
+            ++ssd_cnt;
         }
-        impl_->keepalive_thread = std::thread([this]() { impl_->keepalive_loop(); });
-        std::fprintf(stderr, "[hy41_engram] Rank %d/%d opened %d/4 SSD Engram tables (DIO align=%u B, LRU=%zu MiB, %d io_uring workers)\n",
-                     cfg.rank, cfg.world_size, opened,
-                     impl_->dio_align[local_has_[0] ? 0 : (local_has_[1] ? 1 : (local_has_[2] ? 2 : 3))],
-                     cfg.lru_bytes >> 20, n_th);
+        // If any slot remains on SSD and we have extra RAM, bump LRU up to 4 GiB!
+        if (ssd_cnt > 0 && avail >= (12ULL << 30) && cfg.lru_bytes < (4ULL << 30)) {
+            const size_t big_lru = 4ULL << 30;
+            const size_t per_sh = (big_lru / (kRowBytes + 48)) / Impl::kLruShards;
+            for (int i = 0; i < Impl::kLruShards; ++i) impl_->lru[i].cap_rows = per_sh;
+        }
+        if (ssd_cnt > 0) {
+            int n_th = std::max(2, std::min(cfg.io_threads, 8));
+            for (int t = 0; t < n_th; ++t) {
+                impl_->workers.emplace_back([this]() { impl_->worker_loop(); });
+            }
+            impl_->keepalive_thread = std::thread([this]() { impl_->keepalive_loop(); });
+        }
+        double ram_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ram0).count();
+        std::fprintf(stderr, "[hy41_engram] Rank %d/%d Engram ready: %d RAM-resident (%.1f GiB in %.2fs) + %d SSD io_uring\n",
+                     cfg.rank, cfg.world_size, ram_cnt,
+                     (impl_->ram_bytes[0] + impl_->ram_bytes[1] + impl_->ram_bytes[2] + impl_->ram_bytes[3]) / double(1ULL << 30),
+                     ram_s, ssd_cnt);
     }
     active_ = true;
+    return true;
+}
+
+bool EngramProvider::lookup_ram_direct(const EngramHashSpan& span, int slot, uint16_t* dst_bf16) const {
+    if (slot < 0 || slot >= kNumEngramLayers || !ram_loaded_[slot] || !impl_->ram_table[slot]) return false;
+    const uint8_t* tbl = impl_->ram_table[slot];
+    const size_t max_rows = impl_->ram_bytes[slot] / kRowBytes;
+    const auto& rids = span.rows[slot];
+    const size_t n_rows = rids.size();
+    impl_->stat_lookups.fetch_add(n_rows, std::memory_order_relaxed);
+    impl_->stat_hits.fetch_add(n_rows, std::memory_order_relaxed);
+    for (size_t i = 0; i < n_rows; ++i) {
+        const size_t rid = rids[i];
+        uint16_t* dst = dst_bf16 + i * kEngramHeadDim;
+        if (rid < max_rows) {
+            std::memcpy(dst, tbl + rid * kRowBytes, kRowBytes);
+        } else {
+            std::memset(dst, 0, kRowBytes);
+        }
+    }
     return true;
 }
 
@@ -569,10 +697,12 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
         impl_->active_jobs[job->id] = job;
     }
 
+    bool any_ssd = false;
     {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         for (int s = 0; s < kNumEngramLayers; ++s) {
-            if (local_has_[s]) {
+            if (local_has_[s] && !ram_loaded_[s]) {
+                any_ssd = true;
                 const size_t n_rows = span.rows[s].size();
                 job->out[s].resize(n_rows * kEngramHeadDim);
                 // Shard large prefill spans across 4 parallel io_uring workers (4x NVMe IOPS!)
@@ -594,12 +724,17 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
             }
         }
     }
-    impl_->q_cv.notify_all();
+    if (any_ssd) impl_->q_cv.notify_all();
     return job->id;
 }
 
 bool EngramProvider::wait_slot(uint64_t job_id, int slot, uint16_t* dst_bf16) {
-    if (job_id == 0 || slot < 0 || slot >= kNumEngramLayers || !local_has_[slot]) return false;
+    if (slot < 0 || slot >= kNumEngramLayers || !local_has_[slot]) return false;
+    if (ram_loaded_[slot]) {
+        // Callers using lookup_ram_direct() bypass wait_slot; fallback returns false only if job_id==0
+        if (job_id == 0) return false;
+    }
+    if (job_id == 0) return false;
     std::shared_ptr<PrefetchJob> job;
     {
         std::lock_guard<std::mutex> lk(impl_->jobs_mu);

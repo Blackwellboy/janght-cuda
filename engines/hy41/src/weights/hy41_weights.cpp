@@ -4,6 +4,7 @@
 
 #define HY41_WITH_CUDA 1
 #include "hy41_weights.h"
+#include "hy41_kernels.h"
 
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -26,6 +27,11 @@ namespace hy41 {
 ModelWeights::~ModelWeights() { destroy(); }
 
 void ModelWeights::destroy() {
+    if (d_shadow_) {
+        cudaFree(d_shadow_);
+        d_shadow_ = nullptr;
+    }
+    shadow_bytes_ = 0;
     if (d_arena_) {
         cudaFree(d_arena_);
         d_arena_ = nullptr;
@@ -318,6 +324,203 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
                  tp_rank_, tp_world_, arena_bytes_ / double(1ULL << 30), load_secs_,
                  (arena_bytes_ / double(1ULL << 30)) / std::max(load_secs_, 1e-6),
                  dfly.present ? "YES" : "NO");
+    return true;
+}
+
+bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_head, std::string* err) {
+    if (d_shadow_) {
+        cudaFree(d_shadow_);
+        d_shadow_ = nullptr;
+        shadow_bytes_ = 0;
+    }
+    if (!enable_mxfp8 && !enable_cert_head) return true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto align256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
+
+    struct MxJob {
+        const uint16_t* src_bf16;
+        MxFp8Weight*    dst;
+        int             N;
+        int             K;
+        bool            need_swz;
+    };
+    std::vector<MxJob> jobs;
+    jobs.reserve(kNumLayers * 12);
+
+    if (enable_mxfp8) {
+        for (int i = 0; i < kNumLayers; ++i) {
+            LayerWeights& L = layers[i];
+            const int H_loc = L.attn.heads_loc;
+            const int qkvl_n = kQLoraRank + kKvLoraRank + kQkRopeDim + H_loc * kVHeadDim;
+            jobs.push_back({L.attn.qkvl_w,   &L.attn.qkvl_mx,   qkvl_n,               kHidden,          true});
+            jobs.push_back({L.attn.q_b_w,    &L.attn.q_b_mx,    H_loc * kQkHeadDim,   kQLoraRank,       true});
+            jobs.push_back({L.attn.w_uk,     &L.attn.w_uk_mx,   H_loc * kKvLoraRank,  kQkNopeDim,       false});
+            jobs.push_back({L.attn.w_uv,     &L.attn.w_uv_mx,   H_loc * kVHeadDim,    kKvLoraRank,      false});
+            jobs.push_back({L.attn.o_proj_w, &L.attn.o_proj_mx, kHidden,              H_loc * kVHeadDim,true});
+            if (L.attn.is_dsa) {
+                jobs.push_back({L.attn.indexer.q_proj_w,    &L.attn.indexer.q_proj_mx, kIdxNumHeads * kIdxHeadDim, kQLoraRank, true});
+                jobs.push_back({L.attn.indexer.tok_k_proj_w,&L.attn.indexer.tok_k_mx,  kIdxHeadDim,                kHidden,    true});
+            }
+            if (L.has_engram) {
+                jobs.push_back({L.engram.val_w, &L.engram.val_mx, kHidden,     kEngramDim, true});
+                jobs.push_back({L.engram.key_w, &L.engram.key_mx, 4 * kHidden, kEngramDim, true});
+            }
+            if (!L.is_moe) {
+                jobs.push_back({L.dense.gu_w, &L.dense.gu_mx, 2 * L.dense.inter_loc, kHidden,          true});
+                jobs.push_back({L.dense.dn_w, &L.dense.dn_mx, kHidden,               L.dense.inter_loc,true});
+            } else {
+                jobs.push_back({L.moe.router_w, &L.moe.router_mx, kNumRoutedExperts,    kHidden,         true});
+                jobs.push_back({L.moe.lat_dn_w, &L.moe.lat_dn_mx, kLatentDim,           kHidden,         true});
+                jobs.push_back({L.moe.lat_up_w, &L.moe.lat_up_mx, kHidden,              kLatentDim,      true});
+                jobs.push_back({L.moe.sh_gu_w,  &L.moe.sh_gu_mx,  2 * L.moe.inter_loc,  kHidden,         true});
+                jobs.push_back({L.moe.sh_dn_w,  &L.moe.sh_dn_mx,  kHidden,              L.moe.inter_loc, true});
+            }
+        }
+    }
+
+    size_t tot = 0;
+    for (const auto& j : jobs) {
+        tot = align256(tot) + static_cast<size_t>(j.N) * j.K;            // w_fp8
+        tot = align256(tot) + static_cast<size_t>(j.N) * (j.K >> 5);     // sc_raw
+        if (j.need_swz) {
+            tot = align256(tot) + kernels::mxfp8_swz_scale_bytes(j.N, j.K); // sc_swz
+        }
+    }
+
+    // Exact BF16 shadows for all 85 iHC projection matrices (33 MB FP32 -> 16.5 MB BF16, 2x faster!)
+    struct IhcJob { const float* src; const uint16_t** dst; size_t elems; };
+    std::vector<IhcJob> ihc_jobs;
+    ihc_jobs.reserve(kNumLayers * 2 + 1);
+    for (int i = 0; i < kNumLayers; ++i) {
+        ihc_jobs.push_back({layers[i].hc_attn.fn, &layers[i].hc_attn.fn_bf16, static_cast<size_t>(8) * 4 * kHidden});
+        ihc_jobs.push_back({layers[i].hc_mlp.fn,  &layers[i].hc_mlp.fn_bf16,  static_cast<size_t>(8) * 4 * kHidden});
+    }
+    ihc_jobs.push_back({hc_head.fn, &hc_head.fn_bf16, static_cast<size_t>(4) * 4 * kHidden});
+    for (const auto& ij : ihc_jobs) {
+        tot = align256(tot) + ij.elems * sizeof(uint16_t);
+    }
+
+    // K-sharded Engram [val_w ; key_w] MXFP8 slices (only 4 layers, saves 75% Engram DRAM on TP=4!)
+    const bool build_eng_shard = enable_mxfp8 && (tp_world_ > 1) && ((kEngramDim % tp_world_) == 0);
+    const int eng_k_loc = kEngramDim / tp_world_;
+    const int eng_k_off = tp_rank_ * eng_k_loc;
+    if (build_eng_shard) {
+        for (int i = 0; i < kNumLayers; ++i) {
+            if (!layers[i].has_engram) continue;
+            tot = align256(tot) + static_cast<size_t>(5 * kHidden) * eng_k_loc;
+            tot = align256(tot) + static_cast<size_t>(5 * kHidden) * (eng_k_loc >> 5);
+        }
+    }
+
+    const size_t cert_w_bytes   = static_cast<size_t>(vocab_loc_) * kHidden;
+    const size_t cert_s_bytes   = static_cast<size_t>(vocab_loc_) * (kHidden >> 5) * 2ULL;
+    const size_t cert_l2_bytes  = static_cast<size_t>(vocab_loc_) * 8ULL * 2ULL;
+    if (enable_cert_head && lm_head_w) {
+        tot = align256(tot) + cert_w_bytes;
+        tot = align256(tot) + cert_s_bytes;
+        tot = align256(tot) + cert_l2_bytes;
+        tot = align256(tot) + cert_l2_bytes;
+    }
+
+    tot = align256(tot);
+    if (tot == 0) return true;
+
+    cudaError_t ce = cudaMalloc(&d_shadow_, tot);
+    if (ce != cudaSuccess) {
+        if (err) *err = std::string("cudaMalloc MXFP8/Cert shadow failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    shadow_bytes_ = tot;
+
+    uint8_t* base = static_cast<uint8_t*>(d_shadow_);
+    size_t cur = 0;
+    for (const auto& j : jobs) {
+        cur = align256(cur);
+        uint8_t* w_fp8 = base + cur;
+        cur += static_cast<size_t>(j.N) * j.K;
+        cur = align256(cur);
+        uint8_t* sc_raw = base + cur;
+        cur += static_cast<size_t>(j.N) * (j.K >> 5);
+        uint8_t* sc_swz = nullptr;
+        if (j.need_swz) {
+            cur = align256(cur);
+            sc_swz = base + cur;
+            cur += kernels::mxfp8_swz_scale_bytes(j.N, j.K);
+        }
+        kernels::quantize_bf16_to_mxfp8_weight_gpu(
+            reinterpret_cast<const __nv_bfloat16*>(j.src_bf16),
+            w_fp8, sc_raw, sc_swz, j.N, j.K, 0);
+        j.dst->w_fp8  = w_fp8;
+        j.dst->sc_raw = sc_raw;
+        j.dst->sc_swz = sc_swz;
+        j.dst->N      = j.N;
+        j.dst->K      = j.K;
+    }
+
+    for (const auto& ij : ihc_jobs) {
+        cur = align256(cur);
+        uint16_t* dst16 = reinterpret_cast<uint16_t*>(base + cur);
+        cur += ij.elems * sizeof(uint16_t);
+        kernels::build_f32_to_bf16_gpu(ij.src, reinterpret_cast<__nv_bfloat16*>(dst16), ij.elems, 0);
+        *ij.dst = dst16;
+    }
+
+    if (build_eng_shard) {
+        for (int i = 0; i < kNumLayers; ++i) {
+            if (!layers[i].has_engram) continue;
+            cur = align256(cur);
+            uint8_t* w_fp8 = base + cur;
+            cur += static_cast<size_t>(5 * kHidden) * eng_k_loc;
+            cur = align256(cur);
+            uint8_t* sc_raw = base + cur;
+            cur += static_cast<size_t>(5 * kHidden) * (eng_k_loc >> 5);
+            kernels::quantize_bf16_kslice_to_mxfp8_gpu(
+                reinterpret_cast<const __nv_bfloat16*>(layers[i].engram.val_w),
+                w_fp8, sc_raw, kHidden, kEngramDim, eng_k_off, eng_k_loc, 0);
+            kernels::quantize_bf16_kslice_to_mxfp8_gpu(
+                reinterpret_cast<const __nv_bfloat16*>(layers[i].engram.key_w),
+                w_fp8 + static_cast<size_t>(kHidden) * eng_k_loc,
+                sc_raw + static_cast<size_t>(kHidden) * (eng_k_loc >> 5),
+                4 * kHidden, kEngramDim, eng_k_off, eng_k_loc, 0);
+            layers[i].engram.vk_shard_mx.w_fp8  = w_fp8;
+            layers[i].engram.vk_shard_mx.sc_raw = sc_raw;
+            layers[i].engram.vk_shard_mx.sc_swz = nullptr;
+            layers[i].engram.vk_shard_mx.N      = 5 * kHidden;
+            layers[i].engram.vk_shard_mx.K      = eng_k_loc;
+        }
+    }
+
+    if (enable_cert_head && lm_head_w) {
+        cur = align256(cur);
+        int8_t* w_i8 = reinterpret_cast<int8_t*>(base + cur);
+        cur += cert_w_bytes;
+        cur = align256(cur);
+        void* s_i8 = base + cur;
+        cur += cert_s_bytes;
+        cur = align256(cur);
+        void* err_l2 = base + cur;
+        cur += cert_l2_bytes;
+        cur = align256(cur);
+        void* w_l2 = base + cur;
+        cur += cert_l2_bytes;
+
+        kernels::build_cert_i8_lm_head_gpu(
+            reinterpret_cast<const __nv_bfloat16*>(lm_head_w),
+            w_i8, s_i8, err_l2, w_l2, vocab_loc_, kHidden, 0);
+        cert_lm_head.w_i8   = w_i8;
+        cert_lm_head.s_i8   = s_i8;
+        cert_lm_head.err_l2 = err_l2;
+        cert_lm_head.w_l2   = w_l2;
+        cert_lm_head.N      = vocab_loc_;
+        cert_lm_head.K      = kHidden;
+    }
+
+    cudaDeviceSynchronize();
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[hy41_weights] Rank %d/%d built runtime shadows (MXFP8=%d, CertHead=%d, %.2f GiB) in %.1f ms\n",
+                 tp_rank_, tp_world_, enable_mxfp8 ? 1 : 0, enable_cert_head ? 1 : 0,
+                 shadow_bytes_ / double(1ULL << 30), ms);
     return true;
 }
 

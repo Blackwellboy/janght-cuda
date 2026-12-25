@@ -513,6 +513,293 @@ void k_ihc_prefill_proj_m16(
     }
 }
 
+// Single-kernel 100% fused BF16 Super-iHC for M <= 16 (ZERO 2nd kernel launch, 2x less DRAM!)
+// 24 blocks x 128 threads x 4 BF16 = 12,288 exact -> 96 warps saturate all 48 SMs!
+// Last block to finish atomically resets done_cnt[row]=0, computes gates & collapses 4 streams + RMSNorm!
+template <bool DO_POST>
+__global__ __launch_bounds__(128, 6)
+void k_ihc_fused_small_bf16(
+    const __nv_bfloat16* __restrict__ hc_in,
+    const __nv_bfloat16* __restrict__ branch,
+    const float*         __restrict__ old_post,
+    const __nv_bfloat16* __restrict__ fn_bf16,
+    const float*         __restrict__ base,
+    const float*         __restrict__ scale,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16*       __restrict__ hc_out,
+    __nv_bfloat16*       __restrict__ normed_out,
+    float*               __restrict__ post_out,
+    float*               __restrict__ partial,   // [M, 9, proj_blocks]
+    int32_t*             __restrict__ done_cnt,  // [M] zero-initialized, auto-reset!
+    int M, int dim, int gates, int proj_blocks,
+    float rms_eps, float gate_eps, float magnitude, float norm_eps)
+{
+    const int blk = blockIdx.x;
+    const int row = blockIdx.y;
+    if (blk >= proj_blocks || row >= M) return;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int width4 = dim; // (4 * dim) / 4 = dim!
+    const int k4 = blk * 128 + tid;
+    const bool in = (k4 < width4);
+
+    float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (in) {
+        const size_t xidx4 = static_cast<size_t>(row) * width4 + k4;
+        uint2 u = reinterpret_cast<const uint2*>(hc_in)[xidx4];
+        xv[0] = __uint_as_float((u.x & 0xFFFFu) << 16);
+        xv[1] = __uint_as_float(u.x & 0xFFFF0000u);
+        xv[2] = __uint_as_float((u.y & 0xFFFFu) << 16);
+        xv[3] = __uint_as_float(u.y & 0xFFFF0000u);
+        if constexpr (DO_POST) {
+            const int dim4 = dim >> 2;
+            const int c = k4 / dim4;
+            const int d4 = k4 - c * dim4;
+            const float pg = old_post[row * 4 + c];
+            uint2 bu = reinterpret_cast<const uint2*>(branch)[static_cast<size_t>(row) * dim4 + d4];
+            float bv0 = __uint_as_float((bu.x & 0xFFFFu) << 16);
+            float bv1 = __uint_as_float(bu.x & 0xFFFF0000u);
+            float bv2 = __uint_as_float((bu.y & 0xFFFFu) << 16);
+            float bv3 = __uint_as_float(bu.y & 0xFFFF0000u);
+            __nv_bfloat162 p0 = __floats2bfloat162_rn(xv[0] + pg * bv0, xv[1] + pg * bv1);
+            __nv_bfloat162 p1 = __floats2bfloat162_rn(xv[2] + pg * bv2, xv[3] + pg * bv3);
+            uint2 yo = make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                                  *reinterpret_cast<const uint32_t*>(&p1));
+            reinterpret_cast<uint2*>(hc_out)[xidx4] = yo;
+            xv[0] = __uint_as_float((yo.x & 0xFFFFu) << 16);
+            xv[1] = __uint_as_float(yo.x & 0xFFFF0000u);
+            xv[2] = __uint_as_float((yo.y & 0xFFFFu) << 16);
+            xv[3] = __uint_as_float(yo.y & 0xFFFF0000u);
+        }
+    }
+
+    __shared__ float sh[9][4];
+    float sq = warp_sum(fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], xv[3] * xv[3]))));
+    if (lane == 0) sh[8][warp] = sq;
+    const uint2* fp = reinterpret_cast<const uint2*>(fn_bf16);
+    for (int g = 0; g < gates; ++g) {
+        float dp = 0.0f;
+        if (in) {
+            uint2 fu;
+            asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n"
+                         : "=r"(fu.x), "=r"(fu.y) : "l"(&fp[static_cast<size_t>(g) * width4 + k4]));
+            float f0 = __uint_as_float((fu.x & 0xFFFFu) << 16);
+            float f1 = __uint_as_float(fu.x & 0xFFFF0000u);
+            float f2 = __uint_as_float((fu.y & 0xFFFFu) << 16);
+            float f3 = __uint_as_float(fu.y & 0xFFFF0000u);
+            dp = fmaf(xv[0], f0, fmaf(xv[1], f1, fmaf(xv[2], f2, xv[3] * f3)));
+        }
+        dp = warp_sum(dp);
+        if (lane == 0) sh[g][warp] = dp;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 9) {
+        float tot = (lane == 8 || lane < gates) ? (sh[lane][0] + sh[lane][1] + sh[lane][2] + sh[lane][3]) : 0.0f;
+        partial[(static_cast<size_t>(row) * 9 + lane) * proj_blocks + blk] = tot;
+    }
+
+    // Ensure ALL lanes (0..8 writing partial[] and all threads writing hc_out[]) finish BEFORE fence & atomic!
+    __syncthreads();
+    __threadfence();
+    __shared__ int is_last;
+    if (tid == 0) {
+        is_last = (atomicAdd(&done_cnt[row], 1) == proj_blocks - 1) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!is_last) return;
+    if (tid == 0) done_cnt[row] = 0;
+
+    // Last block computes deterministic gates + collapses 4 streams + RMSNorm!
+    __shared__ float g_sh[8];
+    __shared__ float sq_sh[4];
+    if (warp == 0) {
+        const size_t pb = static_cast<size_t>(row) * 9;
+        float s_tot = 0.0f;
+        for (int b = lane; b < proj_blocks; b += 32) s_tot += partial[(pb + 8) * proj_blocks + b];
+        s_tot = warp_sum(s_tot);
+        const float inv = rsqrtf(s_tot / static_cast<float>(4 * dim) + rms_eps);
+        for (int g = 0; g < gates; ++g) {
+            float dot = 0.0f;
+            for (int b = lane; b < proj_blocks; b += 32) dot += partial[(pb + g) * proj_blocks + b];
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                float v = sigmoid_f32((dot * inv) * scale[g >> 2] + base[g]);
+                float gv = ((g >= 4) ? magnitude : 1.0f) * v + gate_eps;
+                g_sh[g] = gv;
+                if (g >= 4 && post_out) post_out[row * 4 + (g - 4)] = gv;
+            }
+        }
+    }
+    __syncthreads();
+
+    const float g0 = g_sh[0], g1 = g_sh[1], g2 = g_sh[2], g3 = g_sh[3];
+    const int dim8 = dim >> 3;
+    const __nv_bfloat16* hc_src = DO_POST ? hc_out : hc_in;
+    const uint4* xp = reinterpret_cast<const uint4*>(hc_src) + static_cast<size_t>(row) * 4 * dim8;
+    const uint4* wp = reinterpret_cast<const uint4*>(norm_w);
+    uint4* op = reinterpret_cast<uint4*>(normed_out) + static_cast<size_t>(row) * dim8;
+
+    // dim=3072 -> dim8=384 -> 3 iterations/thread for 128 threads (scalar regs -> 0B stack frame!)
+    uint4 c0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 c1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 c2 = make_uint4(0u, 0u, 0u, 0u);
+    float usq = 0.0f;
+    #pragma unroll
+    for (int slot = 0; slot < 3; ++slot) {
+        const int i = tid + slot * 128;
+        if (i < dim8) {
+            float x0[8], x1[8], x2[8], x3[8], u[8];
+            unpack8_bf16(xp[0 * dim8 + i], x0);
+            unpack8_bf16(xp[1 * dim8 + i], x1);
+            unpack8_bf16(xp[2 * dim8 + i], x2);
+            unpack8_bf16(xp[3 * dim8 + i], x3);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
+            uint4 uv = pack8_bf16(u);
+            if (slot == 0) c0 = uv; else if (slot == 1) c1 = uv; else c2 = uv;
+            unpack8_bf16(uv, u);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) usq = fmaf(u[k], u[k], usq);
+        }
+    }
+    usq = warp_sum(usq);
+    if (lane == 0) sq_sh[warp] = usq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = sq_sh[0] + sq_sh[1] + sq_sh[2] + sq_sh[3];
+        sq_sh[0] = rsqrtf(tot / static_cast<float>(dim) + norm_eps);
+    }
+    __syncthreads();
+    const float ninv = sq_sh[0];
+
+    #pragma unroll
+    for (int slot = 0; slot < 3; ++slot) {
+        const int i = tid + slot * 128;
+        if (i < dim8) {
+            float uf[8], wv[8], ov[8];
+            unpack8_bf16((slot == 0) ? c0 : ((slot == 1) ? c1 : c2), uf);
+            unpack8_bf16(__ldg(&wp[i]), wv);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) ov[k] = bf16_round_f32(uf[k] * ninv) * wv[k];
+            op[i] = pack8_bf16(ov);
+        }
+    }
+}
+
+// BF16 Prefill 16-row-tiled Super-iHC projection (2x less DRAM than FP32 fn!)
+template <bool DO_POST>
+__global__ __launch_bounds__(256)
+void k_ihc_prefill_proj_m16_bf16(
+    const __nv_bfloat16* __restrict__ hc_in,
+    const __nv_bfloat16* __restrict__ branch,
+    const float*         __restrict__ old_post,
+    const __nv_bfloat16* __restrict__ fn_bf16,
+    __nv_bfloat16*       __restrict__ hc_out,
+    float*               __restrict__ partial,
+    int M, int dim, int gates, int proj_blocks)
+{
+    const int blk = blockIdx.x;
+    const int m0  = blockIdx.y * 16;
+    if (blk >= proj_blocks || m0 >= M) return;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int width4 = dim;
+    const int k4 = blk * 256 + tid;
+    const bool in = (k4 < width4);
+    const int dim4 = dim >> 2;
+    const int c = k4 / dim4;
+    const int d4 = k4 - c * dim4;
+
+    const uint2* fp = reinterpret_cast<const uint2*>(fn_bf16);
+    float4 fv[8];
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        if (in && g < gates) {
+            uint2 fu = __ldg(&fp[static_cast<size_t>(g) * width4 + k4]);
+            fv[g] = make_float4(__uint_as_float((fu.x & 0xFFFFu) << 16),
+                                __uint_as_float(fu.x & 0xFFFF0000u),
+                                __uint_as_float((fu.y & 0xFFFFu) << 16),
+                                __uint_as_float(fu.y & 0xFFFF0000u));
+        } else {
+            fv[g] = make_float4(0, 0, 0, 0);
+        }
+    }
+
+    __shared__ float sm[9][8];
+    const int mn = min(16, M - m0);
+    for (int mr = 0; mr < mn; ++mr) {
+        const int row = m0 + mr;
+        float xv[4] = {0, 0, 0, 0};
+        if (in) {
+            const size_t xidx4 = static_cast<size_t>(row) * width4 + k4;
+            uint2 u = reinterpret_cast<const uint2*>(hc_in)[xidx4];
+            xv[0] = __uint_as_float((u.x & 0xFFFFu) << 16);
+            xv[1] = __uint_as_float(u.x & 0xFFFF0000u);
+            xv[2] = __uint_as_float((u.y & 0xFFFFu) << 16);
+            xv[3] = __uint_as_float(u.y & 0xFFFF0000u);
+            if constexpr (DO_POST) {
+                const float pg = old_post[row * 4 + c];
+                uint2 bu = reinterpret_cast<const uint2*>(branch)[static_cast<size_t>(row) * dim4 + d4];
+                float bv0 = __uint_as_float((bu.x & 0xFFFFu) << 16);
+                float bv1 = __uint_as_float(bu.x & 0xFFFF0000u);
+                float bv2 = __uint_as_float((bu.y & 0xFFFFu) << 16);
+                float bv3 = __uint_as_float(bu.y & 0xFFFF0000u);
+                __nv_bfloat162 p0 = __floats2bfloat162_rn(xv[0] + pg * bv0, xv[1] + pg * bv1);
+                __nv_bfloat162 p1 = __floats2bfloat162_rn(xv[2] + pg * bv2, xv[3] + pg * bv3);
+                uint2 yo = make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                                      *reinterpret_cast<const uint32_t*>(&p1));
+                reinterpret_cast<uint2*>(hc_out)[xidx4] = yo;
+                xv[0] = __uint_as_float((yo.x & 0xFFFFu) << 16);
+                xv[1] = __uint_as_float(yo.x & 0xFFFF0000u);
+                xv[2] = __uint_as_float((yo.y & 0xFFFFu) << 16);
+                xv[3] = __uint_as_float(yo.y & 0xFFFF0000u);
+            }
+        }
+        float sq = warp_sum(fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], xv[3] * xv[3]))));
+        if (lane == 0) sm[8][warp] = sq;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g < gates) {
+                float dg = warp_sum(fmaf(xv[0], fv[g].x, fmaf(xv[1], fv[g].y, fmaf(xv[2], fv[g].z, xv[3] * fv[g].w))));
+                if (lane == 0) sm[g][warp] = dg;
+            }
+        }
+        __syncthreads();
+        if (warp == 0 && lane < 9) {
+            float tot = sm[lane][0] + sm[lane][1] + sm[lane][2] + sm[lane][3] +
+                        sm[lane][4] + sm[lane][5] + sm[lane][6] + sm[lane][7];
+            if (lane == 8 || lane < gates) {
+                partial[(static_cast<size_t>(row) * 9 + lane) * proj_blocks + blk] = tot;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_engram_vk_bias_split(
+    const __nv_bfloat16* __restrict__ vk,
+    const __nv_bfloat16* __restrict__ val_b,
+    const __nv_bfloat16* __restrict__ key_b,
+    __nv_bfloat16*       __restrict__ val_out,
+    __nv_bfloat16*       __restrict__ keys_out,
+    int M, int dim)
+{
+    const int row = blockIdx.y;
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int tot5 = 5 * dim;
+    if (row >= M || idx >= tot5) return;
+    float v = __bfloat162float(vk[static_cast<size_t>(row) * tot5 + idx]);
+    if (idx < dim) {
+        val_out[static_cast<size_t>(row) * dim + idx] = __float2bfloat16_rn(v + __bfloat162float(val_b[idx]));
+    } else {
+        int ki = idx - dim;
+        keys_out[static_cast<size_t>(row) * (4 * dim) + ki] = __float2bfloat16_rn(v + __bfloat162float(key_b[ki]));
+    }
+}
+
 // ============================================================================
 // 4. Engram Per-Head RMSNorm & 4-Stream Signed-Sqrt Gated Residual Add
 // ============================================================================
@@ -1077,13 +1364,27 @@ void launch_ihc_pre_norm(
     float* d_post_gates, float* d_scratch,
     int M, int dim, int gates,
     float rms_eps, float gate_eps, float magnitude, float norm_eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const __nv_bfloat16* d_fn_bf16,
+    int32_t* d_done_cnt)
 {
+    if (M <= 16 && d_fn_bf16 && d_done_cnt) {
+        int pb = (dim + 127) / 128; // 24 blocks x 128 threads = 96 warps -> 1 single fused kernel!
+        k_ihc_fused_small_bf16<false><<<dim3(pb, M), 128, 0, stream>>>(
+            d_hc_in, nullptr, nullptr, d_fn_bf16, d_base, d_scale, d_norm_w,
+            nullptr, d_normed_out, d_post_gates, d_scratch, d_done_cnt,
+            M, dim, gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
+        return;
+    }
     int pb;
     if (M <= 16) {
         pb = (dim + 63) / 64; // 48 blocks x 64 threads x 4 elems = 12288 -> 100% of GB10's 48 SMs!
         k_ihc_splitk_proj<false><<<dim3(pb, M), 64, 0, stream>>>(
             d_hc_in, nullptr, nullptr, d_fn, nullptr, d_scratch, M, dim, gates, pb);
+    } else if (d_fn_bf16) {
+        pb = (dim + 255) / 256;
+        k_ihc_prefill_proj_m16_bf16<false><<<dim3(pb, (M + 15) / 16), 256, 0, stream>>>(
+            d_hc_in, nullptr, nullptr, d_fn_bf16, nullptr, d_scratch, M, dim, gates, pb);
     } else {
         pb = (dim + 255) / 256; // 12 blocks x 256 threads x 4 elems x 16 rows!
         k_ihc_prefill_proj_m16<false><<<dim3(pb, (M + 15) / 16), 256, 0, stream>>>(
@@ -1103,13 +1404,27 @@ void launch_super_ihc_post_pre_norm(
     float* d_new_post, float* d_scratch,
     int M, int dim, int next_gates,
     float rms_eps, float gate_eps, float magnitude, float norm_eps,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const __nv_bfloat16* d_next_fn_bf16,
+    int32_t* d_done_cnt)
 {
+    if (M <= 16 && d_next_fn_bf16 && d_done_cnt) {
+        int pb = (dim + 127) / 128; // 24 blocks x 128 threads -> 1 single fused kernel!
+        k_ihc_fused_small_bf16<true><<<dim3(pb, M), 128, 0, stream>>>(
+            d_hc_in, d_branch, d_old_post, d_next_fn_bf16, d_next_base, d_next_scale, d_next_norm_w,
+            d_hc_out, d_normed_out, d_new_post, d_scratch, d_done_cnt,
+            M, dim, next_gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
+        return;
+    }
     int pb;
     if (M <= 16) {
         pb = (dim + 63) / 64;
         k_ihc_splitk_proj<true><<<dim3(pb, M), 64, 0, stream>>>(
             d_hc_in, d_branch, d_old_post, d_next_fn, d_hc_out, d_scratch, M, dim, next_gates, pb);
+    } else if (d_next_fn_bf16) {
+        pb = (dim + 255) / 256;
+        k_ihc_prefill_proj_m16_bf16<true><<<dim3(pb, (M + 15) / 16), 256, 0, stream>>>(
+            d_hc_in, d_branch, d_old_post, d_next_fn_bf16, d_hc_out, d_scratch, M, dim, next_gates, pb);
     } else {
         pb = (dim + 255) / 256;
         k_ihc_prefill_proj_m16<true><<<dim3(pb, (M + 15) / 16), 256, 0, stream>>>(
@@ -1118,6 +1433,15 @@ void launch_super_ihc_post_pre_norm(
     k_ihc_splitk_finish_norm<<<M, 256, 0, stream>>>(
         d_hc_out, d_scratch, d_next_base, d_next_scale, d_next_norm_w, d_normed_out, d_new_post,
         M, dim, next_gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
+}
+
+void launch_engram_vk_bias_split(
+    const __nv_bfloat16* d_vk, const __nv_bfloat16* d_val_b, const __nv_bfloat16* d_key_b,
+    __nv_bfloat16* d_val_out, __nv_bfloat16* d_keys_out,
+    int M, int dim, cudaStream_t stream)
+{
+    dim3 grid(((5 * dim) + 255) / 256, M);
+    k_engram_vk_bias_split<<<grid, 256, 0, stream>>>(d_vk, d_val_b, d_key_b, d_val_out, d_keys_out, M, dim);
 }
 
 void launch_engram_head_norm(
@@ -1182,6 +1506,14 @@ void launch_moe_router_topk16(
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
     k_router_topk16_e512<<<M, 256, 0, stream>>>(d_logits_scratch, d_bias, d_ids, d_weights, M, scale_factor);
+}
+
+void launch_moe_router_topk16_from_logits(
+    const float* d_logits, const float* d_bias,
+    int32_t* d_ids, float* d_weights,
+    int M, float scale_factor, cudaStream_t stream)
+{
+    k_router_topk16_e512<<<M, 256, 0, stream>>>(d_logits, d_bias, d_ids, d_weights, M, scale_factor);
 }
 
 void launch_local_argmax_f32(

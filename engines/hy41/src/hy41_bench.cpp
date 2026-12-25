@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     bool run_parity = true;
     bool run_prefill = false;
     bool run_niah = false;
+    bool run_nll = false;
     int niah_len = 32768;
     std::vector<int> prefill_lens = {4096, 8192, 16384, 32768};
 
@@ -87,7 +88,9 @@ int main(int argc, char** argv) {
         else if (a == "--niah")                       run_niah = true;
         else if (a == "--niah-len" && i + 1 < argc)   { run_niah = true; niah_len = std::atoi(argv[++i]); }
         else if (a == "--only-prefill")               { run_ar = false; run_dfly = false; run_parity = false; run_prefill = true; }
-        else if (a == "--all")                        { run_ar = true; run_dfly = true; run_parity = true; run_prefill = true; run_niah = true; }
+        else if (a == "--nll")                        run_nll = true;
+        else if (a == "--nll-only")                   { run_ar = false; run_dfly = false; run_parity = false; run_prefill = false; run_niah = false; run_nll = true; }
+        else if (a == "--all")                        { run_ar = true; run_dfly = true; run_parity = true; run_prefill = true; run_niah = true; run_nll = true; }
     }
 
     if (cfg.pack_dir.empty()) {
@@ -129,6 +132,31 @@ int main(int argc, char** argv) {
 
     auto prose_ids = tok.encode(prose_prompt, false);
     auto code_ids  = tok.encode(code_prompt, false);
+
+    // 0. Exact FP64 Prompt NLL Gate (1024-tok Prefill + 64-tok M=1 Decode!)
+    if (run_nll) {
+        const std::string nll_para =
+            "Superconducting Josephson junctions exhibit macroscopic quantum coherence across a thin insulating barrier "
+            "separating two superconductors. When a direct current below the critical current flows through the junction, "
+            "no voltage develops across the barrier, governed by the DC Josephson relation I = I_c sin(phi). Above the "
+            "critical current, a finite voltage V causes the superconducting phase difference phi to evolve in time at a "
+            "rate proportional to 2eV/hbar, generating high-frequency alternating currents. By combining two junctions in "
+            "a superconducting loop, a DC SQUID converts minuscule changes in magnetic flux into measurable voltage "
+            "modulations with flux sensitivity approaching a tiny fraction of the magnetic flux quantum Phi_0 = h / 2e. "
+            "In modern distributed GPU clusters, high-bandwidth low-latency RDMA fabrics such as ConnectX-7 RoCEv2 link "
+            "tensor-parallel ranks in switchless rings so that matrix-vector and tensor-core workloads remain compute "
+            "or memory-bandwidth bound rather than stall on host synchronization barriers. ";
+        std::string nll_txt;
+        while (nll_txt.size() < 9000) nll_txt += nll_para;
+        auto nll_ids = tok.encode(nll_txt, true);
+        if (nll_ids.size() > 1024) nll_ids.resize(1024);
+        double nll_pf = 0.0, nll_m1 = 0.0;
+        engine.compute_prompt_nll(nll_ids, nll_pf, false);
+        std::vector<int32_t> nll_short(nll_ids.begin(), nll_ids.begin() + std::min<size_t>(64, nll_ids.size()));
+        engine.compute_prompt_nll(nll_short, nll_m1, true);
+        std::printf("[NLL Gate]   Prefill-%zu NLL = %.6f | Decode-M1-%zu NLL = %.6f\n",
+                    nll_ids.size(), nll_pf, nll_short.size(), nll_m1);
+    }
 
     // 1. Pure AR vs DFly2.1 0-ULP Exact Parity + Speed (Prose & Code)
     std::vector<int32_t> ar_prose, dfly_prose, ar_code, dfly_code;

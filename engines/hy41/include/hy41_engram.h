@@ -87,11 +87,15 @@ public:
     // Returns -1 if replicated locally on ALL ranks (no broadcast needed!).
     int owner_rank(int slot) const noexcept { return owner_rank_[slot]; }
     bool local_owns(int slot) const noexcept { return local_has_[slot]; }
+    bool is_ram_resident(int slot) const noexcept { return (slot >= 0 && slot < kNumEngramLayers) && ram_loaded_[slot]; }
 
     // Pure CPU hashing (deterministic across all ranks!)
     EngramHashSpan hash_tokens(const int32_t* ids, int n, EngramTail prev_tail) const;
 
-    // Submit async NVMe io_uring prefetch for all locally-owned Engram slots in `span`.
+    // Zero-queue ultra-fast RAM lookup for RAM-resident slots (~1.5 us on M=1, ~3 ms on M=4096!)
+    bool lookup_ram_direct(const EngramHashSpan& span, int slot, uint16_t* dst_bf16) const;
+
+    // Submit async NVMe io_uring prefetch for all locally-owned non-RAM Engram slots in `span`.
     // Returns a monotonic job handle (>0) to pass to wait_slot().
     uint64_t prefetch_async(const EngramHashSpan& span);
 
@@ -108,6 +112,7 @@ private:
     int64_t pad_compressed_ = 0;
     int     owner_rank_[kNumEngramLayers] = {0, 0, 0, 0};
     bool    local_has_[kNumEngramLayers]  = {false, false, false, false};
+    bool    ram_loaded_[kNumEngramLayers] = {false, false, false, false};
 };
 
 } // namespace hy41::engram

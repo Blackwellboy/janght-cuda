@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hy41_config.h"
+#include "hy41_weights.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -59,7 +60,9 @@ void launch_ihc_pre_norm(
     float* d_scratch,    // [M * 9 * 64] F32
     int M, int dim, int gates,
     float rms_eps, float gate_eps, float magnitude, float norm_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* d_fn_bf16 = nullptr,
+    int32_t* d_done_cnt = nullptr);
 
 // Standalone iHC Post-expand: hc_out[m, c, d] = hc_in[m, c, d] + post[m, c] * branch[m, d]
 void launch_ihc_post(
@@ -79,7 +82,18 @@ void launch_super_ihc_post_pre_norm(
     float* d_scratch,    // [M * 9 * 64] F32
     int M, int dim, int next_gates,
     float rms_eps, float gate_eps, float magnitude, float norm_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* d_next_fn_bf16 = nullptr,
+    int32_t* d_done_cnt = nullptr);
+
+// Engram K-sharded [M, 5*3072] bias add + split into val[M, 3072] and keys[M, 4*3072]
+void launch_engram_vk_bias_split(
+    const __nv_bfloat16* d_vk,
+    const __nv_bfloat16* d_val_b,
+    const __nv_bfloat16* d_key_b,
+    __nv_bfloat16* d_val_out,
+    __nv_bfloat16* d_keys_out,
+    int M, int dim, cudaStream_t stream);
 
 // Engram per-head RMSNorm [M, 16, 96] -> [M, 1536] (eps = FLT_EPSILON)
 void launch_engram_head_norm(
@@ -204,6 +218,132 @@ void launch_mla_v_unembed_gate(
     __nv_bfloat16* d_lat_tmp,        // [H, M, 512] scratch
     __nv_bfloat16* d_out_tmp,        // [H, M, 256] scratch
     cudaStream_t stream);
+
+// ============================================================================
+// 2B. Blackwell Block-32 OCP MXFP8 (UE8M0) Linear Engine + Certified INT8 LM Head
+// ============================================================================
+
+struct MxFp8Workspace {
+    cublasLtHandle_t lt            = nullptr;
+    void*            d_lt_ws       = nullptr;
+    size_t           lt_ws_bytes   = 0;
+    uint8_t*         d_act_fp8     = nullptr;
+    uint8_t*         d_act_sc_swz  = nullptr;
+    size_t           act_fp8_bytes = 0;
+};
+
+struct CertLmScratch {
+    static constexpr int kMaxCands = 4096;
+    int8_t*     d_x_i8      = nullptr; // [16, 3072]
+    float*      d_x_sc      = nullptr; // [16, 96]
+    float*      d_x_l2      = nullptr; // [16, 8]
+    float*      d_dx_l2     = nullptr; // [16, 8]
+    float*      d_lb        = nullptr; // [16]
+    ArgmaxPair* d_approx_am = nullptr; // [16]
+    int32_t*    d_cand_ids  = nullptr; // [16, kMaxCands]
+    int32_t*    d_cand_cnt  = nullptr; // [16]
+};
+
+size_t mxfp8_swz_scale_bytes(int N, int K) noexcept;
+
+void quantize_bf16_to_mxfp8_weight_gpu(
+    const __nv_bfloat16* d_bf16,
+    uint8_t* d_fp8, uint8_t* d_sc_raw, uint8_t* d_sc_swz,
+    int N, int K, cudaStream_t stream);
+
+void quantize_bf16_kslice_to_mxfp8_gpu(
+    const __nv_bfloat16* d_bf16,
+    uint8_t* d_fp8, uint8_t* d_sc_raw,
+    int N, int K_full, int k_off, int k_loc, cudaStream_t stream);
+
+void launch_mxfp8_linear_kslice_small(
+    const __nv_bfloat16* d_x_full,
+    int x_stride_k, int k_off,
+    const MxFp8Weight& w_mx,
+    __nv_bfloat16* d_y,
+    int M, int N, int K_loc, cudaStream_t stream);
+
+void prewarm_cublaslt_mxfp8(
+    MxFp8Workspace& ws,
+    const ModelWeights& weights,
+    __nv_bfloat16* d_tmp_out,
+    cudaStream_t stream);
+
+void build_f32_to_bf16_gpu(
+    const float* d_src, __nv_bfloat16* d_dst, size_t n, cudaStream_t stream);
+
+void launch_mxfp8_quantize_act(
+    const __nv_bfloat16* d_x, MxFp8Workspace& ws, int M, int K, cudaStream_t stream);
+
+void launch_mxfp8_linear(
+    const __nv_bfloat16* d_x,
+    const MxFp8Weight&   w_mx,
+    const __nv_bfloat16* d_w_bf16_fallback,
+    const __nv_bfloat16* d_bias,
+    __nv_bfloat16*       d_y,
+    int M, int N, int K,
+    MxFp8Workspace& ws,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    bool act_already_quantized = false);
+
+void launch_mxfp8_linear_f32_out(
+    const __nv_bfloat16* d_x,
+    const MxFp8Weight&   w_mx,
+    const __nv_bfloat16* d_w_bf16_fallback,
+    float*               d_y_f32,
+    int M, int N, int K,
+    MxFp8Workspace& ws,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    bool act_already_quantized = false);
+
+void launch_mla_q_absorb_rope_mxfp8(
+    const __nv_bfloat16* d_q_b,
+    const MxFp8Weight&   w_uk_mx,
+    const __nv_bfloat16* d_w_uk_bf16,
+    const float*         d_inv_freq,
+    __nv_bfloat16*       d_q_abs,
+    __nv_bfloat16*       d_q_pe,
+    int M, int H, int pos_offset,
+    cublasHandle_t cublas,
+    __nv_bfloat16* d_q_nope_tmp,
+    __nv_bfloat16* d_q_abs_tmp,
+    cudaStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
+
+void launch_mla_v_unembed_gate_mxfp8(
+    const __nv_bfloat16* d_out_lat,
+    const MxFp8Weight&   w_uv_mx,
+    const __nv_bfloat16* d_w_uv_bf16,
+    const __nv_bfloat16* d_gate,
+    __nv_bfloat16*       d_attn_out,
+    int M, int H,
+    cublasHandle_t cublas,
+    __nv_bfloat16* d_lat_tmp,
+    __nv_bfloat16* d_out_tmp,
+    cudaStream_t stream);
+
+void build_cert_i8_lm_head_gpu(
+    const __nv_bfloat16* d_w_bf16,
+    int8_t* d_w_i8, void* d_s_i8, void* d_err_l2, void* d_w_l2,
+    int N, int K, cudaStream_t stream);
+
+void launch_cert_i8_lm_head_argmax(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w_bf16,
+    const CertI8LmHead&  cert_w,
+    float*               d_approx_logits,
+    ArgmaxPair*          d_argmax_loc,
+    CertLmScratch&       sc,
+    int M, int vocab_loc, int vocab_off,
+    cudaStream_t stream);
+
+// Exact FP32 Router Top-16 from precomputed FP32 logits (for MXFP8 router!)
+void launch_moe_router_topk16_from_logits(
+    const float* d_logits, const float* d_bias,
+    int32_t* d_ids, float* d_weights,
+    int M, float scale_factor, cudaStream_t stream);
 
 // ============================================================================
 // 3. Compressed Indexer + Sparse/SWA Absorbed FlashMLA (with Learnable Sinks)
