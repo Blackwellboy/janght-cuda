@@ -144,8 +144,40 @@ exec bash -c "${command_line//\/tmp\/ds41j_worker_r/$HOME\/ds41j_worker_r}"'''
     pids = [json.loads(f.read_text())["pid"] for f in (local, remote)]
     cli("stop")
     wait_for(lambda: not any(map(alive, pids)))
-    remote, peer_record = legacy, "fake\n"
     print("start, reboot, wrong start time, replaced path, auto-stop and stop passed")
+
+    # git pull and install replace the files of running engines, and a first
+    # install moves them from the prebuilt folder to the build folder.
+    def replace_files():
+        for path in (head, worker):
+            shutil.copy(path, tmp / "new")
+            os.replace(tmp / "new", path)
+
+    def running():
+        remote, = tmp.glob("ds41j_worker_r1.*.pid")
+        return [json.loads(f.read_text())["pid"] for f in (local, remote)]
+
+    cli(*start, "--no-wait")
+    pids = running()
+    replace_files()
+    assert "Server RUNNING" in cli("status"), "replaced binary: running server reported as stopped"
+    cli("stop")
+    wait_for(lambda: not any(map(alive, pids)))
+    cli(*start, "--no-wait")
+    pids = running()
+    build = tmp / "build"
+    build.mkdir()
+    for path in (head, worker, tmp / "libds41j.so"):
+        shutil.copy(path, build)
+    env["DS41J_BUILD_DIR"] = str(build)
+    cli(*start, "--no-wait")
+    wait_for(lambda: not any(map(alive, pids)))
+    pids = running()
+    cli("stop")
+    wait_for(lambda: not any(map(alive, pids)))
+    env["DS41J_BUILD_DIR"] = str(tmp)
+    remote, peer_record = legacy, "fake\n"
+    print("stop and restart after a rebuild, a pull and a first install passed")
 
     if "--workers" in (root / "janght-spark").read_text():
         cli("start", "--profile", "4x-3.0", "--workers", "fake,fake,fake",
