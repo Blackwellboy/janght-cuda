@@ -2455,6 +2455,13 @@ bool Hy41Engine::generate(
     int cur_draft_k   = std::min(cfg_.dfly_draft_k, 4);
     int full_acc_streak = 0;
     int dfly_steps = 0, dfly_acc = 0, dfly_drafted = 0;
+    std::vector<int32_t> draft_toks;
+    std::vector<float> draft_probs;
+    std::vector<float> p_tgt;
+    if (use_dfly && !greedy) {
+        draft_probs.reserve(static_cast<size_t>(kDflyMaxDraft) * kVocab);
+        p_tgt.resize(kVocab);
+    }
 
     while (keep_going && static_cast<int>(out_ids.size()) < params.max_tokens && state_.seq_len + 16 < cfg_.max_seq_len) {
         if (!use_dfly) {
@@ -2468,8 +2475,8 @@ bool Hy41Engine::generate(
             if ((on_token && !on_token(next_tok)) || is_stop(next_tok)) break;
         } else {
             // 1. Try Zero-Cost Skeleton-SAM on long verbatim copies (>= 10 matching tokens, K <= 15 in <1 us, 0-ULP!)
-            std::vector<int32_t> draft_toks;
-            std::vector<float> draft_probs; // [actual_k, kVocab]
+            draft_toks.clear();
+            draft_probs.clear();
             bool used_sam = false;
             const int rem_toks = params.max_tokens - static_cast<int>(out_ids.size());
             if (use_sam && rem_toks >= 5) {
@@ -2518,7 +2525,6 @@ bool Hy41Engine::generate(
                 bonus_tok = tgt_greedy[accepted];
             } else {
                 // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h)
-                std::vector<float> p_tgt(kVocab);
                 for (int j = 0; j < actual_k; ++j) {
                     sampling_probs(logits_host.data() + static_cast<size_t>(j) * kVocab, kVocab,
                                    params.temperature, params.top_k, params.top_p, p_tgt.data());

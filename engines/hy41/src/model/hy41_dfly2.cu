@@ -544,6 +544,7 @@ bool Hy41Engine::dfly2_propose(
         float tp1_cum  = (cfg_.world_size == 1 && cfg_.dfly_conf_stop > 0.0f) ? 0.40f : 0.0f;
         float cum_prob = 1.0f;
         std::vector<float> host_logits(kVocab);
+        if (out_draft_probs) out_draft_probs->reserve(static_cast<size_t>(draft_k) * kVocab);
         SamplingParams sp;
         sp.temperature = temperature;
         sp.top_p = top_p;
