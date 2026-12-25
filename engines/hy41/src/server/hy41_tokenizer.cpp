@@ -225,6 +225,9 @@ static std::vector<std::string> pretokenize_plain(const std::string& text) {
 
 } // namespace
 
+bool json_read_string(const std::string& s, size_t& i, std::string& out) { return parse_jstr(s, i, out); }
+void json_skip_value(const std::string& s, size_t& i) { skip_jval(s, i); }
+
 struct Hy41Tokenizer::Impl {
     std::unordered_map<std::string, int32_t> tok_to_id;
     std::vector<std::string> id_to_tok;
