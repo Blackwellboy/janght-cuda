@@ -44,7 +44,8 @@ public:
         bool add_generation_prompt = true) const;
 
     // Parse <think:opensource>...</think:opensource> and <tool_calls:opensource>...</tool_calls:opensource>
-    static ParsedOutput parse_assistant_output(const std::string& text);
+    // `thinking`: the prompt already opened the think block, so text with no closing tag is all reasoning.
+    static ParsedOutput parse_assistant_output(const std::string& text, bool thinking = false);
 
     int32_t bos_id() const noexcept { return kBosTokId; }
     int32_t eos_id() const noexcept { return kEosTokId; }

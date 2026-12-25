@@ -569,7 +569,7 @@ std::string Hy41Tokenizer::apply_chat_template(
     return s;
 }
 
-ParsedOutput Hy41Tokenizer::parse_assistant_output(const std::string& text) {
+ParsedOutput Hy41Tokenizer::parse_assistant_output(const std::string& text, bool thinking) {
     ParsedOutput out;
     const std::string think_b = "<think:opensource>";
     const std::string think_e = "</think:opensource>";
@@ -580,6 +580,9 @@ ParsedOutput Hy41Tokenizer::parse_assistant_output(const std::string& text) {
     if (te != std::string::npos) {
         out.reasoning = rest.substr(0, te);
         rest = rest.substr(te + think_e.size());
+    } else if (thinking) {
+        out.reasoning = std::move(rest);
+        rest.clear();
     }
     out.content = rest;
     return out;

@@ -323,18 +323,31 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
         std::vector<int32_t> out_ids;
         StepTiming tm{};
 
+        const bool thinking = !is_comp && reasoning_effort != "no_think"; // the prompt ends in <think:opensource>
+
         std::lock_guard<std::mutex> lk(eng_mu);
         if (stream) {
             send_sse_headers(cfd);
-            bool in_think = (is_chat || is_anth) && (reasoning_effort != "no_think");
+            bool in_think = thinking;
             std::string think_end_tag = "</think:opensource>";
             std::string pending;
+
+            // Anthropic: thinking goes in its own block, followed by the text block.
+            int block = 0;
+            auto block_start = [&]() {
+                return "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" + std::to_string(block) +
+                       ",\"content_block\":" + (in_think ? "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}"
+                                                        : "{\"type\":\"text\",\"text\":\"\"}") + "}\n\n";
+            };
+            auto block_stop = [&]() {
+                return "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" + std::to_string(block) + "}\n\n";
+            };
 
             if (is_anth) {
                 std::string ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + rid +
                                  "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape(cfg.served_name) +
-                                 "\",\"content\":[]}}\n\n"
-                                 "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+                                 "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(prompt_ids.size()) +
+                                 ",\"output_tokens\":0}}}\n\n" + block_start();
                 send_all(cfd, ev.data(), ev.size());
             }
 
@@ -359,8 +372,15 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                                         json_escape(piece) + "\",\"finish_reason\":null}]}\n\n";
                     return send_all(cfd, chunk.data(), chunk.size());
                 } else {
-                    if (piece == think_end_tag) { in_think = false; return true; }
-                    std::string chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+                    if (in_think && piece == think_end_tag) {
+                        std::string ev = block_stop();
+                        in_think = false;
+                        ++block;
+                        ev += block_start();
+                        return send_all(cfd, ev.data(), ev.size());
+                    }
+                    std::string chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" + std::to_string(block) +
+                                        ",\"delta\":" + (in_think ? "{\"type\":\"thinking_delta\",\"thinking\":\"" : "{\"type\":\"text_delta\",\"text\":\"") +
                                         json_escape(piece) + "\"}}\n\n";
                     return send_all(cfd, chunk.data(), chunk.size());
                 }
@@ -368,7 +388,7 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
 
             const bool cut = !out_ids.empty() && out_ids.back() != kEosTokId;
             if (is_anth) {
-                std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                std::string end_ev = block_stop() +
                                      "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
                                      std::string(cut ? "max_tokens" : "end_turn") + "\"},\"usage\":{\"output_tokens\":" +
                                      std::to_string(out_ids.size()) + "}}\n\n"
@@ -398,7 +418,7 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
                 send_http(cfd, 200, "application/json", resp);
             } else if (is_anth) {
-                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text);
+                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text, thinking);
                 std::string resp = "{\"id\":\"" + rid + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"content\":[{\"type\":\"text\",\"text\":\"" +
                                    json_escape(parsed.content) + "\"}],\"stop_reason\":\"" + (cut ? "max_tokens" : "end_turn") + "\","
@@ -406,7 +426,7 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                                    ",\"output_tokens\":" + std::to_string(tm.generated_tokens) + "}}";
                 send_http(cfd, 200, "application/json", resp);
             } else {
-                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text);
+                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text, thinking);
                 std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"chat.completion\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
                                    "\"content\":\"" + json_escape(parsed.content) + "\",\"reasoning_content\":\"" +
