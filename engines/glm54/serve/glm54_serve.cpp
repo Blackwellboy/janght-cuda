@@ -22,6 +22,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -54,6 +55,14 @@ static std::atomic<uint64_t> g_req_seq{1};
 
 static void sig_handler(int) { g_stop.store(true); }
 
+static int g_client_timeout_sec = 30; // no bytes read or accepted by the client for this long
+
+static bool client_gone(int fd) {
+    char c;
+    const ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
 // Optional constrained-generation hook so unit tests that include glm54_serve.cpp
 // without libglm54 can either install a custom mock or rely on glm54_engine_generate,
 // while production builds strongly link glm54_engine_generate_constrained.
@@ -72,8 +81,17 @@ static int invoke_engine_generate(
     void* user_ctx,
     glm54_logit_mask_cb_t mask_cb,
     void* mask_ctx,
-    glm54_gen_stats_t* out_stats)
+    glm54_gen_stats_t* out_stats,
+    int client_fd)
 {
+    // Stop writing when the client has left or the server is going down
+    struct Watch { glm54_token_cb_t cb; void* ctx; int fd; } watch{cb, user_ctx, client_fd};
+    cb = [](int32_t tid, int fin, void* u) -> int {
+        auto* w = static_cast<Watch*>(u);
+        const int rc = w->cb(tid, fin, w->ctx);
+        return (rc != 0 || g_stop.load() || client_gone(w->fd)) ? 1 : 0;
+    };
+    user_ctx = &watch;
     if (mask_cb == nullptr) {
         return glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, user_ctx, out_stats);
     }
@@ -890,7 +908,11 @@ static bool send_all(int fd, const void* data, size_t n) {
     size_t sent = 0;
     while (sent < n) {
         ssize_t w = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
-        if (w <= 0) return false;
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            ::shutdown(fd, SHUT_RDWR); // so later sends do not wait for this client again
+            return false;
+        }
         sent += static_cast<size_t>(w);
     }
     return true;
@@ -1749,7 +1771,8 @@ static NonStreamResult run_non_streaming(
     bool started_in_think,
     bool parse_tools,
     const std::vector<std::string>& stop_sequences,
-    json_fsm::JsonFsmSession* fsm_session)
+    json_fsm::JsonFsmSession* fsm_session,
+    int client_fd)
 {
     NonStreamResult res{};
     ActivePrefillGuard prefill_guard(g_active_prefills);
@@ -1768,7 +1791,7 @@ static NonStreamResult run_non_streaming(
             return 0;
         };
         res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
-                                        cb, &sctx, mask_cb, mask_ctx, &res.stats);
+                                        cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd);
         if (res.rc < 0) return res;
         res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
         std::string raw = tok.decode(sctx.out_ids, true);
@@ -1829,7 +1852,7 @@ static NonStreamResult run_non_streaming(
     };
 
     res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
-                                    cb, &sctx, mask_cb, mask_ctx, &res.stats);
+                                    cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd);
     if (res.rc < 0) return res;
     if (sctx.in_think && !sctx.think_buf.empty()) {
         sctx.reasoning += sctx.think_buf;
@@ -1919,7 +1942,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
         if (header_end != std::string::npos && req.size() >= header_end + 4 + content_len) break;
     }
-    if (header_end == std::string::npos) { ::close(cfd); return; }
+    if (header_end == std::string::npos || req.size() < header_end + 4 + content_len) { ::close(cfd); return; } // gone, or silent for too long
 
     size_t sp1 = req.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
@@ -2065,6 +2088,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
 
         std::lock_guard<std::mutex> lk(eng_mu);
+        if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
         if (rr.base.stream) {
             SseTokenPacer pacer(cfd);
             std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -2157,7 +2181,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             glm54_gen_stats_t st{};
             glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &rr.base.sp,
-                                                  cb, &sctx, mask_cb, fsm_session.get(), &st);
+                                                  cb, &sctx, mask_cb, fsm_session.get(), &st, cfd);
             if (rc < 0 && !sctx.client_gone) {
                 std::string err_ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), rr.base.sp.max_tokens) + "\n\n";
                 pacer.send_event(err_ev, true);
@@ -2211,7 +2235,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
-                true, rr.base.stop_sequences, fsm_session.get());
+                true, rr.base.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2259,6 +2283,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         const std::string mid = make_unique_id("msg_glm54_");
         const std::string eff_model = pr.model.empty() ? model_name : pr.model;
         std::lock_guard<std::mutex> lk(eng_mu);
+        if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
 
         if (pr.stream) {
             SseTokenPacer pacer(cfd);
@@ -2458,7 +2483,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
             glm54_gen_stats_t st{};
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
-                                                  cb, &sctx, nullptr, nullptr, &st);
+                                                  cb, &sctx, nullptr, nullptr, &st, cfd);
             if (rc < 0 && !sctx.client_gone) {
                 std::string ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\n";
                 pacer.send_event(ev, true);
@@ -2471,7 +2496,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
         } else {
             NonStreamResult res = run_non_streaming(
-                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, true, pr.stop_sequences, nullptr);
+                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, true, pr.stop_sequences, nullptr, cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2549,6 +2574,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
 
         std::lock_guard<std::mutex> lk(eng_mu);
+        if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
         const std::string cid = make_unique_id("chatcmpl-glm54-");
 
         if (pr.stream) {
@@ -2681,7 +2707,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             glm54_gen_stats_t st{};
             glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
-                                                  cb, &sctx, mask_cb, fsm_session.get(), &st);
+                                                  cb, &sctx, mask_cb, fsm_session.get(), &st, cfd);
             if (rc < 0 && !sctx.client_gone) {
                 const std::string ev = "data: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\ndata: [DONE]\n\n";
                 pacer.send_event(ev, true);
@@ -2689,7 +2715,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
-                is_chat, pr.stop_sequences, fsm_session.get());
+                is_chat, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
                           engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
@@ -2830,12 +2856,18 @@ int main(int argc, char** argv) {
 
     std::mutex eng_mu;
     std::atomic<int> active_conns{0};
+    const timeval io_timeout{g_client_timeout_sec, 0};
     while (!g_stop.load()) {
+        pollfd pf{lfd, POLLIN, 0};
+        if (::poll(&pf, 1, 500) <= 0) continue; // signal() restarts accept(), so look at g_stop twice a second
         sockaddr_in cli{};
         socklen_t clen = sizeof(cli);
         int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
         if (cfd < 0) continue;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+        // A client that stops reading its stream would otherwise keep the engine from everyone else.
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         active_conns.fetch_add(1, std::memory_order_relaxed);
         std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns]() {
             handle_client(cfd, eng, tok, eng_mu, model_name);
