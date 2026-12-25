@@ -324,7 +324,7 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
 ) {
     // 1. OPTIONS CORS preflight (always exempt from Host & Auth)
     if req.method.eq_ignore_ascii_case("OPTIONS") {
-        let _ = write_cors_preflight(stream).await;
+        let _ = write_cors_preflight(stream, req.header_first("access-control-request-headers")).await;
         return;
     }
 

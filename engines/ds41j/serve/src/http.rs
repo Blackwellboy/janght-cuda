@@ -226,10 +226,12 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     let mut raw = Vec::with_capacity(4096);
 
     // 1. Read until \r\n\r\n
+    let mut scanned = 0usize; // look at each byte once, however long the headers get
     let header_end = loop {
-        if let Some(pos) = find_header_end(&raw) {
-            break pos;
+        if let Some(pos) = find_header_end(&raw[scanned..]) {
+            break scanned + pos;
         }
+        scanned = raw.len().saturating_sub(3);
         if raw.len() > max_bytes {
             return Err(HttpReadError::PayloadTooLarge);
         }
@@ -534,18 +536,26 @@ pub async fn write_text_response<S: AsyncWrite + Unpin>(
     write_all_deadline(stream, &buf, WRITE_TIMEOUT).await
 }
 
-pub async fn write_cors_preflight<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
-    const RESP: &[u8] = concat!(
-        "HTTP/1.1 204 No Content\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-        "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta\r\n",
-        "Access-Control-Max-Age: 86400\r\n",
-        "Content-Length: 0\r\n",
-        "Connection: close\r\n\r\n"
-    )
-    .as_bytes();
-    write_all_deadline(stream, RESP, WRITE_TIMEOUT).await
+/// `requested` is the preflight's `Access-Control-Request-Headers`. Browser SDKs add headers of their own
+/// (`x-stainless-*`, `anthropic-dangerous-direct-browser-access`), so allow what is asked for: the value
+/// comes from a parsed header and holds no line breaks.
+pub async fn write_cors_preflight<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    requested: Option<&str>,
+) -> std::io::Result<()> {
+    let allowed = requested.map(str::trim).filter(|h| !h.is_empty()).unwrap_or(
+        "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta",
+    );
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: {allowed}\r\n\
+         Access-Control-Max-Age: 86400\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all_deadline(stream, resp.as_bytes(), WRITE_TIMEOUT).await
 }
 
 pub async fn write_not_found<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
@@ -581,6 +591,28 @@ pub async fn write_simple_error<S: AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let body = serde_json::json!({ "error": msg }).to_string();
     write_json_response(stream, status, &body).await
+}
+
+/// Answer a request that could not be read. The client may still be sending its body: closing now would
+/// reset the connection and it would never see the answer, so read and drop the rest first.
+pub async fn answer_read_error<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, err: HttpReadError) {
+    let (status, msg) = match err {
+        HttpReadError::EofOrIo => return,
+        HttpReadError::Timeout => {
+            let _ = write_simple_error(stream, 408, "request read timeout").await;
+            return;
+        }
+        HttpReadError::PayloadTooLarge => (413, "request payload too large"),
+        HttpReadError::BadRequest(msg) => (400, msg),
+    };
+    if write_simple_error(stream, status, msg).await.is_err() || stream.shutdown().await.is_err() {
+        return;
+    }
+    let mut rest = [0u8; 8192];
+    let _ = tokio::time::timeout(READ_TIMEOUT, async {
+        while matches!(stream.read(&mut rest).await, Ok(n) if n > 0) {}
+    })
+    .await;
 }
 
 /// Non-blocking EOF / RST check so long prefills cancel promptly when the peer disconnects.

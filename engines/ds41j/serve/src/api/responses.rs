@@ -41,6 +41,14 @@ fn response_status(
     }
 }
 
+fn incomplete_details(status: &str) -> Value {
+    if status == "incomplete" {
+        json!({ "reason": "max_output_tokens" })
+    } else {
+        Value::Null
+    }
+}
+
 pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
     state: &Arc<ServerState>,
     body: &[u8],
@@ -266,7 +274,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     output.push(json!({
                         "id": format!("msg_ds41_{req_id}"),
                         "type": "message",
-                        "status": "completed",
+                        "status": if parsed.truncated_tool_call { "completed" } else { status },
                         "role": "assistant",
                         "content": [{
                             "type": "output_text",
@@ -299,6 +307,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     "object": "response",
                     "created_at": created_at,
                     "status": status,
+                    "incomplete_details": incomplete_details(status),
                     "model": model,
                     "output": output,
                     "usage": {
@@ -414,7 +423,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     }
 
     macro_rules! close_message {
-        () => {{
+        ($status:expr) => {{
             if let Some((out_idx, text)) = msg_open.take() {
                 let msg_id = format!("msg_ds41_{req_id}");
                 send_ev!(
@@ -445,7 +454,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                 let item = json!({
                     "id": msg_id,
                     "type": "message",
-                    "status": "completed",
+                    "status": $status,
                     "role": "assistant",
                     "content": [part],
                 });
@@ -476,10 +485,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "arguments": args,
                     })
                 );
+                // A call that was cut off has no closing brace: a client must not run it.
+                let whole = serde_json::from_str::<Value>(&args).is_ok();
                 let item = json!({
                     "id": fc_id,
                     "type": "function_call",
-                    "status": "completed",
+                    "status": if whole { "completed" } else { "incomplete" },
                     "call_id": call_id,
                     "name": name,
                     "arguments": args,
@@ -585,7 +596,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     }
                     StreamEvent::ToolStart { index, name } => {
                         close_reasoning!();
-                        close_message!();
+                        close_message!("completed");
                         close_fc!();
                         let out_idx = next_output_idx;
                         next_output_idx += 1;
@@ -736,16 +747,16 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     }
     parser.finish(&mut events_buf);
     flush_events!();
-    close_reasoning!();
-    close_message!();
-    close_fc!();
-
     let status = response_status(
         stop_filter.matched_stop().is_some(),
         parser.truncated_tool_call(),
         parser.completed_tool_calls(),
         finish_reason_code,
     );
+    close_reasoning!();
+    close_message!(status);
+    close_fc!();
+
     let reasoning_tokens = if full_reasoning.is_empty() {
         0
     } else {
@@ -765,6 +776,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         "object": "response",
         "created_at": created_at,
         "status": status,
+        "incomplete_details": incomplete_details(status),
         "model": model,
         "output": assembled_output,
         "usage": {

@@ -8,8 +8,8 @@ use janght_serve::ffi::{
     JANGHT_ERR_MISSING,
 };
 use janght_serve::http::{
-    max_http_connections, read_http_request, write_all_deadline, write_simple_error,
-    HttpConnGuard, HttpReadError, MAX_REQ_BYTES, READ_TIMEOUT,
+    answer_read_error, max_http_connections, read_http_request, write_all_deadline, HttpConnGuard,
+    MAX_REQ_BYTES, READ_TIMEOUT,
 };
 use janght_serve::tokenizer::{configured_tok_threads, ModelTokenizer};
 use std::path::Path;
@@ -236,16 +236,7 @@ fn main() {
                 let _conn_guard = guard;
                 match read_http_request(&mut socket, MAX_REQ_BYTES, READ_TIMEOUT).await {
                     Ok(req) => handle_http_request(&st, &req, &mut socket).await,
-                    Err(HttpReadError::EofOrIo) => {}
-                    Err(HttpReadError::Timeout) => {
-                        let _ = write_simple_error(&mut socket, 408, "request read timeout").await;
-                    }
-                    Err(HttpReadError::PayloadTooLarge) => {
-                        let _ = write_simple_error(&mut socket, 413, "request payload too large").await;
-                    }
-                    Err(HttpReadError::BadRequest(msg)) => {
-                        let _ = write_simple_error(&mut socket, 400, msg).await;
-                    }
+                    Err(err) => answer_read_error(&mut socket, err).await,
                 }
             });
         }

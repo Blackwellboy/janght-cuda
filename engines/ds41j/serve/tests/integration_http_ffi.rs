@@ -15,7 +15,7 @@ use janght_serve::ffi::{
     JANGHT_GLP_PRE_ENGRAM_FOLD, JANGHT_STOP_EOS, JANGHT_STOP_LIMIT, JANGHT_STOP_NONE,
 };
 use janght_serve::http::{
-    is_valid_loopback_host_header, read_http_request, write_all_deadline, HttpConnGuard,
+    answer_read_error, is_valid_loopback_host_header, read_http_request, write_all_deadline, HttpConnGuard,
     HttpReadError, MAX_REQ_BYTES, READ_TIMEOUT,
 };
 use janght_serve::tokenizer::ModelTokenizer;
@@ -517,6 +517,16 @@ async fn test_http_hardening_host_chunked_100_continue_413_slowloris_auth_and_co
     let (code, hdr, _) = dispatch_raw(&st, b"OPTIONS /v1/chat/completions HTTP/1.1\r\n\r\n").await;
     assert_eq!(code, 204);
     assert!(hdr.contains("Access-Control-Allow-Origin: *"));
+    assert!(hdr.contains("Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key"));
+    // Browser SDKs send headers of their own; the browser blocks the request unless each is allowed
+    let ask = "authorization,content-type,x-stainless-lang,anthropic-dangerous-direct-browser-access";
+    let (code, hdr, _) = dispatch_raw(
+        &st,
+        format!("OPTIONS /v1/messages HTTP/1.1\r\nAccess-Control-Request-Headers: {ask}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 204);
+    assert!(hdr.contains(&format!("Access-Control-Allow-Headers: {ask}\r\n")), "{hdr}");
     // /health & /metrics exempt from auth
     let (code, _, body) = get_path(&st, "/health", "").await;
     assert_eq!(code, 200);
@@ -1145,4 +1155,140 @@ async fn test_stop_sequence_mid_tool_and_multi_token_spec_batch_completion_token
     assert_eq!(c, 400);
 
     drv.shutdown();
+}
+
+#[test]
+fn test_request_ids_are_not_reused_after_a_restart() {
+    let first_id = || {
+        let drv = EngineDriver::spawn_with_tuning(open_mock_engine(1, 4096, false, None, None), 0, 0);
+        let id = drv.alloc_request_id();
+        assert_eq!(drv.alloc_request_id(), id + 1);
+        drv.shutdown();
+        id
+    };
+    let before = first_id();
+    std::thread::sleep(Duration::from_millis(1100));
+    let after = first_id();
+    assert!(after > before + 100_000, "call ids of an old chat come back: {before} then {after}");
+    assert!(after < 1 << 53, "must stay exact in JavaScript numbers");
+}
+
+#[tokio::test]
+async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let encode = |text: &str| {
+        let mut ids = Vec::new();
+        for (i, part) in text.split("｜DSML｜").enumerate() {
+            if i > 0 {
+                ids.push(tok.special_token_id("｜DSML｜").unwrap());
+            }
+            ids.extend_from_slice(&tok.encode_literal(part));
+        }
+        ids
+    };
+    let call = |path: &str| format!("<｜DSML｜ invoke name=\"rm\"><｜DSML｜ parameter name=\"path\" string=\"true\">{path}");
+    let end = "</｜DSML｜ parameter></｜DSML｜ invoke>";
+    // The token limit lands inside the second call's path.
+    let cut_call = encode(&format!("<｜DSML｜ calls>{}{end}{}", call("/tmp/a"), call("/tmp")));
+    let backend = ScriptedBackend::new(cut_call, false);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let run = |stream: bool| {
+        let st = Arc::clone(&st);
+        async move {
+            let req = json!({
+                "input": "clean up", "reasoning": {"effort": "none"}, "stream": stream,
+                "tools": [{"type": "function", "name": "rm", "parameters": {"type": "object"}}]
+            });
+            post_json(&st, "/v1/responses", &req, "").await.2
+        }
+    };
+    let items_done = |sse: &str| -> Vec<Value> {
+        sse.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str::<Value>(d).unwrap())
+            .filter(|v| v["type"] == "response.output_item.done")
+            .map(|v| v["item"].clone())
+            .collect()
+    };
+    let last = |sse: &str| -> Value {
+        serde_json::from_str(sse.lines().rev().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap()
+    };
+
+    let sse = run(true).await;
+    let items = items_done(&sse);
+    assert_eq!(items.len(), 2);
+    assert_eq!((&items[0]["status"], &items[0]["arguments"]), (&json!("completed"), &json!("{\"path\":\"/tmp/a\"}")));
+    assert_eq!((&items[1]["status"], &items[1]["arguments"]), (&json!("incomplete"), &json!("{\"path\":\"/tmp")));
+    let fin = last(&sse);
+    assert_eq!(fin["type"], "response.incomplete");
+    assert_eq!(fin["response"]["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(fin["response"]["output"], json!(items));
+
+    // Plain text cut by the limit, streamed and not. A finished reply stays completed.
+    for (eos, status) in [(false, "incomplete"), (true, "completed")] {
+        {
+            let mut g = backend.inner.lock().unwrap();
+            g.planned_tokens = tok.encode_literal("half a sent");
+            g.end_with_eos = eos;
+        }
+        let whole: Value = serde_json::from_str(&run(false).await).unwrap();
+        let streamed = last(&run(true).await)["response"].clone();
+        for r in [whole, streamed] {
+            assert_eq!(r["status"], status);
+            assert_eq!(r["output"][0]["status"], status, "{r}");
+            assert_eq!(r["incomplete_details"].is_null(), eos, "{r}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_endless_headers_are_read_in_linear_time() {
+    let (mut c, mut s) = UnixStream::pair().unwrap();
+    let writer = tokio::spawn(async move {
+        let _ = c.write_all(b"GET / HTTP/1.1\r\nX: ").await;
+        let _ = c.write_all(&vec![b'a'; 5 * 1024 * 1024]).await;
+    });
+    // Rescanning everything on each read does not finish in time.
+    let err = read_http_request(&mut s, 4 * 1024 * 1024, Duration::from_secs(5)).await.unwrap_err();
+    assert_eq!(err, HttpReadError::PayloadTooLarge);
+    drop(s);
+    writer.await.unwrap();
+
+    // The end marker is found wherever the reads split it.
+    for cut in 1..=4 {
+        let (mut c, mut s) = UnixStream::pair().unwrap();
+        let reader = tokio::spawn(async move { read_http_request(&mut s, 1024, READ_TIMEOUT).await });
+        let raw = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let (a, b) = raw.split_at(raw.len() - cut);
+        c.write_all(a).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        c.write_all(b).await.unwrap();
+        assert_eq!(reader.await.unwrap().unwrap().path, "/health");
+    }
+}
+
+#[tokio::test]
+async fn test_too_large_upload_is_told_so_instead_of_a_reset() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Like most HTTP clients: send the whole body, then look for the answer.
+    let client = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(addr)?;
+        c.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16777216\r\n\r\n")?;
+        c.write_all(&vec![b'x'; 16 * 1024 * 1024])?;
+        let mut resp = String::new();
+        c.read_to_string(&mut resp)?;
+        std::io::Result::Ok(resp)
+    });
+    {
+        let (mut server, _) = listener.accept().await.unwrap();
+        let err = read_http_request(&mut server, 1024 * 1024, READ_TIMEOUT).await.unwrap_err();
+        assert_eq!(err, HttpReadError::PayloadTooLarge);
+        answer_read_error(&mut server, err).await;
+    }
+    let resp = client.join().unwrap().expect("the client lost the answer");
+    assert!(resp.starts_with("HTTP/1.1 413 ") && resp.ends_with("request payload too large\"}"), "{resp}");
 }

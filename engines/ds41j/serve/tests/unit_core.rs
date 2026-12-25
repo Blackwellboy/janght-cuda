@@ -12,8 +12,8 @@ use janght_serve::dsml::{
 };
 use janght_serve::params::{
     clamp_max_tokens_to_context, default_openai_max_tokens, hash_cache_salt, parse_chat_conversation,
-    parse_json_strict, parse_sampling, parse_tool_choice, parse_tools, resolve_anthropic_thinking,
-    resolve_openai_thinking,
+    parse_json_strict, parse_responses_input, parse_sampling, parse_tool_choice, parse_tools,
+    resolve_anthropic_thinking, resolve_openai_thinking,
 };
 use janght_serve::template::{
     encode_messages_1214, strip_billing_headers, ChatMessage, ChatRole, ContentBlock,
@@ -764,4 +764,21 @@ fn test_pr53_completion_auto_breakpoint() {
     assert_eq!(completion_breakpoint_for(0, 1024, false, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, true, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, false, 500, 32768), 500);
+}
+
+#[test]
+fn test_responses_reasoning_without_text_is_not_a_turn() {
+    let render = |reasoning: Option<Value>| {
+        let mut input = vec![json!({"role": "user", "content": "Q1"})];
+        input.extend(reasoning);
+        input.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "A1"}]}));
+        input.push(json!({"role": "user", "content": "Q2"}));
+        let root = json!({ "input": input });
+        let (msgs, _) = parse_responses_input(root.as_object().unwrap(), false).unwrap();
+        encode_messages_1214(&msgs, &[], &ToolChoiceMode::Auto, true, 75, false).unwrap().prompt.text
+    };
+    let encrypted = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAA"});
+    assert_eq!(render(Some(encrypted)), render(None));
+    let ours = json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": "R1"}]});
+    assert!(render(Some(ours)).contains(&format!("{THINK_OPEN}R1{THINK_CLOSE}A1")));
 }

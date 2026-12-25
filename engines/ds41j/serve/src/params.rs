@@ -1245,14 +1245,15 @@ pub fn parse_responses_input(
                                 }
                             }
                         }
+                        // Reasoning from other providers is encrypted, with an empty summary. It is not
+                        // a turn: pushing it would put an empty reply before the real one.
+                        if parts.is_empty() {
+                            continue;
+                        }
                         messages.push(ChatMessage {
                             role: ChatRole::Assistant,
                             blocks: Vec::new(),
-                            reasoning: if parts.is_empty() {
-                                None
-                            } else {
-                                Some(parts.join("\n"))
-                            },
+                            reasoning: Some(parts.join("\n")),
                             tool_calls: Vec::new(),
                         });
                     }
