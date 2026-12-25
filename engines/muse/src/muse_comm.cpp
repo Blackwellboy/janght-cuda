@@ -1516,15 +1516,15 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             }
         });
         ring_active_ = true;
-#else
-        if (err) *err = "TP=4 requires libibverbs (MUSE_HAS_IBVERBS)";
-        destroy(); return false;
-#endif
         std::printf("[muse_comm] Rank %d/4 RoceTp4 Switchless 2-Hop Ring READY (CW=%d + CCW=%d = %d00Gbps, ring=%d, ctrl_rdma=%d, %zu MiB x %d)\n",
                     rank_, impl_->tp4_cw_n, impl_->tp4_ccw_n, (impl_->tp4_cw_n + impl_->tp4_ccw_n) * 2,
                     (int)ring_active_, (int)ctrl_rdma_, buf_bytes_ >> 20, kTp4Slots);
         std::fflush(stdout);
         return true;
+#else
+        if (err) *err = "TP=4 requires libibverbs (MUSE_HAS_IBVERBS)";
+        destroy(); return false;
+#endif
     }
 
     // ------------------------------------------------------------------------
