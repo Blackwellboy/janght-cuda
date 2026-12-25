@@ -1098,7 +1098,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
 
     // 4b. Allocate Workspaces, Zero-Duplication DCP=TP 890 B/tok Paged FP4 KV Pool,
     //     512B On-The-Fly RoPE inv_freq, and DSpark Drafter!
-    const int Mmax = max_prefill_chunk_;
+    const int Mmax = std::max(max_prefill_chunk_, kMaxVerifyRows);   // writing steps share these buffers
     const int kv_ws   = comm_.is_pcie_p2p() ? weights_.world_size : 1;
     const int kv_rank = comm_.is_pcie_p2p() ? weights_.rank : 0;
     const int max_lin_m = (heads_local_ <= 16) ? 64 : ((heads_local_ <= 32) ? 48 : (weights_.is_uma ? 32 : 16));
