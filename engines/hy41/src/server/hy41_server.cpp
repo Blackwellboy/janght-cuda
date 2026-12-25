@@ -366,14 +366,17 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                 }
             });
 
+            const bool cut = !out_ids.empty() && out_ids.back() != kEosTokId;
             if (is_anth) {
                 std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-                                     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":" +
+                                     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
+                                     std::string(cut ? "max_tokens" : "end_turn") + "\"},\"usage\":{\"output_tokens\":" +
                                      std::to_string(out_ids.size()) + "}}\n\n"
                                      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 send_all(cfd, end_ev.data(), end_ev.size());
             } else {
-                std::string done = "data: {\"id\":\"" + rid + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
+                std::string done = "data: {\"id\":\"" + rid + "\",\"choices\":[{\"index\":0," + (is_comp ? "\"text\":\"\"" : "\"delta\":{}") +
+                                   ",\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
                                    "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}\n\n"
@@ -382,12 +385,14 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
             }
         } else {
             engine.generate(prompt_ids, sp, out_ids, &tm);
-            if (!out_ids.empty() && out_ids.back() == kEosTokId) out_ids.pop_back();
+            const bool cut = !out_ids.empty() && out_ids.back() != kEosTokId; // max_tokens or context limit
+            const std::string finish = cut ? "length" : "stop";
+            if (!out_ids.empty() && !cut) out_ids.pop_back();
             std::string raw_text = tok.decode(out_ids, false);
             if (is_comp) {
                 std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
-                                   json_escape(raw_text) + "\",\"finish_reason\":\"stop\"}],"
+                                   json_escape(raw_text) + "\",\"finish_reason\":\"" + finish + "\"}],"
                                    "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
@@ -396,7 +401,7 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                 auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text);
                 std::string resp = "{\"id\":\"" + rid + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"content\":[{\"type\":\"text\",\"text\":\"" +
-                                   json_escape(parsed.content) + "\"}],\"stop_reason\":\"end_turn\","
+                                   json_escape(parsed.content) + "\"}],\"stop_reason\":\"" + (cut ? "max_tokens" : "end_turn") + "\","
                                    "\"usage\":{\"input_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"output_tokens\":" + std::to_string(tm.generated_tokens) + "}}";
                 send_http(cfd, 200, "application/json", resp);
@@ -405,7 +410,7 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                 std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"chat.completion\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
                                    "\"content\":\"" + json_escape(parsed.content) + "\",\"reasoning_content\":\"" +
-                                   json_escape(parsed.reasoning) + "\"},\"finish_reason\":\"stop\"}],"
+                                   json_escape(parsed.reasoning) + "\"},\"finish_reason\":\"" + finish + "\"}],"
                                    "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
