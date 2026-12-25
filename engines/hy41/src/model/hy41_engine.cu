@@ -2454,7 +2454,7 @@ bool Hy41Engine::generate(
     std::function<bool(int32_t)> on_token)
 {
     out_ids.clear();
-    if (prompt_ids.empty()) return false;
+    if (prompt_ids.empty() || prompt_ids.size() > static_cast<size_t>(cfg_.max_seq_len)) return false; // the KV cache ends there
     const auto t_start = std::chrono::steady_clock::now();
 
     // 1. Automatic prefix cache reuse!

@@ -137,6 +137,7 @@ public:
 
     int  rank() const noexcept { return cfg_.rank; }
     int  world_size() const noexcept { return cfg_.world_size; }
+    int  max_seq_len() const noexcept { return cfg_.max_seq_len; } // longest prompt generate() takes
     bool has_dfly2() const noexcept { return weights_.dfly.present && cfg_.enable_dfly2; }
     const ModelWeights& weights() const noexcept { return weights_; }
     const comm::DirectComm& comm() const noexcept { return comm_; }
