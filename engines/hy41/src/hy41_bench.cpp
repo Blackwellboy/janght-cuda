@@ -129,9 +129,33 @@ int main(int argc, char** argv) {
     const std::string code_prompt = tok.apply_chat_template(
         make_user_msg("Write a complete, clean C++17 lock-free single-producer single-consumer ring buffer class with acquire/release memory ordering and a short main() test."),
         "no_think", "", true);
+    const std::string struct_prompt = tok.apply_chat_template(
+        make_user_msg(
+            "Update the following C++ struct by adding a `uint64_t timestamp_ns = 0;` field to `TelemetrySample` and changing `kMaxNodes` from 4 to 8, preserving all other lines verbatim:\n"
+            "```cpp\n"
+            "namespace cluster {\n"
+            "inline constexpr int kMaxNodes = 4;\n"
+            "struct TelemetrySample {\n"
+            "    int node_id = 0;\n"
+            "    float gpu_temp_c = 0.0f;\n"
+            "    float gpu_clock_mhz = 0.0f;\n"
+            "    float power_watts = 0.0f;\n"
+            "    uint64_t tokens_generated = 0;\n"
+            "    uint64_t bytes_transferred = 0;\n"
+            "};\n"
+            "struct ClusterSnapshot {\n"
+            "    TelemetrySample nodes[kMaxNodes];\n"
+            "    int active_count = 0;\n"
+            "    double avg_decode_tps = 0.0;\n"
+            "    double avg_prefill_tps = 0.0;\n"
+            "};\n"
+            "} // namespace cluster\n"
+            "```"),
+        "no_think", "", true);
 
-    auto prose_ids = tok.encode(prose_prompt, false);
-    auto code_ids  = tok.encode(code_prompt, false);
+    auto prose_ids  = tok.encode(prose_prompt, false);
+    auto code_ids   = tok.encode(code_prompt, false);
+    auto struct_ids = tok.encode(struct_prompt, false);
 
     // 0. Exact FP64 Prompt NLL Gate (1024-tok Prefill + 64-tok M=1 Decode!)
     if (run_nll) {
@@ -158,9 +182,9 @@ int main(int argc, char** argv) {
                     nll_ids.size(), nll_pf, nll_short.size(), nll_m1);
     }
 
-    // 1. Pure AR vs DFly2.1 0-ULP Exact Parity + Speed (Prose & Code)
-    std::vector<int32_t> ar_prose, dfly_prose, ar_code, dfly_code;
-    StepTiming t_ar_p{}, t_df_p{}, t_ar_c{}, t_df_c{};
+    // 1. Pure AR vs DFly2.1+SAM 0-ULP Exact Parity + Speed (Prose, Code, & Struct/Edit)
+    std::vector<int32_t> ar_prose, dfly_prose, ar_code, dfly_code, ar_struct, dfly_struct;
+    StepTiming t_ar_p{}, t_df_p{}, t_ar_c{}, t_df_c{}, t_ar_s{}, t_df_s{};
 
     if (run_ar) {
         SamplingParams sp;
@@ -187,6 +211,11 @@ int main(int argc, char** argv) {
         engine.generate(code_ids, sp, ar_code, &t_ar_c);
         std::printf("[AR Code]    prompt=%d gen=%d | TTFT=%.1fms | AR=%.2f tok/s\n",
                     t_ar_c.prompt_tokens, t_ar_c.generated_tokens, t_ar_c.ttft_ms, t_ar_c.decode_tps);
+
+        engine.reset_sequence();
+        engine.generate(struct_ids, sp, ar_struct, &t_ar_s);
+        std::printf("[AR Struct]  prompt=%d gen=%d | TTFT=%.1fms | AR=%.2f tok/s\n",
+                    t_ar_s.prompt_tokens, t_ar_s.generated_tokens, t_ar_s.ttft_ms, t_ar_s.decode_tps);
     }
 
     if (run_dfly && engine.has_dfly2()) {
@@ -208,24 +237,34 @@ int main(int argc, char** argv) {
                     t_df_c.prompt_tokens, t_df_c.generated_tokens, t_df_c.ttft_ms, t_df_c.decode_tps,
                     t_df_c.avg_accept_len, t_df_c.dfly_accepted, t_df_c.dfly_drafted);
 
+        engine.reset_sequence();
+        engine.generate(struct_ids, sp, dfly_struct, &t_df_s);
+        std::printf("[DFly Struct]prompt=%d gen=%d | TTFT=%.1fms | DFly2.1+SAM=%.2f tok/s | accept=%.2f tok/step (%d/%d)\n",
+                    t_df_s.prompt_tokens, t_df_s.generated_tokens, t_df_s.ttft_ms, t_df_s.decode_tps,
+                    t_df_s.avg_accept_len, t_df_s.dfly_accepted, t_df_s.dfly_drafted);
+
         if (cfg.profile_layers) {
             auto pr = engine.get_profile();
             std::printf("  [DFly Profile] dfly_total=%.1fms (%d steps, %.2fms/draft)\n",
-                        pr.dfly_ms, t_df_p.dfly_steps + t_df_c.dfly_steps,
-                        pr.dfly_ms / std::max(1, t_df_p.dfly_steps + t_df_c.dfly_steps));
+                        pr.dfly_ms, t_df_p.dfly_steps + t_df_c.dfly_steps + t_df_s.dfly_steps,
+                        pr.dfly_ms / std::max(1, t_df_p.dfly_steps + t_df_c.dfly_steps + t_df_s.dfly_steps));
         }
 
         if (run_parity && run_ar) {
             bool match_p = (ar_prose == dfly_prose);
             bool match_c = (ar_code == dfly_code);
-            int first_diff_p = -1, first_diff_c = -1;
+            bool match_s = (ar_struct == dfly_struct);
+            int first_diff_p = -1, first_diff_c = -1, first_diff_s = -1;
             for (size_t i = 0; i < std::min(ar_prose.size(), dfly_prose.size()); ++i)
                 if (ar_prose[i] != dfly_prose[i]) { first_diff_p = static_cast<int>(i); break; }
             for (size_t i = 0; i < std::min(ar_code.size(), dfly_code.size()); ++i)
                 if (ar_code[i] != dfly_code[i]) { first_diff_c = static_cast<int>(i); break; }
-            std::printf("[0-ULP Parity] Prose=%s (diff=%d) | Code=%s (diff=%d)\n",
+            for (size_t i = 0; i < std::min(ar_struct.size(), dfly_struct.size()); ++i)
+                if (ar_struct[i] != dfly_struct[i]) { first_diff_s = static_cast<int>(i); break; }
+            std::printf("[0-ULP Parity] Prose=%s (diff=%d) | Code=%s (diff=%d) | Struct=%s (diff=%d)\n",
                         match_p ? "EXACT PASS" : "DIFF", first_diff_p,
-                        match_c ? "EXACT PASS" : "DIFF", first_diff_c);
+                        match_c ? "EXACT PASS" : "DIFF", first_diff_c,
+                        match_s ? "EXACT PASS" : "DIFF", first_diff_s);
         }
     }
 

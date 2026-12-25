@@ -25,6 +25,15 @@ struct GraphStepMeta {
     int32_t dsa_tbase; // DSA tail_base_pos (valid when dsa_tl > 0)
 };
 
+// Device-side per-draft metadata for 1-Shot Distributed DFly2.1 CUDA Graph!
+struct DflyGraphMeta {
+    int32_t anchor_pos; // state_.seq_len at draft anchor
+    int32_t ctx_len;    // dsa.len (identical across all 5 target DSA layers [25,29,33,37,41])
+    int32_t ctx_k;      // active ctx keys (last_topk_k if sparse else ctx_len)
+    int32_t use_sparse; // 1 if dsa.last_topk_k > 0 else 0
+    int32_t total_k;    // ctx_k + W (total KV slots for FlashMLA)
+};
+
 // ============================================================================
 // 1. Core Ops: Embeddings, RMSNorm, iHC (Super-iHC), Engram, M-RoPE, Router, SwiGLU
 // ============================================================================
@@ -244,6 +253,72 @@ struct CertLmScratch {
     int32_t*    d_cand_cnt  = nullptr; // [16]
 };
 
+// Wave 6B Ultra-Fast DP4A INT4-g32 Drafter Activation Scratch (M <= 8, K <= 6144)
+struct Int4ActScratch {
+    int8_t*  d_x_i8  = nullptr; // [8, 6144]
+    float*   d_x_sc  = nullptr; // [8, 192]
+    int32_t* d_x_sum = nullptr; // [8, 192] sum of 32 int8s per group (for biased-8 DP4A!)
+};
+
+void quantize_bf16_to_int4g32_gpu(
+    const __nv_bfloat16* d_bf16,
+    uint8_t* d_w_i4, void* d_s_i4,
+    int N, int K, cudaStream_t stream);
+
+void quantize_bf16_submatrix_to_int4g32_gpu(
+    const __nv_bfloat16* d_bf16,
+    uint8_t* d_w_i4, void* d_s_i4,
+    int n_off, int n_loc, int K_full, int k_off, int k_loc, cudaStream_t stream);
+
+void launch_int4g32_linear(
+    const __nv_bfloat16* d_x,
+    const Int4G32Weight& w_i4,
+    __nv_bfloat16*       d_y,
+    Int4ActScratch&      sc,
+    int M, int N, int K, cudaStream_t stream);
+
+void launch_int4g32_linear_f32_out(
+    const __nv_bfloat16* d_x,
+    const Int4G32Weight& w_i4,
+    float*               d_y_f32,
+    Int4ActScratch&      sc,
+    int M, int N, int K, cudaStream_t stream);
+
+// Fused DFly2.1 Logit-Correction Step: out_mid[inter_loc] = SwiGLU(h_part[2*inter_loc] + norm(emb) @ W_e_i4^T)
+void launch_int4g32_lc_add_swiglu(
+    const __nv_bfloat16* d_x_emb_normed, // [1, 3072]
+    const Int4G32Weight& w_e_i4,         // [2*inter_loc, 3072]
+    const __nv_bfloat16* d_h_part,       // [2*inter_loc]
+    __nv_bfloat16*       d_gu_tmp,       // [2*inter_loc]
+    __nv_bfloat16*       d_mid_out,      // [inter_loc]
+    Int4ActScratch&      sc,
+    int inter_loc, int K, cudaStream_t stream);
+
+// Scaled INT4-g32 GEMV F32 Accumulate: y_f32[N] += (*d_scale_ptr) * (x[K] @ W_i4[N, K]^T)
+void launch_int4g32_gemv_f32_accum(
+    const __nv_bfloat16* d_x,
+    const Int4G32Weight& w_i4,
+    float*               d_y_f32,
+    const __nv_bfloat16* d_scale_ptr,
+    Int4ActScratch&      sc,
+    int N, int K, cudaStream_t stream);
+
+// Batched INT8-g32 DP4A draft LM head reusing existing CertI8LmHead (0 extra RAM, full BF16 acceptance!)
+void launch_cert_i8_lm_head_logits(
+    const __nv_bfloat16* d_x,
+    const CertI8LmHead&  cert_w,
+    float*               d_logits_out,
+    Int4ActScratch&      sc,
+    int M, int vocab_loc, cudaStream_t stream);
+
+// Scaled MXFP8 GEMV F32 Accumulate for DFly2.1 lc_out_mx (4 MB, full BF16 draft acceptance!)
+void launch_mxfp8_gemv_f32_accum(
+    const __nv_bfloat16* d_x,
+    const MxFp8Weight&   w_mx,
+    float*               d_y_f32,
+    const __nv_bfloat16* d_scale_ptr,
+    int N, int K, cudaStream_t stream);
+
 size_t mxfp8_swz_scale_bytes(int N, int K) noexcept;
 
 void quantize_bf16_to_mxfp8_weight_gpu(
@@ -406,7 +481,8 @@ void launch_absorbed_flash_mla(
     float*               d_split_scratch, // split-K scratch for M=1..16 decode/verify
     int M, int H, int prev_len, int topk, int window, int ring_cap,
     float scale, cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    const int32_t* d_topk_ptr = nullptr);
 
 // Append [M, 512] & [M, 64] into KV cache (linear when ring_cap==0, modulo ring_cap when ring_cap>0)
 void launch_kv_append(
@@ -475,6 +551,15 @@ void launch_dfly_gather_kv_and_ids(
     __nv_bfloat16*       d_dst_kv,  __nv_bfloat16*       d_dst_pe,
     int32_t*             d_out_ids, // [W, ctx_k + W]
     int ctx_len, int ctx_k, int W, bool sparse, cudaStream_t stream);
+
+// CUDA-Graph-safe DFly2.1 KV gather reading ctx_len / ctx_k / use_sparse from d_meta!
+void launch_dfly_gather_kv_and_ids_meta(
+    const __nv_bfloat16* d_src_kv,  const __nv_bfloat16* d_src_pe,
+    const int32_t*       d_ctx_ids,
+    const __nv_bfloat16* d_blk_kv,  const __nv_bfloat16* d_blk_pe,
+    __nv_bfloat16*       d_dst_kv,  __nv_bfloat16*       d_dst_pe,
+    int32_t*             d_out_ids,
+    const DflyGraphMeta* d_meta, int W, cudaStream_t stream);
 
 void launch_dfly_confidence_scalar(
     const __nv_bfloat16* d_h_slot,   // [3072]

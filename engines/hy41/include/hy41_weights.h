@@ -23,6 +23,14 @@ struct MxFp8Weight {
     bool valid() const noexcept { return w_fp8 != nullptr && sc_raw != nullptr && N > 0 && K > 0; }
 };
 
+struct Int4G32Weight {
+    const uint8_t* w_i4 = nullptr; // [N, K/2] packed biased-8 symmetric INT4 (planar 4+4 per uint32)
+    const void*    s_i4 = nullptr; // __half [N, K/32] group-32 scales
+    int N = 0;
+    int K = 0;
+    bool valid() const noexcept { return w_i4 != nullptr && s_i4 != nullptr && N > 0 && K > 0; }
+};
+
 struct CertI8LmHead {
     const int8_t* w_i8   = nullptr; // [vocab_loc, 3072] signed INT8
     const void*   s_i8   = nullptr; // __half [vocab_loc, 96] group-32 scales
@@ -166,6 +174,14 @@ struct DflyLayerWeights {
     const uint16_t* post_proj_norm = nullptr; // BF16 [3072]
     const uint16_t* mlp_gu_w       = nullptr; // BF16 [2*inter_loc, 3072]
     const uint16_t* mlp_dn_w       = nullptr; // BF16 [3072, inter_loc]
+    // Wave 6B INT4-g32 + MXFP8 drafter shadows (3.56x less DRAM -> ~1.2ms draft, 0-ULP target verified!)
+    Int4G32Weight   qkvl_i4;
+    Int4G32Weight   q_b_i4;
+    MxFp8Weight     w_uk_mx;
+    MxFp8Weight     w_uv_mx;
+    Int4G32Weight   o_proj_i4;
+    Int4G32Weight   mlp_gu_i4;
+    Int4G32Weight   mlp_dn_i4;
 };
 
 struct DflyWeights {
@@ -174,12 +190,14 @@ struct DflyWeights {
     const uint16_t* enorm      = nullptr; // BF16 [3072]
     const uint16_t* hnorm      = nullptr; // BF16 [3072]
     const uint16_t* eh_proj_w  = nullptr; // BF16 [3072, 6144]
+    Int4G32Weight   eh_proj_i4;
     const uint16_t* gate       = nullptr; // BF16 [3072]
     const uint16_t* gate1      = nullptr; // BF16 [3072]
     const uint16_t* gate2      = nullptr; // BF16 [3072]
     // 5 dense MLA layers
     std::array<DflyLayerWeights, kDflyNumLayers> layers;
     const uint16_t* final_norm = nullptr; // BF16 [3072]
+    Int4G32Weight   lm_head_i4;           // Dedicated INT4-g32 draft LM head [vocab_loc, 3072] (52 MB on TP=4!)
     // logit_correction (DFly2.1)
     const uint16_t* lc_hidden_norm = nullptr; // BF16 [3072]
     const uint16_t* lc_embed_norm  = nullptr; // BF16 [3072]
@@ -187,6 +205,13 @@ struct DflyWeights {
     const uint16_t* lc_dn_w        = nullptr; // BF16 [128, 3072]
     const uint16_t* lc_out_w       = nullptr; // BF16 [vocab_loc, 128] vocab-sharded!
     const uint16_t* lc_slot_scale  = nullptr; // BF16 [7]
+    // Wave 6B Split & TP-Sharded INT4-g32 Logit Correction (23x less DRAM on lc_gu!)
+    int             lc_inter_loc   = 0;       // 3072 / TP
+    Int4G32Weight   lc_gu_h_i4;               // [2*lc_inter_loc, 3072] precomputed ONCE for all W slots!
+    Int4G32Weight   lc_gu_e_i4;               // [2*lc_inter_loc, 3072] 2.65 MB per step on TP=4!
+    Int4G32Weight   lc_dn_i4;                 // [128, lc_inter_loc]    0.06 MB per step!
+    Int4G32Weight   lc_out_i4;                // [vocab_loc, 128]       2.17 MB per step!
+    MxFp8Weight     lc_out_mx;                // [vocab_loc, 128]       4.0 MB MXFP8 (exact BF16 draft acceptance!)
     // confidence_head
     const uint16_t* conf_w         = nullptr; // BF16 [1, 3200]
     const uint16_t* conf_b         = nullptr; // BF16 [1]

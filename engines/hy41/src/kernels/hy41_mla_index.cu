@@ -677,7 +677,8 @@ void k_mla_splitk_pass1(
     float*               __restrict__ split_acc, // [M, H, num_splits, 514] (512 acc + m + l)
     int M, int H, int prev_len, int topk, int window, int ring_cap,
     int num_splits, float scale,
-    const int32_t*       __restrict__ d_pos_ptr)
+    const int32_t*       __restrict__ d_pos_ptr,
+    const int32_t*       __restrict__ d_topk_ptr)
 {
     const int split = blockIdx.x;
     const int h     = blockIdx.y;
@@ -689,12 +690,13 @@ void k_mla_splitk_pass1(
     const int warp = tid >> 5;
     __shared__ float sm_red[2][8];
 
-    const int eff_prev = d_pos_ptr ? d_pos_ptr[0] : prev_len;
+    const int eff_prev = d_pos_ptr  ? d_pos_ptr[0]  : prev_len;
+    const int eff_topk = d_topk_ptr ? d_topk_ptr[0] : topk;
     const int q_pos = eff_prev + m;
     int k_start = 0, k_end = 0;
     if (sparse_ids) {
         k_start = 0;
-        k_end   = topk;
+        k_end   = eff_topk;
     } else {
         k_start = (window > 0 && q_pos + 1 > window) ? (q_pos + 1 - window) : 0;
         k_end   = q_pos + 1;
@@ -728,7 +730,7 @@ void k_mla_splitk_pass1(
     for (int ki = s0; ki < s1; ++ki) {
         int slot;
         if (sparse_ids) {
-            int32_t raw = sparse_ids[static_cast<size_t>(m) * topk + ki];
+            int32_t raw = sparse_ids[static_cast<size_t>(m) * eff_topk + ki];
             if (raw < 0) continue;
             slot = raw;
         } else {
@@ -1513,12 +1515,13 @@ void launch_absorbed_flash_mla(
     __nv_bfloat16* d_out_lat, float* d_split_scratch,
     int M, int H, int prev_len, int topk, int window, int ring_cap,
     float scale, cudaStream_t stream,
-    const int32_t* d_pos_ptr)
+    const int32_t* d_pos_ptr,
+    const int32_t* d_topk_ptr)
 {
     if (M <= 16) {
         // Fixed 32-token split stride for <=512 KV, 128 for <=2048 (100% independent of M -> 0-ULP + CUDA-Graph safe!)
         int num_splits = 16;
-        if (!d_pos_ptr) {
+        if (!d_pos_ptr && !d_topk_ptr) {
             int max_k = d_sparse_ids ? topk : ((window > 0) ? min(prev_len + M, window) : (prev_len + M));
             num_splits = (max_k <= 512)
                 ? std::max(1, std::min(16, (max_k + 31) / 32))
@@ -1526,7 +1529,7 @@ void launch_absorbed_flash_mla(
         }
         k_mla_splitk_pass1<<<dim3(num_splits, H, M), 256, 0, stream>>>(
             d_q_abs, d_q_pe, d_c_kv_cache, d_k_pe_cache, d_sparse_ids, d_split_scratch,
-            M, H, prev_len, topk, window, ring_cap, num_splits, scale, d_pos_ptr);
+            M, H, prev_len, topk, window, ring_cap, num_splits, scale, d_pos_ptr, d_topk_ptr);
         k_mla_splitk_merge<<<dim3(H, M), 256, 0, stream>>>(
             d_split_scratch, d_sinks, d_out_lat, M, H, num_splits);
     } else if (d_sparse_ids) {

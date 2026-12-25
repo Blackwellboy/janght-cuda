@@ -30,9 +30,9 @@ struct EngineConfig {
     int         max_seq_len    = 65536;
     int         prefill_chunk  = 4096;
     bool        enable_dfly2   = true;
-    int         dfly_draft_k   = 7;    // 1..7 (adaptive with confidence_head early exit!)
+    int         dfly_draft_k   = 7;    // Max adaptive draft K (1..7; auto-scales 3..K from acceptance + conf_stop!)
     bool        dfly_fuse012   = true;
-    float       dfly_conf_stop = 0.45f; // trained DFly2.1 confidence_head adaptive early exit (0=off)
+    float       dfly_conf_stop = 0.55f; // trained DFly2.1 confidence_head adaptive early exit (0=off)
     bool        enable_graphs  = true;
     bool        enable_engram  = true;
     bool        enable_mxfp8   = true;  // Block-32 OCP MXFP8 (UE8M0) linear shadows (override: HY41_EXACT_BF16=1)

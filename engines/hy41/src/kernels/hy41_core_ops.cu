@@ -610,18 +610,31 @@ void k_ihc_fused_small_bf16(
     if (!is_last) return;
     if (tid == 0) done_cnt[row] = 0;
 
+    // Last block reads partial[] & hc_out[] with L1-bypass L2-coherent ld.global.cg!
+    auto ld_cg_f32 = [](const float* p) -> float {
+        float v;
+        asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
+        return v;
+    };
+    auto ld_cg_u4 = [](const uint4* p) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+        return v;
+    };
+
     // Last block computes deterministic gates + collapses 4 streams + RMSNorm!
     __shared__ float g_sh[8];
     __shared__ float sq_sh[4];
     if (warp == 0) {
         const size_t pb = static_cast<size_t>(row) * 9;
         float s_tot = 0.0f;
-        for (int b = lane; b < proj_blocks; b += 32) s_tot += partial[(pb + 8) * proj_blocks + b];
+        for (int b = lane; b < proj_blocks; b += 32) s_tot += ld_cg_f32(&partial[(pb + 8) * proj_blocks + b]);
         s_tot = warp_sum(s_tot);
         const float inv = rsqrtf(s_tot / static_cast<float>(4 * dim) + rms_eps);
         for (int g = 0; g < gates; ++g) {
             float dot = 0.0f;
-            for (int b = lane; b < proj_blocks; b += 32) dot += partial[(pb + g) * proj_blocks + b];
+            for (int b = lane; b < proj_blocks; b += 32) dot += ld_cg_f32(&partial[(pb + g) * proj_blocks + b]);
             dot = warp_sum(dot);
             if (lane == 0) {
                 float v = sigmoid_f32((dot * inv) * scale[g >> 2] + base[g]);
@@ -650,10 +663,10 @@ void k_ihc_fused_small_bf16(
         const int i = tid + slot * 128;
         if (i < dim8) {
             float x0[8], x1[8], x2[8], x3[8], u[8];
-            unpack8_bf16(xp[0 * dim8 + i], x0);
-            unpack8_bf16(xp[1 * dim8 + i], x1);
-            unpack8_bf16(xp[2 * dim8 + i], x2);
-            unpack8_bf16(xp[3 * dim8 + i], x3);
+            unpack8_bf16(ld_cg_u4(&xp[0 * dim8 + i]), x0);
+            unpack8_bf16(ld_cg_u4(&xp[1 * dim8 + i]), x1);
+            unpack8_bf16(ld_cg_u4(&xp[2 * dim8 + i]), x2);
+            unpack8_bf16(ld_cg_u4(&xp[3 * dim8 + i]), x3);
             #pragma unroll
             for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
             uint4 uv = pack8_bf16(u);
@@ -1259,6 +1272,61 @@ void k_dfly_gather_kv_and_ids(
 }
 
 __global__ __launch_bounds__(256)
+void k_dfly_gather_kv_and_ids_meta(
+    const __nv_bfloat16* __restrict__ src_kv,
+    const __nv_bfloat16* __restrict__ src_pe,
+    const int32_t*       __restrict__ ctx_ids,
+    const __nv_bfloat16* __restrict__ blk_kv,
+    const __nv_bfloat16* __restrict__ blk_pe,
+    __nv_bfloat16*       __restrict__ dst_kv,
+    __nv_bfloat16*       __restrict__ dst_pe,
+    int32_t*             __restrict__ out_ids,
+    const DflyGraphMeta* __restrict__ d_meta,
+    int W)
+{
+    const int ctx_len = d_meta->ctx_len;
+    const int ctx_k   = d_meta->ctx_k;
+    const bool sparse = (d_meta->use_sparse != 0);
+    const int total   = ctx_k + W;
+    const int row     = blockIdx.x;
+    if (row >= total) return;
+
+    const int tid = threadIdx.x;
+    const int rank8 = kKvLoraRank >> 3;
+    const int rot8  = kQkRopeDim >> 3;
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+
+    if (row < ctx_k) {
+        const int32_t raw = sparse ? ctx_ids[row] : row;
+        const bool valid = (raw >= 0 && raw < ctx_len);
+        if (tid < rank8) {
+            reinterpret_cast<uint4*>(dst_kv)[static_cast<size_t>(row) * rank8 + tid] =
+                valid ? reinterpret_cast<const uint4*>(src_kv)[static_cast<size_t>(raw) * rank8 + tid] : zero4;
+        }
+        if (tid < rot8) {
+            reinterpret_cast<uint4*>(dst_pe)[static_cast<size_t>(row) * rot8 + tid] =
+                valid ? reinterpret_cast<const uint4*>(src_pe)[static_cast<size_t>(raw) * rot8 + tid] : zero4;
+        }
+        if (tid < W) {
+            out_ids[static_cast<size_t>(tid) * total + row] = valid ? row : -1;
+        }
+    } else {
+        const int blk = row - ctx_k;
+        if (tid < rank8) {
+            reinterpret_cast<uint4*>(dst_kv)[static_cast<size_t>(row) * rank8 + tid] =
+                reinterpret_cast<const uint4*>(blk_kv)[static_cast<size_t>(blk) * rank8 + tid];
+        }
+        if (tid < rot8) {
+            reinterpret_cast<uint4*>(dst_pe)[static_cast<size_t>(row) * rot8 + tid] =
+                reinterpret_cast<const uint4*>(blk_pe)[static_cast<size_t>(blk) * rot8 + tid];
+        }
+        if (tid < W) {
+            out_ids[static_cast<size_t>(tid) * total + row] = (blk <= tid) ? row : -1;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
 void k_dfly_confidence_scalar(
     const __nv_bfloat16* __restrict__ h_slot,
     const __nv_bfloat16* __restrict__ lc_feat,
@@ -1549,6 +1617,16 @@ void launch_dfly_gather_kv_and_ids(
     k_dfly_gather_kv_and_ids<<<ctx_k + W, 256, 0, stream>>>(
         d_src_kv, d_src_pe, d_ctx_ids, d_blk_kv, d_blk_pe, d_dst_kv, d_dst_pe, d_out_ids,
         ctx_len, ctx_k, W, sparse);
+}
+
+void launch_dfly_gather_kv_and_ids_meta(
+    const __nv_bfloat16* d_src_kv, const __nv_bfloat16* d_src_pe, const int32_t* d_ctx_ids,
+    const __nv_bfloat16* d_blk_kv, const __nv_bfloat16* d_blk_pe,
+    __nv_bfloat16* d_dst_kv, __nv_bfloat16* d_dst_pe, int32_t* d_out_ids,
+    const DflyGraphMeta* d_meta, int W, cudaStream_t stream)
+{
+    k_dfly_gather_kv_and_ids_meta<<<kIdxCandidateTopK + W, 256, 0, stream>>>(
+        d_src_kv, d_src_pe, d_ctx_ids, d_blk_kv, d_blk_pe, d_dst_kv, d_dst_pe, d_out_ids, d_meta, W);
 }
 
 void launch_dfly_confidence_scalar(

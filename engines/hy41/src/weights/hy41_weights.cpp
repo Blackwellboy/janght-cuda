@@ -413,6 +413,61 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
         }
     }
 
+    // Wave 6B: INT4-g32 + MXFP8 shadows for DFly2.1 drafter (3.56x less DRAM, 100% 0-ULP target verified!)
+    const char* dfly_i4_env = std::getenv("HY41_DFLY_INT4");
+    const bool build_dfly_i4 = dfly.present && (dfly_i4_env == nullptr || std::atoi(dfly_i4_env) != 0);
+    struct I4Job {
+        const uint16_t* src_bf16;
+        Int4G32Weight*  dst;
+        int             n_off;
+        int             n_loc;
+        int             K_full;
+        int             k_off;
+        int             k_loc;
+    };
+    std::vector<I4Job> i4_jobs;
+    std::vector<MxJob> dfly_mx_jobs;
+    if (build_dfly_i4) {
+        i4_jobs.reserve(kDflyNumLayers * 6 + 8);
+        if (dfly.eh_proj_w) i4_jobs.push_back({dfly.eh_proj_w, &dfly.eh_proj_i4, 0, kHidden, 2 * kHidden, 0, 2 * kHidden});
+        for (int i = 0; i < kDflyNumLayers; ++i) {
+            DflyLayerWeights& D = dfly.layers[i];
+            const int qkvl_n = kQLoraRank + kKvLoraRank + kQkRopeDim + D.heads_loc * kVHeadDim;
+            i4_jobs.push_back({D.qkvl_w,   &D.qkvl_i4,   0, qkvl_n,               kHidden,            0, kHidden});
+            i4_jobs.push_back({D.q_b_w,    &D.q_b_i4,    0, D.heads_loc * kQkHeadDim, kQLoraRank,     0, kQLoraRank});
+            dfly_mx_jobs.push_back({D.w_uk, &D.w_uk_mx,  D.heads_loc * kKvLoraRank, kQkNopeDim, false});
+            dfly_mx_jobs.push_back({D.w_uv, &D.w_uv_mx,  D.heads_loc * kVHeadDim,   kKvLoraRank, false});
+            i4_jobs.push_back({D.o_proj_w, &D.o_proj_i4, 0, kHidden,              D.heads_loc * kVHeadDim, 0, D.heads_loc * kVHeadDim});
+            i4_jobs.push_back({D.mlp_gu_w, &D.mlp_gu_i4, 0, 2 * D.inter_loc,      kHidden,            0, kHidden});
+            i4_jobs.push_back({D.mlp_dn_w, &D.mlp_dn_i4, 0, kHidden,              D.inter_loc,        0, D.inter_loc});
+        }
+        if (lm_head_w && !enable_cert_head) {
+            i4_jobs.push_back({lm_head_w, &dfly.lm_head_i4, 0, vocab_loc_, kHidden, 0, kHidden});
+        }
+        if (dfly.lc_gu_w && dfly.lc_dn_w && dfly.lc_out_w) {
+            // Split lc_gu [2*3072, 6144] -> gate[0..3072) & up[3072..6144) TP-sharded along inter=3072/TP,
+            // AND split K=[0..3072) (h_part, precomputed ONCE!) vs K=[3072..6144) (e_part, per-step 2.65 MB!)
+            dfly.lc_inter_loc = kDflyLcInter / tp_world_;
+            const int il = dfly.lc_inter_loc;
+            const int io = tp_rank_ * il;
+            // Note: gate rows [io .. io+il) and up rows [kDflyLcInter+io .. kDflyLcInter+io+il) are built separately below!
+            tot = align256(tot) + static_cast<size_t>(2 * il) * (kHidden >> 1);
+            tot = align256(tot) + static_cast<size_t>(2 * il) * (kHidden >> 5) * 2ULL;
+            tot = align256(tot) + static_cast<size_t>(2 * il) * (kHidden >> 1);
+            tot = align256(tot) + static_cast<size_t>(2 * il) * (kHidden >> 5) * 2ULL;
+            i4_jobs.push_back({dfly.lc_dn_w,  &dfly.lc_dn_i4,  0, kDflyLcRank, kDflyLcInter, io, il});
+            dfly_mx_jobs.push_back({dfly.lc_out_w, &dfly.lc_out_mx, vocab_loc_, kDflyLcRank, false});
+        }
+        for (const auto& j : i4_jobs) {
+            tot = align256(tot) + static_cast<size_t>(j.n_loc) * (j.k_loc >> 1);
+            tot = align256(tot) + static_cast<size_t>(j.n_loc) * (j.k_loc >> 5) * 2ULL;
+        }
+        for (const auto& j : dfly_mx_jobs) {
+            tot = align256(tot) + static_cast<size_t>(j.N) * j.K;
+            tot = align256(tot) + static_cast<size_t>(j.N) * (j.K >> 5);
+        }
+    }
+
     const size_t cert_w_bytes   = static_cast<size_t>(vocab_loc_) * kHidden;
     const size_t cert_s_bytes   = static_cast<size_t>(vocab_loc_) * (kHidden >> 5) * 2ULL;
     const size_t cert_l2_bytes  = static_cast<size_t>(vocab_loc_) * 8ULL * 2ULL;
@@ -488,6 +543,73 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
             layers[i].engram.vk_shard_mx.sc_swz = nullptr;
             layers[i].engram.vk_shard_mx.N      = 5 * kHidden;
             layers[i].engram.vk_shard_mx.K      = eng_k_loc;
+        }
+    }
+
+    if (build_dfly_i4) {
+        for (const auto& j : i4_jobs) {
+            cur = align256(cur);
+            uint8_t* w_i4 = base + cur;
+            cur += static_cast<size_t>(j.n_loc) * (j.k_loc >> 1);
+            cur = align256(cur);
+            void* s_i4 = base + cur;
+            cur += static_cast<size_t>(j.n_loc) * (j.k_loc >> 5) * 2ULL;
+            if (j.n_off == 0 && j.k_off == 0 && j.k_loc == j.K_full) {
+                kernels::quantize_bf16_to_int4g32_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(j.src_bf16), w_i4, s_i4, j.n_loc, j.k_loc, 0);
+            } else {
+                kernels::quantize_bf16_submatrix_to_int4g32_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(j.src_bf16), w_i4, s_i4,
+                    j.n_off, j.n_loc, j.K_full, j.k_off, j.k_loc, 0);
+            }
+            j.dst->w_i4 = w_i4;
+            j.dst->s_i4 = s_i4;
+            j.dst->N    = j.n_loc;
+            j.dst->K    = j.k_loc;
+        }
+        for (const auto& j : dfly_mx_jobs) {
+            cur = align256(cur);
+            uint8_t* w_fp8 = base + cur;
+            cur += static_cast<size_t>(j.N) * j.K;
+            cur = align256(cur);
+            uint8_t* sc_raw = base + cur;
+            cur += static_cast<size_t>(j.N) * (j.K >> 5);
+            kernels::quantize_bf16_to_mxfp8_weight_gpu(
+                reinterpret_cast<const __nv_bfloat16*>(j.src_bf16),
+                w_fp8, sc_raw, nullptr, j.N, j.K, 0);
+            j.dst->w_fp8  = w_fp8;
+            j.dst->sc_raw = sc_raw;
+            j.dst->sc_swz = nullptr;
+            j.dst->N      = j.N;
+            j.dst->K      = j.K;
+        }
+        if (dfly.lc_gu_w && dfly.lc_dn_w && dfly.lc_out_w) {
+            const int il = dfly.lc_inter_loc;
+            const int io = tp_rank_ * il;
+            const size_t half_w = static_cast<size_t>(il) * (kHidden >> 1);
+            const size_t half_s = static_cast<size_t>(il) * (kHidden >> 5) * 2ULL;
+            auto build_split = [&](Int4G32Weight& dst, int k_off) {
+                cur = align256(cur);
+                uint8_t* w_i4 = base + cur;
+                cur += 2ULL * half_w;
+                cur = align256(cur);
+                uint8_t* s_i4 = base + cur;
+                cur += 2ULL * half_s;
+                // Gate rows [io .. io+il)
+                kernels::quantize_bf16_submatrix_to_int4g32_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(dfly.lc_gu_w),
+                    w_i4, s_i4, io, il, 2 * kHidden, k_off, kHidden, 0);
+                // Up rows [kDflyLcInter + io .. + il)
+                kernels::quantize_bf16_submatrix_to_int4g32_gpu(
+                    reinterpret_cast<const __nv_bfloat16*>(dfly.lc_gu_w),
+                    w_i4 + half_w, s_i4 + half_s, kDflyLcInter + io, il, 2 * kHidden, k_off, kHidden, 0);
+                dst.w_i4 = w_i4;
+                dst.s_i4 = s_i4;
+                dst.N    = 2 * il;
+                dst.K    = kHidden;
+            };
+            build_split(dfly.lc_gu_h_i4, 0);
+            build_split(dfly.lc_gu_e_i4, kHidden);
         }
     }
 

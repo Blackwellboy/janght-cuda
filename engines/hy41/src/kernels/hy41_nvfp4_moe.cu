@@ -163,7 +163,7 @@ __device__ __forceinline__ float dot16_nvfp4_bf16(
         s = fmaf(p3.y, __uint_as_float(xv.w & 0xFFFF0000u), s);
         return s;
     };
-    return __fmul_rn(dot8(w_pack.x, __ldg(&x_u4[0])) + dot8(w_pack.y, __ldg(&x_u4[1])), sc);
+    return __fmul_rn(__fadd_rn(dot8(w_pack.x, __ldg(&x_u4[0])), dot8(w_pack.y, __ldg(&x_u4[1]))), sc);
 }
 
 // ============================================================================
@@ -187,7 +187,20 @@ __device__ __forceinline__ float dot16_nvfp4_f32x16(uint2 w_pack, uint8_t s_u8, 
         s = fmaf(p3.x, xf[off + 6], s); s = fmaf(p3.y, xf[off + 7], s);
         return s;
     };
-    return __fmul_rn(dot8(w_pack.x, 0) + dot8(w_pack.y, 8), sc);
+    return __fmul_rn(__fadd_rn(dot8(w_pack.x, 0), dot8(w_pack.y, 8)), sc);
+}
+
+__device__ __forceinline__ void unpack16_bf16_u4(const uint4* x_u4, float (&xf)[16]) {
+    uint4 x0 = __ldg(&x_u4[0]);
+    uint4 x1 = __ldg(&x_u4[1]);
+    xf[0]  = __uint_as_float((x0.x & 0xFFFFu) << 16); xf[1]  = __uint_as_float(x0.x & 0xFFFF0000u);
+    xf[2]  = __uint_as_float((x0.y & 0xFFFFu) << 16); xf[3]  = __uint_as_float(x0.y & 0xFFFF0000u);
+    xf[4]  = __uint_as_float((x0.z & 0xFFFFu) << 16); xf[5]  = __uint_as_float(x0.z & 0xFFFF0000u);
+    xf[6]  = __uint_as_float((x0.w & 0xFFFFu) << 16); xf[7]  = __uint_as_float(x0.w & 0xFFFF0000u);
+    xf[8]  = __uint_as_float((x1.x & 0xFFFFu) << 16); xf[9]  = __uint_as_float(x1.x & 0xFFFF0000u);
+    xf[10] = __uint_as_float((x1.y & 0xFFFFu) << 16); xf[11] = __uint_as_float(x1.y & 0xFFFF0000u);
+    xf[12] = __uint_as_float((x1.z & 0xFFFFu) << 16); xf[13] = __uint_as_float(x1.z & 0xFFFF0000u);
+    xf[14] = __uint_as_float((x1.w & 0xFFFFu) << 16); xf[15] = __uint_as_float(x1.w & 0xFFFF0000u);
 }
 
 __global__ __launch_bounds__(128, 6)
@@ -219,21 +232,12 @@ void k_moe_m1_gu_swiglu(
     #pragma unroll
     for (int iter = 0; iter < 3; ++iter) {
         const int c = iter * 32 + lane; // 96 = 3 x 32 exact -> ZERO divergence!
-        uint4 x0 = __ldg(&x_u4[c * 2]);
-        uint4 x1 = __ldg(&x_u4[c * 2 + 1]);
         float xf[16];
-        xf[0]  = __uint_as_float((x0.x & 0xFFFFu) << 16); xf[1]  = __uint_as_float(x0.x & 0xFFFF0000u);
-        xf[2]  = __uint_as_float((x0.y & 0xFFFFu) << 16); xf[3]  = __uint_as_float(x0.y & 0xFFFF0000u);
-        xf[4]  = __uint_as_float((x0.z & 0xFFFFu) << 16); xf[5]  = __uint_as_float(x0.z & 0xFFFF0000u);
-        xf[6]  = __uint_as_float((x0.w & 0xFFFFu) << 16); xf[7]  = __uint_as_float(x0.w & 0xFFFF0000u);
-        xf[8]  = __uint_as_float((x1.x & 0xFFFFu) << 16); xf[9]  = __uint_as_float(x1.x & 0xFFFF0000u);
-        xf[10] = __uint_as_float((x1.y & 0xFFFFu) << 16); xf[11] = __uint_as_float(x1.y & 0xFFFF0000u);
-        xf[12] = __uint_as_float((x1.z & 0xFFFFu) << 16); xf[13] = __uint_as_float(x1.z & 0xFFFF0000u);
-        xf[14] = __uint_as_float((x1.w & 0xFFFFu) << 16); xf[15] = __uint_as_float(x1.w & 0xFFFF0000u);
-        ga0 += dot16_nvfp4_f32x16(ld_cs_u2(&gw0[c]),      __ldg(&gs0[c]),      xf);
-        ua0 += dot16_nvfp4_f32x16(ld_cs_u2(&uw0[c]),      __ldg(&us0[c]),      xf);
-        ga1 += dot16_nvfp4_f32x16(ld_cs_u2(&gw0[96 + c]), __ldg(&gs0[96 + c]), xf);
-        ua1 += dot16_nvfp4_f32x16(ld_cs_u2(&uw0[96 + c]), __ldg(&us0[96 + c]), xf);
+        unpack16_bf16_u4(x_u4 + c * 2, xf);
+        ga0 = __fadd_rn(ga0, dot16_nvfp4_f32x16(ld_cs_u2(&gw0[c]),      __ldg(&gs0[c]),      xf));
+        ua0 = __fadd_rn(ua0, dot16_nvfp4_f32x16(ld_cs_u2(&uw0[c]),      __ldg(&us0[c]),      xf));
+        ga1 = __fadd_rn(ga1, dot16_nvfp4_f32x16(ld_cs_u2(&gw0[96 + c]), __ldg(&gs0[96 + c]), xf));
+        ua1 = __fadd_rn(ua1, dot16_nvfp4_f32x16(ld_cs_u2(&uw0[96 + c]), __ldg(&us0[96 + c]), xf));
     }
     ga0 = warp_sum(ga0); ua0 = warp_sum(ua0);
     ga1 = warp_sum(ga1); ua1 = warp_sum(ua1);
@@ -501,17 +505,18 @@ void k_moe_grouped_w4a16_gu(
             uint8_t gsv0 = __ldg(&gs0[c]),  gsv1 = __ldg(&gs0[96 + c]);
             uint2 uwv0 = ld_cs_u2(&uw0[c]), uwv1 = ld_cs_u2(&uw0[96 + c]);
             uint8_t usv0 = __ldg(&us0[c]),  usv1 = __ldg(&us0[96 + c]);
-            const uint4* xp0 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t0) * kLatentDim) + c * 2;
-            ga0_0 += dot16_nvfp4_bf16(gwv0, gsv0, xp0);
-            ua0_0 += dot16_nvfp4_bf16(uwv0, usv0, xp0);
-            ga1_0 += dot16_nvfp4_bf16(gwv1, gsv1, xp0);
-            ua1_0 += dot16_nvfp4_bf16(uwv1, usv1, xp0);
+            float xf[16];
+            unpack16_bf16_u4(reinterpret_cast<const uint4*>(x + static_cast<size_t>(t0) * kLatentDim) + c * 2, xf);
+            ga0_0 = __fadd_rn(ga0_0, dot16_nvfp4_f32x16(gwv0, gsv0, xf));
+            ua0_0 = __fadd_rn(ua0_0, dot16_nvfp4_f32x16(uwv0, usv0, xf));
+            ga1_0 = __fadd_rn(ga1_0, dot16_nvfp4_f32x16(gwv1, gsv1, xf));
+            ua1_0 = __fadd_rn(ua1_0, dot16_nvfp4_f32x16(uwv1, usv1, xf));
             if (bn > 1) {
-                const uint4* xp1 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t1) * kLatentDim) + c * 2;
-                ga0_1 += dot16_nvfp4_bf16(gwv0, gsv0, xp1);
-                ua0_1 += dot16_nvfp4_bf16(uwv0, usv0, xp1);
-                ga1_1 += dot16_nvfp4_bf16(gwv1, gsv1, xp1);
-                ua1_1 += dot16_nvfp4_bf16(uwv1, usv1, xp1);
+                unpack16_bf16_u4(reinterpret_cast<const uint4*>(x + static_cast<size_t>(t1) * kLatentDim) + c * 2, xf);
+                ga0_1 = __fadd_rn(ga0_1, dot16_nvfp4_f32x16(gwv0, gsv0, xf));
+                ua0_1 = __fadd_rn(ua0_1, dot16_nvfp4_f32x16(uwv0, usv0, xf));
+                ga1_1 = __fadd_rn(ga1_1, dot16_nvfp4_f32x16(gwv1, gsv1, xf));
+                ua1_1 = __fadd_rn(ua1_1, dot16_nvfp4_f32x16(uwv1, usv1, xf));
             }
         }
         auto emit_gu = [&](int pair_id, float ga0, float ua0, float ga1, float ua1) {
@@ -605,6 +610,73 @@ void k_moe_grouped_w4a16_down(
         };
         emit_dn(p0, t0, rw0, a0_0, a1_0);
         if (bn > 1) emit_dn(p1, t1, rw1, a0_1, a1_1);
+    }
+}
+
+template <int SUB_LANES>
+__global__ __launch_bounds__(128, 6)
+void k_moe_grouped_w4a16_down_det_sub(
+    const __nv_bfloat16* __restrict__ mid,
+    const float*         __restrict__ route_w,
+    const int32_t*       __restrict__ exp_counts,
+    const int32_t*       __restrict__ exp_offsets,
+    const int32_t*       __restrict__ sorted_pairs,
+    const int32_t*       __restrict__ active_exps,
+    const int32_t*       __restrict__ num_active,
+    const uint8_t*       __restrict__ dn_w,
+    const uint8_t*       __restrict__ dn_s,
+    const float*         __restrict__ dn_s2,
+    float*               __restrict__ out_f32)
+{
+    static_assert(SUB_LANES == 8 || SUB_LANES == 16, "SUB_LANES must be 8 (TP=4) or 16 (TP=2)");
+    const int act_idx = blockIdx.y;
+    if (act_idx >= num_active[0]) return;
+    const int e = active_exps[act_idx];
+    const int count = exp_counts[e];
+    if (count == 0) return;
+
+    constexpr int kRowsPerCta = 128 / SUB_LANES; // 16 for TP=4, 8 for TP=2
+    constexpr int kNGrp       = SUB_LANES * 3;   // 24 (inter=384) or 48 (inter=768)
+    constexpr int kInterLoc   = kNGrp * 16;
+
+    const int sub  = threadIdx.x / SUB_LANES;
+    const int lane = threadIdx.x & (SUB_LANES - 1);
+    const int row  = blockIdx.x * kRowsPerCta + sub;
+    if (row >= kLatentDim) return;
+
+    const int off = exp_offsets[e];
+    const float sd2 = __ldg(&dn_s2[e]);
+    const size_t exp_w_stride = static_cast<size_t>(kLatentDim) * kNGrp;
+    const uint2*   wp = reinterpret_cast<const uint2*>(dn_w) + static_cast<size_t>(e) * exp_w_stride + static_cast<size_t>(row) * kNGrp;
+    const uint8_t* sp = dn_s                                 + static_cast<size_t>(e) * exp_w_stride + static_cast<size_t>(row) * kNGrp;
+
+    // Load the 3 NVFP4 weight blocks ONCE and reuse across up to 4 tokens sharing expert `e`!
+    const uint2   w0 = ld_cs_u2(&wp[lane]);
+    const uint8_t s0 = __ldg(&sp[lane]);
+    const uint2   w1 = ld_cs_u2(&wp[lane + SUB_LANES]);
+    const uint8_t s1 = __ldg(&sp[lane + SUB_LANES]);
+    const uint2   w2 = ld_cs_u2(&wp[lane + 2 * SUB_LANES]);
+    const uint8_t s2 = __ldg(&sp[lane + 2 * SUB_LANES]);
+
+    auto dot_and_emit = [&](int pair_id) {
+        const float rw = route_w[pair_id] * sd2;
+        const uint4* mp = reinterpret_cast<const uint4*>(mid + static_cast<size_t>(pair_id) * kInterLoc);
+        float g0 = dot16_nvfp4_bf16(w0, s0, mp + lane * 2);
+        float g1 = dot16_nvfp4_bf16(w1, s1, mp + (lane + SUB_LANES) * 2);
+        float g2 = dot16_nvfp4_bf16(w2, s2, mp + (lane + 2 * SUB_LANES) * 2);
+        // Matches k_moe_m1_down_reduce_384 / _768 BIT-FOR-BIT (0-ULP)!
+        float acc = __fadd_rn(__fadd_rn(g0, g2), g1);
+        if constexpr (SUB_LANES == 16) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+        if (lane == 0) {
+            out_f32[static_cast<size_t>(pair_id) * kLatentDim + row] = acc * rw;
+        }
+    };
+
+    for (int b = 0; b < count; ++b) {
+        dot_and_emit(sorted_pairs[off + b]);
     }
 }
 
@@ -900,6 +972,7 @@ void k_moe_tc_gu_swiglu(
 // Blackwell W4A4 FP4 TC Down Projection (N_TILE=64, M_TILE=128, K_TILE=128, L2-SWIZZLED GRID!)
 // Grid: (max_act, kLatentDim / 64) -> blockIdx.x=act_idx, blockIdx.y=n0/64!
 // All 512 experts accumulate into ONE 1.0 MiB column slice of out_f32 -> 100% L2 CACHE HIT on atomicAdds!!
+template <bool DET_PAIR>
 __global__ __launch_bounds__(256, 2)
 void k_moe_tc_down(
     const uint8_t* __restrict__ mid_fp4,
@@ -1059,9 +1132,15 @@ void k_moe_tc_down(
             }
             __syncthreads();
             for (int ci = wid; ci < h_cnt; ci += 8) {
-                float* dst = out_f32 + static_cast<size_t>(s_tok[h_base + ci]) * kLatentDim + n0;
-                atomicAdd(&dst[lane],      sm.s_out_f32[ci][lane]);
-                atomicAdd(&dst[lane + 32], sm.s_out_f32[ci][lane + 32]);
+                if constexpr (DET_PAIR) {
+                    float* dst = out_f32 + static_cast<size_t>(s_pair[h_base + ci]) * kLatentDim + n0;
+                    dst[lane]      = sm.s_out_f32[ci][lane];
+                    dst[lane + 32] = sm.s_out_f32[ci][lane + 32];
+                } else {
+                    float* dst = out_f32 + static_cast<size_t>(s_tok[h_base + ci]) * kLatentDim + n0;
+                    atomicAdd(&dst[lane],      sm.s_out_f32[ci][lane]);
+                    atomicAdd(&dst[lane + 32], sm.s_out_f32[ci][lane + 32]);
+                }
             }
             __syncthreads();
         }
@@ -1111,17 +1190,31 @@ void launch_nvfp4_latent_moe(
     const int max_act = (total_pairs < kNumRoutedExperts) ? total_pairs : kNumRoutedExperts;
 
     if (M <= 64) {
-        // Exact-activation W4A16 grouped MoE (8 rows/CTA) with deterministic pair reduction (0-ULP identical to M=1!)
+        // Exact-activation W4A16 grouped MoE with 2-rows/warp Gate+Up & 0%-idle sub-warp Down (0-ULP identical to M=1!)
         k_moe_grouped_w4a16_gu<<<dim3(inter_loc / 8, max_act), 128, 0, stream>>>(
             d_latent_in, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
             sc.d_active_exps, sc.d_num_active,
             d_gu_w, d_gu_s, d_g_s2, d_u_s2,
             sc.d_mid, inter_loc, swiglu_limit);
-        k_moe_grouped_w4a16_down<true><<<dim3(kLatentDim / 8, max_act), 128, 0, stream>>>(
-            sc.d_mid, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
-            sc.d_active_exps, sc.d_num_active,
-            d_dn_w, d_dn_s, d_dn_s2,
-            sc.d_pair_out, inter_loc);
+        if (inter_loc == 384) {
+            k_moe_grouped_w4a16_down_det_sub<8><<<dim3(kLatentDim / 16, max_act), 128, 0, stream>>>(
+                sc.d_mid, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
+                sc.d_active_exps, sc.d_num_active,
+                d_dn_w, d_dn_s, d_dn_s2,
+                sc.d_pair_out);
+        } else if (inter_loc == 768) {
+            k_moe_grouped_w4a16_down_det_sub<16><<<dim3(kLatentDim / 8, max_act), 128, 0, stream>>>(
+                sc.d_mid, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
+                sc.d_active_exps, sc.d_num_active,
+                d_dn_w, d_dn_s, d_dn_s2,
+                sc.d_pair_out);
+        } else {
+            k_moe_grouped_w4a16_down<true><<<dim3(kLatentDim / 8, max_act), 128, 0, stream>>>(
+                sc.d_mid, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
+                sc.d_active_exps, sc.d_num_active,
+                d_dn_w, d_dn_s, d_dn_s2,
+                sc.d_pair_out, inter_loc);
+        }
         k_moe_det_sum16<<<dim3(kLatentDim / 256, M), 256, 0, stream>>>(sc.d_pair_out, d_latent_out, M);
         return;
     }
@@ -1145,8 +1238,18 @@ void launch_nvfp4_latent_moe(
             sc.d_mid, inter_loc, swiglu_limit);
         k_quant_bf16_to_nvfp4<<<(total_pairs + 7) / 8, 256, 0, stream>>>(
             sc.d_mid, sc.d_act_fp4, sc.d_act_sf, sc.d_act_row_s2, total_pairs, inter_loc);
-        // L2-swizzled grid: dim3(max_act, kLatentDim / 64) -> 1 MiB L2-resident atomicAdd slices!
-        k_moe_tc_down<<<dim3(max_act, kLatentDim / 64), 256, 0, stream>>>(
+        // Zero-atomic deterministic pair reduction for M <= 256 (0-ULP repeatable prompts!); L2-swizzled atomicAdd for M > 256
+        if (M <= 256 && sc.d_pair_out) {
+            k_moe_tc_down<true><<<dim3(max_act, kLatentDim / 64), 256, 0, stream>>>(
+                sc.d_act_fp4, sc.d_act_sf, sc.d_act_row_s2, d_route_w,
+                sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
+                sc.d_active_exps, sc.d_num_active,
+                d_dn_w, d_dn_s, d_dn_s2,
+                sc.d_pair_out, inter_loc);
+            k_moe_det_sum16<<<dim3(kLatentDim / 256, M), 256, 0, stream>>>(sc.d_pair_out, d_latent_out, M);
+            return;
+        }
+        k_moe_tc_down<false><<<dim3(max_act, kLatentDim / 64), 256, 0, stream>>>(
             sc.d_act_fp4, sc.d_act_sf, sc.d_act_row_s2, d_route_w,
             sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs,
             sc.d_active_exps, sc.d_num_active,
