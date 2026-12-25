@@ -6429,9 +6429,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         int b_neural_k[kMaxBatchSlots]{};
         bool b_used_sam[kMaxBatchSlots]{};
         bool b_chain_diff_ver[kMaxBatchSlots]{};
-        int32_t b_draft_toks[kMaxBatchSlots][kMaxDraftPerSlot]{};
-        float   b_draft_conf[kMaxBatchSlots][kMaxDraftPerSlot]{};
-        uint8_t b_draft_is_sam[kMaxBatchSlots][kMaxDraftPerSlot]{};
+        // One user's lookup copy may use a whole pass (79 words with two users on two Sparks), more than kMaxDraftPerSlot.
+        int32_t b_draft_toks[kMaxBatchSlots][kMaxVerifyRows]{};
+        float   b_draft_conf[kMaxBatchSlots][kMaxVerifyRows]{};
+        uint8_t b_draft_is_sam[kMaxBatchSlots][kMaxVerifyRows]{};
 
         bool any_temp_or_filter = false;
         for (int b = 0; b < uma_b; ++b) {
