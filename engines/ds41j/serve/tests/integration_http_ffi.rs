@@ -1309,3 +1309,71 @@ async fn test_driver_goes_idle_after_cancel_without_a_final_event() {
     assert!(drv.is_healthy());
     drv.shutdown();
 }
+
+/// An engine whose submit does not return until the test lets it.
+struct StuckBackend {
+    inner: Arc<ScriptedBackend>,
+    gate: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl EngineBackend for StuckBackend {
+    fn caps(&self) -> JanghtCapsC {
+        self.inner.caps
+    }
+    fn submit(&self, spec: &SubmitSpec, prompt: &[i32], imgs: &[JanghtImageC]) -> Result<u32, i32> {
+        let mut open = self.gate.0.lock().unwrap();
+        while !*open {
+            open = self.gate.1.wait(open).unwrap();
+        }
+        self.inner.submit(spec, prompt, imgs)
+    }
+    fn prompt_logprobs(&self, prompt: &[i32]) -> Result<(Vec<f32>, i32, f32), i32> {
+        self.inner.prompt_logprobs(prompt)
+    }
+    fn cancel(&self, request_id: u64) -> Result<(), i32> {
+        self.inner.cancel(request_id)
+    }
+    fn abort_all(&self) -> Result<(), i32> {
+        self.inner.abort_all()
+    }
+    fn step(&self, buf: &mut [JanghtTokenEventC]) -> Result<usize, i32> {
+        self.inner.step(buf)
+    }
+    fn read_telemetry(&self) -> Result<JanghtTelemetryC, i32> {
+        self.inner.read_telemetry()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_requests_waiting_for_the_engine_do_not_hold_up_other_connections() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = Arc::new(StuckBackend {
+        inner: ScriptedBackend::new(tok.encode_literal("ok"), true),
+        gate: (Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+
+    // One request for each of the server's two threads, plus one. The engine takes them after 3 s.
+    let gate = Arc::clone(&backend);
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        *gate.gate.0.lock().unwrap() = true;
+        gate.gate.1.notify_all();
+    });
+    let waiting: Vec<_> = (0..3)
+        .map(|_| {
+            let st = Arc::clone(&st);
+            tokio::spawn(async move { post_json(&st, "/v1/completions", &json!({"prompt": "hi"}), "").await.0 })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let t0 = std::time::Instant::now();
+    assert_eq!(get_path(&st, "/health", "").await.0, 200);
+    assert!(t0.elapsed() < Duration::from_secs(1), "/health waited {:?} for the other requests", t0.elapsed());
+    for w in waiting {
+        assert_eq!(w.await.unwrap(), 200);
+    }
+    opener.join().unwrap();
+    drv.shutdown();
+}

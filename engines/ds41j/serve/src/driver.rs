@@ -418,7 +418,7 @@ impl EngineDriver {
             self.queue_depth.fetch_add(1, Ordering::Relaxed);
             cv.notify_one();
         }
-        reply_rx.recv().unwrap_or(Err(JANGHT_ERR_INTERNAL))
+        crate::blocking(|| reply_rx.recv()).unwrap_or(Err(JANGHT_ERR_INTERNAL))
     }
 
     pub fn prompt_logprobs(
@@ -442,7 +442,7 @@ impl EngineDriver {
             });
             cv.notify_one();
         }
-        reply_rx.recv().unwrap_or(Err(JANGHT_ERR_INTERNAL))
+        crate::blocking(|| reply_rx.recv()).unwrap_or(Err(JANGHT_ERR_INTERNAL))
     }
 
     pub fn cancel(&self, request_id: u64) {

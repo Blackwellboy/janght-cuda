@@ -622,7 +622,7 @@ pub fn prepare_request_images(sources: &[RawImageSource]) -> Result<Vec<Prepared
     let mut prepared = Vec::with_capacity(sources.len());
     let mut total_vision_tokens = 0usize;
     for src in sources {
-        let img = prepare_image_1214(src)?;
+        let img = crate::blocking(|| prepare_image_1214(src))?;
         total_vision_tokens += img.span_len as usize;
         if total_vision_tokens > MAX_VISION_TOKENS_PER_REQUEST {
             return Err(VisionError::BadRequest(format!(
