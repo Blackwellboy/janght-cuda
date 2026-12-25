@@ -16,6 +16,14 @@ namespace hy41::kernels {
 
 #if defined(__CUDACC__) || defined(HY41_WITH_CUDA)
 
+// Device-side per-step metadata for Distributed CUDA Graph capture/replay (M=1 AR & M=2..8 Verify)
+struct GraphStepMeta {
+    int32_t prev_len;  // seq_len before this step
+    int32_t dsa_gc;    // DSA group_count before this step
+    int32_t dsa_tl;    // DSA tail_len (0..3) before this step
+    int32_t dsa_tbase; // DSA tail_base_pos (valid when dsa_tl > 0)
+};
+
 // ============================================================================
 // 1. Core Ops: Embeddings, RMSNorm, iHC (Super-iHC), Engram, M-RoPE, Router, SwiGLU
 // ============================================================================
@@ -167,7 +175,8 @@ void launch_split_qkvl_norm_rope(
     __nv_bfloat16*       d_k_pe,
     __nv_bfloat16*       d_gate,
     int M, int H_loc, int pos_offset, float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
 
 // Batched Head Matmul for Absorbed MLA:
 // 1. q_b [M, H, 256] -> split + RoPE on q_pe[M, H, 64] + q_abs[M, H, 512] = q_nope @ W_UK[H, 512, 192]^T
@@ -181,7 +190,8 @@ void launch_mla_q_absorb_rope(
     cublasHandle_t cublas,
     __nv_bfloat16* d_q_nope_tmp,     // [H, M, 192] scratch (for M>16 cuBLAS)
     __nv_bfloat16* d_q_abs_tmp,      // [H, M, 512] scratch (for M>16 cuBLAS)
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
 
 // 2. out_lat [M, H, 512] -> attn_out [M, H, 256] = (out_lat @ W_UV[H, 256, 512]^T) * sigmoid(gate[M, H, 256])
 void launch_mla_v_unembed_gate(
@@ -225,6 +235,21 @@ void launch_indexer_score_topk_expand(
     int M, int prev_len, int g_total, int hist_k,
     cudaStream_t stream);
 
+// 100% device-side DSA tail concat + optional rollback copy + conditional 4:1 IndexPool (CUDA-Graph safe!)
+void launch_dsa_tail_and_pool_meta(
+    const __nv_bfloat16* d_ix_ktok,        // [M, 128]
+    __nv_bfloat16*       d_tail_keys,      // [4, 128] (in/out)
+    __nv_bfloat16*       d_ix_kfull,       // [M + 4, 128] scratch
+    __nv_bfloat16*       d_saved_tok_keys, // [16, 128] nullable
+    const float*         d_val_w,
+    const float*         d_gate_w,
+    const float*         d_ape,
+    const float*         d_key_norm_w,
+    const float*         d_inv_freq,
+    __nv_bfloat16*       d_grp_keys,       // [max_groups, 128]
+    const GraphStepMeta* d_meta,
+    int M, float eps, cudaStream_t stream);
+
 // Absorbed FlashMLA with Learnable Sinks:
 // Supports BOTH:
 //  - Dense/SWA mode (`d_sparse_ids == nullptr`): attends to [max(0, q_pos - window + 1) .. q_pos]
@@ -240,13 +265,15 @@ void launch_absorbed_flash_mla(
     __nv_bfloat16*       d_out_lat,    // [M, H, 512]
     float*               d_split_scratch, // split-K scratch for M=1..16 decode/verify
     int M, int H, int prev_len, int topk, int window, int ring_cap,
-    float scale, cudaStream_t stream);
+    float scale, cudaStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
 
 // Append [M, 512] & [M, 64] into KV cache (linear when ring_cap==0, modulo ring_cap when ring_cap>0)
 void launch_kv_append(
     const __nv_bfloat16* d_c_kv_cur, const __nv_bfloat16* d_k_pe_cur,
     __nv_bfloat16* d_c_kv_cache, __nv_bfloat16* d_k_pe_cache,
-    int M, int prev_len, int ring_cap, cudaStream_t stream);
+    int M, int prev_len, int ring_cap, cudaStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
 
 // ============================================================================
 // 4. Blackwell NVFP4 LatentMoE (Exact W4A16 M=1..16 + W4A4 TC m16n8k64 Prefill)

@@ -220,7 +220,8 @@ private:
     bool execute_forward_impl(
         const int32_t* tokens, int n, int logit_rows,
         bool record_rollback, bool need_full_logits,
-        float* h_full_logits_out, int32_t* h_greedy_out);
+        float* h_full_logits_out, int32_t* h_greedy_out,
+        bool allow_graph = true);
 
     bool sample_token_from_logits(
         const float* logits, int vocab,

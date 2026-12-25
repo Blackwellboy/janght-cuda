@@ -45,7 +45,8 @@ struct ForwardHeader {
     int32_t logit_rows;
     uint8_t record_rollback;
     uint8_t need_full_logits;
-    uint8_t pad[2];
+    uint8_t allow_graph;
+    uint8_t pad;
 };
 
 struct RollbackHeader {
@@ -148,6 +149,22 @@ struct Hy41Engine::Workspace {
     kernels::ArgmaxPair* d_argmax_all    = nullptr; // [4 * 16]
     kernels::ArgmaxPair* h_argmax_all    = nullptr; // pinned [4 * 16]
 
+    // 5-Subgraph Distributed CUDA Graph staging & plan cache (M=1 AR & M=2..8 DFly2.1 Verify!)
+    kernels::GraphStepMeta* d_graph_meta   = nullptr;
+    kernels::GraphStepMeta* h_graph_meta   = nullptr; // pinned [1]
+    int32_t*                h_ids_pin      = nullptr; // pinned [16]
+    uint8_t*                h_eng_mask_pin = nullptr; // pinned [16]
+    struct GraphPlan {
+        int      n               = 0;
+        int      logit_rows      = 0;
+        bool     record_rollback = false;
+        bool     has_engram      = false;
+        int      num_subgraphs   = 0;
+        cudaGraphExec_t exec[kNumEngramLayers + 1]{};
+        uint64_t ring_ops[kNumEngramLayers + 1]{};
+    };
+    std::vector<GraphPlan> graph_plans;
+
     // Negotiated Engram owner per slot: -1=all local, >=0=owner rank, -2=disabled
     int eng_owner[kNumEngramLayers] = {-2, -2, -2, -2};
 };
@@ -179,6 +196,16 @@ void Hy41Engine::destroy() {
         cf(ws_->moe_sc.d_act_fp4); cf(ws_->moe_sc.d_act_sf); cf(ws_->moe_sc.d_act_row_s2); cf(ws_->moe_sc.d_out_f32); cf(ws_->moe_sc.d_pair_out);
         cf(ws_->d_logits_loc); cf(ws_->d_logits_all); cf(ws_->d_argmax_loc); cf(ws_->d_argmax_all);
         if (ws_->h_argmax_all) { cudaFreeHost(ws_->h_argmax_all); ws_->h_argmax_all = nullptr; }
+        cf(ws_->d_graph_meta);
+        if (ws_->h_graph_meta)   { cudaFreeHost(ws_->h_graph_meta);   ws_->h_graph_meta = nullptr; }
+        if (ws_->h_ids_pin)      { cudaFreeHost(ws_->h_ids_pin);      ws_->h_ids_pin = nullptr; }
+        if (ws_->h_eng_mask_pin) { cudaFreeHost(ws_->h_eng_mask_pin); ws_->h_eng_mask_pin = nullptr; }
+        for (auto& p : ws_->graph_plans) {
+            for (int s = 0; s < p.num_subgraphs; ++s) {
+                if (p.exec[s]) { cudaGraphExecDestroy(p.exec[s]); p.exec[s] = nullptr; }
+            }
+        }
+        ws_->graph_plans.clear();
         ws_.reset();
     }
     for (auto& d : state_.dsa) {
@@ -379,6 +406,10 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     alloc(ws_->d_argmax_loc, 16);
     alloc(ws_->d_argmax_all, 4 * 16);
     HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_argmax_all, 4 * 16 * sizeof(kernels::ArgmaxPair), cudaHostAllocDefault));
+    alloc(ws_->d_graph_meta, 1);
+    HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_graph_meta, sizeof(kernels::GraphStepMeta), cudaHostAllocDefault));
+    HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_ids_pin, 16 * sizeof(int32_t), cudaHostAllocDefault));
+    HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_eng_mask_pin, 16 * sizeof(uint8_t), cudaHostAllocDefault));
 
     // 7. Initialize DFly2.1 drafter workspace if weights present
     if (weights_.dfly.present && cfg_.enable_dfly2) {
@@ -450,7 +481,8 @@ bool Hy41Engine::truncate_sequence_to(int keep_len) {
 bool Hy41Engine::execute_forward_impl(
     const int32_t* tokens, int n, int logit_rows,
     bool record_rollback, bool need_full_logits,
-    float* h_full_logits_out, int32_t* h_greedy_out)
+    float* h_full_logits_out, int32_t* h_greedy_out,
+    bool allow_graph)
 {
     if (n <= 0 || n > ws_->max_m) return false;
     if (logit_rows > n) logit_rows = n;
@@ -472,6 +504,372 @@ bool Hy41Engine::execute_forward_impl(
     if (has_engram) {
         last_engram_span_ = engram_.hash_tokens(tokens, n, state_.engram_tail);
         eng_job = engram_.prefetch_async(last_engram_span_);
+    }
+
+    // ------------------------------------------------------------------------
+    // FAST PATH: 5-Subgraph Distributed CUDA Graphs for M=1 AR & M=2..8 Verify!
+    // Cuts ~1,000 host kernel launches + 48 D2D memcpys per step -> 5 graph launches!
+    // ------------------------------------------------------------------------
+    const bool use_graph = allow_graph && cfg_.enable_graphs && !need_full_logits &&
+                           (n == 1 || (record_rollback && n <= 8)) &&
+                           (prev_len + n <= kIdxCandidateTopK);
+    if (use_graph) {
+        Workspace::GraphPlan* plan = nullptr;
+        for (auto& p : ws_->graph_plans) {
+            if (p.n == n && p.logit_rows == logit_rows &&
+                p.record_rollback == record_rollback && p.has_engram == has_engram) {
+                plan = &p;
+                break;
+            }
+        }
+
+        if (!plan) {
+            HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (cfg_.world_size > 1) {
+                comm_.ring_wait_idle();
+                comm_.set_next_slot(0);
+            }
+
+            Workspace::GraphPlan np{};
+            np.n               = n;
+            np.logit_rows      = logit_rows;
+            np.record_rollback = record_rollback;
+            np.has_engram      = has_engram;
+            np.num_subgraphs   = has_engram ? (kNumEngramLayers + 1) : 1;
+
+            const int seg_bounds[kNumEngramLayers + 2] = {0, 1, 11, 21, 31, kNumLayers};
+            const int32_t* d_pos_ptr = &ws_->d_graph_meta->prev_len;
+
+            bool use_a = true;
+            bool attn_ready = false;
+            bool head_ready = false;
+            int dsa_cursor = 0;
+            int swa_cursor = 0;
+
+            for (int seg = 0; seg < np.num_subgraphs; ++seg) {
+                const int l_beg = has_engram ? seg_bounds[seg]     : 0;
+                const int l_end = has_engram ? seg_bounds[seg + 1] : kNumLayers;
+
+                comm_.reset_capture_ring_ops();
+                HY41_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
+
+                if (seg == 0) {
+                    kernels::launch_embed_broadcast_hc(
+                        ws_->d_ids, reinterpret_cast<const __nv_bfloat16*>(weights_.embed_tokens),
+                        ws_->d_hc_a, n, kHidden, stream_);
+                }
+
+                for (int i = l_beg; i < l_end; ++i) {
+                    const LayerWeights& L = weights_.layers[i];
+                    __nv_bfloat16* hc_in  = use_a ? ws_->d_hc_a : ws_->d_hc_b;
+                    __nv_bfloat16* hc_out = use_a ? ws_->d_hc_b : ws_->d_hc_a;
+
+                    const int eslot = engram_index_of_layer(i);
+                    if (eslot >= 0 && has_engram && ws_->eng_owner[eslot] != -2) {
+                        const int owner = ws_->eng_owner[eslot];
+                        const size_t eng_bytes = static_cast<size_t>(n) * kEngramDim * 2;
+                        // Host waits SSD & H2D copies d_eng_raw right BEFORE launching this subgraph!
+                        if (owner >= 0 && cfg_.world_size > 1) {
+                            comm_.ring_broadcast_raw(owner, ws_->d_eng_raw, eng_bytes, stream_);
+                        }
+                        kernels::launch_engram_head_norm(
+                            ws_->d_eng_raw, reinterpret_cast<const __nv_bfloat16*>(L.engram.head_norms),
+                            ws_->d_eng_normed, n, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_eng_normed,
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.val_w),
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.val_b),
+                            ws_->d_eng_val, n, kHidden, kEngramDim, cublas_, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_eng_normed,
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.key_w),
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.key_b),
+                            ws_->d_eng_keys, n, 4 * kHidden, kEngramDim, cublas_, stream_);
+                        kernels::launch_engram_gate_add(
+                            hc_in, ws_->d_eng_val, ws_->d_eng_keys,
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.pre_gamma),
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.norm_key_w),
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.norm_query_w),
+                            reinterpret_cast<const __nv_bfloat16*>(L.engram.per_hc_scales),
+                            ws_->d_eng_mask, hc_out, n, kHidden, stream_);
+                        use_a = !use_a;
+                        hc_in  = use_a ? ws_->d_hc_a : ws_->d_hc_b;
+                        hc_out = use_a ? ws_->d_hc_b : ws_->d_hc_a;
+                        attn_ready = false;
+                    }
+
+                    if (!attn_ready) {
+                        kernels::launch_ihc_pre_norm(
+                            hc_in, L.hc_attn.fn, L.hc_attn.base, L.hc_attn.scale,
+                            reinterpret_cast<const __nv_bfloat16*>(L.input_norm),
+                            ws_->d_normed, ws_->d_post_gates, ws_->d_ihc_scratch,
+                            n, kHidden, 8, kRmsNormEps, kHcEps, kHcMagnitude, kRmsNormEps, stream_);
+                    }
+
+                    const int H_loc = L.attn.heads_loc;
+                    const int qkvl_n = kQLoraRank + kKvLoraRank + kQkRopeDim + H_loc * kVHeadDim;
+                    kernels::launch_bf16_linear(
+                        ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(L.attn.qkvl_w), nullptr,
+                        ws_->d_qkvl, n, qkvl_n, kHidden, cublas_, stream_);
+                    kernels::launch_split_qkvl_norm_rope(
+                        ws_->d_qkvl,
+                        reinterpret_cast<const __nv_bfloat16*>(L.attn.q_a_norm_w),
+                        reinterpret_cast<const __nv_bfloat16*>(L.attn.kv_a_norm_w),
+                        L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
+                        ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, ws_->d_gate,
+                        n, H_loc, 0, kRmsNormEps, stream_, d_pos_ptr);
+                    kernels::launch_bf16_linear(
+                        ws_->d_q_c, reinterpret_cast<const __nv_bfloat16*>(L.attn.q_b_w), nullptr,
+                        ws_->d_q_b, n, H_loc * kQkHeadDim, kQLoraRank, cublas_, stream_);
+                    kernels::launch_mla_q_absorb_rope(
+                        ws_->d_q_b, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk),
+                        L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
+                        ws_->d_q_abs, ws_->d_q_pe, n, H_loc, 0,
+                        cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, d_pos_ptr);
+
+                    if (L.attn.is_dsa) {
+                        DsaLayerState& dsa = state_.dsa[dsa_cursor++];
+                        kernels::launch_kv_append(ws_->d_c_kv_cur, ws_->d_k_pe_cur, dsa.d_c_kv, dsa.d_k_pe, n, 0, 0, stream_, d_pos_ptr);
+                        const IndexerWeights& ix = L.attn.indexer;
+                        kernels::launch_bf16_linear(
+                            ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(ix.tok_k_proj_w), nullptr,
+                            ws_->d_ix_ktok, n, kIdxHeadDim, kHidden, cublas_, stream_);
+                        kernels::launch_rms_norm(
+                            ws_->d_ix_ktok, reinterpret_cast<const __nv_bfloat16*>(ix.tok_k_norm_w),
+                            ws_->d_ix_ktok, n, kIdxHeadDim, kRmsNormEps, stream_);
+                        kernels::launch_dsa_tail_and_pool_meta(
+                            ws_->d_ix_ktok, dsa.d_tail_keys, ws_->d_ix_kfull,
+                            record_rollback ? dsa.d_saved_tok_keys : nullptr,
+                            ix.key_val_w, ix.key_gate_w, ix.intra_ape, ix.key_norm_w, d_inv_freq_dsa_,
+                            dsa.d_grp_keys, ws_->d_graph_meta, n, kRmsNormEps, stream_);
+                        kernels::launch_absorbed_flash_mla(
+                            ws_->d_q_abs, ws_->d_q_pe, dsa.d_c_kv, dsa.d_k_pe,
+                            reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks),
+                            nullptr, ws_->d_out_lat, ws_->d_mla_split,
+                            n, H_loc, 0, 0, 0, 0, kMlaSoftmaxScale, stream_, d_pos_ptr);
+                    } else {
+                        SwaLayerState& swa = state_.swa[swa_cursor++];
+                        kernels::launch_kv_append(ws_->d_c_kv_cur, ws_->d_k_pe_cur, swa.d_c_kv, swa.d_k_pe, n, 0, SwaLayerState::kRingCap, stream_, d_pos_ptr);
+                        kernels::launch_absorbed_flash_mla(
+                            ws_->d_q_abs, ws_->d_q_pe, swa.d_c_kv, swa.d_k_pe,
+                            reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks),
+                            nullptr, ws_->d_out_lat, ws_->d_mla_split,
+                            n, H_loc, 0, 0, kSlidingWindow, SwaLayerState::kRingCap, kMlaSoftmaxScale, stream_, d_pos_ptr);
+                    }
+
+                    kernels::launch_mla_v_unembed_gate(
+                        ws_->d_out_lat, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), ws_->d_gate,
+                        ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+                    kernels::launch_bf16_linear(
+                        ws_->d_attn_out, reinterpret_cast<const __nv_bfloat16*>(L.attn.o_proj_w), nullptr,
+                        ws_->d_branch_local, n, kHidden, H_loc * kVHeadDim, cublas_, stream_);
+
+                    comm_.allreduce_post_norm_bf16(
+                        ws_->d_branch_local, nullptr,
+                        reinterpret_cast<const __nv_bfloat16*>(L.attn.post_proj_norm),
+                        ws_->d_branch, n, kHidden, kRmsNormEps, stream_);
+
+                    kernels::launch_super_ihc_post_pre_norm(
+                        hc_in, ws_->d_branch, ws_->d_post_gates,
+                        L.hc_mlp.fn, L.hc_mlp.base, L.hc_mlp.scale,
+                        reinterpret_cast<const __nv_bfloat16*>(L.post_attn_norm),
+                        hc_out, ws_->d_normed, ws_->d_post_gates, ws_->d_ihc_scratch,
+                        n, kHidden, 8, kRmsNormEps, kHcEps, kHcMagnitude, kRmsNormEps, stream_);
+                    use_a = !use_a;
+                    hc_in  = use_a ? ws_->d_hc_a : ws_->d_hc_b;
+                    hc_out = use_a ? ws_->d_hc_b : ws_->d_hc_a;
+
+                    if (!L.is_moe) {
+                        kernels::launch_bf16_linear(
+                            ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(L.dense.gu_w), nullptr,
+                            ws_->d_dense_gu, n, 2 * L.dense.inter_loc, kHidden, cublas_, stream_);
+                        kernels::launch_swiglu_fused(ws_->d_dense_gu, ws_->d_dense_mid, n, L.dense.inter_loc, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_dense_mid, reinterpret_cast<const __nv_bfloat16*>(L.dense.dn_w), nullptr,
+                            ws_->d_branch_local, n, kHidden, L.dense.inter_loc, cublas_, stream_);
+                        comm_.allreduce_post_norm_bf16(
+                            ws_->d_branch_local, nullptr,
+                            reinterpret_cast<const __nv_bfloat16*>(L.dense.post_fc2_norm),
+                            ws_->d_branch, n, kHidden, kRmsNormEps, stream_);
+                    } else {
+                        kernels::launch_moe_router_topk16(
+                            ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(L.moe.router_w),
+                            L.moe.router_bias, ws_->d_route_ids, ws_->d_route_w,
+                            n, kRoutedScale, cublas_, ws_->d_router_logits, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(L.moe.lat_dn_w), nullptr,
+                            ws_->d_latent_in, n, kLatentDim, kHidden, cublas_, stream_);
+                        kernels::launch_nvfp4_latent_moe(
+                            ws_->d_latent_in, ws_->d_route_ids, ws_->d_route_w,
+                            L.moe.exp_gu_w, L.moe.exp_gu_s, L.moe.exp_g_s2, L.moe.exp_u_s2,
+                            L.moe.exp_dn_w, L.moe.exp_dn_s, L.moe.exp_dn_s2,
+                            ws_->d_latent_out, ws_->moe_sc, n, L.moe.inter_loc, kSwigluLimit, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_latent_out, reinterpret_cast<const __nv_bfloat16*>(L.moe.lat_up_w), nullptr,
+                            ws_->d_branch_local, n, kHidden, kLatentDim, cublas_, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(L.moe.sh_gu_w), nullptr,
+                            ws_->d_sh_gu, n, 2 * L.moe.inter_loc, kHidden, cublas_, stream_);
+                        kernels::launch_swiglu_fused(ws_->d_sh_gu, ws_->d_sh_mid, n, L.moe.inter_loc, stream_);
+                        kernels::launch_bf16_linear(
+                            ws_->d_sh_mid, reinterpret_cast<const __nv_bfloat16*>(L.moe.sh_dn_w), nullptr,
+                            ws_->d_sh_out, n, kHidden, L.moe.inter_loc, cublas_, stream_);
+                        comm_.allreduce_post_norm_bf16(
+                            ws_->d_branch_local, ws_->d_sh_out,
+                            reinterpret_cast<const __nv_bfloat16*>(L.moe.combine_norm),
+                            ws_->d_branch, n, kHidden, kRmsNormEps, stream_);
+                    }
+
+                    const bool next_has_eng = (i + 1 < kNumLayers) && has_engram &&
+                                              (engram_index_of_layer(i + 1) >= 0) &&
+                                              (ws_->eng_owner[engram_index_of_layer(i + 1)] != -2);
+                    if (i + 1 < kNumLayers && !next_has_eng) {
+                        const LayerWeights& NL = weights_.layers[i + 1];
+                        kernels::launch_super_ihc_post_pre_norm(
+                            hc_in, ws_->d_branch, ws_->d_post_gates,
+                            NL.hc_attn.fn, NL.hc_attn.base, NL.hc_attn.scale,
+                            reinterpret_cast<const __nv_bfloat16*>(NL.input_norm),
+                            hc_out, ws_->d_normed, ws_->d_post_gates, ws_->d_ihc_scratch,
+                            n, kHidden, 8, kRmsNormEps, kHcEps, kHcMagnitude, kRmsNormEps, stream_);
+                        use_a = !use_a;
+                        attn_ready = true;
+                    } else if (i + 1 == kNumLayers) {
+                        kernels::launch_super_ihc_post_pre_norm(
+                            hc_in, ws_->d_branch, ws_->d_post_gates,
+                            weights_.hc_head.fn, weights_.hc_head.base, weights_.hc_head.scale,
+                            reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w),
+                            hc_out, ws_->d_post_norm_hidden, nullptr, ws_->d_ihc_scratch,
+                            n, kHidden, 4, kRmsNormEps, kHcEps, kHcMagnitude, kRmsNormEps, stream_);
+                        use_a = !use_a;
+                        head_ready = true;
+                    } else {
+                        kernels::launch_ihc_post(hc_in, ws_->d_branch, ws_->d_post_gates, hc_out, n, kHidden, stream_);
+                        use_a = !use_a;
+                        attn_ready = false;
+                    }
+                }
+
+                if (seg == np.num_subgraphs - 1) {
+                    if (!head_ready) {
+                        __nv_bfloat16* hc_final = use_a ? ws_->d_hc_a : ws_->d_hc_b;
+                        kernels::launch_ihc_pre_norm(
+                            hc_final, weights_.hc_head.fn, weights_.hc_head.base, weights_.hc_head.scale,
+                            reinterpret_cast<const __nv_bfloat16*>(weights_.final_norm_w),
+                            ws_->d_post_norm_hidden, nullptr, ws_->d_ihc_scratch,
+                            n, kHidden, 4, kRmsNormEps, kHcEps, kHcMagnitude, kRmsNormEps, stream_);
+                    }
+                    HY41_CUDA_CHECK(cudaMemcpyAsync(
+                        d_last_post_norm_, ws_->d_post_norm_hidden + static_cast<size_t>(n - 1) * kHidden,
+                        kHidden * 2, cudaMemcpyDeviceToDevice, stream_));
+                    if (logit_rows > 0) {
+                        const int first = n - logit_rows;
+                        const __nv_bfloat16* h_tail = ws_->d_post_norm_hidden + static_cast<size_t>(first) * kHidden;
+                        kernels::launch_bf16_linear_f32_out(
+                            h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                            ws_->d_logits_loc, logit_rows, weights_.vocab_loc(), kHidden, cublas_, stream_);
+                        kernels::launch_local_argmax_f32(
+                            ws_->d_logits_loc, ws_->d_argmax_loc, logit_rows,
+                            weights_.vocab_loc(), weights_.vocab_off(), stream_);
+                        const size_t pbytes = static_cast<size_t>(logit_rows) * sizeof(kernels::ArgmaxPair);
+                        if (cfg_.world_size > 1) {
+                            comm_.ring_allgather_raw(ws_->d_argmax_loc, ws_->d_argmax_all, pbytes, stream_);
+                            HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_all, pbytes * cfg_.world_size, cudaMemcpyDeviceToHost, stream_));
+                        } else {
+                            HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_loc, pbytes, cudaMemcpyDeviceToHost, stream_));
+                        }
+                    }
+                }
+
+                cudaGraph_t g = nullptr;
+                HY41_CUDA_CHECK(cudaStreamEndCapture(stream_, &g));
+                HY41_CUDA_CHECK(cudaGraphInstantiate(&np.exec[seg], g, nullptr, nullptr, 0));
+                cudaGraphDestroy(g);
+                np.ring_ops[seg] = comm_.take_capture_ring_ops();
+            }
+
+            ws_->graph_plans.push_back(np);
+            plan = &ws_->graph_plans.back();
+        }
+
+        // Update tiny pinned metadata + token IDs + Engram mask asynchronously!
+        std::memcpy(ws_->h_ids_pin, tokens, static_cast<size_t>(n) * 4);
+        ws_->h_graph_meta->prev_len  = prev_len;
+        ws_->h_graph_meta->dsa_gc    = state_.dsa[0].group_count;
+        ws_->h_graph_meta->dsa_tl    = state_.dsa[0].tail_len;
+        ws_->h_graph_meta->dsa_tbase = state_.dsa[0].tail_base_pos;
+        HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_ids, ws_->h_ids_pin, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice, stream_));
+        HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_graph_meta, ws_->h_graph_meta, sizeof(kernels::GraphStepMeta), cudaMemcpyHostToDevice, stream_));
+        if (has_engram) {
+            std::memcpy(ws_->h_eng_mask_pin, last_engram_span_.mask.data(), n);
+            HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_mask, ws_->h_eng_mask_pin, n, cudaMemcpyHostToDevice, stream_));
+        }
+
+        // Launch Subgraph 0 (Embed + Layer 0 -> hides L1 SSD wait!)
+        HY41_CUDA_CHECK(cudaGraphLaunch(plan->exec[0], stream_));
+        if (cfg_.world_size > 1) comm_.ring_note_submitted(plan->ring_ops[0]);
+
+        // Launch Subgraphs 1..4 with overlapped SSD io_uring waits & async H2D copies!
+        const size_t eng_bytes = static_cast<size_t>(n) * kEngramDim * 2;
+        for (int s = 0; s < plan->num_subgraphs - 1; ++s) {
+            const int owner = ws_->eng_owner[s];
+            if (owner == -1 || owner == cfg_.rank) {
+                engram_.wait_slot(eng_job, s, ws_->h_eng_pin[s]);
+                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_raw, ws_->h_eng_pin[s], eng_bytes, cudaMemcpyHostToDevice, stream_));
+            }
+            HY41_CUDA_CHECK(cudaGraphLaunch(plan->exec[s + 1], stream_));
+            if (cfg_.world_size > 1) comm_.ring_note_submitted(plan->ring_ops[s + 1]);
+        }
+
+        HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (cfg_.world_size > 1) {
+            uint64_t tot_ops = 0;
+            for (int s = 0; s < plan->num_subgraphs; ++s) tot_ops += plan->ring_ops[s];
+            comm_.set_next_slot(static_cast<int>(tot_ops & 3ULL));
+        }
+
+        if (logit_rows > 0 && h_greedy_out && cfg_.rank == 0) {
+            for (int r = 0; r < logit_rows; ++r) {
+                float bv = -INFINITY;
+                int32_t bi = 0;
+                for (int rk = 0; rk < cfg_.world_size; ++rk) {
+                    const auto& p = ws_->h_argmax_all[rk * logit_rows + r];
+                    if (p.val > bv || (p.val == bv && p.id < bi)) { bv = p.val; bi = p.id; }
+                }
+                h_greedy_out[r] = bi;
+            }
+        }
+
+        // Update CPU sequence & DSA/SWA metadata identically to eager path!
+        const int prev_gc   = state_.dsa[0].group_count;
+        const int prev_tl   = state_.dsa[0].tail_len;
+        const int base_pos  = (prev_tl > 0) ? state_.dsa[0].tail_base_pos : prev_len;
+        const int tot_toks  = prev_tl + n;
+        const int n_new     = tot_toks / kIdxCompressRatio;
+        const int usable    = n_new * kIdxCompressRatio;
+        const int rem       = tot_toks - usable;
+        for (auto& dsa : state_.dsa) {
+            if (record_rollback) {
+                dsa.saved_len       = prev_len;
+                dsa.saved_grp_count = prev_gc;
+                dsa.saved_tail_len  = prev_tl;
+                dsa.saved_tail_base = base_pos;
+                dsa.prev_topk_k     = 0;
+                dsa.saved_topk_k    = 0;
+            }
+            dsa.len           = prev_len + n;
+            dsa.group_count   = prev_gc + n_new;
+            dsa.tail_len      = rem;
+            dsa.tail_base_pos = base_pos + usable;
+            dsa.last_topk_k   = 0;
+        }
+        for (auto& swa : state_.swa) swa.len = prev_len + n;
+        state_.seq_len = prev_len + n;
+        for (int t = 0; t < n; ++t) state_.token_history.push_back(tokens[t]);
+        if (has_engram) state_.engram_tail = last_engram_span_.tail_after(n);
+        return true;
+    }
+
+    if (has_engram) {
         HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_mask, last_engram_span_.mask.data(), n, cudaMemcpyHostToDevice, stream_));
     }
 
@@ -859,13 +1257,14 @@ bool Hy41Engine::forward_tokens(
     float* out_logits_f32_host, bool record_rollback, int32_t* out_greedy_toks)
 {
     const bool need_full = (out_logits_f32_host != nullptr);
+    const bool allow_graph = cfg_.enable_graphs && !cfg_.profile_layers;
     if (cfg_.world_size > 1 && cfg_.rank == 0) {
         if (!comm_.send_step(kOpForward)) return false;
-        ForwardHeader fh{n, logit_rows, static_cast<uint8_t>(record_rollback), static_cast<uint8_t>(need_full), {0, 0}};
+        ForwardHeader fh{n, logit_rows, static_cast<uint8_t>(record_rollback), static_cast<uint8_t>(need_full), static_cast<uint8_t>(allow_graph), 0};
         if (!comm_.bcast_step(&fh, sizeof(fh))) return false;
         if (!comm_.bcast_step(const_cast<int32_t*>(tokens), static_cast<size_t>(n) * 4)) return false;
     }
-    return execute_forward_impl(tokens, n, logit_rows, record_rollback, need_full, out_logits_f32_host, out_greedy_toks);
+    return execute_forward_impl(tokens, n, logit_rows, record_rollback, need_full, out_logits_f32_host, out_greedy_toks, allow_graph);
 }
 
 bool Hy41Engine::rollback_verify(int retained, int verify_n) {
@@ -1198,7 +1597,7 @@ int Hy41Engine::run_worker_loop() {
             if (!comm_.bcast_step(&fh, sizeof(fh))) return 1;
             if (fh.n > static_cast<int>(tok_buf.size())) tok_buf.resize(fh.n);
             if (!comm_.bcast_step(tok_buf.data(), static_cast<size_t>(fh.n) * 4)) return 1;
-            if (!execute_forward_impl(tok_buf.data(), fh.n, fh.logit_rows, fh.record_rollback != 0, fh.need_full_logits != 0, nullptr, nullptr))
+            if (!execute_forward_impl(tok_buf.data(), fh.n, fh.logit_rows, fh.record_rollback != 0, fh.need_full_logits != 0, nullptr, nullptr, fh.allow_graph != 0))
                 return 1;
         } else if (op == kOpRollback) {
             RollbackHeader rh{};
