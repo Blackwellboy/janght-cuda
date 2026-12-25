@@ -1511,7 +1511,9 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                     __atomic_store_n(&ctrl->cpu_done_seq, cur_seq, __ATOMIC_RELEASE);
                     idle = 0;
                 } else {
-                    if (++idle > 50000u) ::usleep(50);
+                    // Spin ~150ms during active token/prefill streaming (zero usleep(50) wakeup tax between layers!),
+                    // then yield cleanly when server is truly idle between requests.
+                    if (++idle > 100000000u) ::usleep(50);
                     else cpu_relax();
                 }
             }
@@ -1653,7 +1655,9 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                     __atomic_store_n(&ctrl->cpu_done_seq, cur_seq, __ATOMIC_RELEASE);
                     idle = 0;
                 } else {
-                    if (++idle > 50000u) ::usleep(50);
+                    // Spin ~150ms during active token/prefill streaming (zero usleep(50) wakeup tax between layers!),
+                    // then yield cleanly when server is truly idle between requests.
+                    if (++idle > 100000000u) ::usleep(50);
                     else cpu_relax();
                 }
             }

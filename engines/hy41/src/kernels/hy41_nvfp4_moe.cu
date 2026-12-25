@@ -361,51 +361,50 @@ void k_moe_grouped_w4a16_gu(
     const uint2*   uw0 = reinterpret_cast<const uint2*>(gu_w) + exp_w_off + static_cast<size_t>(inter_loc + j0) * 96;
     const uint8_t* us0 = gu_s + exp_w_off + static_cast<size_t>(inter_loc + j0) * 96;
 
-    for (int b0 = 0; b0 < count; b0 += 8) {
-        const int bn = min(8, count - b0);
-        int pairs[8], toks[8];
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            if (b < bn) { pairs[b] = sorted_pairs[off + b0 + b]; toks[b] = pairs[b] >> 4; }
-            else        { pairs[b] = 0; toks[b] = 0; }
-        }
-        float ga0[8] = {0}, ua0[8] = {0};
-        float ga1[8] = {0}, ua1[8] = {0};
+    for (int b0 = 0; b0 < count; b0 += 2) {
+        const int bn = min(2, count - b0);
+        const int p0 = sorted_pairs[off + b0];
+        const int t0 = p0 >> 4;
+        const int p1 = (bn > 1) ? sorted_pairs[off + b0 + 1] : 0;
+        const int t1 = p1 >> 4;
+        float ga0_0 = 0.0f, ua0_0 = 0.0f, ga1_0 = 0.0f, ua1_0 = 0.0f;
+        float ga0_1 = 0.0f, ua0_1 = 0.0f, ga1_1 = 0.0f, ua1_1 = 0.0f;
 
         #pragma unroll
         for (int iter = 0; iter < 3; ++iter) {
             const int c = iter * 32 + lane;
-            uint2 gwv0 = ld_cs_u2(&gw0[c]),      gwv1 = ld_cs_u2(&gw0[96 + c]);
-            uint8_t gsv0 = __ldg(&gs0[c]),       gsv1 = __ldg(&gs0[96 + c]);
-            uint2 uwv0 = ld_cs_u2(&uw0[c]),      uwv1 = ld_cs_u2(&uw0[96 + c]);
-            uint8_t usv0 = __ldg(&us0[c]),       usv1 = __ldg(&us0[96 + c]);
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                if (b < bn) {
-                    const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<size_t>(toks[b]) * kLatentDim) + c * 2;
-                    ga0[b] += dot16_nvfp4_bf16(gwv0, gsv0, xp);
-                    ua0[b] += dot16_nvfp4_bf16(uwv0, usv0, xp);
-                    ga1[b] += dot16_nvfp4_bf16(gwv1, gsv1, xp);
-                    ua1[b] += dot16_nvfp4_bf16(uwv1, usv1, xp);
-                }
+            uint2 gwv0 = ld_cs_u2(&gw0[c]), gwv1 = ld_cs_u2(&gw0[96 + c]);
+            uint8_t gsv0 = __ldg(&gs0[c]),  gsv1 = __ldg(&gs0[96 + c]);
+            uint2 uwv0 = ld_cs_u2(&uw0[c]), uwv1 = ld_cs_u2(&uw0[96 + c]);
+            uint8_t usv0 = __ldg(&us0[c]),  usv1 = __ldg(&us0[96 + c]);
+            const uint4* xp0 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t0) * kLatentDim) + c * 2;
+            ga0_0 += dot16_nvfp4_bf16(gwv0, gsv0, xp0);
+            ua0_0 += dot16_nvfp4_bf16(uwv0, usv0, xp0);
+            ga1_0 += dot16_nvfp4_bf16(gwv1, gsv1, xp0);
+            ua1_0 += dot16_nvfp4_bf16(uwv1, usv1, xp0);
+            if (bn > 1) {
+                const uint4* xp1 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(t1) * kLatentDim) + c * 2;
+                ga0_1 += dot16_nvfp4_bf16(gwv0, gsv0, xp1);
+                ua0_1 += dot16_nvfp4_bf16(uwv0, usv0, xp1);
+                ga1_1 += dot16_nvfp4_bf16(gwv1, gsv1, xp1);
+                ua1_1 += dot16_nvfp4_bf16(uwv1, usv1, xp1);
             }
         }
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            if (b < bn) {
-                float gv0 = warp_sum(ga0[b]), uv0 = warp_sum(ua0[b]);
-                float gv1 = warp_sum(ga1[b]), uv1 = warp_sum(ua1[b]);
-                if (lane == 0) {
-                    float g0 = fminf(gv0 * sg2, swiglu_limit);
-                    float u0 = fminf(fmaxf(uv0 * su2, -swiglu_limit), swiglu_limit);
-                    float g1 = fminf(gv1 * sg2, swiglu_limit);
-                    float u1 = fminf(fmaxf(uv1 * su2, -swiglu_limit), swiglu_limit);
-                    size_t dst = static_cast<size_t>(pairs[b]) * inter_loc + j0;
-                    mid[dst]     = __float2bfloat16_rn((g0 * sigmoid_f32(g0)) * u0);
-                    mid[dst + 1] = __float2bfloat16_rn((g1 * sigmoid_f32(g1)) * u1);
-                }
+        auto emit_gu = [&](int pair_id, float ga0, float ua0, float ga1, float ua1) {
+            float gv0 = warp_sum(ga0), uv0 = warp_sum(ua0);
+            float gv1 = warp_sum(ga1), uv1 = warp_sum(ua1);
+            if (lane == 0) {
+                float g0 = fminf(gv0 * sg2, swiglu_limit);
+                float u0 = fminf(fmaxf(uv0 * su2, -swiglu_limit), swiglu_limit);
+                float g1 = fminf(gv1 * sg2, swiglu_limit);
+                float u1 = fminf(fmaxf(uv1 * su2, -swiglu_limit), swiglu_limit);
+                size_t dst = static_cast<size_t>(pair_id) * inter_loc + j0;
+                mid[dst]     = __float2bfloat16_rn((g0 * sigmoid_f32(g0)) * u0);
+                mid[dst + 1] = __float2bfloat16_rn((g1 * sigmoid_f32(g1)) * u1);
             }
-        }
+        };
+        emit_gu(p0, ga0_0, ua0_0, ga1_0, ua1_0);
+        if (bn > 1) emit_gu(p1, ga0_1, ua0_1, ga1_1, ua1_1);
     }
 }
 
@@ -443,52 +442,45 @@ void k_moe_grouped_w4a16_down(
     const uint2*   wp0 = reinterpret_cast<const uint2*>(dn_w) + static_cast<size_t>(e) * exp_w_stride + static_cast<size_t>(row0) * n_grp;
     const uint8_t* sp0 = dn_s                                 + static_cast<size_t>(e) * exp_w_stride + static_cast<size_t>(row0) * n_grp;
 
-    for (int b0 = 0; b0 < count; b0 += 8) {
-        const int bn = min(8, count - b0);
-        int pairs[8], toks[8];
-        float rw[8];
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            if (b < bn) {
-                pairs[b] = sorted_pairs[off + b0 + b];
-                toks[b]  = pairs[b] >> 4;
-                rw[b]    = route_w[pairs[b]] * sd2;
-            } else {
-                pairs[b] = 0; toks[b] = 0; rw[b] = 0.0f;
-            }
-        }
-        float acc0[8] = {0}, acc1[8] = {0};
+    for (int b0 = 0; b0 < count; b0 += 2) {
+        const int bn = min(2, count - b0);
+        const int p0 = sorted_pairs[off + b0];
+        const int t0 = p0 >> 4;
+        const float rw0 = route_w[p0] * sd2;
+        const int p1 = (bn > 1) ? sorted_pairs[off + b0 + 1] : 0;
+        const int t1 = p1 >> 4;
+        const float rw1 = (bn > 1) ? (route_w[p1] * sd2) : 0.0f;
+        float a0_0 = 0.0f, a1_0 = 0.0f, a0_1 = 0.0f, a1_1 = 0.0f;
 
         for (int c = lane; c < n_grp; c += 32) {
-            uint2 wv0 = ld_cs_u2(&wp0[c]),         wv1 = ld_cs_u2(&wp0[n_grp + c]);
-            uint8_t sv0 = __ldg(&sp0[c]),          sv1 = __ldg(&sp0[n_grp + c]);
-            #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                if (b < bn) {
-                    const uint4* mp = reinterpret_cast<const uint4*>(mid + static_cast<size_t>(pairs[b]) * inter_loc) + c * 2;
-                    acc0[b] += dot16_nvfp4_bf16(wv0, sv0, mp);
-                    acc1[b] += dot16_nvfp4_bf16(wv1, sv1, mp);
-                }
+            uint2 wv0 = ld_cs_u2(&wp0[c]), wv1 = ld_cs_u2(&wp0[n_grp + c]);
+            uint8_t sv0 = __ldg(&sp0[c]),  sv1 = __ldg(&sp0[n_grp + c]);
+            const uint4* mp0 = reinterpret_cast<const uint4*>(mid + static_cast<size_t>(p0) * inter_loc) + c * 2;
+            a0_0 += dot16_nvfp4_bf16(wv0, sv0, mp0);
+            a1_0 += dot16_nvfp4_bf16(wv1, sv1, mp0);
+            if (bn > 1) {
+                const uint4* mp1 = reinterpret_cast<const uint4*>(mid + static_cast<size_t>(p1) * inter_loc) + c * 2;
+                a0_1 += dot16_nvfp4_bf16(wv0, sv0, mp1);
+                a1_1 += dot16_nvfp4_bf16(wv1, sv1, mp1);
             }
         }
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            if (b < bn) {
-                float s0 = warp_sum(acc0[b]);
-                float s1 = warp_sum(acc1[b]);
-                if (lane == 0) {
-                    if constexpr (DETERMINISTIC) {
-                        size_t dst = static_cast<size_t>(pairs[b]) * kLatentDim + row0;
-                        out_f32[dst]     = s0 * rw[b];
-                        out_f32[dst + 1] = s1 * rw[b];
-                    } else {
-                        size_t dst = static_cast<size_t>(toks[b]) * kLatentDim + row0;
-                        atomicAdd(&out_f32[dst],     s0 * rw[b]);
-                        atomicAdd(&out_f32[dst + 1], s1 * rw[b]);
-                    }
+        auto emit_dn = [&](int pair_id, int tok_id, float rw, float a0, float a1) {
+            float s0 = warp_sum(a0);
+            float s1 = warp_sum(a1);
+            if (lane == 0) {
+                if constexpr (DETERMINISTIC) {
+                    size_t dst = static_cast<size_t>(pair_id) * kLatentDim + row0;
+                    out_f32[dst]     = s0 * rw;
+                    out_f32[dst + 1] = s1 * rw;
+                } else {
+                    size_t dst = static_cast<size_t>(tok_id) * kLatentDim + row0;
+                    atomicAdd(&out_f32[dst],     s0 * rw);
+                    atomicAdd(&out_f32[dst + 1], s1 * rw);
                 }
             }
-        }
+        };
+        emit_dn(p0, t0, rw0, a0_0, a1_0);
+        if (bn > 1) emit_dn(p1, t1, rw1, a0_1, a1_1);
     }
 }
 
