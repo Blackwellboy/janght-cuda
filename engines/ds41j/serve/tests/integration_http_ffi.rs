@@ -1292,3 +1292,20 @@ async fn test_too_large_upload_is_told_so_instead_of_a_reset() {
     let resp = client.join().unwrap().expect("the client lost the answer");
     assert!(resp.starts_with("HTTP/1.1 413 ") && resp.ends_with("request payload too large\"}"), "{resp}");
 }
+
+// The engine frees a cancelled slot without a last row: the driver must go idle, not step an empty engine.
+#[tokio::test]
+async fn test_driver_goes_idle_after_cancel_without_a_final_event() {
+    let backend = ScriptedBackend::new(vec![5; 64], false);
+    backend.inner.lock().unwrap().silent_steps = 4;
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let ack = drv.submit(SubmitSpec { max_tokens: 64, ..Default::default() }, vec![0, 42], Vec::new()).unwrap();
+    drv.cancel(ack.request_id);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = backend.inner.lock().unwrap().steps;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = backend.inner.lock().unwrap().steps;
+    assert_eq!(before, after, "driver kept stepping an idle engine");
+    assert!(drv.is_healthy());
+    drv.shutdown();
+}
