@@ -55,6 +55,10 @@ private:
     bool loaded_ = false;
 };
 
+// JSON helpers shared by the tokenizer and the server. `i` moves past what was read.
+bool json_read_string(const std::string& s, size_t& i, std::string& out);
+void json_skip_value(const std::string& s, size_t& i);
+
 struct ServerConfig {
     std::string host            = "0.0.0.0";
     int         port            = 8000;

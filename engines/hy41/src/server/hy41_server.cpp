@@ -95,57 +95,75 @@ static void skip_ws(const std::string& s, size_t& i) {
     while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
 }
 
-static bool parse_jstr(const std::string& s, size_t& i, std::string& out) {
-    skip_ws(s, i);
-    if (i >= s.size() || s[i] != '"') return false;
+// Finds `key` among the top-level keys of the object starting at body[i], leaving `i` at its value.
+static bool find_json_key(const std::string& body, const std::string& key, size_t& i) {
+    skip_ws(body, i);
+    if (i >= body.size() || body[i] != '{') return false;
     ++i;
-    out.clear();
-    while (i < s.size() && s[i] != '"') {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-            char e = s[++i]; ++i;
-            if      (e == '"') out.push_back('"');
-            else if (e == '\\') out.push_back('\\');
-            else if (e == 'n') out.push_back('\n');
-            else if (e == 'r') out.push_back('\r');
-            else if (e == 't') out.push_back('\t');
-            else out.push_back(e);
-        } else {
-            out.push_back(s[i++]);
-        }
+    std::string k;
+    while (json_read_string(body, i, k)) {
+        skip_ws(body, i);
+        if (i >= body.size() || body[i] != ':') return false;
+        ++i;
+        skip_ws(body, i);
+        if (k == key) return i < body.size();
+        json_skip_value(body, i);
+        skip_ws(body, i);
+        if (i >= body.size() || body[i] != ',') return false;
+        ++i;
     }
-    if (i < s.size() && s[i] == '"') { ++i; return true; }
     return false;
 }
 
-static bool extract_json_string(const std::string& body, const std::string& key, std::string& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return false;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return false;
-    ++p;
-    return parse_jstr(body, p, out);
+// Calls fn(pos) at the start of each element of the array starting at body[i].
+template <class Fn>
+static void for_json_array(const std::string& body, size_t i, Fn fn) {
+    ++i;
+    while (true) {
+        skip_ws(body, i);
+        if (i >= body.size() || body[i] == ']') return;
+        const size_t start = i;
+        fn(start);
+        json_skip_value(body, i);
+        skip_ws(body, i);
+        if (i <= start || i >= body.size() || body[i] != ',') return;
+        ++i;
+    }
+}
+
+static bool extract_json_string(const std::string& body, const std::string& key, std::string& out, size_t p = 0) {
+    std::string v;
+    if (!find_json_key(body, key, p) || !json_read_string(body, p, v)) return false;
+    out = std::move(v);
+    return true;
+}
+
+// Text given either as a string or as a list of strings or {"type":"text","text":...} parts.
+static bool extract_json_text(const std::string& body, const std::string& key, std::string& out,
+                              size_t p = 0, const char* sep = "") {
+    if (extract_json_string(body, key, out, p)) return true;
+    if (!find_json_key(body, key, p) || body[p] != '[') return false;
+    out.clear();
+    for_json_array(body, p, [&](size_t part) {
+        std::string text;
+        if (!json_read_string(body, part, text) && !extract_json_string(body, "text", text, part)) return;
+        if (!out.empty()) out += sep;
+        out += text;
+    });
+    return true;
 }
 
 static bool extract_json_bool(const std::string& body, const std::string& key, bool def) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return def;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return def;
-    ++p; skip_ws(body, p);
+    size_t p = 0;
+    if (!find_json_key(body, key, p)) return def;
     if (body.compare(p, 4, "true") == 0) return true;
     if (body.compare(p, 5, "false") == 0) return false;
     return def;
 }
 
 static double extract_json_num(const std::string& body, const std::string& key, double def) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return def;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return def;
-    ++p; skip_ws(body, p);
+    size_t p = 0;
+    if (!find_json_key(body, key, p)) return def;
     char* end = nullptr;
     double v = std::strtod(body.c_str() + p, &end);
     return (end != body.c_str() + p) ? v : def;
@@ -153,34 +171,16 @@ static double extract_json_num(const std::string& body, const std::string& key, 
 
 static std::vector<ChatMessage> extract_messages(const std::string& body) {
     std::vector<ChatMessage> msgs;
-    size_t p = body.find("\"messages\"");
-    if (p == std::string::npos) return msgs;
-    p = body.find('[', p);
-    if (p == std::string::npos) return msgs;
-    ++p;
-    while (p < body.size()) {
-        skip_ws(body, p);
-        if (p >= body.size() || body[p] == ']') break;
-        if (body[p] == ',') { ++p; continue; }
-        if (body[p] != '{') break;
-        size_t obj_start = p;
-        int depth = 0; bool in_s = false;
-        while (p < body.size()) {
-            char c = body[p++];
-            if (in_s) { if (c == '\\') ++p; else if (c == '"') in_s = false; }
-            else {
-                if (c == '"') in_s = true;
-                else if (c == '{') ++depth;
-                else if (c == '}') { if (--depth == 0) break; }
-            }
-        }
-        std::string obj = body.substr(obj_start, p - obj_start);
+    size_t p = 0;
+    if (!find_json_key(body, "messages", p) || body[p] != '[') return msgs;
+    for_json_array(body, p, [&](size_t obj) {
         ChatMessage m;
-        extract_json_string(obj, "role", m.role);
-        extract_json_string(obj, "content", m.content);
-        extract_json_string(obj, "reasoning_content", m.reasoning_content);
+        extract_json_string(body, "role", m.role, obj);
+        extract_json_text(body, "content", m.content, obj);
+        extract_json_string(body, "reasoning_content", m.reasoning_content, obj);
+        if (m.role == "developer") m.role = "system"; // OpenAI's newer name for it
         if (!m.role.empty()) msgs.push_back(std::move(m));
-    }
+    });
     return msgs;
 }
 
@@ -288,7 +288,8 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
         }
 
         SamplingParams sp;
-        sp.max_tokens  = static_cast<int>(extract_json_num(body, "max_tokens", 512));
+        sp.max_tokens  = static_cast<int>(extract_json_num(body, "max_completion_tokens",
+                                                           extract_json_num(body, "max_tokens", 512)));
         sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
         sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
         sp.seed        = static_cast<uint64_t>(extract_json_num(body, "seed", 42));
@@ -300,11 +301,11 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
 
         std::string prompt_str;
         if (is_comp) {
-            extract_json_string(body, "prompt", prompt_str);
+            extract_json_text(body, "prompt", prompt_str);
         } else {
             auto msgs = extract_messages(body);
             std::string sys_top;
-            if (is_anth && extract_json_string(body, "system", sys_top) && !sys_top.empty()) {
+            if (is_anth && extract_json_text(body, "system", sys_top, 0, "\n") && !sys_top.empty()) {
                 msgs.insert(msgs.begin(), ChatMessage{"system", sys_top, "", "", ""});
             }
             prompt_str = tok.apply_chat_template(msgs, reasoning_effort, "", true);

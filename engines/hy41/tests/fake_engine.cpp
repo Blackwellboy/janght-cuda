@@ -1,0 +1,50 @@
+// CPU stand-in for Hy41Engine, so the real server and tokenizer can be tested without a GPU.
+// Replays the token ids in $FAKE_REPLY (one line per request, the last line repeats) and
+// appends the prompt ids of each request to $FAKE_PROMPTS. $FAKE_DELAY_MS slows each token.
+#include "hy41_engine.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+
+namespace hy41 {
+struct Hy41Engine::Workspace {};
+namespace comm { DirectComm::~DirectComm() {} }
+namespace engram { struct EngramProvider::Impl {}; EngramProvider::EngramProvider() {} EngramProvider::~EngramProvider() {} }
+
+ModelWeights::~ModelWeights() {}
+Hy41Engine::Hy41Engine() {}
+Hy41Engine::~Hy41Engine() {}
+bool Hy41Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; return true; }
+void Hy41Engine::stop_workers() {}
+
+bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingParams& sp,
+                          std::vector<int32_t>& out, StepTiming* tm, std::function<bool(int32_t)> on_token) {
+    static int request = 0;
+    out.clear();
+    std::ofstream log(std::getenv("FAKE_PROMPTS"), std::ios::app);
+    for (int32_t id : prompt) log << id << ' ';
+    log << std::endl;
+
+    std::ifstream f(std::getenv("FAKE_REPLY"));
+    std::string line, next;
+    for (int i = 0; i <= request && std::getline(f, next); ++i) line = next;
+    ++request;
+    const char* delay = std::getenv("FAKE_DELAY_MS");
+    std::istringstream ids(line);
+    int32_t id;
+    while (ids >> id) {
+        if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
+        out.push_back(id);
+        if ((on_token && !on_token(id)) || id == kEosTokId || static_cast<int>(out.size()) >= sp.max_tokens) break;
+    }
+    if (tm) {
+        tm->prompt_tokens = static_cast<int>(prompt.size());
+        tm->generated_tokens = static_cast<int>(out.size());
+    }
+    return true;
+}
+} // namespace hy41
