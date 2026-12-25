@@ -589,7 +589,6 @@ bool Hy41Engine::dfly2_propose(
             }
 
             int32_t chosen = 0;
-            float prob = 1.0f;
             if (cfg_.world_size > 1) {
                 comm_.ring_allgather_raw(slot_logits, dfly_ws_->d_full_logits, static_cast<size_t>(weights_.vocab_loc()) * sizeof(float), stream_);
                 HY41_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), dfly_ws_->d_full_logits, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
@@ -597,10 +596,14 @@ bool Hy41Engine::dfly2_propose(
                 HY41_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), slot_logits, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             }
             HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-            sample_token_from_logits(host_logits.data(), kVocab, sp, rng_state, chosen, &prob);
+            float* probs = nullptr;
+            if (out_draft_probs) {
+                out_draft_probs->resize(static_cast<size_t>(step + 1) * kVocab);
+                probs = out_draft_probs->data() + static_cast<size_t>(step) * kVocab;
+            }
+            sample_token_from_logits(host_logits.data(), kVocab, sp, rng_state, chosen, probs);
 
             out_draft_toks.push_back(chosen);
-            if (out_draft_probs) out_draft_probs->push_back(prob);
             prev_tok = chosen;
         }
     }

@@ -7,6 +7,7 @@
 
 #define HY41_WITH_CUDA 1
 #include "hy41_engine.h"
+#include "hy41_sampling.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -147,17 +148,6 @@ struct DflyHeader {
     uint8_t pad[3];
     uint64_t rng_state;
 };
-
-static inline uint64_t splitmix64(uint64_t& x) {
-    uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
-}
-
-static inline float rand_u01(uint64_t& rng) {
-    return static_cast<float>((splitmix64(rng) >> 40) * (1.0 / 16777216.0));
-}
 
 static std::vector<float> make_inv_freq(float theta) {
     std::vector<float> f(kQkRopeDim / 2);
@@ -2381,68 +2371,16 @@ bool Hy41Engine::rollback_verify(int retained, int verify_n) {
 
 bool Hy41Engine::sample_token_from_logits(
     const float* logits, int vocab, const SamplingParams& params, uint64_t& rng_state,
-    int32_t& out_tok, float* out_prob)
+    int32_t& out_tok, float* out_probs)
 {
     if (params.temperature <= 1e-6f) {
-        int32_t best = 0;
-        float bv = logits[0];
-        for (int i = 1; i < vocab; ++i) {
-            if (logits[i] > bv) { bv = logits[i]; best = i; }
-        }
-        out_tok = best;
-        if (out_prob) *out_prob = 1.0f;
+        out_tok = static_cast<int32_t>(std::max_element(logits, logits + vocab) - logits);
         return true;
     }
-
-    const float inv_t = 1.0f / params.temperature;
-    float mx = logits[0];
-    for (int i = 1; i < vocab; ++i) if (logits[i] > mx) mx = logits[i];
-
-    std::vector<float> probs(vocab);
-    double sum = 0.0;
-    for (int i = 0; i < vocab; ++i) {
-        float p = std::exp((logits[i] - mx) * inv_t);
-        probs[i] = p;
-        sum += p;
-    }
-    const float inv_s = static_cast<float>(1.0 / sum);
-    for (int i = 0; i < vocab; ++i) probs[i] *= inv_s;
-
-    // Optional top-k / top-p filtering
-    if ((params.top_k > 0 && params.top_k < vocab) || params.top_p < 0.9999f) {
-        std::vector<int32_t> idx(vocab);
-        std::iota(idx.begin(), idx.end(), 0);
-        int keep = (params.top_k > 0 && params.top_k < vocab) ? params.top_k : std::min(vocab, 256);
-        std::partial_sort(idx.begin(), idx.begin() + keep, idx.end(),
-                          [&](int32_t a, int32_t b) { return probs[a] > probs[b]; });
-        float cum = 0.0f;
-        int cut = 0;
-        for (int i = 0; i < keep; ++i) {
-            cum += probs[idx[i]];
-            ++cut;
-            if (cum >= params.top_p) break;
-        }
-        float u = rand_u01(rng_state) * cum;
-        float c2 = 0.0f;
-        int32_t chosen = idx[0];
-        for (int i = 0; i < cut; ++i) {
-            c2 += probs[idx[i]];
-            if (u <= c2) { chosen = idx[i]; break; }
-        }
-        out_tok = chosen;
-        if (out_prob) *out_prob = probs[chosen] / std::max(cum, 1e-12f);
-        return true;
-    }
-
-    float u = rand_u01(rng_state);
-    float c = 0.0f;
-    int32_t chosen = vocab - 1;
-    for (int i = 0; i < vocab; ++i) {
-        c += probs[i];
-        if (u <= c) { chosen = i; break; }
-    }
-    out_tok = chosen;
-    if (out_prob) *out_prob = probs[chosen];
+    std::vector<float> own(out_probs ? 0 : vocab);
+    float* probs = out_probs ? out_probs : own.data();
+    sampling_probs(logits, vocab, params.temperature, params.top_k, params.top_p, probs);
+    out_tok = draw_token(probs, vocab, rng_state);
     return true;
 }
 
@@ -2531,7 +2469,7 @@ bool Hy41Engine::generate(
         } else {
             // 1. Try Zero-Cost Skeleton-SAM on long verbatim copies (>= 10 matching tokens, K <= 15 in <1 us, 0-ULP!)
             std::vector<int32_t> draft_toks;
-            std::vector<float> draft_probs;
+            std::vector<float> draft_probs; // [actual_k, kVocab]
             bool used_sam = false;
             const int rem_toks = params.max_tokens - static_cast<int>(out_ids.size());
             if (use_sam && rem_toks >= 5) {
@@ -2579,23 +2517,14 @@ bool Hy41Engine::generate(
                 }
                 bonus_tok = tgt_greedy[accepted];
             } else {
-                // Exact target distribution rejection sampling
+                // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h)
+                std::vector<float> p_tgt(kVocab);
                 for (int j = 0; j < actual_k; ++j) {
-                    const float* lg = logits_host.data() + static_cast<size_t>(j) * kVocab;
-                    float mx = lg[0];
-                    for (int v = 1; v < kVocab; ++v) if (lg[v] > mx) mx = lg[v];
-                    const float inv_t = 1.0f / params.temperature;
-                    double sum = 0.0;
-                    for (int v = 0; v < kVocab; ++v) sum += std::exp((lg[v] - mx) * inv_t);
-                    float p_tgt = static_cast<float>(std::exp((lg[draft_toks[j]] - mx) * inv_t) / sum);
-                    float p_dft = std::max(draft_probs[j], 1e-12f);
-                    if (rand_u01(rng) <= std::min(1.0f, p_tgt / p_dft)) {
-                        ++accepted;
-                    } else {
-                        // Resample from target distribution at rejection position j
-                        sample_token_from_logits(lg, kVocab, params, rng, bonus_tok);
-                        goto done_verify;
-                    }
+                    sampling_probs(logits_host.data() + static_cast<size_t>(j) * kVocab, kVocab,
+                                   params.temperature, params.top_k, params.top_p, p_tgt.data());
+                    if (!accept_draft(p_tgt.data(), draft_probs.data() + static_cast<size_t>(j) * kVocab, kVocab,
+                                      draft_toks[j], rng, bonus_tok)) goto done_verify;
+                    ++accepted;
                 }
                 sample_token_from_logits(logits_host.data() + static_cast<size_t>(actual_k) * kVocab, kVocab, params, rng, bonus_tok);
                 done_verify:;
