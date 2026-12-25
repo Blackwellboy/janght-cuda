@@ -58,9 +58,24 @@ _RE_PARAM = re.compile(
 _RE_TO_HDR = re.compile(r"(?:^|\s)to=([^\s<]+)")
 
 
+def _schema_types(schema: Any) -> set:
+    """JSON types a parameter schema allows, also for `"type": [..]` and `anyOf` / `oneOf` (optional fields)."""
+    if not isinstance(schema, dict):
+        return set()
+    t = schema.get("type")
+    types = {t} if isinstance(t, str) else set(t) if isinstance(t, list) else set()
+    for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
+        types |= _schema_types(sub) or {"any"}
+    return types
+
+
 def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any:
     val = raw
-    expected_type = schema.get("type") if isinstance(schema, dict) else None
+    types = _schema_types(schema)
+    if "null" in types and raw.strip() == "null":
+        return None
+    types.discard("null")
+    expected_type = types.pop() if len(types) == 1 else None
     if expected_type == "string":
         return val
     stripped = val.strip()
