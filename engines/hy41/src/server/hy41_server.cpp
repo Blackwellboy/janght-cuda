@@ -43,6 +43,7 @@ namespace hy41::server {
 namespace {
 
 static std::atomic<bool> g_stop{false};
+static constexpr int kClientTimeoutSec = 30; // no bytes read or accepted by the client for this long
 static void sig_handler(int) { g_stop.store(true); }
 
 // Length of the UTF-8 character at s[i]: 0 if it is not valid, -1 if the text ends inside it.
@@ -110,12 +111,19 @@ static bool send_all(int fd, const void* buf, size_t n) {
         ssize_t r = ::send(fd, p, n, MSG_NOSIGNAL);
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
+            ::shutdown(fd, SHUT_RDWR); // so later sends do not wait for this client again
             return false;
         }
         p += r;
         n -= static_cast<size_t>(r);
     }
     return true;
+}
+
+static bool client_gone(int fd) {
+    char c;
+    const ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
 static const char* http_status_text(int status) noexcept {
@@ -582,7 +590,7 @@ static void handle_client(int cfd, ServerState& st) {
         if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
     }
 
-    if (hdr_end == std::string::npos) return;
+    if (hdr_end == std::string::npos || req.size() < hdr_end + 4 + content_len) return; // gone, or silent for too long
     std::string head = req.substr(0, hdr_end);
     std::string body = req.substr(hdr_end + 4, content_len);
 
@@ -790,6 +798,7 @@ static void handle_client(int cfd, ServerState& st) {
     // Track active/queued prefill for the 4 ms zero-overhead Smooth SSE Token Pacer
     PrefillGuard pf_guard(st.active_prefills);
     std::lock_guard<std::mutex> lk(st.eng_mu);
+    if (g_stop.load() || client_gone(cfd)) return; // left while waiting for its turn
 
     const std::string think_end_tag = "</think:opensource>";
 
@@ -867,6 +876,7 @@ static void handle_client(int cfd, ServerState& st) {
         st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
             // Token 0 arrived: prefill is complete!
             pf_guard.mark_done();
+            if (g_stop.load()) return false;
             if (tid == kEosTokId) return true;
             std::string piece = st.tok.decode_token(tid);
 
@@ -962,6 +972,7 @@ static void handle_client(int cfd, ServerState& st) {
         if (stop_filter.active()) {
             st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
                 pf_guard.mark_done();
+                if (g_stop.load() || client_gone(cfd)) return false;
                 if (tid == kEosTokId) return true;
                 std::string piece = st.tok.decode_token(tid);
                 if (in_think && piece == think_end_tag) {
@@ -981,7 +992,7 @@ static void handle_client(int cfd, ServerState& st) {
         } else {
             st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t) -> bool {
                 pf_guard.mark_done();
-                return true;
+                return !g_stop.load() && !client_gone(cfd);
             });
         }
         pf_guard.mark_done();
@@ -1093,6 +1104,10 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
         int cfd = ::accept(lfd, nullptr, nullptr);
         if (cfd < 0) continue;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // A client that stops reading its stream would otherwise keep the engine from everyone else.
+        const struct timeval io_timeout{kClientTimeoutSec, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
 
         state.active_conns.fetch_add(1, std::memory_order_relaxed);
         std::thread([cfd, &state]() { handle_client(cfd, state); }).detach();
