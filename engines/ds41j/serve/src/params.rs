@@ -1222,14 +1222,35 @@ pub fn parse_responses_input(
                     }
                     "function_call_output" => {
                         let out_val = obj.get("output").unwrap_or(&Value::Null);
-                        let text = match out_val {
-                            Value::String(s) => s.clone(),
-                            Value::Null => String::new(),
-                            other => serde_json::to_string(other).unwrap_or_default(),
+                        // `output` is a string or a list of input_text / input_image parts.
+                        let is_parts = out_val.as_array().is_some_and(|parts| {
+                            !parts.is_empty()
+                                && parts.iter().all(|p| {
+                                    matches!(
+                                        p.get("type").and_then(|v| v.as_str()),
+                                        Some("input_text" | "output_text" | "text" | "input_image")
+                                    )
+                                })
+                        });
+                        let blocks = match out_val {
+                            Value::String(s) => vec![ContentBlock::Text(s.clone())],
+                            Value::Null => vec![ContentBlock::Text(String::new())],
+                            parts if is_parts => parse_content_blocks(
+                                parts,
+                                false,
+                                vision_enabled,
+                                true,
+                                None,
+                                None,
+                                &mut images,
+                            )?,
+                            other => vec![ContentBlock::Text(
+                                serde_json::to_string(other).unwrap_or_default(),
+                            )],
                         };
                         messages.push(ChatMessage {
                             role: ChatRole::Tool,
-                            blocks: vec![ContentBlock::Text(text)],
+                            blocks,
                             reasoning: None,
                             tool_calls: Vec::new(),
                         });

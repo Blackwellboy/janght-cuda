@@ -12,8 +12,8 @@ use janght_serve::dsml::{
 };
 use janght_serve::params::{
     clamp_max_tokens_to_context, default_openai_max_tokens, hash_cache_salt, parse_chat_conversation,
-    parse_json_strict, parse_sampling, parse_tool_choice, parse_tools, resolve_anthropic_thinking,
-    resolve_openai_thinking,
+    parse_json_strict, parse_responses_input, parse_sampling, parse_tool_choice, parse_tools,
+    resolve_anthropic_thinking, resolve_openai_thinking,
 };
 use janght_serve::template::{
     encode_messages_1214, strip_billing_headers, ChatMessage, ChatRole, ContentBlock,
@@ -764,4 +764,33 @@ fn test_pr53_completion_auto_breakpoint() {
     assert_eq!(completion_breakpoint_for(0, 1024, false, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, true, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, false, 500, 32768), 500);
+}
+
+#[test]
+fn test_responses_tool_output_parts_are_read_as_text_and_images() {
+    let parse = |output: Value, vision: bool| {
+        let v = json!({"input": [
+            {"role": "user", "content": "Look at the plot"},
+            {"type": "function_call", "call_id": "a", "name": "view_image", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": output}
+        ]});
+        parse_responses_input(v.as_object().unwrap(), vision).map(|(msgs, images)| {
+            let enc = encode_messages_1214(&msgs, &[], &ToolChoiceMode::Auto, false, 0, false).unwrap();
+            (enc.prompt.text, images.len())
+        })
+    };
+    let parts = json!([
+        {"type": "input_text", "text": "plot.png"},
+        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+    ]);
+    let (text, images) = parse(parts.clone(), true).unwrap();
+    assert!(!text.contains("base64"), "the picture went in as text: {text}");
+    assert!(text.contains(&format!("<tool_result>plot.png\n\n{IMAGE_PLACEHOLDER}</tool_result>")), "{text}");
+    assert_eq!(images, 1);
+    // Without --vision the client is told, as for a picture in any other place.
+    assert!(parse(parts, false).unwrap_err().contains("vision is disabled"));
+    // A tool that returns its own JSON list still gets it back as JSON.
+    let (text, _) = parse(json!([{"type": "file", "path": "a.txt"}, 3]), false).unwrap();
+    assert!(text.contains(r#"<tool_result>[{"type":"file","path":"a.txt"},3]</tool_result>"#), "{text}");
+    assert!(parse(json!("72F"), false).unwrap().0.contains("<tool_result>72F</tool_result>"));
 }
