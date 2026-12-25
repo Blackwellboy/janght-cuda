@@ -585,7 +585,7 @@ class MuseBackendClient:
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
-                    break
+                    return
                 try:
                     ev = json.loads(data_str)
                 except Exception:
@@ -596,6 +596,9 @@ class MuseBackendClient:
                     yield ("stats", ev)
                 elif "error" in ev:
                     yield ("error", str(ev["error"]))
+            yield ("error", "Backend closed the stream before the answer was finished")
+        except (OSError, http.client.HTTPException) as exc:
+            yield ("error", f"Backend unavailable: {exc}")
         finally:
             conn.close()
 
