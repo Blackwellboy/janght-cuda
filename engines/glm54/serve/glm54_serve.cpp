@@ -701,6 +701,13 @@ static void split_reasoning_and_tools(
     }
 }
 
+// The k-th tool call of reply `cid`, without the opening brace (a stream puts an "index" first).
+static std::string tool_call_fields(const std::string& cid, size_t k, const std::pair<std::string, std::string>& tc) {
+    return "\"id\":\"call_" + cid.substr(cid.rfind('-') + 1) + "_" + std::to_string(k) +
+           "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.first) +
+           "\",\"arguments\":\"" + json_escape(tc.second) + "\"}}";
+}
+
 static bool send_all(int fd, const void* data, size_t n) {
     const auto* p = static_cast<const char*>(data);
     size_t sent = 0;
@@ -807,14 +814,16 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 bool in_think;
                 bool client_gone;
                 std::string partial; // bytes of a character split across tokens
-            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}};
+                std::string held; // answer text that may be, or is, an unfinished <tool_call> block
+                size_t n_tools;
+            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0};
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
                 auto* ctx = static_cast<StreamCtx*>(u);
                 if (ctx->client_gone) return 1;
                 ctx->partial += ctx->tok->decode_token(tid, true);
                 std::string piece = take_utf8(ctx->partial, fin != 0);
-                if (!piece.empty()) {
+                if (!piece.empty() || (fin && !ctx->held.empty())) {
                     if (ctx->is_chat) {
                         std::string r_part, c_part;
                         if (ctx->in_think) {
@@ -829,11 +838,48 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         } else {
                             c_part = piece;
                         }
+                        // Hold a <tool_call> back until it is complete, then send it as tool_calls instead of text.
+                        std::string calls;
+                        ctx->held += c_part;
+                        c_part.clear();
+                        while (!ctx->held.empty()) {
+                            static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
+                            size_t at = ctx->held.find(kOpen);
+                            if (at == std::string::npos) {
+                                at = ctx->held.size();
+                                for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !fin; --n) {
+                                    if (ctx->held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
+                                }
+                                c_part += ctx->held.substr(0, at);
+                                ctx->held.erase(0, at);
+                                break;
+                            }
+                            c_part += ctx->held.substr(0, at);
+                            ctx->held.erase(0, at);
+                            const size_t end = ctx->held.find(kClose);
+                            if (end == std::string::npos) {
+                                if (fin) { c_part += ctx->held; ctx->held.clear(); }
+                                break;
+                            }
+                            std::string reasoning, content;
+                            std::vector<std::pair<std::string, std::string>> tcs;
+                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, reasoning, content, tcs);
+                            ctx->held.erase(0, end + kClose.size());
+                            for (const auto& tc : tcs) {
+                                if (!calls.empty()) calls += ",";
+                                calls += "{\"index\":" + std::to_string(ctx->n_tools) + "," + tool_call_fields(ctx->cid, ctx->n_tools, tc);
+                                ++ctx->n_tools;
+                            }
+                        }
                         std::string delta;
                         if (!r_part.empty()) delta += "\"reasoning_content\":\"" + json_escape(r_part) + "\"";
                         if (!c_part.empty()) {
                             if (!delta.empty()) delta += ",";
                             delta += "\"content\":\"" + json_escape(c_part) + "\"";
+                        }
+                        if (!calls.empty()) {
+                            if (!delta.empty()) delta += ",";
+                            delta += "\"tool_calls\":[" + calls + "]";
                         }
                         if (!delta.empty()) {
                             std::string ev = "data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
@@ -849,11 +895,12 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     }
                 }
                 if (fin) {
+                    const std::string fr = ctx->n_tools ? "tool_calls" : (glm54::is_eos_token(tid) ? "stop" : "length");
                     std::string fin_ev = ctx->is_chat
                         ? ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n")
                         : ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
-                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n");
                     send_all(ctx->cfd, fin_ev.data(), fin_ev.size());
                 }
                 return 0;
@@ -883,8 +930,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     oss << ",\"tool_calls\":[";
                     for (size_t k = 0; k < tcs.size(); ++k) {
                         if (k) oss << ",";
-                        oss << "{\"id\":\"call_" << k << "\",\"type\":\"function\",\"function\":{\"name\":\""
-                            << json_escape(tcs[k].first) << "\",\"arguments\":\"" << json_escape(tcs[k].second) << "\"}}";
+                        oss << "{" << tool_call_fields(cid, k, tcs[k]);
                     }
                     oss << "]";
                 }
