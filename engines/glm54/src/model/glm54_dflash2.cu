@@ -464,7 +464,7 @@ void k_df2_reduce_split8_top16(
 }
 
 // 5b. Extract local top-16 `(logit, global_id)` per draft row directly from BF16 shard logits (legacy fallback)!
-__global__ __launch_bounds__(256, 2)
+[[maybe_unused]] __global__ __launch_bounds__(256, 2)
 void k_df2_extract_top16_bf16(
     const __nv_bfloat16* __restrict__ logits,
     int depth, int vocab_loc, int vocab_off,
