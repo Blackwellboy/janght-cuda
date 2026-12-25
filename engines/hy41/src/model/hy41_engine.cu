@@ -2694,8 +2694,7 @@ int Hy41Engine::run_worker_loop() {
     std::vector<int32_t> dummy_draft;
     for (;;) {
         uint32_t op = 0;
-        if (!comm_.recv_op(&op)) return 0;
-        if (op == kOpShutdown) return 0;
+        if (!comm_.recv_op(&op) || op == kOpShutdown) { comm_.expect_close(); return 0; }
         if (op == kOpReset) {
             reset_sequence();
         } else if (op == kOpTruncate) {
@@ -2743,6 +2742,7 @@ int Hy41Engine::run_worker_loop() {
 
 void Hy41Engine::stop_workers() {
     if (cfg_.world_size > 1 && cfg_.rank == 0) {
+        comm_.expect_close();
         comm_.send_step(kOpShutdown);
     }
 }
