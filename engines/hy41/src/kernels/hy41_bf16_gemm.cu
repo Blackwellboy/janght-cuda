@@ -382,87 +382,56 @@ void k_mla_q_absorb_rope_small(
     }
 }
 
-// Prefill helper: split q_b [M, H, 256] -> q_nope_hm [H, M, 192] & q_pe [M, H, 64] (RoPE applied)
-__global__ __launch_bounds__(256)
+// Prefill helper: split q_b [M, H, 256] -> q_nope_hm [H, M, 192] & q_pe_hm [H, M, 64] (RoPE applied!)
+// 1 warp/head, 4 warps/CTA -> 100% thread utilization!
+__global__ __launch_bounds__(128)
 void k_mla_split_q_rope_hm(
     const __nv_bfloat16* __restrict__ q_b,
     const float* __restrict__ inv_freq,
     __nv_bfloat16* __restrict__ q_nope_hm,
-    __nv_bfloat16* __restrict__ q_pe,
+    __nv_bfloat16* __restrict__ q_pe_hm,
     int M, int H, int pos_offset)
 {
-    const int h = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + warp;
     const int m = blockIdx.y;
-    const int tid = threadIdx.x;
     if (h >= H || m >= M) return;
     const __nv_bfloat16* src = q_b + (static_cast<size_t>(m) * H + h) * kQkHeadDim;
-    if (tid < 24) {
-        reinterpret_cast<uint4*>(q_nope_hm)[(static_cast<size_t>(h) * M + m) * 24 + tid] =
-            reinterpret_cast<const uint4*>(src)[tid];
+    if (lane < 24) {
+        reinterpret_cast<uint4*>(q_nope_hm)[(static_cast<size_t>(h) * M + m) * 24 + lane] =
+            reinterpret_cast<const uint4*>(src)[lane];
     }
-    if (tid < 32) {
-        const float pos = static_cast<float>(pos_offset + m);
-        float s, c;
-        sincosf(pos * __ldg(&inv_freq[tid]), &s, &c);
-        const float xe = __bfloat162float(src[kQkNopeDim + tid * 2]);
-        const float xo = __bfloat162float(src[kQkNopeDim + tid * 2 + 1]);
-        __nv_bfloat16* dst_pe = q_pe + (static_cast<size_t>(m) * H + h) * kQkRopeDim;
-        dst_pe[tid * 2]     = __float2bfloat16_rn(xe * c - xo * s);
-        dst_pe[tid * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
-    }
+    const float pos = static_cast<float>(pos_offset + m);
+    float s, c;
+    sincosf(pos * __ldg(&inv_freq[lane]), &s, &c);
+    const float xe = __bfloat162float(src[kQkNopeDim + lane * 2]);
+    const float xo = __bfloat162float(src[kQkNopeDim + lane * 2 + 1]);
+    __nv_bfloat16* dst_pe = q_pe_hm + (static_cast<size_t>(h) * M + m) * kQkRopeDim;
+    dst_pe[lane * 2]     = __float2bfloat16_rn(xe * c - xo * s);
+    dst_pe[lane * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
 }
 
-// Transpose [H, M, D] -> [M, H, D] (D divisible by 8)
-__global__ __launch_bounds__(256)
-void k_transpose_hm_to_mh(
-    const __nv_bfloat16* __restrict__ src_hm,
-    __nv_bfloat16* __restrict__ dst_mh,
-    int M, int H, int D)
-{
-    const int h = blockIdx.x;
-    const int m = blockIdx.y;
-    const int d8 = D >> 3;
-    if (h >= H || m >= M) return;
-    const uint4* sp = reinterpret_cast<const uint4*>(src_hm) + (static_cast<size_t>(h) * M + m) * d8;
-    uint4* dp = reinterpret_cast<uint4*>(dst_mh) + (static_cast<size_t>(m) * H + h) * d8;
-    for (int i = threadIdx.x; i < d8; i += 256) dp[i] = sp[i];
-}
-
-// Transpose [M, H, D] -> [H, M, D]
-__global__ __launch_bounds__(256)
-void k_transpose_mh_to_hm(
-    const __nv_bfloat16* __restrict__ src_mh,
-    __nv_bfloat16* __restrict__ dst_hm,
-    int M, int H, int D)
-{
-    const int h = blockIdx.x;
-    const int m = blockIdx.y;
-    const int d8 = D >> 3;
-    if (h >= H || m >= M) return;
-    const uint4* sp = reinterpret_cast<const uint4*>(src_mh) + (static_cast<size_t>(m) * H + h) * d8;
-    uint4* dp = reinterpret_cast<uint4*>(dst_hm) + (static_cast<size_t>(h) * M + m) * d8;
-    for (int i = threadIdx.x; i < d8; i += 256) dp[i] = sp[i];
-}
-
-// Transpose [H, M, 256] -> [M, H, 256] fused with * sigmoid(gate[M, H, 256])
-__global__ __launch_bounds__(256)
+// Transpose [H, M, 256] -> [M, H, 256] fused with * sigmoid(gate[M, H, 256]) (4 warps = 4 heads/CTA!)
+__global__ __launch_bounds__(128)
 void k_transpose_hm_gate_mh(
     const __nv_bfloat16* __restrict__ src_hm,
     const __nv_bfloat16* __restrict__ gate_mh,
     __nv_bfloat16* __restrict__ dst_mh,
     int M, int H)
 {
-    const int h = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 4 + warp;
     const int m = blockIdx.y;
-    const int tid = threadIdx.x;
-    if (h >= H || m >= M || tid >= 32) return; // 256/8 = 32
-    const uint4 sv = reinterpret_cast<const uint4*>(src_hm)[(static_cast<size_t>(h) * M + m) * 32 + tid];
-    const uint4 gv = reinterpret_cast<const uint4*>(gate_mh)[(static_cast<size_t>(m) * H + h) * 32 + tid];
+    if (h >= H || m >= M) return; // 256/8 = 32 lanes exact!
+    const uint4 sv = reinterpret_cast<const uint4*>(src_hm)[(static_cast<size_t>(h) * M + m) * 32 + lane];
+    const uint4 gv = reinterpret_cast<const uint4*>(gate_mh)[(static_cast<size_t>(m) * H + h) * 32 + lane];
     float sf[8], gf[8], ov[8];
     unpack8(sv, sf); unpack8(gv, gf);
     #pragma unroll
     for (int k = 0; k < 8; ++k) ov[k] = sf[k] * sigmoid_f32(gf[k]);
-    reinterpret_cast<uint4*>(dst_mh)[(static_cast<size_t>(m) * H + h) * 32 + tid] = pack8(ov);
+    reinterpret_cast<uint4*>(dst_mh)[(static_cast<size_t>(m) * H + h) * 32 + lane] = pack8(ov);
 }
 
 // Small-M (M <= 16) fused Out_lat[M, H, 512] @ W_UV[H, 256, 512]^T * sigmoid(gate[M, H, 256]) -> Attn_out[M, H, 256]
@@ -597,7 +566,8 @@ void launch_mla_q_absorb_rope(
         k_mla_q_absorb_rope_small<<<dim3(kKvLoraRank / 4, H, M), 128, 0, stream>>>(
             d_q_b, d_w_uk, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset);
     } else {
-        k_mla_split_q_rope_hm<<<dim3(H, M), 256, 0, stream>>>(
+        // Native [H, M, D] prefill layout — ZERO transposes needed before FlashMLA!
+        k_mla_split_q_rope_hm<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(
             d_q_b, d_inv_freq, d_q_nope_tmp, d_q_pe, M, H, pos_offset);
         float alpha = 1.0f, beta = 0.0f;
         cublasSetStream(cublas, stream);
@@ -608,9 +578,9 @@ void launch_mla_q_absorb_rope(
             d_w_uk, CUDA_R_16BF, kQkNopeDim, static_cast<long long>(kKvLoraRank) * kQkNopeDim,
             d_q_nope_tmp, CUDA_R_16BF, kQkNopeDim, static_cast<long long>(M) * kQkNopeDim,
             &beta,
-            d_q_abs_tmp, CUDA_R_16BF, kKvLoraRank, static_cast<long long>(M) * kKvLoraRank,
+            d_q_abs, CUDA_R_16BF, kKvLoraRank, static_cast<long long>(M) * kKvLoraRank,
             H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        k_transpose_hm_to_mh<<<dim3(H, M), 256, 0, stream>>>(d_q_abs_tmp, d_q_abs, M, H, kKvLoraRank);
+        (void)d_q_abs_tmp;
     }
 }
 
@@ -624,7 +594,7 @@ void launch_mla_v_unembed_gate(
         k_mla_v_unembed_gate_small<<<dim3(kVHeadDim / 4, H, M), 128, 0, stream>>>(
             d_out_lat, d_w_uv, d_gate, d_attn_out, M, H);
     } else {
-        k_transpose_mh_to_hm<<<dim3(H, M), 256, 0, stream>>>(d_out_lat, d_lat_tmp, M, H, kKvLoraRank);
+        // Native [H, M, 512] input straight from FlashMLA -> cuBLAS StridedBatched -> fused transpose+gate!
         float alpha = 1.0f, beta = 0.0f;
         cublasSetStream(cublas, stream);
         cublasGemmStridedBatchedEx(
@@ -632,11 +602,12 @@ void launch_mla_v_unembed_gate(
             kVHeadDim, M, kKvLoraRank,
             &alpha,
             d_w_uv, CUDA_R_16BF, kKvLoraRank, static_cast<long long>(kVHeadDim) * kKvLoraRank,
-            d_lat_tmp, CUDA_R_16BF, kKvLoraRank, static_cast<long long>(M) * kKvLoraRank,
+            d_out_lat, CUDA_R_16BF, kKvLoraRank, static_cast<long long>(M) * kKvLoraRank,
             &beta,
             d_out_tmp, CUDA_R_16BF, kVHeadDim, static_cast<long long>(M) * kVHeadDim,
             H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        k_transpose_hm_gate_mh<<<dim3(H, M), 256, 0, stream>>>(d_out_tmp, d_gate, d_attn_out, M, H);
+        k_transpose_hm_gate_mh<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(d_out_tmp, d_gate, d_attn_out, M, H);
+        (void)d_lat_tmp;
     }
 }
 

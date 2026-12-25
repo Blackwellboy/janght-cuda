@@ -216,7 +216,13 @@ int main(int argc, char** argv) {
             std::vector<int32_t> out;
             StepTiming t_cold{}, t_rep{};
             engine.reset_sequence();
+            engine.reset_profile();
             engine.generate(p, sp, out, &t_cold);
+            if (cfg.profile_layers && plen == prefill_lens[0]) {
+                auto pr = engine.get_profile();
+                std::printf("  [Prefill %d Profile] engram=%.1fms ihc=%.1fms attn=%.1fms moe=%.1fms comm=%.1fms lm=%.1fms (chunks=%d)\n",
+                            plen, pr.engram_ms, pr.ihc_ms, pr.attn_ms, pr.moe_ms, pr.comm_ms, pr.lm_ms, pr.steps);
+            }
             // Replay exact same prompt -> hits prefix cache!
             engine.generate(p, sp, out, &t_rep);
             std::printf("[Prefill %5d] Cold=%.1f tok/s (TTFT=%.2fs) | Replay TTFT=%.3fs (cached=%d/%d)\n",

@@ -412,150 +412,73 @@ void k_ihc_splitk_finish_norm(
     }
 }
 
-// Single-dispatch 1-CTA/row fused Super-iHC for Prefill (M > 16)
+// 16-row-tiled Prefill Super-iHC projection (M > 16): reads fn[8, 12288] ONCE per 16 rows (16x less fn traffic!)
 template <bool DO_POST>
 __global__ __launch_bounds__(256)
-void k_ihc_row_fused_norm(
+void k_ihc_prefill_proj_m16(
     const __nv_bfloat16* __restrict__ hc_in,
     const __nv_bfloat16* __restrict__ branch,
     const float* __restrict__ old_post,
     const float* __restrict__ fn,
-    const float* __restrict__ base,
-    const float* __restrict__ scale,
-    const __nv_bfloat16* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ hc_out,
-    __nv_bfloat16* __restrict__ normed_out,
-    float* __restrict__ post_out,
-    int M, int dim, int gates,
-    float rms_eps, float gate_eps, float magnitude, float norm_eps)
+    float* __restrict__ partial, // [M, 9, proj_blocks]
+    int M, int dim, int gates, int proj_blocks)
 {
-    const int row = blockIdx.x;
-    if (row >= M) return;
-    const int tid = threadIdx.x;
+    const int blk = blockIdx.x;
+    const int m0  = blockIdx.y * 16;
+    if (blk >= proj_blocks || m0 >= M) return;
+    const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int dim8 = dim >> 3;
     const int width = 4 * dim;
-    const int width4 = width >> 2;
+    const int k = blk * 256 + tid;
+    const bool in = (k < width);
+    const int c = k / dim;
+    const int d = k - c * dim;
 
-    float pg[4] = {0, 0, 0, 0};
-    if constexpr (DO_POST) {
-        float4 p4 = reinterpret_cast<const float4*>(old_post)[row];
-        pg[0] = p4.x; pg[1] = p4.y; pg[2] = p4.z; pg[3] = p4.w;
+    // Load fn[0..gates-1, k] ONCE into registers and reuse across all 16 rows!
+    float fv[8];
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        fv[g] = (in && g < gates) ? __ldg(&fn[static_cast<size_t>(g) * width + k]) : 0.0f;
     }
 
-    __shared__ float sh_red[9][8];
-    __shared__ float g_sh[8];
-    __shared__ float sq_sh[8];
-
-    float sq_acc = 0.0f;
-    float d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
-
-    const uint4* hp = reinterpret_cast<const uint4*>(hc_in) + static_cast<size_t>(row) * 4 * dim8;
-    const uint4* bp = DO_POST ? (reinterpret_cast<const uint4*>(branch) + static_cast<size_t>(row) * dim8) : nullptr;
-    uint4* op_hc = DO_POST ? (reinterpret_cast<uint4*>(hc_out) + static_cast<size_t>(row) * 4 * dim8) : nullptr;
-    const float4* fp = reinterpret_cast<const float4*>(fn);
-
-    for (int i = tid; i < dim8; i += 256) {
-        float bv[8];
-        if constexpr (DO_POST) unpack8_bf16(bp[i], bv);
-        #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            float xv[8];
-            unpack8_bf16(hp[c * dim8 + i], xv);
+    __shared__ float sm[9][8];
+    const int mn = min(16, M - m0);
+    for (int mr = 0; mr < mn; ++mr) {
+        const int row = m0 + mr;
+        float xval = 0.0f;
+        if (in) {
+            const size_t xidx = static_cast<size_t>(row) * width + k;
             if constexpr (DO_POST) {
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) xv[k] += pg[c] * bv[k];
-                uint4 yt = pack8_bf16(xv);
-                op_hc[c * dim8 + i] = yt;
-                unpack8_bf16(yt, xv);
-            }
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) sq_acc = fmaf(xv[k], xv[k], sq_acc);
-
-            const int col4 = (c * dim8 + i) * 2;
-            auto accum_g = [&](int g, float& acc) {
-                float4 f0 = __ldg(&fp[static_cast<size_t>(g) * width4 + col4]);
-                float4 f1 = __ldg(&fp[static_cast<size_t>(g) * width4 + col4 + 1]);
-                acc = fmaf(xv[0], f0.x, fmaf(xv[1], f0.y, fmaf(xv[2], f0.z, fmaf(xv[3], f0.w, acc))));
-                acc = fmaf(xv[4], f1.x, fmaf(xv[5], f1.y, fmaf(xv[6], f1.z, fmaf(xv[7], f1.w, acc))));
-            };
-            accum_g(0, d0); accum_g(1, d1); accum_g(2, d2); accum_g(3, d3);
-            if (gates > 4) {
-                accum_g(4, d4); accum_g(5, d5); accum_g(6, d6); accum_g(7, d7);
+                float xv = __bfloat162float(hc_in[xidx]);
+                float bv = __bfloat162float(branch[static_cast<size_t>(row) * dim + d]);
+                float pg = old_post[row * 4 + c];
+                __nv_bfloat16 y = __float2bfloat16_rn(xv + pg * bv);
+                hc_out[xidx] = y;
+                xval = __bfloat162float(y);
+            } else {
+                xval = __bfloat162float(hc_in[xidx]);
             }
         }
-    }
-
-    sq_acc = warp_sum(sq_acc);
-    d0 = warp_sum(d0); d1 = warp_sum(d1); d2 = warp_sum(d2); d3 = warp_sum(d3);
-    if (gates > 4) { d4 = warp_sum(d4); d5 = warp_sum(d5); d6 = warp_sum(d6); d7 = warp_sum(d7); }
-    if (lane == 0) {
-        sh_red[8][warp] = sq_acc;
-        sh_red[0][warp] = d0; sh_red[1][warp] = d1; sh_red[2][warp] = d2; sh_red[3][warp] = d3;
-        if (gates > 4) {
-            sh_red[4][warp] = d4; sh_red[5][warp] = d5; sh_red[6][warp] = d6; sh_red[7][warp] = d7;
+        float sq = warp_sum(xval * xval);
+        if (lane == 0) sm[8][warp] = sq;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if (g < gates) {
+                float dg = warp_sum(xval * fv[g]);
+                if (lane == 0) sm[g][warp] = dg;
+            }
         }
-    }
-    __syncthreads();
-    if (warp == 0 && lane < 9) {
-        float tot = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) tot += sh_red[lane][w];
-        sh_red[lane][0] = tot;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        const float inv = rsqrtf(sh_red[8][0] / static_cast<float>(width) + rms_eps);
-        for (int g = 0; g < gates; ++g) {
-            float v = sigmoid_f32((sh_red[g][0] * inv) * scale[g >> 2] + base[g]);
-            float gv = ((g >= 4) ? magnitude : 1.0f) * v + gate_eps;
-            g_sh[g] = gv;
-            if (g >= 4 && post_out) post_out[row * 4 + (g - 4)] = gv;
+        __syncthreads();
+        if (warp == 0 && lane < 9) {
+            float tot = sm[lane][0] + sm[lane][1] + sm[lane][2] + sm[lane][3] +
+                        sm[lane][4] + sm[lane][5] + sm[lane][6] + sm[lane][7];
+            if (lane == 8 || lane < gates) {
+                partial[(static_cast<size_t>(row) * 9 + lane) * proj_blocks + blk] = tot;
+            }
         }
-    }
-    __syncthreads();
-
-    const float g0 = g_sh[0], g1 = g_sh[1], g2 = g_sh[2], g3 = g_sh[3];
-    const uint4* xp = DO_POST ? op_hc : hp;
-    const uint4* wp = reinterpret_cast<const uint4*>(norm_w);
-    uint4* op = reinterpret_cast<uint4*>(normed_out) + static_cast<size_t>(row) * dim8;
-
-    uint4 cached[2];
-    float usq = 0.0f;
-    int slot = 0;
-    for (int i = tid; i < dim8; i += 256, ++slot) {
-        float x0[8], x1[8], x2[8], x3[8], u[8];
-        unpack8_bf16(xp[0 * dim8 + i], x0);
-        unpack8_bf16(xp[1 * dim8 + i], x1);
-        unpack8_bf16(xp[2 * dim8 + i], x2);
-        unpack8_bf16(xp[3 * dim8 + i], x3);
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
-        uint4 uv = pack8_bf16(u);
-        if (slot < 2) cached[slot] = uv;
-        unpack8_bf16(uv, u);
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) usq = fmaf(u[k], u[k], usq);
-    }
-    usq = warp_sum(usq);
-    if (lane == 0) sq_sh[warp] = usq;
-    __syncthreads();
-    if (tid == 0) {
-        float tot = sq_sh[0] + sq_sh[1] + sq_sh[2] + sq_sh[3] + sq_sh[4] + sq_sh[5] + sq_sh[6] + sq_sh[7];
-        sq_sh[0] = rsqrtf(tot / static_cast<float>(dim) + norm_eps);
-    }
-    __syncthreads();
-    const float ninv = sq_sh[0];
-
-    slot = 0;
-    for (int i = tid; i < dim8; i += 256, ++slot) {
-        float uf[8], wv[8], ov[8];
-        unpack8_bf16(cached[slot], uf);
-        unpack8_bf16(__ldg(&wp[i]), wv);
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) ov[k] = bf16_round_f32(uf[k] * ninv) * wv[k];
-        op[i] = pack8_bf16(ov);
+        __syncthreads();
     }
 }
 
@@ -1109,18 +1032,17 @@ void launch_ihc_pre_norm(
     float rms_eps, float gate_eps, float magnitude, float norm_eps,
     cudaStream_t stream)
 {
+    const int pb = (4 * dim + 255) / 256; // 48 blocks for dim=3072 -> saturates all 48 GB10 SMs!
     if (M <= 16) {
-        const int pb = (4 * dim + 255) / 256; // 48 blocks for dim=3072 -> saturates all 48 GB10 SMs!
         k_ihc_splitk_proj<false><<<dim3(pb, M), 256, 0, stream>>>(
             d_hc_in, nullptr, nullptr, d_fn, nullptr, d_scratch, M, dim, gates, pb);
-        k_ihc_splitk_finish_norm<<<M, 256, 0, stream>>>(
-            d_hc_in, d_scratch, d_base, d_scale, d_norm_w, d_normed_out, d_post_gates,
-            M, dim, gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
     } else {
-        k_ihc_row_fused_norm<false><<<M, 256, 0, stream>>>(
-            d_hc_in, nullptr, nullptr, d_fn, d_base, d_scale, d_norm_w,
-            nullptr, d_normed_out, d_post_gates, M, dim, gates, rms_eps, gate_eps, magnitude, norm_eps);
+        k_ihc_prefill_proj_m16<false><<<dim3(pb, (M + 15) / 16), 256, 0, stream>>>(
+            d_hc_in, nullptr, nullptr, d_fn, nullptr, d_scratch, M, dim, gates, pb);
     }
+    k_ihc_splitk_finish_norm<<<M, 256, 0, stream>>>(
+        d_hc_in, d_scratch, d_base, d_scale, d_norm_w, d_normed_out, d_post_gates,
+        M, dim, gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
 }
 
 void launch_super_ihc_post_pre_norm(
@@ -1134,18 +1056,17 @@ void launch_super_ihc_post_pre_norm(
     float rms_eps, float gate_eps, float magnitude, float norm_eps,
     cudaStream_t stream)
 {
+    const int pb = (4 * dim + 255) / 256;
     if (M <= 16) {
-        const int pb = (4 * dim + 255) / 256;
         k_ihc_splitk_proj<true><<<dim3(pb, M), 256, 0, stream>>>(
             d_hc_in, d_branch, d_old_post, d_next_fn, d_hc_out, d_scratch, M, dim, next_gates, pb);
-        k_ihc_splitk_finish_norm<<<M, 256, 0, stream>>>(
-            d_hc_out, d_scratch, d_next_base, d_next_scale, d_next_norm_w, d_normed_out, d_new_post,
-            M, dim, next_gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
     } else {
-        k_ihc_row_fused_norm<true><<<M, 256, 0, stream>>>(
-            d_hc_in, d_branch, d_old_post, d_next_fn, d_next_base, d_next_scale, d_next_norm_w,
-            d_hc_out, d_normed_out, d_new_post, M, dim, next_gates, rms_eps, gate_eps, magnitude, norm_eps);
+        k_ihc_prefill_proj_m16<true><<<dim3(pb, (M + 15) / 16), 256, 0, stream>>>(
+            d_hc_in, d_branch, d_old_post, d_next_fn, d_hc_out, d_scratch, M, dim, next_gates, pb);
     }
+    k_ihc_splitk_finish_norm<<<M, 256, 0, stream>>>(
+        d_hc_out, d_scratch, d_next_base, d_next_scale, d_next_norm_w, d_normed_out, d_new_post,
+        M, dim, next_gates, pb, rms_eps, gate_eps, magnitude, norm_eps);
 }
 
 void launch_engram_head_norm(

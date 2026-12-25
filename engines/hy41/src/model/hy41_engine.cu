@@ -367,6 +367,10 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     alloc(ws_->moe_sc.d_sorted_pairs, static_cast<size_t>(max_m) * kTopK);
     alloc(ws_->moe_sc.d_active_exps, kNumRoutedExperts);
     alloc(ws_->moe_sc.d_num_active, 1);
+    const size_t max_act_k = std::max<size_t>(kLatentDim, moe_inter_loc);
+    alloc(ws_->moe_sc.d_act_fp4, static_cast<size_t>(max_m) * kTopK * (max_act_k / 2));
+    alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
+    alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
     alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
     alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(16) * kTopK * kLatentDim);
 

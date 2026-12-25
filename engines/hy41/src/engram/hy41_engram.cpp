@@ -173,7 +173,7 @@ struct UringCtx {
 
         // Each read needs at most 2 * dio_align bytes (row can span a dio_align boundary!)
         slot_stride = std::max<uint32_t>(4096u, 2u * dio_align);
-        max_inflight = std::min<uint32_t>(qdepth, 64u);
+        max_inflight = std::min<uint32_t>(qdepth, 128u);
         reg_buf_sz = static_cast<size_t>(max_inflight) * slot_stride;
         if (::posix_memalign(&reg_buf, 4096, reg_buf_sz) != 0) {
             reg_buf = nullptr; destroy(); return false;
@@ -293,6 +293,9 @@ struct EngramProvider::Impl {
         std::shared_ptr<PrefetchJob> job;
         int slot;
         std::vector<uint32_t> row_ids;
+        size_t begin = 0;
+        size_t end   = 0;
+        std::shared_ptr<std::atomic<int>> remaining;
     };
     std::deque<WorkItem> queue;
     std::vector<std::thread> workers;
@@ -314,7 +317,7 @@ struct EngramProvider::Impl {
         uint32_t align_max = 512;
         for (int s = 0; s < kNumEngramLayers; ++s)
             if (dio_fd[s] >= 0) align_max = std::max(align_max, dio_align[s]);
-        bool has_ring = ring.init(64, align_max);
+        bool has_ring = ring.init(128, align_max);
 
         std::vector<uint32_t> miss_rows;
         std::vector<size_t>   miss_pos;
@@ -331,16 +334,16 @@ struct EngramProvider::Impl {
             }
 
             const int s = item.slot;
-            const size_t n_rows = item.row_ids.size();
+            const size_t b0 = item.begin;
+            const size_t b1 = item.end;
             auto& dst = item.job->out[s];
-            dst.resize(n_rows * kEngramHeadDim);
 
             miss_rows.clear();
             miss_pos.clear();
             uint64_t hits = 0;
 
-            for (size_t i = 0; i < n_rows; ++i) {
-                uint32_t rid = item.row_ids[i];
+            for (size_t i = b0; i < b1; ++i) {
+                uint32_t rid = item.row_ids[i - b0];
                 uint64_t key = (static_cast<uint64_t>(s) << 32) | rid;
                 if (lru[(rid ^ (rid >> 7)) & (kLruShards - 1)].get(key, dst.data() + i * kEngramHeadDim)) {
                     ++hits;
@@ -349,11 +352,10 @@ struct EngramProvider::Impl {
                     miss_pos.push_back(i);
                 }
             }
-            stat_lookups.fetch_add(n_rows, std::memory_order_relaxed);
+            stat_lookups.fetch_add(b1 - b0, std::memory_order_relaxed);
             stat_hits.fetch_add(hits, std::memory_order_relaxed);
 
             if (!miss_rows.empty() && buf_fd[s] >= 0) {
-                // Deduplicate misses within this span
                 std::vector<uint32_t> uniq_rows;
                 std::vector<size_t> compact_idx(miss_rows.size());
                 std::unordered_map<uint32_t, size_t> seen;
@@ -391,11 +393,11 @@ struct EngramProvider::Impl {
                 }
             }
 
-            {
+            if (item.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 std::lock_guard<std::mutex> lk(q_mu);
                 item.job->ready[s].store(true, std::memory_order_release);
+                done_cv.notify_all();
             }
-            done_cv.notify_all();
         }
         ring.destroy();
     }
@@ -571,7 +573,22 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         for (int s = 0; s < kNumEngramLayers; ++s) {
             if (local_has_[s]) {
-                impl_->queue.push_back(Impl::WorkItem{job, s, span.rows[s]});
+                const size_t n_rows = span.rows[s].size();
+                job->out[s].resize(n_rows * kEngramHeadDim);
+                // Shard large prefill spans across 4 parallel io_uring workers (4x NVMe IOPS!)
+                const size_t n_shards = (n_rows >= 512) ? 4 : 1;
+                auto rem = std::make_shared<std::atomic<int>>(static_cast<int>(n_shards));
+                const size_t chunk = (n_rows + n_shards - 1) / n_shards;
+                for (size_t sh = 0; sh < n_shards; ++sh) {
+                    size_t b0 = sh * chunk;
+                    size_t b1 = std::min(n_rows, b0 + chunk);
+                    if (b0 >= b1) {
+                        if (rem->fetch_sub(1, std::memory_order_acq_rel) == 1) job->ready[s].store(true);
+                        continue;
+                    }
+                    std::vector<uint32_t> sub(span.rows[s].begin() + b0, span.rows[s].begin() + b1);
+                    impl_->queue.push_back(Impl::WorkItem{job, s, std::move(sub), b0, b1, rem});
+                }
             } else {
                 job->ready[s].store(true);
             }

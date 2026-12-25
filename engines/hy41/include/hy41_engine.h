@@ -28,7 +28,7 @@ struct EngineConfig {
     int         rank           = 0;
     int         world_size     = 1; // 1, 2, or 4
     int         max_seq_len    = 65536;
-    int         prefill_chunk  = 512;
+    int         prefill_chunk  = 2048;
     bool        enable_dfly2   = true;
     int         dfly_draft_k   = 7;    // 1..7 (default 7 for DFly2.1)
     bool        dfly_fuse012   = true;
@@ -104,7 +104,7 @@ struct DsaLayerState {
 };
 
 struct SwaLayerState {
-    static constexpr int kRingCap = 2048; // >= 512 + max_chunk(1024) + 64 (zero overwrite!)
+    static constexpr int kRingCap = 4096; // >= 512 + max_chunk(2048) + 64 (zero overwrite!)
     __nv_bfloat16* d_c_kv = nullptr;      // [kRingCap, 512]
     __nv_bfloat16* d_k_pe = nullptr;      // [kRingCap, 64]
     int            len    = 0;
