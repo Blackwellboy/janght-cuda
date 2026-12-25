@@ -315,6 +315,17 @@ warn_if_open_bind() {
     fi
 }
 
+# PID of the server in the PID file, if it is still ours. After a reboot or a crash
+# the number can belong to any other program. " (deleted)": rebuilt since the start.
+server_pid() {
+    local pid exe
+    pid="$(cat "${PID_FILE}" 2>/dev/null)" || return 1
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    exe="$(readlink "/proc/${pid}/exe" 2>/dev/null)" || return 1
+    [[ "${exe% (deleted)}" == */janght-serve ]] || return 1
+    echo "${pid}"
+}
+
 cmd_start() {
     local orig_args=("$@")
     local profile="auto"
@@ -407,7 +418,7 @@ cmd_start() {
     fi
 
     # Stop any existing managed instance gracefully before starting to avoid bind conflicts
-    if [[ -f "${PID_FILE}" ]] && kill -0 "$(cat "${PID_FILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
+    if server_pid >/dev/null; then
         cmd_stop --pid-file "${PID_FILE}" || true
     fi
 
@@ -524,8 +535,7 @@ cmd_stop() {
     done
     if [[ -f "${PID_FILE}" ]]; then
         local pid
-        pid="$(cat "${PID_FILE}")"
-        if kill -0 "${pid}" 2>/dev/null; then
+        if pid="$(server_pid)"; then
             echo "[janght-rtxpro] Stopping janght-serve PID ${pid}..."
             kill -TERM "${pid}"
             for _ in $(seq 1 30); do
@@ -576,11 +586,10 @@ cmd_status() {
     print_gpu_telemetry
     if [[ -f "${PID_FILE}" ]]; then
         local pid
-        pid="$(cat "${PID_FILE}")"
-        if kill -0 "${pid}" 2>/dev/null; then
+        if pid="$(server_pid)"; then
             echo "[janght-rtxpro] Server RUNNING (PID ${pid}, port ${port})"
         else
-            echo "[janght-rtxpro] Stale PID file (${pid} not running)"
+            echo "[janght-rtxpro] Stale PID file (server not running)"
         fi
     else
         echo "[janght-rtxpro] Server STOPPED"
