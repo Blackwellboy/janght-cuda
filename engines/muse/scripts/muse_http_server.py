@@ -788,12 +788,26 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
         return False
 
+    _NUMERIC_PARAMS = {
+        "max_tokens": int, "max_completion_tokens": int, "top_k": int, "seed": int,
+        "temperature": float, "top_p": float, "min_p": float,
+    }
+
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         cl = int(self.headers.get("Content-Length", "0") or "0")
         raw = self.rfile.read(cl) if cl > 0 else b"{}"
         try:
             obj = json.loads(raw.decode("utf-8"))
-            return obj if isinstance(obj, dict) else None
+            if not isinstance(obj, dict):
+                raise ValueError("expected a JSON object")
+            obj = {k: v for k, v in obj.items() if v is not None}  # null means "use the default"
+            for key, cast in self._NUMERIC_PARAMS.items():
+                if key in obj:
+                    try:
+                        obj[key] = cast(obj[key])
+                    except (TypeError, ValueError, OverflowError):
+                        raise ValueError(f"{key} must be a number") from None
+            return obj
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}})
             return None
