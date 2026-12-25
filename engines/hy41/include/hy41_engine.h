@@ -188,7 +188,7 @@ public:
         int draft_k,
         float temperature, float top_p, uint64_t& rng_state,
         std::vector<int32_t>& out_draft_toks,
-        std::vector<float>* out_draft_probs = nullptr);
+        std::vector<float>* out_draft_probs = nullptr); // [drafts, kVocab], what each draft was drawn from
 
 private:
     EngineConfig           cfg_;
@@ -242,7 +242,7 @@ private:
     bool sample_token_from_logits(
         const float* logits, int vocab,
         const SamplingParams& params, uint64_t& rng_state,
-        int32_t& out_tok, float* out_prob = nullptr);
+        int32_t& out_tok, float* out_probs = nullptr); // [vocab], the distribution drawn from (temperature > 0)
 };
 
 } // namespace hy41

@@ -80,3 +80,5 @@ target_link_libraries(hy41_bench PRIVATE hy41 CUDA::cudart Threads::Threads)
 # Zero-dependency OpenAI + Anthropic HTTP/1.1 + SSE server
 add_executable(hy41_serve src/server/hy41_server.cpp)
 target_link_libraries(hy41_serve PRIVATE hy41 CUDA::cudart Threads::Threads)
+
+add_executable(test_sampling tests/test_sampling.cpp)
