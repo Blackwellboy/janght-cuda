@@ -861,9 +861,13 @@ int main(int argc, char** argv) {
     // Copy tokenizer.json and config.json into pack dir so pack dir is self-contained for serving
     for (const char* aux : {"tokenizer.json", "tokenizer_config.json", "config.json", "generation_config.json"}) {
         std::string src = model_dir + "/" + aux;
+        const std::string dst = out_dir + "/" + aux;
+        // Packing into the model folder: the file is there already, and opening it for writing would empty it.
+        struct stat a{}, b{};
+        if (::stat(src.c_str(), &a) == 0 && ::stat(dst.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) continue;
         if (::access(src.c_str(), R_OK) == 0) {
             std::ifstream in(src, std::ios::binary);
-            std::ofstream out(out_dir + "/" + aux, std::ios::binary);
+            std::ofstream out(dst, std::ios::binary);
             out << in.rdbuf();
         }
     }
