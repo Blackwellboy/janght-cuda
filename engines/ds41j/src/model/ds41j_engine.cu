@@ -7544,7 +7544,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 if (cfg_.enable_sam_draft) sl.sam.feed_one(tok);
                 bool eos = (!sl.ignore_eos && tok == kEosTokenId);
                 bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                               (sl.tokens.size() >= cfg_.max_ctx_len);
                 finished = eos || hit_max;
                 push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), u_sam || (active_is_sam[j] != 0u));
             }
@@ -7558,7 +7558,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
                 bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
                 bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (kv_pool_.slot(sid).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                               (sl.tokens.size() >= cfg_.max_ctx_len);
                 finished = eos || hit_max;
                 push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
             }
@@ -8029,7 +8029,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             if (cfg_.enable_sam_draft) sl.sam.feed_one(tok);
             bool eos = (!sl.ignore_eos && tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                           (sl.tokens.size() >= cfg_.max_ctx_len);
             finished = eos || hit_max;
             push_out(sl.request_id, tok, finished, eos ? 1u : (hit_max ? 2u : 0u), used_sam[b]);
         }
@@ -8044,7 +8044,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
             bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
             bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (kv_pool_.slot(sidx).seq_len + 1 >= static_cast<int>(cfg_.max_ctx_len));
+                           (sl.tokens.size() >= cfg_.max_ctx_len);
             finished = eos || hit_max;
             push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
         }
