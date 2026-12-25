@@ -391,9 +391,9 @@ cmd_start() {
         [[ -n "${own_listen}${own_port}" ]] && pass+=(--listen "${own_listen:-0.0.0.0}:${own_port:-8000}")
         if [[ "${profile}" == "4x-ergo" ]]; then
             [[ -n "${api_key}" ]] && export ERGO_API_KEY="${ERGO_API_KEY:-${api_key}}"
-            exec "${REPO_ROOT}/engines/ergo/ergospark" up "${pass[@]}"
+            exec "${REPO_ROOT}/engines/ergo/ergospark" up ${pass[@]+"${pass[@]}"}
         fi
-        exec "${REPO_ROOT}/engines/kimi/k3spark" up "${pass[@]}"
+        exec "${REPO_ROOT}/engines/kimi/k3spark" up ${pass[@]+"${pass[@]}"}
     fi
 
     # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
