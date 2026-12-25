@@ -181,6 +181,24 @@ exec bash -c "${command_line//\/tmp\/ds41j_worker_r/$HOME\/ds41j_worker_r}"'''
         assert not remote.exists()
     print("legacy files, TERM, KILL and executable change during grace passed")
 
+    # Tables on a drive and an engine folder with spaces in their names.
+    tables, build = tmp / "my disk/engram", tmp / "my build"
+    tables.mkdir(parents=True)
+    build.mkdir()
+    for path in (head, worker, tmp / "libds41j.so"):
+        shutil.copy(path, build)
+    env["DS41J_BUILD_DIR"] = str(build)
+    cli(*start, "--no-wait", "--engram-dir", str(tables))
+    tagged, = tmp.glob("ds41j_worker_r1.*.pid")
+    pids = [json.loads(f.read_text())["pid"] for f in (local, tagged)]
+    seen = Path(f"/proc/{pids[1]}/environ").read_bytes().split(b"\0")
+    assert f"DS41J_ENGRAM_DIR={tables}".encode() in seen
+    assert any(v.startswith(f"LD_LIBRARY_PATH={build}:".encode()) for v in seen)
+    cli("stop")
+    wait_for(lambda: not any(map(alive, pids)))
+    env["DS41J_BUILD_DIR"] = str(tmp)
+    print("folder names with spaces passed")
+
     # Optional integration with the actual server and the CPU mock library.
     if "TEST_DS41_SERVE" in os.environ:
         mock = scripts.parent / "build/libds41_mock.so"
