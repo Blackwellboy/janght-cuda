@@ -310,42 +310,48 @@ __global__ void __launch_bounds__(256, 4) k_sb_extract_rank_rows_u4(
     dst[idx] = src[static_cast<size_t>(src_row) * row_u4 + u];
 }
 
+// Row widths in uint4 (16 B): the q projection and the KV window, both BF16.
+constexpr size_t kDecQrU4  = kQLoraRank * sizeof(__nv_bfloat16) / 16;   // 160
+constexpr size_t kDecKvU4  = kHeadDim   * sizeof(__nv_bfloat16) / 16;   // 64
+constexpr size_t kDecQkvU4 = kDecQrU4 + kDecKvU4;
+static_assert(kQLoraRank % 8 == 0 && kHeadDim % 8 == 0);
+
 // Wave 4G-v2: Fused single-collective pack/unpack kernels for small Decoder Row-Sharding payloads (zero extra d_emb copies!)
 __global__ void __launch_bounds__(256, 4) k_pack_dec_qkv_ag_u4(
-    const uint4* __restrict__ qr,   // [M_loc, 192 u4]
-    const uint4* __restrict__ kv,   // [M_loc, 16 u4]
-    uint4* __restrict__ dst,        // [M_loc, 208 u4]
+    const uint4* __restrict__ qr,   // [M_loc, kDecQrU4]
+    const uint4* __restrict__ kv,   // [M_loc, kDecKvU4]
+    uint4* __restrict__ dst,        // [M_loc, kDecQkvU4]
     int M_loc
 ) {
-    const size_t total = static_cast<size_t>(M_loc) * 208ULL;
+    const size_t total = static_cast<size_t>(M_loc) * kDecQkvU4;
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
-    const int u = static_cast<int>(idx % 208ULL);
-    const int r = static_cast<int>(idx / 208ULL);
-    dst[idx] = (u < 192) ? qr[static_cast<size_t>(r) * 192ULL + u]
-                         : kv[static_cast<size_t>(r) * 16ULL + (u - 192)];
+    const int u = static_cast<int>(idx % kDecQkvU4);
+    const int r = static_cast<int>(idx / kDecQkvU4);
+    dst[idx] = (u < kDecQrU4) ? qr[static_cast<size_t>(r) * kDecQrU4 + u]
+                              : kv[static_cast<size_t>(r) * kDecKvU4 + (u - kDecQrU4)];
 }
 
 __global__ void __launch_bounds__(256, 4) k_sb_unpack_dec_qkv_u4(
-    const uint4* __restrict__ src,  // [W, n_sb * b_loc, 208 u4]
-    uint4* __restrict__ qr,         // [M_cur, 192 u4]
-    uint4* __restrict__ kv,         // [M_cur, 16 u4]
+    const uint4* __restrict__ src,  // [W, n_sb * b_loc, kDecQkvU4]
+    uint4* __restrict__ qr,         // [M_cur, kDecQrU4]
+    uint4* __restrict__ kv,         // [M_cur, kDecKvU4]
     int n_sb, int b_loc, int W
 ) {
-    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * 208ULL;
+    const size_t total = static_cast<size_t>(n_sb) * static_cast<size_t>(W) * static_cast<size_t>(b_loc) * kDecQkvU4;
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
-    const int u = static_cast<int>(idx % 208ULL);
-    const int dst_row = static_cast<int>(idx / 208ULL);
+    const int u = static_cast<int>(idx % kDecQkvU4);
+    const int dst_row = static_cast<int>(idx / kDecQkvU4);
     const int sb_sz = W * b_loc;
     const int sb = dst_row / sb_sz;
     const int rem = dst_row - sb * sb_sz;
     const int r  = rem / b_loc;
     const int i  = rem - r * b_loc;
     const int src_row = (r * n_sb + sb) * b_loc + i;
-    const uint4 v = src[static_cast<size_t>(src_row) * 208ULL + u];
-    if (u < 192) qr[static_cast<size_t>(dst_row) * 192ULL + u] = v;
-    else         kv[static_cast<size_t>(dst_row) * 16ULL + (u - 192)] = v;
+    const uint4 v = src[static_cast<size_t>(src_row) * kDecQkvU4 + u];
+    if (u < kDecQrU4) qr[static_cast<size_t>(dst_row) * kDecQrU4 + u] = v;
+    else              kv[static_cast<size_t>(dst_row) * kDecKvU4 + (u - kDecQrU4)] = v;
 }
 
 __global__ void __launch_bounds__(256, 4) k_pack_dec_rtr_ag_u4(
@@ -3286,12 +3292,12 @@ void Engine::forward_chunk(
             t_acc(p_qkv);
 
             t_start();
-            const size_t pack_tot = static_cast<size_t>(M_cur_loc) * 208ULL;
+            const size_t pack_tot = static_cast<size_t>(M_cur_loc) * kDecQkvU4;
             k_pack_dec_qkv_ag_u4<<<static_cast<int>((pack_tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
                 reinterpret_cast<const uint4*>(d_qr_), reinterpret_cast<const uint4*>(d_kv_win_),
                 reinterpret_cast<uint4*>(d_branch_), M_cur_loc);
             comm_.allgather_bytes_gpu(d_branch_, d_h4_b_, pack_tot * 16ULL, stream_);
-            const size_t unp_tot = static_cast<size_t>(M_cur) * 208ULL;
+            const size_t unp_tot = static_cast<size_t>(M_cur) * kDecQkvU4;
             k_sb_unpack_dec_qkv_u4<<<static_cast<int>((unp_tot + 255ULL) / 256ULL), 256, 0, stream_>>>(
                 reinterpret_cast<const uint4*>(d_h4_b_),
                 reinterpret_cast<uint4*>(d_qr_), reinterpret_cast<uint4*>(d_kv_win_),
