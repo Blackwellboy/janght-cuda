@@ -1161,4 +1161,72 @@ fn test_request_ids_are_not_reused_after_a_restart() {
     let after = first_id();
     assert!(after > before + 100_000, "call ids of an old chat come back: {before} then {after}");
     assert!(after < 1 << 53, "must stay exact in JavaScript numbers");
+#[tokio::test]
+async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let encode = |text: &str| {
+        let mut ids = Vec::new();
+        for (i, part) in text.split("｜DSML｜").enumerate() {
+            if i > 0 {
+                ids.push(tok.special_token_id("｜DSML｜").unwrap());
+            }
+            ids.extend_from_slice(&tok.encode_literal(part));
+        }
+        ids
+    };
+    let call = |path: &str| format!("<｜DSML｜ invoke name=\"rm\"><｜DSML｜ parameter name=\"path\" string=\"true\">{path}");
+    let end = "</｜DSML｜ parameter></｜DSML｜ invoke>";
+    // The token limit lands inside the second call's path.
+    let cut_call = encode(&format!("<｜DSML｜ calls>{}{end}{}", call("/tmp/a"), call("/tmp")));
+    let backend = ScriptedBackend::new(cut_call, false);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let run = |stream: bool| {
+        let st = Arc::clone(&st);
+        async move {
+            let req = json!({
+                "input": "clean up", "reasoning": {"effort": "none"}, "stream": stream,
+                "tools": [{"type": "function", "name": "rm", "parameters": {"type": "object"}}]
+            });
+            post_json(&st, "/v1/responses", &req, "").await.2
+        }
+    };
+    let items_done = |sse: &str| -> Vec<Value> {
+        sse.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str::<Value>(d).unwrap())
+            .filter(|v| v["type"] == "response.output_item.done")
+            .map(|v| v["item"].clone())
+            .collect()
+    };
+    let last = |sse: &str| -> Value {
+        serde_json::from_str(sse.lines().rev().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap()
+    };
+
+    let sse = run(true).await;
+    let items = items_done(&sse);
+    assert_eq!(items.len(), 2);
+    assert_eq!((&items[0]["status"], &items[0]["arguments"]), (&json!("completed"), &json!("{\"path\":\"/tmp/a\"}")));
+    assert_eq!((&items[1]["status"], &items[1]["arguments"]), (&json!("incomplete"), &json!("{\"path\":\"/tmp")));
+    let fin = last(&sse);
+    assert_eq!(fin["type"], "response.incomplete");
+    assert_eq!(fin["response"]["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(fin["response"]["output"], json!(items));
+
+    // Plain text cut by the limit, streamed and not. A finished reply stays completed.
+    for (eos, status) in [(false, "incomplete"), (true, "completed")] {
+        {
+            let mut g = backend.inner.lock().unwrap();
+            g.planned_tokens = tok.encode_literal("half a sent");
+            g.end_with_eos = eos;
+        }
+        let whole: Value = serde_json::from_str(&run(false).await).unwrap();
+        let streamed = last(&run(true).await)["response"].clone();
+        for r in [whole, streamed] {
+            assert_eq!(r["status"], status);
+            assert_eq!(r["output"][0]["status"], status, "{r}");
+            assert_eq!(r["incomplete_details"].is_null(), eos, "{r}");
+        }
+    }
+    drv.shutdown();
 }
