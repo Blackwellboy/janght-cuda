@@ -517,6 +517,16 @@ async fn test_http_hardening_host_chunked_100_continue_413_slowloris_auth_and_co
     let (code, hdr, _) = dispatch_raw(&st, b"OPTIONS /v1/chat/completions HTTP/1.1\r\n\r\n").await;
     assert_eq!(code, 204);
     assert!(hdr.contains("Access-Control-Allow-Origin: *"));
+    assert!(hdr.contains("Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key"));
+    // Browser SDKs send headers of their own; the browser blocks the request unless each is allowed
+    let ask = "authorization,content-type,x-stainless-lang,anthropic-dangerous-direct-browser-access";
+    let (code, hdr, _) = dispatch_raw(
+        &st,
+        format!("OPTIONS /v1/messages HTTP/1.1\r\nAccess-Control-Request-Headers: {ask}\r\n\r\n").as_bytes(),
+    )
+    .await;
+    assert_eq!(code, 204);
+    assert!(hdr.contains(&format!("Access-Control-Allow-Headers: {ask}\r\n")), "{hdr}");
     // /health & /metrics exempt from auth
     let (code, _, body) = get_path(&st, "/health", "").await;
     assert_eq!(code, 200);

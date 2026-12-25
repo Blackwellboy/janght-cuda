@@ -534,18 +534,26 @@ pub async fn write_text_response<S: AsyncWrite + Unpin>(
     write_all_deadline(stream, &buf, WRITE_TIMEOUT).await
 }
 
-pub async fn write_cors_preflight<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
-    const RESP: &[u8] = concat!(
-        "HTTP/1.1 204 No Content\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-        "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta\r\n",
-        "Access-Control-Max-Age: 86400\r\n",
-        "Content-Length: 0\r\n",
-        "Connection: close\r\n\r\n"
-    )
-    .as_bytes();
-    write_all_deadline(stream, RESP, WRITE_TIMEOUT).await
+/// `requested` is the preflight's `Access-Control-Request-Headers`. Browser SDKs add headers of their own
+/// (`x-stainless-*`, `anthropic-dangerous-direct-browser-access`), so allow what is asked for: the value
+/// comes from a parsed header and holds no line breaks.
+pub async fn write_cors_preflight<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    requested: Option<&str>,
+) -> std::io::Result<()> {
+    let allowed = requested.map(str::trim).filter(|h| !h.is_empty()).unwrap_or(
+        "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta",
+    );
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: {allowed}\r\n\
+         Access-Control-Max-Age: 86400\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    );
+    write_all_deadline(stream, resp.as_bytes(), WRITE_TIMEOUT).await
 }
 
 pub async fn write_not_found<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
