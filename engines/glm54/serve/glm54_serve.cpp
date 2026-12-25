@@ -548,7 +548,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 skip_ws(body, i);
                 if (i >= body.size() || body[i] == ']') { ++i; break; }
                 if (body[i] == ',') { ++i; continue; }
-                if (body[i] != '{') { skip_jval(body, i); continue; }
+                if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
                 while (i < body.size()) {
@@ -574,7 +574,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 skip_ws(body, i);
                 if (i >= body.size() || body[i] == ']') { ++i; break; }
                 if (body[i] == ',') { ++i; continue; }
-                if (body[i] != '{') { skip_jval(body, i); continue; }
+                if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 size_t t_beg = i;
                 skip_jval(body, i);
                 std::string raw_obj = body.substr(t_beg, i - t_beg);
