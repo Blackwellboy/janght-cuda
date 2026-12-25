@@ -115,6 +115,7 @@ struct SwaLayerState {
 struct SeqState {
     int seq_len = 0;
     int swa_valid_from = 0; // Earliest SWA ring position guaranteed populated across all ranks
+    int written_len = 0; // longest seq_len since the last reset: the SWA rings are overwritten up to here
     std::vector<int32_t> token_history;
     engram::EngramTail engram_tail{};
     std::array<DsaLayerState, 12> dsa;
