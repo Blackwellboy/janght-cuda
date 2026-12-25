@@ -1109,12 +1109,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Copy tokenizer.json & config.json to out_dir for self-contained serving
+    // Copy tokenizer.json & config.json to out_dir for self-contained serving.
     for (const char* fname : {"tokenizer.json", "config.json", "chat_template.jinja", "tokenizer_config.json"}) {
+        const std::string dst = out_dir + "/" + fname;
         std::string src = read_whole_file(model_dir + "/" + fname);
-        if (!src.empty()) {
-            int fd = ::open((out_dir + "/" + fname).c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-            if (fd >= 0) { pwrite_exact(fd, src.data(), src.size(), 0); ::close(fd); }
+        if (src.empty()) {
+            if (std::strcmp(fname, "tokenizer.json") == 0)
+                std::fprintf(stderr, "[hy41_pack] WARNING: no tokenizer.json in %s: hy41_serve will need --tokenizer\n", model_dir.c_str());
+            continue;
+        }
+        int fd = ::open(dst.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        const bool ok = fd >= 0 && pwrite_exact(fd, src.data(), src.size(), 0);
+        const int why = errno;
+        if (fd >= 0) ::close(fd);
+        if (!ok) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: cannot write %s: %s\n", dst.c_str(), std::strerror(why));
+            return 1;
         }
     }
 
