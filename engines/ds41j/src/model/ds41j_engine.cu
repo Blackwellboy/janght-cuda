@@ -2721,7 +2721,7 @@ void Engine::forward_chunk(
             // Wave 2K: Fused Combine -> Direct NIC MXFP8 RS2/RS4 Staging (deletes k_stage_rs4 + 75% y_out BF16 writes!)
             comm::RsFp8DirectSlot rs_dir[2]{};
             bool rs_dir_ok = false;
-            if (own_shared && use_rs_fp8 && (M & 1) == 0 && M >= 2 &&
+            if (own_shared && use_rs_fp8 && (M & 1) == 0 && M >= 2 && kernels::pf_down_writes_fp8(lw.exp_gate, lw.exp_down) &&
                 static_cast<size_t>(M_h) * kHiddenSize == sh_half_n * static_cast<size_t>(weights_.world_size)) {
                 if (comm_.prepare_rs_bf16_fp8_direct(sh_half_n, stream_comm_, rs_dir[0])) {
                     if (comm_.prepare_rs_bf16_fp8_direct(sh_half_n, stream_comm_, rs_dir[1])) {

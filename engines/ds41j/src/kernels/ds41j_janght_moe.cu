@@ -11675,6 +11675,12 @@ bool pf_janght_fp4_active() noexcept {
     return mode != 0;
 }
 
+bool pf_down_writes_fp8(const ExpertProjWeights& gate, const ExpertProjWeights& down) noexcept {
+    if (!pf_down_fp8_active() || (down.N & 31) != 0) return false;
+    if (gate.scheme == ExpertScheme::Mxfp4) return pf_mxfp4_k64_active() && ((gate.K & 63) == 0) && ((down.K & 63) == 0);
+    return pf_janght_fp4_active() && ((gate.K & 127) == 0) && ((down.K & 127) == 0);
+}
+
 void swiglu_limit_bf16(const __nv_bfloat16* g, const __nv_bfloat16* u, __nv_bfloat16* out,
                        int M, int I, float limit, cudaStream_t s) {
     const size_t n = static_cast<size_t>(M) * I;
@@ -12075,7 +12081,7 @@ void janght_moe_routed_forward(
                 mxfp4_quant_linear_raw(ws.d_mid_raw, ws.d_pf_mid_fp8, ws.d_mxfp4_mid_sc, routes, down.K, s);
             }
             if (pm) cudaEventRecord(me2, s);
-            const bool use_dn_fp8 = pf_down_fp8_active() && ((down.N & 31) == 0);
+            const bool use_dn_fp8 = pf_down_writes_fp8(gate, down);
             uint8_t* dn_fp8_ptr = use_dn_fp8 ? reinterpret_cast<uint8_t*>(ws.d_down_slot) : nullptr;
             uint8_t* dn_sc_ptr  = use_dn_fp8 ? (dn_fp8_ptr + ((static_cast<size_t>(routes) * down.N + 255ULL) & ~255ULL)) : nullptr;
             // Wave 2H/2K: BM=256 (max_chunk=2048 @ 32K, pin_w=true) Down on large chunks -> zero redundant W_down reads!
@@ -12644,7 +12650,7 @@ void janght_moe_routed_forward(
     if (pjt) cudaEventRecord(je2, s);
 
     // Rebuild 3-bucket tile_meta for Down (MXFP8 Down requires BN=128 across all 3 buckets so WN_COLS % 32 == 0!)
-    const bool use_jt_dn_fp8 = use_jt_fp4 && pf_down_fp8_active() && ((down.N & 31) == 0);
+    const bool use_jt_dn_fp8 = pf_down_writes_fp8(gate, down);
     uint8_t* jt_dn_fp8_ptr = use_jt_dn_fp8 ? reinterpret_cast<uint8_t*>(ws.d_down_slot) : nullptr;
     uint8_t* jt_dn_sc_ptr  = use_jt_dn_fp8 ? (jt_dn_fp8_ptr + ((static_cast<size_t>(routes) * down.N + 255ULL) & ~255ULL)) : nullptr;
     const int dn_nb  = (down.N + 127) / 128;
