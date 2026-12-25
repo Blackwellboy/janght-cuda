@@ -5487,6 +5487,70 @@ bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
     return true;
 }
 
+// Can every request in progress finish reading its prompt and write one more pass, once all parked chats are evicted?
+// `extra_tokens` is a prompt about to be read outside the slots. Every rank holds the same pages, so every rank gets the same answer.
+bool Engine::kv_pool_fits(int extra_tokens) const {
+    auto pages_for = [](int len, int src) {
+        return static_cast<size_t>((len / kKvCompressRatios[src] + attn::kPageEntries) / attn::kPageEntries);
+    };
+    size_t held = 0, grow = 0;
+    int active = 0;
+    for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+        const auto& sl = slots_[i];
+        if (sl.state != SlotState::Prefill && sl.state != SlotState::Decode) continue;
+        ++active;
+        for (int src = 0; src < 4; ++src) {
+            const size_t have = kv_pool_.slot(i).pages[src].size();
+            held += have;
+            if (sl.state == SlotState::Prefill) grow += std::max(have, pages_for(sl.prompt_len, src)) - have;
+        }
+    }
+    if (extra_tokens > 0) for (int src = 0; src < 4; ++src) grow += pages_for(extra_tokens, src);
+    // One pass writes at most 33 rows a slot: a private copy of the last page and one new page for each of the 4 sources.
+    const int forks = !weights_.is_uma ? 0 : std::min(static_cast<int>(slots_.size()) - active,
+        active == 1 ? dspark::YTreeForkOut::kMaxForks : std::min(active, attn::kMaxYTreeForks));
+    grow += 8ULL * static_cast<size_t>(active + forks);
+    const size_t total = static_cast<size_t>(kv_pool_.total_pages());
+    if (held + grow <= total) return true;
+    if (grow > total) return false;
+    // Close to full: count pages shared between requests once.
+    std::vector<bool> seen(total, false);
+    held = 0;
+    for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+        if (slots_[i].state != SlotState::Prefill && slots_[i].state != SlotState::Decode) continue;
+        for (int src = 0; src < 4; ++src) {
+            for (int pid : kv_pool_.slot(i).pages[src]) {
+                if (!seen[pid]) { seen[pid] = true; ++held; }
+            }
+        }
+    }
+    return held + grow <= total;
+}
+
+// The replies in progress outgrew the shared pool: end the newest one of this step as if it met the context limit,
+// and park it so its pages can be evicted. The others go on.
+void Engine::stop_if_pool_full(const int* slot_ids, int n, janght_token_event_t* out, size_t n_out) {
+    while (!kv_pool_fits()) {
+        int s = -1;
+        for (int i = 0; i < n; ++i) {
+            const auto& sl = slots_[slot_ids[i]];
+            if (sl.state == SlotState::Decode && (s < 0 || sl.last_used_tick > slots_[s].last_used_tick)) s = slot_ids[i];
+        }
+        if (s < 0) return;
+        for (size_t i = n_out; out && i-- > 0;) {
+            if (out[i].request_id != slots_[s].request_id) continue;
+            out[i].finished = 1;
+            out[i].stop_reason = 2;
+            break;
+        }
+        if (weights_.rank == 0) {
+            std::fprintf(stderr, "[ds41j] KV pool full: request %llu stopped at %d tokens\n",
+                         static_cast<unsigned long long>(slots_[s].request_id), kv_pool_.slot(s).seq_len);
+        }
+        park_or_free_slot(s, /*allow_park=*/true);
+    }
+}
+
 void Engine::maybe_capture_checkpoint(int s, bool force) {
     auto& sl = slots_[s];
     const int cur_len = kv_pool_.slot(s).seq_len;
@@ -5824,6 +5888,57 @@ janght_rc_t Engine::submit_impl(
     if (dst < 0) return reject(JANGHT_ERR_BUSY);
 
     auto& sl = slots_[dst];
+    // Snapshot adopted parked slot metadata so a BUSY / INTERNAL rejection restores the
+    // parked chat verbatim instead of re-parking with the rejected request's tokens/flags.
+    struct AdoptedMeta {
+        bool valid = false;
+        uint64_t cache_salt_hash = 0;
+        uint64_t last_used_tick = 0;
+        bool bypass_cache = false;
+        int cache_breakpoint = 0;
+        std::vector<int32_t> tokens;
+        std::vector<VlSpanMeta> vl_spans;
+        int prompt_len = 0;
+        bool short_read = false;
+        bool mixed = false;
+        bool cut = false;
+    } saved_adopted;
+    if (can_adopt) {
+        saved_adopted.valid = true;
+        saved_adopted.cache_salt_hash = sl.cache_salt_hash;
+        saved_adopted.last_used_tick = sl.last_used_tick;
+        saved_adopted.bypass_cache = sl.bypass_cache;
+        saved_adopted.cache_breakpoint = sl.cache_breakpoint;
+        saved_adopted.tokens = sl.tokens;
+        saved_adopted.vl_spans = sl.vl_spans;
+        saved_adopted.prompt_len = sl.prompt_len;
+        saved_adopted.short_read = sl.short_read;
+        saved_adopted.mixed = sl.mixed;
+        saved_adopted.cut = sl.cut;
+    }
+    auto restore_or_free_rejected = [&]() {
+        if (saved_adopted.valid) {
+            sl.free_vl_gpu();
+            sl.state = SlotState::Parked;
+            sl.request_id = 0;
+            sl.cache_salt_hash = saved_adopted.cache_salt_hash;
+            sl.last_used_tick = saved_adopted.last_used_tick;
+            sl.bypass_cache = saved_adopted.bypass_cache;
+            sl.cache_breakpoint = saved_adopted.cache_breakpoint;
+            sl.tokens = std::move(saved_adopted.tokens);
+            sl.vl_spans = std::move(saved_adopted.vl_spans);
+            sl.prompt_len = saved_adopted.prompt_len;
+            sl.short_read = saved_adopted.short_read;
+            sl.mixed = saved_adopted.mixed;
+            sl.cut = saved_adopted.cut;
+            sl.prefill_done = kv_pool_.slot(dst).seq_len;
+            sl.generated = 0;
+            sl.exact_replay_h.clear();
+        } else {
+            park_or_free_slot(dst, /*allow_park=*/false);
+        }
+        if (out_cached_tokens) *out_cached_tokens = 0;
+    };
     const bool from_mixed = can_adopt && sl.read_by(best_reuse_len) == 2;
     sl.state = SlotState::Prefill;
     sl.request_id = params.request_id;
@@ -5944,10 +6059,14 @@ janght_rc_t Engine::submit_impl(
         dspark_.reset_slot(dst);
         prefix_cache_misses_.fetch_add(1);
     }
+    if (!kv_pool_fits()) {
+        // Reading this prompt would run the shared pool dry under the requests in progress.
+        restore_or_free_rejected();
+        return JANGHT_ERR_BUSY;
+    }
     for (const auto& image : sl.vl_spans) {
         if (!image.d_embeds && uint64_t(image.span_start) + image.span_len > uint64_t(cached)) {
-            park_or_free_slot(dst, false);
-            if (out_cached_tokens) *out_cached_tokens = 0;
+            restore_or_free_rejected();
             return JANGHT_ERR_INTERNAL;
         }
     }
@@ -6366,6 +6485,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     engram_.begin_prefetch_packed_fp8(0, wl1,  1, h_engram_warm_l1_.data());
                     engram_.begin_prefetch_packed_fp8(1, wl14, 1, h_engram_warm_l14_.data());
                 }
+                stop_if_pool_full(&pf_slot, 1, out_tokens, n_out);
             }
         }
         hostt::reset_idle();
@@ -7611,6 +7731,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         for (int f = 0; f < n_fin; ++f) {
             park_or_free_slot(fin_slots[f], /*allow_park=*/true);
         }
+        stop_if_pool_full(b_slots, uma_b, out_tokens, n_out);
 
         // End-of-Step Next-Anchor Engram LRU Warm-up (L1 + L14)!
         if (fetch_engram_early && !h_engram_warm_l1_.empty()) {
@@ -8099,6 +8220,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
     for (int f = 0; f < n_fin; ++f) {
         park_or_free_slot(fin_slots[f], /*allow_park=*/true);
     }
+    stop_if_pool_full(active_slots, B, out_tokens, n_out);
 
     steps_total_.fetch_add(1);
     if (out_count) *out_count = n_out;
@@ -8151,6 +8273,7 @@ janght_rc_t Engine::prompt_logprobs_impl(
     float* out_next_logprob
 ) {
     if (!prompt_tokens || prompt_len == 0 || prompt_len > cfg_.max_ctx_len) return JANGHT_ERR_BAD_ARG;
+    if (!kv_pool_fits(static_cast<int>(prompt_len))) return JANGHT_ERR_BUSY;
     int slot = allocate_slot();
     if (slot < 0) return JANGHT_ERR_BUSY;
     kv_pool_.free_slot(slot, stream_);
