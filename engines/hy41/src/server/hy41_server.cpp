@@ -312,6 +312,13 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
 
         auto prompt_ids = tok.encode(prompt_str, false);
         if (prompt_ids.empty()) prompt_ids.push_back(kBosTokId);
+        if (prompt_ids.size() > static_cast<size_t>(engine.max_seq_len())) {
+            send_http(cfd, 400, "application/json",
+                      "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"The prompt has " +
+                      std::to_string(prompt_ids.size()) + " tokens, the limit is " + std::to_string(engine.max_seq_len()) + " (--max-seq)\"}}");
+            ::close(cfd);
+            continue;
+        }
 
         std::string rid = "hy41-" + std::to_string(req_counter++);
         std::vector<int32_t> out_ids;
