@@ -4,11 +4,14 @@ muse_http_server.py — Zero-Framework OpenAI & Anthropic Streaming SSE Frontend
                       for Muse-Glimmer-1.5-30B (1x & 2x NVIDIA DGX Spark)
 
 Bridges:
-  - GET  /health
-  - GET  /v1/models
-  - POST /v1/chat/completions   (OpenAI Chat Completions, stream=true/false)
-  - POST /v1/completions        (OpenAI Legacy Completions, stream=true/false)
-  - POST /v1/messages           (Anthropic Messages API, stream=true/false)
+  - GET    /health
+  - GET    /v1/models
+  - POST   /v1/chat/completions   (OpenAI Chat Completions, stream=true/false)
+  - POST   /v1/completions        (OpenAI Legacy Completions, stream=true/false)
+  - POST   /v1/responses          (OpenAI Stateful Responses API, stream=true/false)
+  - GET    /v1/responses/{id}     (Retrieve stored response)
+  - DELETE /v1/responses/{id}     (Delete stored response)
+  - POST   /v1/messages           (Anthropic Messages API, stream=true/false)
 
 Talks directly to the native C++/CUDA `muse_server` token-ID SSE backend
 (`POST /v1/token_completions` with `"stream": true`) over loopback HTTP/1.1.
@@ -24,6 +27,7 @@ Supports Muse-Glimmer's exact protocol:
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import http.client
 import json
@@ -35,8 +39,9 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
@@ -539,10 +544,456 @@ def _anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Op
 # ----------------------------------------------------------------------------
 
 
+class SpecialTokenTrie:
+    """
+    O(N) flat character trie with O(1) `start_set` first-character reject
+    for fast special-token, tag, and stop-sequence scanning.
+    """
+
+    def __init__(self, tokens: Optional[Any] = None) -> None:
+        self._children: List[Dict[str, int]] = [{}]
+        self._terminal: List[Optional[Tuple[str, Any]]] = [None]
+        self._start_set: set = set()
+        self._max_len: int = 0
+        self._count: int = 0
+        if tokens is not None:
+            if isinstance(tokens, dict):
+                for tok, val in tokens.items():
+                    self.add(tok, val)
+            else:
+                for tok in tokens:
+                    self.add(tok, tok)
+
+    def add(self, token: str, value: Any = None) -> None:
+        if not token:
+            return
+        if value is None:
+            value = token
+        node = 0
+        children = self._children
+        terminal = self._terminal
+        for ch in token:
+            nxt = children[node].get(ch)
+            if nxt is None:
+                nxt = len(children)
+                children[node][ch] = nxt
+                children.append({})
+                terminal.append(None)
+            node = nxt
+        if terminal[node] is None:
+            self._count += 1
+        terminal[node] = (token, value)
+        self._start_set.add(token[0])
+        if len(token) > self._max_len:
+            self._max_len = len(token)
+
+    def __len__(self) -> int:
+        return self._count
+
+    @property
+    def max_len(self) -> int:
+        return self._max_len
+
+    def match_at(self, text: str, pos: int) -> Optional[Tuple[int, str, Any]]:
+        """Longest match starting at `pos`: returns `(end_pos, token, value)` or `None`."""
+        n = len(text)
+        if pos >= n or text[pos] not in self._start_set:
+            return None
+        children = self._children
+        terminal = self._terminal
+        node = 0
+        best: Optional[Tuple[int, str, Any]] = None
+        i = pos
+        while i < n:
+            nxt = children[node].get(text[i])
+            if nxt is None:
+                break
+            node = nxt
+            i += 1
+            term = terminal[node]
+            if term is not None:
+                best = (i, term[0], term[1])
+        return best
+
+    def find_first(self, text: str, start: int = 0) -> Optional[Tuple[int, int, str, Any]]:
+        """Single O(N) pass: returns `(start_idx, end_idx, token, value)` of earliest match or `None`."""
+        if not self._start_set or not text:
+            return None
+        start_set = self._start_set
+        children = self._children
+        terminal = self._terminal
+        n = len(text)
+        i = start
+        while i < n:
+            ch = text[i]
+            if ch not in start_set:
+                i += 1
+                continue
+            node = 0
+            best: Optional[Tuple[int, str, Any]] = None
+            j = i
+            while j < n:
+                nxt = children[node].get(text[j])
+                if nxt is None:
+                    break
+                node = nxt
+                j += 1
+                term = terminal[node]
+                if term is not None:
+                    best = (j, term[0], term[1])
+            if best is not None:
+                return (i, best[0], best[1], best[2])
+            i += 1
+        return None
+
+    def scan(self, text: str) -> List[Tuple[int, int, str, Any]]:
+        """Single O(N) left-to-right non-overlapping scan returning all `(start, end, token, value)` matches."""
+        if not self._start_set or not text:
+            return []
+        start_set = self._start_set
+        children = self._children
+        terminal = self._terminal
+        n = len(text)
+        out: List[Tuple[int, int, str, Any]] = []
+        i = 0
+        while i < n:
+            if text[i] not in start_set:
+                i += 1
+                continue
+            node = 0
+            best: Optional[Tuple[int, str, Any]] = None
+            j = i
+            while j < n:
+                nxt = children[node].get(text[j])
+                if nxt is None:
+                    break
+                node = nxt
+                j += 1
+                term = terminal[node]
+                if term is not None:
+                    best = (j, term[0], term[1])
+            if best is not None:
+                out.append((i, best[0], best[1], best[2]))
+                i = best[0]
+            else:
+                i += 1
+        return out
+
+    def split(self, text: str) -> List[Tuple[bool, str, Any]]:
+        """Split `text` into `(is_special, chunk, value)` segments in O(N)."""
+        matches = self.scan(text)
+        if not matches:
+            return [(False, text, None)] if text else []
+        out: List[Tuple[bool, str, Any]] = []
+        pos = 0
+        for s, e, tok, val in matches:
+            if s > pos:
+                out.append((False, text[pos:s], None))
+            out.append((True, tok, val))
+            pos = e
+        if pos < len(text):
+            out.append((False, text[pos:], None))
+        return out
+
+    def held_suffix_len(self, text: str) -> int:
+        """Longest trailing suffix of `text` (strictly shorter than max_len) that is a valid prefix in the trie."""
+        if self._max_len <= 1 or not text:
+            return 0
+        start_set = self._start_set
+        children = self._children
+        n = len(text)
+        max_check = min(n, self._max_len - 1)
+        for length in range(max_check, 0, -1):
+            pos = n - length
+            if text[pos] not in start_set:
+                continue
+            node = 0
+            ok = True
+            for j in range(pos, n):
+                nxt = children[node].get(text[j])
+                if nxt is None:
+                    ok = False
+                    break
+                node = nxt
+            if ok:
+                return length
+        return 0
+
+
+class ResponseStore:
+    """Bounded thread-safe LRU store for stateful /v1/responses conversations."""
+
+    def __init__(self, max_entries: int = 256, max_bytes: int = 32 * 1024 * 1024) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self._entries: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._total_bytes: int = 0
+
+    @staticmethod
+    def _estimate_bytes(
+        response_obj: Dict[str, Any],
+        clean_messages: List[Dict[str, Any]],
+        instructions: Optional[str],
+    ) -> int:
+        return (
+            len(json.dumps(response_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            + len(json.dumps(clean_messages, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            + len((instructions or "").encode("utf-8"))
+            + 256
+        )
+
+    def put(
+        self,
+        resp_id: str,
+        response_obj: Dict[str, Any],
+        clean_messages: List[Dict[str, Any]],
+        instructions: Optional[str],
+        created_at: int,
+    ) -> Dict[str, Any]:
+        approx_bytes = self._estimate_bytes(response_obj, clean_messages, instructions)
+        entry: Dict[str, Any] = {
+            "id": resp_id,
+            "response_obj": copy.deepcopy(response_obj),
+            "clean_messages": copy.deepcopy(clean_messages),
+            "instructions": instructions,
+            "created_at": int(created_at),
+            "approx_bytes": approx_bytes,
+        }
+        with self._lock:
+            old = self._entries.pop(resp_id, None)
+            if old is not None:
+                self._total_bytes -= int(old["approx_bytes"])
+            if approx_bytes > self.max_bytes:
+                return entry
+            self._entries[resp_id] = entry
+            self._total_bytes += approx_bytes
+            while self._entries and (len(self._entries) > self.max_entries or self._total_bytes > self.max_bytes):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= int(evicted["approx_bytes"])
+        return entry
+
+    def get(self, resp_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            entry = self._entries.get(resp_id)
+            if entry is None:
+                return None
+            self._entries.move_to_end(resp_id)
+            return {
+                "id": entry["id"],
+                "response_obj": copy.deepcopy(entry["response_obj"]),
+                "clean_messages": copy.deepcopy(entry["clean_messages"]),
+                "instructions": entry["instructions"],
+                "created_at": entry["created_at"],
+                "approx_bytes": entry["approx_bytes"],
+            }
+
+    def delete(self, resp_id: str) -> bool:
+        with self._lock:
+            entry = self._entries.pop(resp_id, None)
+            if entry is None:
+                return False
+            self._total_bytes -= int(entry["approx_bytes"])
+            return True
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+
+def _parse_sse_pace_ms() -> float:
+    raw = os.environ.get("MUSE_SSE_PACE_MS", "4").strip()
+    try:
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+    except ValueError:
+        return 4.0
+
+
+class SmoothSsePacer:
+    """
+    4 ms zero-overhead smooth SSE token pacer.
+
+    - Token 0 (first emitted delta): always 0 ms delay (preserves TTFT).
+    - `pace_ms <= 0` or `active_prefills == 0`: zero overhead immediate pass-through.
+    - While `active_prefills > 0`: spaces burst deltas at `pace_ms` intervals.
+    - Terminal frames (`flush()` / done / error): immediate flush with zero sleep.
+    """
+
+    def __init__(
+        self,
+        pace_ms: float,
+        get_active_prefills: Callable[[], int],
+        clock_ns_fn: Callable[[], int] = time.monotonic_ns,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._pace_ns = int(max(0.0, float(pace_ms)) * 1_000_000)
+        self._get_active_prefills = get_active_prefills
+        self._clock_ns = clock_ns_fn
+        self._sleep = sleep_fn
+        self._seen_first = False
+        self._last_emit_ns = 0
+        self.paced_waits = 0
+
+    def pace_before_emit(self) -> None:
+        if not self._seen_first:
+            self._seen_first = True
+            if self._pace_ns > 0:
+                self._last_emit_ns = self._clock_ns()
+            return
+        if self._pace_ns <= 0 or self._get_active_prefills() <= 0:
+            return
+        now_ns = self._clock_ns()
+        remaining_ns = self._pace_ns - (now_ns - self._last_emit_ns)
+        if remaining_ns > 0:
+            self.paced_waits += 1
+            self._sleep(remaining_ns / 1_000_000_000.0)
+            self._last_emit_ns = self._clock_ns()
+        else:
+            self._last_emit_ns = now_ns
+
+    def flush(self) -> None:
+        """Flush terminal frame immediately with zero delay."""
+        return
+
+
+def _normalize_response_format(fmt: Optional[Any]) -> Optional[Dict[str, Any]]:
+    """Normalize Chat Completions `response_format` or Responses `text.format` for backend FSM."""
+    if not isinstance(fmt, dict):
+        return None
+    ftype = fmt.get("type")
+    if ftype == "json_object":
+        return {"type": "json_object"}
+    if ftype == "json_schema":
+        js = fmt.get("json_schema")
+        if isinstance(js, dict) and "schema" in js:
+            return fmt
+        if "schema" in fmt:
+            return {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": fmt.get("name") or "response",
+                    "schema": fmt["schema"],
+                    "strict": bool(fmt.get("strict", True)),
+                },
+            }
+    return None
+
+
+def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
+    """Convert OpenAI Responses API `input` (str or item array) to OpenAI chat messages."""
+    if isinstance(inp, str):
+        return [{"role": "user", "content": inp}]
+    if not isinstance(inp, list):
+        return []
+    messages: List[Dict[str, Any]] = []
+    for item in inp:
+        if isinstance(item, str):
+            messages.append({"role": "user", "content": item})
+            continue
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "function_call_output":
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(item.get("call_id") or ""),
+                    "content": str(item.get("output", "")),
+                }
+            )
+            continue
+        if itype == "function_call":
+            args = item.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                    args = parsed if isinstance(parsed, dict) else {"value": parsed}
+                except Exception:
+                    args = {}
+            elif not isinstance(args, dict):
+                args = {}
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": str(item.get("call_id") or f"call_{uuid.uuid4().hex[:12]}"),
+                            "type": "function",
+                            "function": {"name": str(item.get("name") or ""), "arguments": args},
+                        }
+                    ],
+                }
+            )
+            continue
+        role = str(item.get("role") or "user")
+        if role == "developer":
+            role = "system"
+        content = item.get("content", "")
+        if isinstance(content, list):
+            parts: List[str] = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text"):
+                    parts.append(str(part.get("text", "")))
+            content = "".join(parts)
+        messages.append({"role": role, "content": str(content)})
+    return messages
+
+
+def _normalize_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    if not tools:
+        return None
+    out: List[Dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            out.append(t)
+        elif t.get("type") == "function" and "name" in t:
+            out.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name", ""),
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                }
+            )
+    return out or None
+
+
 class MuseBackendClient:
     def __init__(self, host: str, port: int) -> None:
         self.host = host
         self.port = port
+        self._prefill_lock = threading.Lock()
+        self._active_prefills = 0
+
+    def _inc_prefill(self) -> None:
+        with self._prefill_lock:
+            self._active_prefills += 1
+
+    def _dec_prefill(self) -> None:
+        with self._prefill_lock:
+            if self._active_prefills > 0:
+                self._active_prefills -= 1
+
+    @property
+    def active_prefills(self) -> int:
+        with self._prefill_lock:
+            return self._active_prefills
+
+    def get_active_prefills(self) -> int:
+        return self._active_prefills
 
     def health(self) -> Dict[str, Any]:
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
@@ -563,6 +1014,8 @@ class MuseBackendClient:
         body = json.dumps(req_payload, separators=(",", ":")).encode("utf-8")
 
         conn = http.client.HTTPConnection(self.host, self.port, timeout=3600)
+        waiting_first = True
+        self._inc_prefill()
         try:
             conn.request(
                 "POST",
@@ -573,6 +1026,8 @@ class MuseBackendClient:
             resp = conn.getresponse()
             if resp.status != 200:
                 err_txt = resp.read().decode("utf-8", errors="replace")
+                self._dec_prefill()
+                waiting_first = False
                 yield ("error", f"Backend HTTP {resp.status}: {err_txt}")
                 return
 
@@ -591,15 +1046,32 @@ class MuseBackendClient:
                 except Exception:
                     continue
                 if "t" in ev:
+                    if waiting_first:
+                        self._dec_prefill()
+                        waiting_first = False
                     yield ("token", int(ev["t"]))
                 elif ev.get("done"):
+                    if waiting_first:
+                        self._dec_prefill()
+                        waiting_first = False
                     yield ("stats", ev)
                 elif "error" in ev:
+                    if waiting_first:
+                        self._dec_prefill()
+                        waiting_first = False
                     yield ("error", str(ev["error"]))
+            if waiting_first:
+                self._dec_prefill()
+                waiting_first = False
             yield ("error", "Backend closed the stream before the answer was finished")
         except (OSError, http.client.HTTPException) as exc:
+            if waiting_first:
+                self._dec_prefill()
+                waiting_first = False
             yield ("error", f"Backend unavailable: {exc}")
         finally:
+            if waiting_first:
+                self._dec_prefill()
             conn.close()
 
 
@@ -625,6 +1097,8 @@ class MuseFrontendState:
         self.default_effort = default_effort
         self.default_temp = default_temp
         self.backend = MuseBackendClient(backend_host, backend_port)
+        self.response_store = ResponseStore()
+        self.sse_pace_ms = _parse_sse_pace_ms()
         self.tok_lock = threading.Lock()
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
         self.special_ids: Dict[str, Optional[int]] = {
@@ -687,39 +1161,48 @@ class MuseFrontendState:
             return self.tokenizer.encode(prompt, add_special_tokens=True)
 
 
-def _trim_stop_sequence(text: str, stops: List[str]) -> Tuple[str, bool]:
+def _trim_stop_sequence(text: str, stops: List[str]) -> Tuple[str, Optional[str]]:
     if not stops:
-        return text, False
-    best_idx = -1
-    for s in stops:
-        if not s:
-            continue
+        return text, None
+    clean_stops = [s for s in stops if s]
+    if not clean_stops:
+        return text, None
+    if len(clean_stops) == 1:
+        s = clean_stops[0]
         idx = text.find(s)
-        if idx != -1 and (best_idx == -1 or idx < best_idx):
-            best_idx = idx
-    if best_idx != -1:
-        return text[:best_idx], True
-    return text, False
+        if idx != -1:
+            return text[:idx], s
+        return text, None
+    hit = SpecialTokenTrie(clean_stops).find_first(text)
+    if hit is not None:
+        return text[: hit[0]], hit[2]
+    return text, None
 
 
 class StopStringFilter:
-    """Streaming stop strings: text that may be the start of one waits until the next tokens decide."""
+    """Streaming stop strings: O(N) trie scan; text that may start a stop waits until decided."""
 
     def __init__(self, stops: List[str]) -> None:
         self._stops = [s for s in stops if s]
+        self._trie = SpecialTokenTrie(self._stops) if self._stops else None
         self._held = ""
+        self.matched_stop: Optional[str] = None
 
-    def push(self, delta: str) -> Tuple[str, bool]:
-        """Returns (text that is safe to send, stop string found)."""
-        text, hit = _trim_stop_sequence(self._held + delta, self._stops)
+    def push(self, delta: str) -> Tuple[str, Optional[str]]:
+        """Returns `(text safe to send, exact matched stop string or None)`."""
+        if self._trie is None:
+            return delta, None
+        combined = self._held + delta
         self._held = ""
-        if hit:
-            return text, True
-        for n in range(min(len(text), max(map(len, self._stops), default=0) - 1), 0, -1):
-            if any(s.startswith(text[-n:]) for s in self._stops):
-                text, self._held = text[:-n], text[-n:]
-                break
-        return text, False
+        hit = self._trie.find_first(combined)
+        if hit is not None:
+            self.matched_stop = hit[2]
+            return combined[: hit[0]], hit[2]
+        hold = self._trie.held_suffix_len(combined)
+        if hold > 0:
+            self._held = combined[-hold:]
+            return combined[:-hold], None
+        return combined, None
 
     def flush(self) -> str:
         held, self._held = self._held, ""
@@ -741,7 +1224,22 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+
+    def _send_response_not_found(self, resp_id: str) -> None:
+        self._send_json(
+            404,
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "response_not_found",
+                    "message": f"Response with id '{resp_id}' not found.",
+                }
+            },
+        )
+
+    def _new_sse_pacer(self) -> SmoothSsePacer:
+        return SmoothSsePacer(self.state.sse_pace_ms, self.state.backend.get_active_prefills)
 
     def _send_json(self, code: int, obj: Dict[str, Any], extra_headers: Optional[Dict[str, str]] = None) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -792,7 +1290,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         return False
 
     _NUMERIC_PARAMS = {
-        "max_tokens": int, "max_completion_tokens": int, "top_k": int, "seed": int,
+        "max_tokens": int, "max_completion_tokens": int, "max_output_tokens": int,
+        "top_k": int, "seed": int,
         "temperature": float, "top_p": float, "min_p": float,
     }
 
@@ -854,6 +1353,33 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path.startswith("/v1/responses/"):
+            if not self._check_auth():
+                return
+            resp_id = urllib.parse.unquote(path[len("/v1/responses/") :])
+            if not resp_id or "/" in resp_id:
+                self._send_response_not_found(resp_id)
+                return
+            entry = self.state.response_store.get(resp_id)
+            if entry is None:
+                self._send_response_not_found(resp_id)
+                return
+            self._send_json(200, entry["response_obj"])
+            return
+
+        self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "not_found"}})
+
+    def do_DELETE(self) -> None:
+        if not self._check_auth():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/v1/responses/"):
+            resp_id = urllib.parse.unquote(path[len("/v1/responses/") :])
+            if not resp_id or "/" in resp_id or not self.state.response_store.delete(resp_id):
+                self._send_response_not_found(resp_id)
+                return
+            self._send_json(200, {"id": resp_id, "object": "response.deleted", "deleted": True})
+            return
         self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "not_found"}})
 
     def do_POST(self) -> None:
@@ -868,13 +1394,21 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._handle_openai_chat(body)
         elif path == "/v1/completions":
             self._handle_openai_completions(body)
+        elif path == "/v1/responses":
+            self._handle_openai_responses(body)
         elif path == "/v1/messages":
             self._handle_anthropic_messages(body)
         else:
             self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "not_found"}})
 
-    def _build_backend_payload(self, prompt_ids: List[int], body: Dict[str, Any], default_max: int) -> Dict[str, Any]:
-        max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or default_max
+    def _build_backend_payload(
+        self,
+        prompt_ids: List[int],
+        body: Dict[str, Any],
+        default_max: int,
+        response_format: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        max_tokens = body.get("max_output_tokens") or body.get("max_completion_tokens") or body.get("max_tokens") or default_max
         temp = body.get("temperature")
         if temp is None:
             temp = self.state.default_temp
@@ -895,6 +1429,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             payload["clear_cache"] = bool(body["clear_cache"])
         if "enable_dflash2" in body:
             payload["enable_dflash2"] = bool(body["enable_dflash2"])
+        norm_rf = _normalize_response_format(response_format if response_format is not None else body.get("response_format"))
+        if norm_rf is not None:
+            payload["response_format"] = norm_rf
         return payload
 
     # ------------------------------------------------------------------------
@@ -926,7 +1463,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         created = int(time.time())
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=4096)
+        payload = self._build_backend_payload(prompt_ids, body, default_max=4096, response_format=resp_fmt)
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas)
 
         if not stream:
@@ -1036,9 +1573,13 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         has_tool_calls = False
         stopped_by_seq = False
         stop_filter = StopStringFilter(stops)
+        pacer = self._new_sse_pacer()
 
         def emit_text(text: str) -> bool:
-            return not text or self._write_sse(
+            if not text:
+                return True
+            pacer.pace_before_emit()
+            return self._write_sse(
                 {
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -1057,6 +1598,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 if ev_type != "text" and not emit_held():
                     return False
                 if ev_type == "thinking":
+                    pacer.pace_before_emit()
                     chunk = {
                         "id": req_id,
                         "object": "chat.completion.chunk",
@@ -1067,7 +1609,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     if not self._write_sse(chunk):
                         return False
                 elif ev_type == "text":
-                    to_send, stopped_by_seq = stop_filter.push(ev_val)
+                    to_send, hit_stop = stop_filter.push(ev_val)
+                    if hit_stop is not None:
+                        stopped_by_seq = True
                     if not emit_text(to_send):
                         return False
                     if stopped_by_seq:
@@ -1108,6 +1652,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         client_ok = True
         for kind, val in gen:
             if kind == "error":
+                pacer.flush()
                 self._write_sse({"error": {"message": val, "type": "server_error"}})
                 self._write_sse("[DONE]")
                 return
@@ -1123,6 +1668,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if not stopped_by_seq and client_ok:
             if emit_events(parser.finish()):
                 emit_held()
+        pacer.flush()
 
         finish_reason = "tool_calls" if has_tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
         final_chunk: Dict[str, Any] = {
@@ -1247,10 +1793,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         self._begin_sse()
         stop_filter = StopStringFilter(stops)
+        pacer = self._new_sse_pacer()
         stopped_by_seq = False
         gen = self.state.backend.stream_tokens(payload)
         for kind, val in gen:
             if kind == "error":
+                pacer.flush()
                 self._write_sse({"error": {"message": val}})
                 self._write_sse("[DONE]")
                 return
@@ -1262,8 +1810,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tok_count += 1
             delta = dec.push(val)
             if delta:
-                to_send, stopped_by_seq = stop_filter.push(delta)
+                to_send, hit_stop = stop_filter.push(delta)
+                if hit_stop is not None:
+                    stopped_by_seq = True
                 if to_send:
+                    pacer.pace_before_emit()
                     if not self._write_sse(
                         {
                             "id": req_id,
@@ -1279,10 +1830,13 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     gen.close()
                     break
         if not stopped_by_seq:
-            tail, stopped_by_seq = stop_filter.push(dec.flush())
+            tail, hit_stop = stop_filter.push(dec.flush())
+            if hit_stop is not None:
+                stopped_by_seq = True
             if not stopped_by_seq:
                 tail += stop_filter.flush()
             if tail:
+                pacer.pace_before_emit()
                 self._write_sse(
                     {
                         "id": req_id,
@@ -1292,6 +1846,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         "choices": [{"text": tail, "index": 0, "finish_reason": None}],
                     }
                 )
+        pacer.flush()
         self._write_sse(
             {
                 "id": req_id,
@@ -1302,6 +1857,331 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             }
         )
         self._write_sse("[DONE]")
+
+    # ------------------------------------------------------------------------
+    # OpenAI Stateful /v1/responses
+    # ------------------------------------------------------------------------
+    def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
+        raw_input = body.get("input")
+        new_msgs = _responses_input_to_messages(raw_input)
+        prev_id_raw = body.get("previous_response_id")
+        prev_id = str(prev_id_raw) if prev_id_raw else None
+
+        history_msgs: List[Dict[str, Any]] = []
+        if prev_id is not None:
+            prev_entry = self.state.response_store.get(prev_id)
+            if prev_entry is None:
+                self._send_response_not_found(prev_id)
+                return
+            history_msgs = list(prev_entry["clean_messages"])
+
+        if not new_msgs and not history_msgs:
+            self._send_json(400, {"error": {"message": "input is required", "type": "invalid_request_error"}})
+            return
+
+        instructions_raw = body.get("instructions")
+        instructions = str(instructions_raw) if instructions_raw is not None else None
+        store_flag = bool(body.get("store", True))
+        stream = bool(body.get("stream", False))
+        model_id = body.get("model") or self.state.model_name
+        resp_id = f"resp_{uuid.uuid4().hex[:24]}"
+        msg_item_id = f"msg_{uuid.uuid4().hex[:24]}"
+        created = int(time.time())
+        max_output_tokens = int(body.get("max_output_tokens") or body.get("max_tokens") or 4096)
+
+        text_cfg = body.get("text") if isinstance(body.get("text"), dict) else None
+        text_fmt = text_cfg.get("format") if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), dict) else None
+        norm_rf = _normalize_response_format(text_fmt)
+
+        oai_tools = _normalize_responses_tools(body.get("tools"))
+        tool_schemas = _extract_tool_schemas(oai_tools)
+
+        effort = body.get("reasoning_effort")
+        if not effort and isinstance(body.get("reasoning"), dict):
+            effort = body["reasoning"].get("effort")
+
+        prompt_msgs: List[Dict[str, Any]] = []
+        if instructions:
+            prompt_msgs.append({"role": "system", "content": instructions})
+        prompt_msgs.extend(history_msgs)
+        prompt_msgs.extend(new_msgs)
+
+        try:
+            prompt_ids = self.state.render_chat_prompt(
+                prompt_msgs, tools=oai_tools, reasoning_effort=effort, response_format=norm_rf
+            )
+        except Exception as exc:
+            self._send_json(400, {"error": {"message": f"Chat template error: {exc}", "type": "invalid_request_error"}})
+            return
+
+        payload = self._build_backend_payload(prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf)
+        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas)
+
+        def build_response_obj(
+            status: str,
+            full_text: str,
+            full_reason: str,
+            tool_calls: List[Dict[str, Any]],
+            stats_d: Dict[str, Any],
+            tok_n: int,
+        ) -> Dict[str, Any]:
+            output_items: List[Dict[str, Any]] = []
+            if full_reason:
+                output_items.append(
+                    {
+                        "id": f"rs_{uuid.uuid4().hex[:24]}",
+                        "type": "reasoning",
+                        "status": "completed",
+                        "summary": [{"type": "summary_text", "text": full_reason}],
+                    }
+                )
+            if full_text or not tool_calls:
+                output_items.append(
+                    {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "completed" if status != "in_progress" else "in_progress",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": full_text, "annotations": []}],
+                    }
+                )
+            for tc in tool_calls:
+                output_items.append(
+                    {
+                        "id": f"fc_{uuid.uuid4().hex[:24]}",
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": tc["id"],
+                        "name": tc["name"],
+                        "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
+                    }
+                )
+            prompt_n = int(stats_d.get("prompt_tokens", len(prompt_ids)))
+            cached_n = int(stats_d.get("cached_tokens", 0))
+            comp_n = int(stats_d.get("completion_tokens", tok_n))
+            return {
+                "id": resp_id,
+                "object": "response",
+                "created_at": created,
+                "status": status,
+                "error": None,
+                "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
+                "instructions": instructions,
+                "max_output_tokens": max_output_tokens,
+                "model": model_id,
+                "output": output_items if status != "in_progress" else [],
+                "output_text": full_text,
+                "previous_response_id": prev_id,
+                "store": store_flag,
+                "text": {"format": text_fmt or {"type": "text"}},
+                "usage": {
+                    "input_tokens": prompt_n,
+                    "input_tokens_details": {"cached_tokens": cached_n},
+                    "output_tokens": comp_n,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": prompt_n + comp_n,
+                },
+            }
+
+        def build_clean_messages(full_text: str, tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            clean: List[Dict[str, Any]] = list(history_msgs) + list(new_msgs)
+            amsg: Dict[str, Any] = {"role": "assistant", "content": full_text if (full_text or not tool_calls) else None}
+            if tool_calls:
+                amsg["tool_calls"] = [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    }
+                    for tc in tool_calls
+                ]
+            clean.append(amsg)
+            return clean
+
+        if not stream:
+            text_parts: List[str] = []
+            reason_parts: List[str] = []
+            tool_calls: List[Dict[str, Any]] = []
+            stats: Dict[str, Any] = {}
+            tok_count = 0
+
+            gen = self.state.backend.stream_tokens(payload)
+            for kind, val in gen:
+                if kind == "error":
+                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    return
+                if kind == "stats":
+                    stats = val
+                    continue
+                tok_count += 1
+                for ev_type, ev_val in parser.feed(val):
+                    if ev_type == "thinking":
+                        reason_parts.append(ev_val)
+                    elif ev_type == "text":
+                        text_parts.append(ev_val)
+                    elif ev_type == "tool_call":
+                        tool_calls.append(ev_val)
+
+            for ev_type, ev_val in parser.finish():
+                if ev_type == "thinking":
+                    reason_parts.append(ev_val)
+                elif ev_type == "text":
+                    text_parts.append(ev_val)
+                elif ev_type == "tool_call":
+                    tool_calls.append(ev_val)
+
+            full_text = "".join(text_parts)
+            full_reason = "".join(reason_parts)
+            is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
+            status = "incomplete" if is_incomplete else "completed"
+            resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count)
+            if store_flag:
+                self.state.response_store.put(
+                    resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
+                )
+            self._send_json(200, resp_obj)
+            return
+
+        # Streaming OpenAI Responses SSE mode
+        self._begin_sse()
+        init_resp = build_response_obj("in_progress", "", "", [], {}, 0)
+        if not self._write_sse({"type": "response.created", "response": init_resp}, event="response.created"):
+            return
+        if not self._write_sse({"type": "response.in_progress", "response": init_resp}, event="response.in_progress"):
+            return
+
+        text_parts = []
+        reason_parts = []
+        tool_calls = []
+        stats = {}
+        tok_count = 0
+        text_item_opened = False
+        msg_output_index = 0
+        pacer = self._new_sse_pacer()
+
+        def ensure_text_item_open() -> bool:
+            nonlocal text_item_opened
+            if text_item_opened:
+                return True
+            text_item_opened = True
+            if not self._write_sse(
+                {
+                    "type": "response.output_item.added",
+                    "output_index": msg_output_index,
+                    "item": {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    },
+                },
+                event="response.output_item.added",
+            ):
+                return False
+            return self._write_sse(
+                {
+                    "type": "response.content_part.added",
+                    "item_id": msg_item_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                },
+                event="response.content_part.added",
+            )
+
+        def emit_resp_events(events: List[Tuple[str, Any]]) -> bool:
+            for ev_type, ev_val in events:
+                if ev_type == "thinking":
+                    reason_parts.append(ev_val)
+                elif ev_type == "text":
+                    if not ev_val:
+                        continue
+                    text_parts.append(ev_val)
+                    if not ensure_text_item_open():
+                        return False
+                    pacer.pace_before_emit()
+                    if not self._write_sse(
+                        {
+                            "type": "response.output_text.delta",
+                            "item_id": msg_item_id,
+                            "output_index": msg_output_index,
+                            "content_index": 0,
+                            "delta": ev_val,
+                        },
+                        event="response.output_text.delta",
+                    ):
+                        return False
+                elif ev_type == "tool_call":
+                    tool_calls.append(ev_val)
+            return True
+
+        gen = self.state.backend.stream_tokens(payload)
+        client_ok = True
+        for kind, val in gen:
+            if kind == "error":
+                pacer.flush()
+                self._write_sse({"type": "error", "error": {"message": val, "type": "server_error"}}, event="error")
+                return
+            if kind == "stats":
+                stats = val
+                continue
+            tok_count += 1
+            if not emit_resp_events(parser.feed(val)):
+                client_ok = False
+                gen.close()
+                break
+
+        if client_ok:
+            emit_resp_events(parser.finish())
+        pacer.flush()
+
+        full_text = "".join(text_parts)
+        full_reason = "".join(reason_parts)
+        if text_item_opened:
+            self._write_sse(
+                {
+                    "type": "response.output_text.done",
+                    "item_id": msg_item_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "text": full_text,
+                },
+                event="response.output_text.done",
+            )
+            self._write_sse(
+                {
+                    "type": "response.content_part.done",
+                    "item_id": msg_item_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": full_text, "annotations": []},
+                },
+                event="response.content_part.done",
+            )
+            self._write_sse(
+                {
+                    "type": "response.output_item.done",
+                    "output_index": msg_output_index,
+                    "item": {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": full_text, "annotations": []}],
+                    },
+                },
+                event="response.output_item.done",
+            )
+
+        is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
+        status = "incomplete" if is_incomplete else "completed"
+        resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count)
+        if store_flag:
+            self.state.response_store.put(
+                resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
+            )
+        self._write_sse({"type": "response.completed", "response": resp_obj}, event="response.completed")
 
     # ------------------------------------------------------------------------
     # Anthropic /v1/messages
@@ -1335,6 +2215,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stats: Dict[str, Any] = {}
             tok_count = 0
             stopped_by_seq = False
+            matched_stop: Optional[str] = None
 
             gen = self.state.backend.stream_tokens(payload)
             for kind, val in gen:
@@ -1352,10 +2233,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         text_parts.append(ev_val)
                         if stops:
                             joined = "".join(text_parts)
-                            trimmed, hit = _trim_stop_sequence(joined, stops)
-                            if hit:
+                            trimmed, hit_stop = _trim_stop_sequence(joined, stops)
+                            if hit_stop is not None:
                                 text_parts = [trimmed]
                                 stopped_by_seq = True
+                                matched_stop = hit_stop
                                 break
                     elif ev_type == "tool_call":
                         tool_calls.append(ev_val)
@@ -1375,8 +2257,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             if think_parts:
                 blocks.append({"type": "thinking", "thinking": "".join(think_parts)})
             txt = "".join(text_parts)
-            if stops:
-                txt, _ = _trim_stop_sequence(txt, stops)
+            if stops and matched_stop is None:
+                txt, hit_stop = _trim_stop_sequence(txt, stops)
+                if hit_stop is not None:
+                    stopped_by_seq = True
+                    matched_stop = hit_stop
             if txt or (not blocks and not tool_calls):
                 blocks.append({"type": "text", "text": txt})
             for tc in tool_calls:
@@ -1395,7 +2280,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     "model": model_id,
                     "content": blocks,
                     "stop_reason": stop_reason,
-                    "stop_sequence": None,
+                    "stop_sequence": matched_stop if stop_reason == "stop_sequence" else None,
                     "usage": {
                         "input_tokens": max(0, prompt_n - cached_n),
                         "cache_read_input_tokens": cached_n,
@@ -1429,7 +2314,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         cur_blk_type: Optional[str] = None
         has_tools = False
         stopped_by_seq = False
+        matched_stop = None
         stop_filter = StopStringFilter(stops)
+        pacer = self._new_sse_pacer()
         stats = {}
         tok_count = 0
 
@@ -1457,6 +2344,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 return True
             if cur_blk_type != "text" and not open_block("text", {"type": "text", "text": ""}):
                 return False
+            pacer.pace_before_emit()
             return self._write_sse(
                 {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": text}},
                 event="content_block_delta",
@@ -1466,7 +2354,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return emit_text(stop_filter.flush())
 
         def emit_events(events: List[Tuple[str, Any]]) -> bool:
-            nonlocal has_tools, stopped_by_seq
+            nonlocal has_tools, stopped_by_seq, matched_stop
             for ev_type, ev_val in events:
                 if ev_type != "text" and not emit_held():
                     return False
@@ -1474,13 +2362,17 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     if cur_blk_type != "thinking":
                         if not open_block("thinking", {"type": "thinking", "thinking": ""}):
                             return False
+                    pacer.pace_before_emit()
                     if not self._write_sse(
                         {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "thinking_delta", "thinking": ev_val}},
                         event="content_block_delta",
                     ):
                         return False
                 elif ev_type == "text":
-                    to_send, stopped_by_seq = stop_filter.push(ev_val)
+                    to_send, hit_stop = stop_filter.push(ev_val)
+                    if hit_stop is not None:
+                        stopped_by_seq = True
+                        matched_stop = hit_stop
                     if not emit_text(to_send):
                         return False
                     if stopped_by_seq:
@@ -1506,6 +2398,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         client_ok = True
         for kind, val in gen:
             if kind == "error":
+                pacer.flush()
                 self._write_sse({"type": "error", "error": {"type": "api_error", "message": val}}, event="error")
                 return
             if kind == "stats":
@@ -1520,6 +2413,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if not stopped_by_seq and client_ok:
             if emit_events(parser.finish()):
                 emit_held()
+        pacer.flush()
         close_block()
 
         stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
@@ -1529,7 +2423,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self._write_sse(
             {
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "delta": {"stop_reason": stop_reason, "stop_sequence": matched_stop if stop_reason == "stop_sequence" else None},
                 "usage": {
                     "input_tokens": max(0, prompt_n - cached_n),
                     "cache_read_input_tokens": cached_n,

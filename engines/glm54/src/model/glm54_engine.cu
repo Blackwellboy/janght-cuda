@@ -2512,6 +2512,264 @@ int Glm54Engine::generate(
     return 0;
 }
 
+// ============================================================================
+// Rank 0 Constrained AR Generation (Exact Logit Bitmasking on Rank 0)
+// ============================================================================
+int Glm54Engine::generate_constrained(
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const glm54_sample_params_t& params,
+    glm54_token_cb_t cb,
+    void* user_ctx,
+    glm54_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
+    glm54_gen_stats_t* out_stats)
+{
+    if (mask_cb == nullptr) {
+        return generate(prompt_tokens, prompt_len, params, cb, user_ctx, out_stats);
+    }
+    if (!initialized_ || cfg_.rank != 0 || !prompt_tokens || prompt_len == 0) return -1;
+    if (static_cast<int64_t>(prompt_len) + params.max_tokens >= max_ctx_) {
+        std::fprintf(stderr, "glm54: prompt_len(%zu) + max_tokens(%d) exceeds max_ctx(%d)\n",
+                     prompt_len, params.max_tokens, max_ctx_);
+        return -2;
+    }
+
+    auto bcast_step_run = [&](WorkerOp op, const int32_t* toks, const int32_t* poss,
+                              int M, int tot_kv, bool do_logits, bool full_logits,
+                              int32_t* greedy_out, float* logits_out) {
+        if (w_.tp.world_size > 1) {
+            if (op == kOpDecodeStep && M == 1) {
+                comm_.send_step(kOpDecodeM1);
+                int32_t pkt[5] = {tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, toks[0], poss[0]};
+                comm_.bcast_step(pkt, sizeof(pkt));
+            } else {
+                comm_.send_step(op);
+                int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, 0};
+                comm_.bcast_step(hdr, sizeof(hdr));
+                comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t));
+                comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t));
+            }
+        }
+        forward_106_layers(toks, poss, M, tot_kv, do_logits, greedy_out, logits_out,
+                           nullptr, nullptr, /*allow_graph=*/false);
+        if (op == kOpPrefillStep) {
+            if (M > 1) {
+                cudaMemcpyAsync(d_final_h_, d_final_h_ + static_cast<size_t>(M - 1) * kHiddenSize,
+                                kHiddenSize * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            }
+            if (w_.mtp.valid) {
+                cudaMemcpyAsync(d_cycle_in_, d_h_,
+                                static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_);
+                cudaMemcpyAsync(d_mtp_prev_h_, d_h_ + static_cast<size_t>(M - 1) * kHiddenSize,
+                                kHiddenSize * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+            }
+        } else if (w_.mtp.valid && M <= 64) {
+            cudaMemcpyAsync(d_mtp_prev_h_, d_h_,
+                            static_cast<size_t>(M) * kHiddenSize * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, stream_);
+        }
+        cur_kv_len_ = tot_kv;
+    };
+
+    const size_t mask_words = (static_cast<size_t>(kVocabSize) + 63) / 64;
+    std::vector<uint64_t> mask_bits(mask_words, 0ULL);
+
+    auto apply_mask_and_sample = [&](int32_t last_tok, std::vector<float>& logits,
+                                     const std::vector<int32_t>& history, uint64_t& rng,
+                                     int32_t& out_tok) -> int {
+        const int mrc = mask_cb(last_tok, static_cast<size_t>(kVocabSize), mask_bits.data(), mask_ctx);
+        if (mrc < 0) return mrc;
+        if (mrc > 0) {
+            bool any_allowed = false;
+            for (size_t w = 0; w < mask_words; ++w) {
+                uint64_t word = mask_bits[w];
+                if (w + 1 == mask_words && (static_cast<size_t>(kVocabSize) & 63) != 0) {
+                    word &= ((1ULL << (static_cast<size_t>(kVocabSize) & 63)) - 1ULL);
+                }
+                if (word != 0ULL) { any_allowed = true; break; }
+            }
+            if (any_allowed) {
+                for (int v = 0; v < kVocabSize; ++v) {
+                    if (((mask_bits[static_cast<size_t>(v) >> 6] >> (v & 63)) & 1ULL) == 0ULL) {
+                        logits[static_cast<size_t>(v)] = -1e30f;
+                    }
+                }
+            }
+        }
+        out_tok = sample_from_logits(logits.data(), params, history, rng);
+        return 0;
+    };
+
+    auto t_pf0 = std::chrono::steady_clock::now();
+
+    int cached = 0;
+    const bool use_cache = (cfg_.enable_prefix_cache != 0 && params.bypass_cache == 0);
+    bool exact_replay = false;
+    swa_lo_ = std::max(swa_lo_, cur_kv_len_ + 64 - kLoopSwaCap);
+    if (use_cache && !prefix_.tokens.empty()) {
+        size_t max_cmp = std::min(prompt_len, prefix_.tokens.size());
+        while (cached < static_cast<int>(max_cmp) && prefix_.tokens[cached] == prompt_tokens[cached]) {
+            ++cached;
+        }
+        if (cached == static_cast<int>(prompt_len) && cached == prefix_.kv_len && !prefix_.last_final_h.empty()) {
+            exact_replay = true;
+        } else {
+            if (cached >= static_cast<int>(prompt_len)) {
+                cached = std::max(0, static_cast<int>(prompt_len) - 1);
+            }
+            if (cached > 0 && cached < cur_kv_len_) {
+                cached = std::max(0, cached - kLoopSwaWindow);
+            }
+            if (std::max(0, cached - kLoopSwaWindow) < swa_lo_) cached = 0;
+        }
+    }
+
+    std::vector<float> full_logits(static_cast<size_t>(kVocabSize));
+    uint64_t rng = params.seed ? params.seed : 42ULL;
+    std::vector<int32_t> history(prompt_tokens, prompt_tokens + prompt_len);
+    int32_t next_tok = 0;
+
+    if (exact_replay) {
+        if (w_.tp.world_size > 1) {
+            comm_.send_step(kOpLoadPrefix);
+            int32_t hdr[2] = {cached, 2};
+            comm_.bcast_step(hdr, sizeof(hdr));
+        }
+        cur_kv_len_ = cached;
+        swa_lo_ = prefix_.swa_lo;
+        const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
+        if (!prefix_.swa_ring.empty()) {
+            cudaMemcpyAsync(d_kv_swa_, prefix_.swa_ring.data(), swa_elems * 2, cudaMemcpyHostToDevice, stream_);
+        }
+        cudaMemcpyAsync(d_final_h_, prefix_.last_final_h.data(), kHiddenSize * 2, cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_mtp_prev_h_, prefix_.last_raw_h.data(), kHiddenSize * 2, cudaMemcpyHostToDevice, stream_);
+        int32_t g = 0;
+        lm_head_and_select(d_final_h_, 1, &g, full_logits.data());
+    } else {
+        if (w_.tp.world_size > 1) {
+            comm_.send_step(kOpResetKv);
+            int32_t new_kv = cached;
+            comm_.bcast_step(&new_kv, sizeof(new_kv));
+            if (df2_.active()) {
+                comm_.send_step(kOpDf2Reset);
+                comm_.bcast_step(&new_kv, sizeof(new_kv));
+            }
+        }
+        cur_kv_len_ = cached;
+        cur_mtp_kv_ = 0;
+        if (cached == 0) swa_lo_ = 0;
+        if (df2_.active()) df2_.truncate_kv(cached);
+
+        std::vector<int32_t> pos_buf(static_cast<size_t>(max_chunk_));
+        for (int p = cached; p < static_cast<int>(prompt_len); ) {
+            int rem = static_cast<int>(prompt_len) - p;
+            int mc = std::min(max_chunk_, rem);
+            bool is_last = (p + mc == static_cast<int>(prompt_len));
+            for (int i = 0; i < mc; ++i) pos_buf[static_cast<size_t>(i)] = p + i;
+            int32_t g_arr[64]{};
+            int32_t last_g = 0;
+            bcast_step_run(kOpPrefillStep, prompt_tokens + p, pos_buf.data(), mc, p + mc,
+                           is_last, is_last,
+                           is_last ? (mc <= 64 ? g_arr : &last_g) : nullptr,
+                           is_last ? full_logits.data() : nullptr);
+            if (df2_.active()) {
+                const int win_start = std::max(0, static_cast<int>(prompt_len) - kDf2SlidingWindow);
+                const int chunk_end = p + mc;
+                if (chunk_end <= win_start) {
+                    if (w_.tp.world_size > 1) {
+                        comm_.send_step(kOpDf2Commit);
+                        int32_t hdr[2] = {-1, mc};
+                        comm_.bcast_step(hdr, sizeof(hdr));
+                    }
+                    df2_.skip_kv(mc);
+                } else {
+                    const int buf_start_pos = p + std::max(0, mc - kDf2SlidingWindow);
+                    const int commit_start  = std::max(win_start, buf_start_pos);
+                    const int pre_skip      = commit_start - p;
+                    const int row_off       = commit_start - buf_start_pos;
+                    const int n_commit      = chunk_end - commit_start;
+                    if (pre_skip > 0) {
+                        if (w_.tp.world_size > 1) {
+                            comm_.send_step(kOpDf2Commit);
+                            int32_t hdr[2] = {-1, pre_skip};
+                            comm_.bcast_step(hdr, sizeof(hdr));
+                        }
+                        df2_.skip_kv(pre_skip);
+                    }
+                    if (n_commit > 0) {
+                        if (w_.tp.world_size > 1) {
+                            comm_.send_step(kOpDf2Commit);
+                            int32_t hdr[2] = {row_off, n_commit};
+                            comm_.bcast_step(hdr, sizeof(hdr));
+                        }
+                        df2_.commit_taps(d_df2_taps_ + static_cast<size_t>(row_off) * kDf2NumTaps * kHiddenSize,
+                                         n_commit, stream_);
+                    }
+                }
+            }
+            p += mc;
+        }
+
+        if (use_cache) {
+            const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
+            if (w_.tp.world_size > 1) comm_.send_step(kOpSavePrefix);
+            prefix_.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
+            prefix_.kv_len = static_cast<int>(prompt_len);
+            prefix_.swa_lo = std::max(swa_lo_, static_cast<int>(prompt_len) - kLoopSwaCap);
+            prefix_.last_final_h.resize(kHiddenSize);
+            prefix_.last_raw_h.resize(kHiddenSize);
+            prefix_.swa_ring.resize(swa_elems);
+            cudaMemcpyAsync(prefix_.last_final_h.data(), d_final_h_, kHiddenSize * 2, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(prefix_.last_raw_h.data(), d_mtp_prev_h_, kHiddenSize * 2, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(prefix_.swa_ring.data(), d_kv_swa_, swa_elems * 2, cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+        }
+    }
+    auto t_pf1 = std::chrono::steady_clock::now();
+
+    auto t_dec0 = std::chrono::steady_clock::now();
+    int generated = 0;
+    auto emit = [&](int32_t tok) -> bool {
+        history.push_back(tok);
+        ++generated;
+        bool stop = (!params.ignore_eos && is_eos_token(tok)) || (generated >= params.max_tokens);
+        if (cb) {
+            int rc = cb(tok, stop ? 1 : 0, user_ctx);
+            if (rc != 0) return true;
+        }
+        return stop;
+    };
+
+    int mrc = apply_mask_and_sample(-1, full_logits, history, rng, next_tok);
+    if (mrc < 0) return mrc;
+
+    if (!emit(next_tok)) {
+        while (generated < params.max_tokens) {
+            int32_t pos = cur_kv_len_;
+            int32_t g = 0;
+            int32_t prev_tok = next_tok;
+            bcast_step_run(kOpDecodeStep, &prev_tok, &pos, 1, pos + 1, true, true, &g, full_logits.data());
+            mrc = apply_mask_and_sample(prev_tok, full_logits, history, rng, next_tok);
+            if (mrc < 0) return mrc;
+            if (emit(next_tok)) break;
+        }
+    }
+
+    auto t_dec1 = std::chrono::steady_clock::now();
+    if (out_stats) {
+        out_stats->prompt_tokens    = static_cast<uint32_t>(prompt_len);
+        out_stats->cached_tokens    = static_cast<uint32_t>(cached);
+        out_stats->generated_tokens = static_cast<uint32_t>(generated);
+        out_stats->mtp_drafted      = 0;
+        out_stats->mtp_accepted     = 0;
+        out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+        out_stats->decode_ms  = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    }
+    return 0;
+}
+
 int Glm54Engine::bench_batch(
     int batch_size,
     const int32_t* prompt_tokens,
@@ -2666,6 +2924,25 @@ int glm54_engine_generate(
 {
     if (!eng || !params) return -1;
     return eng->impl.generate(prompt_tokens, prompt_len, *params, cb, user_ctx, out_stats);
+}
+
+int glm54_engine_generate_constrained(
+    glm54_engine_t* eng,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const glm54_sample_params_t* params,
+    glm54_token_cb_t cb,
+    void* user_ctx,
+    glm54_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
+    glm54_gen_stats_t* out_stats)
+{
+    if (!eng || !params) return -1;
+    if (mask_cb == nullptr) {
+        return eng->impl.generate(prompt_tokens, prompt_len, *params, cb, user_ctx, out_stats);
+    }
+    return eng->impl.generate_constrained(prompt_tokens, prompt_len, *params, cb, user_ctx,
+                                          mask_cb, mask_ctx, out_stats);
 }
 
 int glm54_engine_bench_batch(

@@ -233,7 +233,9 @@ void MuseEngine::destroy() {
     cf(d_tokens_); cf(d_positions_); cf(d_tree_mask_); cf(d_start_pos_);
     cf(d_x_); cf(d_norm_); cf(d_q_); cf(d_k_); cf(d_v_); cf(d_agate_); cf(d_attn_);
     cf(d_o_); cf(d_act_); cf(d_taps_); cf(d_logits_); cf(d_split_buf_);
-    cf(d_xq_); cf(d_dx_); cf(d_sx_); cf(d_best_); cf(d_pkt_);
+    cf(d_xq_); cf(d_dx_); cf(d_sx_); cf(d_best_); cf(d_pkt_); cf(d_logit_mask_);
+    d_logit_mask_words_ = 0;
+    h_logit_mask_.clear();
     auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
     cfh(h_best_); cfh(h_pkt_); cfh(h_start_pos_); cfh(h_tokens_pin_); cfh(h_pos_pin_); cfh(h_mask_pin_);
     dflash2_.destroy();
@@ -594,6 +596,52 @@ void MuseEngine::forward_rows(
                       nullptr, 0, 0);
 }
 
+void MuseEngine::apply_logit_mask_words(const uint64_t* h_words, size_t n_words) {
+    if (!h_words || n_words == 0) return;
+    if (d_logit_mask_words_ < n_words) {
+        if (d_logit_mask_) { cudaFree(d_logit_mask_); d_logit_mask_ = nullptr; }
+        MUSE_CUDA_CHECK(cudaMalloc(&d_logit_mask_, n_words * sizeof(uint64_t)));
+        d_logit_mask_words_ = n_words;
+    }
+    MUSE_CUDA_CHECK(cudaMemcpyAsync(
+        d_logit_mask_, h_words, n_words * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
+    const int b16_ws   = weights_.vocab_block16 ? weights_.world_size : 1;
+    const int b16_rank = weights_.vocab_block16 ? weights_.rank       : 0;
+    kernels::apply_logit_mask_f32(
+        d_logits_, d_logit_mask_, weights_.vocab_loc, weights_.vocab_off,
+        weights_.cfg.vocab_size, stream_, b16_ws, b16_rank);
+}
+
+void MuseEngine::apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params) {
+    if (!params.logit_mask_fn) return;
+    const int vocab = weights_.cfg.vocab_size;
+    if (vocab <= 0) return;
+    const size_t req_words = static_cast<size_t>((vocab + 63) / 64);
+    h_logit_mask_.clear();
+    params.logit_mask_fn(generated, h_logit_mask_);
+    if (h_logit_mask_.empty()) return;
+    if (h_logit_mask_.size() < req_words) h_logit_mask_.resize(req_words, 0ULL);
+
+    // Clear padding bits beyond vocab_size and verify at least 1 valid token remains.
+    const int rem_bits = vocab & 63;
+    if (rem_bits != 0) {
+        h_logit_mask_[req_words - 1] &= (1ULL << static_cast<unsigned>(rem_bits)) - 1ULL;
+    }
+    bool any_valid = false;
+    for (size_t i = 0; i < req_words; ++i) {
+        if (h_logit_mask_[i] != 0ULL) { any_valid = true; break; }
+    }
+    if (!any_valid) return;
+
+    if (comm_.is_distributed()) {
+        comm_.send_step(static_cast<uint32_t>(CtrlOp::ApplyLogitMask));
+        uint32_t nw = static_cast<uint32_t>(req_words);
+        comm_.bcast_step(&nw, sizeof(nw));
+        comm_.bcast_ctrl(h_logit_mask_.data(), req_words * sizeof(uint64_t));
+    }
+    apply_logit_mask_words(h_logit_mask_.data(), req_words);
+}
+
 void MuseEngine::sample_rows(
     int M, const SamplingParams& params, int start_step_pos, std::vector<int32_t>& h_out_tokens, int logit_row_off)
 {
@@ -755,7 +803,8 @@ bool MuseEngine::generate(
     // 2. Chunked Cold/Delta Prefill (with INT8 Tensor Cores + DFlash2 context tap commit!)
     const int p_len = static_cast<int>(prompt_tokens.size());
     int pos = reuse;
-    const bool use_df = dflash2_.active() && opts_.enable_dflash2;
+    const bool has_logit_mask = static_cast<bool>(params.logit_mask_fn);
+    const bool use_df = dflash2_.active() && opts_.enable_dflash2 && !has_logit_mask;
 
     const int df_win = use_df ? dflash_weights_.cfg.sliding_window : 0;
     while (pos < p_len) {
@@ -796,6 +845,7 @@ bool MuseEngine::generate(
 
     // Sample first generated token!
     std::vector<int32_t> sampled;
+    if (has_logit_mask) apply_logit_mask(res.tokens, params);
     if (comm_.is_distributed()) {
         comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
         SampleCmd scmd{1, 0, p_len, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
@@ -888,6 +938,7 @@ bool MuseEngine::generate(
                 }
                 dflash2_.commit_taps(d_taps_, 1, stream_);
             }
+            if (has_logit_mask) apply_logit_mask(res.tokens, params);
             if (comm_.is_distributed()) {
                 comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
                 SampleCmd scmd{1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
@@ -1150,6 +1201,14 @@ bool MuseEngine::run_worker_loop(std::string* err) {
                 fcmd.has_positions ? pos_buf.data() : nullptr,
                 fcmd.M, fcmd.start_pos, fcmd.need_logits, fcmd.capture_taps != 0,
                 fcmd.has_tree_mask ? mask_buf.data() : nullptr);
+            continue;
+        }
+        if (op == CtrlOp::ApplyLogitMask) {
+            uint32_t nw = 0;
+            if (!comm_.bcast_step(&nw, sizeof(nw))) return false;
+            h_logit_mask_.resize(nw);
+            if (nw > 0 && !comm_.bcast_ctrl(h_logit_mask_.data(), static_cast<size_t>(nw) * sizeof(uint64_t))) return false;
+            apply_logit_mask_words(h_logit_mask_.data(), nw);
             continue;
         }
         if (op == CtrlOp::Sample) {

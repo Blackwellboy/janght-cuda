@@ -1,18 +1,23 @@
 // ============================================================================
-// glm54_serve.cpp — Clean-Room Zero-Dependency OpenAI-Compatible HTTP/1.1 + SSE
+// glm54_serve.cpp — Clean-Room Zero-Dependency Production Agent HTTP/1.1 + SSE
 //                   API Server for RadixArk/GLM-5.4-NVFP4 on 4x DGX Spark
 //
 // Endpoints:
-//   GET  /health
-//   GET  /v1/models
-//   POST /v1/chat/completions  (streaming SSE & non-streaming JSON, reasoning_content, tool_calls)
-//   POST /v1/completions       (streaming SSE & non-streaming JSON)
-//   POST /tokenize
-//   POST /detokenize
+//   GET    /health
+//   GET    /v1/models
+//   POST   /v1/chat/completions  (streaming SSE & JSON, reasoning_content, tool_calls, response_format, stop)
+//   POST   /v1/completions       (streaming SSE & JSON, stop)
+//   POST   /v1/responses         (stateful LRU, previous_response_id, instructions, store, stream, text.format)
+//   GET    /v1/responses/{id}
+//   DELETE /v1/responses/{id}
+//   POST   /v1/messages          (Anthropic Messages API, streaming SSE & JSON, exact stop_sequences)
+//   POST   /tokenize
+//   POST   /detokenize
 // ============================================================================
 
 #include "glm54_capi.h"
 #include "glm54_config.h"
+#include "glm54_json_fsm.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -29,6 +34,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -41,7 +49,62 @@ namespace glm54::serve {
 namespace {
 
 static std::atomic<bool> g_stop{false};
+static std::atomic<int>  g_active_prefills{0};
+static std::atomic<uint64_t> g_req_seq{1};
+
 static void sig_handler(int) { g_stop.store(true); }
+
+// Optional constrained-generation hook so unit tests that include glm54_serve.cpp
+// without libglm54 can either install a custom mock or rely on glm54_engine_generate,
+// while production builds strongly link glm54_engine_generate_constrained.
+using GenerateConstrainedFn = int (*)(
+    glm54_engine_t*, const int32_t*, size_t, const glm54_sample_params_t*,
+    glm54_token_cb_t, void*, glm54_logit_mask_cb_t, void*, glm54_gen_stats_t*);
+
+[[maybe_unused]] static GenerateConstrainedFn g_generate_constrained_hook = nullptr;
+
+static int invoke_engine_generate(
+    glm54_engine_t* eng,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const glm54_sample_params_t* params,
+    glm54_token_cb_t cb,
+    void* user_ctx,
+    glm54_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
+    glm54_gen_stats_t* out_stats)
+{
+    if (mask_cb == nullptr) {
+        return glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, user_ctx, out_stats);
+    }
+    if (g_generate_constrained_hook != nullptr) {
+        return g_generate_constrained_hook(eng, prompt_tokens, prompt_len, params,
+                                           cb, user_ctx, mask_cb, mask_ctx, out_stats);
+    }
+#ifndef main
+    return glm54_engine_generate_constrained(eng, prompt_tokens, prompt_len, params,
+                                             cb, user_ctx, mask_cb, mask_ctx, out_stats);
+#else
+    return glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, user_ctx, out_stats);
+#endif
+}
+
+static json_fsm::BitmaskLruCache& default_bitmask_cache() {
+    static json_fsm::BitmaskLruCache cache(json_fsm::BitmaskLruCache::kCapacity);
+    return cache;
+}
+
+static int64_t unix_now_sec() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+static std::string make_unique_id(const char* prefix) {
+    const uint64_t seq = g_req_seq.fetch_add(1, std::memory_order_relaxed);
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::string(prefix) + std::to_string(seq) + "_" + std::to_string(ts);
+}
 
 // ============================================================================
 // Minimal JSON helpers (escape/unescape + field extraction)
@@ -213,6 +276,170 @@ static void parse_text(const std::string& s, size_t& i, std::string& out) {
     }
 }
 
+static void parse_stop_field(const std::string& s, size_t& i, std::vector<std::string>& out) {
+    skip_ws(s, i);
+    if (i >= s.size()) return;
+    if (s[i] == '"') {
+        std::string v;
+        if (parse_jstr(s, i, v) && !v.empty()) out.push_back(std::move(v));
+        return;
+    }
+    if (s[i] != '[') { skip_jval(s, i); return; }
+    ++i;
+    while (i < s.size()) {
+        skip_ws(s, i);
+        if (i >= s.size() || s[i] == ']') { if (i < s.size()) ++i; break; }
+        if (s[i] == ',') { ++i; continue; }
+        if (s[i] == '"') {
+            std::string v;
+            if (parse_jstr(s, i, v) && !v.empty()) out.push_back(std::move(v));
+        } else {
+            const size_t at = i;
+            skip_jval(s, i);
+            if (i == at) ++i;
+        }
+    }
+}
+
+// ============================================================================
+// O(N) Flat Byte Trie for Special Tokens (1-cycle reject, O(L_max) lookup)
+// ============================================================================
+class SpecialTokenTrie {
+public:
+    struct Edge {
+        uint8_t  byte = 0;
+        uint32_t next = 0;
+    };
+    struct TrieNode {
+        uint32_t edge_offset = 0;
+        uint16_t edge_count  = 0;
+        int32_t  token_id    = -1;
+    };
+
+    SpecialTokenTrie() { clear(); }
+
+    void clear() {
+        start_mask_[0] = start_mask_[1] = start_mask_[2] = start_mask_[3] = 0ULL;
+        nodes_.clear();
+        edges_.clear();
+        max_len_ = 0;
+    }
+
+    void build(const std::vector<std::pair<std::string, int32_t>>& specials) {
+        clear();
+        struct BuildNode {
+            std::vector<Edge> edges;
+            int32_t token_id = -1;
+        };
+        std::vector<BuildNode> bn(1);
+
+        for (const auto& sp : specials) {
+            if (sp.first.empty()) continue;
+            const uint8_t b0 = static_cast<uint8_t>(sp.first[0]);
+            start_mask_[b0 >> 6] |= (1ULL << (b0 & 63));
+            if (sp.first.size() > max_len_) max_len_ = sp.first.size();
+
+            uint32_t cur = 0;
+            for (unsigned char uc : sp.first) {
+                uint8_t b = static_cast<uint8_t>(uc);
+                uint32_t nxt = 0;
+                bool found = false;
+                for (const auto& e : bn[cur].edges) {
+                    if (e.byte == b) { nxt = e.next; found = true; break; }
+                }
+                if (!found) {
+                    nxt = static_cast<uint32_t>(bn.size());
+                    bn[cur].edges.push_back({b, nxt});
+                    bn.emplace_back();
+                }
+                cur = nxt;
+            }
+            if (bn[cur].token_id < 0) {
+                bn[cur].token_id = sp.second;
+            }
+        }
+
+        nodes_.resize(bn.size());
+        size_t total_edges = 0;
+        for (const auto& n : bn) total_edges += n.edges.size();
+        edges_.reserve(total_edges);
+
+        for (size_t i = 0; i < bn.size(); ++i) {
+            auto& ev = bn[i].edges;
+            std::sort(ev.begin(), ev.end(), [](const Edge& a, const Edge& b) { return a.byte < b.byte; });
+            nodes_[i].edge_offset = static_cast<uint32_t>(edges_.size());
+            nodes_[i].edge_count  = static_cast<uint16_t>(ev.size());
+            nodes_[i].token_id    = bn[i].token_id;
+            edges_.insert(edges_.end(), ev.begin(), ev.end());
+        }
+    }
+
+    inline bool could_start(uint8_t b) const noexcept {
+        return ((start_mask_[b >> 6] >> (b & 63)) & 1ULL) != 0ULL;
+    }
+
+    inline bool match_longest(const char* data, size_t len, int32_t& out_id, size_t& out_len) const noexcept {
+        if (len == 0 || nodes_.empty()) return false;
+        const uint8_t b0 = static_cast<uint8_t>(data[0]);
+        if (!could_start(b0)) return false; // 1-cycle fast reject
+
+        uint32_t node = 0;
+        int32_t best_id = -1;
+        size_t best_len = 0;
+        const size_t limit = std::min(len, max_len_);
+
+        for (size_t i = 0; i < limit; ++i) {
+            const uint8_t c = static_cast<uint8_t>(data[i]);
+            const TrieNode& tn = nodes_[node];
+            const Edge* base = edges_.data() + tn.edge_offset;
+            const uint16_t cnt = tn.edge_count;
+            uint32_t next_node = 0;
+            bool found = false;
+
+            if (cnt <= 8) {
+                for (uint16_t k = 0; k < cnt; ++k) {
+                    if (base[k].byte == c) { next_node = base[k].next; found = true; break; }
+                    if (base[k].byte > c) break;
+                }
+            } else {
+                uint16_t lo = 0, hi = cnt;
+                while (lo < hi) {
+                    uint16_t mid = static_cast<uint16_t>(lo + ((hi - lo) >> 1));
+                    if (base[mid].byte < c) lo = static_cast<uint16_t>(mid + 1);
+                    else hi = mid;
+                }
+                if (lo < cnt && base[lo].byte == c) {
+                    next_node = base[lo].next;
+                    found = true;
+                }
+            }
+            if (!found) break;
+            node = next_node;
+            if (nodes_[node].token_id >= 0) {
+                best_id = nodes_[node].token_id;
+                best_len = i + 1;
+            }
+        }
+        if (best_len > 0) {
+            out_id = best_id;
+            out_len = best_len;
+            return true;
+        }
+        return false;
+    }
+
+    size_t node_count() const noexcept { return nodes_.size(); }
+    size_t edge_count() const noexcept { return edges_.size(); }
+    size_t max_len()    const noexcept { return max_len_; }
+    bool   empty()      const noexcept { return max_len_ == 0; }
+
+private:
+    uint64_t start_mask_[4] = {0, 0, 0, 0};
+    std::vector<TrieNode> nodes_;
+    std::vector<Edge> edges_;
+    size_t max_len_ = 0;
+};
+
 // ============================================================================
 // HuggingFace tokenizer.json Byte-Level BPE Tokenizer (Zero External Deps)
 // ============================================================================
@@ -222,6 +449,15 @@ public:
         std::ifstream ifs(path);
         if (!ifs) return false;
         std::string s((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+        piece_to_id_.clear();
+        special_to_id_.clear();
+        special_list_.clear();
+        id_to_piece_.clear();
+        id_is_special_.clear();
+        id_is_added_.clear();
+        merge_rank_.clear();
+        special_trie_.clear();
 
         // Build GPT-2 / HuggingFace ByteLevel unicode bijection (bytes 0..255 <-> printable UTF-8)
         init_byte_tables();
@@ -277,9 +513,10 @@ public:
                 }
             }
         }
-        // Sort specials longest-first for greedy matching
+        // Sort specials longest-first and build flat O(N) SpecialTokenTrie
         std::sort(special_list_.begin(), special_list_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        special_trie_.build(special_list_);
 
         // 2. Parse model.vocab
         size_t mpos = s.find("\"model\"");
@@ -348,30 +585,50 @@ public:
                 }
             }
         }
+
+        // Build vocab index once for O(1) first-byte pruned JSON Schema FSM bitmasks
+        vocab_index_.build(
+            id_to_piece_.size(),
+            [this](int32_t tid) -> std::string {
+                if (tid < 0 || static_cast<size_t>(tid) >= id_to_piece_.size()) return "";
+                const std::string& p = id_to_piece_[static_cast<size_t>(tid)];
+                if (p.empty()) return "";
+                if (p == "</think>") return p;
+                if (id_is_special_[static_cast<size_t>(tid)]) return "";
+                if (id_is_added_[static_cast<size_t>(tid)]) return p;
+                return byte_level_decode(p);
+            },
+            [](int32_t tid) -> bool { return glm54::is_eos_token(tid); });
+
         std::printf("[glm54_serve] Loaded tokenizer: vocab=%zu, merges=%zu, specials=%zu\n",
                     piece_to_id_.size(), merge_rank_.size(), special_list_.size());
         return !piece_to_id_.empty();
     }
 
+    // Strict O(N) encoding via flat SpecialTokenTrie (no O(N^2) special-token scan!)
     std::vector<int32_t> encode(const std::string& text) const {
         std::vector<int32_t> ids;
+        const size_t n = text.size();
+        const char* data = text.data();
         size_t pos = 0;
-        std::string plain;
-        while (pos < text.size()) {
-            bool matched = false;
-            for (const auto& sp : special_list_) {
-                if (pos + sp.first.size() <= text.size() &&
-                    text.compare(pos, sp.first.size(), sp.first) == 0) {
-                    if (!plain.empty()) { encode_plain(plain, ids); plain.clear(); }
-                    ids.push_back(sp.second);
-                    pos += sp.first.size();
-                    matched = true;
-                    break;
+        size_t plain_start = 0;
+        while (pos < n) {
+            int32_t sp_id = -1;
+            size_t sp_len = 0;
+            if (special_trie_.match_longest(data + pos, n - pos, sp_id, sp_len)) {
+                if (pos > plain_start) {
+                    encode_plain(text.substr(plain_start, pos - plain_start), ids);
                 }
+                ids.push_back(sp_id);
+                pos += sp_len;
+                plain_start = pos;
+            } else {
+                ++pos;
             }
-            if (!matched) plain.push_back(text[pos++]);
         }
-        if (!plain.empty()) encode_plain(plain, ids);
+        if (n > plain_start) {
+            encode_plain(text.substr(plain_start, n - plain_start), ids);
+        }
         return ids;
     }
 
@@ -387,6 +644,10 @@ public:
         for (int32_t id : ids) out += decode_token(id, skip_special);
         return out;
     }
+
+    size_t vocab_size() const noexcept { return id_to_piece_.size(); }
+    const SpecialTokenTrie& special_trie() const noexcept { return special_trie_; }
+    const json_fsm::TokenVocabIndex& vocab_index() const noexcept { return vocab_index_; }
 
 private:
     void init_byte_tables() {
@@ -426,19 +687,21 @@ private:
         syms.reserve(chunk.size());
         for (unsigned char b : chunk) syms.push_back(byte_to_utf8_[b]);
 
-        while (syms.size() >= 2) {
-            int best_rank = 1 << 30;
-            size_t best_idx = syms.size();
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                auto it = merge_rank_.find(syms[i] + '\0' + syms[i + 1]);
-                if (it != merge_rank_.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = i;
+        if (!merge_rank_.empty()) {
+            while (syms.size() >= 2) {
+                int best_rank = 1 << 30;
+                size_t best_idx = syms.size();
+                for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                    auto it = merge_rank_.find(syms[i] + '\0' + syms[i + 1]);
+                    if (it != merge_rank_.end() && it->second < best_rank) {
+                        best_rank = it->second;
+                        best_idx = i;
+                    }
                 }
+                if (best_idx == syms.size()) break;
+                syms[best_idx] += syms[best_idx + 1];
+                syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_idx + 1));
             }
-            if (best_idx == syms.size()) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_idx + 1));
         }
         for (const auto& sym : syms) {
             auto it = piece_to_id_.find(sym);
@@ -527,39 +790,449 @@ private:
     std::unordered_map<std::string, int32_t> piece_to_id_;
     std::unordered_map<std::string, int32_t> special_to_id_;
     std::vector<std::pair<std::string, int32_t>> special_list_;
+    SpecialTokenTrie special_trie_;
     std::vector<std::string> id_to_piece_;
     std::vector<bool> id_is_special_;
     std::vector<bool> id_is_added_;
     std::unordered_map<std::string, int> merge_rank_;
+    json_fsm::TokenVocabIndex vocab_index_;
 };
 
 // ============================================================================
-// GLM-5.4 Chat Request Parser & Template Formatter
+// Exact Cross-Token-Boundary Stop Sequence Matcher (0 ns when empty)
+// ============================================================================
+class StopSequenceMatcher {
+public:
+    void reset(const std::vector<std::string>& stop_seqs) {
+        seqs_.clear();
+        pending_.clear();
+        matched_.clear();
+        max_len_ = 0;
+        hit_ = false;
+        for (const auto& s : stop_seqs) {
+            if (!s.empty()) {
+                seqs_.push_back(s);
+                if (s.size() > max_len_) max_len_ = s.size();
+            }
+        }
+    }
+
+    bool active() const noexcept { return !seqs_.empty(); }
+    bool hit()    const noexcept { return hit_; }
+    const std::string& matched() const noexcept { return matched_; }
+
+    // Push decoded UTF-8 piece. Returns text safe to emit immediately.
+    // On match, strips the matched stop sequence and trailing text, and sets hit() == true.
+    std::string push(const std::string& piece, bool is_final) {
+        if (seqs_.empty()) return piece;
+        if (hit_) return {};
+        pending_ += piece;
+
+        size_t best_end = std::string::npos;
+        size_t best_pos = std::string::npos;
+        size_t best_idx = 0;
+        for (size_t si = 0; si < seqs_.size(); ++si) {
+            const size_t pos = pending_.find(seqs_[si]);
+            if (pos != std::string::npos) {
+                const size_t end = pos + seqs_[si].size();
+                if (end < best_end || (end == best_end && pos < best_pos)) {
+                    best_end = end;
+                    best_pos = pos;
+                    best_idx = si;
+                }
+            }
+        }
+        if (best_pos != std::string::npos) {
+            hit_ = true;
+            matched_ = seqs_[best_idx];
+            std::string emit = pending_.substr(0, best_pos);
+            pending_.clear();
+            return emit;
+        }
+        if (is_final) {
+            std::string emit;
+            emit.swap(pending_);
+            return emit;
+        }
+        // Hold back the longest suffix that is a proper prefix of any stop sequence
+        size_t hold = 0;
+        const size_t max_check = std::min(pending_.size(), max_len_ > 0 ? max_len_ - 1 : 0);
+        for (size_t len = max_check; len > 0; --len) {
+            const size_t off = pending_.size() - len;
+            bool is_prefix = false;
+            for (const auto& seq : seqs_) {
+                if (seq.size() > len && pending_.compare(off, len, seq, 0, len) == 0) {
+                    is_prefix = true;
+                    break;
+                }
+            }
+            if (is_prefix) { hold = len; break; }
+        }
+        const size_t emit_len = pending_.size() - hold;
+        std::string emit = pending_.substr(0, emit_len);
+        pending_.erase(0, emit_len);
+        return emit;
+    }
+
+private:
+    std::vector<std::string> seqs_;
+    std::string pending_;
+    std::string matched_;
+    size_t max_len_ = 0;
+    bool hit_ = false;
+};
+
+// ============================================================================
+// Socket Send & 4 ms Zero-Overhead Smooth SSE Token Pacer
+// ============================================================================
+static bool send_all(int fd, const void* data, size_t n) {
+    const auto* p = static_cast<const char*>(data);
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+        if (w <= 0) return false;
+        sent += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+class ActivePrefillGuard {
+public:
+    explicit ActivePrefillGuard(std::atomic<int>& counter) : counter_(counter), active_(true) {
+        counter_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~ActivePrefillGuard() { release(); }
+    ActivePrefillGuard(const ActivePrefillGuard&) = delete;
+    ActivePrefillGuard& operator=(const ActivePrefillGuard&) = delete;
+
+    void release() noexcept {
+        if (active_) {
+            active_ = false;
+            counter_.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+
+private:
+    std::atomic<int>& counter_;
+    bool active_;
+};
+
+class SseTokenPacer {
+public:
+    using SendFn = std::function<bool(const void*, size_t)>;
+
+    static int env_pace_ms() noexcept {
+        const char* e = std::getenv("GLM54_SSE_PACE_MS");
+        if (!e || !*e) return 4;
+        int v = std::atoi(e);
+        return v > 0 ? v : 0;
+    }
+
+    explicit SseTokenPacer(
+        int fd,
+        std::atomic<int>* active_prefills = &g_active_prefills,
+        int pace_ms = env_pace_ms())
+        : fd_(fd), active_prefills_(active_prefills), pace_ms_(pace_ms) {}
+
+    SseTokenPacer(
+        SendFn custom_send,
+        std::atomic<int>* active_prefills = &g_active_prefills,
+        int pace_ms = env_pace_ms())
+        : fd_(-1), custom_send_(std::move(custom_send)), active_prefills_(active_prefills), pace_ms_(pace_ms) {}
+
+    // Send a raw control frame without counting as a paced token event (e.g., SSE headers / message_start)
+    bool send_immediate(const std::string& payload) {
+        if (payload.empty()) return true;
+        return write_bytes(payload.data(), payload.size());
+    }
+
+    // Zero overhead (0 ns) when active_prefills == 0, pace_ms == 0, Token 0 (immediate TTFT),
+    // or terminal/done event. When active_prefills > 0 and bursts arrive, drips at pace_ms.
+    bool send_event(const std::string& payload, bool is_terminal = false) {
+        if (payload.empty()) return true;
+        const uint64_t idx = emitted_events_++;
+        if (idx == 0 || is_terminal || pace_ms_ <= 0 ||
+            active_prefills_ == nullptr ||
+            active_prefills_->load(std::memory_order_relaxed) <= 0) {
+            const bool ok = write_bytes(payload.data(), payload.size());
+            if (idx == 0 && !is_terminal && pace_ms_ > 0 &&
+                active_prefills_ != nullptr &&
+                active_prefills_->load(std::memory_order_relaxed) > 0) {
+                last_emit_ = std::chrono::steady_clock::now();
+                has_last_emit_ = true;
+            }
+            return ok;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (has_last_emit_) {
+            const auto target = last_emit_ + std::chrono::milliseconds(pace_ms_);
+            if (now < target) {
+                std::this_thread::sleep_until(target);
+            }
+        }
+        const bool ok = write_bytes(payload.data(), payload.size());
+        last_emit_ = std::chrono::steady_clock::now();
+        has_last_emit_ = true;
+        return ok;
+    }
+
+    int pace_ms() const noexcept { return pace_ms_; }
+    uint64_t emitted_events() const noexcept { return emitted_events_; }
+
+private:
+    bool write_bytes(const void* data, size_t n) {
+        if (custom_send_) return custom_send_(data, n);
+        return send_all(fd_, data, n);
+    }
+
+    int fd_ = -1;
+    SendFn custom_send_;
+    std::atomic<int>* active_prefills_ = nullptr;
+    int pace_ms_ = 4;
+    uint64_t emitted_events_ = 0;
+    bool has_last_emit_ = false;
+    std::chrono::steady_clock::time_point last_emit_{};
+};
+
+// ============================================================================
+// Bounded Thread-Safe LRU ResponseStore (max_entries = 256, max_bytes = 32 MiB)
 // ============================================================================
 struct ChatMsg {
     std::string role;
     std::string content;
 };
 
+struct StoredResponse {
+    std::string          id;
+    std::string          response_json;
+    std::vector<ChatMsg> clean_messages;
+    std::string          instructions;
+    int64_t              created_at   = 0;
+    size_t               approx_bytes = 0;
+
+    static size_t compute_bytes(const StoredResponse& e) noexcept {
+        size_t b = sizeof(StoredResponse) + e.id.size() + e.response_json.size() + e.instructions.size();
+        for (const auto& m : e.clean_messages) {
+            b += sizeof(ChatMsg) + m.role.size() + m.content.size();
+        }
+        return b;
+    }
+};
+
+class ResponseStore {
+public:
+    static constexpr size_t kDefaultMaxEntries = 256;
+    static constexpr size_t kDefaultMaxBytes   = 32ULL * 1024ULL * 1024ULL;
+
+    explicit ResponseStore(size_t max_entries = kDefaultMaxEntries,
+                           size_t max_bytes   = kDefaultMaxBytes)
+        : max_entries_(max_entries > 0 ? max_entries : 1)
+        , max_bytes_(max_bytes > 0 ? max_bytes : 1) {}
+
+    void put(StoredResponse entry) {
+        entry.approx_bytes = StoredResponse::compute_bytes(entry);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(entry.id);
+        if (it != index_.end()) {
+            total_bytes_ -= it->second->approx_bytes;
+            lru_.erase(it->second);
+            index_.erase(it);
+        }
+        if (entry.approx_bytes > max_bytes_) {
+            // Single response exceeds budget; do not evict everything for an oversized item
+            return;
+        }
+        while (!lru_.empty() &&
+               (lru_.size() >= max_entries_ || total_bytes_ + entry.approx_bytes > max_bytes_)) {
+            const auto& victim = lru_.back();
+            total_bytes_ -= victim.approx_bytes;
+            index_.erase(victim.id);
+            lru_.pop_back();
+        }
+        total_bytes_ += entry.approx_bytes;
+        lru_.push_front(std::move(entry));
+        index_[lru_.front().id] = lru_.begin();
+    }
+
+    bool get(const std::string& id, StoredResponse& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(id);
+        if (it == index_.end()) return false;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        out = *it->second;
+        return true;
+    }
+
+    bool erase(const std::string& id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = index_.find(id);
+        if (it == index_.end()) return false;
+        total_bytes_ -= it->second->approx_bytes;
+        lru_.erase(it->second);
+        index_.erase(it);
+        return true;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        index_.clear();
+        lru_.clear();
+        total_bytes_ = 0;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return lru_.size();
+    }
+
+    size_t total_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return total_bytes_;
+    }
+
+private:
+    size_t max_entries_;
+    size_t max_bytes_;
+    mutable std::mutex mu_;
+    std::list<StoredResponse> lru_;
+    std::unordered_map<std::string, std::list<StoredResponse>::iterator> index_;
+    size_t total_bytes_ = 0;
+};
+
+static ResponseStore& default_response_store() {
+    static ResponseStore store;
+    return store;
+}
+
+// ============================================================================
+// Response Format / JSON Schema Spec Parser
+// ============================================================================
+struct ResponseFormatSpec {
+    enum Mode { kNone = 0, kJsonObject, kJsonSchema };
+    Mode mode = kNone;
+    std::string schema_name;
+    std::string schema_json;
+};
+
+static void parse_response_format_obj(const std::string& raw, ResponseFormatSpec& out) {
+    size_t i = raw.find('{');
+    if (i == std::string::npos) return;
+    ++i;
+    std::string fmt_type;
+    std::string inline_schema;
+    std::string nested_schema;
+    std::string name;
+    while (i < raw.size()) {
+        skip_ws(raw, i);
+        if (i >= raw.size() || raw[i] == '}') break;
+        if (raw[i] == ',') { ++i; continue; }
+        std::string k;
+        if (!parse_jstr(raw, i, k)) break;
+        skip_ws(raw, i);
+        if (i < raw.size() && raw[i] == ':') ++i;
+        skip_ws(raw, i);
+        if (k == "type" && i < raw.size() && raw[i] == '"') {
+            parse_jstr(raw, i, fmt_type);
+        } else if (k == "name" && i < raw.size() && raw[i] == '"') {
+            parse_jstr(raw, i, name);
+        } else if (k == "schema" && i < raw.size() && (raw[i] == '{' || raw[i] == 't' || raw[i] == 'f')) {
+            size_t beg = i;
+            skip_jval(raw, i);
+            inline_schema = raw.substr(beg, i - beg);
+        } else if (k == "json_schema" && i < raw.size() && raw[i] == '{') {
+            size_t beg = i;
+            skip_jval(raw, i);
+            std::string js = raw.substr(beg, i - beg);
+            // Parse inner {"name": ..., "schema": {...}}
+            size_t ji = js.find('{');
+            if (ji != std::string::npos) {
+                ++ji;
+                while (ji < js.size()) {
+                    skip_ws(js, ji);
+                    if (ji >= js.size() || js[ji] == '}') break;
+                    if (js[ji] == ',') { ++ji; continue; }
+                    std::string jk;
+                    if (!parse_jstr(js, ji, jk)) break;
+                    skip_ws(js, ji);
+                    if (ji < js.size() && js[ji] == ':') ++ji;
+                    skip_ws(js, ji);
+                    if (jk == "name" && ji < js.size() && js[ji] == '"') {
+                        parse_jstr(js, ji, name);
+                    } else if (jk == "schema" && ji < js.size() && (js[ji] == '{' || js[ji] == 't' || js[ji] == 'f')) {
+                        size_t sb = ji;
+                        skip_jval(js, ji);
+                        nested_schema = js.substr(sb, ji - sb);
+                    } else {
+                        const size_t at = ji;
+                        skip_jval(js, ji);
+                        if (ji == at) ++ji;
+                    }
+                }
+            }
+        } else {
+            const size_t at = i;
+            skip_jval(raw, i);
+            if (i == at) ++i;
+        }
+    }
+    if (fmt_type == "json_object") {
+        out.mode = ResponseFormatSpec::kJsonObject;
+    } else if (fmt_type == "json_schema") {
+        out.mode = ResponseFormatSpec::kJsonSchema;
+        out.schema_name = std::move(name);
+        out.schema_json = !nested_schema.empty() ? std::move(nested_schema) : std::move(inline_schema);
+    }
+}
+
+static bool build_compiled_schema(
+    const ResponseFormatSpec& rf,
+    std::shared_ptr<const json_fsm::CompiledSchema>& out,
+    std::string& err)
+{
+    out.reset();
+    if (rf.mode == ResponseFormatSpec::kNone) return true;
+    if (rf.mode == ResponseFormatSpec::kJsonObject) {
+        out = json_fsm::CompiledSchema::make_json_object();
+        return true;
+    }
+    if (rf.schema_json.empty()) {
+        err = "response_format json_schema is missing 'schema' object";
+        return false;
+    }
+    out = json_fsm::CompiledSchema::compile(rf.schema_json, &err);
+    return out != nullptr;
+}
+
+// ============================================================================
+// GLM-5.4 Chat / Responses / Anthropic Request Parsers & Template Formatter
+// ============================================================================
 struct ParsedReq {
     std::string model = "GLM-5.4-NVFP4";
     std::vector<ChatMsg> messages;
     std::vector<std::string> tools_json;
+    std::vector<std::string> stop_sequences;
     std::string prompt; // for /v1/completions
     std::string reasoning_effort = "max";
     bool stream = false;
     bool enable_thinking = true;
+    ResponseFormatSpec response_format{};
     glm54_sample_params_t sp{};
 };
 
+static glm54_sample_params_t default_sample_params() {
+    glm54_sample_params_t sp{};
+    sp.temperature = 0.7f;
+    sp.top_p = 0.95f;
+    sp.top_k = 0;
+    sp.repetition_penalty = 1.0f;
+    sp.seed = 42;
+    sp.max_tokens = 2048;
+    return sp;
+}
+
 static ParsedReq parse_openai_req(const std::string& body) {
     ParsedReq r{};
-    r.sp.temperature = 0.7f;
-    r.sp.top_p = 0.95f;
-    r.sp.top_k = 0;
-    r.sp.repetition_penalty = 1.0f;
-    r.sp.seed = 42;
-    r.sp.max_tokens = 2048;
+    r.sp = default_sample_params();
 
     size_t i = body.find('{');
     if (i == std::string::npos) return r;
@@ -588,18 +1261,23 @@ static ParsedReq parse_openai_req(const std::string& body) {
             r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
             skip_jval(body, i);
         } else if (k == "seed")          { r.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
-        else if (k == "messages" && i < body.size() && body[i] == '[') {
+        else if (k == "stop")            { parse_stop_field(body, i, r.stop_sequences); }
+        else if (k == "response_format" && i < body.size() && body[i] == '{') {
+            size_t beg = i;
+            skip_jval(body, i);
+            parse_response_format_obj(body.substr(beg, i - beg), r.response_format);
+        } else if (k == "messages" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
                 skip_ws(body, i);
-                if (i >= body.size() || body[i] == ']') { ++i; break; }
+                if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
                 if (body[i] == ',') { ++i; continue; }
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
                 while (i < body.size()) {
                     skip_ws(body, i);
-                    if (i >= body.size() || body[i] == '}') { ++i; break; }
+                    if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
                     if (body[i] == ',') { ++i; continue; }
                     std::string mk;
                     if (!parse_jstr(body, i, mk)) break;
@@ -608,7 +1286,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
                     else if (mk == "content") parse_text(body, i, cm.content);
-                    else skip_jval(body, i);
+                    else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
                 }
                 r.messages.push_back(std::move(cm));
             }
@@ -616,7 +1294,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
             ++i;
             while (i < body.size()) {
                 skip_ws(body, i);
-                if (i >= body.size() || body[i] == ']') { ++i; break; }
+                if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
                 if (body[i] == ',') { ++i; continue; }
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 size_t t_beg = i;
@@ -639,8 +1317,300 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (!raw_obj.empty()) r.tools_json.push_back(std::move(raw_obj));
             }
         } else {
+            const size_t at = i;
             skip_jval(body, i);
+            if (i == at) ++i;
         }
+    }
+    return r;
+}
+
+struct ParsedResponsesReq {
+    ParsedReq base{};
+    std::string instructions;
+    std::string previous_response_id;
+    bool store = true;
+};
+
+static ParsedResponsesReq parse_responses_req(const std::string& body) {
+    ParsedResponsesReq rr{};
+    rr.base.sp = default_sample_params();
+    rr.base.enable_thinking = false; // clean output_text by default unless reasoning / enable_thinking enabled
+
+    size_t i = body.find('{');
+    if (i == std::string::npos) return rr;
+    ++i;
+    while (i < body.size()) {
+        skip_ws(body, i);
+        if (i >= body.size() || body[i] == '}') break;
+        if (body[i] == ',') { ++i; continue; }
+        std::string k;
+        if (!parse_jstr(body, i, k)) break;
+        skip_ws(body, i);
+        if (i < body.size() && body[i] == ':') ++i;
+        skip_ws(body, i);
+
+        if (body.compare(i, 4, "null") == 0) skip_jval(body, i);
+        else if (k == "model")                parse_jstr(body, i, rr.base.model);
+        else if (k == "instructions")         parse_jstr(body, i, rr.instructions);
+        else if (k == "previous_response_id") parse_jstr(body, i, rr.previous_response_id);
+        else if (k == "store")               { rr.store = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "stream")              { rr.base.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "enable_thinking")     { rr.base.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "reasoning_effort")    { parse_jstr(body, i, rr.base.reasoning_effort); rr.base.enable_thinking = (rr.base.reasoning_effort != "none"); }
+        else if (k == "temperature")         { rr.base.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "top_p")               { rr.base.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "top_k")               { rr.base.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
+        else if (k == "repetition_penalty")  { rr.base.sp.repetition_penalty = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "seed")                { rr.base.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
+        else if (k == "max_output_tokens" || k == "max_tokens") {
+            rr.base.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
+            skip_jval(body, i);
+        } else if (k == "stop" || k == "stop_sequences") {
+            parse_stop_field(body, i, rr.base.stop_sequences);
+        } else if (k == "reasoning" && i < body.size() && body[i] == '{') {
+            size_t beg = i;
+            skip_jval(body, i);
+            std::string robj = body.substr(beg, i - beg);
+            size_t ri = robj.find('{');
+            if (ri != std::string::npos) {
+                ++ri;
+                while (ri < robj.size()) {
+                    skip_ws(robj, ri);
+                    if (ri >= robj.size() || robj[ri] == '}') break;
+                    if (robj[ri] == ',') { ++ri; continue; }
+                    std::string rk;
+                    if (!parse_jstr(robj, ri, rk)) break;
+                    skip_ws(robj, ri);
+                    if (ri < robj.size() && robj[ri] == ':') ++ri;
+                    skip_ws(robj, ri);
+                    if (rk == "effort" && ri < robj.size() && robj[ri] == '"') {
+                        parse_jstr(robj, ri, rr.base.reasoning_effort);
+                        rr.base.enable_thinking = (rr.base.reasoning_effort != "none");
+                    } else {
+                        const size_t at = ri;
+                        skip_jval(robj, ri);
+                        if (ri == at) ++ri;
+                    }
+                }
+            }
+        } else if (k == "text" && i < body.size() && body[i] == '{') {
+            size_t beg = i;
+            skip_jval(body, i);
+            std::string tobj = body.substr(beg, i - beg);
+            size_t ti = tobj.find('{');
+            if (ti != std::string::npos) {
+                ++ti;
+                while (ti < tobj.size()) {
+                    skip_ws(tobj, ti);
+                    if (ti >= tobj.size() || tobj[ti] == '}') break;
+                    if (tobj[ti] == ',') { ++ti; continue; }
+                    std::string tk;
+                    if (!parse_jstr(tobj, ti, tk)) break;
+                    skip_ws(tobj, ti);
+                    if (ti < tobj.size() && tobj[ti] == ':') ++ti;
+                    skip_ws(tobj, ti);
+                    if (tk == "format" && ti < tobj.size() && tobj[ti] == '{') {
+                        size_t fb = ti;
+                        skip_jval(tobj, ti);
+                        parse_response_format_obj(tobj.substr(fb, ti - fb), rr.base.response_format);
+                    } else {
+                        const size_t at = ti;
+                        skip_jval(tobj, ti);
+                        if (ti == at) ++ti;
+                    }
+                }
+            }
+        } else if (k == "input") {
+            if (i < body.size() && body[i] == '"') {
+                std::string s;
+                if (parse_jstr(body, i, s)) rr.base.messages.push_back({"user", std::move(s)});
+            } else if (i < body.size() && body[i] == '[') {
+                ++i;
+                while (i < body.size()) {
+                    skip_ws(body, i);
+                    if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
+                    if (body[i] == ',') { ++i; continue; }
+                    if (body[i] == '"') {
+                        std::string s;
+                        if (parse_jstr(body, i, s)) rr.base.messages.push_back({"user", std::move(s)});
+                        continue;
+                    }
+                    if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
+                    ++i;
+                    ChatMsg cm{};
+                    std::string item_type;
+                    std::string fn_output;
+                    while (i < body.size()) {
+                        skip_ws(body, i);
+                        if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
+                        if (body[i] == ',') { ++i; continue; }
+                        std::string mk;
+                        if (!parse_jstr(body, i, mk)) break;
+                        skip_ws(body, i);
+                        if (i < body.size() && body[i] == ':') ++i;
+                        skip_ws(body, i);
+                        if (mk == "type") parse_jstr(body, i, item_type);
+                        else if (mk == "role") parse_jstr(body, i, cm.role);
+                        else if (mk == "content") parse_text(body, i, cm.content);
+                        else if (mk == "output") parse_text(body, i, fn_output);
+                        else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
+                    }
+                    if (item_type == "function_call_output") {
+                        rr.base.messages.push_back({"tool", std::move(fn_output)});
+                    } else {
+                        if (cm.role.empty()) cm.role = "user";
+                        rr.base.messages.push_back(std::move(cm));
+                    }
+                }
+            } else {
+                const size_t at = i;
+                skip_jval(body, i);
+                if (i == at) ++i;
+            }
+        } else if (k == "tools" && i < body.size() && body[i] == '[') {
+            ++i;
+            while (i < body.size()) {
+                skip_ws(body, i);
+                if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
+                if (body[i] == ',') { ++i; continue; }
+                if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
+                size_t tb = i;
+                skip_jval(body, i);
+                rr.base.tools_json.push_back(body.substr(tb, i - tb));
+            }
+        } else {
+            const size_t at = i;
+            skip_jval(body, i);
+            if (i == at) ++i;
+        }
+    }
+    return rr;
+}
+
+static ParsedReq parse_anthropic_req(const std::string& body) {
+    ParsedReq r{};
+    r.sp = default_sample_params();
+    r.enable_thinking = false; // Anthropic Messages enables thinking only when requested
+
+    std::string system_text;
+    size_t i = body.find('{');
+    if (i == std::string::npos) return r;
+    ++i;
+    while (i < body.size()) {
+        skip_ws(body, i);
+        if (i >= body.size() || body[i] == '}') break;
+        if (body[i] == ',') { ++i; continue; }
+        std::string k;
+        if (!parse_jstr(body, i, k)) break;
+        skip_ws(body, i);
+        if (i < body.size() && body[i] == ':') ++i;
+        skip_ws(body, i);
+
+        if (body.compare(i, 4, "null") == 0) skip_jval(body, i);
+        else if (k == "model")           parse_jstr(body, i, r.model);
+        else if (k == "system")          parse_text(body, i, system_text);
+        else if (k == "stream")         { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "enable_thinking"){ r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "temperature")    { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "top_p")          { r.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "top_k")          { r.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
+        else if (k == "repetition_penalty") { r.sp.repetition_penalty = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "seed")           { r.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
+        else if (k == "max_tokens")     { r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i)); skip_jval(body, i); }
+        else if (k == "stop_sequences" || k == "stop") { parse_stop_field(body, i, r.stop_sequences); }
+        else if (k == "thinking" && i < body.size() && body[i] == '{') {
+            size_t beg = i;
+            skip_jval(body, i);
+            std::string tobj = body.substr(beg, i - beg);
+            if (tobj.find("\"enabled\"") != std::string::npos) r.enable_thinking = true;
+            else if (tobj.find("\"disabled\"") != std::string::npos) r.enable_thinking = false;
+        } else if (k == "messages" && i < body.size() && body[i] == '[') {
+            ++i;
+            while (i < body.size()) {
+                skip_ws(body, i);
+                if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
+                if (body[i] == ',') { ++i; continue; }
+                if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
+                ++i;
+                ChatMsg cm{};
+                while (i < body.size()) {
+                    skip_ws(body, i);
+                    if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
+                    if (body[i] == ',') { ++i; continue; }
+                    std::string mk;
+                    if (!parse_jstr(body, i, mk)) break;
+                    skip_ws(body, i);
+                    if (i < body.size() && body[i] == ':') ++i;
+                    skip_ws(body, i);
+                    if (mk == "role") parse_jstr(body, i, cm.role);
+                    else if (mk == "content") {
+                        if (i < body.size() && body[i] == '"') {
+                            parse_jstr(body, i, cm.content);
+                        } else if (i < body.size() && body[i] == '[') {
+                            // Anthropic content blocks: text, tool_result, etc.
+                            size_t abeg = i;
+                            skip_jval(body, i);
+                            size_t p = abeg + 1;
+                            while (p < i) {
+                                skip_ws(body, p);
+                                if (p >= i || body[p] == ']') break;
+                                if (body[p] == ',') { ++p; continue; }
+                                if (body[p] != '{') { const size_t at = p; skip_jval(body, p); if (p == at) ++p; continue; }
+                                ++p;
+                                std::string btype, btext, bcontent;
+                                while (p < i) {
+                                    skip_ws(body, p);
+                                    if (p >= i || body[p] == '}') { if (p < i) ++p; break; }
+                                    if (body[p] == ',') { ++p; continue; }
+                                    std::string bk;
+                                    if (!parse_jstr(body, p, bk)) break;
+                                    skip_ws(body, p);
+                                    if (p < i && body[p] == ':') ++p;
+                                    skip_ws(body, p);
+                                    if (bk == "type") parse_jstr(body, p, btype);
+                                    else if (bk == "text") parse_jstr(body, p, btext);
+                                    else if (bk == "content") parse_text(body, p, bcontent);
+                                    else { const size_t at = p; skip_jval(body, p); if (p == at) ++p; }
+                                }
+                                if (btype == "tool_result") {
+                                    cm.role = "tool";
+                                    cm.content += bcontent;
+                                } else if (!btext.empty()) {
+                                    cm.content += btext;
+                                }
+                            }
+                        } else {
+                            skip_jval(body, i);
+                        }
+                    } else {
+                        const size_t at = i;
+                        skip_jval(body, i);
+                        if (i == at) ++i;
+                    }
+                }
+                if (cm.role.empty()) cm.role = "user";
+                r.messages.push_back(std::move(cm));
+            }
+        } else if (k == "tools" && i < body.size() && body[i] == '[') {
+            ++i;
+            while (i < body.size()) {
+                skip_ws(body, i);
+                if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
+                if (body[i] == ',') { ++i; continue; }
+                if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
+                size_t tb = i;
+                skip_jval(body, i);
+                r.tools_json.push_back(body.substr(tb, i - tb));
+            }
+        } else {
+            const size_t at = i;
+            skip_jval(body, i);
+            if (i == at) ++i;
+        }
+    }
+    if (!system_text.empty()) {
+        r.messages.insert(r.messages.begin(), ChatMsg{"system", std::move(system_text)});
     }
     return r;
 }
@@ -733,17 +1703,6 @@ static std::string tool_call_fields(const std::string& cid, size_t k, const std:
            "\",\"arguments\":\"" + json_escape(tc.second) + "\"}}";
 }
 
-static bool send_all(int fd, const void* data, size_t n) {
-    const auto* p = static_cast<const char*>(data);
-    size_t sent = 0;
-    while (sent < n) {
-        ssize_t w = ::send(fd, p + sent, n - sent, MSG_NOSIGNAL);
-        if (w <= 0) return false;
-        sent += static_cast<size_t>(w);
-    }
-    return true;
-}
-
 static void send_json(int fd, int code, const char* status, const std::string& body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
@@ -756,12 +1715,188 @@ static void send_json(int fd, int code, const char* status, const std::string& b
     send_all(fd, resp.data(), resp.size());
 }
 
+static void send_response_not_found(int fd, const std::string& id) {
+    send_json(fd, 404, "Not Found",
+              "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"response_not_found\","
+              "\"message\":\"Response '" + json_escape(id) + "' not found\"}}");
+}
+
 // The engine turned the request down (-2: prompt + max_tokens over the context) or failed.
 static std::string engine_error_json(int rc, size_t prompt_len, int max_tokens) {
     const std::string msg = rc == -2
         ? "the prompt (" + std::to_string(prompt_len) + " tokens) plus max_tokens (" + std::to_string(max_tokens) + ") does not fit the context"
         : "engine error " + std::to_string(rc);
     return "{\"error\":{\"message\":\"" + msg + "\",\"type\":\"" + (rc == -2 ? "invalid_request_error" : "server_error") + "\"}}";
+}
+
+// Helper for non-streaming generation with optional live stop-sequence cancellation + JSON Schema FSM
+struct NonStreamResult {
+    std::string reasoning;
+    std::string content;
+    std::vector<std::pair<std::string, std::string>> tool_calls;
+    std::string matched_stop;
+    bool hit_stop = false;
+    bool ended_with_eos = false;
+    glm54_gen_stats_t stats{};
+    int rc = 0;
+};
+
+static NonStreamResult run_non_streaming(
+    glm54_engine_t* eng,
+    const HfBpeTokenizer& tok,
+    const std::vector<int32_t>& prompt_ids,
+    const glm54_sample_params_t& sp,
+    bool started_in_think,
+    bool parse_tools,
+    const std::vector<std::string>& stop_sequences,
+    json_fsm::JsonFsmSession* fsm_session)
+{
+    NonStreamResult res{};
+    ActivePrefillGuard prefill_guard(g_active_prefills);
+    glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
+    void* mask_ctx = fsm_session;
+
+    if (stop_sequences.empty()) {
+        struct SimpleCtx {
+            std::vector<int32_t> out_ids;
+            ActivePrefillGuard* guard;
+        } sctx{{}, &prefill_guard};
+        auto cb = [](int32_t tid, int, void* u) -> int {
+            auto* c = static_cast<SimpleCtx*>(u);
+            c->guard->release();
+            c->out_ids.push_back(tid);
+            return 0;
+        };
+        res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
+                                        cb, &sctx, mask_cb, mask_ctx, &res.stats);
+        if (res.rc < 0) return res;
+        res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
+        std::string raw = tok.decode(sctx.out_ids, true);
+        std::string text = take_utf8(raw, true);
+        if (parse_tools) {
+            split_reasoning_and_tools(text, started_in_think, res.reasoning, res.content, res.tool_calls);
+        } else {
+            res.content = std::move(text);
+        }
+        return res;
+    }
+
+    // Live cross-token-boundary stop sequence matching with immediate generation cancellation
+    struct StopCtx {
+        const HfBpeTokenizer* tok;
+        ActivePrefillGuard* guard;
+        bool in_think;
+        std::string partial;
+        std::string think_buf;
+        std::string reasoning;
+        std::string content_raw;
+        StopSequenceMatcher matcher;
+        bool ended_eos = false;
+    } sctx{&tok, &prefill_guard, started_in_think, {}, {}, {}, {}, {}, false};
+    sctx.matcher.reset(stop_sequences);
+
+    auto cb = [](int32_t tid, int fin, void* u) -> int {
+        auto* c = static_cast<StopCtx*>(u);
+        c->guard->release();
+        if (glm54::is_eos_token(tid)) c->ended_eos = true;
+        c->partial += c->tok->decode_token(tid, true);
+        std::string piece = take_utf8(c->partial, fin != 0);
+        if (c->in_think) {
+            c->think_buf += piece;
+            size_t e = c->think_buf.find("</think>");
+            if (e != std::string::npos) {
+                c->reasoning += c->think_buf.substr(0, e);
+                std::string after = c->think_buf.substr(e + 8);
+                c->think_buf.clear();
+                c->in_think = false;
+                if (!after.empty() || fin) {
+                    c->content_raw += c->matcher.push(after, fin != 0);
+                    if (c->matcher.hit()) return 1;
+                }
+            } else if (fin) {
+                c->reasoning += c->think_buf;
+                c->think_buf.clear();
+            } else if (c->think_buf.size() > 7) {
+                size_t keep = 7;
+                c->reasoning += c->think_buf.substr(0, c->think_buf.size() - keep);
+                c->think_buf.erase(0, c->think_buf.size() - keep);
+            }
+        } else {
+            c->content_raw += c->matcher.push(piece, fin != 0);
+            if (c->matcher.hit()) return 1;
+        }
+        return 0;
+    };
+
+    res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
+                                    cb, &sctx, mask_cb, mask_ctx, &res.stats);
+    if (res.rc < 0) return res;
+    if (sctx.in_think && !sctx.think_buf.empty()) {
+        sctx.reasoning += sctx.think_buf;
+    }
+    if (!sctx.matcher.hit() && !sctx.in_think) {
+        sctx.content_raw += sctx.matcher.push("", true);
+    }
+    res.hit_stop = sctx.matcher.hit();
+    res.matched_stop = sctx.matcher.matched();
+    res.ended_with_eos = sctx.ended_eos;
+    res.reasoning = std::move(sctx.reasoning);
+    if (parse_tools) {
+        std::string dummy_r;
+        split_reasoning_and_tools(sctx.content_raw, false, dummy_r, res.content, res.tool_calls);
+    } else {
+        res.content = std::move(sctx.content_raw);
+    }
+    return res;
+}
+
+static std::string build_responses_json(
+    const std::string& rid,
+    int64_t created_at,
+    const std::string& model_name,
+    const std::string& instructions,
+    const std::string& prev_id,
+    const std::string& status,
+    const std::string& reasoning,
+    const std::string& content,
+    const std::vector<std::pair<std::string, std::string>>& tool_calls,
+    const glm54_gen_stats_t& st)
+{
+    std::ostringstream oss;
+    oss << "{\"id\":\"" << json_escape(rid)
+        << "\",\"object\":\"response\",\"created_at\":" << created_at
+        << ",\"status\":\"" << status
+        << "\",\"model\":\"" << json_escape(model_name) << "\",\"instructions\":";
+    if (instructions.empty()) oss << "null";
+    else oss << "\"" << json_escape(instructions) << "\"";
+    oss << ",\"previous_response_id\":";
+    if (prev_id.empty()) oss << "null";
+    else oss << "\"" << json_escape(prev_id) << "\"";
+    oss << ",\"output\":[";
+    bool first_item = true;
+    if (!reasoning.empty()) {
+        oss << "{\"id\":\"rs_" << json_escape(rid)
+            << "\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\""
+            << json_escape(reasoning) << "\"}]}";
+        first_item = false;
+    }
+    if (!first_item) oss << ",";
+    oss << "{\"id\":\"msg_" << json_escape(rid)
+        << "\",\"type\":\"message\",\"status\":\"" << status
+        << "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
+        << json_escape(content) << "\",\"annotations\":[]}]}";
+    for (size_t k = 0; k < tool_calls.size(); ++k) {
+        oss << ",{\"id\":\"fc_" << json_escape(rid) << "_" << k
+            << "\",\"type\":\"function_call\",\"call_id\":\"call_" << json_escape(rid) << "_" << k
+            << "\",\"name\":\"" << json_escape(tool_calls[k].first)
+            << "\",\"arguments\":\"" << json_escape(tool_calls[k].second) << "\"}";
+    }
+    oss << "],\"output_text\":\"" << json_escape(content)
+        << "\",\"usage\":{\"input_tokens\":" << st.prompt_tokens
+        << ",\"output_tokens\":" << st.generated_tokens
+        << ",\"total_tokens\":" << (st.prompt_tokens + st.generated_tokens)
+        << ",\"input_tokens_details\":{\"cached_tokens\":" << st.cached_tokens << "}}}";
+    return oss.str();
 }
 
 static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& tok, std::mutex& eng_mu, const std::string& model_name) {
@@ -791,6 +1926,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     if (sp1 == std::string::npos || sp2 == std::string::npos) { ::close(cfd); return; }
     std::string method = req.substr(0, sp1);
     std::string path   = req.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qpos = path.find('?');
+    if (qpos != std::string::npos) path.resize(qpos);
     std::string body   = req.substr(header_end + 4, content_len);
 
     if (method == "GET" && path == "/health") {
@@ -817,9 +1954,586 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         ::close(cfd);
         return;
     }
+    if (method == "POST" && path == "/detokenize") {
+        std::vector<int32_t> ids;
+        size_t tp = body.find("\"tokens\"");
+        if (tp != std::string::npos) {
+            size_t ab = body.find('[', tp);
+            if (ab != std::string::npos) {
+                size_t i = ab + 1;
+                while (i < body.size()) {
+                    skip_ws(body, i);
+                    if (i >= body.size() || body[i] == ']') break;
+                    if (body[i] == ',') { ++i; continue; }
+                    ids.push_back(std::atoi(body.c_str() + i));
+                    const size_t at = i;
+                    skip_jval(body, i);
+                    if (i == at) ++i;
+                }
+            }
+        }
+        send_json(cfd, 200, "OK", "{\"text\":\"" + json_escape(tok.decode(ids, false)) + "\"}");
+        ::close(cfd);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Stateful Responses API: GET /v1/responses/{id}, DELETE /v1/responses/{id}
+    // ------------------------------------------------------------------------
+    static const std::string kRespPrefix = "/v1/responses/";
+    if (path.size() > kRespPrefix.size() && path.compare(0, kRespPrefix.size(), kRespPrefix) == 0) {
+        std::string rid = path.substr(kRespPrefix.size());
+        if (rid.find('/') == std::string::npos) {
+            if (method == "GET") {
+                StoredResponse stored{};
+                if (default_response_store().get(rid, stored)) {
+                    send_json(cfd, 200, "OK", stored.response_json);
+                } else {
+                    send_response_not_found(cfd, rid);
+                }
+                ::close(cfd);
+                return;
+            }
+            if (method == "DELETE") {
+                if (default_response_store().erase(rid)) {
+                    send_json(cfd, 200, "OK",
+                              "{\"id\":\"" + json_escape(rid) + "\",\"object\":\"response.deleted\",\"deleted\":true}");
+                } else {
+                    send_response_not_found(cfd, rid);
+                }
+                ::close(cfd);
+                return;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Stateful Responses API: POST /v1/responses
+    // ------------------------------------------------------------------------
+    if (method == "POST" && path == "/v1/responses") {
+        ParsedResponsesReq rr = parse_responses_req(body);
+
+        std::shared_ptr<const json_fsm::CompiledSchema> schema;
+        std::string schema_err;
+        if (!build_compiled_schema(rr.base.response_format, schema, schema_err)) {
+            send_json(cfd, 400, "Bad Request",
+                      "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(schema_err) + "\"}}");
+            ::close(cfd);
+            return;
+        }
+
+        std::vector<ChatMsg> clean_history;
+        if (!rr.previous_response_id.empty()) {
+            StoredResponse prev{};
+            if (!default_response_store().get(rr.previous_response_id, prev)) {
+                send_response_not_found(cfd, rr.previous_response_id);
+                ::close(cfd);
+                return;
+            }
+            clean_history = prev.clean_messages;
+        }
+        // Append new input messages to clean conversation history
+        for (const auto& m : rr.base.messages) {
+            clean_history.push_back(m);
+        }
+
+        // Build prompt messages: optional per-request instructions + clean_history
+        ParsedReq prompt_req = rr.base;
+        prompt_req.messages.clear();
+        if (!rr.instructions.empty()) {
+            prompt_req.messages.push_back({"system", rr.instructions});
+        }
+        for (const auto& m : clean_history) {
+            prompt_req.messages.push_back(m);
+        }
+
+        std::string full_prompt = format_glm54_chat(prompt_req);
+        std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
+        if (prompt_ids.empty()) {
+            send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"empty input\"}}");
+            ::close(cfd);
+            return;
+        }
+
+        const std::string rid = make_unique_id("resp_glm54_");
+        const int64_t created_at = unix_now_sec();
+        const std::string eff_model = rr.base.model.empty() ? model_name : rr.base.model;
+        std::unique_ptr<json_fsm::JsonFsmSession> fsm_session;
+        if (schema) {
+            fsm_session = std::make_unique<json_fsm::JsonFsmSession>(
+                schema, tok.vocab_index(), default_bitmask_cache(), rr.base.enable_thinking);
+        }
+
+        std::lock_guard<std::mutex> lk(eng_mu);
+        if (rr.base.stream) {
+            SseTokenPacer pacer(cfd);
+            std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                               "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+                               "Connection: close\r\n\r\n";
+            if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
+
+            std::string created_resp = build_responses_json(
+                rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
+                "in_progress", "", "", {}, glm54_gen_stats_t{});
+            std::string init_evs =
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n" +
+                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
+                "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
+                "\"role\":\"assistant\",\"content\":[]}}\n\n" +
+                "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" +
+                json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\","
+                "\"text\":\"\",\"annotations\":[]}}\n\n";
+            if (!pacer.send_immediate(init_evs)) { ::close(cfd); return; }
+
+            ActivePrefillGuard prefill_guard(g_active_prefills);
+            struct RespStreamCtx {
+                SseTokenPacer* pacer;
+                ActivePrefillGuard* guard;
+                const HfBpeTokenizer* tok;
+                std::string rid;
+                bool in_think;
+                bool client_gone;
+                bool ended_eos;
+                std::string partial;
+                std::string think_buf;
+                std::string full_reasoning;
+                std::string full_content;
+                StopSequenceMatcher stop_matcher;
+            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}};
+            sctx.stop_matcher.reset(rr.base.stop_sequences);
+
+            auto cb = [](int32_t tid, int fin, void* u) -> int {
+                auto* ctx = static_cast<RespStreamCtx*>(u);
+                ctx->guard->release();
+                if (ctx->client_gone) return 1;
+                if (glm54::is_eos_token(tid)) ctx->ended_eos = true;
+                ctx->partial += ctx->tok->decode_token(tid, true);
+                std::string piece = take_utf8(ctx->partial, fin != 0);
+
+                std::string r_part, c_part;
+                if (ctx->in_think) {
+                    ctx->think_buf += piece;
+                    size_t e = ctx->think_buf.find("</think>");
+                    if (e != std::string::npos) {
+                        r_part = ctx->think_buf.substr(0, e);
+                        c_part = ctx->think_buf.substr(e + 8);
+                        ctx->think_buf.clear();
+                        ctx->in_think = false;
+                    } else if (fin) {
+                        r_part = ctx->think_buf;
+                        ctx->think_buf.clear();
+                    } else if (ctx->think_buf.size() > 7) {
+                        size_t emit_n = ctx->think_buf.size() - 7;
+                        r_part = ctx->think_buf.substr(0, emit_n);
+                        ctx->think_buf.erase(0, emit_n);
+                    }
+                } else {
+                    c_part = piece;
+                }
+
+                if (!r_part.empty()) {
+                    ctx->full_reasoning += r_part;
+                    std::string ev = "event: response.reasoning_summary_text.delta\ndata: {\"type\":"
+                                     "\"response.reasoning_summary_text.delta\",\"delta\":\"" +
+                                     json_escape(r_part) + "\"}\n\n";
+                    if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
+                }
+
+                if (!ctx->in_think) {
+                    std::string emit_c = ctx->stop_matcher.push(c_part, fin != 0);
+                    if (!emit_c.empty()) {
+                        ctx->full_content += emit_c;
+                        std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
+                                         "\"response.output_text.delta\",\"item_id\":\"msg_" +
+                                         json_escape(ctx->rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                         json_escape(emit_c) + "\"}\n\n";
+                        if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
+                    }
+                    if (ctx->stop_matcher.hit()) return 1;
+                }
+                return 0;
+            };
+
+            glm54_gen_stats_t st{};
+            glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
+            const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &rr.base.sp,
+                                                  cb, &sctx, mask_cb, fsm_session.get(), &st);
+            if (rc < 0 && !sctx.client_gone) {
+                std::string err_ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), rr.base.sp.max_tokens) + "\n\n";
+                pacer.send_event(err_ev, true);
+                ::close(cfd);
+                return;
+            }
+            if (!sctx.client_gone) {
+                if (!sctx.stop_matcher.hit() && !sctx.in_think) {
+                    std::string tail = sctx.stop_matcher.push("", true);
+                    if (!tail.empty()) {
+                        sctx.full_content += tail;
+                        std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
+                                         "\"response.output_text.delta\",\"item_id\":\"msg_" +
+                                         json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                         json_escape(tail) + "\"}\n\n";
+                        pacer.send_event(ev, false);
+                    }
+                }
+                std::string dummy_r, clean_content;
+                std::vector<std::pair<std::string, std::string>> tcs;
+                split_reasoning_and_tools(sctx.full_content, false, dummy_r, clean_content, tcs);
+                const bool cut_len = (!sctx.stop_matcher.hit() && !sctx.ended_eos &&
+                                      static_cast<int>(st.generated_tokens) >= rr.base.sp.max_tokens);
+                const std::string status = cut_len ? "incomplete" : "completed";
+                std::string final_json = build_responses_json(
+                    rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
+                    status, sctx.full_reasoning, clean_content, tcs, st);
+
+                if (rr.store) {
+                    clean_history.push_back({"assistant", clean_content});
+                    StoredResponse entry{};
+                    entry.id = rid;
+                    entry.response_json = final_json;
+                    entry.clean_messages = std::move(clean_history);
+                    entry.instructions = rr.instructions;
+                    entry.created_at = created_at;
+                    default_response_store().put(std::move(entry));
+                }
+
+                std::string done_evs =
+                    "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
+                    json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" +
+                    json_escape(clean_content) + "\"}\n\n" +
+                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,"
+                    "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
+                    "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
+                    json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n" +
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + final_json + "}\n\n";
+                pacer.send_event(done_evs, true);
+            }
+        } else {
+            NonStreamResult res = run_non_streaming(
+                eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
+                true, rr.base.stop_sequences, fsm_session.get());
+            if (res.rc < 0) {
+                send_json(cfd, res.rc == -2 ? 400 : 500,
+                          res.rc == -2 ? "Bad Request" : "Internal Server Error",
+                          engine_error_json(res.rc, prompt_ids.size(), rr.base.sp.max_tokens));
+                ::close(cfd);
+                return;
+            }
+            const bool cut_len = (!res.hit_stop && !res.ended_with_eos &&
+                                  static_cast<int>(res.stats.generated_tokens) >= rr.base.sp.max_tokens);
+            const std::string status = cut_len ? "incomplete" : "completed";
+            std::string resp_json = build_responses_json(
+                rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
+                status, res.reasoning, res.content, res.tool_calls, res.stats);
+
+            if (rr.store) {
+                clean_history.push_back({"assistant", res.content});
+                StoredResponse entry{};
+                entry.id = rid;
+                entry.response_json = resp_json;
+                entry.clean_messages = std::move(clean_history);
+                entry.instructions = rr.instructions;
+                entry.created_at = created_at;
+                default_response_store().put(std::move(entry));
+            }
+            send_json(cfd, 200, "OK", resp_json);
+        }
+        ::close(cfd);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Anthropic Messages API: POST /v1/messages (exact stop_sequences support)
+    // ------------------------------------------------------------------------
+    if (method == "POST" && path == "/v1/messages") {
+        ParsedReq pr = parse_anthropic_req(body);
+        std::string full_prompt = format_glm54_chat(pr);
+        std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
+        if (prompt_ids.empty()) {
+            send_json(cfd, 400, "Bad Request",
+                      "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"empty messages\"}}");
+            ::close(cfd);
+            return;
+        }
+
+        const std::string mid = make_unique_id("msg_glm54_");
+        const std::string eff_model = pr.model.empty() ? model_name : pr.model;
+        std::lock_guard<std::mutex> lk(eng_mu);
+
+        if (pr.stream) {
+            SseTokenPacer pacer(cfd);
+            std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                               "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+                               "Connection: close\r\n\r\n";
+            if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
+
+            std::string start_ev =
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + mid +
+                "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape(eff_model) +
+                "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":" +
+                std::to_string(prompt_ids.size()) + ",\"output_tokens\":0}}}\n\n";
+            if (!pacer.send_immediate(start_ev)) { ::close(cfd); return; }
+
+            ActivePrefillGuard prefill_guard(g_active_prefills);
+            struct AnthStreamCtx {
+                SseTokenPacer* pacer;
+                ActivePrefillGuard* guard;
+                const HfBpeTokenizer* tok;
+                std::string mid;
+                bool in_think;
+                bool client_gone;
+                bool done_sent;
+                bool ended_eos;
+                bool think_block_open;
+                bool text_block_open;
+                size_t block_idx;
+                size_t n_tools;
+                uint32_t out_tokens;
+                std::string partial;
+                std::string think_buf;
+                std::string held;
+                StopSequenceMatcher stop_matcher;
+            } sctx{&pacer, &prefill_guard, &tok, mid, pr.enable_thinking, false, false, false,
+                   false, false, 0, 0, 0, {}, {}, {}, {}};
+            sctx.stop_matcher.reset(pr.stop_sequences);
+
+            auto cb = [](int32_t tid, int fin, void* u) -> int {
+                auto* ctx = static_cast<AnthStreamCtx*>(u);
+                ctx->guard->release();
+                if (ctx->client_gone) return 1;
+                ++ctx->out_tokens;
+                if (glm54::is_eos_token(tid)) ctx->ended_eos = true;
+
+                ctx->partial += ctx->tok->decode_token(tid, true);
+                std::string piece = take_utf8(ctx->partial, fin != 0);
+
+                std::string r_part, c_part;
+                if (ctx->in_think) {
+                    ctx->think_buf += piece;
+                    size_t e = ctx->think_buf.find("</think>");
+                    if (e != std::string::npos) {
+                        r_part = ctx->think_buf.substr(0, e);
+                        c_part = ctx->think_buf.substr(e + 8);
+                        ctx->think_buf.clear();
+                        ctx->in_think = false;
+                    } else if (fin) {
+                        r_part = ctx->think_buf;
+                        ctx->think_buf.clear();
+                    } else if (ctx->think_buf.size() > 7) {
+                        size_t emit_n = ctx->think_buf.size() - 7;
+                        r_part = ctx->think_buf.substr(0, emit_n);
+                        ctx->think_buf.erase(0, emit_n);
+                    }
+                } else {
+                    c_part = piece;
+                }
+
+                if (!r_part.empty()) {
+                    if (!ctx->think_block_open) {
+                        std::string open_ev =
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" +
+                            std::to_string(ctx->block_idx) + ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
+                        if (!ctx->pacer->send_immediate(open_ev)) { ctx->client_gone = true; return 1; }
+                        ctx->think_block_open = true;
+                    }
+                    std::string delta_ev =
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" +
+                        std::to_string(ctx->block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" +
+                        json_escape(r_part) + "\"}}\n\n";
+                    if (!ctx->pacer->send_event(delta_ev, false)) { ctx->client_gone = true; return 1; }
+                }
+
+                if (!ctx->in_think && ctx->think_block_open) {
+                    std::string close_ev =
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" +
+                        std::to_string(ctx->block_idx) + "}\n\n";
+                    if (!ctx->pacer->send_immediate(close_ev)) { ctx->client_gone = true; return 1; }
+                    ctx->think_block_open = false;
+                    ++ctx->block_idx;
+                }
+
+                bool did_stop = false;
+                if (!ctx->in_think) {
+                    std::string filtered = ctx->stop_matcher.push(c_part, fin != 0);
+                    did_stop = ctx->stop_matcher.hit();
+                    const bool flush_all = (fin != 0) || did_stop;
+
+                    ctx->held += filtered;
+                    std::string plain_c;
+                    std::vector<std::pair<std::string, std::string>> ready_tcs;
+                    while (!ctx->held.empty()) {
+                        static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
+                        size_t at = ctx->held.find(kOpen);
+                        if (at == std::string::npos) {
+                            at = ctx->held.size();
+                            for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !flush_all; --n) {
+                                if (ctx->held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
+                            }
+                            plain_c += ctx->held.substr(0, at);
+                            ctx->held.erase(0, at);
+                            break;
+                        }
+                        plain_c += ctx->held.substr(0, at);
+                        ctx->held.erase(0, at);
+                        const size_t end = ctx->held.find(kClose);
+                        if (end == std::string::npos) {
+                            if (flush_all) { plain_c += ctx->held; ctx->held.clear(); }
+                            break;
+                        }
+                        std::string dummy_r, dummy_c;
+                        split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, dummy_r, dummy_c, ready_tcs);
+                        ctx->held.erase(0, end + kClose.size());
+                    }
+
+                    if (!plain_c.empty()) {
+                        if (!ctx->text_block_open) {
+                            std::string open_ev =
+                                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" +
+                                std::to_string(ctx->block_idx) + ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+                            if (!ctx->pacer->send_immediate(open_ev)) { ctx->client_gone = true; return 1; }
+                            ctx->text_block_open = true;
+                        }
+                        std::string delta_ev =
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" +
+                            std::to_string(ctx->block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+                            json_escape(plain_c) + "\"}}\n\n";
+                        if (!ctx->pacer->send_event(delta_ev, false)) { ctx->client_gone = true; return 1; }
+                    }
+
+                    for (const auto& tc : ready_tcs) {
+                        if (ctx->text_block_open) {
+                            std::string close_ev =
+                                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" +
+                                std::to_string(ctx->block_idx) + "}\n\n";
+                            if (!ctx->pacer->send_immediate(close_ev)) { ctx->client_gone = true; return 1; }
+                            ctx->text_block_open = false;
+                            ++ctx->block_idx;
+                        }
+                        const std::string tuid = "toolu_" + ctx->mid + "_" + std::to_string(ctx->n_tools);
+                        std::string tc_evs =
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" +
+                            std::to_string(ctx->block_idx) + ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"" +
+                            json_escape(tuid) + "\",\"name\":\"" + json_escape(tc.first) + "\",\"input\":{}}}\n\n" +
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" +
+                            std::to_string(ctx->block_idx) + ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" +
+                            json_escape(tc.second) + "\"}}\n\n" +
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" +
+                            std::to_string(ctx->block_idx) + "}\n\n";
+                        if (!ctx->pacer->send_event(tc_evs, false)) { ctx->client_gone = true; return 1; }
+                        ++ctx->block_idx;
+                        ++ctx->n_tools;
+                    }
+                }
+
+                if (fin || did_stop) {
+                    std::string tail_evs;
+                    if (ctx->think_block_open) {
+                        tail_evs += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" +
+                                    std::to_string(ctx->block_idx) + "}\n\n";
+                        ctx->think_block_open = false;
+                        ++ctx->block_idx;
+                    }
+                    if (ctx->text_block_open) {
+                        tail_evs += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" +
+                                    std::to_string(ctx->block_idx) + "}\n\n";
+                        ctx->text_block_open = false;
+                        ++ctx->block_idx;
+                    }
+                    const std::string stop_reason = did_stop ? "stop_sequence"
+                        : (ctx->n_tools > 0 ? "tool_use"
+                           : (ctx->ended_eos ? "end_turn" : "max_tokens"));
+                    const std::string stop_seq_json = did_stop
+                        ? ("\"" + json_escape(ctx->stop_matcher.matched()) + "\"")
+                        : "null";
+                    tail_evs += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
+                                stop_reason + "\",\"stop_sequence\":" + stop_seq_json +
+                                "},\"usage\":{\"output_tokens\":" + std::to_string(ctx->out_tokens) + "}}\n\n"
+                                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                    ctx->pacer->send_event(tail_evs, true);
+                    ctx->done_sent = true;
+                    if (did_stop) return 1;
+                }
+                return 0;
+            };
+
+            glm54_gen_stats_t st{};
+            const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
+                                                  cb, &sctx, nullptr, nullptr, &st);
+            if (rc < 0 && !sctx.client_gone) {
+                std::string ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\n";
+                pacer.send_event(ev, true);
+            } else if (!sctx.done_sent && !sctx.client_gone) {
+                std::string fin_ev =
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\","
+                    "\"stop_sequence\":null},\"usage\":{\"output_tokens\":" + std::to_string(sctx.out_tokens) +
+                    "}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                pacer.send_event(fin_ev, true);
+            }
+        } else {
+            NonStreamResult res = run_non_streaming(
+                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, true, pr.stop_sequences, nullptr);
+            if (res.rc < 0) {
+                send_json(cfd, res.rc == -2 ? 400 : 500,
+                          res.rc == -2 ? "Bad Request" : "Internal Server Error",
+                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
+                ::close(cfd);
+                return;
+            }
+            const char* stop_reason = res.hit_stop ? "stop_sequence"
+                : (!res.tool_calls.empty() ? "tool_use"
+                   : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
+                          ? "max_tokens" : "end_turn"));
+
+            std::ostringstream oss;
+            oss << "{\"id\":\"" << mid
+                << "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" << json_escape(eff_model)
+                << "\",\"content\":[";
+            bool first_blk = true;
+            if (!res.reasoning.empty()) {
+                oss << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(res.reasoning) << "\"}";
+                first_blk = false;
+            }
+            if (!res.content.empty() || (res.tool_calls.empty() && first_blk)) {
+                if (!first_blk) oss << ",";
+                oss << "{\"type\":\"text\",\"text\":\"" << json_escape(res.content) << "\"}";
+                first_blk = false;
+            }
+            for (size_t k = 0; k < res.tool_calls.size(); ++k) {
+                if (!first_blk) oss << ",";
+                oss << "{\"type\":\"tool_use\",\"id\":\"toolu_" << mid << "_" << k
+                    << "\",\"name\":\"" << json_escape(res.tool_calls[k].first)
+                    << "\",\"input\":" << res.tool_calls[k].second << "}";
+                first_blk = false;
+            }
+            oss << "],\"stop_reason\":\"" << stop_reason << "\",\"stop_sequence\":";
+            if (res.hit_stop) oss << "\"" << json_escape(res.matched_stop) << "\"";
+            else oss << "null";
+            oss << ",\"usage\":{\"input_tokens\":" << res.stats.prompt_tokens
+                << ",\"output_tokens\":" << res.stats.generated_tokens << "}}";
+            send_json(cfd, 200, "OK", oss.str());
+        }
+        ::close(cfd);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // OpenAI Chat Completions & Completions
+    // ------------------------------------------------------------------------
     if (method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions")) {
         bool is_chat = (path == "/v1/chat/completions");
         ParsedReq pr = parse_openai_req(body);
+
+        std::shared_ptr<const json_fsm::CompiledSchema> schema;
+        if (is_chat) {
+            std::string schema_err;
+            if (!build_compiled_schema(pr.response_format, schema, schema_err)) {
+                send_json(cfd, 400, "Bad Request",
+                          "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(schema_err) + "\"}}");
+                ::close(cfd);
+                return;
+            }
+        }
+
         std::string full_prompt = is_chat ? format_glm54_chat(pr) : pr.prompt;
         std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
         if (prompt_ids.empty()) {
@@ -828,18 +2542,26 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             return;
         }
 
+        std::unique_ptr<json_fsm::JsonFsmSession> fsm_session;
+        if (schema) {
+            fsm_session = std::make_unique<json_fsm::JsonFsmSession>(
+                schema, tok.vocab_index(), default_bitmask_cache(), pr.enable_thinking);
+        }
+
         std::lock_guard<std::mutex> lk(eng_mu);
-        const std::string cid = "chatcmpl-glm54-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string cid = make_unique_id("chatcmpl-glm54-");
 
         if (pr.stream) {
+            SseTokenPacer pacer(cfd);
             std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                                "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
                                "Connection: close\r\n\r\n";
-            if (!send_all(cfd, shdr.data(), shdr.size())) { ::close(cfd); return; }
+            if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
 
+            ActivePrefillGuard prefill_guard(g_active_prefills);
             struct StreamCtx {
-                int cfd;
+                SseTokenPacer* pacer;
+                ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
                 std::string cid;
                 std::string model;
@@ -849,14 +2571,19 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string partial; // bytes of a character split across tokens
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
-            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0};
+                StopSequenceMatcher stop_matcher;
+            } sctx{&pacer, &prefill_guard, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
+            sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
                 auto* ctx = static_cast<StreamCtx*>(u);
+                ctx->guard->release();
                 if (ctx->client_gone) return 1;
                 ctx->partial += ctx->tok->decode_token(tid, true);
                 std::string piece = take_utf8(ctx->partial, fin != 0);
-                if (!piece.empty() || (fin && !ctx->held.empty())) {
+                bool did_stop = false;
+
+                if (!piece.empty() || (fin && (!ctx->held.empty() || ctx->stop_matcher.active()))) {
                     if (ctx->is_chat) {
                         std::string r_part, c_part;
                         if (ctx->in_think) {
@@ -871,6 +2598,12 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         } else {
                             c_part = piece;
                         }
+                        if (!ctx->in_think && ctx->stop_matcher.active()) {
+                            c_part = ctx->stop_matcher.push(c_part, fin != 0);
+                            did_stop = ctx->stop_matcher.hit();
+                        }
+                        const bool flush_tools = (fin != 0) || did_stop;
+
                         // Hold a <tool_call> back until it is complete, then send it as tool_calls instead of text.
                         std::string calls;
                         ctx->held += c_part;
@@ -880,7 +2613,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             size_t at = ctx->held.find(kOpen);
                             if (at == std::string::npos) {
                                 at = ctx->held.size();
-                                for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !fin; --n) {
+                                for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !flush_tools; --n) {
                                     if (ctx->held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
                                 }
                                 c_part += ctx->held.substr(0, at);
@@ -891,7 +2624,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             ctx->held.erase(0, at);
                             const size_t end = ctx->held.find(kClose);
                             if (end == std::string::npos) {
-                                if (fin) { c_part += ctx->held; ctx->held.clear(); }
+                                if (flush_tools) { c_part += ctx->held; ctx->held.clear(); }
                                 break;
                             }
                             std::string reasoning, content;
@@ -918,82 +2651,83 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             std::string ev = "data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
                                              json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{" + delta +
                                              "},\"finish_reason\":null}]}\n\n";
-                            if (!send_all(ctx->cfd, ev.data(), ev.size())) { ctx->client_gone = true; return 1; }
+                            if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
                         }
                     } else {
-                        std::string ev = "data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
-                                         json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
-                                         json_escape(piece) + "\",\"finish_reason\":null}]}\n\n";
-                        if (!send_all(ctx->cfd, ev.data(), ev.size())) { ctx->client_gone = true; return 1; }
+                        std::string out_piece = ctx->stop_matcher.active()
+                            ? ctx->stop_matcher.push(piece, fin != 0) : piece;
+                        did_stop = ctx->stop_matcher.hit();
+                        if (!out_piece.empty()) {
+                            std::string ev = "data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
+                                             json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
+                                             json_escape(out_piece) + "\",\"finish_reason\":null}]}\n\n";
+                            if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
+                        }
                     }
                 }
-                if (fin) {
-                    const std::string fr = ctx->n_tools ? "tool_calls" : (glm54::is_eos_token(tid) ? "stop" : "length");
+                if (fin || did_stop) {
+                    const std::string fr = did_stop ? "stop"
+                        : (ctx->n_tools ? "tool_calls" : (glm54::is_eos_token(tid) ? "stop" : "length"));
                     std::string fin_ev = ctx->is_chat
                         ? ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
                            json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n")
                         : ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
                            json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n");
-                    send_all(ctx->cfd, fin_ev.data(), fin_ev.size());
+                    ctx->pacer->send_event(fin_ev, true);
+                    if (did_stop) return 1;
                 }
                 return 0;
             };
             glm54_gen_stats_t st{};
-            const int rc = glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &sctx, &st);
+            glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
+            const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
+                                                  cb, &sctx, mask_cb, fsm_session.get(), &st);
             if (rc < 0 && !sctx.client_gone) {
                 const std::string ev = "data: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\ndata: [DONE]\n\n";
-                send_all(cfd, ev.data(), ev.size());
+                pacer.send_event(ev, true);
             }
         } else {
-            std::vector<int32_t> out_ids;
-            auto cb = [](int32_t tid, int, void* u) -> int {
-                static_cast<std::vector<int32_t>*>(u)->push_back(tid);
-                return 0;
-            };
-            glm54_gen_stats_t st{};
-            const int rc = glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &out_ids, &st);
-            if (rc < 0) {
-                send_json(cfd, rc == -2 ? 400 : 500, rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens));
+            NonStreamResult res = run_non_streaming(
+                eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
+                is_chat, pr.stop_sequences, fsm_session.get());
+            if (res.rc < 0) {
+                send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
+                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
                 ::close(cfd);
                 return;
             }
-            std::string raw = tok.decode(out_ids, true);
-            std::string text = take_utf8(raw, true);
-
             if (is_chat) {
-                std::string reasoning, content;
-                std::vector<std::pair<std::string, std::string>> tcs;
-                split_reasoning_and_tools(text, pr.enable_thinking, reasoning, content, tcs);
                 std::ostringstream oss;
                 oss << "{\"id\":\"" << cid << "\",\"object\":\"chat.completion\",\"model\":\"" << json_escape(model_name)
-                    << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(content) << "\"";
-                if (!reasoning.empty()) oss << ",\"reasoning_content\":\"" << json_escape(reasoning) << "\"";
-                if (!tcs.empty()) {
+                    << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(res.content) << "\"";
+                if (!res.reasoning.empty()) oss << ",\"reasoning_content\":\"" << json_escape(res.reasoning) << "\"";
+                if (!res.tool_calls.empty()) {
                     oss << ",\"tool_calls\":[";
-                    for (size_t k = 0; k < tcs.size(); ++k) {
+                    for (size_t k = 0; k < res.tool_calls.size(); ++k) {
                         if (k) oss << ",";
-                        oss << "{" << tool_call_fields(cid, k, tcs[k]);
+                        oss << "{" << tool_call_fields(cid, k, res.tool_calls[k]);
                     }
                     oss << "]";
                 }
-                const char* fr = !tcs.empty() ? "tool_calls"
-                    : ((static_cast<int>(st.generated_tokens) >= pr.sp.max_tokens &&
-                        (out_ids.empty() || !glm54::is_eos_token(out_ids.back()))) ? "length" : "stop");
+                const char* fr = res.hit_stop ? "stop"
+                    : (!res.tool_calls.empty() ? "tool_calls"
+                       : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
+                              ? "length" : "stop"));
                 oss << "},\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":"
-                    << st.prompt_tokens << ",\"completion_tokens\":" << st.generated_tokens
-                    << ",\"total_tokens\":" << (st.prompt_tokens + st.generated_tokens)
-                    << ",\"cached_tokens\":" << st.cached_tokens << "}}";
+                    << res.stats.prompt_tokens << ",\"completion_tokens\":" << res.stats.generated_tokens
+                    << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens)
+                    << ",\"cached_tokens\":" << res.stats.cached_tokens << "}}";
                 send_json(cfd, 200, "OK", oss.str());
             } else {
                 std::ostringstream oss;
-                const char* fr = (static_cast<int>(st.generated_tokens) >= pr.sp.max_tokens &&
-                    (out_ids.empty() || !glm54::is_eos_token(out_ids.back()))) ? "length" : "stop";
+                const char* fr = res.hit_stop ? "stop"
+                    : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
+                           ? "length" : "stop");
                 oss << "{\"id\":\"" << cid << "\",\"object\":\"text_completion\",\"model\":\"" << json_escape(model_name)
-                    << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(text)
-                    << "\",\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
-                    << ",\"completion_tokens\":" << st.generated_tokens
-                    << ",\"total_tokens\":" << (st.prompt_tokens + st.generated_tokens) << "}}";
+                    << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(res.content)
+                    << "\",\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":" << res.stats.prompt_tokens
+                    << ",\"completion_tokens\":" << res.stats.generated_tokens
+                    << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens) << "}}";
                 send_json(cfd, 200, "OK", oss.str());
             }
         }
@@ -1090,21 +2824,29 @@ int main(int argc, char** argv) {
         glm54_engine_close(eng);
         return 1;
     }
-    std::printf("[glm54_serve] Listening on http://%s:%d (OpenAI /v1/chat/completions, /v1/models, /health)\n",
+    std::printf("[glm54_serve] Listening on http://%s:%d (/v1/chat/completions, /v1/responses, /v1/messages, /v1/models, /health)\n",
                 host.c_str(), port);
     std::fflush(stdout);
 
     std::mutex eng_mu;
+    std::atomic<int> active_conns{0};
     while (!g_stop.load()) {
         sockaddr_in cli{};
         socklen_t clen = sizeof(cli);
         int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli), &clen);
         if (cfd < 0) continue;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-        handle_client(cfd, eng, tok, eng_mu, model_name);
+        active_conns.fetch_add(1, std::memory_order_relaxed);
+        std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns]() {
+            handle_client(cfd, eng, tok, eng_mu, model_name);
+            active_conns.fetch_sub(1, std::memory_order_relaxed);
+        }).detach();
     }
 
     ::close(lfd);
+    while (active_conns.load(std::memory_order_relaxed) > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     glm54_engine_close(eng);
     return 0;
 }

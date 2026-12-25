@@ -50,6 +50,9 @@ struct SamplingParams {
     int      max_tokens  = 256;
     bool     use_dfly2   = true;
     std::vector<int32_t> stop_tokens;
+    // Optional token-level logit mask (e.g., JSON Schema FSM).
+    // Empty => 0 ns overhead, DFly2.1 unaffected. Non-empty => safe AR step-by-step on Rank 0.
+    std::function<void(const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset)> logit_mask_fn;
 };
 
 struct StepTiming {

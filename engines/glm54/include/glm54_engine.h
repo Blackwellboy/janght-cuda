@@ -67,6 +67,17 @@ public:
         void* user_ctx,
         glm54_gen_stats_t* out_stats);
 
+    // Rank 0 constrained AR generation API (0 overhead delegation to generate() when mask_cb == nullptr)
+    int generate_constrained(
+        const int32_t* prompt_tokens,
+        size_t prompt_len,
+        const glm54_sample_params_t& params,
+        glm54_token_cb_t cb,
+        void* user_ctx,
+        glm54_logit_mask_cb_t mask_cb,
+        void* mask_ctx,
+        glm54_gen_stats_t* out_stats);
+
     // Batched decode benchmark (B concurrent independent sequences in lockstep!)
     int bench_batch(
         int batch_size,

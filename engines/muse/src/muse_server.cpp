@@ -14,6 +14,7 @@
 // ============================================================================
 
 #include "muse_engine.h"
+#include "muse_json_fsm.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -27,9 +28,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 static std::atomic<bool> g_stop{false};
@@ -208,6 +211,28 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     std::mutex eng_mu;
+    bool vocab_attempted = false;
+    muse::json_fsm::CompiledVocab compiled_vocab;
+    muse::json_fsm::BitmaskLruCache bitmask_lru;
+    std::unordered_map<uint64_t, std::shared_ptr<const muse::json_fsm::CompiledSchema>> schema_cache;
+
+    auto ensure_vocab_locked = [&]() -> bool {
+        if (!vocab_attempted) {
+            vocab_attempted = true;
+            const std::string tok_path = opts.model_dir + "/tokenizer.json";
+            std::string verr;
+            if (compiled_vocab.load_tokenizer_json(tok_path, eng.config().vocab_size, &verr)) {
+                std::printf("[muse_server] Lazy-loaded tokenizer.json (%d tokens) for JSON Schema FSM\n",
+                            compiled_vocab.vocab_size());
+                std::fflush(stdout);
+            } else {
+                std::fprintf(stderr, "[muse_server] Warning: cannot load %s (%s); constrained JSON FSM disabled\n",
+                             tok_path.c_str(), verr.c_str());
+            }
+        }
+        return !compiled_vocab.empty();
+    };
+
     while (!g_stop.load()) {
         struct timeval tv{0, 250000};
         fd_set rfds; FD_ZERO(&rfds); FD_SET(lfd, &rfds);
@@ -252,26 +277,117 @@ int main(int argc, char** argv) {
             send_str(cfd, http_json(200, "OK",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_name) + "\",\"object\":\"model\",\"owned_by\":\"musej\"}]}"));
         } else if (req.rfind("POST /v1/token_completions", 0) == 0) {
-            auto ptoks = extract_int_array(body, "prompt_tokens");
+            std::unordered_map<std::string, std::pair<size_t, size_t>> top_fields;
+            const bool parsed_top = muse::json_fsm::JsonValue::scan_top_level_fields(body, top_fields);
+            auto field_num = [&](const std::string& key, double def) -> double {
+                if (parsed_top) {
+                    auto it = top_fields.find(key);
+                    if (it == top_fields.end()) return def;
+                    const char* p = body.c_str() + it->second.first;
+                    char* ep = nullptr;
+                    double v = std::strtod(p, &ep);
+                    return (ep == p) ? def : v;
+                }
+                return extract_num(body, key, def);
+            };
+            auto field_bool = [&](const std::string& key, bool def) -> bool {
+                if (parsed_top) {
+                    auto it = top_fields.find(key);
+                    if (it == top_fields.end()) return def;
+                    const size_t n = it->second.second - it->second.first;
+                    if (n == 4 && std::memcmp(body.data() + it->second.first, "true", 4) == 0) return true;
+                    if (n == 5 && std::memcmp(body.data() + it->second.first, "false", 5) == 0) return false;
+                    return def;
+                }
+                return extract_bool(body, key, def);
+            };
+            auto field_int_array = [&](const std::string& key) -> std::vector<int32_t> {
+                if (!parsed_top) return extract_int_array(body, key);
+                std::vector<int32_t> out;
+                auto it = top_fields.find(key);
+                if (it == top_fields.end()) return out;
+                const size_t s = it->second.first, e = it->second.second;
+                if (e <= s + 1 || body[s] != '[' || body[e - 1] != ']') return out;
+                const char* p = body.c_str() + s + 1;
+                const char* end = body.c_str() + e - 1;
+                while (p < end) {
+                    while (p < end && (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
+                    if (p >= end) break;
+                    char* ep = nullptr;
+                    long v = std::strtol(p, &ep, 10);
+                    if (ep == p) break;
+                    out.push_back(static_cast<int32_t>(v));
+                    p = ep;
+                }
+                return out;
+            };
+
+            auto ptoks = field_int_array("prompt_tokens");
             if (ptoks.empty()) {
                 send_str(cfd, http_json(400, "Bad Request", "{\"error\":\"prompt_tokens must be a non-empty int array\"}"));
                 ::close(cfd);
                 continue;
             }
-            auto stop_ids = extract_int_array(body, "stop_token_ids");
+            auto stop_ids = field_int_array("stop_token_ids");
             muse::SamplingParams sp;
-            sp.max_tokens  = std::max(1, static_cast<int>(extract_num(body, "max_tokens", 1024)));
-            sp.temperature = static_cast<float>(extract_num(body, "temperature", 0.0));
-            sp.top_k       = static_cast<int>(extract_num(body, "top_k", 64));
-            sp.top_p       = static_cast<float>(extract_num(body, "top_p", 0.95));
-            sp.min_p       = static_cast<float>(extract_num(body, "min_p", 0.0));
-            sp.seed        = static_cast<uint64_t>(extract_num(body, "seed", 42));
-            sp.draw_scale  = static_cast<float>(extract_num(body, "draw_scale", 0.7));
-            sp.ignore_eos  = extract_bool(body, "ignore_eos", false);
+            sp.max_tokens  = std::max(1, static_cast<int>(field_num("max_tokens", 1024)));
+            sp.temperature = static_cast<float>(field_num("temperature", 0.0));
+            sp.top_k       = static_cast<int>(field_num("top_k", 64));
+            sp.top_p       = static_cast<float>(field_num("top_p", 0.95));
+            sp.min_p       = static_cast<float>(field_num("min_p", 0.0));
+            sp.seed        = static_cast<uint64_t>(field_num("seed", 42));
+            sp.draw_scale  = static_cast<float>(field_num("draw_scale", 0.7));
+            sp.ignore_eos  = field_bool("ignore_eos", false);
 
-            const bool stream_sse   = extract_bool(body, "stream", false);
-            const bool clear_cache  = extract_bool(body, "clear_cache", false);
-            const bool req_dflash2  = extract_bool(body, "enable_dflash2", default_dflash2);
+            const bool stream_sse   = field_bool("stream", false);
+            const bool clear_cache  = field_bool("clear_cache", false);
+            const bool req_dflash2  = field_bool("enable_dflash2", default_dflash2);
+
+            // Optional JSON Schema / json_object constrained decoding via response_format
+            std::string rf_raw;
+            if (parsed_top) {
+                auto rf_it = top_fields.find("response_format");
+                if (rf_it != top_fields.end()) {
+                    rf_raw.assign(body, rf_it->second.first, rf_it->second.second - rf_it->second.first);
+                }
+            } else {
+                muse::json_fsm::JsonValue::extract_top_level_field(body, "response_format", rf_raw);
+            }
+            std::shared_ptr<const muse::json_fsm::CompiledSchema> req_schema;
+            if (!rf_raw.empty()) {
+                muse::json_fsm::CompiledSchema parsed_schema;
+                bool rf_active = false;
+                std::string rf_err;
+                if (!muse::json_fsm::CompiledSchema::compile_from_response_format(rf_raw, parsed_schema, rf_active, &rf_err)) {
+                    send_str(cfd, http_json(400, "Bad Request", "{\"error\":\"invalid response_format: " + json_escape(rf_err) + "\"}"));
+                    ::close(cfd);
+                    continue;
+                }
+                if (rf_active) {
+                    req_schema = std::make_shared<const muse::json_fsm::CompiledSchema>(std::move(parsed_schema));
+                }
+            }
+
+            auto bind_fsm_locked = [&]() {
+                if (!req_schema) return;
+                if (!ensure_vocab_locked()) return;
+                auto it = schema_cache.find(req_schema->schema_id);
+                std::shared_ptr<const muse::json_fsm::CompiledSchema> cached_schema;
+                if (it != schema_cache.end()) {
+                    cached_schema = it->second;
+                } else {
+                    if (schema_cache.size() >= 256) schema_cache.clear();
+                    schema_cache.emplace(req_schema->schema_id, req_schema);
+                    cached_schema = req_schema;
+                }
+                std::vector<int32_t> all_stops = stop_ids;
+                for (int e : eng.config().eos_token_ids) all_stops.push_back(static_cast<int32_t>(e));
+                auto fsm_sess = std::make_shared<muse::json_fsm::MuseConstrainedSession>(
+                    compiled_vocab, cached_schema, &bitmask_lru, ptoks, all_stops);
+                sp.logit_mask_fn = [fsm_sess](const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset) {
+                    fsm_sess->next_mask(generated, allowed_bitset);
+                };
+            };
 
             auto is_custom_stop = [&](int32_t t) -> bool {
                 return !stop_ids.empty() && std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
@@ -295,6 +411,7 @@ int main(int argc, char** argv) {
                 bool client_alive = send_str(cfd, sse_hdr);
                 {
                     std::lock_guard<std::mutex> lk(eng_mu);
+                    bind_fsm_locked();
                     eng.set_dflash2_enabled(req_dflash2);
                     if (clear_cache) eng.clear_kv_cache();
                     ok = eng.generate(ptoks, sp, res, [&](int32_t tok, bool /*fin*/) -> bool {
@@ -336,6 +453,7 @@ int main(int argc, char** argv) {
             } else {
                 {
                     std::lock_guard<std::mutex> lk(eng_mu);
+                    bind_fsm_locked();
                     eng.set_dflash2_enabled(req_dflash2);
                     if (clear_cache) eng.clear_kv_cache();
                     muse::TokenCallback cb = nullptr;

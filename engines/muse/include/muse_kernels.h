@@ -357,6 +357,16 @@ struct RowFilterPacket {
     int32_t top_ids[64];
 };
 
+// Apply a global allowed-token bitset `[(vocab_size+63)/64]` to row 0 of local F32 logits `[vocab_loc]`.
+// Disallowed tokens are masked to `-1e30f`. Supports contiguous and Block-16 sharded vocabularies.
+void apply_logit_mask_f32(
+    float*          d_logits,      // [vocab_loc] F32 (single row)
+    const uint64_t* d_allowed_bits,// [(vocab_size+63)/64]
+    int vocab_loc, int vocab_off, int vocab_size,
+    cudaStream_t stream,
+    int vocab_b16_ws = 1,
+    int vocab_b16_rank = 0);
+
 // Greedy argmax or seeded Philox4x32 Gumbel-Max (T > 0) per row on local vocab shard `[M, vocab_loc]`.
 // Produces `d_best [M]` (TopKCand with global token ID = vocab_off + local_id) AND optional
 // `d_top64 [M]` (`RowFilterPacket`) for single-exchange 2x Spark `top_k/top_p/min_p`!

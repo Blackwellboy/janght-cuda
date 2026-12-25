@@ -17,10 +17,16 @@
 
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
+
+#ifndef IORING_ASYNC_CANCEL_ALL
+#define IORING_ASYNC_CANCEL_ALL (1U << 0)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -132,8 +138,18 @@ struct UringCtx {
     size_t reg_buf_sz = 0;
     uint32_t slot_stride = 4096;
     uint32_t max_inflight = 64;
+    bool fixed_bufs = false;
+    bool retired = false;
+    int timeout_ms = 15000;
 
     bool init(uint32_t qdepth, uint32_t dio_align) {
+        retired = false;
+        fixed_bufs = false;
+        timeout_ms = 15000;
+        if (const char* env = std::getenv("HY41_ENGRAM_TIMEOUT_MS")) {
+            int v = std::atoi(env);
+            if (v > 0) timeout_ms = v;
+        }
         struct io_uring_params p{};
         fd = static_cast<int>(::syscall(__NR_io_uring_setup, qdepth, &p));
         if (fd < 0) return false;
@@ -179,14 +195,21 @@ struct UringCtx {
             reg_buf = nullptr; destroy(); return false;
         }
         struct iovec iov{reg_buf, reg_buf_sz};
-        if (::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS, &iov, 1) != 0) {
-            // Non-fatal; we can fall back to IORING_OP_READ
-        }
+        fixed_bufs = (::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS, &iov, 1) == 0);
         return true;
     }
 
     void destroy() {
-        if (reg_buf) { std::free(reg_buf); reg_buf = nullptr; }
+        if (retired) {
+            // NEVER free reg_buf when retired: an uncancelled in-flight kernel DMA targeting
+            // the registered buffer must never land on recycled heap memory!
+            reg_buf = nullptr;
+            reg_buf_sz = 0;
+        } else if (reg_buf) {
+            std::free(reg_buf);
+            reg_buf = nullptr;
+            reg_buf_sz = 0;
+        }
         if (sqes) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
         if (cq_ptr && cq_ptr != sq_ptr) { ::munmap(cq_ptr, cq_map_sz); }
         if (sq_ptr) { ::munmap(sq_ptr, sq_map_sz); }
@@ -194,10 +217,74 @@ struct UringCtx {
         if (fd >= 0) { ::close(fd); fd = -1; }
     }
 
+    void cancel_and_retire(uint32_t pending_ops) {
+        std::fprintf(stderr,
+                     "[hy41_engram] io_uring TIMEOUT after %d ms (%u ops in-flight); "
+                     "submitting IORING_OP_ASYNC_CANCEL (ALL), draining up to 1000 ms, "
+                     "retiring ring (reg_buf preserved) and falling back to buffered pread\n",
+                     timeout_ms, pending_ops);
+        retired = true;
+
+        bool submitted_cancel = false;
+        uint32_t head = *sq_head;
+        uint32_t tail = *sq_tail;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (tail - head < sq_entries) {
+            uint32_t mask = *sq_mask;
+            uint32_t idx = tail & mask;
+            struct io_uring_sqe& sqe = sqes[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode       = IORING_OP_ASYNC_CANCEL;
+            sqe.cancel_flags = IORING_ASYNC_CANCEL_ALL;
+            sqe.user_data    = UINT64_MAX;
+            sq_array[idx] = idx;
+            std::atomic_thread_fence(std::memory_order_release);
+            *sq_tail = tail + 1;
+            long sr = ::syscall(__NR_io_uring_enter, fd, 1u, 0u, 0u, nullptr, 0);
+            submitted_cancel = (sr >= 1);
+        }
+
+        // Drain up to 1000 ms for cancel CQE and any cancelled/completed I/O CQEs
+        const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        uint32_t drained = 0;
+        bool saw_cancel = !submitted_cancel;
+        while (drained < pending_ops || !saw_cancel) {
+            uint32_t chead = *cq_head;
+            uint32_t ctail = *cq_tail;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            uint32_t cmask = *cq_mask;
+            if (chead != ctail) {
+                while (chead != ctail) {
+                    const struct io_uring_cqe& cqe = cqes[chead & cmask];
+                    if (cqe.user_data == UINT64_MAX) saw_cancel = true;
+                    else ++drained;
+                    ++chead;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *cq_head = chead;
+                continue;
+            }
+            auto now = std::chrono::steady_clock::now();
+            int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(drain_deadline - now).count());
+            if (rem_ms <= 0) break;
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, rem_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) break;
+        }
+        std::fprintf(stderr,
+                     "[hy41_engram] io_uring cancel drain finished: drained=%u/%u saw_cancel=%d (ring retired)\n",
+                     drained, pending_ops, saw_cancel ? 1 : 0);
+    }
+
     // Batch-read `count` 192B rows from O_DIRECT `file_fd` (with fallback buffered `buf_fd`)
     bool read_batch(int file_fd, int buf_fd, uint32_t dio_align,
                     const uint32_t* row_ids, size_t count, uint16_t* dst_rows)
     {
+        if (retired || fd < 0) return false;
         size_t pos = 0;
         const uint64_t amask = static_cast<uint64_t>(dio_align) - 1ULL;
         while (pos < count) {
@@ -212,7 +299,7 @@ struct UringCtx {
                 uint32_t idx = tail & mask;
                 struct io_uring_sqe& sqe = sqes[idx];
                 std::memset(&sqe, 0, sizeof(sqe));
-                sqe.opcode    = IORING_OP_READ_FIXED;
+                sqe.opcode    = fixed_bufs ? IORING_OP_READ_FIXED : IORING_OP_READ;
                 sqe.fd        = file_fd;
                 sqe.off       = aoff;
                 sqe.addr      = reinterpret_cast<uint64_t>(static_cast<uint8_t*>(reg_buf) + static_cast<size_t>(i) * slot_stride);
@@ -225,31 +312,86 @@ struct UringCtx {
             std::atomic_thread_fence(std::memory_order_release);
             *sq_tail = tail;
 
+            // Submit SQEs without blocking so we can guard completion wait with ::poll(timeout_ms)
+            uint32_t to_submit = batch;
+            while (to_submit > 0) {
+                long sr = ::syscall(__NR_io_uring_enter, fd, to_submit, 0u, 0u, nullptr, 0);
+                if (sr < 0 && errno == EINTR) continue;
+                if (sr < 0) {
+                    std::fprintf(stderr, "[hy41_engram] io_uring_enter submit error: errno=%d (%s)\n",
+                                 errno, std::strerror(errno));
+                    cancel_and_retire(batch);
+                    return false;
+                }
+                if (sr == 0) break;
+                to_submit -= static_cast<uint32_t>(sr);
+            }
+
             uint32_t completed = 0;
             while (completed < batch) {
-                long r = ::syscall(__NR_io_uring_enter, fd,
-                                   (completed == 0 ? batch : 0u),
-                                   batch - completed,
-                                   IORING_ENTER_GETEVENTS, nullptr, 0);
-                if (r < 0 && errno == EINTR) continue;
-                if (r < 0) return false;
                 uint32_t chead = *cq_head;
                 uint32_t ctail = *cq_tail;
                 std::atomic_thread_fence(std::memory_order_acquire);
+
+                if (chead == ctail) {
+                    // CQ is empty: wait with ::poll(&pfd, 1, timeout_ms) BEFORE blocking in io_uring_enter(GETEVENTS)
+                    struct pollfd pfd{};
+                    pfd.fd = fd;
+                    pfd.events = POLLIN;
+                    int pr = 0;
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                    while (true) {
+                        auto now = std::chrono::steady_clock::now();
+                        int rem_ms = static_cast<int>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+                        if (rem_ms <= 0) { pr = 0; break; }
+                        pr = ::poll(&pfd, 1, rem_ms);
+                        if (pr < 0 && errno == EINTR) continue;
+                        break;
+                    }
+                    if (pr == 0) {
+                        cancel_and_retire(batch - completed);
+                        return false;
+                    }
+                    if (pr < 0) {
+                        std::fprintf(stderr, "[hy41_engram] io_uring poll failed: errno=%d (%s)\n",
+                                     errno, std::strerror(errno));
+                        cancel_and_retire(batch - completed);
+                        return false;
+                    }
+                    chead = *cq_head;
+                    ctail = *cq_tail;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (chead == ctail) {
+                        long er = ::syscall(__NR_io_uring_enter, fd, 0u, 1u,
+                                            IORING_ENTER_GETEVENTS, nullptr, 0);
+                        if (er < 0 && errno == EINTR) continue;
+                        if (er < 0) {
+                            cancel_and_retire(batch - completed);
+                            return false;
+                        }
+                        chead = *cq_head;
+                        ctail = *cq_tail;
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                    }
+                }
+
                 uint32_t cmask = *cq_mask;
                 while (chead != ctail) {
                     const struct io_uring_cqe& cqe = cqes[chead & cmask];
                     uint32_t i = static_cast<uint32_t>(cqe.user_data >> 32);
                     uint32_t delta = static_cast<uint32_t>(cqe.user_data & 0xFFFFFFFFu);
-                    uint16_t* out = dst_rows + (pos + i) * kEngramHeadDim;
-                    if (cqe.res >= static_cast<int32_t>(delta + kRowBytes)) {
-                        const uint8_t* src = static_cast<const uint8_t*>(reg_buf) + static_cast<size_t>(i) * slot_stride + delta;
-                        std::memcpy(out, src, kRowBytes);
-                    } else {
-                        // Safe buffered fallback for short/unaligned direct read
-                        uint64_t bo = static_cast<uint64_t>(row_ids[pos + i]) * kRowBytes;
-                        ssize_t got = ::pread(buf_fd, out, kRowBytes, static_cast<off_t>(bo));
-                        if (got != static_cast<ssize_t>(kRowBytes)) std::memset(out, 0, kRowBytes);
+                    if (i < batch) {
+                        uint16_t* out = dst_rows + (pos + i) * kEngramHeadDim;
+                        if (cqe.res >= static_cast<int32_t>(delta + kRowBytes)) {
+                            const uint8_t* src = static_cast<const uint8_t*>(reg_buf) + static_cast<size_t>(i) * slot_stride + delta;
+                            std::memcpy(out, src, kRowBytes);
+                        } else {
+                            // Safe buffered fallback for short/unaligned direct read
+                            uint64_t bo = static_cast<uint64_t>(row_ids[pos + i]) * kRowBytes;
+                            ssize_t got = ::pread(buf_fd, out, kRowBytes, static_cast<off_t>(bo));
+                            if (got != static_cast<ssize_t>(kRowBytes)) std::memset(out, 0, kRowBytes);
+                        }
                     }
                     ++chead;
                     ++completed;
@@ -371,10 +513,12 @@ struct EngramProvider::Impl {
                 stat_ssd.fetch_add(uniq_rows.size(), std::memory_order_relaxed);
                 miss_buf.resize(uniq_rows.size() * kEngramHeadDim);
 
-                if (has_ring && dio_fd[s] >= 0) {
-                    ring.read_batch(dio_fd[s], buf_fd[s], dio_align[s],
-                                    uniq_rows.data(), uniq_rows.size(), miss_buf.data());
-                } else {
+                bool read_ok = false;
+                if (has_ring && !ring.retired && dio_fd[s] >= 0) {
+                    read_ok = ring.read_batch(dio_fd[s], buf_fd[s], dio_align[s],
+                                              uniq_rows.data(), uniq_rows.size(), miss_buf.data());
+                }
+                if (!read_ok) {
                     for (size_t u = 0; u < uniq_rows.size(); ++u) {
                         uint64_t bo = static_cast<uint64_t>(uniq_rows[u]) * kRowBytes;
                         ssize_t got = ::pread(buf_fd[s], miss_buf.data() + u * kEngramHeadDim,

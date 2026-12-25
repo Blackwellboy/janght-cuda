@@ -82,3 +82,7 @@ add_executable(hy41_serve src/server/hy41_server.cpp)
 target_link_libraries(hy41_serve PRIVATE hy41 CUDA::cudart Threads::Threads)
 
 add_executable(test_sampling tests/test_sampling.cpp)
+
+add_executable(test_json_fsm tests/test_json_fsm.cpp)
+target_compile_definitions(test_json_fsm PRIVATE HY41_WITH_CUDA=1)
+target_link_libraries(test_json_fsm PRIVATE Threads::Threads)

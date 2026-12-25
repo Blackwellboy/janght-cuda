@@ -36,8 +36,22 @@ bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingPara
     const char* delay = std::getenv("FAKE_DELAY_MS");
     std::istringstream ids(line);
     int32_t id;
+    std::vector<uint64_t> bitset;
     while (ids >> id) {
         if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
+        if (sp.logit_mask_fn) {
+            bitset.assign((kVocab + 63) / 64, 0ULL);
+            sp.logit_mask_fn(out, bitset);
+            auto is_allowed = [&](int32_t tid) {
+                return tid >= 0 && tid < kVocab &&
+                       ((bitset[static_cast<size_t>(tid) >> 6] >> (tid & 63)) & 1ULL) != 0ULL;
+            };
+            if (!is_allowed(id)) {
+                for (int32_t v = 0; v < kVocab; ++v) {
+                    if (is_allowed(v)) { id = v; break; }
+                }
+            }
+        }
         out.push_back(id);
         if ((on_token && !on_token(id)) || id == kEosTokId || static_cast<int>(out.size()) >= sp.max_tokens) break;
     }

@@ -233,7 +233,7 @@ struct Hy41Tokenizer::Impl {
     std::unordered_map<std::string, int32_t> tok_to_id;
     std::vector<std::string> id_to_tok;
     std::vector<bool> id_is_special;
-    std::vector<std::pair<std::string, int32_t>> added_sorted; // longest-first for greedy special matching
+    SpecialTokenTrie special_trie;                             // O(L_max) flat byte trie + 256-bit start_mask
     std::unordered_map<std::string, int> merge_rank;           // "a\x01b" -> rank
 };
 
@@ -252,6 +252,7 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
     im->id_is_special.resize(kVocab, false);
 
     // 1. Parse added_tokens
+    std::vector<std::pair<std::string, int32_t>> added_tokens;
     if (size_t ap = s.find("\"added_tokens\""); ap != std::string::npos) {
         size_t i = s.find('[', ap);
         if (i != std::string::npos) {
@@ -294,13 +295,12 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
                     im->tok_to_id[content] = id;
                     im->id_to_tok[id] = content;
                     im->id_is_special[id] = special || (id >= 120000);
-                    im->added_sorted.emplace_back(content, id);
+                    added_tokens.emplace_back(content, id);
                 }
             }
         }
     }
-    std::sort(im->added_sorted.begin(), im->added_sorted.end(),
-              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    im->special_trie.build(added_tokens);
 
     // 2. Parse model.vocab
     size_t mp = s.find("\"model\"");
@@ -381,9 +381,30 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
 
     impl_ = std::move(im);
     loaded_ = true;
-    std::fprintf(stderr, "[hy41_tok] Loaded %zu vocab + %zu added + %zu merges from %s\n",
-                 impl_->tok_to_id.size(), impl_->added_sorted.size(), impl_->merge_rank.size(), path.c_str());
+    std::fprintf(stderr, "[hy41_tok] Loaded %zu vocab + %zu added (trie %zu nodes) + %zu merges from %s\n",
+                 impl_->tok_to_id.size(), impl_->special_trie.num_tokens(), impl_->special_trie.num_nodes(),
+                 impl_->merge_rank.size(), path.c_str());
     return true;
+}
+
+size_t Hy41Tokenizer::vocab_size() const noexcept {
+    return loaded_ ? impl_->id_to_tok.size() : 0;
+}
+
+bool Hy41Tokenizer::is_special_token(int32_t id) const noexcept {
+    if (!loaded_ || id < 0 || id >= static_cast<int32_t>(impl_->id_is_special.size())) return false;
+    return impl_->id_is_special[id];
+}
+
+int32_t Hy41Tokenizer::token_to_id(const std::string& tok) const noexcept {
+    if (!loaded_) return -1;
+    auto it = impl_->tok_to_id.find(tok);
+    return (it != impl_->tok_to_id.end()) ? it->second : -1;
+}
+
+const SpecialTokenTrie& Hy41Tokenizer::special_trie() const noexcept {
+    static const SpecialTokenTrie kEmpty;
+    return loaded_ ? impl_->special_trie : kEmpty;
 }
 
 std::vector<int32_t> Hy41Tokenizer::encode(const std::string& text, bool add_special) const {
@@ -434,34 +455,30 @@ std::vector<int32_t> Hy41Tokenizer::encode(const std::string& text, bool add_spe
         }
     };
 
-    // Split text on added/special tokens first (exact match!), BPE the plain segments
+    // Split text on added/special tokens via O(N) flat byte trie (1-cycle start_mask reject, O(L_max) longest match)
+    const SpecialTokenTrie& trie = impl_->special_trie;
+    const char* const text_ptr = text.data();
+    const size_t text_len = text.size();
     size_t pos = 0;
     size_t plain_start = 0;
-    while (pos < text.size()) {
-        int32_t matched_id = -1;
-        size_t matched_len = 0;
-        if (text[pos] == '<') {
-            for (const auto& [tok, id] : impl_->added_sorted) {
-                if (tok.size() <= text.size() - pos && text.compare(pos, tok.size(), tok) == 0) {
-                    matched_id = id;
-                    matched_len = tok.size();
-                    break;
+    if (!trie.empty()) {
+        while (pos < text_len) {
+            size_t matched_len = 0;
+            const int32_t matched_id = trie.match_longest(text_ptr + pos, text_len - pos, matched_len);
+            if (matched_id >= 0) {
+                if (pos > plain_start) {
+                    for (const auto& pc : pretokenize_plain(text.substr(plain_start, pos - plain_start)))
+                        bpe_piece(pc);
                 }
+                out.push_back(matched_id);
+                pos += matched_len;
+                plain_start = pos;
+            } else {
+                ++pos;
             }
-        }
-        if (matched_id >= 0) {
-            if (pos > plain_start) {
-                for (const auto& pc : pretokenize_plain(text.substr(plain_start, pos - plain_start)))
-                    bpe_piece(pc);
-            }
-            out.push_back(matched_id);
-            pos += matched_len;
-            plain_start = pos;
-        } else {
-            ++pos;
         }
     }
-    if (plain_start < text.size()) {
+    if (plain_start < text_len) {
         for (const auto& pc : pretokenize_plain(text.substr(plain_start))) bpe_piece(pc);
     }
     return out;

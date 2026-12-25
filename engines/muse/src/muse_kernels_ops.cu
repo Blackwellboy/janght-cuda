@@ -1784,6 +1784,22 @@ static __device__ __forceinline__ int map_vocab_gid(int loc, int vocab_off, int 
     return (b16_ws > 1) ? (((loc >> 4) * b16_ws + b16_rank) * 16 + (loc & 15)) : (vocab_off + loc);
 }
 
+__global__ void __launch_bounds__(256, 4) k_apply_logit_mask_f32(
+    float*          __restrict__ logits,
+    const uint64_t* __restrict__ allowed_bits,
+    int vocab_loc, int vocab_off, int vocab_size,
+    int b16_ws, int b16_rank)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vocab_loc) return;
+    const int gid = map_vocab_gid(i, vocab_off, b16_ws, b16_rank);
+    const bool ok = (gid >= 0 && gid < vocab_size) &&
+                    (((allowed_bits[gid >> 6] >> (gid & 63)) & 1ULL) != 0ULL);
+    if (!ok) {
+        logits[i] = -1e30f;
+    }
+}
+
 // 1 CTA (256 threads) per row: computes local best (greedy or Gumbel-Max) + optional top-64 packet!
 __global__ void __launch_bounds__(256, 2) k_sample_shard_rows(
     const float*     __restrict__ logits,
@@ -2414,6 +2430,16 @@ void gated_gqa_attention(
         d_split_buf, d_agate, d_out, M, q_heads, num_splits);
 }
 
+void apply_logit_mask_f32(
+    float* d_logits, const uint64_t* d_allowed_bits,
+    int vocab_loc, int vocab_off, int vocab_size,
+    cudaStream_t stream, int vocab_b16_ws, int vocab_b16_rank)
+{
+    if (!d_logits || !d_allowed_bits || vocab_loc <= 0) return;
+    k_apply_logit_mask_f32<<<(vocab_loc + 255) / 256, 256, 0, stream>>>(
+        d_logits, d_allowed_bits, vocab_loc, vocab_off, vocab_size, vocab_b16_ws, vocab_b16_rank);
+}
+
 void sample_shard_rows(
     const float* d_logits, int M, int vocab_loc, int vocab_off,
     float temperature, uint64_t seed, int start_step_pos,
@@ -2461,6 +2487,7 @@ int32_t merge_filter_packets_host(
     float best_g = -1e30f;
     int32_t best_id = cands[0].id;
     for (size_t i = 0; i < cands.size(); ++i) {
+        if (i > 0 && cands[i].val <= -1e29f) break;
         const float prob = std::exp((cands[i].val - max_l) * inv_t) / std::max(tot_sum, 1e-30f);
         if (i > 0 && min_p > 0.0f && prob < min_p_thresh) break;
         const float g_score = cands[i].val * inv_t + philox_gumbel(seed, static_cast<u32>(step_pos), static_cast<u32>(cands[i].id));

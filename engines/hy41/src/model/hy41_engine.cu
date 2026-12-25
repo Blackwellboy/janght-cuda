@@ -2413,9 +2413,36 @@ bool Hy41Engine::generate(
     const int n_total = static_cast<int>(prompt_ids.size());
     const int n_prefill = n_total - matched;
     const bool greedy = (params.temperature <= 1e-6f);
+    const bool has_mask = static_cast<bool>(params.logit_mask_fn);
+    const bool need_logits = !greedy || has_mask;
     uint64_t rng = params.seed;
 
-    std::vector<float> logits_host(greedy ? 0 : (static_cast<size_t>(kDflyBlockSize) * kVocab));
+    std::vector<float> logits_host(
+        !need_logits ? 0 : (has_mask ? static_cast<size_t>(kVocab) : (static_cast<size_t>(kDflyBlockSize) * kVocab)));
+    std::vector<uint64_t> allowed_bitset;
+    if (has_mask) allowed_bitset.resize((kVocab + 63) / 64, 0ULL);
+
+    auto apply_logit_mask = [&](float* logits) {
+        if (!has_mask || cfg_.rank != 0) return;
+        std::fill(allowed_bitset.begin(), allowed_bitset.end(), 0ULL);
+        params.logit_mask_fn(out_ids, allowed_bitset);
+        const size_t n_words = allowed_bitset.size();
+        const size_t full_words = static_cast<size_t>(kVocab) >> 6;
+        bool any_allowed = false;
+        for (size_t w = 0; w < std::min(n_words, full_words); ++w) {
+            if (allowed_bitset[w] != 0ULL) { any_allowed = true; break; }
+        }
+        if (!any_allowed && n_words > full_words && (kVocab & 63) != 0) {
+            const uint64_t tail_mask = (1ULL << (kVocab & 63)) - 1ULL;
+            if ((allowed_bitset[full_words] & tail_mask) != 0ULL) any_allowed = true;
+        }
+        if (!any_allowed) return; // Always keep at least 1 valid token
+        for (int v = 0; v < kVocab; ++v) {
+            const size_t w = static_cast<size_t>(v) >> 6;
+            const bool ok = (w < n_words) && (((allowed_bitset[w] >> (v & 63)) & 1ULL) != 0ULL);
+            if (!ok) logits[v] = -1e30f;
+        }
+    };
     int32_t next_tok = 0;
 
     // 2. Chunked Prefill
@@ -2425,13 +2452,14 @@ bool Hy41Engine::generate(
         bool is_last = (off + cur == n_total);
         int lrows = is_last ? 1 : 0;
         if (!forward_tokens(prompt_ids.data() + off, cur, lrows,
-                            (is_last && !greedy) ? logits_host.data() : nullptr,
+                            (is_last && need_logits) ? logits_host.data() : nullptr,
                             false,
-                            (is_last && greedy) ? &next_tok : nullptr)) {
+                            (is_last && !need_logits) ? &next_tok : nullptr)) {
             return false;
         }
     }
-    if (!greedy) {
+    if (need_logits) {
+        if (has_mask) apply_logit_mask(logits_host.data());
         sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
     }
     const auto t_pf1 = std::chrono::steady_clock::now();
@@ -2446,8 +2474,9 @@ bool Hy41Engine::generate(
     bool keep_going = (!on_token || on_token(next_tok)) && !is_stop(next_tok);
 
     // 3. Decode loop (Adaptive DFly2.1 Speculative + Long-Match SAM OR Pure AR!)
+    // When logit_mask_fn is active, disable DFly2.1 multi-token drafting for safe AR step-by-step masking.
     const auto t_dec0 = std::chrono::steady_clock::now();
-    const bool use_dfly = params.use_dfly2 && has_dfly2() && cfg_.dfly_draft_k > 0;
+    const bool use_dfly = !has_mask && params.use_dfly2 && has_dfly2() && cfg_.dfly_draft_k > 0;
     const char* sam_env = std::getenv("HY41_SAM");
     const bool use_sam  = use_dfly && greedy && (sam_env == nullptr || std::atoi(sam_env) != 0);
     FastSuffixDrafter sam;
@@ -2467,10 +2496,13 @@ bool Hy41Engine::generate(
         if (!use_dfly) {
             // Pure single-stream AR decode (M = 1)
             int32_t cur_tok = next_tok;
-            if (!forward_tokens(&cur_tok, 1, 1, greedy ? nullptr : logits_host.data(), false, greedy ? &next_tok : nullptr)) {
+            if (!forward_tokens(&cur_tok, 1, 1, need_logits ? logits_host.data() : nullptr, false, !need_logits ? &next_tok : nullptr)) {
                 return false;
             }
-            if (!greedy) sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
+            if (need_logits) {
+                if (has_mask) apply_logit_mask(logits_host.data());
+                sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
+            }
             out_ids.push_back(next_tok);
             if ((on_token && !on_token(next_tok)) || is_stop(next_tok)) break;
         } else {

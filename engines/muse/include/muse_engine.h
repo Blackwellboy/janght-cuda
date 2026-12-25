@@ -42,6 +42,10 @@ struct SamplingParams {
     uint64_t seed         = 42;
     bool     ignore_eos   = false;
     float    draw_scale   = 0.7f;       // DFlash2 T>0 Gumbel draft steering weight
+    // Optional constrained-decoding logit mask callback: given tokens generated so far,
+    // fills `allowed_bitset` with `(vocab_size + 63) / 64` 64-bit words (bit `id == 1` => allowed;
+    // empty bitset => skip masking for this step). Disables DFlash2 drafting when set; zero overhead when empty.
+    std::function<void(const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset)> logit_mask_fn;
 };
 
 struct GenerateResult {
@@ -69,6 +73,7 @@ enum class CtrlOp : uint32_t {
     Sample       = 6,
     TreePromote  = 7,
     TruncateKv   = 8,
+    ApplyLogitMask = 9,
     Shutdown     = 99,
 };
 
@@ -126,6 +131,10 @@ private:
         int start_step_pos,
         std::vector<int32_t>& h_out_tokens,
         int logit_row_off = 0);
+
+    // Apply optional constrained-decoding allowed bitset to `d_logits_` (row 0) before `sample_rows`.
+    void apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params);
+    void apply_logit_mask_words(const uint64_t* h_words, size_t n_words);
 
     // On Tree Verify hit: promote fork KV slot & tap row (`src_row -> dst_row`) cleanly across all layers.
     void promote_tree_fork(int pos, int src_row, int dst_row, bool has_taps);
@@ -204,6 +213,10 @@ private:
     uint32_t*      h_mask_pin_   = nullptr; // [32]
     std::unordered_map<uint64_t, ForwardGraph> fwd_graphs_;
     bool           has_any_jangh_= false;
+    // Lazy-allocated constrained-decoding bitmask scratch (0 B / 0 ns when unused!)
+    uint64_t*             d_logit_mask_       = nullptr;
+    size_t                d_logit_mask_words_ = 0;
+    std::vector<uint64_t> h_logit_mask_;
 };
 
 } // namespace muse

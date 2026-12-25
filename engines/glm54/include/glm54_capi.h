@@ -59,6 +59,18 @@ typedef struct glm54_gen_stats_t {
 // Streaming token callback: return 0 to continue, non-zero to cancel generation
 typedef int (*glm54_token_cb_t)(int32_t token_id, int is_finished, void* user_ctx);
 
+// Optional constrained-decoding vocab bitset callback (Rank 0, invoked before each sampled token).
+// `last_token`: previously emitted token ID, or -1 before the very first generated token.
+// `vocab_size`: model vocabulary size (kVocabSize).
+// `out_allowed_bits`: caller-allocated bitset of `(vocab_size + 63) / 64` uint64_t words;
+//                     bit `t & 63` of `out_allowed_bits[t >> 6]` is 1 iff token `t` is allowed.
+// Return: 1 = apply mask in `out_allowed_bits`, 0 = unconstrained step (0 overhead), <0 = cancel/error.
+typedef int (*glm54_logit_mask_cb_t)(
+    int32_t last_token,
+    size_t vocab_size,
+    uint64_t* out_allowed_bits,
+    void* mask_ctx);
+
 int  glm54_engine_open(const glm54_config_t* cfg, glm54_engine_t** out);
 void glm54_engine_close(glm54_engine_t* eng);
 
@@ -73,6 +85,21 @@ int  glm54_engine_generate(
     const glm54_sample_params_t* params,
     glm54_token_cb_t cb,
     void* user_ctx,
+    glm54_gen_stats_t* out_stats);
+
+// Optional constrained single-request generation (Rank 0).
+// When `mask_cb == NULL`, delegates directly to `glm54_engine_generate` with zero overhead.
+// When `mask_cb != NULL`, runs exact AR step-by-step on Rank 0 and masks disallowed logits to -1e30f
+// before sampling while guaranteeing at least 1 valid token remains selectable.
+int  glm54_engine_generate_constrained(
+    glm54_engine_t* eng,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const glm54_sample_params_t* params,
+    glm54_token_cb_t cb,
+    void* user_ctx,
+    glm54_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
     glm54_gen_stats_t* out_stats);
 
 // Batched lockstep decode throughput benchmark / multi-slot generation
