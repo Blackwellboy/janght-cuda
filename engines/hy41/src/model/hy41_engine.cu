@@ -664,6 +664,7 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
 void Hy41Engine::reset_sequence() {
     state_.seq_len = 0;
     state_.swa_valid_from = 0;
+    state_.written_len = 0;
     state_.token_history.clear();
     state_.engram_tail = engram_.active() ? engram_.initial_tail() : engram::EngramTail{{0, 0}};
     for (auto& d : state_.dsa) {
@@ -682,7 +683,8 @@ int Hy41Engine::prefix_match_len(const std::vector<int32_t>& prompt_ids) const {
     // Never reuse the very last token so we always get fresh logits for prompt_ids.back()!
     if (match > 0 && match == static_cast<int>(prompt_ids.size())) --match;
     // Prefix cache safety for SWA circular ring: only reuse if SWA window hasn't overwritten [keep_len - 512 .. keep_len)
-    if (match > 0 && state_.seq_len - match > SwaLayerState::kRingCap - kSlidingWindow - 64) {
+    // (counted from the longest text since the reset: an earlier truncation does not bring overwritten rows back)
+    if (match > 0 && state_.written_len - match > SwaLayerState::kRingCap - kSlidingWindow - 64) {
         return 0;
     }
     // DSA Indexer tail safety: align prefix reuse to multiple of 4 (group boundary) when > 0!
@@ -1347,6 +1349,8 @@ bool Hy41Engine::execute_forward_impl(
     if (n <= 0 || n > ws_->max_m) return false;
     if (logit_rows > n) logit_rows = n;
     if (logit_rows > 16) logit_rows = 16;
+
+    state_.written_len = std::max(state_.written_len, state_.seq_len + n);
 
     // Wave 6C Fast Path: Sequence-Parallel DP-Prefill + Blackwell FP8 FlashMLA!
     const char* dp_env = std::getenv("HY41_DP_PREFILL");
