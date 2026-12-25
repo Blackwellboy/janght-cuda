@@ -158,33 +158,38 @@ class IncrementalTextDecoder:
 
     def __init__(self, tokenizer: Any) -> None:
         self._tok = tokenizer
-        self._ids: List[int] = []
-        self._emitted = ""
+        self.reset()
+
+    def _delta(self) -> str:
+        """Text after `_sent`. Decodes only the last sent piece (as context) and what follows, not the whole answer."""
+        window = self._ids[self._ctx :]
+        full = self._tok.decode(window, skip_special_tokens=False)
+        return full[len(self._ctx_text) :]
+
+    def _advance(self) -> None:
+        self._ctx, self._sent = self._sent, len(self._ids)
+        self._ctx_text = self._tok.decode(self._ids[self._ctx :], skip_special_tokens=False)
 
     def push(self, token_id: int) -> str:
         self._ids.append(token_id)
-        full = self._tok.decode(self._ids, skip_special_tokens=False)
-        if full.endswith("\ufffd"):
+        delta = self._delta()
+        if not delta or delta.endswith("\ufffd"):
             return ""
-        if len(full) <= len(self._emitted):
-            return ""
-        delta = full[len(self._emitted) :]
-        self._emitted = full
+        self._advance()
         return delta
 
     def flush(self) -> str:
-        if not self._ids:
+        if self._sent == len(self._ids):
             return ""
-        full = self._tok.decode(self._ids, skip_special_tokens=False)
-        if len(full) <= len(self._emitted):
-            return ""
-        delta = full[len(self._emitted) :]
-        self._emitted = full
+        delta = self._delta()
+        self._advance()
         return delta
 
     def reset(self) -> None:
-        self._ids.clear()
-        self._emitted = ""
+        self._ids: List[int] = []
+        self._ctx = 0  # start of the last sent piece
+        self._sent = 0  # tokens sent so far
+        self._ctx_text = ""
 
 
 class MuseChannelParser:
