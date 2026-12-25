@@ -35,10 +35,44 @@ namespace {
 static std::atomic<bool> g_stop{false};
 static void sig_handler(int) { g_stop.store(true); }
 
+// Length of the UTF-8 character at s[i]: 0 if it is not valid, -1 if the text ends inside it.
+static int utf8_len(const std::string& s, size_t i) {
+    const auto at = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+    const unsigned char c = at(i);
+    const int len = c < 0x80 ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
+    for (int k = 1; k < len; ++k) {
+        if (i + k >= s.size()) return -1;
+        const unsigned char d = at(i + k);
+        if ((d & 0xC0) != 0x80) return 0;
+        if (k == 1 && ((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90))) return 0;
+    }
+    return len;
+}
+
+// Moves the finished characters out of `pending`. One token can end in the middle of a character;
+// those bytes stay for the next token.
+static std::string take_finished_utf8(std::string& pending) {
+    size_t end = pending.size();
+    for (size_t i = pending.size() > 3 ? pending.size() - 3 : 0; i < pending.size(); ++i) {
+        if (utf8_len(pending, i) == -1) { end = i; break; }
+    }
+    std::string out = pending.substr(0, end);
+    pending.erase(0, end);
+    return out;
+}
+
 static std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 0x80) {
+            const int len = utf8_len(s, i);
+            if (len <= 0) { out += "\xEF\xBF\xBD"; continue; } // not UTF-8: U+FFFD keeps the JSON valid
+            out.append(s, i, static_cast<size_t>(len));
+            i += static_cast<size_t>(len) - 1;
+            continue;
+        }
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -351,10 +385,7 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                 send_all(cfd, ev.data(), ev.size());
             }
 
-            engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
-                if (tid == kEosTokId) return true;
-                std::string piece = tok.decode_token(tid);
-                if (piece.empty()) return true;
+            auto send_piece = [&](const std::string& piece) -> bool {
                 if (is_chat) {
                     bool is_think_piece = in_think;
                     if (in_think && piece == think_end_tag) {
@@ -384,7 +415,18 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                                         json_escape(piece) + "\"}}\n\n";
                     return send_all(cfd, chunk.data(), chunk.size());
                 }
+            };
+
+            engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
+                if (tid == kEosTokId) return true;
+                std::string piece = tok.decode_token(tid);
+                if (!pending.empty() && piece == think_end_tag) { send_piece(pending); pending.clear(); }
+                pending += piece;
+                piece = take_finished_utf8(pending);
+                if (piece.empty()) return true;
+                return send_piece(piece);
             });
+            if (!pending.empty()) send_piece(pending); // cut off inside a character
 
             const bool cut = !out_ids.empty() && out_ids.back() != kEosTokId;
             if (is_anth) {
