@@ -1492,8 +1492,10 @@ int32_t Glm54Engine::sample_from_logits(
 {
     std::vector<float> buf(logits, logits + kVocabSize);
     if (params.repetition_penalty != 1.0f && params.repetition_penalty > 0.0f) {
+        std::vector<bool> seen(kVocabSize, false); // once per token, however often it occurs
         for (int32_t t : history) {
-            if (t >= 0 && t < kVocabSize) {
+            if (t >= 0 && t < kVocabSize && !seen[t]) {
+                seen[t] = true;
                 buf[t] = (buf[t] > 0.0f) ? (buf[t] / params.repetition_penalty) : (buf[t] * params.repetition_penalty);
             }
         }
