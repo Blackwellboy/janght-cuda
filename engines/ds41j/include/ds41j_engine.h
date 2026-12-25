@@ -73,6 +73,12 @@ public:
 
     janght_rc_t info(janght_engine_caps_t* out_info) const;
     janght_rc_t submit(const janght_request_t& req, uint32_t* out_cached_tokens);
+    janght_rc_t submit_constrained(
+        const janght_request_t& req,
+        janght_logit_mask_cb_t mask_cb,
+        void* mask_ctx,
+        uint32_t* out_cached_tokens
+    );
     janght_rc_t submit_ex(
         const EngineReqParams& params,
         const int32_t* prompt_tokens,
@@ -153,6 +159,9 @@ private:
         dspark::AdaptiveDepthController adapt;
         ThinkLoopGuard think_loop;
         bool think_off = false;      // the prompt ends with thinking closed (the chat template's way to switch it off)
+        bool has_logit_mask = false; // structured output constraint active on this slot
+        int (*mask_cb)(uint64_t, const int32_t*, size_t, uint64_t*, size_t, void*) = nullptr;
+        void* mask_ctx = nullptr;
 
         void free_vl_gpu() {
             for (auto& sp : vl_spans) {
@@ -190,6 +199,7 @@ private:
         Health = 6,
         Shutdown = 7,
         StepAnswer = 8, // PR #54 (credit @Blackwellboy): decode step interleaved while prompts wait
+        SetLogitMask = 9, // Activate structured-output logit mask on a submitted request ID
     };
 
     enum class LogitsMode : uint8_t {
@@ -301,6 +311,7 @@ private:
         const std::vector<kernels::PenaltyEntry>* penalties = nullptr
     );
     void ensure_filter_sample_scratch();
+    void apply_logit_mask_for_slot(int row_idx, int slot_idx);
 
     // Slot management & 0-ULP Branching Prefix Cache + Decoupled ParkedPrefixPool + Host RAM L2
     int allocate_slot(int protect_slot = -1);
@@ -461,6 +472,7 @@ private:
     int32_t*                 d_samp_nth_     = nullptr;
     kernels::PenaltyEntry*   d_pen_entries_  = nullptr;
     size_t                   pen_entries_cap_ = 0;
+    uint64_t*                d_logit_mask_   = nullptr;
 
     // 11-segment CUDA Graph cache + fixed-address batch metadata ([capture_taps][M = 1..kMaxVerifyRows])
     attn::BatchRowMeta* d_row_meta_   = nullptr;

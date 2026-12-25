@@ -264,6 +264,15 @@ type FnOpen = unsafe extern "C" fn(*const JanghtConfigC, *mut *mut c_void) -> i3
 type FnClose = unsafe extern "C" fn(*mut c_void);
 type FnQueryCaps = unsafe extern "C" fn(*const c_void, *mut JanghtCapsC) -> i32;
 type FnSubmit = unsafe extern "C" fn(*mut c_void, *const JanghtRequestC, *mut u32) -> i32;
+pub type JanghtLogitMaskCb =
+    unsafe extern "C" fn(u64, *const i32, usize, *mut u64, usize, *mut c_void) -> i32;
+type FnSubmitConstrained = unsafe extern "C" fn(
+    *mut c_void,
+    *const JanghtRequestC,
+    Option<JanghtLogitMaskCb>,
+    *mut c_void,
+    *mut u32,
+) -> i32;
 type FnPromptLogprobs =
     unsafe extern "C" fn(*mut c_void, *const i32, usize, *mut f32, *mut i32, *mut f32) -> i32;
 type FnCancel = unsafe extern "C" fn(*mut c_void, u64) -> i32;
@@ -280,6 +289,7 @@ pub struct DynamicEngine {
     caps: JanghtCapsC,
     fn_close: FnClose,
     fn_submit: FnSubmit,
+    fn_submit_constrained: Option<FnSubmitConstrained>,
     fn_prompt_logprobs: Option<FnPromptLogprobs>,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
@@ -358,6 +368,7 @@ impl DynamicEngine {
             fn_close,
             fn_query_caps,
             fn_submit,
+            fn_submit_constrained,
             fn_prompt_logprobs,
             fn_cancel,
             fn_abort_all,
@@ -381,6 +392,8 @@ impl DynamicEngine {
             let fn_query_caps: FnQueryCaps =
                 std::mem::transmute(load_req(b"janght_engine_query_caps\0")?);
             let fn_submit: FnSubmit = std::mem::transmute(load_req(b"janght_engine_submit\0")?);
+            let fn_submit_constrained: Option<FnSubmitConstrained> =
+                load_opt(b"janght_engine_submit_constrained\0").map(|p| std::mem::transmute(p));
             let fn_prompt_logprobs: Option<FnPromptLogprobs> =
                 load_opt(b"janght_engine_prompt_logprobs\0").map(|p| std::mem::transmute(p));
             let fn_cancel: FnCancel = std::mem::transmute(load_req(b"janght_engine_cancel\0")?);
@@ -398,6 +411,7 @@ impl DynamicEngine {
                 fn_close,
                 fn_query_caps,
                 fn_submit,
+                fn_submit_constrained,
                 fn_prompt_logprobs,
                 fn_cancel,
                 fn_abort_all,
@@ -499,6 +513,7 @@ impl DynamicEngine {
             caps,
             fn_close,
             fn_submit,
+            fn_submit_constrained,
             fn_prompt_logprobs,
             fn_cancel,
             fn_abort_all,
@@ -519,6 +534,17 @@ impl DynamicEngine {
         spec: &SubmitSpec,
         prompt_tokens: &[i32],
         images: &[JanghtImageC],
+    ) -> Result<u32, i32> {
+        self.submit_constrained(spec, prompt_tokens, images, None, ptr::null_mut())
+    }
+
+    pub fn submit_constrained(
+        &self,
+        spec: &SubmitSpec,
+        prompt_tokens: &[i32],
+        images: &[JanghtImageC],
+        mask_cb: Option<JanghtLogitMaskCb>,
+        mask_ctx: *mut c_void,
     ) -> Result<u32, i32> {
         let req = JanghtRequestC {
             request_id: spec.request_id,
@@ -548,7 +574,11 @@ impl DynamicEngine {
             reserved_flags: [0],
         };
         let mut cached: u32 = 0;
-        let rc = unsafe { (self.fn_submit)(self.handle, &req, &mut cached) };
+        let rc = if let (Some(f), Some(_)) = (self.fn_submit_constrained, mask_cb) {
+            unsafe { f(self.handle, &req, mask_cb, mask_ctx, &mut cached) }
+        } else {
+            unsafe { (self.fn_submit)(self.handle, &req, &mut cached) }
+        };
         if rc == JANGHT_OK {
             Ok(cached)
         } else {

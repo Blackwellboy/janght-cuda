@@ -1531,6 +1531,7 @@ void Engine::destroy() {
     freep(d_samp_gmax_); freep(d_samp_bins_); freep(d_samp_pstat_);
     freep(d_samp_tau_); freep(d_samp_max_tie_); freep(d_samp_nth_);
     freep(d_pen_entries_); pen_entries_cap_ = 0;
+    freep(d_logit_mask_);
     freep(d_row_meta_);
     if (h_row_meta_)   { cudaFreeHost(h_row_meta_);   h_row_meta_ = nullptr; }
     if (h_tokens_pin_) { cudaFreeHost(h_tokens_pin_); h_tokens_pin_ = nullptr; }
@@ -4735,6 +4736,37 @@ void Engine::ensure_filter_sample_scratch() {
     CUDA_CHECK(cudaMalloc(&d_samp_nth_,     kMaxVerifyRows * sizeof(int32_t)));
 }
 
+// Sentinel token returned by sample_rows_batch when a row produces a NaN/Inf logit
+// so step_impl can immediately quarantine and discard the slot's KV cache.
+static constexpr int32_t kNumericalFaultToken = -2;
+
+void Engine::apply_logit_mask_for_slot(int row_idx, int slot_idx) {
+    const auto& sl = slots_[slot_idx];
+    if (!sl.has_logit_mask) return;
+    constexpr size_t kMaskWords = (static_cast<size_t>(kVocabSize) + 63ULL) / 64ULL;
+    std::vector<uint64_t> bits(kMaskWords, 0ULL);
+    uint8_t active = 0u;
+    if (weights_.rank == 0 && sl.mask_cb) {
+        const size_t gen_len = (sl.tokens.size() > static_cast<size_t>(sl.prompt_len))
+                                   ? (sl.tokens.size() - static_cast<size_t>(sl.prompt_len)) : 0;
+        const int32_t* gen_ptr = (gen_len > 0) ? (sl.tokens.data() + sl.prompt_len) : nullptr;
+        const int rc = sl.mask_cb(sl.request_id, gen_ptr, gen_len, bits.data(),
+                                  static_cast<size_t>(kVocabSize), sl.mask_ctx);
+        active = (rc != 0) ? 1u : 0u;
+    }
+    if (comm_.is_distributed()) {
+        comm_.bcast_step(&active, sizeof(active));
+        if (active) comm_.bcast_step(bits.data(), kMaskWords * sizeof(uint64_t));
+    }
+    if (!active) return;
+    if (!d_logit_mask_) {
+        CUDA_CHECK(cudaMalloc(&d_logit_mask_, kMaskWords * sizeof(uint64_t)));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(d_logit_mask_, bits.data(), kMaskWords * sizeof(uint64_t),
+                               cudaMemcpyHostToDevice, stream_));
+    kernels::apply_logit_mask_shard(d_logits_, row_idx, v_local_, vocab_offset_, d_logit_mask_, stream_);
+}
+
 void Engine::sample_rows_batch(
     int n_rows,
     const uint64_t* seeds,
@@ -4795,6 +4827,10 @@ void Engine::sample_rows_batch(
             const auto* loc_c  = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
             const auto* peer_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.recv_buf(0));
             for (int i = 0; i < n_rows; ++i) {
+                if (!std::isfinite(loc_c[i].score) || !std::isfinite(peer_c[i].score)) {
+                    h_out_tokens[i] = kNumericalFaultToken;
+                    continue;
+                }
                 const bool pw = (peer_c[i].score > loc_c[i].score) ||
                                 (peer_c[i].score == loc_c[i].score && peer_c[i].token_id < loc_c[i].token_id);
                 h_out_tokens[i] = pw ? peer_c[i].token_id : loc_c[i].token_id;
@@ -4810,7 +4846,9 @@ void Engine::sample_rows_batch(
         CUDA_CHECK(cudaStreamSynchronize(stream_));
 
         if (!comm_.is_distributed()) {
-            for (int i = 0; i < n_rows; ++i) h_out_tokens[i] = local_c[i].token_id;
+            for (int i = 0; i < n_rows; ++i) {
+                h_out_tokens[i] = std::isfinite(local_c[i].score) ? local_c[i].token_id : kNumericalFaultToken;
+            }
         } else {
             kernels::ShardSampleCand all_c[comm::kMaxWorld * kMaxVerifyRows]{};
             if (!engram::checked_exchange(table_status_, weights_.rank, comm_.world_size(),
@@ -4818,14 +4856,16 @@ void Engine::sample_rows_batch(
                     [&] { return comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand)); },
                     [&](int r) { return all_c[r * n_rows].token_id; })) return;
             for (int i = 0; i < n_rows; ++i) {
+                bool bad_num = !std::isfinite(all_c[i].score);
                 kernels::ShardSampleCand best = all_c[i];
                 for (int r = 1; r < comm_.world_size(); ++r) {
                     const auto& cand = all_c[r * n_rows + i];
+                    if (!std::isfinite(cand.score)) { bad_num = true; break; }
                     if (cand.score > best.score || (cand.score == best.score && cand.token_id < best.token_id)) {
                         best = cand;
                     }
                 }
-                h_out_tokens[i] = best.token_id;
+                h_out_tokens[i] = bad_num ? kNumericalFaultToken : best.token_id;
             }
         }
         return;
@@ -5627,6 +5667,9 @@ void Engine::trim_checkpoints() {
 
 void Engine::park_or_free_slot(int s, bool allow_park) {
     auto& sl = slots_[s];
+    sl.has_logit_mask = false;
+    sl.mask_cb = nullptr;
+    sl.mask_ctx = nullptr;
     sl.free_vl_gpu();
     sl.sam.release(); // PR #38 (credit @Blackwellboy): free hash-table storage on finish
     if (allow_park && !sl.bypass_cache && cfg_.enable_prefix_reuse && kv_pool_.slot(s).seq_len > 0) {
@@ -5976,6 +6019,9 @@ janght_rc_t Engine::submit_impl(
     sl.sam.reset();
     if (cfg_.enable_sam_draft) sl.sam.feed(prompt_tokens, static_cast<int>(prompt_len));
     sl.adapt.reset(weights_.world_size, weights_.is_uma);
+    sl.has_logit_mask = false;
+    sl.mask_cb = nullptr;
+    sl.mask_ctx = nullptr;
 
     int cached = 0;
     if (can_adopt) {
@@ -6116,6 +6162,32 @@ janght_rc_t Engine::submit(const janght_request_t& req, uint32_t* out_cached_tok
     sext.frequency_penalty = req.frequency_penalty;
 
     return submit_ex(p, req.prompt_tokens, req.prompt_len, &opts, req.images, req.num_images, out_cached_tokens, &sext);
+}
+
+janght_rc_t Engine::submit_constrained(
+    const janght_request_t& req,
+    janght_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
+    uint32_t* out_cached_tokens
+) {
+    janght_rc_t rc = submit(req, out_cached_tokens);
+    if (rc != JANGHT_OK || !mask_cb) return rc;
+    std::lock_guard<std::mutex> lk(api_mu_);
+    for (auto& sl : slots_) {
+        if (sl.state != SlotState::Free && sl.state != SlotState::Parked && sl.request_id == req.request_id) {
+            sl.has_logit_mask = true;
+            sl.mask_cb = mask_cb;
+            sl.mask_ctx = mask_ctx;
+            break;
+        }
+    }
+    if (comm_.is_distributed() && weights_.rank == 0) {
+        uint32_t op = static_cast<uint32_t>(CtrlOp::SetLogitMask);
+        comm_.bcast_ctrl(&op, sizeof(op));
+        uint64_t rid = req.request_id;
+        comm_.bcast_ctrl(&rid, sizeof(rid));
+    }
+    return JANGHT_OK;
 }
 
 janght_rc_t Engine::submit_ex(
@@ -6375,7 +6447,8 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             sg.row_off = 0;
             sg.row_len = 1;
             std::memcpy(sg.prev3, prev3, sizeof(prev3));
-            const bool greedy_pf1 = (sl.params.temperature <= 1e-6f &&
+            const bool greedy_pf1 = (!sl.has_logit_mask &&
+                                     sl.params.temperature <= 1e-6f &&
                                      sl.samp_ext.repetition_penalty == 1.0f &&
                                      sl.samp_ext.presence_penalty == 0.0f &&
                                      sl.samp_ext.frequency_penalty == 0.0f);
@@ -6452,9 +6525,23 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     }
                 }
             }
+            apply_logit_mask_for_slot(0, pf_slot);
             sample_rows(1, sl.params.seed, &step0, sl.params.temperature, sl.params.top_p, sl.params.top_k,
                         &first_tok, sl.samp_ext.min_p, pf_pen.empty() ? nullptr : &pf_pen);
             if (table_status_ != JANGHT_OK) return table_status_;
+            if (first_tok == kNumericalFaultToken) {
+                if (weights_.rank == 0) {
+                    std::fprintf(stderr, "[ds41j] Numerical fault (NaN/Inf logit) on req=%llu during prefill; quarantining KV\n",
+                                 static_cast<unsigned long long>(sl.request_id));
+                }
+                sl.bypass_cache = true;
+                push_out(sl.request_id, 0, true, JANGHT_STOP_CANCELLED, false);
+                park_or_free_slot(pf_slot, /*allow_park=*/false);
+                hostt::reset_idle();
+                steps_total_.fetch_add(1);
+                if (out_count) *out_count = n_out;
+                return JANGHT_OK;
+            }
             sl.generated = 1;
             sl.pending_tok = first_tok;
             sl.tokens.push_back(first_tok);
@@ -6739,7 +6826,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         for (int b = 0; b < uma_b; ++b) {
             const int sid = b_slots[b];
             auto& sl = slots_[sid];
-            const int raw_plan = h_desired_k[b];
+            const int raw_plan = sl.has_logit_mask ? 0 : h_desired_k[b];
             if (!disable_spec_ && raw_plan < 0 && h_sam_k[b] >= 2 && (sl.params.temperature <= 1e-6f || spec_temp(uma_b))) {
                 b_k[b] = std::min(h_sam_k[b], -raw_plan);
                 b_used_sam[b] = true;
@@ -7444,7 +7531,8 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         bool all_greedy_exact = true;
         for (int b = 0; b < uma_b; ++b) {
             const auto& sl = slots_[segs_u[b].slot_idx];
-            if (sl.params.temperature > 1e-6f ||
+            if (sl.has_logit_mask ||
+                sl.params.temperature > 1e-6f ||
                 sl.samp_ext.repetition_penalty != 1.0f ||
                 sl.samp_ext.presence_penalty != 0.0f ||
                 sl.samp_ext.frequency_penalty != 0.0f) {
@@ -7496,6 +7584,12 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                                    : 0.0f;
                     if (rp != 1.0f || ap != 0.0f) batch_pen_u.push_back(kernels::PenaltyEntry{m, kv.first, rp, ap});
                 }
+            }
+        }
+
+        for (int b = 0; b < uma_b; ++b) {
+            if (slots_[segs_u[b].slot_idx].has_logit_mask) {
+                apply_logit_mask_for_slot(segs_u[b].row_off, segs_u[b].slot_idx);
             }
         }
 
@@ -7705,17 +7799,27 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
             if (!finished) {
                 int32_t next_tok = bonus_or_fix_tok;
-                sl.generated++;
-                sl.pending_tok = next_tok;
-                sl.tokens.push_back(next_tok);
-                if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
-                if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
-                if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
-                bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
-                bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                               (sl.tokens.size() >= cfg_.max_ctx_len);
-                finished = eos || hit_max;
-                push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
+                if (next_tok == kNumericalFaultToken) {
+                    if (weights_.rank == 0) {
+                        std::fprintf(stderr, "[ds41j] Numerical fault (NaN/Inf logit) on req=%llu; quarantining KV\n",
+                                     static_cast<unsigned long long>(sl.request_id));
+                    }
+                    sl.bypass_cache = true;
+                    push_out(sl.request_id, 0, true, JANGHT_STOP_CANCELLED, false);
+                    finished = true;
+                } else {
+                    sl.generated++;
+                    sl.pending_tok = next_tok;
+                    sl.tokens.push_back(next_tok);
+                    if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
+                    if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
+                    if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
+                    bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
+                    bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
+                                   (sl.tokens.size() >= cfg_.max_ctx_len);
+                    finished = eos || hit_max;
+                    push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
+                }
             }
             if (finished) {
                 fin_slots[n_fin++] = sid;
@@ -7870,7 +7974,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
 
         int K_b = 0;
         bool sam_b = false;
-        if (!disable_spec_ && B <= max_spec_b && max_k_allowed >= 1) {
+        if (!disable_spec_ && !sl.has_logit_mask && B <= max_spec_b && max_k_allowed >= 1) {
             int sam_k = 0;
             int sam_mlen = 0;
             bool sam_dv = false;
@@ -8113,6 +8217,12 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         }
     }
 
+    for (int b = 0; b < B; ++b) {
+        if (slots_[segs[b].slot_idx].has_logit_mask) {
+            apply_logit_mask_for_slot(segs[b].row_off, segs[b].slot_idx);
+        }
+    }
+
     // Sample all M rows in ONE exact FP64 Philox4x32 Gumbel-Max (+ exact distributed top_k/top_p/min_p/penalties)!
     int32_t target_toks[kMaxVerifyRows]{};
     sample_rows_batch(total_M, row_seeds, row_steps, row_temps, row_topps, row_topks, target_toks,
@@ -8192,17 +8302,27 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
 
         if (!finished) {
             int32_t next_tok = next_bonus_tok;
-            sl.generated++;
-            sl.pending_tok = next_tok;
-            sl.tokens.push_back(next_tok);
-            if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
-            if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
-            if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
-            bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
-            bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
-                           (sl.tokens.size() >= cfg_.max_ctx_len);
-            finished = eos || hit_max;
-            push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
+            if (next_tok == kNumericalFaultToken) {
+                if (weights_.rank == 0) {
+                    std::fprintf(stderr, "[ds41j] Numerical fault (NaN/Inf logit) on req=%llu; quarantining KV\n",
+                                 static_cast<unsigned long long>(sl.request_id));
+                }
+                sl.bypass_cache = true;
+                push_out(sl.request_id, 0, true, JANGHT_STOP_CANCELLED, false);
+                finished = true;
+            } else {
+                sl.generated++;
+                sl.pending_tok = next_tok;
+                sl.tokens.push_back(next_tok);
+                if (sl_has_rep) sl.all_tok_cnt[next_tok]++;
+                if (sl_has_pf)  sl.gen_tok_cnt[next_tok]++;
+                if (cfg_.enable_sam_draft) sl.sam.feed_one(next_tok);
+                bool eos = (!sl.ignore_eos && next_tok == kEosTokenId);
+                bool hit_max = (sl.params.max_tokens > 0 && sl.generated >= sl.params.max_tokens) ||
+                               (sl.tokens.size() >= cfg_.max_ctx_len);
+                finished = eos || hit_max;
+                push_out(sl.request_id, next_tok, finished, eos ? 1u : (hit_max ? 2u : 0u), false);
+            }
         }
 
         if (finished) {
@@ -8464,6 +8584,15 @@ janght_rc_t Engine::run_worker_once() {
         (void)finish_tables(prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr));
     } else if (op == CtrlOp::Health) {
         comm_.tcp_barrier();
+    } else if (op == CtrlOp::SetLogitMask) {
+        uint64_t rid = 0;
+        comm_.bcast_ctrl(&rid, sizeof(rid));
+        for (auto& sl : slots_) {
+            if (sl.state != SlotState::Free && sl.state != SlotState::Parked && sl.request_id == rid) {
+                sl.has_logit_mask = true;
+                break;
+            }
+        }
     }
     return JANGHT_OK;
 }
@@ -8618,6 +8747,17 @@ janght_rc_t janght_engine_submit(
 ) {
     if (!engine || !req) return JANGHT_ERR_BAD_ARG;
     return engine->impl.submit(*req, out_cached_tokens);
+}
+
+janght_rc_t janght_engine_submit_constrained(
+    janght_engine_t* engine,
+    const janght_request_t* req,
+    janght_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
+    uint32_t* out_cached_tokens
+) {
+    if (!engine || !req) return JANGHT_ERR_BAD_ARG;
+    return engine->impl.submit_constrained(*req, mask_cb, mask_ctx, out_cached_tokens);
 }
 
 janght_rc_t janght_engine_prompt_logprobs(

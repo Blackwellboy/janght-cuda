@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(256, 4) k_affine_dequant_bf16(
     out[idx] = __float2bfloat16(fmaf(static_cast<float>(q), s, b));
 }
 
-__device__ __forceinline__ uint32_t aff_ld_stream_u32(const void* p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t aff_ld_stream_u32(const void* p) {
     uint32_t r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(r) : "l"(p));
@@ -895,6 +895,36 @@ void affine_lm_head(
             die("Unsupported affine lm_head bits=%d", head.bits);
         }
     }
+}
+
+__global__ void __launch_bounds__(256, 4) k_apply_logit_mask_shard(
+    float* __restrict__ row_logits,
+    int V_local,
+    int vocab_offset,
+    const uint64_t* __restrict__ allowed_bits
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= V_local) return;
+    const uint32_t gid = static_cast<uint32_t>(vocab_offset + i);
+    const uint64_t word = allowed_bits[gid >> 6];
+    if (((word >> (gid & 63u)) & 1ULL) == 0ULL) {
+        row_logits[i] = -1e30f;
+    }
+}
+
+void apply_logit_mask_shard(
+    float* d_logits,
+    int row_idx,
+    int V_local,
+    int vocab_offset,
+    const uint64_t* d_allowed_bits,
+    cudaStream_t s
+) {
+    if (V_local <= 0 || !d_allowed_bits) return;
+    const int grid = (V_local + 255) / 256;
+    k_apply_logit_mask_shard<<<grid, 256, 0, s>>>(
+        d_logits + static_cast<size_t>(row_idx) * static_cast<size_t>(V_local),
+        V_local, vocab_offset, d_allowed_bits);
 }
 
 void apply_penalties_shard(

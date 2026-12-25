@@ -5,6 +5,7 @@
 
 use crate::api::{
     collect_generation, map_openai_submit_error, unix_timestamp_secs, GenError, ServerState,
+    SsePacer,
 };
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
@@ -18,6 +19,7 @@ use crate::http::{
     write_json_response, write_simple_error, write_sse_frame, write_sse_headers,
     PeerDisconnectCheck, PEER_CHECK_INTERVAL,
 };
+use crate::json_fsm::{parse_response_format, ConstrainedMasker};
 use crate::params::{
     auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, completion_breakpoint_for,
     default_openai_max_tokens, parse_bool_field, parse_cache_controls, parse_chat_conversation,
@@ -142,6 +144,13 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
             return;
         }
     };
+    let compiled_schema = match parse_response_format(root) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
 
     let mut prepared_images = if conv.images.is_empty() {
         Vec::new()
@@ -236,7 +245,18 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         cache_breakpoint,
     };
 
-    let ack = match state.driver.submit(spec, prompt_ids, prepared_images) {
+    let masker = compiled_schema.map(|schema| {
+        Box::new(ConstrainedMasker::new(
+            schema,
+            Arc::clone(&state.tokenizer),
+            Arc::clone(&state.bitmask_cache),
+            encoded.output_starts_in_thinking,
+        ))
+    });
+    let ack = match state
+        .driver
+        .submit_with_masker(spec, prompt_ids, prepared_images, masker)
+    {
         Ok(a) => a,
         Err(rc) => {
             let (st, msg) = map_openai_submit_error(rc);
@@ -350,6 +370,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let mut events_buf: Vec<StreamEvent> = Vec::new();
     let mut token_delta = String::new();
 
+    let mut sse_pacer = SsePacer::from_env();
     macro_rules! flush_events {
         () => {{
             for ev in events_buf.drain(..) {
@@ -428,6 +449,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
                     _ => None,
                 };
                 if let Some(chunk) = chunk_opt {
+                    sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
                     let frame = format!("data: {chunk}\n\n");
                     if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
                         state.driver.cancel(req_id);

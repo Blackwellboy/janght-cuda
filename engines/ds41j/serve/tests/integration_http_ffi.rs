@@ -947,6 +947,8 @@ async fn test_failed_sse_timeout_and_write_deadline_abort_without_done() {
         req_timeout: Duration::from_millis(120),
         stream_timeout: Duration::from_millis(120),
         completion_tail: (0, 1024),
+        response_store: Arc::new(janght_serve::api::ResponseStore::new()),
+        bitmask_cache: Arc::new(janght_serve::json_fsm::BitmaskLruCache::new()),
     });
 
     let (c, hdr, body) = post_json(&st, "/v1/chat/completions", &json!({

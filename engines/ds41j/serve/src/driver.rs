@@ -6,11 +6,13 @@
 
 use crate::cli::{parse_driver_burst_cap_us, parse_driver_coalesce_us};
 use crate::ffi::{
-    DynamicEngine, JanghtCapsC, JanghtImageC, JanghtTelemetryC, JanghtTokenEventC,
-    JANGHT_ERR_INTERNAL, JANGHT_ERR_MEMORY_FLOOR, JANGHT_STOP_CANCELLED,
+    DynamicEngine, JanghtCapsC, JanghtImageC, JanghtLogitMaskCb, JanghtTelemetryC,
+    JanghtTokenEventC, JANGHT_ERR_INTERNAL, JANGHT_ERR_MEMORY_FLOOR, JANGHT_STOP_CANCELLED,
 };
+use crate::json_fsm::ConstrainedMasker;
 use crate::vision::PreparedImage;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -173,6 +175,16 @@ pub trait EngineBackend: Send + Sync + 'static {
         prompt_tokens: &[i32],
         images: &[JanghtImageC],
     ) -> Result<u32, i32>;
+    fn submit_constrained(
+        &self,
+        spec: &crate::ffi::SubmitSpec,
+        prompt_tokens: &[i32],
+        images: &[JanghtImageC],
+        _mask_cb: Option<JanghtLogitMaskCb>,
+        _mask_ctx: *mut c_void,
+    ) -> Result<u32, i32> {
+        self.submit(spec, prompt_tokens, images)
+    }
     fn prompt_logprobs(&self, prompt_tokens: &[i32]) -> Result<(Vec<f32>, i32, f32), i32>;
     fn cancel(&self, request_id: u64) -> Result<(), i32>;
     fn abort_all(&self) -> Result<(), i32>;
@@ -194,6 +206,16 @@ impl EngineBackend for DynamicEngine {
         images: &[JanghtImageC],
     ) -> Result<u32, i32> {
         DynamicEngine::submit(self, spec, prompt_tokens, images)
+    }
+    fn submit_constrained(
+        &self,
+        spec: &crate::ffi::SubmitSpec,
+        prompt_tokens: &[i32],
+        images: &[JanghtImageC],
+        mask_cb: Option<JanghtLogitMaskCb>,
+        mask_ctx: *mut c_void,
+    ) -> Result<u32, i32> {
+        DynamicEngine::submit_constrained(self, spec, prompt_tokens, images, mask_cb, mask_ctx)
     }
     fn prompt_logprobs(&self, prompt_tokens: &[i32]) -> Result<(Vec<f32>, i32, f32), i32> {
         DynamicEngine::prompt_logprobs(self, prompt_tokens)
@@ -219,6 +241,7 @@ struct SubmitCommand {
     spec: crate::ffi::SubmitSpec,
     prompt_tokens: Vec<i32>,
     images: Vec<PreparedImage>,
+    masker: Option<Box<ConstrainedMasker>>,
     reply: std_mpsc::SyncSender<Result<SubmitAck, i32>>,
 }
 
@@ -256,6 +279,7 @@ pub struct EngineDriver {
     fault_rc: Arc<Mutex<i32>>,
     shutting_down: Arc<AtomicBool>,
     queue_depth: Arc<AtomicUsize>,
+    active_prefills: Arc<AtomicUsize>,
     cached_telemetry: Arc<Mutex<JanghtTelemetryC>>,
     saved_chat_bytes: Arc<AtomicU64>,
     prompt_totals: Arc<PromptTotals>,
@@ -311,6 +335,7 @@ impl EngineDriver {
         let fault_rc = Arc::new(Mutex::new(JANGHT_ERR_INTERNAL));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let queue_depth = Arc::new(AtomicUsize::new(0));
+        let active_prefills = Arc::new(AtomicUsize::new(0));
         let cached_telemetry = Arc::new(Mutex::new(init_tel));
         let saved_chat_bytes = Arc::new(AtomicU64::new(backend.saved_chat_bytes()));
         let prompt_totals = Arc::new(PromptTotals::default());
@@ -328,6 +353,7 @@ impl EngineDriver {
         let t_faulted = Arc::clone(&faulted);
         let t_fault_rc = Arc::clone(&fault_rc);
         let t_qdepth = Arc::clone(&queue_depth);
+        let t_prefills = Arc::clone(&active_prefills);
         let t_tel = Arc::clone(&cached_telemetry);
         let t_saved = Arc::clone(&saved_chat_bytes);
         let t_prompts = Arc::clone(&prompt_totals);
@@ -342,6 +368,7 @@ impl EngineDriver {
                     t_faulted,
                     t_fault_rc,
                     t_qdepth,
+                    t_prefills,
                     t_tel,
                     t_saved,
                     t_prompts,
@@ -358,6 +385,7 @@ impl EngineDriver {
             fault_rc,
             shutting_down,
             queue_depth,
+            active_prefills,
             cached_telemetry,
             saved_chat_bytes,
             prompt_totals,
@@ -385,11 +413,26 @@ impl EngineDriver {
         self.next_req_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    #[inline]
+    pub fn active_prefills(&self) -> usize {
+        self.active_prefills.load(Ordering::Relaxed)
+    }
+
     pub fn submit(
+        &self,
+        spec: crate::ffi::SubmitSpec,
+        prompt_tokens: Vec<i32>,
+        images: Vec<PreparedImage>,
+    ) -> Result<SubmitAck, i32> {
+        self.submit_with_masker(spec, prompt_tokens, images, None)
+    }
+
+    pub fn submit_with_masker(
         &self,
         mut spec: crate::ffi::SubmitSpec,
         prompt_tokens: Vec<i32>,
         images: Vec<PreparedImage>,
+        masker: Option<Box<ConstrainedMasker>>,
     ) -> Result<SubmitAck, i32> {
         check_memory_floor()?;
         if self.shutting_down.load(Ordering::Acquire) {
@@ -413,6 +456,7 @@ impl EngineDriver {
                 spec,
                 prompt_tokens,
                 images,
+                masker,
                 reply: reply_tx,
             });
             self.queue_depth.fetch_add(1, Ordering::Relaxed);
@@ -511,6 +555,29 @@ impl Drop for EngineDriver {
 struct ActiveStream {
     tx: Option<tokio_mpsc::Sender<Result<TokenBatch, i32>>>,
     draining: bool,
+    _masker: Option<Box<ConstrainedMasker>>,
+}
+
+unsafe extern "C" fn logit_mask_trampoline(
+    _req_id: u64,
+    gen_toks: *const i32,
+    gen_len: usize,
+    out_bitset: *mut u64,
+    vocab_size: usize,
+    ctx: *mut c_void,
+) -> i32 {
+    if ctx.is_null() || out_bitset.is_null() || vocab_size == 0 {
+        return 0;
+    }
+    let masker = &mut *(ctx as *mut ConstrainedMasker);
+    let toks = if gen_toks.is_null() || gen_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(gen_toks, gen_len)
+    };
+    let words = (vocab_size + 63) / 64;
+    let out_slice = std::slice::from_raw_parts_mut(out_bitset, words);
+    i32::from(masker.fill_allowed_bitset(toks, vocab_size, out_slice))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -520,6 +587,7 @@ fn driver_loop<B: EngineBackend>(
     faulted: Arc<AtomicBool>,
     fault_rc: Arc<Mutex<i32>>,
     queue_depth: Arc<AtomicUsize>,
+    active_prefills: Arc<AtomicUsize>,
     cached_telemetry: Arc<Mutex<JanghtTelemetryC>>,
     saved_chat_bytes: Arc<AtomicU64>,
     prompt_totals: Arc<PromptTotals>,
@@ -609,6 +677,7 @@ fn driver_loop<B: EngineBackend>(
         // 1. Drain all cancels first
         for rid in cancels {
             prompt_meter.reading.remove(&rid);
+            active_prefills.store(prompt_meter.reading.len(), Ordering::Relaxed);
             if let Some(st) = active.get_mut(&rid) {
                 st.tx = None;
                 st.draining = true;
@@ -628,7 +697,7 @@ fn driver_loop<B: EngineBackend>(
         }
 
         // 3. Drain submits
-        for sub in submits {
+        for mut sub in submits {
             queue_depth.fetch_sub(1, Ordering::Relaxed);
             if stop_now || faulted.load(Ordering::Acquire) {
                 let rc = fault_rc.lock().map(|g| *g).unwrap_or(JANGHT_ERR_INTERNAL);
@@ -649,15 +718,28 @@ fn driver_loop<B: EngineBackend>(
                 })
                 .collect();
             let rid = sub.spec.request_id;
-            match backend.submit(&sub.spec, &sub.prompt_tokens, &c_imgs) {
+            let (mask_cb, mask_ctx): (Option<JanghtLogitMaskCb>, *mut c_void) =
+                if let Some(m) = sub.masker.as_mut() {
+                    (Some(logit_mask_trampoline), (&mut **m) as *mut ConstrainedMasker as *mut c_void)
+                } else {
+                    (None, std::ptr::null_mut())
+                };
+            let submit_res = if mask_cb.is_some() {
+                backend.submit_constrained(&sub.spec, &sub.prompt_tokens, &c_imgs, mask_cb, mask_ctx)
+            } else {
+                backend.submit(&sub.spec, &sub.prompt_tokens, &c_imgs)
+            };
+            match submit_res {
                 Ok(cached_tokens) => {
                     prompt_meter.submitted(rid, sub.prompt_tokens.len(), cached_tokens);
+                    active_prefills.store(prompt_meter.reading.len(), Ordering::Relaxed);
                     let (tx, rx) = tokio_mpsc::channel(MAX_PENDING_BATCHES);
                     active.insert(
                         rid,
                         ActiveStream {
                             tx: Some(tx),
                             draining: false,
+                            _masker: sub.masker,
                         },
                     );
                     let _ = sub.reply.send(Ok(SubmitAck {
@@ -693,6 +775,7 @@ fn driver_loop<B: EngineBackend>(
                 Ok(count) => {
                     let n_ev = count.min(step_buf.len());
                     prompt_meter.step_done(reading_start, &step_buf[..n_ev]);
+                    active_prefills.store(prompt_meter.reading.len(), Ordering::Relaxed);
                     if profile_step {
                         eprintln!(
                             "[janght_prof] step active={} emitted={} elapsed_us={}",
@@ -735,6 +818,7 @@ fn driver_loop<B: EngineBackend>(
                         }
                         if drop_and_cancel && !fin {
                             prompt_meter.reading.remove(&rid);
+                            active_prefills.store(prompt_meter.reading.len(), Ordering::Relaxed);
                             let _ = backend.cancel(rid);
                             need_metrics_update = true;
                         }
@@ -750,6 +834,7 @@ fn driver_loop<B: EngineBackend>(
                     }
                     faulted.store(true, Ordering::Release);
                     prompt_meter.reading.clear();
+                    active_prefills.store(0, Ordering::Relaxed);
                     for (rid, mut st) in active.drain() {
                         if let Some(tx) = st.tx.take() {
                             let _ = tx.try_send(Err(rc));

@@ -1,0 +1,427 @@
+//! Exhaustive unit + HTTP integration tests for Production Agent APIs:
+//! - O(N) `SpecialTokenTrie` exact parity & linear scaling under adversarial input
+//! - Compiled JSON Schema FSM (`properties`, 64-bit `required`, `additionalProperties`,
+//!   `integer`, `number`, `boolean`, `null`, `enum`, `array`/`items`, `anyOf`, `$ref`,
+//!   thinking-mode passthrough, and 256-slot FNV-1a Bitmask LRU cache)
+//! - Stateful `/v1/responses` (`POST`, `previous_response_id`, `404` on miss, `instructions`,
+//!   `store: false`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`, LRU cap)
+//! - Zero-overhead 4 ms Smooth SSE Token Pacer
+
+use janght_serve::api::{handle_http_request, ResponseStore, ServerState, SsePacer, StoredResponse};
+use janght_serve::driver::{EngineBackend, EngineDriver};
+use janght_serve::ffi::{
+    JanghtCapsC, JanghtImageC, JanghtLogitMaskCb, JanghtTelemetryC, JanghtTokenEventC, SubmitSpec,
+    JANGHT_CAPI_VERSION, JANGHT_STOP_EOS,
+};
+use janght_serve::http::ParsedHttpRequest;
+use janght_serve::json_fsm::{
+    parse_response_format, BitmaskLruCache, CompiledSchema, ConstrainedMasker, JsonFsm,
+};
+use janght_serve::tokenizer::ModelTokenizer;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+#[test]
+fn test_special_token_trie_parity_and_linear_dos_resistance() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let sample = "<｜begin▁of▁sentence｜>Hello <think>plan</think> <｜Assistant｜>done<｜end▁of▁sentence｜>";
+    let ids = tok.encode_with_specials(sample);
+    assert_eq!(ids[0], tok.bos_token_id());
+    assert!(ids.contains(&tok.special_token_id("<think>").unwrap()));
+    assert!(ids.contains(&tok.special_token_id("</think>").unwrap()));
+    assert!(ids.contains(&tok.special_token_id("<｜Assistant｜>").unwrap()));
+    assert_eq!(*ids.last().unwrap(), tok.eos_token_id());
+    assert_eq!(tok.decode(&ids), sample);
+
+    // Adversarial 100 KB input repeating '<' (first byte of nearly every special token!)
+    let mut adv = "<".repeat(100_000);
+    adv.push_str("<think>ok</think>");
+    let t0 = Instant::now();
+    let adv_ids = tok.encode_with_specials(&adv);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "O(N) SpecialTokenTrie took too long on 100KB adversarial input: {elapsed:?}"
+    );
+    assert_eq!(tok.decode(&adv_ids), adv);
+}
+
+#[test]
+fn test_json_schema_fsm_full_feature_matrix_and_lru_cache() {
+    let schema_val = json!({
+        "type": "object",
+        "$defs": {
+            "tag": { "type": "string" }
+        },
+        "properties": {
+            "name": { "type": "string" },
+            "age": { "type": "integer" },
+            "score": { "type": "number" },
+            "active": { "type": "boolean" },
+            "role": { "enum": ["admin", "user", "guest"] },
+            "extra": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
+            "tags": { "type": "array", "items": { "$ref": "#/$defs/tag" }, "minItems": 1, "maxItems": 3 }
+        },
+        "required": ["name", "age", "role"],
+        "additionalProperties": false
+    });
+    let compiled = CompiledSchema::compile(&schema_val).unwrap();
+    let fsm = JsonFsm::new(Arc::clone(&compiled));
+
+    // Valid full objects
+    assert!(fsm.validates_full(
+        r#"{"name":"Ada","age":36,"role":"admin","score":9.5e1,"active":true,"extra":null,"tags":["ml","gpu"]}"#
+    ));
+    assert!(fsm.validates_full(r#"{"age":-42,"role":"user","name":"Bob","extra":7}"#));
+
+    // Missing required key (`role`)
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36}"#));
+    // Disallowed additionalProperties
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36,"role":"admin","bogus":1}"#));
+    // Duplicate key rejected when additionalProperties: false
+    assert!(!fsm.validates_full(r#"{"name":"Ada","name":"Ada","age":36,"role":"admin"}"#));
+    // Float in `integer` field rejected
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36.5,"role":"admin"}"#));
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":1e2,"role":"admin"}"#));
+    // Enum mismatch rejected
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36,"role":"superuser"}"#));
+    // anyOf violation rejected (string not in integer|null)
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36,"role":"user","extra":"nope"}"#));
+    // minItems / maxItems enforced
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36,"role":"user","tags":[]}"#));
+    assert!(!fsm.validates_full(r#"{"name":"Ada","age":36,"role":"user","tags":["a","b","c","d"]}"#));
+
+    // Bitmask LRU cache: verify hit on identical state + thinking-mode passthrough
+    let tok = ModelTokenizer::builtin_fallback();
+    let cache = Arc::new(BitmaskLruCache::new());
+    let vocab_size = 512usize;
+    let words = (vocab_size + 63) / 64;
+
+    let mut masker1 = ConstrainedMasker::new(
+        Arc::clone(&compiled),
+        Arc::clone(&tok),
+        Arc::clone(&cache),
+        true, // starts in thinking mode
+    );
+    let mut bits = vec![0u64; words];
+    // While inside <think>, masker returns false (unrestricted)
+    assert!(!masker1.fill_allowed_bitset(&tok.encode_literal("thinking"), vocab_size, &mut bits));
+    // Once </think> closes, JSON constraint activates and only '{' (or whitespace) is allowed!
+    let mut gen = tok.encode_literal("thinking");
+    gen.push(tok.special_token_id("</think>").unwrap());
+    assert!(masker1.fill_allowed_bitset(&gen, vocab_size, &mut bits));
+    let brace_id = (b'{' as usize) + 10;
+    let letter_a_id = (b'a' as usize) + 10;
+    assert_ne!(bits[brace_id >> 6] & (1u64 << (brace_id & 63)), 0);
+    assert_eq!(bits[letter_a_id >> 6] & (1u64 << (letter_a_id & 63)), 0);
+    assert_eq!(cache.stats(), (0, 1));
+
+    // Second request at the exact same initial JSON state hits the 256-slot FNV-1a LRU!
+    let mut masker2 = ConstrainedMasker::new(
+        Arc::clone(&compiled),
+        Arc::clone(&tok),
+        Arc::clone(&cache),
+        false,
+    );
+    let mut bits2 = vec![0u64; words];
+    assert!(masker2.fill_allowed_bitset(&[], vocab_size, &mut bits2));
+    assert_eq!(bits, bits2);
+    assert_eq!(cache.stats(), (1, 1));
+}
+
+#[test]
+fn test_parse_response_format_chat_and_responses() {
+    let r1 = json!({"response_format": {"type": "json_object"}});
+    let s1 = parse_response_format(r1.as_object().unwrap()).unwrap().unwrap();
+    assert!(JsonFsm::new(s1).validates_full(r#"{"a":1,"b":[true,null]}"#));
+
+    let r2 = json!({
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "reply",
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false}
+            }
+        }
+    });
+    let s2 = parse_response_format(r2.as_object().unwrap()).unwrap().unwrap();
+    assert!(JsonFsm::new(Arc::clone(&s2)).validates_full(r#"{"ok":true}"#));
+    assert!(!JsonFsm::new(s2).validates_full(r#"{"ok":"yes"}"#));
+}
+
+struct RecordingBackend {
+    tok: Arc<ModelTokenizer>,
+    prompts: Mutex<Vec<Vec<i32>>>,
+    next_reply: Mutex<String>,
+    active: Mutex<HashMap<u64, Vec<i32>>>,
+    constrained_calls: Mutex<usize>,
+}
+
+impl RecordingBackend {
+    fn new(tok: Arc<ModelTokenizer>, reply: &str) -> Arc<Self> {
+        Arc::new(Self {
+            tok,
+            prompts: Mutex::new(Vec::new()),
+            next_reply: Mutex::new(reply.to_string()),
+            active: Mutex::new(HashMap::new()),
+            constrained_calls: Mutex::new(0),
+        })
+    }
+}
+
+impl EngineBackend for RecordingBackend {
+    fn caps(&self) -> JanghtCapsC {
+        let mut c = JanghtCapsC::default();
+        c.abi_version = JANGHT_CAPI_VERSION;
+        c.struct_size = std::mem::size_of::<JanghtCapsC>() as u32;
+        c.max_ctx_len = 8192;
+        c.max_slots = 4;
+        c
+    }
+
+    fn submit(
+        &self,
+        spec: &SubmitSpec,
+        prompt_tokens: &[i32],
+        _images: &[JanghtImageC],
+    ) -> Result<u32, i32> {
+        self.prompts.lock().unwrap().push(prompt_tokens.to_vec());
+        let reply = self.next_reply.lock().unwrap().clone();
+        let mut ids = self.tok.encode_literal(&reply);
+        ids.push(self.tok.eos_token_id());
+        self.active.lock().unwrap().insert(spec.request_id, ids);
+        Ok(0)
+    }
+
+    fn submit_constrained(
+        &self,
+        spec: &SubmitSpec,
+        prompt_tokens: &[i32],
+        images: &[JanghtImageC],
+        mask_cb: Option<JanghtLogitMaskCb>,
+        mask_ctx: *mut c_void,
+    ) -> Result<u32, i32> {
+        if let Some(cb) = mask_cb {
+            let mut bits = vec![0u64; 8];
+            let rc = unsafe { cb(spec.request_id, std::ptr::null(), 0, bits.as_mut_ptr(), 512, mask_ctx) };
+            assert!(rc == 0 || rc == 1);
+            *self.constrained_calls.lock().unwrap() += 1;
+        }
+        self.submit(spec, prompt_tokens, images)
+    }
+
+    fn prompt_logprobs(&self, _: &[i32]) -> Result<(Vec<f32>, i32, f32), i32> {
+        Err(-4)
+    }
+
+    fn cancel(&self, request_id: u64) -> Result<(), i32> {
+        self.active.lock().unwrap().remove(&request_id);
+        Ok(())
+    }
+
+    fn abort_all(&self) -> Result<(), i32> {
+        self.active.lock().unwrap().clear();
+        Ok(())
+    }
+
+    fn step(&self, buf: &mut [JanghtTokenEventC]) -> Result<usize, i32> {
+        let mut g = self.active.lock().unwrap();
+        let mut n = 0usize;
+        let rids: Vec<u64> = g.keys().copied().collect();
+        for rid in rids {
+            if n >= buf.len() {
+                break;
+            }
+            if let Some(q) = g.get_mut(&rid) {
+                let tid = q.remove(0);
+                let fin = q.is_empty();
+                buf[n] = JanghtTokenEventC {
+                    request_id: rid,
+                    token_id: tid,
+                    finished: u8::from(fin),
+                    stop_reason: if fin { JANGHT_STOP_EOS } else { 0 },
+                    from_sam: 0,
+                    reserved: 0,
+                };
+                n += 1;
+                if fin {
+                    g.remove(&rid);
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    fn read_telemetry(&self) -> Result<JanghtTelemetryC, i32> {
+        Ok(JanghtTelemetryC {
+            active_slots: self.active.lock().unwrap().len() as u32,
+            ..Default::default()
+        })
+    }
+}
+
+async fn send_req(
+    st: &Arc<ServerState>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> (u16, String) {
+    let raw_body = body.map(|b| serde_json::to_vec(b).unwrap()).unwrap_or_default();
+    let req = ParsedHttpRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: vec![("host".to_string(), "127.0.0.1:8080".to_string())],
+        body: raw_body,
+    };
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let st_c = Arc::clone(st);
+    let h = tokio::spawn(async move {
+        handle_http_request(&st_c, &req, &mut server).await;
+        let _ = server.shutdown().await;
+    });
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).await.unwrap();
+    h.await.unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, body_part.to_string())
+}
+
+#[tokio::test]
+async fn test_stateful_responses_chain_get_delete_store_and_404() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "My name is Ada.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+
+    // 1. Unknown previous_response_id -> 404 response_not_found
+    let (c, b) = send_req(
+        &st,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"input": "hi", "previous_response_id": "resp_missing"})),
+    )
+    .await;
+    assert_eq!(c, 404);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["error"]["code"], "response_not_found");
+
+    // 2. Turn 1 with instructions + store=true (default) + json_schema
+    *backend.next_reply.lock().unwrap() = r#"{"ok":true}"#.to_string();
+    let (c1, b1) = send_req(
+        &st,
+        "POST",
+        "/v1/responses",
+        Some(&json!({
+            "instructions": "Be brief.",
+            "input": "First turn",
+            "reasoning": {"effort": "none"},
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false}
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(c1, 200, "{b1}");
+    let v1: Value = serde_json::from_str(&b1).unwrap();
+    let id1 = v1["id"].as_str().unwrap().to_string();
+    assert_eq!(v1["instructions"], "Be brief.");
+    assert_eq!(*backend.constrained_calls.lock().unwrap(), 1);
+
+    // 3. GET /v1/responses/{id1} returns stored response verbatim
+    let (cg, bg) = send_req(&st, "GET", &format!("/v1/responses/{id1}"), None).await;
+    assert_eq!(cg, 200);
+    assert_eq!(serde_json::from_str::<Value>(&bg).unwrap(), v1);
+
+    // 4. Turn 2 chained via previous_response_id includes Turn 1 user + assistant + instructions!
+    *backend.next_reply.lock().unwrap() = "Turn two answer".to_string();
+    let (c2, b2) = send_req(
+        &st,
+        "POST",
+        "/v1/responses",
+        Some(&json!({
+            "previous_response_id": id1,
+            "input": "Second turn",
+            "reasoning": {"effort": "none"},
+            "store": false
+        })),
+    )
+    .await;
+    assert_eq!(c2, 200, "{b2}");
+    let v2: Value = serde_json::from_str(&b2).unwrap();
+    let id2 = v2["id"].as_str().unwrap().to_string();
+    assert_eq!(v2["previous_response_id"], id1);
+    let prompts = backend.prompts.lock().unwrap();
+    let p2_text = tok.decode(&prompts[1]);
+    assert!(p2_text.contains("Be brief."), "{p2_text}");
+    assert!(p2_text.contains("First turn"), "{p2_text}");
+    assert!(p2_text.contains(r#"{"ok":true}"#), "{p2_text}");
+    assert!(p2_text.contains("Second turn"), "{p2_text}");
+
+    // 5. store=false -> GET returns 404
+    let (cg2, _) = send_req(&st, "GET", &format!("/v1/responses/{id2}"), None).await;
+    assert_eq!(cg2, 404);
+
+    // 6. DELETE /v1/responses/{id1} -> 200 then 404 on second GET/DELETE
+    let (cd, bd) = send_req(&st, "DELETE", &format!("/v1/responses/{id1}"), None).await;
+    assert_eq!(cd, 200);
+    let vd: Value = serde_json::from_str(&bd).unwrap();
+    assert_eq!(vd["deleted"], true);
+    assert_eq!(vd["object"], "response.deleted");
+    assert_eq!(send_req(&st, "GET", &format!("/v1/responses/{id1}"), None).await.0, 404);
+    assert_eq!(send_req(&st, "DELETE", &format!("/v1/responses/{id1}"), None).await.0, 404);
+
+    drv.shutdown();
+}
+
+#[test]
+fn test_response_store_lru_bounds() {
+    let store = ResponseStore::new();
+    for i in 0..300usize {
+        store.insert(StoredResponse {
+            id: format!("resp_{i}"),
+            response_json: json!({"id": format!("resp_{i}")}),
+            clean_messages: Vec::new(),
+            instructions: None,
+            approx_bytes: 1024,
+        });
+    }
+    assert_eq!(store.len(), 256);
+    assert!(store.get("resp_0").is_none());
+    assert!(store.get("resp_299").is_some());
+}
+
+#[tokio::test]
+async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
+    let mut pacer = SsePacer::new(Duration::from_millis(5));
+    // Idle (active_prefills == 0): 100 calls take < 2 ms total
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        pacer.pace_before_delta(0).await;
+    }
+    assert!(t0.elapsed() < Duration::from_millis(5), "idle pacer added latency: {:?}", t0.elapsed());
+
+    // Active prefill: Token 0 immediate, next 3 tokens paced (~15 ms)
+    let mut active_pacer = SsePacer::new(Duration::from_millis(5));
+    let t1 = Instant::now();
+    active_pacer.pace_before_delta(1).await; // Token 0: immediate
+    assert!(t1.elapsed() < Duration::from_millis(4));
+    for _ in 0..3 {
+        active_pacer.pace_before_delta(1).await;
+    }
+    assert!(t1.elapsed() >= Duration::from_millis(12), "active pacer did not pace: {:?}", t1.elapsed());
+}

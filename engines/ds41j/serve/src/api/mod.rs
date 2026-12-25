@@ -16,14 +16,136 @@ use crate::http::{
     write_simple_error, write_text_response, ParsedHttpRequest, PeerDisconnectCheck,
     PEER_CHECK_INTERVAL,
 };
+use crate::json_fsm::BitmaskLruCache;
 use crate::params::completion_tail_cfg;
+use crate::template::ChatMessage;
 use crate::tokenizer::{ModelTokenizer, StreamingUtf8Decoder};
-use std::sync::Arc;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub const DEFAULT_OPENAI_MODEL: &str = "deepseek-v4.1-flash-1214";
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "DeepSeek-V4.1-Flash-1214";
+
+pub const RESPONSE_STORE_MAX_ENTRIES: usize = 256;
+pub const RESPONSE_STORE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct StoredResponse {
+    pub id: String,
+    pub response_json: Value,
+    pub clean_messages: Vec<ChatMessage>,
+    pub instructions: Option<String>,
+    pub approx_bytes: usize,
+}
+
+#[derive(Default)]
+struct ResponseStoreInner {
+    entries: VecDeque<StoredResponse>,
+    total_bytes: usize,
+}
+
+/// Bounded thread-safe LRU store (`256` entries / `32 MiB`) for stateful `/v1/responses`.
+#[derive(Default)]
+pub struct ResponseStore {
+    inner: Mutex<ResponseStoreInner>,
+}
+
+impl ResponseStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, item: StoredResponse) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(pos) = g.entries.iter().position(|e| e.id == item.id) {
+            if let Some(old) = g.entries.remove(pos) {
+                g.total_bytes = g.total_bytes.saturating_sub(old.approx_bytes);
+            }
+        }
+        g.total_bytes = g.total_bytes.saturating_add(item.approx_bytes);
+        g.entries.push_back(item);
+        while g.entries.len() > RESPONSE_STORE_MAX_ENTRIES
+            || (g.total_bytes > RESPONSE_STORE_MAX_BYTES && g.entries.len() > 1)
+        {
+            if let Some(evicted) = g.entries.pop_front() {
+                g.total_bytes = g.total_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<StoredResponse> {
+        let mut g = self.inner.lock().unwrap();
+        let pos = g.entries.iter().position(|e| e.id == id)?;
+        let item = g.entries.remove(pos)?;
+        let cloned = item.clone();
+        g.entries.push_back(item); // LRU touch
+        Some(cloned)
+    }
+
+    pub fn remove(&self, id: &str) -> Option<StoredResponse> {
+        let mut g = self.inner.lock().unwrap();
+        let pos = g.entries.iter().position(|e| e.id == id)?;
+        let old = g.entries.remove(pos)?;
+        g.total_bytes = g.total_bytes.saturating_sub(old.approx_bytes);
+        Some(old)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap().entries.len()
+    }
+}
+
+/// Zero-overhead anti-jitter SSE token pacer.
+/// - `0 ns` overhead when `active_prefills == 0` or `pace_ms == 0`.
+/// - Token 0 is always emitted immediately (zero TTFT impact).
+/// - When concurrent prefills are active (`active_prefills > 0`), smooths multi-token bursts
+///   at `pace_ms` (default 4 ms) while flushing immediately on terminal Done/Error frames.
+pub struct SsePacer {
+    pace: Duration,
+    last_emit: Option<Instant>,
+    emitted_first: bool,
+}
+
+impl SsePacer {
+    pub fn from_env() -> Self {
+        let ms = env_u32_first(&["JANGHT_SSE_PACE_MS", "DS41_SSE_PACE_MS"], 4);
+        Self::new(Duration::from_millis(ms as u64))
+    }
+
+    pub fn new(pace: Duration) -> Self {
+        Self {
+            pace,
+            last_emit: None,
+            emitted_first: false,
+        }
+    }
+
+    #[inline]
+    pub async fn pace_before_delta(&mut self, active_prefills: usize) {
+        if !self.emitted_first {
+            self.emitted_first = true;
+            self.last_emit = Some(Instant::now());
+            return;
+        }
+        if self.pace.is_zero() || active_prefills == 0 {
+            self.last_emit = None;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_emit {
+            let elapsed = now.saturating_duration_since(prev);
+            if elapsed < self.pace {
+                tokio::time::sleep(self.pace - elapsed).await;
+            }
+        }
+        self.last_emit = Some(Instant::now());
+    }
+}
 
 pub struct ServerState {
     pub driver: Arc<EngineDriver>,
@@ -35,6 +157,8 @@ pub struct ServerState {
     pub req_timeout: Duration,
     pub stream_timeout: Duration,
     pub completion_tail: (usize, usize),
+    pub response_store: Arc<ResponseStore>,
+    pub bitmask_cache: Arc<BitmaskLruCache>,
 }
 
 impl ServerState {
@@ -59,6 +183,8 @@ impl ServerState {
             req_timeout: Duration::from_secs(req_timeout_s.max(1) as u64),
             stream_timeout: Duration::from_secs(stream_timeout_s.max(1) as u64),
             completion_tail: completion_tail_cfg(),
+            response_store: Arc::new(ResponseStore::new()),
+            bitmask_cache: Arc::new(BitmaskLruCache::new()),
         })
     }
 
@@ -349,6 +475,19 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
     }
 
     // 4. Route dispatch
+    if req.method == "GET" || req.method == "DELETE" {
+        if let Some(resp_id) = req.path.strip_prefix("/v1/responses/") {
+            if !resp_id.is_empty() && !resp_id.contains('/') {
+                if req.method == "GET" {
+                    responses::handle_get_response(state, resp_id, stream).await;
+                } else {
+                    responses::handle_delete_response(state, resp_id, stream).await;
+                }
+                return;
+            }
+        }
+    }
+
     if req.method == "GET" {
         if let Some(model_id) = req.path.strip_prefix("/v1/models/") {
             if !model_id.is_empty() && !model_id.contains('/') {

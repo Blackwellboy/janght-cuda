@@ -1,7 +1,8 @@
-//! OpenAI Responses API (`POST /v1/responses`, Codex / Agents SDK) — JSON & live SSE.
+//! OpenAI Responses API (`POST /v1/responses`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`) — JSON & live SSE.
 
 use crate::api::{
     collect_generation, map_openai_submit_error, unix_timestamp_secs, GenError, ServerState,
+    SsePacer, StoredResponse,
 };
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
@@ -12,19 +13,110 @@ use crate::http::{
     write_json_response, write_simple_error, write_sse_frame, write_sse_headers,
     PeerDisconnectCheck, PEER_CHECK_INTERVAL,
 };
+use crate::json_fsm::{parse_response_format, ConstrainedMasker};
 use crate::params::{
     auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, default_openai_max_tokens,
     parse_bool_field, parse_cache_controls, parse_explicit_max_tokens, parse_json_strict,
     parse_openai_stops, parse_render_opts, parse_responses_input, parse_sampling,
     parse_tool_choice, parse_tools, resolve_openai_thinking,
 };
-use crate::template::encode_messages_1214_with_opts;
+use crate::template::{
+    encode_messages_1214_with_opts, ChatMessage, ChatRole, ContentBlock, ToolCallSpec,
+};
 use crate::tokenizer::StreamingUtf8Decoder;
 use crate::vision::{prepare_request_images, VisionError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+fn response_not_found_json(id: &str) -> String {
+    json!({
+        "error": {
+            "type": "invalid_request_error",
+            "code": "response_not_found",
+            "message": format!("Response with id '{id}' not found."),
+        }
+    })
+    .to_string()
+}
+
+pub async fn handle_get_response<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &Arc<ServerState>,
+    resp_id: &str,
+    stream: &mut S,
+) {
+    if let Some(item) = state.response_store.get(resp_id) {
+        let _ = write_json_response(stream, 200, &item.response_json.to_string()).await;
+    } else {
+        let _ = write_json_response(stream, 404, &response_not_found_json(resp_id)).await;
+    }
+}
+
+pub async fn handle_delete_response<S: AsyncRead + AsyncWrite + Unpin>(
+    state: &Arc<ServerState>,
+    resp_id: &str,
+    stream: &mut S,
+) {
+    if state.response_store.remove(resp_id).is_some() {
+        let body = json!({
+            "id": resp_id,
+            "object": "response.deleted",
+            "deleted": true,
+        })
+        .to_string();
+        let _ = write_json_response(stream, 200, &body).await;
+    } else {
+        let _ = write_json_response(stream, 404, &response_not_found_json(resp_id)).await;
+    }
+}
+
+fn estimate_stored_bytes(resp: &Value, msgs: &[ChatMessage]) -> usize {
+    let mut bytes = resp.to_string().len() + 128;
+    for m in msgs {
+        for b in &m.blocks {
+            if let ContentBlock::Text(t) = b {
+                bytes += t.len();
+            }
+        }
+        if let Some(r) = &m.reasoning {
+            bytes += r.len();
+        }
+        for tc in &m.tool_calls {
+            bytes += tc.name.len() + tc.arguments.to_string().len();
+        }
+    }
+    bytes
+}
+
+fn build_assistant_clean_msg(
+    content: &str,
+    reasoning: &str,
+    tool_calls: &[(String, String)],
+) -> ChatMessage {
+    let mut blocks = Vec::new();
+    if !content.is_empty() {
+        blocks.push(ContentBlock::Text(content.to_string()));
+    }
+    let tcs = tool_calls
+        .iter()
+        .map(|(name, args)| ToolCallSpec {
+            name: name.clone(),
+            arguments: serde_json::from_str::<Value>(args)
+                .unwrap_or_else(|_| Value::String(args.clone())),
+        })
+        .collect();
+    ChatMessage {
+        role: ChatRole::Assistant,
+        blocks,
+        reasoning: if reasoning.is_empty() {
+            None
+        } else {
+            Some(reasoning.to_string())
+        },
+        tool_calls: tcs,
+    }
+}
 
 fn response_status(
     matched_stop: bool,
@@ -125,13 +217,80 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             return;
         }
     };
-    let (messages, raw_images) = match parse_responses_input(root, state.vision_enabled) {
+    let want_store = match parse_bool_field(root, "store", true) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+            return;
+        }
+    };
+    let explicit_instructions = root
+        .get("instructions")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let prev_resp = match root.get("previous_response_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(pid)) => {
+            if let Some(found) = state.response_store.get(pid) {
+                Some(found)
+            } else {
+                let _ = write_json_response(stream, 404, &response_not_found_json(pid)).await;
+                return;
+            }
+        }
+        Some(_) => {
+            let _ = write_simple_error(stream, 400, "previous_response_id must be a string").await;
+            return;
+        }
+    };
+    let compiled_schema = match parse_response_format(root) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = write_simple_error(stream, 400, &e).await;
+            return;
+        }
+    };
+    let (parsed_messages, raw_images) = match parse_responses_input(root, state.vision_enabled) {
         Ok(r) => r,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
             return;
         }
     };
+    // Combine previous conversation turns (snapshotted clean before prompt/tool injection)
+    // with the new input turns, preserving or overriding `instructions`.
+    let effective_instructions = explicit_instructions
+        .clone()
+        .or_else(|| prev_resp.as_ref().and_then(|p| p.instructions.clone()));
+    let messages: Vec<ChatMessage> = if let Some(prev) = &prev_resp {
+        let mut combined: Vec<ChatMessage> = Vec::new();
+        if let Some(inst) = &effective_instructions {
+            combined.push(ChatMessage {
+                role: ChatRole::System,
+                blocks: vec![ContentBlock::Text(inst.clone())],
+                reasoning: None,
+                tool_calls: Vec::new(),
+            });
+        }
+        for m in &prev.clean_messages {
+            if m.role == ChatRole::System && effective_instructions.is_some() {
+                continue;
+            }
+            combined.push(m.clone());
+        }
+        for m in parsed_messages {
+            if m.role == ChatRole::System && explicit_instructions.is_some() {
+                continue;
+            }
+            combined.push(m);
+        }
+        combined
+    } else {
+        parsed_messages
+    };
+    // Snapshot clean messages BEFORE template/tool injection for stateful chaining.
+    let clean_input_messages = messages.clone();
 
     let mut prepared_images = if raw_images.is_empty() {
         Vec::new()
@@ -221,7 +380,18 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         cache_breakpoint,
     };
 
-    let ack = match state.driver.submit(spec, prompt_ids, prepared_images) {
+    let masker = compiled_schema.map(|schema| {
+        Box::new(ConstrainedMasker::new(
+            schema,
+            Arc::clone(&state.tokenizer),
+            Arc::clone(&state.bitmask_cache),
+            encoded.output_starts_in_thinking,
+        ))
+    });
+    let ack = match state
+        .driver
+        .submit_with_masker(spec, prompt_ids, prepared_images, masker)
+    {
         Ok(a) => a,
         Err(rc) => {
             let (st, msg) = map_openai_submit_error(rc);
@@ -309,6 +479,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     "status": status,
                     "incomplete_details": incomplete_details(status),
                     "model": model,
+                    "instructions": effective_instructions,
+                    "previous_response_id": prev_resp.as_ref().map(|p| p.id.as_str()),
                     "output": output,
                     "usage": {
                         "input_tokens": prompt_len,
@@ -318,6 +490,27 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "total_tokens": prompt_len + gen.completion_tokens,
                     }
                 });
+                if want_store {
+                    let mut next_clean = clean_input_messages;
+                    let tcs: Vec<(String, String)> = parsed
+                        .tool_calls
+                        .iter()
+                        .map(|tc| (tc.name.clone(), tc.arguments_json.clone()))
+                        .collect();
+                    next_clean.push(build_assistant_clean_msg(
+                        &parsed.content,
+                        &parsed.reasoning,
+                        &tcs,
+                    ));
+                    let approx_bytes = estimate_stored_bytes(&resp, &next_clean);
+                    state.response_store.insert(StoredResponse {
+                        id: resp_id.clone(),
+                        response_json: resp.clone(),
+                        clean_messages: next_clean,
+                        instructions: effective_instructions,
+                        approx_bytes,
+                    });
+                }
                 let _ = write_json_response(stream, 200, &resp.to_string()).await;
             }
             Err(GenError::Disconnected) => {}
@@ -379,8 +572,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let mut events_buf: Vec<StreamEvent> = Vec::new();
     let mut token_delta = String::new();
 
+    let mut sse_pacer = SsePacer::from_env();
     macro_rules! send_ev {
         ($name:expr, $payload:expr) => {{
+            if $name.ends_with(".delta") {
+                sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
+            }
             let frame = format!("event: {}\ndata: {}\n\n", $name, $payload);
             if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
                 state.driver.cancel(req_id);
@@ -778,6 +975,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         "status": status,
         "incomplete_details": incomplete_details(status),
         "model": model,
+        "instructions": effective_instructions,
+        "previous_response_id": prev_resp.as_ref().map(|p| p.id.as_str()),
         "output": assembled_output,
         "usage": {
             "input_tokens": prompt_len,
@@ -787,6 +986,44 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             "total_tokens": prompt_len + completion_tokens,
         }
     });
+    if want_store {
+        let mut next_clean = clean_input_messages;
+        let mut content_acc = String::new();
+        let mut tcs_acc: Vec<(String, String)> = Vec::new();
+        for item in final_resp
+            .get("output")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            match item.get("type").and_then(|v| v.as_str()) {
+                Some("message") => {
+                    if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
+                        for p in parts {
+                            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                content_acc.push_str(t);
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                    tcs_acc.push((name.to_string(), args.to_string()));
+                }
+                _ => {}
+            }
+        }
+        next_clean.push(build_assistant_clean_msg(&content_acc, &full_reasoning, &tcs_acc));
+        let approx_bytes = estimate_stored_bytes(&final_resp, &next_clean);
+        state.response_store.insert(StoredResponse {
+            id: resp_id.clone(),
+            response_json: final_resp.clone(),
+            clean_messages: next_clean,
+            instructions: effective_instructions,
+            approx_bytes,
+        });
+    }
     let frame = format!(
         "event: {final_ev_name}\ndata: {}\n\n",
         json!({"type": final_ev_name, "response": final_resp})

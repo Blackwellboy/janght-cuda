@@ -599,6 +599,16 @@ void apply_penalties_shard(
     cudaStream_t s
 );
 
+// Apply vocabulary allowed bitset mask in-place on row `row_idx` of local logit shard (`-1e30f` if disallowed).
+void apply_logit_mask_shard(
+    float* d_logits,                        // [M, V_local]
+    int row_idx,
+    int V_local,
+    int vocab_offset,
+    const uint64_t* d_allowed_bits,         // [(V_total + 63) / 64]
+    cudaStream_t s
+);
+
 void sample_local_shard(
     const float* d_logits,                  // [M, V_local]
     int M, int V_local, int vocab_offset,

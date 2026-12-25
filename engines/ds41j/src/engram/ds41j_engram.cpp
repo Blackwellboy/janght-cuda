@@ -19,6 +19,7 @@
 #include "ds41j_config.h"
 
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -320,8 +321,18 @@ struct RawIoUring {
         }
         __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
 
+        static const int kTimeoutMs = [] {
+            const char* e = std::getenv("DS41J_ENGRAM_TIMEOUT_MS");
+            if (e && *e) {
+                int v = std::atoi(e);
+                if (v >= 0) return v;
+            }
+            return 15000;
+        }();
+
         uint32_t completed = 0;
-        if (!enter(count, count)) return false;
+        // Submit without indefinite wait so we can guard completion with poll(15s) + IORING_OP_ASYNC_CANCEL.
+        if (!enter(count, 0)) return false;
 
         uint32_t c_head = *cq_head;
         const uint32_t c_mask = *cq_mask;
@@ -329,11 +340,49 @@ struct RawIoUring {
         while (completed < count) {
             uint32_t c_tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
             if (c_head == c_tail) {
+                if (kTimeoutMs > 0 && ring_fd >= 0) {
+                    struct pollfd pfd{};
+                    pfd.fd = ring_fd;
+                    pfd.events = POLLIN;
+                    int pr = 0;
+                    do { pr = ::poll(&pfd, 1, kTimeoutMs); } while (pr < 0 && errno == EINTR);
+                    if (pr == 0) {
+                        std::fprintf(stderr, "[ds41j] Engram io_uring timed out after %d ms; issuing IORING_OP_ASYNC_CANCEL and retiring ring.\n", kTimeoutMs);
+#ifdef IORING_OP_ASYNC_CANCEL
+                        uint32_t ctail_sq = *sq_tail;
+                        uint32_t cidx = ctail_sq & mask;
+                        struct io_uring_sqe& csqe = sqes[cidx];
+                        std::memset(&csqe, 0, sizeof(csqe));
+                        csqe.opcode = IORING_OP_ASYNC_CANCEL;
+#ifdef IORING_ASYNC_CANCEL_ALL
+                        csqe.cancel_flags = IORING_ASYNC_CANCEL_ALL;
+#endif
+                        csqe.user_data = UINT64_MAX;
+                        sq_array[cidx] = cidx;
+                        __atomic_store_n(sq_tail, ctail_sq + 1, __ATOMIC_RELEASE);
+                        (void)enter(1, 0);
+                        struct pollfd cpfd{ring_fd, POLLIN, 0};
+                        (void)::poll(&cpfd, 1, 1000);
+#endif
+                        retired = true;
+                        return false;
+                    }
+                    if (pr < 0) {
+                        retired = true;
+                        return false;
+                    }
+                    // Poll reported ready; loop back to check cq_tail (or fetch events).
+                    if (__atomic_load_n(cq_tail, __ATOMIC_ACQUIRE) != c_head) continue;
+                }
                 if (!enter(0, count - completed)) return false;
                 continue;
             }
             while (c_head != c_tail && completed < count) {
                 const struct io_uring_cqe& cqe = cqes[c_head & c_mask];
+                if (cqe.user_data == UINT64_MAX) {
+                    ++c_head;
+                    continue;
+                }
                 if (cqe.user_data >= count) { retired = true; any_err = true; }
                 else {
                     const auto& q = reqs[cqe.user_data];
@@ -1495,7 +1544,8 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
             if (::posix_memalign(&kbuf, 4096, 4096) != 0) return;
             const uint32_t len = impl->dio_align;
             while (!impl->apst_stop.load(std::memory_order_relaxed)) {
-                (void)::pread(impl->files[0].fd_dio, kbuf, len, 0);
+                const ssize_t kr = ::pread(impl->files[0].fd_dio, kbuf, len, 0);
+                (void)kr;
                 for (int i = 0; i < impl->cfg.apst_keepalive_ms && !impl->apst_stop.load(std::memory_order_relaxed); i += 5) {
                     ::usleep(5000);
                 }

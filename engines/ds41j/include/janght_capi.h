@@ -179,10 +179,31 @@ janght_rc_t janght_engine_open(const janght_config_t* cfg, janght_engine_t** out
 void        janght_engine_close(janght_engine_t* engine);
 janght_rc_t janght_engine_query_caps(const janght_engine_t* engine, janght_engine_caps_t* out_caps);
 
+/* Optional per-step vocabulary bitmask callback for structured output (JSON Schema FSM).
+ * Called on Rank 0 before sampling for a constrained slot.
+ * Return non-zero if `out_allowed_bitset` should be applied, 0 for unrestricted passthrough
+ * (e.g. while reasoning inside <think>...</think>). */
+typedef int (*janght_logit_mask_cb_t)(
+    uint64_t       request_id,
+    const int32_t* generated_tokens,
+    size_t         generated_len,
+    uint64_t*      out_allowed_bitset, /* [(vocab_size + 63) / 64] uint64_t words */
+    size_t         vocab_size,
+    void*          user_ctx
+);
+
 /* Request admission, cancellation, and lockstep stepping */
 janght_rc_t janght_engine_submit(
     janght_engine_t* engine,
     const janght_request_t* req,
+    uint32_t* out_cached_tokens
+);
+/* Optional constrained submission attaching a per-step vocabulary bitmask callback (ABI-compatible). */
+janght_rc_t janght_engine_submit_constrained(
+    janght_engine_t* engine,
+    const janght_request_t* req,
+    janght_logit_mask_cb_t mask_cb,
+    void* mask_ctx,
     uint32_t* out_cached_tokens
 );
 janght_rc_t janght_engine_prompt_logprobs(

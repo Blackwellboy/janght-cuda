@@ -2,7 +2,7 @@
 //! - `POST /v1/messages` & `POST /anthropic/v1/messages` (JSON + live SSE)
 //! - `POST /v1/messages/count_tokens` & `POST /anthropic/v1/messages/count_tokens`
 
-use crate::api::{collect_generation, GenError, ServerState};
+use crate::api::{collect_generation, GenError, ServerState, SsePacer};
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
     parse_assistant_output, OrderedSegment, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
@@ -610,8 +610,12 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         return;
     }
 
+    let mut sse_pacer = SsePacer::from_env();
     macro_rules! send_anth {
         ($ev:expr, $payload:expr) => {{
+            if $ev == "content_block_delta" {
+                sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
+            }
             let frame = format!("event: {}\ndata: {}\n\n", $ev, $payload);
             if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
                 state.driver.cancel(req_id);

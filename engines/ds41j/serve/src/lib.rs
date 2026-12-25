@@ -4,6 +4,7 @@ pub mod driver;
 pub mod dsml;
 pub mod ffi;
 pub mod http;
+pub mod json_fsm;
 pub mod params;
 pub mod template;
 pub mod tokenizer;

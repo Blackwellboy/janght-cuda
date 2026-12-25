@@ -41,6 +41,85 @@ impl Hasher for FnvHasher {
 
 type FnvMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
 
+/// Flat byte trie + 256-bit `start_mask` for strict `O(N)` longest-match special-token scanning.
+/// Eliminates `O(N^2)` special-token scanning DoS on adversarial prompts.
+#[derive(Clone, Debug)]
+struct TrieNode {
+    edges: Vec<(u8, u32)>,
+    token_id: Option<i32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpecialTokenTrie {
+    nodes: Vec<TrieNode>,
+    start_mask: [u64; 4],
+}
+
+impl SpecialTokenTrie {
+    pub fn from_map(specials: &HashMap<String, i32>) -> Self {
+        let mut nodes = vec![TrieNode {
+            edges: Vec::new(),
+            token_id: None,
+        }];
+        let mut start_mask = [0u64; 4];
+        for (tok, &id) in specials {
+            let bytes = tok.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let b0 = bytes[0] as usize;
+            start_mask[b0 >> 6] |= 1u64 << (b0 & 63);
+            let mut cur = 0usize;
+            for &b in bytes {
+                let next = match nodes[cur].edges.binary_search_by_key(&b, |&(eb, _)| eb) {
+                    Ok(pos) => nodes[cur].edges[pos].1 as usize,
+                    Err(pos) => {
+                        let nid = nodes.len() as u32;
+                        nodes.push(TrieNode {
+                            edges: Vec::new(),
+                            token_id: None,
+                        });
+                        nodes[cur].edges.insert(pos, (b, nid));
+                        nid as usize
+                    }
+                };
+                cur = next;
+            }
+            nodes[cur].token_id = Some(id);
+        }
+        Self { nodes, start_mask }
+    }
+
+    /// 1-cycle fast reject on `start_mask`, then `O(L_max)` longest-match lookup at `bytes[pos..]`.
+    #[inline]
+    pub fn longest_match(&self, bytes: &[u8], pos: usize) -> Option<(usize, i32)> {
+        if pos >= bytes.len() {
+            return None;
+        }
+        let b0 = bytes[pos] as usize;
+        if (self.start_mask[b0 >> 6] & (1u64 << (b0 & 63))) == 0 {
+            return None;
+        }
+        let mut cur = 0usize;
+        let mut best: Option<(usize, i32)> = None;
+        let mut i = pos;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self.nodes[cur].edges.binary_search_by_key(&b, |&(eb, _)| eb) {
+                Ok(eidx) => {
+                    cur = self.nodes[cur].edges[eidx].1 as usize;
+                    i += 1;
+                    if let Some(tid) = self.nodes[cur].token_id {
+                        best = Some((i - pos, tid));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        best
+    }
+}
+
 /// Linear-time SIMD DFA pre-tokenizer matching DeepSeek-V4.1-1214's exact 3-stage
 /// HuggingFace `Split` pipeline (`\p{N}{1,3}`, CJK/Kana, and the 6-branch regex
 /// including `\s+(?!\S)` handled without backtracking).
@@ -265,6 +344,7 @@ enum TokenizerCore {
 pub struct ModelTokenizer {
     core: TokenizerCore,
     special_to_id: HashMap<String, i32>,
+    special_trie: SpecialTokenTrie,
     /// Direct O(1) decode table indexed by `token_id`: `Some((bytes, is_special))`.
     id_to_bytes: Vec<Option<(Vec<u8>, bool)>>,
     bos_id: i32,
@@ -310,9 +390,11 @@ impl ModelTokenizer {
             id_to_bytes[id as usize] = Some((tok.as_bytes().to_vec(), true));
         }
 
+        let special_trie = SpecialTokenTrie::from_map(&special_to_id);
         Arc::new(Self {
             core: TokenizerCore::Fallback,
             special_to_id,
+            special_trie,
             id_to_bytes,
             bos_id: 0,
             eos_id: 1,
@@ -410,12 +492,14 @@ impl ModelTokenizer {
             .unwrap_or(IMAGE_TOKEN_ID_1214);
         let vocab_len = base_vocab_len + special_to_id.len();
 
+        let special_trie = SpecialTokenTrie::from_map(&special_to_id);
         Ok(Arc::new(Self {
             core: TokenizerCore::HuggingFace {
                 literal_bpe,
                 fast_ds1214_pretok,
             },
             special_to_id,
+            special_trie,
             id_to_bytes,
             bos_id,
             eos_id,
@@ -438,6 +522,38 @@ impl ModelTokenizer {
 
     pub fn special_token_id(&self, token: &str) -> Option<i32> {
         self.special_to_id.get(token).copied()
+    }
+
+    pub fn special_trie(&self) -> &SpecialTokenTrie {
+        &self.special_trie
+    }
+
+    /// Strict O(N) tokenization recognizing special tokens via `SpecialTokenTrie`
+    /// while encoding all intervening spans via literal BPE.
+    pub fn encode_with_specials(&self, text: &str) -> Vec<i32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let mut lit_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some((mlen, tid)) = self.special_trie.longest_match(bytes, i) {
+                if i > lit_start {
+                    out.extend_from_slice(&self.encode_literal(&text[lit_start..i]));
+                }
+                out.push(tid);
+                i += mlen;
+                lit_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if lit_start < bytes.len() {
+            out.extend_from_slice(&self.encode_literal(&text[lit_start..]));
+        }
+        out
     }
 
     #[allow(dead_code)]
