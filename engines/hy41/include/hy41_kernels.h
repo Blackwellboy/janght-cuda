@@ -317,6 +317,13 @@ void launch_dfly_confidence_scalar(
     float*               d_out_prob, // [1]
     cudaStream_t stream);
 
+void launch_dfly_argmax_to_tok(
+    const ArgmaxPair*    d_pairs,          // [world_size]
+    int                  world_size,
+    int32_t*             d_prev_tok,       // [1]
+    int32_t*             d_draft_out_slot, // [1]
+    cudaStream_t stream);
+
 #endif
 
 } // namespace hy41::kernels

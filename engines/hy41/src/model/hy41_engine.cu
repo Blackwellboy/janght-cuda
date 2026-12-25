@@ -372,7 +372,7 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
     alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
     alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
-    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(16) * kTopK * kLatentDim);
+    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(64) * kTopK * kLatentDim);
 
     alloc(ws_->d_logits_loc, static_cast<size_t>(16) * weights_.vocab_loc());
     alloc(ws_->d_logits_all, static_cast<size_t>(16) * kVocab);

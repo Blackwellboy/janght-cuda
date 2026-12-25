@@ -60,7 +60,8 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
 }
 
 // ============================================================================
-// 1. M == 1 Ultra-Bandwidth BF16 GEMV (4 warps/CTA = 4 rows/CTA, 2x unrolled, 0 spills)
+// 1. M == 1 Ultra-Bandwidth BF16 GEMV (2 rows/warp = 8 rows/CTA, 2x MLP, 0 spills!)
+//    Exact same per-lane K-reduction order as small-M GEMM -> 0-ULP bit-exact!
 // ============================================================================
 
 template <typename OutT, bool HAS_BIAS>
@@ -74,40 +75,41 @@ void k_bf16_gemv_m1(
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int n = blockIdx.x * 4 + warp;
-    if (n >= N) return;
+    const int n0 = blockIdx.x * 8 + warp * 2;
+    if (n0 >= N) return;
+    const bool has_n1 = (n0 + 1 < N);
     const int k8 = K >> 3;
     const uint4* xp = reinterpret_cast<const uint4*>(x);
-    const uint4* wp = reinterpret_cast<const uint4*>(w) + static_cast<size_t>(n) * k8;
+    const uint4* wp0 = reinterpret_cast<const uint4*>(w) + static_cast<size_t>(n0) * k8;
+    const uint4* wp1 = has_n1 ? (wp0 + k8) : wp0;
 
-    float acc = 0.0f;
-    int i = lane;
-    for (; i + 32 < k8; i += 64) {
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int i = lane; i < k8; i += 32) {
         uint4 x0 = __ldg(&xp[i]);
-        uint4 x1 = __ldg(&xp[i + 32]);
-        uint4 w0 = ld_cs_u4(&wp[i]);
-        uint4 w1 = ld_cs_u4(&wp[i + 32]);
-        float xf0[8], wf0[8], xf1[8], wf1[8];
-        unpack8(x0, xf0); unpack8(w0, wf0);
-        unpack8(x1, xf1); unpack8(w1, wf1);
+        uint4 w0 = ld_cs_u4(&wp0[i]);
+        uint4 w1 = has_n1 ? ld_cs_u4(&wp1[i]) : make_uint4(0u, 0u, 0u, 0u);
+        float xf[8], wf0[8], wf1[8];
+        unpack8(x0, xf);
+        unpack8(w0, wf0);
         #pragma unroll
-        for (int t = 0; t < 8; ++t) acc = fmaf(xf0[t], wf0[t], acc);
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) acc = fmaf(xf1[t], wf1[t], acc);
+        for (int t = 0; t < 8; ++t) acc0 = fmaf(xf[t], wf0[t], acc0);
+        if (has_n1) {
+            unpack8(w1, wf1);
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) acc1 = fmaf(xf[t], wf1[t], acc1);
+        }
     }
-    for (; i < k8; i += 32) {
-        uint4 x0 = __ldg(&xp[i]);
-        uint4 w0 = ld_cs_u4(&wp[i]);
-        float xf0[8], wf0[8];
-        unpack8(x0, xf0); unpack8(w0, wf0);
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) acc = fmaf(xf0[t], wf0[t], acc);
-    }
-    acc = warp_sum(acc);
+    acc0 = warp_sum(acc0);
+    if (has_n1) acc1 = warp_sum(acc1);
     if (lane == 0) {
-        if constexpr (HAS_BIAS) acc += __bfloat162float(bias[n]);
-        if constexpr (std::is_same_v<OutT, float>) y[n] = acc;
-        else y[n] = __float2bfloat16_rn(acc);
+        if constexpr (HAS_BIAS) acc0 += __bfloat162float(bias[n0]);
+        if constexpr (std::is_same_v<OutT, float>) y[n0] = acc0;
+        else y[n0] = __float2bfloat16_rn(acc0);
+        if (has_n1) {
+            if constexpr (HAS_BIAS) acc1 += __bfloat162float(bias[n0 + 1]);
+            if constexpr (std::is_same_v<OutT, float>) y[n0 + 1] = acc1;
+            else y[n0 + 1] = __float2bfloat16_rn(acc1);
+        }
     }
 }
 
@@ -332,7 +334,8 @@ void k_split_qkvl_norm_rope(
 // ============================================================================
 
 // Small-M (M <= 16) fused Q_b split + Q_pe RoPE + Q_nope @ W_UK[H, 512, 192]^T -> Q_abs[M, H, 512]
-__global__ __launch_bounds__(128)
+// 2 rank outputs per warp (8 outputs/CTA) -> 2x fewer q_b loads & 2x higher MLP!
+__global__ __launch_bounds__(128, 6)
 void k_mla_q_absorb_rope_small(
     const __nv_bfloat16* __restrict__ q_b,      // [M, H, 256]
     const __nv_bfloat16* __restrict__ w_uk,     // [H, 512, 192]
@@ -341,17 +344,16 @@ void k_mla_q_absorb_rope_small(
     __nv_bfloat16* __restrict__ q_pe,           // [M, H, 64]
     int M, int H, int pos_offset)
 {
-    // Grid: (512 / 4 = 128, H, M) -> 4 rank outputs per CTA (4 warps x 32 lanes), K=192 (24 uint4s!)
+    // Grid: (512 / 8 = 64, H, M) -> 8 rank outputs per CTA (4 warps x 2 ranks)
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 4 + warp;
+    const int r0 = blockIdx.x * 8 + warp * 2;
     const int h = blockIdx.y;
     const int m = blockIdx.z;
     if (h >= H || m >= M) return;
 
     const __nv_bfloat16* q_row = q_b + (static_cast<size_t>(m) * H + h) * kQkHeadDim;
 
-    // First CTA of each (h, m) applies interleaved RoPE to q_pe[m, h, 64]
     if (blockIdx.x == 0 && threadIdx.x < 32) {
         const int pair = threadIdx.x;
         const float pos = static_cast<float>(pos_offset + m);
@@ -364,21 +366,27 @@ void k_mla_q_absorb_rope_small(
         dst_pe[pair * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
     }
 
-    if (r >= kKvLoraRank) return;
-    // K = 192 -> 24 uint4s (lanes 0..23 each load 1 uint4 -> ZERO loop overhead!!)
-    float acc = 0.0f;
+    if (r0 >= kKvLoraRank) return;
+    float acc0 = 0.0f, acc1 = 0.0f;
     if (lane < 24) {
-        const uint4 qv = reinterpret_cast<const uint4*>(q_row)[lane];
-        const uint4 wv = ld_cs_u4(reinterpret_cast<const uint4*>(w_uk) +
-                                  (static_cast<size_t>(h) * kKvLoraRank + r) * 24 + lane);
-        float qf[8], wf[8];
-        unpack8(qv, qf); unpack8(wv, wf);
+        const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_row) + lane);
+        const uint4* wbase = reinterpret_cast<const uint4*>(w_uk) + (static_cast<size_t>(h) * kKvLoraRank + r0) * 24;
+        const uint4 wv0 = ld_cs_u4(&wbase[lane]);
+        const uint4 wv1 = ld_cs_u4(&wbase[24 + lane]);
+        float qf[8], wf0[8], wf1[8];
+        unpack8(qv, qf); unpack8(wv0, wf0); unpack8(wv1, wf1);
         #pragma unroll
-        for (int t = 0; t < 8; ++t) acc = fmaf(qf[t], wf[t], acc);
+        for (int t = 0; t < 8; ++t) {
+            acc0 = fmaf(qf[t], wf0[t], acc0);
+            acc1 = fmaf(qf[t], wf1[t], acc1);
+        }
     }
-    acc = warp_sum(acc);
+    acc0 = warp_sum(acc0);
+    acc1 = warp_sum(acc1);
     if (lane == 0) {
-        q_abs[(static_cast<size_t>(m) * H + h) * kKvLoraRank + r] = __float2bfloat16_rn(acc);
+        size_t o = (static_cast<size_t>(m) * H + h) * kKvLoraRank + r0;
+        q_abs[o]     = __float2bfloat16_rn(acc0);
+        q_abs[o + 1] = __float2bfloat16_rn(acc1);
     }
 }
 
@@ -435,42 +443,53 @@ void k_transpose_hm_gate_mh(
 }
 
 // Small-M (M <= 16) fused Out_lat[M, H, 512] @ W_UV[H, 256, 512]^T * sigmoid(gate[M, H, 256]) -> Attn_out[M, H, 256]
-__global__ __launch_bounds__(128)
+// 2 output dims per warp (8 dims/CTA) -> 2x fewer out_lat loads & 2x higher MLP!
+__global__ __launch_bounds__(128, 6)
 void k_mla_v_unembed_gate_small(
-    const __nv_bfloat16* __restrict__ out_lat, // [M, H, 512]
-    const __nv_bfloat16* __restrict__ w_uv,    // [H, 256, 512]
-    const __nv_bfloat16* __restrict__ gate,    // [M, H, 256]
-    __nv_bfloat16* __restrict__ attn_out,      // [M, H, 256]
+    const __nv_bfloat16* __restrict__ out_lat,
+    const __nv_bfloat16* __restrict__ w_uv,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ attn_out,
     int M, int H)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int d = blockIdx.x * 4 + warp;
+    const int d0 = blockIdx.x * 8 + warp * 2;
     const int h = blockIdx.y;
     const int m = blockIdx.z;
-    if (d >= kVHeadDim || h >= H || m >= M) return;
+    if (d0 >= kVHeadDim || h >= H || m >= M) return;
 
-    // K = 512 -> 64 uint4s -> 2 iterations per lane!
     const uint4* lp = reinterpret_cast<const uint4*>(out_lat) + (static_cast<size_t>(m) * H + h) * 64;
-    const uint4* wp = reinterpret_cast<const uint4*>(w_uv) + (static_cast<size_t>(h) * kVHeadDim + d) * 64;
+    const uint4* wp0 = reinterpret_cast<const uint4*>(w_uv) + (static_cast<size_t>(h) * kVHeadDim + d0) * 64;
+    const uint4* wp1 = wp0 + 64;
 
     uint4 l0 = __ldg(&lp[lane]);
     uint4 l1 = __ldg(&lp[lane + 32]);
-    uint4 w0 = ld_cs_u4(&wp[lane]);
-    uint4 w1 = ld_cs_u4(&wp[lane + 32]);
-    float lf0[8], wf0[8], lf1[8], wf1[8];
-    unpack8(l0, lf0); unpack8(w0, wf0);
-    unpack8(l1, lf1); unpack8(w1, wf1);
-    float acc = 0.0f;
+    uint4 w00 = ld_cs_u4(&wp0[lane]), w01 = ld_cs_u4(&wp0[lane + 32]);
+    uint4 w10 = ld_cs_u4(&wp1[lane]), w11 = ld_cs_u4(&wp1[lane + 32]);
+    float lf0[8], lf1[8], wf[8];
+    unpack8(l0, lf0); unpack8(l1, lf1);
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    unpack8(w00, wf);
     #pragma unroll
-    for (int t = 0; t < 8; ++t) acc = fmaf(lf0[t], wf0[t], acc);
+    for (int t = 0; t < 8; ++t) acc0 = fmaf(lf0[t], wf[t], acc0);
+    unpack8(w01, wf);
     #pragma unroll
-    for (int t = 0; t < 8; ++t) acc = fmaf(lf1[t], wf1[t], acc);
-    acc = warp_sum(acc);
+    for (int t = 0; t < 8; ++t) acc0 = fmaf(lf1[t], wf[t], acc0);
+    unpack8(w10, wf);
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc1 = fmaf(lf0[t], wf[t], acc1);
+    unpack8(w11, wf);
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc1 = fmaf(lf1[t], wf[t], acc1);
+
+    acc0 = warp_sum(acc0);
+    acc1 = warp_sum(acc1);
     if (lane == 0) {
-        size_t oidx = (static_cast<size_t>(m) * H + h) * kVHeadDim + d;
-        float g = __bfloat162float(gate[oidx]);
-        attn_out[oidx] = __float2bfloat16_rn(acc * sigmoid_f32(g));
+        size_t oidx = (static_cast<size_t>(m) * H + h) * kVHeadDim + d0;
+        attn_out[oidx]     = __float2bfloat16_rn(acc0 * sigmoid_f32(__bfloat162float(gate[oidx])));
+        attn_out[oidx + 1] = __float2bfloat16_rn(acc1 * sigmoid_f32(__bfloat162float(gate[oidx + 1])));
     }
 }
 
@@ -486,7 +505,7 @@ void launch_bf16_linear(
     cublasHandle_t cublas, cudaStream_t stream)
 {
     if (M == 1) {
-        int blocks = (N + 3) / 4;
+        int blocks = (N + 7) / 8;
         if (d_bias) k_bf16_gemv_m1<__nv_bfloat16, true><<<blocks, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, N, K);
         else        k_bf16_gemv_m1<__nv_bfloat16, false><<<blocks, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, N, K);
     } else if (M <= 16) {
@@ -517,7 +536,7 @@ void launch_bf16_linear_f32_out(
     cublasHandle_t cublas, cudaStream_t stream)
 {
     if (M == 1) {
-        k_bf16_gemv_m1<float, false><<<(N + 3) / 4, 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, N, K);
+        k_bf16_gemv_m1<float, false><<<(N + 7) / 8, 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, N, K);
     } else if (M <= 8) {
         constexpr int MT = 8;
         dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
@@ -563,7 +582,7 @@ void launch_mla_q_absorb_rope(
     cudaStream_t stream)
 {
     if (M <= 16) {
-        k_mla_q_absorb_rope_small<<<dim3(kKvLoraRank / 4, H, M), 128, 0, stream>>>(
+        k_mla_q_absorb_rope_small<<<dim3(kKvLoraRank / 8, H, M), 128, 0, stream>>>(
             d_q_b, d_w_uk, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset);
     } else {
         // Native [H, M, D] prefill layout — ZERO transposes needed before FlashMLA!
@@ -591,7 +610,7 @@ void launch_mla_v_unembed_gate(
     cudaStream_t stream)
 {
     if (M <= 16) {
-        k_mla_v_unembed_gate_small<<<dim3(kVHeadDim / 4, H, M), 128, 0, stream>>>(
+        k_mla_v_unembed_gate_small<<<dim3(kVHeadDim / 8, H, M), 128, 0, stream>>>(
             d_out_lat, d_w_uv, d_gate, d_attn_out, M, H);
     } else {
         // Native [H, M, 512] input straight from FlashMLA -> cuBLAS StridedBatched -> fused transpose+gate!
