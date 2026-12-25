@@ -23,7 +23,9 @@ Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4** on 
     - Zero-spill **`2 CTAs/SM` 32-Head Sparse DSA FP8 `m16n8k32` FlashMLA** (`47.2 KiB` SMEM via 2-half `kOffSc` VT pipeline, deterministic `-1` tile compaction)
     - **Persistent-SMEM Weight NVFP4 TC MoE Down** (`k_moe_tc_down_persist<3/6>`, 4-`n_tile` L2 swizzle, Blackwell `red.relaxed.gpu.global.add.v4.f32`)
   - **Direct ConnectX-7 RoCEv2 Transport**: Switchless 2-hop 4×200GbE (`800 Gbps`/node) on `TP=4` and dual-rail 400GbE on `TP=2`, with lock-free trailer-poll active-spin proxy
-- **Zero-Dependency HTTP/1.1 + SSE Server (`hy41_serve`):** OpenAI `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`: `no_think` / `low` / `medium` / `high` with `reasoning_content`), `/v1/completions`, Anthropic `/v1/messages` (streaming & non-streaming), `/health`, `/v1/models`, and automatic multi-turn prefix-cache reuse.
+- **Zero-Dependency Production Agent HTTP/1.1 + SSE Server (`hy41_serve`):**
+  - OpenAI `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`: `no_think`/`low`/`medium`/`high` + `chat_template_kwargs.enable_thinking`), stateful **`/v1/responses`** (`POST`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`, `previous_response_id` history stitching, `instructions`, `store`, bounded LRU), `/v1/completions`, Anthropic `/v1/messages` (streaming & non-streaming, exact `stop_sequence`, `thinking: {type: "disabled"}`), `/health`, `/v1/models`, and automatic multi-turn prefix-cache reuse.
+  - **Compiled JSON Schema FSM + 256-Slot FNV-1a Bitmask LRU** (`response_format` / `text.format` with post-`</think:opensource>` activation), **`O(N)` `SpecialTokenTrie`** (zero BPE quadratic DoS), **4 ms Zero-Overhead Smooth SSE Token Pacer**, **`io_uring` 15 s poll timeout + `IORING_OP_ASYNC_CANCEL`**, and per-client disconnect / 30 s I/O timeout engine release.
 
 ---
 
@@ -159,3 +161,9 @@ curl http://127.0.0.1:8000/v1/messages \
     "messages": [{"role": "user", "content": "Write a C++17 SPSC ring buffer."}]
   }'
 ```
+
+---
+
+## Community Contributors
+
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#68, #78, #80, #81, #83, #96, #97, #100`: exact `temperature > 0` speculative residual redraw, >512-token SWA multi-row ring fix, `--max-seq` prompt limit guard, full JSON parser, SWA overwritten-prefix reuse guard, thinking/finish-reason/UTF-8/BPE/`--host localhost` hardening, sparse attention barrier, atomic pack headers, launcher switches, and disconnected/stalled client engine release.

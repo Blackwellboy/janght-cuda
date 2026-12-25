@@ -6,7 +6,7 @@ Prebuilt stripped dual-architecture (`sm_120a;sm_121a`) `aarch64` binaries ship 
 
 - **Lossless & Bit-Exact Deterministic:** `1,024`-token NLL = **`1.287170`** (`<= 1.2887` BF16 baseline), zero-duplication `DCP=4` exact **`ΔNLL = 0.000000`**, `8,192`-token NLL = **`0.165449`**, `100%` `0`-ULP `PARITY_PROSE_128=PASS` between AR and DFlash2, `100%` `exact_0ulp=PASS` Prefix Cache Replay (`1.75–2.19 ms` TTFT up to `15,461×` speedup), `0` compiler warnings, `0` register spills across `sm_120a` and `sm_121a`.
 - **Zero-Duplication `DCP=4` Exact BF16 KV + Indexer Sharding:** Only **`0.16 / 0.25 / 0.43 / 0.79 GiB/Spark`** at `4K / 8K / 16K / 32K` (`5.87 GiB/Spark` at `256K`) with zero KV loss and zero duplication across ranks.
-- **Native OpenAI HTTP/1.1 + SSE API (`glm54_serve`):** Zero external dependencies — includes exact HuggingFace `tokenizer.json` Byte-Level BPE (`cl100k` regex), `/health`, `/v1/models`, `/tokenize`, `/v1/chat/completions` (streaming SSE & non-streaming), `/v1/completions`, `<think>...</think>` -> `reasoning_content`, native OpenAI `tools` -> `<tools>` / `<tool_call>` -> structured `tool_calls` JSON, and exact prefix cache telemetry (`cached_tokens`).
+- **Zero-Dependency Production Agent HTTP/1.1 + SSE Server (`glm54_serve`):** Includes exact HuggingFace `tokenizer.json` Byte-Level BPE (`cl100k` regex) with **`O(N)` `SpecialTokenTrie`**, `/health`, `/v1/models`, `/tokenize`, `/v1/chat/completions` (streaming SSE & non-streaming), stateful **`/v1/responses`** (`POST`, `GET/{id}`, `DELETE/{id}`, `previous_response_id`, `instructions`, `store`, bounded LRU), Anthropic **`/v1/messages`** (exact `stop_sequence`), `/v1/completions`, **Compiled JSON Schema FSM + 256-slot FNV-1a Bitmask LRU** (`response_format` / `text.format` with post-`</think>` activation), **4 ms Zero-Overhead Smooth SSE Token Pacer**, `<think>...</think>` -> `reasoning_content`, native OpenAI `tools` -> `<tools>` / `<tool_call>` -> structured `tool_calls` JSON, exact prefix cache telemetry (`cached_tokens`), and disconnected/stalled client 30 s I/O timeout + clean `SIGTERM` shutdown.
 
 ---
 
@@ -89,7 +89,13 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 2. **4× Query-Sharded 2-Query-Per-CTA Bank-Conflict-Free Prefill Indexer (`k_indexer_scores_tc_2q`):** `[32][136]` padded SMEM (zero bank conflicts), `2×` fewer `k_cache` loads with K-fragment register reuse, and zero-traffic `tk_dst` AllGather elision under all-layer Ulysses-4 (`idx` `326.7 -> 104.9 ms` at `16K`, `3.1×` faster, `0`-ULP bit-exact).
 3. **Full-Range `UE8M0` Block-32 OCP `MXFP8` (`VEC32_UE8M0`) Wide Attention Prefill GEMMs:** `q_b` (`4096×2048`) and `o_proj` (`6144×4096`) across all 106 effective layers (`-150 ms`/4K chunk, strictly lossless `1K NLL = 1.287170 <= 1.2887` BF16).
 4. **Zero-Bank-Conflict `256×64` NVFP4 W4A4 TC MoE + Fused `i32` RoCE AllReduce:** `q4 ^ ((row >> 1) & 3)` conflict-free SMEM swizzle, `2 CTAs/SM` 63-reg `0`-spill `tc_dn` (`579 -> 434 ms`), and MoE `sh_down + i32` reduce fused directly into 4-chunk `PIPE-4` MXFP8 RoCE AllReduce (`red` `83.5 -> 0.1 ms`).
-5. **Native TP=4 `Inferact/GLM-5.4-DFlash2` Speculative Decoding:** `INT6-G32` drafter linear projections, fused `conv1 + add + rmsnorm`, split-8 Top-16 + 2-digit BPE counter SAM, silicon-calibrated adaptive `choose_verify_k`, and in-graph GPU argmax AllGather (`draft = 4.39 ms`, `verify = 98.7 ms`, `0`-ULP greedy parity).
+5. **Native TP=4 `Inferact/GLM-5.4-DFlash2` Speculative Decoding & Zero-Drain Comm Sync:** `INT6-G32` drafter linear projections, fused `conv1 + add + rmsnorm`, split-8 Top-16 + 2-digit BPE counter SAM, silicon-calibrated adaptive `choose_verify_k`, in-graph GPU argmax AllGather (`draft = 4.39 ms`, `verify = 98.7 ms`, `0`-ULP greedy parity), and event-based `sync_stream_or_event` RoCE synchronization with single-CTA acquire/release ordering (`28/28` kernel tests PASS, `0` warnings / `0` spills across `sm_120a;sm_121a`).
+
+---
+
+## Community Contributors
+
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#85, #86, #91, #101`: malformed-request infinite-loop fix, HTTP error on refused engine requests, streamed tool calls, prefix reuse, request fields, atomic packs, and disconnected/stalled client engine release + `SIGTERM` wakeup.
 
 ---
 

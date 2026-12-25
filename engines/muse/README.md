@@ -19,7 +19,7 @@ Native zero-framework C++/CUDA Blackwell (`sm_121a` DGX Spark GB10 & `sm_120a` R
   - 4-cols/warp, 32-cols/CTA `64`-element-group SMEM-X DP4A with coalesced `ld_stream_u4` across **all bit widths `{2, 3, 4, 5, 6, 8}`** and bijective bank-conflict-free XOR SMEM swizzles (**0 warnings, 0 bytes stack frame, 0 register spills** across EVERY kernel on both `sm_120a` and `sm_121a`).
   - Unified single-PRMT DP4A kernel for `JANGH2` (`M = 1..16`), two-width fused `Gate(3b) + Up(2b) + SwiGLU` for `JANG_2D-CRACK`, and fused `Q+K+V+AttnGate` / `KV` projections.
 - **202.9 TFLOPS Row-Scaled FP8 E4M3 Cold Prefill & Zero-Bubble PIPE-4 MXFP8 AllReduce (`muse_fp8_prefill.cu`, `muse_comm_kernels.cu`):**
-  - `cublasLt` row-scaled FP8 GEMMs with 3-slot `d_sw[3]` asynchronous dequant stream overlapping **415/416 weight dequantizations** behind compute/attention/RoCE.
+  - `cublasLt` row-scaled FP8 GEMMs with 1-cycle PTX `cvt.rn.satfinite.e4m3x2.f32` quantization, streaming `st.global.cs.v4.u32` weight dequant/comm stores, and 3-slot `d_sw[3]` asynchronous dequant stream overlapping **415/416 weight dequantizations** behind compute/attention/RoCE.
   - **Single-Pass SMEM-Cached Fused `SwiGLU → Row-FP8`** (`s_act[10240]` = 20 KiB for `TP=2/4`, computing `silu(g)*u` + H32 once), **Fused Raw `c0 * sx * sw` Prefill AllReduce** (eliminating `d_o` BF16 DRAM round-trips), and **128B-Coalesced `uint4` (`st_wt_u4`/`ld_cv_u4`) Full-Range `UE8M0` Block-32 MXFP8 `RS4+AG4` (TP=4) / Exchange (TP=2)** pipelined across 4 slots to overlap 100% of `stage`/`reduce`/`unpack` behind ConnectX-7 RDMA.
   - Blackwell BF16 Tensor Core (`mma.sync m16n8k16`) **`GQA-16` (`TP=1/2`), `GQA-8` (`TP=4`), and `GQA-4` Non-Causal (`DFlash2`)** FlashAttention + Shared-KV Split-KV attention with chunk-safe SWA ring capacity (`sliding_window + max_chunk + 64`) scaling cleanly through `32K–262K+` context.
 - **Switchless 2-Hop 800Gbps ConnectX-7 RoCEv2 Ring & Distributed CUDA Graphs (`muse_comm.cpp`):**
@@ -54,7 +54,7 @@ All 3 DFlash2 models verified **`128/128` (synthetic) & `256/256` (real Prose & 
 
 | Model (`1×` Spark `TP=1`) | Pure AR | DFlash2 `T = 0` | DFlash2 `T = 1.0` | Cold Prefill `2K / 8K / 16K / 32K` | Prefix `2048 + 1` |
 |---|---:|---:|---:|---|---|
-| **`JANG_6M`** (`23.55 + 1.67 GiB`) | **9.09 tok/s** | **67.07 tok/s** (`7.38×`) | **14.48 tok/s** (`1.60×`) | **`2,110 / 2,105 / 2,027 / 1,857 tok/s`** | `983 → 117.0 ms` |
+| **`JANG_6M`** (`23.55 + 1.67 GiB`) | **9.12 tok/s** | **67.22 tok/s** (`7.37×`) | **14.48 tok/s** (`1.60×`) | **`2,111 / 2,113 / 2,049 / 1,905 tok/s`** | `983 → 117.0 ms` |
 | **`JANG_4M`** (`18.72 + 1.67 GiB`) | **11.39 tok/s** | **62.32 tok/s** (`5.47×`) | **16.69 tok/s** (`1.47×`) | **`2,161 / 2,158 / 2,087 / 1,913 tok/s`** | `952 → 94.4 ms` |
 | **`JANGH2`** (`12.09 + 1.67 GiB`) | **17.53 tok/s** | **76.73 tok/s** (`4.38×`) | **31.36 tok/s** (`1.79×`) | **`2,204 / 2,196 / 2,123 / 1,934 tok/s`** | `942 → 62.8 ms` |
 | **`JANG_2D-CRACK`** (`12.03 GiB`) | **16.49 tok/s** | — | — | **`2,295 / 2,227 / 2,152 / 1,975 tok/s`** | `900 → 65.7 ms` |
@@ -106,9 +106,9 @@ cd engines/muse
 
 Prebuilt stripped dual-arch (`sm_120a;sm_121a`) `aarch64` DGX Spark binaries ship in `bin/dgx-spark/`.
 
-## API Examples (OpenAI & Anthropic Streaming SSE)
+## API Examples (Production Agent OpenAI & Anthropic Streaming SSE)
 
-The HTTP server implements Muse-Glimmer's exact `chat_template.jinja` (`reasoning_effort`: `low`, `medium`, `high`, `xhigh`), routes `to=self` to OpenAI `reasoning_content` / Anthropic `thinking`, routes `to=user` to `content` / `text`, and parses `<atem:function_calls>` into OpenAI `tool_calls` / Anthropic `tool_use`.
+The HTTP server implements Muse-Glimmer's exact `chat_template.jinja` (`reasoning_effort`: `low`, `medium`, `high`, `xhigh`), routes `to=self` to OpenAI `reasoning_content` / Anthropic `thinking`, routes `to=user` to `content` / `text`, parses `<atem:function_calls>` into OpenAI `tool_calls` / Anthropic `tool_use`, and includes full Production Agent APIs: **`O(N)` `SpecialTokenTrie`**, **Compiled JSON Schema FSM + 256-slot FNV-1a Bitmask LRU** (activating automatically after `to=self` reasoning), stateful **`/v1/responses`** (`POST`, `GET/{id}`, `DELETE/{id}`, `previous_response_id`, `instructions`, `store`, bounded LRU), exact Anthropic **`stop_sequence`**, and a **4 ms Zero-Overhead Smooth SSE Token Pacer**.
 
 ```bash
 # OpenAI Chat Completions (Streaming SSE + Reasoning Effort)
@@ -137,3 +137,7 @@ curl -N http://erics-dgx-spark.local:8000/v1/messages \
     "messages": [{"role": "user", "content": "Write a 3-line Python function fib(n)."}]
   }'
 ```
+
+## Community Contributors
+
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#84, #95`: clean KV context-limit stop guard, lost-backend error reporting, null/optional tool arguments, stop strings, and streaming usage reporting.

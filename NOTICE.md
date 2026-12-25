@@ -51,10 +51,10 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
   the 2D axial RoPE dimension pairing bug in `engines/ds41j/src/kernels/ds41j_vision.cu`
   (`(d, d + 32)` half-split matching DeepSeek-V4.1's reference `vision.py`),
   restoring verbatim OCR and fine spatial detail in native 1214 Vision inference.
-- **`@Blackwellboy`** *(co-authored with Claude Opus 5.5)* —
-  [PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged)
-  and **PRs #35–#54** (reviewed, adapted onto our clean-room `janght-serve` &
-  `ds41j` runtime, and verified on real silicon):
+- **`@Blackwellboy`** *(co-authored with Claude Opus / Claude Code)* —
+  [PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged),
+  **PRs #35–#66**, and **PRs #68–#101** (84 PRs reviewed, adapted, and verified
+  across `ds41j`, `hy41`, `glm54`, and `muse` on real DGX Spark silicon):
   - **PRs #13–#32:** short-prompt decode-path MoE (#13), 8192-token 2× Spark
     prefill chunks (#14), 1-token prompt-cache parity fix (#15), Spark UMA
     160-checkpoint pool cap (#16), TCP control spin-poll (#17), RDMA decode-step
@@ -85,6 +85,18 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
     consensus check (#52), `DS41_COMPLETION_TAIL` repeat-prompt auto cache
     breakpoint & 1-point trim (#53), and `DS41J_ANSWER_TURNS` decode
     interleaving during long prefill (#54).
+  - **PRs #55–#66:** 4×/2× DSpark startup consensus vote (#55), non-finite router
+    top-k guard (#56), Engram startup validation & short-read retry (#57),
+    prompt-endpoint checkpoint capture (#58), nested DSML tool markup & UTF-8
+    boundary fix (#59), per-Spark own-row local Engram (`DS41J_ENGRAM_OWN`) (#60),
+    `io_uring` partial-ring fallback & diagnostics (#61), Layer-14 Engram
+    read-failure guard (#62), `pidfd`-verified `janght-spark` lifecycle (`spark_pid.py`)
+    (#63), opt-in `DS41J_PF_ALIGN` tail alignment (#64), `DS41_COMPLETION_TAIL=0`
+    default (#65), and 16 GiB free-RAM threshold for 16K prefill chunks (#66).
+  - **PRs #68–#101:** 32 reliability, API, parity, and concurrency PRs across
+    `ds41j`/`janght-serve` (#69, #70, #72, #74, #75, #76, #77, #79, #82, #87,
+    #88, #89, #90, #92, #93, #94, #98, #99), `hy41` (#68, #78, #80, #81, #83,
+    #96, #97, #100), `glm54` (#85, #86, #91, #101), and `muse` (#84, #95).
 
 ---
 
