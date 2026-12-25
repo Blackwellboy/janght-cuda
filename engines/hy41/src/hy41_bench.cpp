@@ -110,8 +110,8 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\n====================================================================\n");
-    std::printf("  Hy4.1-flash Native Blackwell Benchmark | TP=%d | DFly2.1=%s (K=%d)\n",
-                cfg.world_size, engine.has_dfly2() ? "ON" : "OFF", cfg.dfly_draft_k);
+    std::printf("  Hy4.1-flash Native Blackwell Benchmark | TP=%d | DFly2.1=%s (K=%d, conf=%.2f)\n",
+                cfg.world_size, engine.has_dfly2() ? "ON" : "OFF", cfg.dfly_draft_k, cfg.dfly_conf_stop);
     std::printf("====================================================================\n");
 
     auto make_user_msg = [](std::string s) {

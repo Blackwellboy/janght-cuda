@@ -297,14 +297,15 @@ bool Hy41Engine::dfly2_propose(
         dfly_ws_->d_base_logits, draft_k, weights_.vocab_loc(), kHidden, cublas_, stream_);
 
     // 6. Sequential rank-128 Logit Correction + Confidence Head + Token Selection for step = 0..draft_k-1
-    //    GREEDY FAST PATH (no conf-stop): 100% ON-GPU with ZERO host syncs between steps 0..draft_k-1!!
+    //    GREEDY FAST PATH: keeps prev_tok 100% ON-GPU! When conf_stop > 0, checks confidence BEFORE
+    //    lc_out_w (30 MiB GEMV) + argmax + RoCEv2 AllGather and skips step-0 host sync completely!
     out_draft_toks.clear();
     if (out_draft_probs) out_draft_probs->clear();
     const bool greedy = (temperature <= 1e-6f);
-    const bool use_gpu_loop = greedy && (cfg_.dfly_conf_stop <= 0.0f);
 
-    if (use_gpu_loop) {
+    if (greedy) {
         HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->d_prev_tok, &anchor_tok, 4, cudaMemcpyHostToDevice, stream_));
+        int out_len = 0;
         for (int step = 0; step < draft_k; ++step) {
             const __nv_bfloat16* h_slot = dfly_ws_->d_h + static_cast<size_t>(step) * kHidden;
             float* slot_logits = dfly_ws_->d_base_logits + static_cast<size_t>(step) * weights_.vocab_loc();
@@ -324,6 +325,20 @@ bool Hy41Engine::dfly2_propose(
                 kernels::launch_bf16_linear(
                     dfly_ws_->d_lc_mid, reinterpret_cast<const __nv_bfloat16*>(DF.lc_dn_w), nullptr,
                     dfly_ws_->d_lc_feat, 1, kDflyLcRank, kDflyLcInter, cublas_, stream_);
+
+                // Adaptive confidence early exit BEFORE 30 MiB lc_out_w + argmax + RoCEv2 AllGather!
+                // h_slot & d_lc_feat are bit-identical on all TP ranks -> 100% lockstep safe!
+                if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && DF.conf_b && step > 0) {
+                    kernels::launch_dfly_confidence_scalar(
+                        h_slot, dfly_ws_->d_lc_feat,
+                        reinterpret_cast<const __nv_bfloat16*>(DF.conf_w),
+                        reinterpret_cast<const __nv_bfloat16*>(DF.conf_b),
+                        dfly_ws_->d_conf_prob, stream_);
+                    HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_conf, dfly_ws_->d_conf_prob, 4, cudaMemcpyDeviceToHost, stream_));
+                    HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    if (dfly_ws_->h_conf[0] < cfg_.dfly_conf_stop) break;
+                }
+
                 kernels::launch_bf16_gemv_f32_accum(
                     dfly_ws_->d_lc_feat, reinterpret_cast<const __nv_bfloat16*>(DF.lc_out_w),
                     slot_logits, reinterpret_cast<const __nv_bfloat16*>(DF.lc_slot_scale) + step,
@@ -336,12 +351,15 @@ bool Hy41Engine::dfly2_propose(
             } else {
                 kernels::launch_dfly_argmax_to_tok(dfly_ws_->d_am_loc, 1, dfly_ws_->d_prev_tok, dfly_ws_->d_draft_out + step, stream_);
             }
+            ++out_len;
         }
-        HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_draft_out, dfly_ws_->d_draft_out, static_cast<size_t>(draft_k) * 4, cudaMemcpyDeviceToHost, stream_));
-        HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        out_draft_toks.assign(dfly_ws_->h_draft_out, dfly_ws_->h_draft_out + draft_k);
+        if (out_len > 0) {
+            HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_draft_out, dfly_ws_->d_draft_out, static_cast<size_t>(out_len) * 4, cudaMemcpyDeviceToHost, stream_));
+            HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            out_draft_toks.assign(dfly_ws_->h_draft_out, dfly_ws_->h_draft_out + out_len);
+        }
     } else {
-        std::vector<float> host_logits(greedy ? 0 : kVocab);
+        std::vector<float> host_logits(kVocab);
         SamplingParams sp;
         sp.temperature = temperature;
         sp.top_p = top_p;
@@ -367,10 +385,6 @@ bool Hy41Engine::dfly2_propose(
                 kernels::launch_bf16_linear(
                     dfly_ws_->d_lc_mid, reinterpret_cast<const __nv_bfloat16*>(DF.lc_dn_w), nullptr,
                     dfly_ws_->d_lc_feat, 1, kDflyLcRank, kDflyLcInter, cublas_, stream_);
-                kernels::launch_bf16_gemv_f32_accum(
-                    dfly_ws_->d_lc_feat, reinterpret_cast<const __nv_bfloat16*>(DF.lc_out_w),
-                    slot_logits, reinterpret_cast<const __nv_bfloat16*>(DF.lc_slot_scale) + step,
-                    weights_.vocab_loc(), kDflyLcRank, stream_);
 
                 if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && DF.conf_b && step > 0) {
                     kernels::launch_dfly_confidence_scalar(
@@ -379,39 +393,27 @@ bool Hy41Engine::dfly2_propose(
                         reinterpret_cast<const __nv_bfloat16*>(DF.conf_b),
                         dfly_ws_->d_conf_prob, stream_);
                     HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_conf, dfly_ws_->d_conf_prob, 4, cudaMemcpyDeviceToHost, stream_));
+                    HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    if (dfly_ws_->h_conf[0] < cfg_.dfly_conf_stop) break;
                 }
+
+                kernels::launch_bf16_gemv_f32_accum(
+                    dfly_ws_->d_lc_feat, reinterpret_cast<const __nv_bfloat16*>(DF.lc_out_w),
+                    slot_logits, reinterpret_cast<const __nv_bfloat16*>(DF.lc_slot_scale) + step,
+                    weights_.vocab_loc(), kDflyLcRank, stream_);
             }
 
             int32_t chosen = 0;
             float prob = 1.0f;
-            if (greedy) {
-                kernels::launch_local_argmax_f32(slot_logits, dfly_ws_->d_am_loc, 1, weights_.vocab_loc(), weights_.vocab_off(), stream_);
-                if (cfg_.world_size > 1) {
-                    comm_.ring_allgather_raw(dfly_ws_->d_am_loc, dfly_ws_->d_am_all, sizeof(kernels::ArgmaxPair), stream_);
-                    HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_am_all, dfly_ws_->d_am_all, cfg_.world_size * sizeof(kernels::ArgmaxPair), cudaMemcpyDeviceToHost, stream_));
-                } else {
-                    HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->h_am_all, dfly_ws_->d_am_loc, sizeof(kernels::ArgmaxPair), cudaMemcpyDeviceToHost, stream_));
-                }
-                HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-                float bv = -INFINITY;
-                for (int rk = 0; rk < cfg_.world_size; ++rk) {
-                    const auto& p = dfly_ws_->h_am_all[rk];
-                    if (p.val > bv || (p.val == bv && p.id < chosen)) { bv = p.val; chosen = p.id; }
-                }
+            if (cfg_.world_size > 1) {
+                comm_.ring_allgather_raw(slot_logits, dfly_ws_->d_full_logits, static_cast<size_t>(weights_.vocab_loc()) * sizeof(float), stream_);
+                HY41_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), dfly_ws_->d_full_logits, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             } else {
-                if (cfg_.world_size > 1) {
-                    comm_.ring_allgather_raw(slot_logits, dfly_ws_->d_full_logits, static_cast<size_t>(weights_.vocab_loc()) * sizeof(float), stream_);
-                    HY41_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), dfly_ws_->d_full_logits, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-                } else {
-                    HY41_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), slot_logits, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
-                }
-                HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
-                sample_token_from_logits(host_logits.data(), kVocab, sp, rng_state, chosen, &prob);
+                HY41_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), slot_logits, kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             }
+            HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            sample_token_from_logits(host_logits.data(), kVocab, sp, rng_state, chosen, &prob);
 
-            if (cfg_.dfly_conf_stop > 0.0f && DF.conf_w && step > 0 && dfly_ws_->h_conf[0] < cfg_.dfly_conf_stop) {
-                break;
-            }
             out_draft_toks.push_back(chosen);
             if (out_draft_probs) out_draft_probs->push_back(prob);
             prev_tok = chosen;

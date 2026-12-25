@@ -30,9 +30,9 @@ struct EngineConfig {
     int         max_seq_len    = 65536;
     int         prefill_chunk  = 4096;
     bool        enable_dfly2   = true;
-    int         dfly_draft_k   = 4;    // 1..7 (default 4: optimal MoE verify vs accept speedup on 512E LatentMoE!)
+    int         dfly_draft_k   = 7;    // 1..7 (adaptive with confidence_head early exit!)
     bool        dfly_fuse012   = true;
-    float       dfly_conf_stop = 0.0f; // >0 enables confidence-head adaptive early exit
+    float       dfly_conf_stop = 0.45f; // trained DFly2.1 confidence_head adaptive early exit (0=off)
     bool        enable_graphs  = true;
     bool        enable_engram  = true;
     size_t      engram_lru_mb  = 512;

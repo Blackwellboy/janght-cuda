@@ -30,6 +30,7 @@ PORT=8000
 TCP_PORT=29740
 MAX_SEQ=65536
 DRAFT_K=7
+CONF_STOP=0.45
 PEERS_STR="${HY41_PEERS:-rk1,rk2,rk3,rk4}"
 PEER_IPS_STR="${HY41_PEER_IPS:-10.10.100.1,10.10.100.2,10.10.100.3,10.10.100.4}"
 EXTRA_ARGS=()
@@ -44,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --tcp-port)   TCP_PORT="$2"; shift 2 ;;
     --max-seq)    MAX_SEQ="$2"; shift 2 ;;
     --draft-k)    DRAFT_K="$2"; shift 2 ;;
+    --conf-stop)  CONF_STOP="$2"; shift 2 ;;
     --hosts)      PEERS_STR="$2"; shift 2 ;;
     --peers)      PEER_IPS_STR="$2"; shift 2 ;;
     *)            EXTRA_ARGS+=("$1"); shift ;;
@@ -92,30 +94,32 @@ case "$CMD" in
   start)
     [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <2|4>"; exit 1; }
     PEERS_ARG="$(build_peers_arg)"
+    R0_PEER_IP="${IPS[1]:-${IPS[0]}}"
     E_ARG=()
     [[ -n "$ENGRAM_DIR" ]] && E_ARG=(--engram-dir "$ENGRAM_DIR")
 
     for ((r=1; r<TP; r++)); do
       h="${HOSTS[$r]}"
       echo "[hy41spark] Launching worker rank $r/$TP on $h..."
-      ssh -n "$h" "nohup $BIN_DIR/hy41_worker --pack $PACK_DIR ${E_ARG[*]} --rank $r --tp $TP --peers $PEERS_ARG --peer-ip ${IPS[0]} --tcp-port $TCP_PORT --max-seq $MAX_SEQ --draft-k $DRAFT_K </dev/null >/tmp/hy41_worker_r${r}.log 2>&1 &"
+      ssh -n "$h" "nohup $BIN_DIR/hy41_worker --pack $PACK_DIR ${E_ARG[*]} --rank $r --tp $TP --peers $PEERS_ARG --peer-ip ${IPS[0]} --tcp-port $TCP_PORT --max-seq $MAX_SEQ --draft-k $DRAFT_K --conf-stop $CONF_STOP </dev/null >/tmp/hy41_worker_r${r}.log 2>&1 &"
     done
     echo "[hy41spark] Launching Rank 0 server on :$PORT (TP=$TP)..."
-    exec "$BIN_DIR/hy41_serve" --pack "$PACK_DIR" "${E_ARG[@]}" --tp "$TP" --peers "$PEERS_ARG" --peer-ip "${IPS[0]}" --tcp-port "$TCP_PORT" --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" --port "$PORT" "${EXTRA_ARGS[@]}"
+    exec "$BIN_DIR/hy41_serve" --pack "$PACK_DIR" "${E_ARG[@]}" --tp "$TP" --peers "$PEERS_ARG" --peer-ip "$R0_PEER_IP" --tcp-port "$TCP_PORT" --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" --conf-stop "$CONF_STOP" --port "$PORT" "${EXTRA_ARGS[@]}"
     ;;
 
   bench)
     [[ -z "$PACK_DIR" ]] && { echo "Need --pack <dir> --tp <2|4>"; exit 1; }
     PEERS_ARG="$(build_peers_arg)"
+    R0_PEER_IP="${IPS[1]:-${IPS[0]}}"
     E_ARG=()
     [[ -n "$ENGRAM_DIR" ]] && E_ARG=(--engram-dir "$ENGRAM_DIR")
 
     for ((r=1; r<TP; r++)); do
       h="${HOSTS[$r]}"
       ssh -n "$h" "pkill -x hy41_worker 2>/dev/null || true" || true
-      ssh -n "$h" "nohup $BIN_DIR/hy41_worker --pack $PACK_DIR ${E_ARG[*]} --rank $r --tp $TP --peers $PEERS_ARG --peer-ip ${IPS[0]} --tcp-port $TCP_PORT --max-seq $MAX_SEQ --draft-k $DRAFT_K </dev/null >/tmp/hy41_worker_r${r}.log 2>&1 &"
+      ssh -n "$h" "nohup $BIN_DIR/hy41_worker --pack $PACK_DIR ${E_ARG[*]} --rank $r --tp $TP --peers $PEERS_ARG --peer-ip ${IPS[0]} --tcp-port $TCP_PORT --max-seq $MAX_SEQ --draft-k $DRAFT_K --conf-stop $CONF_STOP </dev/null >/tmp/hy41_worker_r${r}.log 2>&1 &"
     done
-    "$BIN_DIR/hy41_bench" --pack "$PACK_DIR" "${E_ARG[@]}" --tp "$TP" --peers "$PEERS_ARG" --peer-ip "${IPS[0]}" --tcp-port "$TCP_PORT" --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" "${EXTRA_ARGS[@]}"
+    "$BIN_DIR/hy41_bench" --pack "$PACK_DIR" "${E_ARG[@]}" --tp "$TP" --peers "$PEERS_ARG" --peer-ip "$R0_PEER_IP" --tcp-port "$TCP_PORT" --max-seq "$MAX_SEQ" --draft-k "$DRAFT_K" --conf-stop "$CONF_STOP" "${EXTRA_ARGS[@]}"
     ;;
 
   status)

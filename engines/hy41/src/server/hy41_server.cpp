@@ -443,6 +443,7 @@ int main(int argc, char** argv) {
         else if (a == "--tcp-port" && i + 1 < argc)    ecfg.comm_cfg.tcp_port = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc)     ecfg.max_seq_len = std::atoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc)     ecfg.dfly_draft_k = std::atoi(argv[++i]);
+        else if (a == "--conf-stop" && i + 1 < argc)   ecfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
         else if (a == "--no-dfly2")                    ecfg.enable_dfly2 = false;
         else if (a == "--no-engram")                   ecfg.enable_engram = false;
         else if (a == "--host" && i + 1 < argc)        scfg.host = argv[++i];
