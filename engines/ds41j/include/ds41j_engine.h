@@ -128,6 +128,7 @@ private:
         bool short_read = false;            // prompt short enough for the writing path's expert kernels (whole length, so caching cannot change it)
         bool mixed = false;                 // started from a saved point that holds written words
         int read_by(int seq_len) const { return (mixed || seq_len > prompt_len) ? 2 : (short_read ? 1 : 0); }
+        bool cut = false;                   // cancelled while its prompt was being read
         int  cache_breakpoint = 0;          // optional explicit prompt checkpoint offset (Anthropic cache_control!)
         int  last_ckpt_gen = 0;             // generated count at last periodic decode checkpoint
         std::unordered_map<int32_t, int32_t> all_tok_cnt; // populated ONLY when repetition_penalty != 1.0
@@ -303,7 +304,7 @@ private:
 
     // Slot management & 0-ULP Branching Prefix Cache + Decoupled ParkedPrefixPool + Host RAM L2
     int allocate_slot(int protect_slot = -1);
-    bool demote_parked_slot_to_pool(int slot_idx);
+    bool demote_parked_slot_to_pool(int slot_idx, bool capture_tip = true);
     bool evict_one_gpu_prefix_entry(int protect_slot = -1, uint64_t protect_entry_id = 0);
     bool evict_one_host_prefix_entry(uint64_t protect_entry_id = 0);
     void free_pool_entry(size_t idx);
