@@ -1171,6 +1171,8 @@ fn test_request_ids_are_not_reused_after_a_restart() {
     let after = first_id();
     assert!(after > before + 100_000, "call ids of an old chat come back: {before} then {after}");
     assert!(after < 1 << 53, "must stay exact in JavaScript numbers");
+}
+
 #[tokio::test]
 async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     let tok = ModelTokenizer::builtin_fallback();
@@ -1239,6 +1241,8 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
         }
     }
     drv.shutdown();
+}
+
 #[tokio::test]
 async fn test_endless_headers_are_read_in_linear_time() {
     let (mut c, mut s) = UnixStream::pair().unwrap();
@@ -1263,6 +1267,8 @@ async fn test_endless_headers_are_read_in_linear_time() {
         c.write_all(b).await.unwrap();
         assert_eq!(reader.await.unwrap().unwrap().path, "/health");
     }
+}
+
 #[tokio::test]
 async fn test_too_large_upload_is_told_so_instead_of_a_reset() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
