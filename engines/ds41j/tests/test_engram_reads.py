@@ -58,6 +58,7 @@ with tempfile.TemporaryDirectory() as folder:
     d=Path(folder)
     plain=build(d,fixture+'\n'+src,'disk',True)
     run(d,plain,DS41J_ENGRAM_QUICK='0')
+    run(d,plain,IMAGE_HASH='1')
     fake=src[:src.index('    bool init(size_t buf_bytes)')]+ring+src[src.index('    struct ReadReq {'):]
     fake=fake.replace('::syscall(__NR_io_uring_enter, ring_fd, submit, wait, IORING_ENTER_GETEVENTS, nullptr, 0)','fake_enter(submit)')
     fake=fake.replace('O_RDONLY | O_DIRECT','O_RDONLY').replace('probe_dio_align(impl->files[0].fd_dio)','512u')

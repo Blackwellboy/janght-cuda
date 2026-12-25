@@ -49,7 +49,43 @@ static void tables(){
         for(int width:{256,8})for(int i=0;i<4;i++)f<<std::string(width,char((width==8?90:40)+i+l));
     }
 }
+// Every n-gram stops at the first image token, itself included, and is padded from there.
+static int image_hash_failures(){
+    EngramHashMeta m{};m.valid=true;m.pad_id=2;
+    for(int l=0;l<2;l++){
+        for(int j=0;j<4;j++)m.multipliers[l][j]=1000003LL*(j+1)+l;
+        for(int s=0;s<24;s++){m.primes[l][s]=10007+2*s;m.offsets[l][s]=s;}
+    }
+    m.token_map.resize(kImageTokenId+1);
+    for(size_t i=0;i<m.token_map.size();i++)m.token_map[i]=int32_t(i);
+    EngramConfig cfg{};cfg.engram_dir=".";cfg.num_workers=1;cfg.apst_keepalive_ms=0;
+    tables();EngramStore store;std::string error;
+    assert(store.init(m,cfg,&error));
+    const int pad=2,I=kImageTokenId;
+    auto rows=[&](std::vector<int32_t> hist,std::vector<int32_t> t,int sibling=-1){
+        std::vector<int64_t> a(t.size()*24),b(t.size()*24);
+        store.hash_span(hist.data(),t.data(),int(t.size()),a.data(),b.data(),sibling);
+        a.insert(a.end(),b.begin(),b.end());return a;
+    };
+    // The last token's rows after a run of others must equal those with a padded history.
+    auto last=[&](const std::vector<int64_t>& r){
+        const size_t half=r.size()/2;
+        std::vector<int64_t> o(r.begin()+half-24,r.begin()+half);
+        o.insert(o.end(),r.end()-24,r.end());return o;
+    };
+    int bad=0;
+    bad+=last(rows({pad,pad,pad},{10,11,I,12}))!=rows({pad,pad,pad},{12});
+    bad+=last(rows({pad,pad,pad},{10,I,11,12}))!=rows({pad,pad,11},{12});
+    bad+=last(rows({pad,pad,pad},{I,10,11,12}))!=rows({pad,10,11},{12});
+    bad+=rows({10,11,I},{12})!=rows({pad,pad,pad},{12});           // image in the carried history
+    bad+=rows({10,11,12},{I})!=rows({pad,pad,pad},{pad});          // the image token itself
+    bad+=last(rows({pad,pad,pad},{10,11,I,12,13},3))!=rows({pad,pad,pad},{13});  // sibling drafts
+    bad+=last(rows({pad,pad,pad},{9,10,11,12}))!=rows({9,10,11},{12});  // plain text is unchanged
+    if(bad)std::printf("%d image n-gram failures\n",bad);
+    return bad;
+}
 int main(){
+    if(std::getenv("IMAGE_HASH"))return image_hash_failures()!=0;
     EngramHashMeta meta{};meta.valid=true;
     EngramConfig cfg{};cfg.engram_dir=".";cfg.num_workers=1;cfg.use_o_direct=std::getenv("ALIGNED")!=nullptr;
     cfg.apst_keepalive_ms=0;cfg.ram_cache_bytes=1<<20;cfg.resident_scales=0;
