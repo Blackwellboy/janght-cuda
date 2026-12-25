@@ -705,6 +705,14 @@ static void send_json(int fd, int code, const char* status, const std::string& b
     send_all(fd, resp.data(), resp.size());
 }
 
+// The engine turned the request down (-2: prompt + max_tokens over the context) or failed.
+static std::string engine_error_json(int rc, size_t prompt_len, int max_tokens) {
+    const std::string msg = rc == -2
+        ? "the prompt (" + std::to_string(prompt_len) + " tokens) plus max_tokens (" + std::to_string(max_tokens) + ") does not fit the context"
+        : "engine error " + std::to_string(rc);
+    return "{\"error\":{\"message\":\"" + msg + "\",\"type\":\"" + (rc == -2 ? "invalid_request_error" : "server_error") + "\"}}";
+}
+
 static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& tok, std::mutex& eng_mu, const std::string& model_name) {
     std::string req;
     char buf[8192];
@@ -838,7 +846,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 return 0;
             };
             glm54_gen_stats_t st{};
-            glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &sctx, &st);
+            const int rc = glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &sctx, &st);
+            if (rc < 0 && !sctx.client_gone) {
+                const std::string ev = "data: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\ndata: [DONE]\n\n";
+                send_all(cfd, ev.data(), ev.size());
+            }
         } else {
             std::vector<int32_t> out_ids;
             auto cb = [](int32_t tid, int, void* u) -> int {
@@ -846,7 +858,13 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 return 0;
             };
             glm54_gen_stats_t st{};
-            glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &out_ids, &st);
+            const int rc = glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &out_ids, &st);
+            if (rc < 0) {
+                send_json(cfd, rc == -2 ? 400 : 500, rc == -2 ? "Bad Request" : "Internal Server Error",
+                          engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens));
+                ::close(cfd);
+                return;
+            }
             std::string text = tok.decode(out_ids, true);
 
             if (is_chat) {
