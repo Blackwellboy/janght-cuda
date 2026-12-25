@@ -137,7 +137,7 @@ struct ExpertProjWeights {
     ExpertScheme scheme = ExpertScheme::Nvfp4;
     int E = 0, N = 0, K = 0;                // experts, rows, columns on this rank
     // JANGT
-    int bits_x2 = 0;                        // 2, 3, 4, 5, 6
+    int bits_x2 = 0;                        // 2, 3, 4, 5, 6, 7
     int W = 0;                              // u32 words per row
     int n_out = 0;                          // outlier columns per expert
     const uint32_t* jt_packed = nullptr;    // [E, N, W]

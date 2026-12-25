@@ -37,24 +37,25 @@ inline constexpr int      kJangtBlock    = 128;
 inline constexpr int      kJanghBlock    = 32;
 
 struct JangtRateInfo {
-    uint32_t bits_x2;       // 2, 3, 4, 5, 6 = 1.0, 1.5, 2.0, 2.5, 3.0 bits per weight
+    uint32_t bits_x2;       // 2, 3, 4, 5, 6, 7 = 1.0, 1.5, 2.0, 2.5, 3.0, 3.5 bits per weight
     uint32_t step_bits;     // bits per 4 states (8 weights)
     uint32_t sh1, sh2, sh3;
     uint32_t mult;
     uint32_t mu0_bits, mu1_bits, inv_sd0_bits, inv_sd1_bits; // exact F32 bit patterns
 };
 
-// Same pinned values as engines/ds41j/include/ds41j_config.h
-inline constexpr JangtRateInfo kJangtRates[5] = {
+// Same pinned values as engines/ds41j/include/ds41j_config.h; 3.5 bits from jangq (jangt/fractional.py)
+inline constexpr JangtRateInfo kJangtRates[6] = {
     {2u,  8u, 2u,  4u,  6u,  590428815u,  975997952u,  973625856u, 1066498029u, 1066470590u},
     {3u, 12u, 2u,  6u,  8u, 2124823417u, 3104522240u,  972209152u, 1066498020u, 1066437080u},
     {4u, 16u, 4u,  8u, 12u,  636231159u, 3137594880u, 3158043328u, 1066498050u, 1066506414u},
     {5u, 20u, 4u, 10u, 14u,  636231159u, 3137594880u, 3158043328u, 1066498050u, 1066506414u},
     {6u, 24u, 6u, 12u, 18u,  668265263u, 3089367040u,  983143936u, 1066498020u, 1066489146u},
+    {7u, 28u, 6u, 14u, 20u, 2738685841u, 3154195584u, 965218304u, 1066498400u, 1066509021u},
 };
 
 inline constexpr int jangt_rate_idx(uint32_t bits_x2) {
-    return (bits_x2 >= 2u && bits_x2 <= 6u) ? static_cast<int>(bits_x2 - 2u) : -1;
+    return (bits_x2 >= 2u && bits_x2 <= 7u) ? static_cast<int>(bits_x2 - 2u) : -1;
 }
 
 // Bit offset of pair t inside a packed row
@@ -70,7 +71,7 @@ inline constexpr uint32_t jangh_words_for_k(uint32_t k, uint32_t bits) { return 
 
 // Rate from the row width; 0 when no rate matches
 inline constexpr int jangt_rate_from_words(uint32_t k, uint32_t words) {
-    for (uint32_t b = 2; b <= 6; ++b) if (jangt_words_for_k(k, b) == words) return static_cast<int>(b);
+    for (uint32_t b = 2; b <= 7; ++b) if (jangt_words_for_k(k, b) == words) return static_cast<int>(b);
     return 0;
 }
 inline constexpr int jangh_bits_from_words(uint32_t k, uint32_t words) {

@@ -116,9 +116,9 @@ def build(path, mutate=None):
     for pr in ("gate_proj", "up_proj"):
         add_jangt(src, 1, pr, 6, s1, ocol=unused)
         add_jangt(src, 2, pr, 3, s2, cs=cs, ocol=outl)
-        add_jangt(src, 3, pr, 4, s3)
+        add_jangt(src, 3, pr, 7, s3)
     add_jangt(src, 1, "down_proj", 6, sign(), ocol=unused)
-    # 2: odd rates, column scales and real outliers. 3: a JANGH down
+    # 2: odd rates, column scales and real outliers. 3: 3.5 bits with a JANGH down
     add_jangt(src, 2, "down_proj", 5, sign(), cs=cs[:, ::-1], ocol=outl)
     src.add("model.layers.3.mlp.experts.down_proj.tq2_packed", "U32", [E, N, 144], u32)
     src.add("model.layers.3.mlp.experts.down_proj.tq2_scales", "F16", [E, N], normal)
@@ -169,7 +169,7 @@ def check(src, out, tp):
     ranks = [Rank(f"{out}/rank{r}.hy41") for r in range(tp)]
     assert all(r.version == 2 for r in ranks)
     loc, n = N // tp, 0
-    rates = {1: ("jt", 6, 6), 2: ("jt", 3, 5), 3: ("jh", 4, 3)}
+    rates = {1: ("jt", 6, 6), 2: ("jt", 3, 5), 3: ("jh", 7, 3)}
 
     def same(a, b, what):
         nonlocal n

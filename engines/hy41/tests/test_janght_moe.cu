@@ -428,6 +428,7 @@ int main(int argc, char** argv) {
             {2, 5, false, 3, 0, false}, {4, 3, false, 5, 0, false}, {4, 2, false, 2, 0, false},
             {1, 6, false, 6, 4, true},  {2, 3, false, 5, 4, true},  {4, 4, false, 4, 8, true},
             {1, 6, true, 4, 0, false},  {2, 6, true, 3, 0, false},  {4, 4, true, 2, 0, false},
+            {1, 7, false, 7, 0, false}, {2, 7, false, 7, 4, true},  {4, 7, false, 6, 0, false}, {1, 7, true, 4, 0, false},
         });
     }
     for (const Case& c : cases) run_case(c, in);

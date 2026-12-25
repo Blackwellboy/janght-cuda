@@ -3727,6 +3727,7 @@ static void dispatch_jangt_pf_fp4_one(
             case 4: launch_r256.template operator()<16, 4,  8, 12,  636231159u>(); break;
             case 5: launch_r256.template operator()<20, 4, 10, 14,  636231159u>(); break;
             case 6: launch_r256.template operator()<24, 6, 12, 18,  668265263u>(); break;
+            case 7: launch_r256.template operator()<28, 6, 14, 20, 2738685841u>(); break;
             default: die("Unsupported JANGT bits_x2=%d in BM256 FP4 prefill TC", bits_x2);
         }
         return;
@@ -3764,6 +3765,7 @@ static void dispatch_jangt_pf_fp4_one(
             case 4: launch_rate.template operator()<16, 4,  8, 12,  636231159u>(); break;
             case 5: launch_rate.template operator()<20, 4, 10, 14,  636231159u>(); break;
             case 6: launch_rate.template operator()<24, 6, 12, 18,  668265263u>(); break;
+            case 7: launch_rate.template operator()<28, 6, 14, 20, 2738685841u>(); break;
             default: die("Unsupported JANGT bits_x2=%d in FP4 prefill TC", bits_x2);
         }
     }
@@ -3881,6 +3883,10 @@ static void dispatch_jangt_pair_tc_s1(
             x_h2, x_sc, x_bias, x_raw, topk_ids,
             gate.jt_packed, gate.jt_scale, gate.jt_ocol, gw, up.jt_packed, up.jt_scale, up.jt_ocol, uw,
             mid_out, gate.N, gate.K, gate.W, routes, gate.n_out, swiglu_limit, x_per_route); break;
+        case 7: k_jangt_pair_swiglu_tc_s1<28, 6, 14, 20, 2738685841u, HAS_OUTLIERS><<<grid, 64, smem_bytes, s>>>(
+            x_h2, x_sc, x_bias, x_raw, topk_ids,
+            gate.jt_packed, gate.jt_scale, gate.jt_ocol, gw, up.jt_packed, up.jt_scale, up.jt_ocol, uw,
+            mid_out, gate.N, gate.K, gate.W, routes, gate.n_out, swiglu_limit, x_per_route); break;
         default: die("Unsupported JANGT bits_x2=%d in pair tc_s1", bits_x2);
     }
 }
@@ -3914,6 +3920,10 @@ static void dispatch_jangt_pair_tc(
             gate.jt_packed, gate.jt_scale, gate.jt_ocol, gw, up.jt_packed, up.jt_scale, up.jt_ocol, uw,
             mid_out, gate.N, gate.K, gate.W, topk, gate.n_out, swiglu_limit, x_per_route); break;
         case 6: k_jangt_pair_swiglu_tc<24, 6, 12, 18,  668265263u, HAS_OUTLIERS><<<grid, 64, smem_bytes, s>>>(
+            x_h2, x_sc, x_bias, x_raw, grp_exp, grp_cnt, grp_slots, d_num_grps, d_tile_ctr,
+            gate.jt_packed, gate.jt_scale, gate.jt_ocol, gw, up.jt_packed, up.jt_scale, up.jt_ocol, uw,
+            mid_out, gate.N, gate.K, gate.W, topk, gate.n_out, swiglu_limit, x_per_route); break;
+        case 7: k_jangt_pair_swiglu_tc<28, 6, 14, 20, 2738685841u, HAS_OUTLIERS><<<grid, 64, smem_bytes, s>>>(
             x_h2, x_sc, x_bias, x_raw, grp_exp, grp_cnt, grp_slots, d_num_grps, d_tile_ctr,
             gate.jt_packed, gate.jt_scale, gate.jt_ocol, gw, up.jt_packed, up.jt_scale, up.jt_ocol, uw,
             mid_out, gate.N, gate.K, gate.W, topk, gate.n_out, swiglu_limit, x_per_route); break;
@@ -3951,6 +3961,10 @@ static void dispatch_jangt_down_tc(
             down.jt_packed, down.jt_scale, down.jt_ocol, dw, slot_out,
             down.N, down.K, down.W, routes, down.n_out); break;
         case 6: k_jangt_down_tc<24, 6, 12, 18,  668265263u, HAS_OUTLIERS, Mode><<<grid, kBlk, smem_bytes, s>>>(
+            mid_h2, mid_sc, mid_bias, mid_raw, topk_ids, grp_exp, grp_cnt, grp_slots, d_num_grps, d_tile_ctr,
+            down.jt_packed, down.jt_scale, down.jt_ocol, dw, slot_out,
+            down.N, down.K, down.W, routes, down.n_out); break;
+        case 7: k_jangt_down_tc<28, 6, 14, 20, 2738685841u, HAS_OUTLIERS, Mode><<<grid, kBlk, smem_bytes, s>>>(
             mid_h2, mid_sc, mid_bias, mid_raw, topk_ids, grp_exp, grp_cnt, grp_slots, d_num_grps, d_tile_ctr,
             down.jt_packed, down.jt_scale, down.jt_ocol, dw, slot_out,
             down.N, down.K, down.W, routes, down.n_out); break;
