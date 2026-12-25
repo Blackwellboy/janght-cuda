@@ -374,11 +374,26 @@ cmd_start() {
         api_key="$(trim_ws "${DS41_API_KEY:-}")"
     fi
 
-    # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines
-    if [[ "${profile}" == "4x-ergo" ]]; then
-        exec "${REPO_ROOT}/engines/ergo/ergospark" up
-    elif [[ "${profile}" == "4x-kimi" ]]; then
-        exec "${REPO_ROOT}/engines/kimi/k3spark" up
+    # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines, with the user's options.
+    # They take one --listen HOST:PORT (8000 by default) and refuse options they don't know.
+    if [[ "${profile}" == "4x-ergo" || "${profile}" == "4x-kimi" ]]; then
+        local pass=() own_listen="" own_port="" n
+        for ((n = 0; n < ${#orig_args[@]}; n++)); do
+            case "${orig_args[$n]}" in
+                --profile)   n=$((n + 1)) ;;
+                --listen)    n=$((n + 1)); own_listen="${orig_args[$n]}" ;;
+                --port)      n=$((n + 1)); own_port="${orig_args[$n]}" ;;
+                --bind)      n=$((n + 1)); own_listen="${orig_args[$n]%:*}"; own_port="${orig_args[$n]##*:}" ;;
+                --max-slots) pass+=(--max-conc) ;;
+                *)           pass+=("${orig_args[$n]}") ;;
+            esac
+        done
+        [[ -n "${own_listen}${own_port}" ]] && pass+=(--listen "${own_listen:-0.0.0.0}:${own_port:-8000}")
+        if [[ "${profile}" == "4x-ergo" ]]; then
+            [[ -n "${api_key}" ]] && export ERGO_API_KEY="${ERGO_API_KEY:-${api_key}}"
+            exec "${REPO_ROOT}/engines/ergo/ergospark" up "${pass[@]}"
+        fi
+        exec "${REPO_ROOT}/engines/kimi/k3spark" up "${pass[@]}"
     fi
 
     # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
