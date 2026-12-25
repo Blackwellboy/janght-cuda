@@ -277,6 +277,10 @@ int main(int argc, char** argv) {
                 return !stop_ids.empty() && std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
             };
 
+            auto context_full = [&](const muse::GenerateResult& r) -> bool {
+                return r.max_tokens < sp.max_tokens && static_cast<int>(r.tokens.size()) >= r.max_tokens;
+            };
+
             muse::GenerateResult res;
             std::string gerr;
             bool ok = false;
@@ -315,6 +319,7 @@ int main(int argc, char** argv) {
                            << ",\"prompt_tokens\":" << res.prompt_tokens
                            << ",\"cached_tokens\":" << res.cached_tokens
                            << ",\"completion_tokens\":" << res.tokens.size()
+                           << ",\"context_full\":" << (context_full(res) ? "true" : "false")
                            << ",\"ttft_ms\":" << res.ttft_ms
                            << ",\"decode_ms\":" << res.decode_ms
                            << ",\"prefill_tps\":" << res.prefill_tps
@@ -351,6 +356,7 @@ int main(int argc, char** argv) {
                     os << "],\"prompt_tokens\":" << res.prompt_tokens
                        << ",\"cached_tokens\":" << res.cached_tokens
                        << ",\"completion_tokens\":" << res.tokens.size()
+                       << ",\"context_full\":" << (context_full(res) ? "true" : "false")
                        << ",\"ttft_ms\":" << res.ttft_ms
                        << ",\"decode_ms\":" << res.decode_ms
                        << ",\"prefill_tps\":" << res.prefill_tps

@@ -928,7 +928,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     }
                     for tc in tool_calls
                 ]
-            finish_reason = "tool_calls" if tool_calls else ("length" if tok_count >= max_tokens and not stopped_by_seq else "stop")
+            finish_reason = "tool_calls" if tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
 
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
@@ -1061,7 +1061,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if not stopped_by_seq and client_ok:
             emit_events(parser.finish())
 
-        finish_reason = "tool_calls" if has_tool_calls else ("length" if tok_count >= max_tokens and not stopped_by_seq else "stop")
+        finish_reason = "tool_calls" if has_tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
         final_chunk: Dict[str, Any] = {
             "id": req_id,
             "object": "chat.completion.chunk",
@@ -1169,7 +1169,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                             "text": full_text,
                             "index": 0,
                             "logprobs": None,
-                            "finish_reason": "length" if tok_count >= max_tokens and not stopped_by_seq else "stop",
+                            "finish_reason": "length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop",
                         }
                     ],
                     "usage": {
@@ -1240,7 +1240,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 "object": "text_completion",
                 "created": created,
                 "model": model_id,
-                "choices": [{"text": "", "index": 0, "finish_reason": "length" if tok_count >= max_tokens and not stopped_by_seq else "stop"}],
+                "choices": [{"text": "", "index": 0, "finish_reason": "length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop"}],
             }
         )
         self._write_sse("[DONE]")
@@ -1324,7 +1324,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             for tc in tool_calls:
                 blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
 
-            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if tok_count >= max_tokens else "end_turn"))
+            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
             comp_n = int(stats.get("completion_tokens", tok_count))
@@ -1462,7 +1462,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             emit_events(parser.finish())
         close_block()
 
-        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if tok_count >= max_tokens else "end_turn"))
+        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
         prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
         cached_n = int(stats.get("cached_tokens", 0))
         comp_n = int(stats.get("completion_tokens", tok_count))

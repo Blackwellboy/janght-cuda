@@ -678,7 +678,7 @@ void MuseEngine::promote_tree_fork(int pos, int src_row, int dst_row, bool has_t
 
 bool MuseEngine::generate(
     const std::vector<int32_t>& prompt_tokens,
-    const SamplingParams& params,
+    const SamplingParams& req_params,
     GenerateResult& res,
     TokenCallback on_token,
     std::string* err)
@@ -687,7 +687,23 @@ bool MuseEngine::generate(
         if (err) *err = "Engine not initialized or empty prompt";
         return false;
     }
+    for (int32_t t : prompt_tokens) {
+        if (t < 0 || t >= weights_.cfg.vocab_size) {
+            if (err) *err = "Prompt token " + std::to_string(t) + " is outside the vocabulary";
+            return false;
+        }
+    }
+    // The NoPE layers hold `full_cap_` KV rows and do not wrap: stop before a prompt or an answer runs past them.
+    // Verify rows never go beyond `prompt + max_tokens` (AR/draft rows end 2 earlier, plus up to 2 tree forks).
+    if (prompt_tokens.size() + 2 > static_cast<size_t>(full_cap_)) {
+        if (err) *err = "Prompt has " + std::to_string(prompt_tokens.size()) + " tokens, the maximum context length is "
+                      + std::to_string(full_cap_) + " (--max-ctx)";
+        return false;
+    }
+    SamplingParams params = req_params;
+    params.max_tokens = std::min(params.max_tokens, full_cap_ - static_cast<int>(prompt_tokens.size()) - 1);
     res = GenerateResult{};
+    res.max_tokens = params.max_tokens;
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
     const auto t_start = Clock::now();
 
