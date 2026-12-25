@@ -19,7 +19,9 @@ def record(pid, rank, exe):
 
 def identity(pid, rank, binary, legacy_time=None):
     proc = Path("/proc") / str(pid)
-    exe = os.readlink(proc / "exe")
+    # A rebuild or git pull replaces the file of a running engine. The kernel
+    # then adds " (deleted)" to the old path. It is still the same engine.
+    exe = os.readlink(proc / "exe").removesuffix(" (deleted)")
     if not binary or exe != os.path.realpath(binary) or proc.stat().st_uid != os.getuid():
         raise ValueError
     args = (proc / "cmdline").read_bytes().split(b"\0")
@@ -102,6 +104,10 @@ def check(action, path, rank, binary):
         pid = saved["pid"]
         if type(pid) is not int or pid <= 1:
             raise ValueError
+        if not legacy:
+            # The engine this record started, also when the launcher now finds
+            # its binary somewhere else (prebuilt first, then installed).
+            binary = saved["exe"]
         # Hold the same process handle across both checks. A recycled number
         # can never redirect either signal to the new owner.
         fd = os.pidfd_open(pid)
