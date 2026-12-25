@@ -279,7 +279,7 @@ __device__ __forceinline__ void st_cs_u8(void* p, uint8_t v) {
 #endif
 }
 
-__device__ __forceinline__ void st_cs_bf16(void* p, __nv_bfloat16 v) {
+[[maybe_unused]] __device__ __forceinline__ void st_cs_bf16(void* p, __nv_bfloat16 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint16_t u = *reinterpret_cast<const uint16_t*>(&v);
     asm volatile("st.global.cs.u16 [%0], %1;\n" :: "l"(p), "h"(u));
@@ -377,7 +377,7 @@ __device__ __forceinline__ uint16_t e2m1x2_scale_fp8x2(uint32_t byte_val, __half
     return out;
 }
 
-__device__ __forceinline__ int swz512_c16(int r, int c16) {
+[[maybe_unused]] __device__ __forceinline__ int swz512_c16(int r, int c16) {
     return c16 ^ (r & 7);
 }
 __device__ __forceinline__ int swz32_c16(int r, int c16) {
@@ -636,7 +636,7 @@ __device__ __forceinline__ void ring_wait_cpu(comm::CommRingCtrl* ctrl, uint64_t
         if (++spins >= 120000000u) { atomicOr_system(const_cast<uint32_t*>(&ctrl->fault), 1u); break; }
         if (spins > 8192u) __nanosleep(32u);
     }
-    __threadfence_system();
+    // ld.acquire.sys.global.u64 already provides system-scope acquire ordering for subsequent recv reads.
 }
 // Returns true in the one block that then waits for the network thread (ring_wait_cpu); `round` is what filled[1] shows once the data is in.
 __device__ __forceinline__ bool ring_start(comm::CommRingCtrl* ctrl, unsigned* filled, unsigned blocks, uint32_t slot, uint32_t nbytes,
@@ -651,7 +651,6 @@ __device__ __forceinline__ bool ring_start(comm::CommRingCtrl* ctrl, unsigned* f
     ctrl->gpu_nbytes = nbytes;
     ctrl->gpu_op     = comm::kRingOpXchg;
     ctrl->gpu_arg    = 0u;
-    __threadfence_system();
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
     return true;
 }
@@ -2890,7 +2889,7 @@ __device__ __forceinline__ void smem_compact_topk512_128(
 }
 
 // Parallel 1024-element in-SMEM descending bitonic sort (128 threads = 4 pairs/thread, ~2.5 us!)
-__device__ __forceinline__ void smem_bitonic_sort_1024(float* s_sc, int32_t* s_id, int tid) {
+[[maybe_unused]] __device__ __forceinline__ void smem_bitonic_sort_1024(float* s_sc, int32_t* s_id, int tid) {
     for (int k = 2; k <= 1024; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
 #pragma unroll
@@ -4805,7 +4804,7 @@ __global__ void __launch_bounds__(256, 2) k_csa2_sparse_flash_attn(
         } else {
             const double ang = static_cast<double>(q_pos) * post_inv_freq[lane];
             double sd, cd;
-            sincos(ang, &sd, &cd);
+            kernels::sincos_exact_nostack(ang, &sd, &cd);
             c = static_cast<float>(cd);
             s = -static_cast<float>(sd);
         }
@@ -5274,7 +5273,7 @@ __global__ void __launch_bounds__(512, 1) k_csa2_sparse_flash_attn_mq32(
     {
         const double ang = static_cast<double>(s_meta_i[1]) * post_inv_freq[lane];
         double sd, cd;
-        sincos(ang, &sd, &cd);
+        kernels::sincos_exact_nostack(ang, &sd, &cd);
         const float rope_c = static_cast<float>(cd);
         const float rope_s = -static_cast<float>(sd);
         const int j = (kHeadDim - kQkRopeHeadDim) + lane * 2;
@@ -5681,7 +5680,7 @@ __global__ void __launch_bounds__(512, 1) k_csa2_sparse_flash_attn_mq64(
 
     const double ang = static_cast<double>(s_meta_i[1]) * post_inv_freq[lane];
     double sd, cd;
-    sincos(ang, &sd, &cd);
+    kernels::sincos_exact_nostack(ang, &sd, &cd);
     const float rope_c = static_cast<float>(cd);
     const float rope_s = -static_cast<float>(sd);
     const int rope_j = (kHeadDim - kQkRopeHeadDim) + lane * 2;
@@ -5789,7 +5788,7 @@ __global__ void __launch_bounds__(256, 4) k_precompute_post_rope_cs(
     if (m >= M) return;
     const int pos = d_pos ? d_pos[m] : (start_pos + m);
     double sd, cd;
-    sincos(static_cast<double>(pos) * post_inv_freq[d], &sd, &cd);
+    kernels::sincos_exact_nostack(static_cast<double>(pos) * post_inv_freq[d], &sd, &cd);
     out_rope_cs[idx] = make_float2(static_cast<float>(cd), -static_cast<float>(sd));
 }
 
@@ -7008,7 +7007,7 @@ __global__ void __launch_bounds__(256, 4) k_csa2_splitkv_merge(
             const int pos = d_pos ? d_pos[m] : (start_pos + m);
             const double ang = static_cast<double>(pos) * post_inv_freq[tid];
             double sd, cd;
-            sincos(ang, &sd, &cd);
+            kernels::sincos_exact_nostack(ang, &sd, &cd);
             c = static_cast<float>(cd);
             s = -static_cast<float>(sd); // inverse!
         }

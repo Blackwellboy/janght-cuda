@@ -32,7 +32,7 @@ static inline uint16_t f32_to_bf16_u16(float f) {
 
 static inline float bf16_u16_to_f32(uint16_t u) {
     __nv_bfloat16 b;
-    std::memcpy(&b, &u, 2);
+    std::memcpy(static_cast<void*>(&b), &u, 2);
     return __bfloat162float(b);
 }
 
@@ -144,7 +144,7 @@ static bool run_suite(int W) {
 
                 size_t bad = 0;
                 for (size_t i = 0; i < cnt; ++i) {
-                    uint16_t vals[kMaxWorld];
+                    uint16_t vals[kMaxWorld]{};
                     for (int p = 0; p < W; ++p) {
                         float v = std::sin(static_cast<float>((i * 13 + p * 997) % 8191) * 0.013f) * (1.0f + 0.37f * p);
                         vals[p] = f32_to_bf16_u16(v);
@@ -174,7 +174,7 @@ static bool run_suite(int W) {
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 size_t bad = 0;
                 for (size_t i = 0; i < cnt; ++i) {
-                    float vals[kMaxWorld];
+                    float vals[kMaxWorld]{};
                     for (int p = 0; p < W; ++p) {
                         vals[p] = std::cos(static_cast<float>((i * 7 + p * 521) % 4093) * 0.017f) * (p + 1);
                     }

@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 namespace ds41j::kernels {
@@ -55,7 +56,7 @@ __device__ __forceinline__ uint4 ld_stream_u4(const void* p) {
     return r;
 }
 
-__device__ __forceinline__ void mma_m16n8k32_e4m3(
+[[maybe_unused]] __device__ __forceinline__ void mma_m16n8k32_e4m3(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
@@ -105,7 +106,7 @@ __device__ __forceinline__ uint32_t load_ue8m0_4(
     return v;
 }
 
-__device__ __forceinline__ float ue8m0_prod_f32(uint8_t a, uint8_t b) {
+[[maybe_unused]] __device__ __forceinline__ float ue8m0_prod_f32(uint8_t a, uint8_t b) {
     if (a == 255u || b == 255u) return 0.0f;
     int e = static_cast<int>(a) + static_cast<int>(b) - 127;
     if (e <= 0) return 0.0f;
@@ -474,7 +475,9 @@ __global__ void __launch_bounds__(NW * 32, (BM_TILES == 1) ? 8 : 4) k_mxfp8_mma_
         if (has_next) load_x_tile(st ^ 1, kb0 + 4);
 
         if (row_base < N) {
-            auto run_ks = [&]<int K_TOT, int K_SUB>() {
+            auto run_ks = [&](auto k_tot_tag, auto k_sub_tag) {
+                constexpr int K_TOT = decltype(k_tot_tag)::value;
+                constexpr int K_SUB = decltype(k_sub_tag)::value;
                 if (K_TOT >= kb_rem) return;
                 const uint32_t b0 = s_w[warp][g][K_SUB * 8 + t];
                 const uint32_t b1 = s_w[warp][g][K_SUB * 8 + 4 + t];
@@ -505,14 +508,14 @@ __global__ void __launch_bounds__(NW * 32, (BM_TILES == 1) ? 8 : 4) k_mxfp8_mma_
             };
             *reinterpret_cast<uint4*>(&s_w[warp][g][t * 4]) = wv0;
             __syncwarp();
-            run_ks.template operator()<0, 0>();
-            run_ks.template operator()<1, 1>();
+            run_ks(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+            run_ks(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
             if (kb_rem > 2) {
                 __syncwarp();
                 *reinterpret_cast<uint4*>(&s_w[warp][g][t * 4]) = wv1;
                 __syncwarp();
-                run_ks.template operator()<2, 0>();
-                run_ks.template operator()<3, 1>();
+                run_ks(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
+                run_ks(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
             }
         }
         if (has_next) {
@@ -706,7 +709,7 @@ __global__ void __launch_bounds__(32, (BM_TILES == 1) ? 16 : 6) k_mxfp8_mma_u4_w
                 if (r0 < M && row_base + t * 2 + 1 < N) {
                     const int pos = d_pos ? d_pos[r0] : (start_pos + r0);
                     double sd, cd;
-                    sincos(static_cast<double>(pos) * freq, &sd, &cd);
+                    sincos_exact_nostack(static_cast<double>(pos) * freq, &sd, &cd);
                     const float c = static_cast<float>(cd), s = static_cast<float>(sd);
                     const float x0 = __bfloat162float(__float2bfloat16(acc0[mt]));
                     const float x1 = __bfloat162float(__float2bfloat16(acc1[mt]));
@@ -716,7 +719,7 @@ __global__ void __launch_bounds__(32, (BM_TILES == 1) ? 16 : 6) k_mxfp8_mma_u4_w
                 if (r1 < M && row_base + t * 2 + 1 < N) {
                     const int pos = d_pos ? d_pos[r1] : (start_pos + r1);
                     double sd, cd;
-                    sincos(static_cast<double>(pos) * freq, &sd, &cd);
+                    sincos_exact_nostack(static_cast<double>(pos) * freq, &sd, &cd);
                     const float c = static_cast<float>(cd), s = static_cast<float>(sd);
                     const float x0 = __bfloat162float(__float2bfloat16(acc2[mt]));
                     const float x1 = __bfloat162float(__float2bfloat16(acc3[mt]));
@@ -829,7 +832,9 @@ __global__ void __launch_bounds__(NW * 32, (NW == 1 && BM_TILES == 1) ? 16 : ((B
         if (has_next) load_x_tile(st ^ 1, kb0 + 4);
 
         if (row_base < N) {
-            auto run_ks = [&]<int K_TOT, int K_SUB>() {
+            auto run_ks = [&](auto k_tot_tag, auto k_sub_tag) {
+                constexpr int K_TOT = decltype(k_tot_tag)::value;
+                constexpr int K_SUB = decltype(k_sub_tag)::value;
                 if (K_TOT >= kb_rem) return;
                 const uint32_t b0 = s_w[warp][g][K_SUB * 8 + t];
                 const uint32_t b1 = s_w[warp][g][K_SUB * 8 + 4 + t];
@@ -860,14 +865,14 @@ __global__ void __launch_bounds__(NW * 32, (NW == 1 && BM_TILES == 1) ? 16 : ((B
             };
             *reinterpret_cast<uint4*>(&s_w[warp][g][t * 4]) = wv0;
             __syncwarp();
-            run_ks.template operator()<0, 0>();
-            run_ks.template operator()<1, 1>();
+            run_ks(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+            run_ks(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
             if (kb_rem > 2) {
                 __syncwarp();
                 *reinterpret_cast<uint4*>(&s_w[warp][g][t * 4]) = wv1;
                 __syncwarp();
-                run_ks.template operator()<2, 0>();
-                run_ks.template operator()<3, 1>();
+                run_ks(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
+                run_ks(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
             }
         }
         if (has_next) {
@@ -1172,7 +1177,7 @@ __global__ void __launch_bounds__(256, 4) k_qkv_post_norm_rope_quant(
         if (tid < 32) {
             const int pos = d_pos ? d_pos[m] : (start_pos + m);
             double sd, cd;
-            sincos(static_cast<double>(pos) * d_inv_freq[tid], &sd, &cd);
+            sincos_exact_nostack(static_cast<double>(pos) * d_inv_freq[tid], &sd, &cd);
             const float c = static_cast<float>(cd), s = static_cast<float>(sd);
             const int j = (D - kQkRopeHeadDim) + tid * 2;
             const float x0 = s_buf[j], x1 = s_buf[j + 1];
@@ -1553,7 +1558,7 @@ __global__ void __launch_bounds__(256, 4) k_splitk_reduce_rope_bf16(
         const int pair_idx = (head_col - (kHeadDim - kQkRopeHeadDim)) >> 1;
         const int pos = d_pos ? d_pos[m] : (start_pos + m);
         double sd, cd;
-        sincos(static_cast<double>(pos) * d_inv_freq[pair_idx], &sd, &cd);
+        sincos_exact_nostack(static_cast<double>(pos) * d_inv_freq[pair_idx], &sd, &cd);
         const float c = static_cast<float>(cd), s = static_cast<float>(sd);
         const float x0 = __bfloat162float(b0);
         const float x1 = __bfloat162float(b1);
@@ -2281,7 +2286,7 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_to_nvfp4_128x4(
 }
 
 // Fast direct MXFP8 (E4M3 + linear 1x32 UE8M0) -> NVFP4 (1x16 UE4M3 128x4) for CE_OVERLAP Shared Expert!
-__global__ void __launch_bounds__(256, 4) k_mxfp8_lin_to_nvfp4_128x4(
+[[maybe_unused]] __global__ void __launch_bounds__(256, 4) k_mxfp8_lin_to_nvfp4_128x4(
     const uint8_t* __restrict__ in_fp8,
     const uint8_t* __restrict__ in_sc_ue8m0,
     uint8_t* __restrict__ out_fp4,

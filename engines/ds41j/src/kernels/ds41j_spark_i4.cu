@@ -29,7 +29,7 @@
 namespace ds41j::kernels {
 namespace {
 
-__device__ __forceinline__ uint4 ld_l2_last_u4(const void* p) {
+[[maybe_unused]] __device__ __forceinline__ uint4 ld_l2_last_u4(const void* p) {
     uint4 r;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     uint64_t pol;
@@ -145,7 +145,7 @@ static inline int int4_tc_woa_min_m_impl() noexcept {
     return lim;
 }
 
-static inline int int4_tc_med_mode_impl() noexcept {
+[[maybe_unused]] static inline int int4_tc_med_mode_impl() noexcept {
     static const int mode = []() {
         const char* e = std::getenv("DS41J_I4_TC_MED_MODE");
         return e ? std::atoi(e) : 0; // Wave-9.13d: 0=16r/CTA 64t ZERO-SMEM pre-swizzled 512B TC (250+ GB/s across M=1..24!)
@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(32, 8) k_precompute_rope_cs(
     if (m >= M || pair_idx >= 32) return;
     const int pos = d_pos ? d_pos[m] : (start_pos + m);
     double sd, cd;
-    sincos(static_cast<double>(pos) * d_inv_freq[pair_idx], &sd, &cd);
+    sincos_exact_nostack(static_cast<double>(pos) * d_inv_freq[pair_idx], &sd, &cd);
     out_cs[m * 32 + pair_idx] = make_float2(static_cast<float>(cd), static_cast<float>(sd));
 }
 
@@ -585,7 +585,7 @@ k_int4_g32_tc_m16n8k32(
                 } else {
                     const int pos = d_pos ? d_pos[m] : (start_pos + m);
                     double sd, cd;
-                    sincos(static_cast<double>(pos) * d_inv_freq[pair_idx], &sd, &cd);
+                    sincos_exact_nostack(static_cast<double>(pos) * d_inv_freq[pair_idx], &sd, &cd);
                     c = static_cast<float>(cd); s = static_cast<float>(sd);
                 }
                 const float x0 = __bfloat162float(b0);
@@ -1801,7 +1801,7 @@ __global__ void __launch_bounds__(256, 4) k_rms_norm_to_i8_g32_eo(
 }
 
 // Wave-9.4: Fused SwiGLU(limit) -> even/odd INT8-g32 directly into ws (saves 40 launches + BF16 round-trip!)
-__global__ void __launch_bounds__(256, 4) k_swiglu_limit_to_i8_g32_eo(
+[[maybe_unused]] __global__ void __launch_bounds__(256, 4) k_swiglu_limit_to_i8_g32_eo(
     const __nv_bfloat16* __restrict__ g_in,     // [M, I]
     const __nv_bfloat16* __restrict__ u_in,     // [M, I]
     int8_t* __restrict__ out_i8,                // [M, I]
@@ -3215,7 +3215,7 @@ __global__ void __launch_bounds__(256, 4) k_quant_x_row_i8(
     }
 }
 
-__device__ __forceinline__ int dp4a_s8_s8(uint32_t a, uint32_t b, int c) {
+[[maybe_unused]] __device__ __forceinline__ int dp4a_s8_s8(uint32_t a, uint32_t b, int c) {
     int res;
     asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
     return res;
@@ -3378,7 +3378,7 @@ __device__ __forceinline__ void rtr_mma_m16n8k32_s8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ void rtr_quad_transpose_4x4(
+[[maybe_unused]] __device__ __forceinline__ void rtr_quad_transpose_4x4(
     uint4 w, int t,
     uint32_t& bw0, uint32_t& bw1, uint32_t& bw2, uint32_t& bw3
 ) {
@@ -5492,7 +5492,7 @@ __global__ void __launch_bounds__(256, 4) k_kv_norm_rope_qdq(
         const int pos = d_pos ? d_pos[m] : (start_pos + m);
         const double ang = static_cast<double>(pos) * inv_freq[tid];
         double sd, cd;
-        sincos(ang, &sd, &cd);
+        sincos_exact_nostack(ang, &sd, &cd);
         const float c = static_cast<float>(cd);
         const float s = static_cast<float>(sd);
         const int j = (kHeadDim - kQkRopeHeadDim) + tid * 2;

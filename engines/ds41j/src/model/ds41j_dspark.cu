@@ -898,7 +898,7 @@ __global__ void __launch_bounds__(256, 4) k_dspark_kv_norm_rope_3layer(
         const int pidx = tid - 224; // 0..31 -> dims 448..511
         const double ang = static_cast<double>(max(0, d_pos[m])) * inv_freq[pidx];
         double sd, cd;
-        sincos(ang, &sd, &cd);
+        kernels::sincos_exact_nostack(ang, &sd, &cd);
         const float c = static_cast<float>(cd);
         const float s = static_cast<float>(sd);
         const float a = __bfloat162float(n0);
@@ -998,7 +998,7 @@ __global__ void __launch_bounds__(128, 3) k_dspark_bidir_swa_attn_tc(
         if (inv_freq != nullptr) {
             const double ang = static_cast<double>(d_pos[m_row]) * inv_freq[tid];
             double sd, cd;
-            sincos(ang, &sd, &cd);
+            kernels::sincos_exact_nostack(ang, &sd, &cd);
             s_cos[tid] = static_cast<float>(cd);
             s_sin[tid] = -static_cast<float>(sd); // Inverse RoPE!
         } else {

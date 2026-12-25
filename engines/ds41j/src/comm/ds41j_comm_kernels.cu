@@ -256,6 +256,16 @@ __global__ void __launch_bounds__(256, 4) k_copy_u4_to_nic(
     }
 }
 
+static inline void sync_stream_or_event(void* ev_ptr, cudaStream_t stream) {
+    if (ev_ptr != nullptr) {
+        auto ev = static_cast<cudaEvent_t>(ev_ptr);
+        CUDA_CHECK(cudaEventRecord(ev, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev));
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+}
+
 static inline void stage_d2h_fast(void* d_dst, void* h_dst, const void* d_src, size_t nbytes, cudaStream_t stream) {
     if (d_dst != nullptr && nbytes >= 65536ULL && (nbytes & 15ULL) == 0ULL &&
         (reinterpret_cast<uintptr_t>(d_dst) & 15ULL) == 0ULL &&
@@ -283,10 +293,10 @@ __global__ void __launch_bounds__(32, 1) k_comm_ring_signal(
     ctrl->gpu_nbytes = nbytes;
     ctrl->gpu_op     = op;
     ctrl->gpu_arg    = 0u;
-    __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+    __threadfence_system();
     ctrl->gpu_ready_seq = next;
     __threadfence_system();
 #endif
@@ -325,10 +335,10 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = op;
         ctrl->gpu_arg    = arg;
-        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -337,14 +347,15 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+            if (done >= next) return;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
-#endif
             if (done >= next) {
                 __threadfence_system();
                 return;
             }
+#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -400,10 +411,10 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = kRingOpXchg;
         ctrl->gpu_arg    = 0u;
-        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -412,14 +423,15 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+            if (done >= next) break;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
-#endif
             if (done >= next) {
                 __threadfence_system();
                 break;
             }
+#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -495,10 +507,10 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = kRingOpXchg;
         ctrl->gpu_arg    = 0u;
-        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -507,14 +519,15 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+            if (done >= next) break;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
-#endif
             if (done >= next) {
                 __threadfence_system();
                 break;
             }
+#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -563,14 +576,15 @@ __global__ void __launch_bounds__(32, 1) k_comm_ring_wait(
         uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+        if (done >= want) return;
 #else
         done = ctrl->cpu_done_seq;
         __threadfence_system();
-#endif
         if (done >= want) {
             __threadfence_system();
             return;
         }
+#endif
         if ((spins & 63u) == 0u) {
             uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -791,7 +805,7 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
         next_slot_ = (next_slot_ + 1) % kRoceSlots;
 
         stage_d2h_fast(d_send_[slot], h_send_[slot], d_buf + off, nbytes, stream);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        sync_stream_or_event(pipe_ev_[0], stream);
         if (!rdma_exchange_pinned(slot, nbytes)) {
             die("DirectComm::allreduce_bf16_inplace RDMA exchange failed");
         }
@@ -842,7 +856,7 @@ void DirectComm::allreduce_f32_inplace(float* d_buf, size_t count, cudaStream_t 
         next_slot_ ^= 1;
 
         CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_buf + off, nbytes, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        sync_stream_or_event(pipe_ev_[0], stream);
         if (!rdma_exchange_pinned(slot, nbytes)) {
             die("DirectComm::allreduce_f32_inplace RDMA exchange failed");
         }
@@ -898,7 +912,7 @@ void DirectComm::allreduce_f32_to_bf16(const float* d_in, __nv_bfloat16* d_out, 
         next_slot_ ^= 1;
 
         CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in + off, nbytes, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        sync_stream_or_event(pipe_ev_[0], stream);
         if (!rdma_exchange_pinned(slot, nbytes)) {
             die("DirectComm::allreduce_f32_to_bf16 RDMA exchange failed");
         }
@@ -977,7 +991,7 @@ void DirectComm::allgather_bf16(const __nv_bfloat16* d_in, __nv_bfloat16* d_out,
     CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in, nbytes, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(rank_) * count_per_rank, d_in, nbytes,
                                cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    sync_stream_or_event(pipe_ev_[0], stream);
     if (!rdma_exchange_pinned(slot, nbytes)) {
         die("DirectComm::allgather_bf16 RDMA exchange failed");
     }
@@ -1082,7 +1096,7 @@ void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t n
     CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_in, nbytes_per_rank, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(out_b + static_cast<size_t>(rank_) * nbytes_per_rank, d_in, nbytes_per_rank,
                                cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    sync_stream_or_event(pipe_ev_[0], stream);
     if (!rdma_exchange_pinned(slot, nbytes_per_rank)) {
         die("DirectComm::allgather_bytes_gpu RDMA exchange failed");
     }
@@ -1274,7 +1288,7 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
         if (rank_ == 0) {
             stage_d2h_fast(d_send_[slot], h_send_[slot], d_buf + off, nbytes, stream);
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        sync_stream_or_event(pipe_ev_[0], stream);
         if (!rdma_exchange_pinned(slot, nbytes)) {
             die("DirectComm::bcast_bf16_from_r0 RDMA exchange failed");
         }
@@ -1382,7 +1396,7 @@ __device__ __forceinline__ float comm_ue8m0_f32(uint8_t s) {
     return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
-__device__ __forceinline__ float comm_fp8_e4m3_f32(uint8_t b) {
+[[maybe_unused]] __device__ __forceinline__ float comm_fp8_e4m3_f32(uint8_t b) {
     __nv_fp8_e4m3 q;
     *reinterpret_cast<uint8_t*>(&q) = b;
     return static_cast<float>(q);
@@ -2110,7 +2124,7 @@ void DirectComm::allreduce_bf16_mhc_post_collapse(
         } else {
             CUDA_CHECK(cudaMemcpyAsync(h_send_[slot], d_branch, nbytes, cudaMemcpyDeviceToHost, stream));
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        sync_stream_or_event(pipe_ev_[0], stream);
         if (!rdma_exchange_pinned(slot, nbytes)) {
             die("DirectComm::allreduce_bf16_mhc_post_collapse RDMA exchange failed");
         }

@@ -73,7 +73,7 @@ static void cpu_jangt_row(
         st &= 4095u;
         uint32_t pat = ((st * r.mult) & kJangtMask) | kJangtOrb;
         __half2 h2;
-        std::memcpy(&h2, &pat, 4);
+        std::memcpy(static_cast<void*>(&h2), &pat, 4);
         float2 raw = __half22float2(h2);
         double w0 = (static_cast<double>(raw.x) - mu0) * isd0;
         double w1 = (static_cast<double>(raw.y) - mu1) * isd1;
@@ -671,7 +671,7 @@ static void test_mxfp4_moe() {
             double dot = 0.0, n1 = 0.0, n2 = 0.0;
             int bit_diff = 0;
             for (int d = 0; d < N_dn; ++d) {
-                __nv_bfloat16 bv; std::memcpy(&bv, &y_cur[d], 2);
+                __nv_bfloat16 bv; std::memcpy(static_cast<void*>(&bv), &y_cur[d], 2);
                 float fv = __bfloat162float(bv);
                 dot += fv * ref_y0[d]; n1 += fv * fv; n2 += ref_y0[d] * ref_y0[d];
                 if (M == 1) y_m1[d] = y_cur[d];

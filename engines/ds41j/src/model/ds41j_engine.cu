@@ -3503,12 +3503,20 @@ void Engine::forward_chunk(
             comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_loc) * kHiddenSize, stream_);
             t_acc(p_ar);
         } else if (dec_rs_active) {
-            // Wave 4G: Super-block pack -> Pure-BF16 ReduceScatter -> 1/W mHC + Router -> Rank-Grouped FFN AG (zero permute!)
+            // Wave 4G + Phase 3A: Super-block pack -> MXFP8/BF16 ReduceScatter -> 1/W mHC + Router -> Packed MXFP4/BF16 FFN AG!
             const int n_sb = M_cur / 128;
             const int M_cur_loc = M_cur / W;
+            const bool dec_use_rs_fp8 = weights_.is_uma &&
+                                        (comm_.is_roce_tp4() || (W == 2 && comm_.ring_active())) &&
+                                        ((static_cast<size_t>(M_cur_loc) * kHiddenSize) & 2047ULL) == 0ULL &&
+                                        (std::getenv("DS41J_PF_RS_FP8") == nullptr || std::atoi(std::getenv("DS41J_PF_RS_FP8")) != 0);
             t_start();
             sb_pack_u4(d_branch_, d_x_norm_, n_sb, static_cast<int>((kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
-            comm_.reduce_scatter_bf16(d_x_norm_, d_branch_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            if (dec_use_rs_fp8) {
+                comm_.reduce_scatter_bf16_fp8(d_x_norm_, d_branch_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            } else {
+                comm_.reduce_scatter_bf16(d_x_norm_, d_branch_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            }
             t_acc(p_ar);
             t_start();
             kernels::mhc_post_and_next_pre(d_h4_a_, d_branch_, d_post_, d_comb_, d_h4_b_,
@@ -3531,19 +3539,44 @@ void Engine::forward_chunk(
             t_acc(p_rtr);
 
             t_start();
-            // Wave 4G-v2: Pack tiny [ids, wts] (48 B/row) into 1 AG, keep d_emb_->d_x_norm_ zero-copy AG!
-            uint4* rtr_src = reinterpret_cast<uint4*>(d_h4_a_);
-            uint4* rtr_dst = rtr_src + static_cast<size_t>(M_cur_loc) * 3ULL;
-            const size_t rtr_loc = static_cast<size_t>(M_cur_loc) * 3ULL;
-            k_pack_dec_rtr_ag_u4<<<static_cast<int>((rtr_loc + 255ULL) / 256ULL), 256, 0, stream_>>>(
-                reinterpret_cast<const uint2*>(moe_ws_.d_topk_ids),
-                reinterpret_cast<const uint2*>(moe_ws_.d_topk_wts), rtr_src, M_cur_loc);
-            comm_.allgather_bytes_gpu(rtr_src, rtr_dst, rtr_loc * 16ULL, stream_);
-            const size_t rtr_all = static_cast<size_t>(M_cur) * 3ULL;
-            k_unpack_dec_rtr_ag_u4<<<static_cast<int>((rtr_all + 255ULL) / 256ULL), 256, 0, stream_>>>(
-                rtr_dst, reinterpret_cast<uint2*>(moe_ws_.d_topk_ids),
-                reinterpret_cast<uint2*>(moe_ws_.d_topk_wts), M_cur);
-            comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            // Phase 3A: When MXFP4 prefill + NVFP4 shared weights on RoCE TP=4, fuse [x_fp4, x_sc, ids, wts]
+            // (2768 B/row vs 10288 B/row = 3.7x less wire bytes & 1 ring round-trip instead of 2!)
+            constexpr size_t kDecPackFfnRowB = (kHiddenSize >> 1) + (kHiddenSize >> 5) + 2ULL * kTopK * 4ULL;
+            const bool dec_pack_fp4_ag = (lw.exp_gate.scheme == ExpertScheme::Mxfp4 &&
+                                          kernels::pf_mxfp4_k64_active() &&
+                                          lw.shared_w1.w_nvfp4 != nullptr && lw.shared_w1.s_nvfp4 != nullptr &&
+                                          comm_.is_roce_tp4() &&
+                                          static_cast<size_t>(M_cur) <= mws_.max_M && kHiddenSize <= mws_.max_K);
+            if (dec_pack_fp4_ag) {
+                uint8_t* pack_src = reinterpret_cast<uint8_t*>(d_h4_a_);
+                uint8_t* pack_dst = pack_src + ((static_cast<size_t>(M_cur_loc) * kDecPackFfnRowB + 255ULL) & ~255ULL);
+                kernels::mxfp4_quant_linear_raw(d_emb_, moe_ws_.d_pf_x_fp8, moe_ws_.d_mxfp4_x_sc, M_cur_loc, kHiddenSize, stream_);
+                k_pack_ffn_ag_fp4<<<M_cur_loc, 256, 0, stream_>>>(
+                    moe_ws_.d_pf_x_fp8, moe_ws_.d_mxfp4_x_sc, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
+                    pack_src, M_cur_loc);
+                comm_.allgather_bytes_gpu(pack_src, pack_dst, static_cast<size_t>(M_cur_loc) * kDecPackFfnRowB, stream_);
+                k_unpack_ffn_ag_fp4<<<M_cur, 256, 0, stream_>>>(
+                    pack_dst, moe_ws_.d_pf_x_fp8, moe_ws_.d_mxfp4_x_sc,
+                    moe_ws_.d_topk_ids, moe_ws_.d_topk_wts, M_cur);
+                kernels::mxfp4_to_nvfp4_128x4_gpu(
+                    moe_ws_.d_pf_x_fp8, moe_ws_.d_mxfp4_x_sc, nullptr, mws_.d_x_nvfp4_sc,
+                    M_cur, kHiddenSize, 0.0f, stream_);
+                ffn_x_swz_ready = true;
+            } else {
+                // Wave 4G-v2: Pack tiny [ids, wts] (48 B/row) into 1 AG, keep d_emb_->d_x_norm_ zero-copy AG!
+                uint4* rtr_src = reinterpret_cast<uint4*>(d_h4_a_);
+                uint4* rtr_dst = rtr_src + static_cast<size_t>(M_cur_loc) * 3ULL;
+                const size_t rtr_loc = static_cast<size_t>(M_cur_loc) * 3ULL;
+                k_pack_dec_rtr_ag_u4<<<static_cast<int>((rtr_loc + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                    reinterpret_cast<const uint2*>(moe_ws_.d_topk_ids),
+                    reinterpret_cast<const uint2*>(moe_ws_.d_topk_wts), rtr_src, M_cur_loc);
+                comm_.allgather_bytes_gpu(rtr_src, rtr_dst, rtr_loc * 16ULL, stream_);
+                const size_t rtr_all = static_cast<size_t>(M_cur) * 3ULL;
+                k_unpack_dec_rtr_ag_u4<<<static_cast<int>((rtr_all + 255ULL) / 256ULL), 256, 0, stream_>>>(
+                    rtr_dst, reinterpret_cast<uint2*>(moe_ws_.d_topk_ids),
+                    reinterpret_cast<uint2*>(moe_ws_.d_topk_wts), M_cur);
+                comm_.allgather_bf16(d_emb_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            }
             t_acc(p_ar);
         } else {
             if (kernels::exact_batch_mode() && comm_.is_pcie_p2p() && M_cur <= 16) {
@@ -3601,13 +3634,19 @@ void Engine::forward_chunk(
             t_acc(p_rtr);
         }
 
+        bool dec_x_fp4_prequant = false;
+        if (dec_rs_active && ffn_x_swz_ready && lw.exp_gate.scheme == ExpertScheme::Mxfp4 &&
+            kernels::pf_mxfp4_k64_active() && lw.shared_w1.w_nvfp4 != nullptr && comm_.is_roce_tp4()) {
+            dec_x_fp4_prequant = true;
+        }
         t_start();
         const bool sh_out_swz = (!fuse_q && !kernels::exact_batch_mode() && lw.shared_w2.scales_swz != nullptr &&
                                  static_cast<size_t>(M_cur) <= mws_.max_M && static_cast<size_t>(lw.shared_w1.N) <= mws_.max_K);
         kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
                                    moe_ws_.d_sh_g, moe_ws_.d_sh_u, M_cur, kSwiGluLimit, stream_,
                                    /*x_already_quantized=*/(fuse_q || ffn_x_swz_ready),
-                                   /*quant_out_for_next=*/(fuse_q || sh_out_swz));
+                                   /*quant_out_for_next=*/(fuse_q || sh_out_swz),
+                                   /*ext_x_fp8=*/dec_x_fp4_prequant ? moe_ws_.d_pf_x_fp8 : nullptr);
         kernels::mxfp8_linear(mws_, moe_ws_.d_sh_g, lw.shared_w2, d_branch_, M_cur, stream_,
                               /*x_already_quantized=*/(fuse_q || sh_out_swz));
         t_acc(p_shr);
@@ -3619,7 +3658,9 @@ void Engine::forward_chunk(
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
-                d_branch_, M_cur, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_);
+                d_branch_, M_cur, kTopK, kSwiGluLimit, /*add_to_y=*/true, stream_,
+                /*wait_before_combine=*/nullptr, /*half0_done_ev=*/nullptr,
+                /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/dec_x_fp4_prequant);
         }
         t_acc(p_moe);
 
@@ -3664,10 +3705,18 @@ void Engine::forward_chunk(
         }
 
         if (dec_rs_active) {
-            // Wave 4G: Zero-permute Post-FFN Pure-BF16 ReduceScatter + Super-Block Compaction + Clean Exit at L36!
+            // Wave 4G + Phase 3A: Zero-permute Post-FFN MXFP8/BF16 ReduceScatter + Super-Block Compaction + Clean Exit at L36!
             const int M_cur_loc = M_cur / W;
+            const bool dec_use_rs_fp8 = weights_.is_uma &&
+                                        (comm_.is_roce_tp4() || (W == 2 && comm_.ring_active())) &&
+                                        ((static_cast<size_t>(M_cur_loc) * kHiddenSize) & 2047ULL) == 0ULL &&
+                                        (std::getenv("DS41J_PF_RS_FP8") == nullptr || std::atoi(std::getenv("DS41J_PF_RS_FP8")) != 0);
             t_start();
-            comm_.reduce_scatter_bf16(d_branch_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            if (dec_use_rs_fp8) {
+                comm_.reduce_scatter_bf16_fp8(d_branch_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            } else {
+                comm_.reduce_scatter_bf16(d_branch_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
+            }
             t_acc(p_ar);
 
             const int req_off = dec_layer_row_off(l + 1);

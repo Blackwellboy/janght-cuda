@@ -13,6 +13,35 @@ namespace ds41j::comm { class DirectComm; struct RsFp8DirectSlot; }
 
 namespace ds41j::kernels {
 
+#ifdef __CUDACC__
+// Zero-stack exact FP64 Cody-Waite + degree-13/12 minimax sincos (0-ULP FP32 exact across |x| <= 1M,
+// avoids __internal_trig_reduction_slowpathd 40B stack frame & local spills on Blackwell sm_120a/121a).
+__device__ __forceinline__ void sincos_exact_nostack(double x, double* __restrict__ s_out, double* __restrict__ c_out) {
+    constexpr double kInvPio2 =  0x1.45f306dc9c883p-1;
+    constexpr double kPio2Hi  =  0x1.921fb54400000p+0;
+    constexpr double kPio2Mid =  0x1.0b4611a600000p-34;
+    constexpr double kPio2Lo  =  0x1.3198a2e037073p-69;
+    const double kd = rint(x * kInvPio2);
+    double r = fma(-kd, kPio2Hi, x);
+    r = fma(-kd, kPio2Mid, r);
+    r = fma(-kd, kPio2Lo, r);
+    const double r2 = r * r;
+    const double sp = fma(
+        r * r2,
+        fma(r2, fma(r2, fma(r2, fma(r2, fma(r2, 1.0 / 6227020800.0, -1.0 / 39916800.0), 1.0 / 362880.0), -1.0 / 5040.0), 1.0 / 120.0), -1.0 / 6.0),
+        r);
+    const double cp = fma(
+        r2,
+        fma(r2, fma(r2, fma(r2, fma(r2, fma(r2, 1.0 / 479001600.0, -1.0 / 3628800.0), 1.0 / 40320.0), -1.0 / 720.0), 1.0 / 24.0), -0.5),
+        1.0);
+    const int q = static_cast<int>(kd) & 3;
+    const double sv = (q & 1) ? cp : sp;
+    const double cv = (q & 1) ? sp : cp;
+    *s_out = (q & 2) ? -sv : sv;
+    *c_out = ((q == 1) || (q == 2)) ? -cv : cv;
+}
+#endif
+
 // Thread-local exact-batch flag: when active (forward_batch_meta / DSpark draft_block_batch),
 // M in [1..kMaxVerifyRows] uses 16-row-tiled exact 0-ULP kernels (100% B=1 == B=2..16 bit-exact!)
 // while prefill (forward_chunk) retains its fast M > 16 cuBLASLt/FP8 TC path!

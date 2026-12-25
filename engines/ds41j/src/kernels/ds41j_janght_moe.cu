@@ -98,7 +98,7 @@ __device__ __forceinline__ uint32_t cvt_h2_e4m3x2(uint32_t h2) {
     return r;
 }
 
-__device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
+[[maybe_unused]] __device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
     uint32_t s_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s_addr), "l"(gmem_src));
 }
@@ -230,7 +230,7 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ void mma_m16n8k16_bf16(
+[[maybe_unused]] __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
@@ -304,7 +304,7 @@ __device__ __forceinline__ float ue8m0_to_f32_moe(uint8_t s) {
     return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
-__device__ __forceinline__ float fp8_e4m3_to_f32_moe(uint8_t b) {
+[[maybe_unused]] __device__ __forceinline__ float fp8_e4m3_to_f32_moe(uint8_t b) {
     __nv_fp8_e4m3 q;
     *reinterpret_cast<uint8_t*>(&q) = b;
     return static_cast<float>(q);
@@ -3225,7 +3225,7 @@ __device__ __forceinline__ int swz64_u4(int r, int c16) {
     return c16 ^ ((r >> 1) & 3);
 }
 
-__device__ __forceinline__ int swz128_u4(int r, int c16) {
+[[maybe_unused]] __device__ __forceinline__ int swz128_u4(int r, int c16) {
     return c16 ^ (r & 7);
 }
 
@@ -6198,7 +6198,12 @@ static void dispatch_jangt_pf_fp4_one(
     const auto*     w1_wo = w1 ? static_cast<const __half*>(w1->jt_wout) : nullptr;
     if constexpr (BM == 256) {
         const int grid = current_device_sm_count();
-        auto launch_r256 = [&]<int SB, int S1, int S2, int S3, uint32_t ML>() {
+        auto launch_r256 = [&](auto sb_t, auto s1_t, auto s2_t, auto s3_t, auto ml_t) {
+            constexpr int SB = decltype(sb_t)::value;
+            constexpr int S1 = decltype(s1_t)::value;
+            constexpr int S2 = decltype(s2_t)::value;
+            constexpr int S3 = decltype(s3_t)::value;
+            constexpr uint32_t ML = decltype(ml_t)::value;
             constexpr size_t kRawStride = (static_cast<size_t>(SB) + 2ULL) & ~1ULL;
             constexpr size_t kWrawSlots = PairMode ? 4ULL : 2ULL;
             constexpr size_t kDynSmem   = 49152ULL + kWrawSlots * static_cast<size_t>(BN) * kRawStride * 4ULL;
@@ -6218,11 +6223,11 @@ static void dispatch_jangt_pf_fp4_one(
                 out_dn_fp8, out_dn_sc);
         };
         switch (bits_x2) {
-            case 2: launch_r256.template operator()< 8, 2,  4,  6,  590428815u>(); break;
-            case 3: launch_r256.template operator()<12, 2,  6,  8, 2124823417u>(); break;
-            case 4: launch_r256.template operator()<16, 4,  8, 12,  636231159u>(); break;
-            case 5: launch_r256.template operator()<20, 4, 10, 14,  636231159u>(); break;
-            case 6: launch_r256.template operator()<24, 6, 12, 18,  668265263u>(); break;
+            case 2: launch_r256(std::integral_constant<int,  8>{}, std::integral_constant<int, 2>{}, std::integral_constant<int,  4>{}, std::integral_constant<int,  6>{}, std::integral_constant<uint32_t,  590428815u>{}); break;
+            case 3: launch_r256(std::integral_constant<int, 12>{}, std::integral_constant<int, 2>{}, std::integral_constant<int,  6>{}, std::integral_constant<int,  8>{}, std::integral_constant<uint32_t, 2124823417u>{}); break;
+            case 4: launch_r256(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, std::integral_constant<int,  8>{}, std::integral_constant<int, 12>{}, std::integral_constant<uint32_t,  636231159u>{}); break;
+            case 5: launch_r256(std::integral_constant<int, 20>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 10>{}, std::integral_constant<int, 14>{}, std::integral_constant<uint32_t,  636231159u>{}); break;
+            case 6: launch_r256(std::integral_constant<int, 24>{}, std::integral_constant<int, 6>{}, std::integral_constant<int, 12>{}, std::integral_constant<int, 18>{}, std::integral_constant<uint32_t,  668265263u>{}); break;
             default: die("Unsupported JANGT bits_x2=%d in BM256 FP4 prefill TC", bits_x2);
         }
         return;
@@ -11175,12 +11180,7 @@ __global__ void __launch_bounds__(512, 1) k_mxfp4_pf_k64_bm256_tc(
                 const int c16 = idx & 3;
                 const bool valid = (rm < cnt) && (c16 < kb_rem);
                 const void* xsrc = x_fp4 + static_cast<size_t>(s_xrow[rm]) * K_half + (k0 >> 1) + c16 * 16;
-                if constexpr (IS_PAIR) {
-                    if (pin_w) cp_async16(&sA[st][rm][swz_mxfp4_a(rm, c16)], xsrc, valid);
-                    else       cp_async16_l2_last(&sA[st][rm][swz_mxfp4_a(rm, c16)], xsrc, valid);
-                } else {
-                    cp_async16_l2_last(&sA[st][rm][swz_mxfp4_a(rm, c16)], xsrc, valid);
-                }
+                cp_async16_l2_last(&sA[st][rm][swz_mxfp4_a(rm, c16)], xsrc, valid);
             }
             if constexpr (IS_PAIR) {
                 if (tid < 256) {
@@ -11380,6 +11380,9 @@ __global__ void __launch_bounds__(512, 1) k_mxfp4_pf_k64_bm256_tc(
         } else {
             const bool emit_fp8 = (out_fp4 != nullptr && out_sc != nullptr && ((N & 31) == 0));
             const int N_blk = N >> 5;
+            const bool coal_sc4 = emit_fp8 && ((N & 127) == 0) && (n_base + 127 < N);
+            if (coal_sc4) __syncthreads();
+            uint8_t (*s_sc_ep)[4] = reinterpret_cast<uint8_t (*)[4]>(smem_mx256);
             if (do_wm) {
                 if (emit_fp8) {
 #pragma unroll
@@ -11423,7 +11426,10 @@ __global__ void __launch_bounds__(512, 1) k_mxfp4_pf_k64_bm256_tc(
                                 else if (t == 2) { out2.x = (b0 & 0xFFFFu) | (b1 << 16); out2.y = (b2 & 0xFFFFu) | (b3 << 16); }
                                 else             { out2.x = (b0 >> 16) | (b1 & 0xFFFF0000u); out2.y = (b2 >> 16) | (b3 & 0xFFFF0000u); }
                                 st_cs_u2_moe(out_fp4 + static_cast<size_t>(start + r) * N + col_blk + t * 8, out2);
-                                if (t == 0) st_cs_u8_moe(out_sc + static_cast<size_t>(start + r) * N_blk + (col_blk >> 5), sc_u8);
+                                if (t == 0) {
+                                    if (coal_sc4) s_sc_ep[r][wn] = sc_u8;
+                                    else st_cs_u8_moe(out_sc + static_cast<size_t>(start + r) * N_blk + (col_blk >> 5), sc_u8);
+                                }
                             }
                         }
                     }
@@ -11444,6 +11450,12 @@ __global__ void __launch_bounds__(512, 1) k_mxfp4_pf_k64_bm256_tc(
                 }
             }
             __syncthreads();
+            if (coal_sc4 && tid < cnt) {
+                const uint32_t sc4 = *reinterpret_cast<const uint32_t*>(s_sc_ep[tid]);
+                void* p = out_sc + static_cast<size_t>(start + tid) * N_blk + (n_base >> 5);
+                asm volatile("st.global.cs.u32 [%0], %1;\n" :: "l"(p), "r"(sc4));
+            }
+            if (coal_sc4) __syncthreads();
         }
         }
     }
