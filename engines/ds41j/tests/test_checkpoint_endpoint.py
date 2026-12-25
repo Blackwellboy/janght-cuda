@@ -34,10 +34,18 @@ struct EngineSamplingExt { float min_p, repetition_penalty, presence_penalty, fr
 struct ThinkLoopGuard {};
 namespace dspark { struct SkeletonSam { void release() {} }; struct AdaptiveDepthController {}; }
 namespace attn {
-    struct KvCheckpoint { int seq_len, read_by, tag; };
+    struct KvCheckpoint {
+        int seq_len, read_by, tag;
+        vector<uint16_t> final_norm_h_host;
+        int dspark_win_host, dspark_win_last_pos, dspark_win_valid;
+    };
     struct HostSpilledPages { void clear() {} };
 }
 using janght_rc_t = int;
+constexpr int cudaMemcpyDeviceToHost=0, kHiddenSize=1;
+int cudaMemcpyAsync(void*, const void*, size_t, int, int) { return 0; }
+int cudaStreamSynchronize(int) { return 0; }
+#define CUDA_CHECK(x) (void)(x)
 constexpr int JANGHT_OK=0, JANGHT_ERR_MISSING=-4, kEosTokenId=99;
 
 struct Engine {
@@ -50,7 +58,11 @@ struct Engine {
     struct { void wait_prefetch(int) { abort(); } } engram_;
     struct { bool enable_prefix_reuse=true; } cfg_;
     struct { bool is_uma=true; } weights_;
-    struct { void reset_slot(int) {} } dspark_;
+    struct {
+        void reset_slot(int) {}
+        void capture_slot_host(int, int, int, int, int) {}
+    } dspark_;
+    uint16_t* d_x_norm_=nullptr;
     struct {
         struct Row { int seq_len=0; } rows[2];
         int captures=0;
@@ -78,6 +90,7 @@ struct Engine {
         sl.params.max_tokens=limit;
         sl.tokens.assign(length,42);
         sl.prompt_len=kv_pool_.slot(pf_slot).seq_len=length;
+        const bool want_taps=true;
         @save@
         @pending@
         @finish@
@@ -131,7 +144,7 @@ code = (code.replace("@types@", section(header, "enum class SlotState", "// Cont
         .replace("@methods@", "\n".join(method(name) for name in (
             "free_pool_entry", "maybe_capture_checkpoint", "park_or_free_slot",
             "demote_parked_slot_to_pool", "cancel_impl")))
-        .replace("@save@", section(prefill, "if (!sl.bypass_cache", "int32_t first_tok"))
+        .replace("@save@", section(prefill, "if (!sl.bypass_cache", "\n        }\n        }\n        if (is_final_chunk)"))
         .replace("@pending@", section(prefill, "sl.generated = 1;", "if (sl.samp_ext."))
         .replace("@finish@", section(prefill, "bool eos =", "// End-of-prefill")))
 with tempfile.TemporaryDirectory() as temp:
