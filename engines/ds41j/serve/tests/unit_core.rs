@@ -765,3 +765,89 @@ fn test_pr53_completion_auto_breakpoint() {
     assert_eq!(completion_breakpoint_for(64, 1024, true, 0, 32768), 0);
     assert_eq!(completion_breakpoint_for(64, 1024, false, 500, 32768), 500);
 }
+
+/// A resend that reaches the driver together with the cancel of the request it replaces is
+/// admitted only after a step, once the cancelled request has been finished and its prefix kept.
+#[test]
+fn test_resend_waits_for_the_cancelled_request() {
+    use janght_serve::driver::{EngineBackend, EngineDriver};
+    use janght_serve::ffi::{JanghtCapsC, JanghtImageC, JanghtTelemetryC, JanghtTokenEventC, SubmitSpec};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    struct Gated {
+        log: Arc<Mutex<Vec<String>>>,
+        entered: Mutex<mpsc::Sender<()>>,
+        gate: Mutex<mpsc::Receiver<()>>,
+        cancelled: Mutex<Vec<u64>>,
+    }
+    impl EngineBackend for Gated {
+        fn caps(&self) -> JanghtCapsC {
+            JanghtCapsC { max_slots: 2, max_ctx_len: 4096, kv_pool_tokens: 8192, ..Default::default() }
+        }
+        fn submit(&self, spec: &SubmitSpec, _: &[i32], _: &[JanghtImageC]) -> Result<u32, i32> {
+            self.log.lock().unwrap().push(format!("submit {}", spec.request_id));
+            Ok(0)
+        }
+        fn prompt_logprobs(&self, _: &[i32]) -> Result<(Vec<f32>, i32, f32), i32> {
+            Err(-1)
+        }
+        fn cancel(&self, id: u64) -> Result<(), i32> {
+            self.log.lock().unwrap().push(format!("cancel {id}"));
+            self.cancelled.lock().unwrap().push(id);
+            Ok(())
+        }
+        fn abort_all(&self) -> Result<(), i32> {
+            Ok(())
+        }
+        fn step(&self, buf: &mut [JanghtTokenEventC]) -> Result<usize, i32> {
+            self.log.lock().unwrap().push("step".into());
+            let _ = self.entered.lock().unwrap().send(());
+            // Held until the test lets go; runs freely once the test has dropped its end.
+            let _ = self.gate.lock().unwrap().recv();
+            let done = std::mem::take(&mut *self.cancelled.lock().unwrap());
+            for (ev, id) in buf.iter_mut().zip(&done) {
+                *ev = JanghtTokenEventC { request_id: *id, token_id: -1, finished: 1, ..Default::default() };
+            }
+            Ok(done.len())
+        }
+        fn read_telemetry(&self) -> Result<JanghtTelemetryC, i32> {
+            Ok(JanghtTelemetryC::default())
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (entered_tx, entered) = mpsc::channel();
+    let (gate, gate_rx) = mpsc::channel();
+    let driver = EngineDriver::spawn_with_tuning(
+        Arc::new(Gated {
+            log: Arc::clone(&log),
+            entered: Mutex::new(entered_tx),
+            gate: Mutex::new(gate_rx),
+            cancelled: Mutex::new(Vec::new()),
+        }),
+        0,
+        0,
+    );
+    let spec = |id| SubmitSpec { request_id: id, max_tokens: 8, ..Default::default() };
+    let first = driver.submit(spec(1), vec![1, 2, 3], vec![]).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Both arrive while the engine is inside its step.
+    driver.cancel(1);
+    let resend = {
+        let driver = Arc::clone(&driver);
+        std::thread::spawn(move || driver.submit(spec(2), vec![1, 2, 3], vec![]))
+    };
+    let t0 = std::time::Instant::now();
+    while driver.snapshot_telemetry().queue_depth == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    drop(gate);
+    let second = resend.join().unwrap().unwrap();
+    let seen = log.lock().unwrap().clone();
+    assert_eq!(seen[..5], ["submit 1", "step", "cancel 1", "step", "submit 2"]);
+    driver.cancel(2);
+    drop((first, second));
+}

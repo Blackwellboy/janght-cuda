@@ -598,14 +598,28 @@ fn driver_loop<B: EngineBackend>(
         let mut need_metrics_update = want_refresh;
 
         // 1. Drain all cancels first
+        let mut engine_cancelled = false;
         for rid in cancels {
             prompt_meter.reading.remove(&rid);
             if let Some(st) = active.get_mut(&rid) {
                 st.tx = None;
                 st.draining = true;
             }
-            let _ = backend.cancel(rid);
+            if backend.cancel(rid).is_ok() && active.contains_key(&rid) {
+                engine_cancelled = true;
+            }
             need_metrics_update = true;
+        }
+
+        // A resend that arrives with the cancel of the request it replaces (client Esc + retry)
+        // must be admitted after the cancelled slot is finished and parked, so that it hits the
+        // cached prefix: step once first and admit these submits in the next iteration.
+        let mut submits = submits;
+        if engine_cancelled && !submits.is_empty() && !stop_now && !faulted.load(Ordering::Acquire) {
+            let (lock, _) = &*cmd_pair;
+            let mut q = lock.lock().unwrap();
+            submits.append(&mut q.submits);
+            q.submits = std::mem::take(&mut submits);
         }
 
         // 2. Drain prompt_logprobs
