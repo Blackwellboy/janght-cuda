@@ -669,6 +669,15 @@ static void handle_client(int cfd, ServerState& st) {
             if (extract_json_string(r_raw, "effort", eff)) {
                 reasoning_effort = (eff == "none" || eff == "no_think") ? "no_think" : "high";
             }
+        } else if (extract_json_raw(body, "chat_template_kwargs", r_raw)) {
+            if (!extract_json_bool(r_raw, "enable_thinking", true)) {
+                reasoning_effort = "no_think";
+            }
+        } else if (extract_json_raw(body, "thinking", r_raw)) {
+            std::string ttype;
+            if (extract_json_string(r_raw, "type", ttype) && ttype == "disabled") {
+                reasoning_effort = "no_think";
+            }
         }
     }
 

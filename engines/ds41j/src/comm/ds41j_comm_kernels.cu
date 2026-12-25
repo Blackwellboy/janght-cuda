@@ -293,10 +293,10 @@ __global__ void __launch_bounds__(32, 1) k_comm_ring_signal(
     ctrl->gpu_nbytes = nbytes;
     ctrl->gpu_op     = op;
     ctrl->gpu_arg    = 0u;
+    __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
-    __threadfence_system();
     ctrl->gpu_ready_seq = next;
     __threadfence_system();
 #endif
