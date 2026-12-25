@@ -374,11 +374,26 @@ cmd_start() {
         api_key="$(trim_ws "${DS41_API_KEY:-}")"
     fi
 
-    # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines
-    if [[ "${profile}" == "4x-ergo" ]]; then
-        exec "${REPO_ROOT}/engines/ergo/ergospark" up
-    elif [[ "${profile}" == "4x-kimi" ]]; then
-        exec "${REPO_ROOT}/engines/kimi/k3spark" up
+    # Delegate 4x Ergo / 4x Kimi profiles cleanly to bundled Spark engines, with the user's options.
+    # They take one --listen HOST:PORT (8000 by default) and refuse options they don't know.
+    if [[ "${profile}" == "4x-ergo" || "${profile}" == "4x-kimi" ]]; then
+        local pass=() own_listen="" own_port="" n
+        for ((n = 0; n < ${#orig_args[@]}; n++)); do
+            case "${orig_args[$n]}" in
+                --profile)   n=$((n + 1)) ;;
+                --listen)    n=$((n + 1)); own_listen="${orig_args[$n]}" ;;
+                --port)      n=$((n + 1)); own_port="${orig_args[$n]}" ;;
+                --bind)      n=$((n + 1)); own_listen="${orig_args[$n]%:*}"; own_port="${orig_args[$n]##*:}" ;;
+                --max-slots) pass+=(--max-conc) ;;
+                *)           pass+=("${orig_args[$n]}") ;;
+            esac
+        done
+        [[ -n "${own_listen}${own_port}" ]] && pass+=(--listen "${own_listen:-0.0.0.0}:${own_port:-8000}")
+        if [[ "${profile}" == "4x-ergo" ]]; then
+            [[ -n "${api_key}" ]] && export ERGO_API_KEY="${ERGO_API_KEY:-${api_key}}"
+            exec "${REPO_ROOT}/engines/ergo/ergospark" up "${pass[@]}"
+        fi
+        exec "${REPO_ROOT}/engines/kimi/k3spark" up "${pass[@]}"
     fi
 
     # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
@@ -548,8 +563,8 @@ cmd_start() {
     fi
     if [[ "${world_size}" -eq 4 ]]; then
         local worker_bin="${bdir}/ds41j_worker"
-        local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
-        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=${engram_dir}"
+        local w_env="LD_LIBRARY_PATH=$(printf '%q' "${bdir}"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "${engram_dir}")"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
         local kv
         while IFS= read -r kv; do
@@ -586,8 +601,8 @@ cmd_start() {
         printf '%s\t%s\t%s\n' "$peer" 1 "$run_id" > "${PEER_FILE}"
         local worker_bin="${bdir}/ds41j_worker"
         echo "[janght-spark] Launching Rank 1 worker on ${peer} (verbs=${peer_verbs:-auto}, peers=${peers_arg})..."
-        local w_env="LD_LIBRARY_PATH=${bdir}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
-        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=${engram_dir}"
+        local w_env="LD_LIBRARY_PATH=$(printf '%q' "${bdir}"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "${engram_dir}")"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
         # Every other DS41J_* / DS41_* setting of this shell goes to the worker too, so both ranks run the same options.
         local kv
