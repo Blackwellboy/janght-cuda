@@ -28,9 +28,9 @@ struct EngineConfig {
     int         rank           = 0;
     int         world_size     = 1; // 1, 2, or 4
     int         max_seq_len    = 65536;
-    int         prefill_chunk  = 2048;
+    int         prefill_chunk  = 4096;
     bool        enable_dfly2   = true;
-    int         dfly_draft_k   = 7;    // 1..7 (default 7 for DFly2.1)
+    int         dfly_draft_k   = 4;    // 1..7 (default 4: optimal MoE verify vs accept speedup on 512E LatentMoE!)
     bool        dfly_fuse012   = true;
     float       dfly_conf_stop = 0.0f; // >0 enables confidence-head adaptive early exit
     bool        enable_graphs  = true;
@@ -104,7 +104,7 @@ struct DsaLayerState {
 };
 
 struct SwaLayerState {
-    static constexpr int kRingCap = 4096; // >= 512 + max_chunk(2048) + 64 (zero overwrite!)
+    static constexpr int kRingCap = 8192; // >= 512 + max_chunk(4096) + 64 (zero overwrite!)
     __nv_bfloat16* d_c_kv = nullptr;      // [kRingCap, 512]
     __nv_bfloat16* d_k_pe = nullptr;      // [kRingCap, 64]
     int            len    = 0;

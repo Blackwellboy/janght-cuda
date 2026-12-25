@@ -268,10 +268,10 @@ void k_ihc_post_2d(
     }
 }
 
-// Vectorized Split-K Pass 1 for small M (1..16): uint2 (4 BF16) + float4 (4 F32) -> 24 blocks x 128 threads!
-// 4x fewer memory instructions & coalesced 128-bit float4 loads of fn[8, 12288]!
+// Vectorized Split-K Pass 1 for small M (1..16): uint2 (4 BF16) + float4 (4 F32) -> 48 blocks x 64 threads!
+// Saturates 100% of GB10's 48 SMs on M=1 with coalesced 128-bit float4 loads of fn[8, 12288]!
 template <bool DO_POST>
-__global__ __launch_bounds__(128, 6)
+__global__ __launch_bounds__(64, 8)
 void k_ihc_splitk_proj(
     const __nv_bfloat16* __restrict__ hc_in,
     const __nv_bfloat16* __restrict__ branch,
@@ -288,7 +288,7 @@ void k_ihc_splitk_proj(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int width4 = dim; // (4 * dim) / 4 = dim!
-    const int k4 = blk * 128 + tid;
+    const int k4 = blk * 64 + tid;
     const bool in = (k4 < width4);
 
     float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -321,7 +321,7 @@ void k_ihc_splitk_proj(
         }
     }
 
-    __shared__ float sh[9][4];
+    __shared__ float sh[9][2];
     float sq = warp_sum(fmaf(xv[0], xv[0], fmaf(xv[1], xv[1], fmaf(xv[2], xv[2], xv[3] * xv[3]))));
     if (lane == 0) sh[8][warp] = sq;
     const float4* fp = reinterpret_cast<const float4*>(fn);
@@ -336,9 +336,7 @@ void k_ihc_splitk_proj(
     }
     __syncthreads();
     if (warp == 0 && lane < 9) {
-        float tot = (lane == 8 || lane < gates)
-            ? (sh[lane][0] + sh[lane][1] + sh[lane][2] + sh[lane][3])
-            : 0.0f;
+        float tot = (lane == 8 || lane < gates) ? (sh[lane][0] + sh[lane][1]) : 0.0f;
         partial[(static_cast<size_t>(row) * 9 + lane) * proj_blocks + blk] = tot;
     }
 }
@@ -845,7 +843,7 @@ void k_local_argmax_f32(
         for (int w = 1; w < 8; ++w) {
             if (sv[w] > gv || (sv[w] == gv && si[w] < gi)) { gv = sv[w]; gi = si[w]; }
         }
-        out[row] = ArgmaxPair{gv, gi};
+        out[row] = ArgmaxPair{gv, gi, 0, 0};
     }
 }
 
@@ -1083,8 +1081,8 @@ void launch_ihc_pre_norm(
 {
     int pb;
     if (M <= 16) {
-        pb = (dim + 127) / 128; // 24 blocks x 128 threads x 4 elems (uint2 + float4) = 12288!
-        k_ihc_splitk_proj<false><<<dim3(pb, M), 128, 0, stream>>>(
+        pb = (dim + 63) / 64; // 48 blocks x 64 threads x 4 elems = 12288 -> 100% of GB10's 48 SMs!
+        k_ihc_splitk_proj<false><<<dim3(pb, M), 64, 0, stream>>>(
             d_hc_in, nullptr, nullptr, d_fn, nullptr, d_scratch, M, dim, gates, pb);
     } else {
         pb = (dim + 255) / 256; // 12 blocks x 256 threads x 4 elems x 16 rows!
@@ -1109,8 +1107,8 @@ void launch_super_ihc_post_pre_norm(
 {
     int pb;
     if (M <= 16) {
-        pb = (dim + 127) / 128;
-        k_ihc_splitk_proj<true><<<dim3(pb, M), 128, 0, stream>>>(
+        pb = (dim + 63) / 64;
+        k_ihc_splitk_proj<true><<<dim3(pb, M), 64, 0, stream>>>(
             d_hc_in, d_branch, d_old_post, d_next_fn, d_hc_out, d_scratch, M, dim, next_gates, pb);
     } else {
         pb = (dim + 255) / 256;

@@ -116,8 +116,8 @@ void launch_moe_router_topk16(
     cublasHandle_t cublas, float* d_logits_scratch, // [M, 512] F32
     cudaStream_t stream);
 
-// Vocab-sharded local argmax -> (max_val, global_tok_id)
-struct ArgmaxPair { float val; int32_t id; };
+// Vocab-sharded local argmax -> (max_val, global_tok_id), 16B-aligned for 1-launch fused ring_allgather_small!
+struct alignas(16) ArgmaxPair { float val; int32_t id; int32_t _pad0; int32_t _pad1; };
 void launch_local_argmax_f32(
     const float* d_logits, // [M, vocab_loc]
     ArgmaxPair*  d_out,    // [M]

@@ -31,6 +31,8 @@ int main(int argc, char** argv) {
         else if (a == "--tcp-port" && i + 1 < argc)   cfg.comm_cfg.tcp_port = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc)    cfg.max_seq_len = std::atoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc)    cfg.dfly_draft_k = std::atoi(argv[++i]);
+        else if (a == "--conf-stop" && i + 1 < argc)  cfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
+        else if (a == "--no-fuse012")                 cfg.dfly_fuse012 = false;
         else if (a == "--no-dfly2")                   cfg.enable_dfly2 = false;
         else if (a == "--no-engram")                  cfg.enable_engram = false;
     }

@@ -508,6 +508,16 @@ void launch_bf16_linear(
         int blocks = (N + 7) / 8;
         if (d_bias) k_bf16_gemv_m1<__nv_bfloat16, true><<<blocks, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, N, K);
         else        k_bf16_gemv_m1<__nv_bfloat16, false><<<blocks, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, N, K);
+    } else if (M <= 4) {
+        constexpr int MT = 4;
+        dim3 grid((N + 3) / 4, 1);
+        if (d_bias) k_bf16_gemm_small_m<MT, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, M, N, K);
+        else        k_bf16_gemm_small_m<MT, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, M, N, K);
+    } else if (M == 5) {
+        constexpr int MT = 5;
+        dim3 grid((N + 3) / 4, 1);
+        if (d_bias) k_bf16_gemm_small_m<MT, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, M, N, K);
+        else        k_bf16_gemm_small_m<MT, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, M, N, K);
     } else if (M <= 16) {
         constexpr int MT = 8;
         dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
@@ -537,6 +547,10 @@ void launch_bf16_linear_f32_out(
 {
     if (M == 1) {
         k_bf16_gemv_m1<float, false><<<(N + 7) / 8, 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, N, K);
+    } else if (M <= 4) {
+        k_bf16_gemm_small_m<4, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
+    } else if (M == 5) {
+        k_bf16_gemm_small_m<5, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
     } else if (M <= 8) {
         constexpr int MT = 8;
         dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
