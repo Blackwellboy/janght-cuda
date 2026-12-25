@@ -50,16 +50,32 @@ static __device__ __forceinline__ float block_max_256(float v) {
     return m;
 }
 
-static __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_raw(float v) {
+[[maybe_unused]] static __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_raw(float v) {
     __nv_fp8_e4m3 f(v);
     return *reinterpret_cast<const uint8_t*>(&f);
 }
 
 static __device__ __forceinline__ u32 pack4_fp8(float a, float b, float c, float d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    u32 lo, hi;
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}" : "=r"(lo) : "f"(a), "f"(b));
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}" : "=r"(hi) : "f"(c), "f"(d));
+    return lo | (hi << 16);
+#else
     return static_cast<u32>(f32_to_fp8_e4m3_raw(a))
          | (static_cast<u32>(f32_to_fp8_e4m3_raw(b)) << 8)
          | (static_cast<u32>(f32_to_fp8_e4m3_raw(c)) << 16)
          | (static_cast<u32>(f32_to_fp8_e4m3_raw(d)) << 24);
+#endif
+}
+
+static __device__ __forceinline__ void fp8_st_cs_u4(void* p, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(p) = v;
+#endif
 }
 
 // ============================================================================
@@ -211,7 +227,7 @@ __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
                     fmaf(static_cast<float>((w2 >> 14) & 63u), sc, bi),
                     fmaf(static_cast<float>((w2 >> 20) & 63u), sc, bi),
                     fmaf(static_cast<float>((w2 >> 26) & 63u), sc, bi));
-                *reinterpret_cast<uint4*>(dst + static_cast<i64>(c) * 16) = out16;
+                fp8_st_cs_u4(dst + static_cast<i64>(c) * 16, out16);
             }
             __syncwarp();
         }
@@ -228,8 +244,8 @@ __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
                     fmaf(static_cast<float>((wv >> 16) & 255u), sc, bi),
                     fmaf(static_cast<float>((wv >> 24) & 255u), sc, bi));
             };
-            *reinterpret_cast<uint4*>(dst + static_cast<i64>(c) * 16) =
-                make_uint4(cvt4(raw.x), cvt4(raw.y), cvt4(raw.z), cvt4(raw.w));
+            fp8_st_cs_u4(dst + static_cast<i64>(c) * 16,
+                         make_uint4(cvt4(raw.x), cvt4(raw.y), cvt4(raw.z), cvt4(raw.w)));
         }
     } else if constexpr (BITS == 4u) {
         for (u32 c = static_cast<u32>(lane); c < k_chunks; c += 32u) {
@@ -244,8 +260,8 @@ __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
                     fmaf(static_cast<float>((wv >> 8) & 15u), sc, bi),
                     fmaf(static_cast<float>((wv >> 12) & 15u), sc, bi));
             };
-            *reinterpret_cast<uint4*>(dst + static_cast<i64>(c) * 16) =
-                make_uint4(cvt4(raw.x), cvt4(raw.x >> 16), cvt4(raw.y), cvt4(raw.y >> 16));
+            fp8_st_cs_u4(dst + static_cast<i64>(c) * 16,
+                         make_uint4(cvt4(raw.x), cvt4(raw.x >> 16), cvt4(raw.y), cvt4(raw.y >> 16)));
         }
     } else if constexpr (BITS == 2u) {
         for (u32 c = static_cast<u32>(lane); c < k_chunks; c += 32u) {
@@ -260,8 +276,8 @@ __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
                     fmaf(static_cast<float>((wv >> 4) & 3u), sc, bi),
                     fmaf(static_cast<float>((wv >> 6) & 3u), sc, bi));
             };
-            *reinterpret_cast<uint4*>(dst + static_cast<i64>(c) * 16) =
-                make_uint4(cvt4(raw), cvt4(raw >> 8), cvt4(raw >> 16), cvt4(raw >> 24));
+            fp8_st_cs_u4(dst + static_cast<i64>(c) * 16,
+                         make_uint4(cvt4(raw), cvt4(raw >> 8), cvt4(raw >> 16), cvt4(raw >> 24)));
         }
     } else {
         for (u32 c = static_cast<u32>(lane); c < k_chunks; c += 32u) {
@@ -296,8 +312,8 @@ __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
                 }
                 outw[q] = pack4_fp8(fv[0], fv[1], fv[2], fv[3]);
             }
-            *reinterpret_cast<uint4*>(dst + static_cast<i64>(c) * 16) =
-                make_uint4(outw[0], outw[1], outw[2], outw[3]);
+            fp8_st_cs_u4(dst + static_cast<i64>(c) * 16,
+                         make_uint4(outw[0], outw[1], outw[2], outw[3]));
         }
     }
 }

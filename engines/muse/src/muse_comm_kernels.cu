@@ -233,7 +233,15 @@ static __device__ __forceinline__ uint4 reduce2_ordered_u4(uint4 loc, uint4 peer
 
 __global__ void __launch_bounds__(256, 4) k_copy_u4(void* __restrict__ dst, const void* __restrict__ src, size_t n_u4) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n_u4) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+    if (i < n_u4) {
+        const uint4 v = reinterpret_cast<const uint4*>(src)[i];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(reinterpret_cast<uint4*>(dst) + i), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+        reinterpret_cast<uint4*>(dst)[i] = v;
+#endif
+    }
 }
 
 __global__ void __launch_bounds__(32, 1) k_comm_ring_xchg(
