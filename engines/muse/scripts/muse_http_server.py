@@ -58,9 +58,24 @@ _RE_PARAM = re.compile(
 _RE_TO_HDR = re.compile(r"(?:^|\s)to=([^\s<]+)")
 
 
+def _schema_types(schema: Any) -> set:
+    """JSON types a parameter schema allows, also for `"type": [..]` and `anyOf` / `oneOf` (optional fields)."""
+    if not isinstance(schema, dict):
+        return set()
+    t = schema.get("type")
+    types = {t} if isinstance(t, str) else set(t) if isinstance(t, list) else set()
+    for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
+        types |= _schema_types(sub) or {"any"}
+    return types
+
+
 def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any:
     val = raw
-    expected_type = schema.get("type") if isinstance(schema, dict) else None
+    types = _schema_types(schema)
+    if "null" in types and raw.strip() == "null":
+        return None
+    types.discard("null")
+    expected_type = types.pop() if len(types) == 1 else None
     if expected_type == "string":
         return val
     stripped = val.strip()
@@ -143,33 +158,38 @@ class IncrementalTextDecoder:
 
     def __init__(self, tokenizer: Any) -> None:
         self._tok = tokenizer
-        self._ids: List[int] = []
-        self._emitted = ""
+        self.reset()
+
+    def _delta(self) -> str:
+        """Text after `_sent`. Decodes only the last sent piece (as context) and what follows, not the whole answer."""
+        window = self._ids[self._ctx :]
+        full = self._tok.decode(window, skip_special_tokens=False)
+        return full[len(self._ctx_text) :]
+
+    def _advance(self) -> None:
+        self._ctx, self._sent = self._sent, len(self._ids)
+        self._ctx_text = self._tok.decode(self._ids[self._ctx :], skip_special_tokens=False)
 
     def push(self, token_id: int) -> str:
         self._ids.append(token_id)
-        full = self._tok.decode(self._ids, skip_special_tokens=False)
-        if full.endswith("\ufffd"):
+        delta = self._delta()
+        if not delta or delta.endswith("\ufffd"):
             return ""
-        if len(full) <= len(self._emitted):
-            return ""
-        delta = full[len(self._emitted) :]
-        self._emitted = full
+        self._advance()
         return delta
 
     def flush(self) -> str:
-        if not self._ids:
+        if self._sent == len(self._ids):
             return ""
-        full = self._tok.decode(self._ids, skip_special_tokens=False)
-        if len(full) <= len(self._emitted):
-            return ""
-        delta = full[len(self._emitted) :]
-        self._emitted = full
+        delta = self._delta()
+        self._advance()
         return delta
 
     def reset(self) -> None:
-        self._ids.clear()
-        self._emitted = ""
+        self._ids: List[int] = []
+        self._ctx = 0  # start of the last sent piece
+        self._sent = 0  # tokens sent so far
+        self._ctx_text = ""
 
 
 class MuseChannelParser:
@@ -565,7 +585,7 @@ class MuseBackendClient:
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
-                    break
+                    return
                 try:
                     ev = json.loads(data_str)
                 except Exception:
@@ -576,6 +596,9 @@ class MuseBackendClient:
                     yield ("stats", ev)
                 elif "error" in ev:
                     yield ("error", str(ev["error"]))
+            yield ("error", "Backend closed the stream before the answer was finished")
+        except (OSError, http.client.HTTPException) as exc:
+            yield ("error", f"Backend unavailable: {exc}")
         finally:
             conn.close()
 
@@ -679,6 +702,30 @@ def _trim_stop_sequence(text: str, stops: List[str]) -> Tuple[str, bool]:
     return text, False
 
 
+class StopStringFilter:
+    """Streaming stop strings: text that may be the start of one waits until the next tokens decide."""
+
+    def __init__(self, stops: List[str]) -> None:
+        self._stops = [s for s in stops if s]
+        self._held = ""
+
+    def push(self, delta: str) -> Tuple[str, bool]:
+        """Returns (text that is safe to send, stop string found)."""
+        text, hit = _trim_stop_sequence(self._held + delta, self._stops)
+        self._held = ""
+        if hit:
+            return text, True
+        for n in range(min(len(text), max(map(len, self._stops), default=0) - 1), 0, -1):
+            if any(s.startswith(text[-n:]) for s in self._stops):
+                text, self._held = text[:-n], text[-n:]
+                break
+        return text, False
+
+    def flush(self) -> str:
+        held, self._held = self._held, ""
+        return held
+
+
 class MuseHTTPHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "musej-http/1.0"
@@ -744,12 +791,26 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
         return False
 
+    _NUMERIC_PARAMS = {
+        "max_tokens": int, "max_completion_tokens": int, "top_k": int, "seed": int,
+        "temperature": float, "top_p": float, "min_p": float,
+    }
+
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         cl = int(self.headers.get("Content-Length", "0") or "0")
         raw = self.rfile.read(cl) if cl > 0 else b"{}"
         try:
             obj = json.loads(raw.decode("utf-8"))
-            return obj if isinstance(obj, dict) else None
+            if not isinstance(obj, dict):
+                raise ValueError("expected a JSON object")
+            obj = {k: v for k, v in obj.items() if v is not None}  # null means "use the default"
+            for key, cast in self._NUMERIC_PARAMS.items():
+                if key in obj:
+                    try:
+                        obj[key] = cast(obj[key])
+                    except (TypeError, ValueError, OverflowError):
+                        raise ValueError(f"{key} must be a number") from None
+            return obj
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}})
             return None
@@ -974,11 +1035,27 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         tc_index = 0
         has_tool_calls = False
         stopped_by_seq = False
-        text_accum = ""
+        stop_filter = StopStringFilter(stops)
+
+        def emit_text(text: str) -> bool:
+            return not text or self._write_sse(
+                {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                }
+            )
+
+        def emit_held() -> bool:
+            return emit_text(stop_filter.flush())
 
         def emit_events(events: List[Tuple[str, Any]]) -> bool:
-            nonlocal tc_index, has_tool_calls, stopped_by_seq, text_accum
+            nonlocal tc_index, has_tool_calls, stopped_by_seq
             for ev_type, ev_val in events:
+                if ev_type != "text" and not emit_held():
+                    return False
                 if ev_type == "thinking":
                     chunk = {
                         "id": req_id,
@@ -990,24 +1067,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     if not self._write_sse(chunk):
                         return False
                 elif ev_type == "text":
-                    to_send = ev_val
-                    if stops:
-                        prev_len = len(text_accum)
-                        text_accum += ev_val
-                        trimmed, hit = _trim_stop_sequence(text_accum, stops)
-                        if hit:
-                            to_send = trimmed[prev_len:]
-                            stopped_by_seq = True
-                    if to_send:
-                        chunk = {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{"index": 0, "delta": {"content": to_send}, "finish_reason": None}],
-                        }
-                        if not self._write_sse(chunk):
-                            return False
+                    to_send, stopped_by_seq = stop_filter.push(ev_val)
+                    if not emit_text(to_send):
+                        return False
                     if stopped_by_seq:
                         return False
                 elif ev_type == "tool_call":
@@ -1059,7 +1121,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            emit_events(parser.finish())
+            if emit_events(parser.finish()):
+                emit_held()
 
         finish_reason = "tool_calls" if has_tool_calls else ("length" if tok_count >= max_tokens and not stopped_by_seq else "stop")
         final_chunk: Dict[str, Any] = {
@@ -1183,7 +1246,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
 
         self._begin_sse()
-        accum = ""
+        stop_filter = StopStringFilter(stops)
         stopped_by_seq = False
         gen = self.state.backend.stream_tokens(payload)
         for kind, val in gen:
@@ -1199,14 +1262,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tok_count += 1
             delta = dec.push(val)
             if delta:
-                to_send = delta
-                if stops:
-                    prev_len = len(accum)
-                    accum += delta
-                    trimmed, hit = _trim_stop_sequence(accum, stops)
-                    if hit:
-                        to_send = trimmed[prev_len:]
-                        stopped_by_seq = True
+                to_send, stopped_by_seq = stop_filter.push(delta)
                 if to_send:
                     if not self._write_sse(
                         {
@@ -1223,7 +1279,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     gen.close()
                     break
         if not stopped_by_seq:
-            tail = dec.flush()
+            tail, stopped_by_seq = stop_filter.push(dec.flush())
+            if not stopped_by_seq:
+                tail += stop_filter.flush()
             if tail:
                 self._write_sse(
                     {
@@ -1371,7 +1429,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         cur_blk_type: Optional[str] = None
         has_tools = False
         stopped_by_seq = False
-        text_accum = ""
+        stop_filter = StopStringFilter(stops)
         stats = {}
         tok_count = 0
 
@@ -1394,9 +1452,24 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 event="content_block_start",
             )
 
+        def emit_text(text: str) -> bool:
+            if not text:
+                return True
+            if cur_blk_type != "text" and not open_block("text", {"type": "text", "text": ""}):
+                return False
+            return self._write_sse(
+                {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": text}},
+                event="content_block_delta",
+            )
+
+        def emit_held() -> bool:
+            return emit_text(stop_filter.flush())
+
         def emit_events(events: List[Tuple[str, Any]]) -> bool:
-            nonlocal has_tools, stopped_by_seq, text_accum
+            nonlocal has_tools, stopped_by_seq
             for ev_type, ev_val in events:
+                if ev_type != "text" and not emit_held():
+                    return False
                 if ev_type == "thinking":
                     if cur_blk_type != "thinking":
                         if not open_block("thinking", {"type": "thinking", "thinking": ""}):
@@ -1407,23 +1480,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     ):
                         return False
                 elif ev_type == "text":
-                    to_send = ev_val
-                    if stops:
-                        prev_len = len(text_accum)
-                        text_accum += ev_val
-                        trimmed, hit = _trim_stop_sequence(text_accum, stops)
-                        if hit:
-                            to_send = trimmed[prev_len:]
-                            stopped_by_seq = True
-                    if to_send:
-                        if cur_blk_type != "text":
-                            if not open_block("text", {"type": "text", "text": ""}):
-                                return False
-                        if not self._write_sse(
-                            {"type": "content_block_delta", "index": blk_idx, "delta": {"type": "text_delta", "text": to_send}},
-                            event="content_block_delta",
-                        ):
-                            return False
+                    to_send, stopped_by_seq = stop_filter.push(ev_val)
+                    if not emit_text(to_send):
+                        return False
                     if stopped_by_seq:
                         return False
                 elif ev_type == "tool_call":
@@ -1459,7 +1518,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            emit_events(parser.finish())
+            if emit_events(parser.finish()):
+                emit_held()
         close_block()
 
         stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if tok_count >= max_tokens else "end_turn"))
