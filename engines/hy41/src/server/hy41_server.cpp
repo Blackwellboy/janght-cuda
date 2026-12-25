@@ -200,7 +200,13 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
     if (cfg.host == "0.0.0.0" || cfg.host.empty()) addr.sin_addr.s_addr = INADDR_ANY;
-    else ::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr);
+    else if (::inet_pton(AF_INET, cfg.host == "localhost" ? "127.0.0.1" : cfg.host.c_str(), &addr.sin_addr) != 1) {
+        // Going on would leave the address at 0.0.0.0, open to the whole network.
+        std::fprintf(stderr, "[hy41_serve] --host needs an IPv4 address or localhost, not \"%s\"\n", cfg.host.c_str());
+        ::close(lfd);
+        engine.stop_workers();
+        return 1;
+    }
 
     if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 16) != 0) {
         std::perror("bind/listen");
