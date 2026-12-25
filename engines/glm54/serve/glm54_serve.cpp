@@ -93,6 +93,25 @@ static void append_utf8(std::string& out, uint32_t cp) {
     }
 }
 
+// Takes the finished UTF-8 characters out of `buf` and leaves a character that is still missing bytes for the next token.
+// With `last`, and for bytes that are not UTF-8, U+FFFD is written instead: JSON must be valid UTF-8.
+static std::string take_utf8(std::string& buf, bool last) {
+    std::string out;
+    size_t i = 0;
+    while (i < buf.size()) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        const size_t len = (c < 0x80) ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
+        size_t k = 1;
+        while (k < len && i + k < buf.size() && (static_cast<unsigned char>(buf[i + k]) & 0xC0) == 0x80) ++k;
+        if (k < len && i + k == buf.size() && !last) break;
+        if (len != 0 && k == len) out.append(buf, i, len);
+        else out += "\xEF\xBF\xBD";
+        i += k;
+    }
+    buf.erase(0, i);
+    return out;
+}
+
 static uint32_t parse_hex4(const std::string& s, size_t i) {
     uint32_t v = 0;
     for (int k = 0; k < 4 && i + k < s.size(); ++k) {
@@ -787,12 +806,14 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 bool is_chat;
                 bool in_think;
                 bool client_gone;
-            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false};
+                std::string partial; // bytes of a character split across tokens
+            } sctx{cfd, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}};
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
                 auto* ctx = static_cast<StreamCtx*>(u);
                 if (ctx->client_gone) return 1;
-                std::string piece = ctx->tok->decode_token(tid, true);
+                ctx->partial += ctx->tok->decode_token(tid, true);
+                std::string piece = take_utf8(ctx->partial, fin != 0);
                 if (!piece.empty()) {
                     if (ctx->is_chat) {
                         std::string r_part, c_part;
@@ -847,7 +868,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             };
             glm54_gen_stats_t st{};
             glm54_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp, cb, &out_ids, &st);
-            std::string text = tok.decode(out_ids, true);
+            std::string raw = tok.decode(out_ids, true);
+            std::string text = take_utf8(raw, true);
 
             if (is_chat) {
                 std::string reasoning, content;
