@@ -263,6 +263,15 @@ pub struct EngineDriver {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Tool-call and response ids are made from the request id and stay in the client's chat history, so a
+/// restarted server must not hand out the same ones again: start from the clock.
+fn first_request_id() -> u64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (secs << 20) + 1
+}
+
 pub fn compute_max_steps(prompt_len: usize, max_tokens: i32) -> usize {
     (prompt_len / 512) + (max_tokens.max(1) as usize) + 64
 }
@@ -344,7 +353,7 @@ impl EngineDriver {
 
         Arc::new(Self {
             caps,
-            next_req_id: AtomicU64::new(1),
+            next_req_id: AtomicU64::new(first_request_id()),
             faulted,
             fault_rc,
             shutting_down,

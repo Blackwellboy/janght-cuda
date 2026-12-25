@@ -1146,3 +1146,19 @@ async fn test_stop_sequence_mid_tool_and_multi_token_spec_batch_completion_token
 
     drv.shutdown();
 }
+
+#[test]
+fn test_request_ids_are_not_reused_after_a_restart() {
+    let first_id = || {
+        let drv = EngineDriver::spawn_with_tuning(open_mock_engine(1, 4096, false, None, None), 0, 0);
+        let id = drv.alloc_request_id();
+        assert_eq!(drv.alloc_request_id(), id + 1);
+        drv.shutdown();
+        id
+    };
+    let before = first_id();
+    std::thread::sleep(Duration::from_millis(1100));
+    let after = first_id();
+    assert!(after > before + 100_000, "call ids of an old chat come back: {before} then {after}");
+    assert!(after < 1 << 53, "must stay exact in JavaScript numbers");
+}
