@@ -11494,7 +11494,10 @@ bool MoeWorkspace::init(int max_m, int i_rank) {
     const size_t dn_fp8_bytes  = std::max<size_t>(
         dec_routes * kHiddenSize * sizeof(__nv_bfloat16),
         ((max_routes * kHiddenSize + 255ULL) & ~255ULL) + max_routes * (kHiddenSize >> 5) + 512ULL);
-    CUDA_CHECK(cudaMalloc(&d_down_slot,   pf_down_fp8_active() ? dn_fp8_bytes : dn_bf16_bytes));
+    // The FP8 size only fits when every prefill path writes MXFP8 Down. With DS41J_PF_JANGHT_FP4=0 or DS41J_PF_MXFP4_K64=0,
+    // or when I_rank isn't a multiple of 128 (JANGT/JANGH on TP=4: 576), Down writes BF16, which is twice as large.
+    const bool dn_always_fp8 = pf_down_fp8_active() && pf_janght_fp4_active() && pf_mxfp4_k64_active() && (I_rank & 127) == 0;
+    CUDA_CHECK(cudaMalloc(&d_down_slot,   dn_always_fp8 ? dn_fp8_bytes : dn_bf16_bytes));
 
     CUDA_CHECK(cudaMalloc(&d_pf_x_fp8,    max_routes * kHiddenSize));
     CUDA_CHECK(cudaMalloc(&d_pf_x_sc,     max_routes * sizeof(float)));
