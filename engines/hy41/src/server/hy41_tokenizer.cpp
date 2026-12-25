@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <queue>
 #include <sstream>
 #include <unordered_map>
 
@@ -397,26 +398,37 @@ std::vector<int32_t> Hy41Tokenizer::encode(const std::string& text, bool add_spe
         syms.reserve(piece.size());
         for (unsigned char b : piece) syms.push_back(bl.byte_to_utf8[b]);
 
-        while (syms.size() > 1) {
-            int best_rank = INT_MAX;
-            size_t best_idx = 0;
-            for (size_t k = 0; k + 1 < syms.size(); ++k) {
-                std::string key;
-                key.reserve(syms[k].size() + 1 + syms[k + 1].size());
-                key.append(syms[k]);
-                key.push_back('\x01');
-                key.append(syms[k + 1]);
-                auto it = impl_->merge_rank.find(key);
-                if (it != impl_->merge_rank.end() && it->second < best_rank) {
-                    best_rank = it->second;
-                    best_idx = k;
-                }
-            }
-            if (best_rank == INT_MAX) break;
-            syms[best_idx] += syms[best_idx + 1];
-            syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_idx + 1));
+        // Merge the best-ranked pair first, leftmost on a tie. A queue of pairs keeps long pieces
+        // (a page of Chinese is one piece) from rescanning everything after each merge.
+        const int n = static_cast<int>(syms.size());
+        std::vector<int> prev(n), next(n);
+        for (int k = 0; k < n; ++k) { prev[k] = k - 1; next[k] = k + 1; }
+        struct Pair { int rank, left; size_t len; }; // len: joined size, to notice that a side has changed
+        auto later = [](const Pair& a, const Pair& b) { return a.rank != b.rank ? a.rank > b.rank : a.left > b.left; };
+        std::priority_queue<Pair, std::vector<Pair>, decltype(later)> queue(later);
+        std::string key;
+        auto add_pair = [&](int k) {
+            if (k < 0 || next[k] >= n) return;
+            key.assign(syms[k]).append(1, '\x01').append(syms[next[k]]);
+            auto it = impl_->merge_rank.find(key);
+            if (it != impl_->merge_rank.end()) queue.push({it->second, k, key.size() - 1});
+        };
+        for (int k = 0; k + 1 < n; ++k) add_pair(k);
+        while (!queue.empty()) {
+            const Pair p = queue.top();
+            queue.pop();
+            const int k = p.left;
+            if (syms[k].empty() || next[k] >= n || syms[k].size() + syms[next[k]].size() != p.len) continue;
+            const int r = next[k];
+            syms[k] += syms[r];
+            syms[r].clear();
+            next[k] = next[r];
+            if (next[k] < n) prev[next[k]] = k;
+            add_pair(prev[k]);
+            add_pair(k);
         }
         for (const auto& sym : syms) {
+            if (sym.empty()) continue;
             auto it = impl_->tok_to_id.find(sym);
             if (it != impl_->tok_to_id.end()) out.push_back(it->second);
         }
@@ -560,7 +572,7 @@ std::string Hy41Tokenizer::apply_chat_template(
     return s;
 }
 
-ParsedOutput Hy41Tokenizer::parse_assistant_output(const std::string& text) {
+ParsedOutput Hy41Tokenizer::parse_assistant_output(const std::string& text, bool thinking) {
     ParsedOutput out;
     const std::string think_b = "<think:opensource>";
     const std::string think_e = "</think:opensource>";
@@ -571,6 +583,9 @@ ParsedOutput Hy41Tokenizer::parse_assistant_output(const std::string& text) {
     if (te != std::string::npos) {
         out.reasoning = rest.substr(0, te);
         rest = rest.substr(te + think_e.size());
+    } else if (thinking) {
+        out.reasoning = std::move(rest);
+        rest.clear();
     }
     out.content = rest;
     return out;

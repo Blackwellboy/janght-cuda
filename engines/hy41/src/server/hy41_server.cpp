@@ -35,10 +35,44 @@ namespace {
 static std::atomic<bool> g_stop{false};
 static void sig_handler(int) { g_stop.store(true); }
 
+// Length of the UTF-8 character at s[i]: 0 if it is not valid, -1 if the text ends inside it.
+static int utf8_len(const std::string& s, size_t i) {
+    const auto at = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+    const unsigned char c = at(i);
+    const int len = c < 0x80 ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
+    for (int k = 1; k < len; ++k) {
+        if (i + k >= s.size()) return -1;
+        const unsigned char d = at(i + k);
+        if ((d & 0xC0) != 0x80) return 0;
+        if (k == 1 && ((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90))) return 0;
+    }
+    return len;
+}
+
+// Moves the finished characters out of `pending`. One token can end in the middle of a character;
+// those bytes stay for the next token.
+static std::string take_finished_utf8(std::string& pending) {
+    size_t end = pending.size();
+    for (size_t i = pending.size() > 3 ? pending.size() - 3 : 0; i < pending.size(); ++i) {
+        if (utf8_len(pending, i) == -1) { end = i; break; }
+    }
+    std::string out = pending.substr(0, end);
+    pending.erase(0, end);
+    return out;
+}
+
 static std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 0x80) {
+            const int len = utf8_len(s, i);
+            if (len <= 0) { out += "\xEF\xBF\xBD"; continue; } // not UTF-8: U+FFFD keeps the JSON valid
+            out.append(s, i, static_cast<size_t>(len));
+            i += static_cast<size_t>(len) - 1;
+            continue;
+        }
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -200,7 +234,13 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
     if (cfg.host == "0.0.0.0" || cfg.host.empty()) addr.sin_addr.s_addr = INADDR_ANY;
-    else ::inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr);
+    else if (::inet_pton(AF_INET, cfg.host == "localhost" ? "127.0.0.1" : cfg.host.c_str(), &addr.sin_addr) != 1) {
+        // Going on would leave the address at 0.0.0.0, open to the whole network.
+        std::fprintf(stderr, "[hy41_serve] --host needs an IPv4 address or localhost, not \"%s\"\n", cfg.host.c_str());
+        ::close(lfd);
+        engine.stop_workers();
+        return 1;
+    }
 
     if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 16) != 0) {
         std::perror("bind/listen");
@@ -325,25 +365,35 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
         std::vector<int32_t> out_ids;
         StepTiming tm{};
 
+        const bool thinking = !is_comp && reasoning_effort != "no_think"; // the prompt ends in <think:opensource>
+
         std::lock_guard<std::mutex> lk(eng_mu);
         if (stream) {
             send_sse_headers(cfd);
-            bool in_think = (is_chat || is_anth) && (reasoning_effort != "no_think");
+            bool in_think = thinking;
             std::string think_end_tag = "</think:opensource>";
             std::string pending;
+
+            // Anthropic: thinking goes in its own block, followed by the text block.
+            int block = 0;
+            auto block_start = [&]() {
+                return "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" + std::to_string(block) +
+                       ",\"content_block\":" + (in_think ? "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}"
+                                                        : "{\"type\":\"text\",\"text\":\"\"}") + "}\n\n";
+            };
+            auto block_stop = [&]() {
+                return "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" + std::to_string(block) + "}\n\n";
+            };
 
             if (is_anth) {
                 std::string ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + rid +
                                  "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape(cfg.served_name) +
-                                 "\",\"content\":[]}}\n\n"
-                                 "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+                                 "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(prompt_ids.size()) +
+                                 ",\"output_tokens\":0}}}\n\n" + block_start();
                 send_all(cfd, ev.data(), ev.size());
             }
 
-            engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
-                if (tid == kEosTokId) return true;
-                std::string piece = tok.decode_token(tid);
-                if (piece.empty()) return true;
+            auto send_piece = [&](const std::string& piece) -> bool {
                 if (is_chat) {
                     bool is_think_piece = in_think;
                     if (in_think && piece == think_end_tag) {
@@ -361,21 +411,42 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
                                         json_escape(piece) + "\",\"finish_reason\":null}]}\n\n";
                     return send_all(cfd, chunk.data(), chunk.size());
                 } else {
-                    if (piece == think_end_tag) { in_think = false; return true; }
-                    std::string chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+                    if (in_think && piece == think_end_tag) {
+                        std::string ev = block_stop();
+                        in_think = false;
+                        ++block;
+                        ev += block_start();
+                        return send_all(cfd, ev.data(), ev.size());
+                    }
+                    std::string chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" + std::to_string(block) +
+                                        ",\"delta\":" + (in_think ? "{\"type\":\"thinking_delta\",\"thinking\":\"" : "{\"type\":\"text_delta\",\"text\":\"") +
                                         json_escape(piece) + "\"}}\n\n";
                     return send_all(cfd, chunk.data(), chunk.size());
                 }
-            });
+            };
 
+            engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
+                if (tid == kEosTokId) return true;
+                std::string piece = tok.decode_token(tid);
+                if (!pending.empty() && piece == think_end_tag) { send_piece(pending); pending.clear(); }
+                pending += piece;
+                piece = take_finished_utf8(pending);
+                if (piece.empty()) return true;
+                return send_piece(piece);
+            });
+            if (!pending.empty()) send_piece(pending); // cut off inside a character
+
+            const bool cut = !out_ids.empty() && out_ids.back() != kEosTokId;
             if (is_anth) {
-                std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-                                     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":" +
+                std::string end_ev = block_stop() +
+                                     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
+                                     std::string(cut ? "max_tokens" : "end_turn") + "\"},\"usage\":{\"output_tokens\":" +
                                      std::to_string(out_ids.size()) + "}}\n\n"
                                      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 send_all(cfd, end_ev.data(), end_ev.size());
             } else {
-                std::string done = "data: {\"id\":\"" + rid + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
+                std::string done = "data: {\"id\":\"" + rid + "\",\"choices\":[{\"index\":0," + (is_comp ? "\"text\":\"\"" : "\"delta\":{}") +
+                                   ",\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
                                    "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}\n\n"
@@ -384,30 +455,32 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
             }
         } else {
             engine.generate(prompt_ids, sp, out_ids, &tm);
-            if (!out_ids.empty() && out_ids.back() == kEosTokId) out_ids.pop_back();
+            const bool cut = !out_ids.empty() && out_ids.back() != kEosTokId; // max_tokens or context limit
+            const std::string finish = cut ? "length" : "stop";
+            if (!out_ids.empty() && !cut) out_ids.pop_back();
             std::string raw_text = tok.decode(out_ids, false);
             if (is_comp) {
                 std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
-                                   json_escape(raw_text) + "\",\"finish_reason\":\"stop\"}],"
+                                   json_escape(raw_text) + "\",\"finish_reason\":\"" + finish + "\"}],"
                                    "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
                 send_http(cfd, 200, "application/json", resp);
             } else if (is_anth) {
-                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text);
+                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text, thinking);
                 std::string resp = "{\"id\":\"" + rid + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"content\":[{\"type\":\"text\",\"text\":\"" +
-                                   json_escape(parsed.content) + "\"}],\"stop_reason\":\"end_turn\","
+                                   json_escape(parsed.content) + "\"}],\"stop_reason\":\"" + (cut ? "max_tokens" : "end_turn") + "\","
                                    "\"usage\":{\"input_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"output_tokens\":" + std::to_string(tm.generated_tokens) + "}}";
                 send_http(cfd, 200, "application/json", resp);
             } else {
-                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text);
+                auto parsed = Hy41Tokenizer::parse_assistant_output(raw_text, thinking);
                 std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"chat.completion\",\"model\":\"" +
                                    json_escape(cfg.served_name) + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
                                    "\"content\":\"" + json_escape(parsed.content) + "\",\"reasoning_content\":\"" +
-                                   json_escape(parsed.reasoning) + "\"},\"finish_reason\":\"stop\"}],"
+                                   json_escape(parsed.reasoning) + "\"},\"finish_reason\":\"" + finish + "\"}],"
                                    "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                    ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
