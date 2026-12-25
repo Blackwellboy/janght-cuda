@@ -187,6 +187,32 @@ static void skip_jval(const std::string& s, size_t& i) {
     while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\n' && s[i] != '\r') ++i;
 }
 
+// Text given as a string, a list of strings, or a list of parts like {"type":"text","text":"..."}. Anything else is skipped.
+static void parse_text(const std::string& s, size_t& i, std::string& out) {
+    out.clear();
+    if (i < s.size() && s[i] == '"') { parse_jstr(s, i, out); return; }
+    if (i >= s.size() || s[i] != '[') { skip_jval(s, i); return; }
+    const size_t beg = i;
+    skip_jval(s, i); // one past the closing bracket
+    size_t p = beg + 1;
+    std::string k, v;
+    bool in_part = false;
+    while (p < i) {
+        skip_ws(s, p);
+        if (p >= i) break;
+        if (s[p] == '{' && !in_part) { in_part = true; ++p; continue; }
+        if (s[p] == '}') { in_part = false; ++p; continue; }
+        if (s[p] != '"') { const size_t at = p; skip_jval(s, p); if (p == at) ++p; continue; }
+        if (!parse_jstr(s, p, k)) break;
+        if (!in_part) { out += k; continue; }
+        skip_ws(s, p);
+        if (p < i && s[p] == ':') ++p;
+        skip_ws(s, p);
+        if (k == "text" && p < i && s[p] == '"') { if (parse_jstr(s, p, v)) out += v; }
+        else skip_jval(s, p);
+    }
+}
+
 // ============================================================================
 // HuggingFace tokenizer.json Byte-Level BPE Tokenizer (Zero External Deps)
 // ============================================================================
@@ -548,8 +574,9 @@ static ParsedReq parse_openai_req(const std::string& body) {
         if (i < body.size() && body[i] == ':') ++i;
         skip_ws(body, i);
 
-        if      (k == "model")            parse_jstr(body, i, r.model);
-        else if (k == "prompt")           parse_jstr(body, i, r.prompt);
+        if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
+        else if (k == "model")            parse_jstr(body, i, r.model);
+        else if (k == "prompt")           parse_text(body, i, r.prompt);
         else if (k == "reasoning_effort") parse_jstr(body, i, r.reasoning_effort);
         else if (k == "stream")          { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking") { r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
@@ -580,10 +607,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     if (i < body.size() && body[i] == ':') ++i;
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
-                    else if (mk == "content") {
-                        if (i < body.size() && body[i] == '"') parse_jstr(body, i, cm.content);
-                        else skip_jval(body, i);
-                    } else skip_jval(body, i);
+                    else if (mk == "content") parse_text(body, i, cm.content);
+                    else skip_jval(body, i);
                 }
                 r.messages.push_back(std::move(cm));
             }
@@ -638,7 +663,7 @@ static std::string format_glm54_chat(const ParsedReq& req) {
                "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
     }
     for (const auto& m : req.messages) {
-        if      (m.role == "system")    out += "<|system|>" + m.content;
+        if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
         else if (m.role == "user")      out += "<|user|>" + m.content;
         else if (m.role == "assistant") out += "<|assistant|>" + m.content;
         else if (m.role == "tool")      out += "<|observation|><tool_response>" + m.content + "</tool_response>";
