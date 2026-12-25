@@ -854,7 +854,10 @@ EngramHashSpan EngramProvider::hash_tokens(const int32_t* ids, int n, EngramTail
 
 uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
     if (!active_) return 0;
-    if (std::none_of(std::begin(local_has_), std::end(local_has_), [](bool b) { return b; })) return 0;
+    // Only tables on the SSD need a job: nobody waits for the ones in RAM, so nobody would free it
+    bool any_ssd = false;
+    for (int s = 0; s < kNumEngramLayers; ++s) any_ssd = any_ssd || (local_has_[s] && !ram_loaded_[s]);
+    if (!any_ssd) return 0;
     auto job = std::make_shared<PrefetchJob>();
     job->id = impl_->next_job_id.fetch_add(1);
     job->n_tokens = span.n_tokens;
@@ -865,12 +868,10 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
         impl_->active_jobs[job->id] = job;
     }
 
-    bool any_ssd = false;
     {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         for (int s = 0; s < kNumEngramLayers; ++s) {
             if (local_has_[s] && !ram_loaded_[s]) {
-                any_ssd = true;
                 const size_t n_rows = span.rows[s].size();
                 job->out[s].resize(n_rows * kEngramHeadDim);
                 // Shard large prefill spans across 4 parallel io_uring workers (4x NVMe IOPS!)
@@ -892,7 +893,7 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
             }
         }
     }
-    if (any_ssd) impl_->q_cv.notify_all();
+    impl_->q_cv.notify_all();
     return job->id;
 }
 
@@ -924,10 +925,10 @@ bool EngramProvider::wait_slot(uint64_t job_id, int slot, uint16_t* dst_bf16) {
     const auto& src = job->out[slot];
     std::memcpy(dst_bf16, src.data(), src.size() * 2);
 
-    // Erase job once all locally owned slots are consumed/ready (keep simple: erase when last local slot waited)
+    // Erase the job at the last local slot on the SSD (slots in RAM are read without a wait)
     bool is_last = true;
     for (int s = slot + 1; s < kNumEngramLayers; ++s)
-        if (local_has_[s]) { is_last = false; break; }
+        if (local_has_[s] && !ram_loaded_[s]) { is_last = false; break; }
     if (is_last) {
         std::lock_guard<std::mutex> lk(impl_->jobs_mu);
         impl_->active_jobs.erase(job_id);

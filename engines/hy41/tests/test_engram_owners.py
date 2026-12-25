@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
         const uint64_t job = p.prefetch_async(sp);
         for (int s = 0; s < 4; ++s) {
             if (owner[s] != -1 && owner[s] != cfg.rank) continue;
-            if (!p.wait_slot(job, s, got.data())) { std::printf("slot %d not read\n", s); return 1; }
+            if (!(p.is_ram_resident(s) ? p.lookup_ram_direct(sp, s, got.data()) : p.wait_slot(job, s, got.data()))) { std::printf("slot %d not read\n", s); return 1; }
             if (st % 50) continue;
             FILE* f = std::fopen((cfg.dir + "/engram_L" + std::to_string(kEngramLayerIds[s]) + ".bin").c_str(), "rb");
             for (int i = 0; i < n * kEngramHeads; ++i) {
@@ -53,8 +53,14 @@ int main(int argc, char** argv) {
 with tempfile.TemporaryDirectory() as t:
     t = pathlib.Path(t)
     (t / "t.cpp").write_text(code)
+    # The engine loads a table into RAM while 22 GiB stay free: let the test say how much there is
+    engram = (root / "src/engram/hy41_engram.cpp").read_text()
+    assert engram.count('"/proc/meminfo"') == 1
+    (t / "engram.cpp").write_text(engram.replace('"/proc/meminfo"', 'std::getenv("MEMINFO")'))
+    (t / "low").write_text("MemAvailable: 1000 kB\n")
+    (t / "high").write_text("MemAvailable: 99000000 kB\n")
     sp.run(["g++", "-std=c++17", "-O2", f"-DPRIME={PRIME}", f"-I{root}/include", str(t / "t.cpp"),
-            str(root / "src/engram/hy41_engram.cpp"), "-o", str(t / "t"), "-lpthread"], check=True)
+            str(t / "engram.cpp"), "-o", str(t / "t"), "-lpthread"], check=True)
 
     def tables(name, layers, cut=None):
         d = t / name
@@ -67,9 +73,10 @@ with tempfile.TemporaryDirectory() as t:
     everything, none = tables("all", (1, 11, 21, 31)), tables("none", ())
     failed = 0
 
-    def run(what, d, rank, world, owner, want, steps=200):
+    def run(what, d, rank, world, owner, want, steps=200, ram=False):
         global failed
-        r = sp.run([str(t / "t"), str(d), str(rank), str(world), *map(str, owner), str(steps)], capture_output=True, text=True)
+        r = sp.run([str(t / "t"), str(d), str(rank), str(world), *map(str, owner), str(steps)], capture_output=True, text=True,
+                   env=os.environ | {"MEMINFO": str(t / ("high" if ram else "low"))})
         out = r.stdout.split("\n")
         ok = r.returncode == 0 and want(r.stdout)
         failed += not ok
@@ -78,6 +85,9 @@ with tempfile.TemporaryDirectory() as t:
     small = lambda o: "active 1" in o and int(o.split("grew ")[1].split()[0]) < 100
     run("one rank, all tables", everything, 0, 1, (-1,) * 4, small)
     run("four ranks, rank 0 holds every table and owns one", everything, 0, 4, (0, 1, 2, 3), small)
+    run("four ranks, all hold all, rank 3 has one table in RAM", everything, 3, 4, (-1,) * 4, small, ram=True)
+    run("two ranks, both hold all, two tables in RAM", everything, 1, 2, (-1,) * 4, small, ram=True)
+    run("one rank, all in RAM", everything, 0, 1, (-1,) * 4, small, ram=True)
     run("two ranks, both hold all", everything, 1, 2, (-1,) * 4, small)
     run("two ranks, only rank 1 has tables: rank 0", none, 0, 2, (1,) * 4, small)
     run("two ranks, only rank 1 has tables: rank 1", everything, 1, 2, (1,) * 4, small)
