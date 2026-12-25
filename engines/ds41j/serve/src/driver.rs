@@ -759,5 +759,12 @@ fn driver_loop<B: EngineBackend>(
             refresh_metrics(&backend, &cached_telemetry, &saved_chat_bytes);
             last_metrics_refresh = Instant::now();
         }
+        // The engine frees a cancelled slot at once and sends no last row for it.
+        if active.values().any(|st| st.draining) {
+            let live = active.values().filter(|st| !st.draining).count();
+            if backend.read_telemetry().map(|t| t.active_slots as usize <= live).unwrap_or(false) {
+                active.retain(|_, st| !st.draining);
+            }
+        }
     }
 }
