@@ -887,9 +887,10 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 } else {
                     String::new()
                 };
+                // An added BOS is one of the tokens but not in a text prompt's echo.
+                let bos_hidden = add_special && prompt_text_opt.is_some();
+                let ptxt = prompt_text_opt.unwrap_or_else(|| state.tokenizer.decode(&prompt_ids));
                 let out_text = if echo {
-                    let ptxt = prompt_text_opt
-                        .unwrap_or_else(|| state.tokenizer.decode(&prompt_ids));
                     format!("{ptxt}{next_text}")
                 } else {
                     next_text.clone()
@@ -898,15 +899,22 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 let total_tok_slots = prompt_len + usize::from(include_next);
                 let mut tok_strs: Vec<String> = Vec::with_capacity(total_tok_slots);
                 let mut text_offsets: Vec<usize> = Vec::with_capacity(total_tok_slots);
+                // Offsets count characters of the text. A character can be split over several
+                // tokens: each of them points at it.
                 let mut cur_off = 0usize;
-                for &tid in &prompt_ids {
-                    let s = state.tokenizer.decode(&[tid]);
+                let mut decoder = StreamingUtf8Decoder::new();
+                let mut piece = String::new();
+                for (i, &tid) in prompt_ids.iter().enumerate() {
                     text_offsets.push(cur_off);
-                    cur_off += s.len();
-                    tok_strs.push(s);
+                    tok_strs.push(state.tokenizer.decode(&[tid]));
+                    if i > 0 || !bos_hidden {
+                        piece.clear();
+                        decoder.push_token(&state.tokenizer, tid, false, &mut piece);
+                        cur_off += piece.chars().count();
+                    }
                 }
                 if include_next {
-                    text_offsets.push(cur_off);
+                    text_offsets.push(ptxt.chars().count());
                     tok_strs.push(next_text);
                 }
 

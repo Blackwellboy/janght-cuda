@@ -1431,3 +1431,35 @@ async fn test_head_probes_and_echo_logprobs_max_tokens_zero() {
 
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_text_offset_points_into_the_echoed_text() {
+    let tok = ModelTokenizer::builtin_fallback(); // one token per byte
+    let eng = open_mock_engine(4, 4096, false, None, None);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&eng), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let text = "é日 ok";
+    let chars = [0usize, 0, 1, 1, 1, 2, 3, 4];
+    for (prompt, bos, offsets) in [
+        (json!(text), false, chars.to_vec()),
+        (json!(text), true, [&[0usize][..], &chars[..]].concat()),
+        (json!(tok.encode_literal(text)), false, chars.to_vec()),
+    ] {
+        for max_tokens in [0, 1] {
+            let req = json!({
+                "prompt": prompt, "add_special_tokens": bos, "echo": true, "logprobs": 1, "max_tokens": max_tokens
+            });
+            let (code, _, body) = post_json(&st, "/v1/completions", &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let choice = &v["choices"][0];
+            assert!(choice["text"].as_str().unwrap().starts_with(text));
+            let mut want = offsets.clone();
+            if max_tokens == 1 {
+                want.push(text.chars().count());
+            }
+            assert_eq!(choice["logprobs"]["text_offset"], json!(want), "bos={bos} max_tokens={max_tokens}");
+        }
+    }
+    drv.shutdown();
+}
