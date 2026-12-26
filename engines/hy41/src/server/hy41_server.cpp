@@ -877,7 +877,6 @@ static void handle_client(int cfd, ServerState& st) {
         if (!ok) return refuse("prompt must be one text (several prompts or token ids in one request are not supported)");
     } else if (is_resp) {
         resp_store = extract_json_bool(body, "store", true);
-        const bool has_instr_key = [&]() { size_t p = 0; return find_json_key(body, "instructions", p); }();
         extract_json_string(body, "instructions", resp_instructions);
         extract_json_string(body, "previous_response_id", prev_resp_id);
 
@@ -890,9 +889,6 @@ static void handle_client(int cfd, ServerState& st) {
                 return;
             }
             resp_clean_msgs = prev.clean_messages;
-            if (!has_instr_key && !prev.instructions.empty()) {
-                resp_instructions = prev.instructions;
-            }
         }
 
         auto input_msgs = extract_responses_input(body);
