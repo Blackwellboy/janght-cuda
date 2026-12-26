@@ -116,10 +116,14 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
     dmap.reserve(descs.size() * 2);
     for (const auto& d : descs) dmap[std::string(d.name)] = d;
 
+    bool missing = false;
     auto ptr_of = [&](const std::string& name, bool required = true) -> void* {
         auto it = dmap.find(name);
         if (it == dmap.end()) {
-            if (required && err) *err = "Missing packed tensor: " + name;
+            if (required && !missing) {
+                missing = true;
+                if (err) *err = "Missing packed tensor: " + name;
+            }
             return nullptr;
         }
         return static_cast<uint8_t*>(d_pack_slab) + (it->second.offset - hdr.payload_offset);
@@ -267,8 +271,11 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
             if (!bind_moe(dl.exp_up,   dp + ".moe.up",   ds_meta[L * 3 + 1], kDsparkExperts, moe_loc, kHidden)) return false;
             if (!bind_moe(dl.exp_down, dp + ".moe.down", ds_meta[L * 3 + 2], kDsparkExperts, kHidden, moe_loc)) return false;
         }
-        dspark.loaded = true;
     }
+
+    // Some fields bind directly without testing the returned pointer.
+    if (missing) { destroy(); return false; }
+    dspark.loaded = hdr.has_dspark != 0;
 
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!quiet) {
