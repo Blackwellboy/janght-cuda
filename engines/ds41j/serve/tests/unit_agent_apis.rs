@@ -449,3 +449,44 @@ fn test_json_fsm_never_ends_after_a_comma() {
         assert_eq!(JsonFsm::new(Arc::clone(&schema)).validates_full(text), valid, "json_schema: {text}");
     }
 }
+
+#[test]
+fn test_recursive_schema_is_compiled_once_and_enforced_at_any_depth() {
+    // An expression tree: each of the 12 kinds of node has two children of the same type.
+    let kinds: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": {"const": format!("op{i}")},
+                    "l": {"$ref": "#/$defs/expr"},
+                    "r": {"$ref": "#/$defs/expr"}
+                },
+                "required": ["op", "l", "r"],
+                "additionalProperties": false
+            })
+        })
+        .chain([json!({"type": "integer"})])
+        .collect();
+    let schema = CompiledSchema::compile(&json!({"$ref": "#/$defs/expr", "$defs": {"expr": {"anyOf": kinds}}})).unwrap();
+    assert!(schema.nodes.len() < 100, "{} nodes", schema.nodes.len());
+    let nest = |leaf: &str| {
+        (0..10).fold(leaf.to_string(), |e, i| format!("{{\"op\":\"op{i}\",\"l\":1,\"r\":{e}}}"))
+    };
+    let fsm = JsonFsm::new(schema);
+    assert!(fsm.validates_full(&nest("7")));
+    assert!(!fsm.validates_full(&nest("\"7\"")));
+    assert!(!fsm.validates_full(&nest("{}")));
+
+    // Unions that lead back to each other without a value in between.
+    let loops = CompiledSchema::compile(&json!({
+        "$ref": "#/$defs/a",
+        "$defs": {
+            "a": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/b"}}, {"$ref": "#/$defs/b"}]},
+            "b": {"anyOf": [{"$ref": "#/$defs/a"}, {"type": "null"}]}
+        }
+    }));
+    let fsm = JsonFsm::new(loops.unwrap());
+    assert!(fsm.validates_full("[null,[[],null]]") && fsm.validates_full("null"));
+    assert!(!fsm.validates_full("[1]"));
+}

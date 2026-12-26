@@ -84,7 +84,13 @@ impl CompiledSchema {
     pub fn compile(schema: &Value) -> Result<Arc<Self>, String> {
         let mut nodes = vec![SchemaNode::Any];
         let defs = collect_defs(schema);
-        let root = compile_node(schema, &defs, &mut nodes, 0)?;
+        let mut refs = Refs::default();
+        let root = compile_node(schema, &defs, &mut refs, &mut nodes, 0)?;
+        // Each `$ref` target is compiled once: a recursive schema becomes a cycle, not a tree.
+        while let Some((target, id)) = refs.todo.pop() {
+            let node = compile_node(&defs[&target], &defs, &mut refs, &mut nodes, 0)?;
+            nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
+        }
         let canon = serde_json::to_vec(schema).unwrap_or_default();
         let fingerprint = fnv1a_bytes(&canon);
         Ok(Arc::new(Self {
@@ -109,14 +115,22 @@ fn collect_defs(root: &Value) -> HashMap<String, Value> {
     defs
 }
 
+/// The node of every `$ref` target met so far, and the targets still to compile.
+#[derive(Default)]
+struct Refs {
+    ids: HashMap<String, u32>,
+    todo: Vec<(String, u32)>,
+}
+
 fn compile_node(
     val: &Value,
     defs: &HashMap<String, Value>,
+    refs: &mut Refs,
     nodes: &mut Vec<SchemaNode>,
     depth: usize,
 ) -> Result<u32, String> {
     if depth >= MAX_REF_DEPTH {
-        return Ok(0); // SchemaNode::Any fallback on excessive depth / cyclic $ref
+        return Ok(0); // SchemaNode::Any fallback on excessive depth
     }
     let Some(obj) = val.as_object() else {
         if val.as_bool() == Some(true) {
@@ -126,8 +140,15 @@ fn compile_node(
     };
 
     if let Some(r) = obj.get("$ref").and_then(|v| v.as_str()) {
-        if let Some(target) = defs.get(r) {
-            return compile_node(target, defs, nodes, depth + 1);
+        if let Some(&id) = refs.ids.get(r) {
+            return Ok(id);
+        }
+        if defs.contains_key(r) {
+            let id = nodes.len() as u32;
+            nodes.push(SchemaNode::Any); // replaced once the target is compiled
+            refs.ids.insert(r.to_string(), id);
+            refs.todo.push((r.to_string(), id));
+            return Ok(id);
         }
         return Err(format!("unresolved local $ref '{r}' in json_schema"));
     }
@@ -164,7 +185,7 @@ fn compile_node(
             }
             let mut branches = Vec::with_capacity(arr.len());
             for sub in arr {
-                branches.push(compile_node(sub, defs, nodes, depth + 1)?);
+                branches.push(compile_node(sub, defs, refs, nodes, depth + 1)?);
             }
             let id = nodes.len() as u32;
             nodes.push(SchemaNode::AnyOf(branches));
@@ -175,11 +196,11 @@ fn compile_node(
     // `type` can be a string or array of strings
     if let Some(t_arr) = obj.get("type").and_then(|v| v.as_array()) {
         let mut branches = Vec::with_capacity(t_arr.len());
-        for t in t_arr {
-            if let Some(ts) = t.as_str() {
+        for (i, t) in t_arr.iter().enumerate() {
+            if let Some(ts) = t.as_str().filter(|_| !t_arr[..i].contains(t)) {
                 let mut sub = obj.clone();
                 sub.insert("type".to_string(), Value::String(ts.to_string()));
-                branches.push(compile_node(&Value::Object(sub), defs, nodes, depth + 1)?);
+                branches.push(compile_node(&Value::Object(sub), defs, refs, nodes, depth + 1)?);
             }
         }
         if branches.is_empty() {
@@ -231,7 +252,7 @@ fn compile_node(
         }
         "array" => {
             let items = match obj.get("items") {
-                Some(it) => compile_node(it, defs, nodes, depth + 1)?,
+                Some(it) => compile_node(it, defs, refs, nodes, depth + 1)?,
                 None => 0,
             };
             let min_items = obj
@@ -255,7 +276,7 @@ fn compile_node(
             let mut name_to_idx: HashMap<String, usize> = HashMap::new();
             if let Some(pm) = obj.get("properties").and_then(|v| v.as_object()) {
                 for (k, v) in pm {
-                    let vnode = compile_node(v, defs, nodes, depth + 1)?;
+                    let vnode = compile_node(v, defs, refs, nodes, depth + 1)?;
                     let quoted = serde_json::to_vec(k).unwrap_or_else(|_| format!("\"{k}\"").into_bytes());
                     let idx = props.len();
                     name_to_idx.insert(k.clone(), idx);
@@ -288,7 +309,7 @@ fn compile_node(
                 Some(Value::Bool(false)) => AdditionalProps::False,
                 Some(Value::Bool(true)) | None => AdditionalProps::True,
                 Some(sub @ Value::Object(_)) => {
-                    AdditionalProps::Schema(compile_node(sub, defs, nodes, depth + 1)?)
+                    AdditionalProps::Schema(compile_node(sub, defs, refs, nodes, depth + 1)?)
                 }
                 Some(_) => AdditionalProps::True,
             };
@@ -481,7 +502,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
             if br.stack.len() >= MAX_DEPTH {
                 return;
             }
-            step_value_start(schema, br, *node_id, b, out);
+            step_value_start(schema, br, *node_id, b, &mut Vec::new(), out);
         }
         Frame::StringBody {
             escaped,
@@ -942,6 +963,7 @@ fn step_value_start(
     br: &Branch,
     node_id: u32,
     b: u8,
+    unions: &mut Vec<u32>, // `AnyOf` nodes already tried here: a `$ref` can lead back to one
     out: &mut Vec<Branch>,
 ) {
     match &schema.nodes[node_id as usize] {
@@ -1113,8 +1135,12 @@ fn step_value_start(
             }
         }
         SchemaNode::AnyOf(subs) => {
+            if unions.contains(&node_id) {
+                return;
+            }
+            unions.push(node_id);
             for &sub_id in subs {
-                step_value_start(schema, br, sub_id, b, out);
+                step_value_start(schema, br, sub_id, b, unions, out);
             }
         }
     }
