@@ -250,7 +250,8 @@ void MuseEngine::clear_kv_cache() {
     cached_seq_.clear();
     dflash2_.reset_kv();
     if (comm_.is_distributed() && opts_.rank == 0 && healthy()) {
-        comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+        // A worker that missed it still has the old rows: this group can't be used again.
+        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv))) initialized_ = false;
     }
 }
 
@@ -733,7 +734,7 @@ bool MuseEngine::generate(
     std::string* err)
 {
     if (!initialized_ || prompt_tokens.empty()) {
-        if (err) *err = "Engine not initialized or empty prompt";
+        if (err) *err = initialized_ ? "Empty prompt" : "The engine is not running, restart the cluster";
         return false;
     }
     for (int32_t t : prompt_tokens) {
@@ -757,6 +758,7 @@ bool MuseEngine::generate(
     const auto t_start = Clock::now();
 
     auto lost_peer = [&]() {
+        initialized_ = false;  // also when the other Spark still answers: the two are no longer in step
         if (err) *err = "Lost the connection to another Spark, restart the cluster";
         return false;
     };
