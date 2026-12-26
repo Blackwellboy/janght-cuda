@@ -600,7 +600,11 @@ bool SafeTensorDir::parse_safetensors_header(const std::string& file_path, std::
         uint64_t b = static_cast<uint64_t>(of->as_arr()[1].as_i64());
         info.data_offset = data_base + a;
         info.data_bytes  = b - a;
-        index_.emplace(kv.first, std::move(info));
+        const auto inserted = index_.emplace(kv.first, std::move(info));
+        if (!inserted.second) {
+            if (err) *err = "Duplicate tensor " + kv.first + " in " + inserted.first->second.file_path + " and " + file_path;
+            return false;
+        }
     }
     return true;
 }
