@@ -1,6 +1,6 @@
 // Runs CUDA kernels on a CPU: every thread of a block is a fiber, __syncthreads and the warp shuffles are real meeting points,
 // and between two of them the threads run one after another. Lowest number first by default, highest first with cpu::reversed,
-// so a missing __syncthreads shows up as a wrong result. cpu::eager lets the first threads run on as far as they can before the others move. Blocks run one at a time. For tests only: it is slow and not exact GPU arithmetic.
+// so a missing __syncthreads shows up as a wrong result. cpu::eager lets the first threads run on as far as they can before the others move. Blocks run one at a time, last one first with cpu::blocks_reversed. For tests only: it is slow and not exact GPU arithmetic.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -49,12 +49,32 @@ static inline __nv_bfloat16 __float2bfloat16_rn(float f) {
 }
 static inline float2 __bfloat1622float2(__nv_bfloat162 b) { return {__bfloat162float(b.x), __bfloat162float(b.y)}; }
 static inline __nv_bfloat162 __floats2bfloat162_rn(float a, float b) { return {__float2bfloat16_rn(a), __float2bfloat16_rn(b)}; }
+static inline float __fadd_rn(float a, float b) { return a + b; }
+static inline float __fmul_rn(float a, float b) { return a * b; }
 static inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
+// FP4 (e2m1) and FP8 (e4m3), as far as the FP4 kernels use them
+struct __half2_raw { float x, y; };
+using __half2 = __half2_raw;
+using __nv_fp4x2_storage_t = uint8_t;
+inline constexpr int __NV_E2M1 = 0;
+static inline float cpu_e2m1(uint32_t n) { static const float v[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6}; return (n & 8u) ? -v[n & 7u] : v[n & 7u]; }
+static inline __half2_raw __nv_cvt_fp4x2_to_halfraw2(__nv_fp4x2_storage_t b, int) { return {cpu_e2m1(b & 15u), cpu_e2m1(b >> 4)}; }
+static inline float2 __half22float2(__half2 h) { return {h.x, h.y}; }
+struct __nv_fp8_e4m3 {
+    uint8_t __x = 0;
+    __nv_fp8_e4m3() = default;
+    explicit __nv_fp8_e4m3(float f) {            // 0 to 448, to nearest, ties to even
+        const int e = std::max(-9, f > 0 ? std::ilogb(f) - 3 : -9), n = static_cast<int>(std::nearbyint(std::ldexp(f, -e)));
+        __x = (e + 9) * 8 + n;
+    }
+    explicit operator float() const { const int e = (__x >> 3) & 15, m = __x & 7; return e ? std::ldexp(8.0f + m, e - 10) : std::ldexp(float(m), -9); }
+};
+static inline int cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { std::memset(p, v, n); return 0; }
 template <class T> static inline T __ldg(const T* p) { return *p; }
 template <class T, class U> static inline T atomicAdd(T* p, U v) { T o = *p; *p = o + static_cast<T>(v); return o; }
 
 namespace cpu {
-inline bool reversed = false, eager = false;
+inline bool reversed = false, eager = false, blocks_reversed = false;
 struct Fiber { ucontext_t ctx; jmp_buf at; bool started, done; const int* gate; int gen; std::vector<char> stack; };
 inline std::vector<Fiber> fibers;
 inline ucontext_t home;
@@ -73,11 +93,24 @@ inline void meet(int id, int count) {
     if (!_setjmp(f.at)) _longjmp(home_at, 1);
 }
 inline void warp_meet() { meet(1 + now / 32, 32); }
-inline void entry() { (*body)(); fibers[now].done = true; _longjmp(home_at, 1); }
+inline void entry() {                           // a fiber stays, and runs its thread number in every later block
+    for (;;) { (*body)(); Fiber& f = fibers[now]; f.done = true; if (!_setjmp(f.at)) _longjmp(home_at, 1); }
+}
 }  // namespace cpu
 
-inline dim3 blockIdx, threadIdx;
+inline dim3 blockIdx, threadIdx, gridDim;
 alignas(16) inline uint8_t smem_raw[128 * 1024];    // the dynamic shared memory
+
+static inline int __popc(unsigned v) { return __builtin_popcount(v); }
+static inline unsigned __ballot_sync(unsigned, bool v) {
+    const int me = cpu::now;
+    cpu::lanes[me][0] = v;
+    cpu::warp_meet();
+    unsigned o = 0;
+    for (int i = 0; i < 32; ++i) o |= cpu::lanes[(me & ~31) + i][0] << i;
+    cpu::warp_meet();
+    return o;
+}
 
 template <class T> static inline T __shfl_xor_sync(unsigned, T v, int mask) {
     static_assert(sizeof(T) == 4, "4 bytes only");
@@ -111,16 +144,51 @@ static inline void cpu_mma_bf16_m16n8k16(float& d0, float& d1, float& d2, float&
     d0 += r0; d1 += r1; d2 += r2; d3 += r3;
 }
 
+// mma.sync m16n8k64 on FP4 with one scale for 16 numbers: D[16, 8] += A[16, 64] @ B[64, 8]
+static inline void cpu_mma_nvfp4_m16n8k64(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                          uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    const int me = cpu::now, w0 = me & ~31, g = (me & 31) >> 2, t = me & 3;
+    const uint32_t mine[8] = {a0, a1, a2, a3, b0, b1, sfa, sfb};
+    std::memcpy(cpu::lanes[me], mine, sizeof mine);
+    cpu::warp_meet();
+    static const std::vector<float> scale = [] { std::vector<float> v(256); for (int i = 0; i < 256; ++i) { __nv_fp8_e4m3 f; f.__x = i; v[i] = float(f); } return v; }();
+    static const std::vector<float> two = [] {   // the products of two pairs of numbers, added
+        std::vector<float> v(65536);
+        for (int i = 0; i < 65536; ++i) v[i] = cpu_e2m1(i >> 8 & 15) * cpu_e2m1(i & 15) + cpu_e2m1(i >> 12) * cpu_e2m1(i >> 4 & 15);
+        return v;
+    }();
+    auto sf = [](uint32_t four, int i) { return scale[(four >> (8 * i)) & 255u]; };
+    auto cell = [&](int low_half, int col) {
+        const uint32_t(*a)[8] = &cpu::lanes[w0 + g * 4];
+        const uint32_t(*b)[8] = &cpu::lanes[w0 + col * 4];
+        float sum = 0.0f;
+        for (int word = 0; word < 8; ++word) {
+            const uint32_t x = a[word & 3][(word >> 2) * 2 + low_half], y = b[word & 3][4 + (word >> 2)];
+            float s = 0.0f;
+            for (int i = 0; i < 32; i += 8) s += two[((x >> i) & 255u) << 8 | ((y >> i) & 255u)];
+            sum += s * sf(a[low_half][6], word >> 1) * sf(b[0][7], word >> 1);
+        }
+        return sum;
+    };
+    const float r0 = cell(0, t * 2), r1 = cell(0, t * 2 + 1), r2 = cell(1, t * 2), r3 = cell(1, t * 2 + 1);
+    cpu::warp_meet();
+    d0 += r0; d1 += r1; d2 += r2; d3 += r3;
+}
+
 // kernel<<<grid, threads, smem, stream>>>(args) becomes cpu_launch(grid, threads, [&] { kernel(args); })
 static void cpu_launch(dim3 grid, int threads, const std::function<void()>& fn) {
     using namespace cpu;
-    fibers.resize(std::max<size_t>(fibers.size(), threads));
-    n_threads = threads; body = &fn;
-    for (int z = 0; z < grid.z; ++z) for (int y = 0; y < grid.y; ++y) for (int x = 0; x < grid.x; ++x) {
+    if (fibers.empty()) fibers.resize(1024);        // started fibers must not move
+    n_threads = threads; body = &fn; gridDim = grid;
+    const int blocks = grid.x * grid.y * grid.z;
+    for (int nth = 0; nth < blocks; ++nth) {
+        const int b = blocks_reversed ? blocks - 1 - nth : nth, x = b % grid.x, y = b / grid.x % grid.y, z = b / grid.x / grid.y;
         for (auto& m : meetings) m = Meeting{};
         for (int i = 0; i < threads; ++i) {
             Fiber& f = fibers[i];
-            f.stack.resize(64 * 1024); f.started = f.done = false; f.gate = nullptr;
+            f.done = false; f.gate = nullptr;
+            if (f.started) continue;
+            f.stack.resize(64 * 1024);
             getcontext(&f.ctx);
             f.ctx.uc_stack.ss_sp = f.stack.data(); f.ctx.uc_stack.ss_size = f.stack.size(); f.ctx.uc_link = nullptr;
             makecontext(&f.ctx, entry, 0);

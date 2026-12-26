@@ -16,7 +16,7 @@ def closing(text, i):
 
 
 # 8-bit and ldmatrix code cannot run here: a function that uses it stops the test when it is called
-GPU_ONLY = re.compile(r"mma_fp8|ldmatrix|_e4m3|pack_e4m3")
+GPU_ONLY = re.compile(r"mma_fp8|ldmatrix|ld\.global\.cs\.v2|(?<!__nv_fp8)_e4m3|pack_e4m3")
 
 
 def without_gpu_only(text):
@@ -35,6 +35,9 @@ def convert(text):
     m = re.search(r"void mma_bf16_m16n8k16\([^)]*\)\s*{", text)     # the one asm block a CPU cannot skip
     if m:
         text = text[:m.end()] + " cpu_mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1); }" + text[closing(text, m.end() - 1) + 1:]
+    m = re.search(r"void mma_nvfp4_m16n8k64\([^)]*\)\s*{", text)
+    if m:
+        text = text[:m.end()] + " cpu_mma_nvfp4_m16n8k64(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb); }" + text[closing(text, m.end() - 1) + 1:]
     text = text.replace("extern __shared__ uint8_t smem_raw[];", "")
     out, at = [], 0
     for m in re.finditer(r"(\bk_\w+(?:<[^<>]*>)?)<<<(.*?)>>>\(", text, re.S):
@@ -52,7 +55,7 @@ def main():
     if len(sys.argv) != 2: sys.exit(__doc__)
     with tempfile.TemporaryDirectory() as tmp:
         os.mkdir(f"{tmp}/kernels")
-        for h in ("cublasLt.h", "cublas_v2.h", "cuda_bf16.h", "cuda_fp8.h", "cuda_runtime.h"):
+        for h in ("cublasLt.h", "cublas_v2.h", "cuda_bf16.h", "cuda_fp16.h", "cuda_fp4.h", "cuda_fp8.h", "cuda_runtime.h"):
             with open(f"{tmp}/{h}", "w") as f: f.write('#include "cuda_on_cpu.h"\n')
         for n in os.listdir(SRC):
             with open(f"{SRC}/{n}") as f, open(f"{tmp}/kernels/{n}", "w") as g: g.write(convert(f.read()))
