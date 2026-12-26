@@ -38,6 +38,8 @@ bool comm::DirectComm::send_step(uint32_t) { return true; }
 bool comm::DirectComm::tcp_barrier() { ++calls; return barrier_ok; }
 }
 
+namespace muse::kernels { void reserve_scratch_q8() {} } // init may call it
+
 int main() {
     int bad = 0;
     for (int world : {1, 2, 4}) for (int rank = 0; rank < world; ++rank) {
