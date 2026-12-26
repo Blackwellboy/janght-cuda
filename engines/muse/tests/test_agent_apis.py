@@ -390,6 +390,33 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         self.assertEqual(st_c, 200)
         self.assertEqual(self.payload["response_format"], {"type": "json_object"})
 
+    def test_streaming_responses_sends_tool_calls_as_items(self):
+        def segment(to, body):
+            return [*f" to={to}".encode(), SPECIAL["<|message|>"], *body.encode(), SPECIAL["<|eom|>"], SPECIAL["<|start|>"], *b"assistant"]
+
+        def call(city):
+            return (
+                '<atem:function_calls><atem:invoke name="weather"><atem:parameter name="city">'
+                + city
+                + "</atem:parameter></atem:invoke></atem:function_calls>"
+            )
+
+        tool = {"type": "function", "name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+        for text in ("", "Let me look."):
+            self.TOKENS = segment("self", "hm") + (segment("user", text) if text else []) + segment("weather", call("Paris") + call("Rome"))
+            self.TOKENS.append(SPECIAL["<|eot|>"])
+            st, raw = self.request("POST", "/v1/responses", {"input": "Weather?", "stream": True, "tools": [tool]})
+            self.assertEqual(st, 200)
+            evs = self.sse_events(raw)
+            items = [d for t, d in evs if t == "response.output_item.done"]
+            self.assertEqual([d["output_index"] for d in items], list(range(len(items))))
+            calls = [d["item"] for d in items if d["item"]["type"] == "function_call"]
+            self.assertEqual([(c["name"], json.loads(c["arguments"])) for c in calls], [("weather", {"city": "Paris"}), ("weather", {"city": "Rome"})])
+            for c in calls:
+                self.assertEqual("".join(d["delta"] for t, d in evs if t == "response.function_call_arguments.delta" and d["item_id"] == c["id"]), c["arguments"])
+            completed = [d["response"] for t, d in evs if t == "response.completed"][-1]
+            self.assertEqual([i for i in completed["output"] if i["type"] == "function_call"], calls)
+
 
 class TestExactAnthropicStopSequence(AgentApiTestCase):
     def test_non_streaming_exact_stop_sequence(self):

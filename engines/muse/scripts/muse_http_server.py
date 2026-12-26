@@ -1917,6 +1917,16 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         payload = self._build_backend_payload(prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf)
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas)
 
+        def function_call_item(tc: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "id": tc.setdefault("item_id", f"fc_{uuid.uuid4().hex[:24]}"),
+                "type": "function_call",
+                "status": "completed",
+                "call_id": tc["id"],
+                "name": tc["name"],
+                "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
+            }
+
         def build_response_obj(
             status: str,
             full_text: str,
@@ -1945,17 +1955,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         "content": [{"type": "output_text", "text": full_text, "annotations": []}],
                     }
                 )
-            for tc in tool_calls:
-                output_items.append(
-                    {
-                        "id": f"fc_{uuid.uuid4().hex[:24]}",
-                        "type": "function_call",
-                        "status": "completed",
-                        "call_id": tc["id"],
-                        "name": tc["name"],
-                        "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
-                    }
-                )
+            output_items.extend(function_call_item(tc) for tc in tool_calls)
             prompt_n = int(stats_d.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats_d.get("cached_tokens", 0))
             comp_n = int(stats_d.get("completion_tokens", tok_n))
@@ -2173,6 +2173,18 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 },
                 event="response.output_item.done",
             )
+
+        # Clients read tool calls from their own items, not from response.completed
+        for output_index, tc in enumerate(tool_calls, msg_output_index + int(text_item_opened)):
+            item = function_call_item(tc)
+            ref = {"item_id": item["id"], "output_index": output_index}
+            for event, fields in (
+                ("response.output_item.added", {"output_index": output_index, "item": {**item, "status": "in_progress", "arguments": ""}}),
+                ("response.function_call_arguments.delta", {**ref, "delta": item["arguments"]}),
+                ("response.function_call_arguments.done", {**ref, "name": item["name"], "arguments": item["arguments"]}),
+                ("response.output_item.done", {"output_index": output_index, "item": item}),
+            ):
+                self._write_sse({"type": event, **fields}, event=event)
 
         is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
         status = "incomplete" if is_incomplete else "completed"
