@@ -494,6 +494,7 @@ public:
             return false;
         }
         sc.root_node = root_id;
+        if (!sc.flatten_unions(err)) return false;
         out = std::move(sc);
         return true;
     }
@@ -767,6 +768,39 @@ private:
         }
         if (err) *err = "unsupported JSON Schema type: " + tname;
         return false;
+    }
+
+    // Point every union straight at the nodes it ends in. References can chain unions to any depth and back to
+    // themselves, so following them while decoding could overflow the stack or take forever.
+    bool flatten_unions(std::string* err) {
+        static constexpr size_t kMaxLeaves = 64; // as many as FsmState keeps threads
+        static constexpr size_t kMaxSteps  = 20000000;
+        std::vector<uint32_t> seen(nodes.size(), 0), todo, leaves;
+        size_t steps = 0;
+        for (uint32_t u = 0; u < nodes.size(); ++u) {
+            if (nodes[u].kind != NodeKind::Union) continue;
+            leaves.clear();
+            todo.assign(1, u);
+            while (!todo.empty() && leaves.size() < kMaxLeaves) {
+                const uint32_t id = todo.back();
+                todo.pop_back();
+                if (++steps > kMaxSteps) {
+                    if (err) *err = "JSON Schema has too many nested unions";
+                    return false;
+                }
+                if (seen[id] == u + 1) continue;
+                seen[id] = u + 1;
+                const SchemaNode& nd = nodes[id];
+                if (nd.kind == NodeKind::Union) {
+                    steps += nd.branches.size();
+                    todo.insert(todo.end(), nd.branches.rbegin(), nd.branches.rend());
+                } else {
+                    leaves.push_back(id);
+                }
+            }
+            nodes[u].branches = leaves;
+        }
+        return true;
     }
 
     bool compile_node(const JsonValue& schema, const JsonValue& root,
@@ -1091,29 +1125,18 @@ private:
 
     static void push_and_expand(const CompiledSchema& schema, const FsmThread& base,
                                 uint32_t node_id, std::vector<FsmThread>& out) {
-        std::vector<uint32_t> unions; // already followed: a union can lead back to itself
-        push_and_expand(schema, base, node_id, out, unions);
-    }
-
-    static void push_and_expand(const CompiledSchema& schema, const FsmThread& base,
-                                uint32_t node_id, std::vector<FsmThread>& out, std::vector<uint32_t>& unions) {
-        if (out.size() >= kMaxThreads || base.frames.size() >= kMaxNestDepth) return;
+        if (base.frames.size() >= kMaxNestDepth) return;
         const SchemaNode& nd = schema.nodes[node_id];
-        if (nd.kind == NodeKind::Union) {
-            if (std::find(unions.begin(), unions.end(), node_id) != unions.end()) return;
-            unions.push_back(node_id);
-            for (uint32_t b_id : nd.branches) {
-                push_and_expand(schema, base, b_id, out, unions);
-                if (out.size() >= kMaxThreads) return;
-            }
-            return;
+        const bool is_union = nd.kind == NodeKind::Union; // its branches are never unions: flatten_unions()
+        const size_t n = is_union ? nd.branches.size() : 1;
+        for (size_t i = 0; i < n && out.size() < kMaxThreads; ++i) {
+            FsmThread th = base;
+            Frame f;
+            f.node_id = is_union ? nd.branches[i] : node_id;
+            f.substate = kSubStart;
+            th.frames.push_back(f);
+            out.push_back(std::move(th));
         }
-        FsmThread th = base;
-        Frame f;
-        f.node_id = node_id;
-        f.substate = kSubStart;
-        th.frames.push_back(f);
-        out.push_back(std::move(th));
     }
 
     static void push_expand_and_dispatch(const CompiledSchema& schema, const FsmThread& base,
