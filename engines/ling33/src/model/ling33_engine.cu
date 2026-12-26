@@ -718,6 +718,7 @@ bool Ling33Engine::generate(
     StepTiming* timing,
     std::function<bool(int32_t)> on_token)
 {
+    // Rank 0 only: a worker sits in run_worker_loop() and must be sent nothing but an op and that op's payload.
     out_ids.clear();
     if (prompt_ids.empty()) return true;
 
@@ -726,18 +727,11 @@ bool Ling33Engine::generate(
 
     // 1. Check live sequence prefix OR branching hybrid checkpoints!
     int matched = 0;
-    bool live_match = (seq_len_ > 0 && seq_len_ <= prompt_len &&
+    const bool live_match = (seq_len_ > 0 && seq_len_ <= prompt_len &&
                        std::memcmp(token_history_.data(), prompt_ids.data(), static_cast<size_t>(seq_len_) * 4) == 0);
     int ckpt_idx = -1, ckpt_match = 0;
     if (cfg_.rank == 0) {
         ckpt_idx = find_best_checkpoint(prompt_ids, ckpt_match);
-    }
-    if (comm_.is_distributed()) {
-        int32_t dec[3] = {live_match ? 1 : 0, ckpt_idx, ckpt_match};
-        comm_.bcast_ctrl(dec, sizeof(dec));
-        live_match = (dec[0] != 0);
-        ckpt_idx   = dec[1];
-        ckpt_match = dec[2];
     }
 
     std::vector<float> logits_f32(kVocab);
@@ -827,8 +821,7 @@ bool Ling33Engine::generate(
     };
 
     if (need_host_logits || have_first_logits) {
-        if (cfg_.rank == 0) first_tok = pick_from_logits(logits_f32.data(), out_ids);
-        if (comm_.is_distributed()) comm_.bcast_ctrl(&first_tok, sizeof(first_tok));
+        first_tok = pick_from_logits(logits_f32.data(), out_ids);
     }
 
     int ds_steps = 0, ds_drafted = 0, ds_accepted = 0;
@@ -945,14 +938,9 @@ bool Ling33Engine::generate(
                     const int retained = std::min(V, 1 + accepted);
                     ds_accepted += accepted;
                     if (comm_.is_distributed()) {
-                        int32_t rinfo[2] = {retained, keep_going ? 1 : 0};
-                        comm_.bcast_ctrl(rinfo, sizeof(rinfo));
-                        keep_going = (rinfo[1] != 0);
-                        if (cfg_.rank == 0) {
-                            uint32_t op = kOpRollback; comm_.send_step(op);
-                            int32_t rb[2] = {retained, V};
-                            comm_.bcast_ctrl(rb, sizeof(rb));
-                        }
+                        uint32_t op = kOpRollback; comm_.send_step(op);
+                        int32_t rb[2] = {retained, V};
+                        comm_.bcast_ctrl(rb, sizeof(rb));
                     }
                     rollback_verify(retained, V);
                     continue;
@@ -968,10 +956,7 @@ bool Ling33Engine::generate(
                 comm_.bcast_ctrl(const_cast<int32_t*>(&anchor), 4);
             }
             forward_tokens(&anchor, 1, 1, need_host_logits ? logits_f32.data() : nullptr, false, &next_tok);
-            if (need_host_logits) {
-                if (cfg_.rank == 0) next_tok = pick_from_logits(logits_f32.data(), out_ids);
-                if (comm_.is_distributed()) comm_.bcast_ctrl(&next_tok, sizeof(next_tok));
-            }
+            if (need_host_logits) next_tok = pick_from_logits(logits_f32.data(), out_ids);
             out_ids.push_back(next_tok);
             penalties.note(next_tok);
             if (is_stopped(next_tok) || (on_token && !on_token(next_tok))) keep_going = false;
