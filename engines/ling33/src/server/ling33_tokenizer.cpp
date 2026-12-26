@@ -4,6 +4,8 @@
 // ============================================================================
 
 #include "ling33_server.h"
+#include "ling33_unicode.h"
+#include "ling33_nfc.h"
 
 #include <algorithm>
 #include <climits>
@@ -12,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -136,65 +139,174 @@ static inline uint64_t hash_pair(int32_t a, int32_t b) noexcept {
     return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) | static_cast<uint32_t>(b);
 }
 
-static bool is_alnum_ascii(unsigned char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+// Hangul syllables have a regular decomposition, so none are in the tables.
+constexpr uint32_t SBase = 0xAC00, LBase = 0x1100, VBase = 0x1161, TBase = 0x11A7;
+constexpr uint32_t LCount = 19, VCount = 21, TCount = 28, NCount = VCount*TCount, SCount = LCount*NCount;
+
+static void decompose(uint32_t cp, std::u32string& out) {
+    if (cp - SBase < SCount) {
+        const auto n = cp - SBase;
+        out += LBase + n/NCount;
+        out += VBase + (n%NCount)/TCount;
+        if (n%TCount) out += TBase + n%TCount;
+        return;
+    }
+    if (cp >= 0xC0) {
+        const auto& table = unicode::mappings;
+        const auto* it = std::lower_bound(std::begin(table), std::end(table), cp,
+            [](const auto& row, uint32_t c) { return row.code < c; });
+        if (it != std::end(table) && it->code == cp) {
+            decompose(it->first, out);
+            if (it->second) decompose(it->second, out);
+            return;
+        }
+    }
+    out += cp;
 }
-static bool is_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-static bool is_digit(unsigned char c)  { return (c >= '0' && c <= '9'); }
-static bool is_punct(unsigned char c)  { return (c >= 33 && c <= 126) && !is_alnum_ascii(c); }
+
+static uint32_t compose(uint32_t a, uint32_t b) {
+    if (b < 0x300) return 0;
+    if (a - LBase < LCount && b - VBase < VCount)
+        return SBase + (a-LBase)*NCount + (b-VBase)*TCount;
+    if (a - SBase < SCount && (a-SBase)%TCount == 0 && b > TBase && b - TBase < TCount)
+        return a + (b-TBase);
+
+    const auto& pairs = unicode::compositions;
+    const auto* it = std::lower_bound(std::begin(pairs), std::end(pairs), hash_pair(a, b),
+        [](uint16_t index, uint64_t key) {
+            const auto& m = unicode::mappings[index];
+            return hash_pair(m.first, m.second) < key;
+        });
+    if (it == std::end(pairs)) return 0;
+    const auto& m = unicode::mappings[*it];
+    return m.first == a && m.second == b ? m.code : 0;
+}
+
+static uint8_t combining_class(uint32_t cp) {
+    if (cp < 0x300) return 0;
+    const auto& table = unicode::marks;
+    const auto* it = std::lower_bound(std::begin(table), std::end(table), cp,
+        [](const auto& r, uint32_t c) { return r.last < c; });
+    return it != std::end(table) && it->first <= cp ? it->order : 0;
+}
+
+static std::u32string normalize_nfc(const std::string& bytes) {
+    std::u32string text;
+    text.reserve(bytes.size());
+    for (size_t i = 0; i < bytes.size();) {
+        const auto lead = static_cast<unsigned char>(bytes[i++]);
+        if (lead < 0x80) { text += lead; continue; }
+        const size_t n = lead < 0xC2 || lead > 0xF4 ? 0 : lead < 0xE0 ? 1 : lead < 0xF0 ? 2 : 3;
+        uint32_t cp = lead & (0x3F >> n);
+        size_t j = 0;
+        while (j < n && i+j < bytes.size() && (bytes[i+j] & 0xC0) == 0x80) {
+            cp = (cp << 6) | (bytes[i+j] & 0x3F);
+            ++j;
+        }
+        if (!n || j != n || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) {
+            text += 0x110000 + lead; // preserve an invalid byte for byte-level BPE
+            continue;
+        }
+        i += n;
+        decompose(cp, text);
+    }
+
+    // Order marks within each run, preserving the order of equal classes.
+    for (size_t i = 0; i < text.size();) {
+        if (!combining_class(text[i])) { ++i; continue; }
+        size_t first = i++;
+        while (i < text.size() && combining_class(text[i])) ++i;
+        if (i - first > 1)
+            std::stable_sort(text.begin()+first, text.begin()+i,
+                [](uint32_t a, uint32_t b) { return combining_class(a) < combining_class(b); });
+    }
+
+    // Compose in place. A retained mark of equal or higher class blocks
+    // composition. A mark absorbed by the starter does not.
+    size_t starter = std::u32string::npos, end = 0;
+    uint8_t last = 0;
+    for (uint32_t cp : text) {
+        const auto order = combining_class(cp);
+        if (starter != std::u32string::npos && (last == 0 || last < order)) {
+            if (auto combined = compose(text[starter], cp)) {
+                text[starter] = combined;
+                continue;
+            }
+        }
+        if (!order) starter = end;
+        text[end++] = cp;
+        last = order;
+    }
+    text.resize(end);
+    return text;
+}
+
+static unicode::Kind kind(uint32_t cp) {
+    if (cp < 128) {
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return unicode::Letter;
+        if (cp >= '0' && cp <= '9') return unicode::Number;
+        return cp == ' ' || (cp >= 9 && cp <= 13) ? unicode::Space : unicode::Other;
+    }
+    const auto& table = unicode::kinds;
+    const auto* it = std::lower_bound(std::begin(table), std::end(table), cp,
+        [](const auto& r, uint32_t c) { return r.last < c; });
+    return it != std::end(table) && it->first <= cp ? it->kind : unicode::Other;
+}
+
+// Ling's isolated Split rules, in priority order. Work on ASCII directly
+// or on normalized code points, before the byte-level vocabulary mapping.
+template<class Text, class Emit>
+static void split_plain(const Text& text, Emit emit) {
+    const size_t n = text.size();
+    auto newline = [&](size_t i) { return text[i] == '\r' || text[i] == '\n'; };
+    auto lower = [](uint32_t c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; };
+    for (size_t i = 0; i < n;) {
+        size_t j = i+1;
+        if (text[i] == '\'' && j < n) {
+            const auto c = lower(text[j]);
+            const auto d = j+1 < n ? lower(text[j+1]) : 0;
+            if (c == 's' || c == 'd' || c == 'm' || c == 't' || c == 0x17F) ++j;
+            else if ((c == 'l' && d == 'l') || ((c == 'v' || c == 'r') && d == 'e')) j += 2;
+            if (j > i+1) { emit(i, j); i = j; continue; }
+        }
+        const auto k = kind(text[i]);
+        if (k == unicode::Number) {
+            // Each number character is a separate piece, even within a run.
+        } else if (k == unicode::Letter || (!newline(i) && j < n && kind(text[j]) == unicode::Letter)) {
+            while (j < n && kind(text[j]) == unicode::Letter) ++j;
+        } else if (k == unicode::Other || (text[i] == ' ' && j < n && kind(text[j]) == unicode::Other)) {
+            while (j < n && kind(text[j]) == unicode::Other) ++j;
+            while (j < n && newline(j)) ++j;
+        } else {
+            size_t after_nl = newline(i) ? j : 0;
+            while (j < n && kind(text[j]) == unicode::Space) {
+                if (newline(j)) after_nl = j+1;
+                ++j;
+            }
+            if (after_nl) j = after_nl;
+            else if (j < n && j > i+1) --j; // leave the final space for the next piece
+        }
+        emit(i, j);
+        i = j;
+    }
+}
 
 static std::vector<std::string> pretokenize_plain(const std::string& text) {
     std::vector<std::string> out;
-    const size_t n = text.size();
-    size_t i = 0;
-    while (i < n) {
-        unsigned char c = static_cast<unsigned char>(text[i]);
-        if (is_digit(c)) {
-            size_t j = i;
-            while (j < n && j - i < 3 && is_digit(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        if (c == '\r' || c == '\n') {
-            size_t j = i;
-            while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        if (c == ' ' && i + 1 < n && is_letter(static_cast<unsigned char>(text[i + 1]))) {
-            size_t j = i + 2;
-            while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        if (is_letter(c)) {
-            size_t j = i + 1;
-            while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        if (c == ' ' && i + 1 < n && is_punct(static_cast<unsigned char>(text[i + 1]))) {
-            size_t j = i + 2;
-            while (j < n && is_punct(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        if (is_punct(c)) {
-            size_t j = i + 1;
-            while (j < n && is_punct(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        if (c == ' ' || c == '\t') {
-            size_t j = i + 1;
-            while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
-            if (j < n && j - i > 1 && text[j - 1] == ' ' &&
-                (is_letter(static_cast<unsigned char>(text[j])) || is_punct(static_cast<unsigned char>(text[j])))) --j;
-            out.push_back(text.substr(i, j - i)); i = j; continue;
-        }
-        size_t j = i;
-        while (j < n && static_cast<unsigned char>(text[j]) >= 0x80) {
-            unsigned char b = static_cast<unsigned char>(text[j]);
-            size_t clen = (b < 0xE0) ? 2 : ((b < 0xF0) ? 3 : 4);
-            j = std::min(n, j + clen);
-        }
-        if (j == i) ++j;
-        out.push_back(text.substr(i, j - i)); i = j;
+    if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 128; })) {
+        split_plain(text, [&](size_t a, size_t b) { out.emplace_back(text, a, b-a); });
+        return out;
     }
+    const auto normalized = normalize_nfc(text);
+    split_plain(normalized, [&](size_t a, size_t b) {
+        auto& piece = out.emplace_back();
+        for (size_t i = a; i < b; ++i) {
+            const uint32_t cp = normalized[i];
+            if (cp >= 0x110000) piece += static_cast<char>(cp - 0x110000);
+            else append_utf8(piece, cp);
+        }
+    });
     return out;
 }
 
