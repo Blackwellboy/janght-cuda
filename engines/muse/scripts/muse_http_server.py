@@ -33,7 +33,10 @@ import http.client
 import json
 import os
 import re
+import select
 import signal
+import socket
+import struct
 import sys
 import threading
 import time
@@ -979,6 +982,10 @@ def _normalize_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> Optiona
     return out or None
 
 
+class _ReaderGone(Exception):
+    pass
+
+
 class MuseBackendClient:
     def __init__(self, host: str, port: int) -> None:
         self.host = host
@@ -1016,7 +1023,7 @@ class MuseBackendClient:
             conn.close()
 
     def stream_tokens(
-        self, payload: Dict[str, Any]
+        self, payload: Dict[str, Any], check_reader: Optional[Callable[..., None]] = None
     ) -> Generator[Tuple[str, Any], None, None]:
         """Yields ("token", int_id) for each token, then ("stats", dict) or ("error", str)."""
         req_payload = dict(payload)
@@ -1033,6 +1040,8 @@ class MuseBackendClient:
                 body=body,
                 headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
             )
+            if check_reader:
+                check_reader(conn.sock)
             resp = conn.getresponse()
             if resp.status != 200:
                 err_txt = resp.read().decode("utf-8", errors="replace")
@@ -1048,6 +1057,8 @@ class MuseBackendClient:
                 line = line_b.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
+                if check_reader:
+                    check_reader()
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
                     return
@@ -1074,6 +1085,14 @@ class MuseBackendClient:
                 self._dec_prefill()
                 waiting_first = False
             yield ("error", "Backend closed the stream before the answer was finished")
+        except _ReaderGone:
+            if conn.sock is not None:
+                # A queued request needs a reset. The queue still serves a peer
+                # that only closed its sending side.
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            else:
+                resp.close()  # Connection: close transfers the socket to the response.
+            raise
         except (OSError, http.client.HTTPException) as exc:
             if waiting_first:
                 self._dec_prefill()
@@ -1254,6 +1273,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, obj: Dict[str, Any], extra_headers: Optional[Dict[str, str]] = None) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
+        if self._sent_prefix:
+            self._headers_buffer[0] = self._headers_buffer[0][1:]
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Connection", "close")
@@ -1406,7 +1427,45 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "not_found"}})
 
+    _sent_prefix = False
+
+    def _check_reader(self, backend=None) -> None:
+        # Wait for the backend while queued. During generation just poll at each event.
+        poll = select.poll()
+        poll.register(self.connection, 0 if self._sent_prefix else select.POLLIN)
+        if backend is not None:
+            poll.register(backend, select.POLLIN)
+            deadline = time.monotonic() + backend.gettimeout()
+        while True:
+            timeout = max(0, deadline - time.monotonic()) if backend is not None else 0
+            events = dict(poll.poll(timeout * 1000))
+            if not events:
+                if backend is not None:
+                    raise TimeoutError("Backend timed out")
+                return
+            flags = events.get(self.connection.fileno(), 0)
+            if flags & (select.POLLERR | select.POLLHUP):
+                raise _ReaderGone
+            if flags & select.POLLIN:
+                # FIN also means shutdown(SHUT_WR). Probe with the first byte of
+                # the eventual status line. Only a lost reader resets the socket.
+                try:
+                    if not self.connection.recv(1, socket.MSG_PEEK):
+                        self.wfile.write(b"H")
+                        self._sent_prefix = True
+                except OSError:
+                    raise _ReaderGone from None
+                poll.modify(self.connection, 0)
+            if backend is None or backend.fileno() in events:
+                return
+
     def do_POST(self) -> None:
+        try:
+            self._post()
+        except _ReaderGone:
+            self.close_connection = True
+
+    def _post(self) -> None:
         if not self._check_auth():
             return
         path = urllib.parse.urlsplit(self.path).path
@@ -1501,7 +1560,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tok_count = 0
             stopped_by_seq = False
 
-            gen = self.state.backend.stream_tokens(payload)
+            gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
                     self._send_json(502, {"error": {"message": val, "type": "server_error"}})
@@ -1766,7 +1825,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if not stream:
             pieces: List[str] = []
             stopped_by_seq = False
-            gen = self.state.backend.stream_tokens(payload)
+            gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
                     self._send_json(502, {"error": {"message": val, "type": "server_error"}})
@@ -2041,7 +2100,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stats: Dict[str, Any] = {}
             tok_count = 0
 
-            gen = self.state.backend.stream_tokens(payload)
+            gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
                     self._send_json(502, {"error": {"message": val, "type": "server_error"}})
@@ -2293,7 +2352,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stopped_by_seq = False
             matched_stop: Optional[str] = None
 
-            gen = self.state.backend.stream_tokens(payload)
+            gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
                     self._send_json(502, {"type": "error", "error": {"type": "api_error", "message": val}})
