@@ -54,6 +54,21 @@ Usage:
 EOF
 }
 
+# A later local restart may run from a different directory.
+if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
+  args=("$@")
+  for arg in "$@"; do
+    [[ "$arg" == --local ]] || continue
+    for ((i=1; i<${#args[@]}; i++)); do
+      if [[ ${args[i-1]} == --model || ${args[i-1]} == --model-dir ]]; then
+        [[ -z ${args[i]} || ${args[i]} == /* ]] || args[i]="$PWD/${args[i]}"
+      fi
+    done
+    set -- "${args[@]}"
+    break
+  done
+fi
+
 case "$CMD" in
   discover|doctor)
     exec bash "$ROOT_DIR/scripts/discover_sparks.sh" "$@"
