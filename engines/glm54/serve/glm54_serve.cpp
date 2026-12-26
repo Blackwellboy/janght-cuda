@@ -39,6 +39,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -705,23 +706,35 @@ private:
         syms.reserve(chunk.size());
         for (unsigned char b : chunk) syms.push_back(byte_to_utf8_[b]);
 
-        if (!merge_rank_.empty()) {
-            while (syms.size() >= 2) {
-                int best_rank = 1 << 30;
-                size_t best_idx = syms.size();
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    auto it = merge_rank_.find(syms[i] + '\0' + syms[i + 1]);
-                    if (it != merge_rank_.end() && it->second < best_rank) {
-                        best_rank = it->second;
-                        best_idx = i;
-                    }
-                }
-                if (best_idx == syms.size()) break;
-                syms[best_idx] += syms[best_idx + 1];
-                syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_idx + 1));
-            }
+        // Merge the best-ranked pair first, leftmost on a tie. A queue of pairs keeps long chunks
+        // (a paragraph of Chinese is one chunk) from rescanning everything after each merge.
+        const int n = static_cast<int>(syms.size());
+        std::vector<int> prev(syms.size()), next(syms.size());
+        for (int k = 0; k < n; ++k) { prev[k] = k - 1; next[k] = k + 1; }
+        struct Pair { int rank, left; size_t len; }; // len: joined size, to notice that a side has changed
+        auto later = [](const Pair& a, const Pair& b) { return a.rank != b.rank ? a.rank > b.rank : a.left > b.left; };
+        std::priority_queue<Pair, std::vector<Pair>, decltype(later)> queue(later);
+        auto add_pair = [&](int k) {
+            if (k < 0 || next[k] >= n) return;
+            const auto it = merge_rank_.find(syms[k] + '\0' + syms[next[k]]);
+            if (it != merge_rank_.end()) queue.push({it->second, k, syms[k].size() + syms[next[k]].size()});
+        };
+        for (int k = 0; k + 1 < n; ++k) add_pair(k);
+        while (!queue.empty()) {
+            const Pair p = queue.top();
+            queue.pop();
+            const int k = p.left;
+            if (syms[k].empty() || next[k] >= n || syms[k].size() + syms[next[k]].size() != p.len) continue;
+            const int r = next[k];
+            syms[k] += syms[r];
+            syms[r].clear();
+            next[k] = next[r];
+            if (next[k] < n) prev[next[k]] = k;
+            add_pair(prev[k]);
+            add_pair(k);
         }
         for (const auto& sym : syms) {
+            if (sym.empty()) continue;
             auto it = piece_to_id_.find(sym);
             if (it != piece_to_id_.end()) out.push_back(it->second);
         }
