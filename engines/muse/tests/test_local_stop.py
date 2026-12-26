@@ -29,8 +29,12 @@ class LocalStop(unittest.TestCase):
             run_dir.mkdir(parents=True)
             env = dict(HOME=tmp, COLUMNS="40", PATH=tmp + os.pathsep + os.environ["PATH"])
 
+            # PYTHON_BIN may have any name.
+            python = Path(tmp) / "python3.12-dbg"
+            python.symlink_to(sys.executable)
+
             def launch(*args):
-                p = subprocess.Popen([sys.executable, *map(str, args)], stdout=subprocess.PIPE, text=True)
+                p = subprocess.Popen([python, *map(str, args), "--model-dir", "m"], stdout=subprocess.PIPE, text=True)
                 self.addCleanup(p.kill)
                 self.assertEqual(p.stdout.readline(), "up\n")
                 threading.Thread(target=p.wait, daemon=True).start()

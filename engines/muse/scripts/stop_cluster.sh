@@ -22,9 +22,9 @@ if [[ ! -f "$FLEET_CONF" ]]; then
   if [[ "$HTTP_PID" =~ ^[0-9]+$ && -r "/proc/$HTTP_PID/cmdline" ]]; then
     mapfile -d '' -t HTTP_ARGS 2>/dev/null < "/proc/$HTTP_PID/cmdline" || true
   fi
-  # The script that process runs: empty unless it is Python, so not an editor that has the file open.
+  # The script that process runs, started the way start_cluster.sh does it, so not an editor that has the file open.
   HTTP_SCRIPT=""
-  [[ "${HTTP_ARGS[0]:-}" =~ (^|/)python[0-9.]*$ ]] && HTTP_SCRIPT="${HTTP_ARGS[1]:-}"
+  [[ "${HTTP_ARGS[2]:-}" == --model-dir ]] && HTTP_SCRIPT="${HTTP_ARGS[1]:-}"
   if [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" ]]; then
     kill "$HTTP_PID" 2>/dev/null || true
     for _ in $(seq 1 30); do kill -0 "$HTTP_PID" 2>/dev/null || break; sleep 0.1; done
