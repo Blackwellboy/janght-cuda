@@ -3177,6 +3177,9 @@ int main(int argc, char** argv) {
                         "[--dcp|--no-dcp] [--fp8-attn|--bf16-attn] [--cuda-graphs|--no-graphs] "
                         "[--dflash2 <path>] [--host 0.0.0.0] [--port 8080]\n");
             return 0;
+        } else {
+            std::fprintf(stderr, "glm54_serve: unknown option %s (see --help)\n", a.c_str());
+            return 1;
         }
     }
     if (pack_path.empty() || tok_path.empty()) {
