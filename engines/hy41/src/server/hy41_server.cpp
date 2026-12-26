@@ -697,6 +697,11 @@ static void handle_client(int cfd, ServerState& st) {
         return;
     }
 
+    auto refuse = [&](const std::string& why) {
+        send_http(cfd, 400, "application/json",
+                  "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(why) + "\"}}");
+    };
+
     SamplingParams sp;
     if (is_resp) {
         sp.max_tokens = static_cast<int>(extract_json_num(body, "max_output_tokens",
@@ -782,7 +787,13 @@ static void handle_client(int cfd, ServerState& st) {
 
     std::string prompt_str;
     if (is_comp) {
-        extract_json_text(body, "prompt", prompt_str);
+        size_t p = 0;
+        bool ok = extract_json_string(body, "prompt", prompt_str);
+        if (!ok && find_json_key(body, "prompt", p) && body[p] == '[') {
+            int n = 0;
+            for_json_array(body, p, [&](size_t elem) { ok = n++ == 0 && json_read_string(body, elem, prompt_str); });
+        }
+        if (!ok) return refuse("prompt must be one text (several prompts or token ids in one request are not supported)");
     } else if (is_resp) {
         resp_store = extract_json_bool(body, "store", true);
         const bool has_instr_key = [&]() { size_t p = 0; return find_json_key(body, "instructions", p); }();
@@ -804,6 +815,7 @@ static void handle_client(int cfd, ServerState& st) {
         }
 
         auto input_msgs = extract_responses_input(body);
+        if (input_msgs.empty()) return refuse("input has no message, or the request is not valid JSON");
         for (auto& m : input_msgs) resp_clean_msgs.push_back(std::move(m));
 
         std::vector<ChatMessage> prompt_msgs;
@@ -814,6 +826,7 @@ static void handle_client(int cfd, ServerState& st) {
         prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, "", true);
     } else {
         auto msgs = extract_messages(body);
+        if (msgs.empty()) return refuse("messages has no message, or the request is not valid JSON");
         std::string sys_top;
         if (is_anth && extract_json_text(body, "system", sys_top, 0, "\n") && !sys_top.empty()) {
             msgs.insert(msgs.begin(), ChatMessage{"system", sys_top, "", "", ""});
