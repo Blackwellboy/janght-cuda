@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -44,6 +45,7 @@ using namespace ling33::json_fsm;
 namespace {
 
 constexpr size_t kMaxBodyBytes = 32ULL * 1024ULL * 1024ULL;
+constexpr int kClientTimeoutSec = 30; // no bytes read or accepted by the client for this long
 
 struct StoredResponse {
     std::string id;
@@ -1326,8 +1328,19 @@ int run_http_server(Ling33Engine& engine, const Tokenizer& tok, const ServerConf
 
     while (true) {
         int cfd = ::accept(lfd, nullptr, nullptr);
-        if (cfd < 0) { if (errno == EINTR) continue; break; }
+        if (cfd < 0) {
+            // Out of file descriptors, or a client that left before accept(): neither may end the server.
+            if (errno != EINTR && errno != ECONNABORTED) {
+                std::perror("accept");
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            continue;
+        }
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // A client that stops reading its stream would otherwise keep the engine from everyone else.
+        const struct timeval io_timeout{kClientTimeoutSec, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         std::thread(handle_client, cfd, std::ref(engine), std::cref(tok), std::cref(vidx), std::ref(bitmask_lru), std::cref(cfg)).detach();
     }
     ::close(lfd);
