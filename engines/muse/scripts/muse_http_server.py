@@ -1309,6 +1309,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         obj[key] = cast(obj[key])
                     except (TypeError, ValueError, OverflowError):
                         raise ValueError(f"{key} must be a number") from None
+            for key, lo, hi in (("repetition_penalty", 0.01, 100), ("presence_penalty", -2, 2), ("frequency_penalty", -2, 2)):
+                if key in obj and (type(obj[key]) not in (int, float) or not (obj[key] == 0 or lo <= obj[key] <= hi)):
+                    raise ValueError(f"{key} must be a number from {lo} to {hi}{', or 0 for off' if lo > 0 else ''}")
             return obj
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}})
@@ -1425,6 +1428,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             "seed": int(seed),
             "ignore_eos": bool(body.get("ignore_eos", False)),
         }
+        for key in ("repetition_penalty", "presence_penalty", "frequency_penalty"):
+            if key in body:
+                payload[key] = body[key]
         if "clear_cache" in body:
             payload["clear_cache"] = bool(body["clear_cache"])
         if "enable_dflash2" in body:
