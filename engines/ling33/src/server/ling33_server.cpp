@@ -347,9 +347,11 @@ static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::v
 }
 
 // Only a match touching the new piece can be new. Return the end of
-// the safe-to-stream prefix, holding back any unfinished stop string.
+// the safe-to-stream prefix, holding back any unfinished stop string. A
+// buffered reply has no use for it, and looking for it on every token is slow.
 static size_t append_piece(std::string& text, const std::string& piece,
-                           const std::vector<std::string>& stops, std::string& matched, size_t released = 0) {
+                           const std::vector<std::string>& stops, std::string& matched,
+                           size_t released = 0, bool streaming = false) {
     const size_t old = text.size();
     text += piece;
     size_t cut = text.size(), safe = cut;
@@ -360,7 +362,7 @@ static size_t append_piece(std::string& text, const std::string& piece,
             cut = hit;
             matched = stop;
         }
-        for (size_t n = std::min(text.size() - released, stop.size() - 1); n; --n) {
+        for (size_t n = streaming ? std::min(text.size() - released, stop.size() - 1) : 0; n; --n) {
             if (text.compare(text.size() - n, n, stop, 0, n) == 0) {
                 safe = std::min(safe, text.size() - n);
                 break;
@@ -668,7 +670,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if ((is_responses || is_anthropic) && in_think && (tok_seen % 8 == 1)) {
                     if (!send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
                 }
-                size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released);
+                size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released, true);
                 return release_to(safe) && matched_stop.empty();
             });
             if (!aborted_disconnect && released < full_raw.size()) release_to(full_raw.size());
