@@ -1935,11 +1935,42 @@ static std::string build_responses_json(
     return oss.str();
 }
 
+// A header's value, whatever the case of its name. `hdrs` starts with the request line.
+static std::string header_value(const std::string& hdrs, const std::string& name) {
+    for (size_t p = hdrs.find("\r\n"); p != std::string::npos; p = hdrs.find("\r\n", p)) {
+        p += 2;
+        size_t k = 0;
+        while (k < name.size() && p + k < hdrs.size() && std::tolower(static_cast<unsigned char>(hdrs[p + k])) == name[k]) ++k;
+        if (k == name.size() && hdrs[p + k] == ':') return hdrs.substr(p + k + 1, hdrs.find("\r\n", p) - (p + k + 1));
+    }
+    return {};
+}
+
+// Moves the chunks of a "Transfer-Encoding: chunked" body that have arrived from req[at..] to `body`.
+// 1 = that was all of it, 0 = more to come, -1 = not a chunked body.
+static int read_chunks(const std::string& req, size_t& at, std::string& body) {
+    for (;;) {
+        const size_t eol = req.find("\r\n", at);
+        if (eol == std::string::npos) return 0;
+        if (!std::isxdigit(static_cast<unsigned char>(req[at]))) return -1;
+        const unsigned long long n = std::strtoull(req.c_str() + at, nullptr, 16);
+        if (n > (1ULL << 40)) return -1;
+        if (n == 0) return req.find("\r\n\r\n", eol) != std::string::npos; // trailers, if any, end with an empty line
+        if (req.size() < eol + 2 + n + 2) return 0;
+        body.append(req, eol + 2, n);
+        at = eol + 2 + n + 2;
+    }
+}
+
 static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& tok, std::mutex& eng_mu, const std::string& model_name) {
     std::string req;
     char buf[8192];
     size_t header_end = std::string::npos;
     size_t content_len = 0;
+    bool chunked = false;
+    int chunks = 0;
+    size_t chunk_at = 0;
+    std::string body;
     while (true) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
         if (r <= 0) break;
@@ -1948,14 +1979,18 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             header_end = req.find("\r\n\r\n");
             if (header_end != std::string::npos) {
                 std::string hdrs = req.substr(0, header_end);
-                size_t cl = hdrs.find("Content-Length:");
-                if (cl == std::string::npos) cl = hdrs.find("content-length:");
-                if (cl != std::string::npos) content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
+                content_len = static_cast<size_t>(std::strtoull(header_value(hdrs, "content-length").c_str(), nullptr, 10));
+                chunked = header_value(hdrs, "transfer-encoding").find("chunked") != std::string::npos;
+                if (chunked) { content_len = 0; chunk_at = header_end + 4; }
             }
+        }
+        if (chunked) {
+            if ((chunks = read_chunks(req, chunk_at, body)) != 0) break;
+            continue;
         }
         if (header_end != std::string::npos && req.size() >= header_end + 4 + content_len) break;
     }
-    if (header_end == std::string::npos || req.size() < header_end + 4 + content_len) { ::close(cfd); return; } // gone, or silent for too long
+    if (header_end == std::string::npos || req.size() < header_end + 4 + content_len || (chunked && chunks != 1)) { ::close(cfd); return; } // gone, or silent for too long
 
     size_t sp1 = req.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
@@ -1964,7 +1999,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     std::string path   = req.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qpos = path.find('?');
     if (qpos != std::string::npos) path.resize(qpos);
-    std::string body   = req.substr(header_end + 4, content_len);
+    if (!chunked) body = req.substr(header_end + 4, content_len);
 
     if (method == "GET" && path == "/health") {
         send_json(cfd, 200, "OK", "{\"status\":\"ok\",\"engine\":\"janght-glm54\",\"model\":\"" + json_escape(model_name) + "\"}");
