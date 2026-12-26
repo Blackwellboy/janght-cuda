@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "hy41_server.h"
+#include "hy41_json_fsm.h"
 
 #include <algorithm>
 #include <climits>
@@ -534,6 +535,51 @@ std::string Hy41Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_spe
     return out;
 }
 
+// The template uses tojson(ensure_ascii=False) for non-string arguments.
+static std::string argument_json(const json_fsm::JsonValue& v) {
+    if (!v.is_object() && !v.is_array()) return v.to_json_literal();
+    std::string s = v.is_object() ? "{" : "[";
+    for (const auto& kv : v.obj_val) {
+        if (s.size() > 1) s += ", ";
+        s += "\"" + json_fsm::json_escape_str(kv.first) + "\": " + argument_json(kv.second);
+    }
+    for (const auto& item : v.arr_val) {
+        if (s.size() > 1) s += ", ";
+        s += argument_json(item);
+    }
+    return s + (v.is_object() ? "}" : "]");
+}
+
+static void render_calls(const std::string& raw, std::string& s, std::vector<std::string>& ids) {
+    json_fsm::JsonValue calls;
+    if (!json_fsm::parse_json(raw, calls) || calls.arr_val.empty()) return;
+    s += "<tool_calls:opensource>";
+    for (const auto& call : calls.arr_val) {
+        const auto* fn = call.find("function");
+        if (!fn) fn = &call;
+        const auto* name = fn->find("name");
+        if (!name || !name->is_string()) continue;
+        const auto* id = call.find("call_id");
+        if (!id) id = call.find("id");
+        if (!id || id->str_val.empty()) id = call.find("tool_call_id");
+        ids.push_back(id ? id->str_val : "");
+
+        s += "<tool_call:opensource>" + name->str_val;
+        const auto* args = fn->find("arguments");
+        if (!args) args = fn->find("input");
+        json_fsm::JsonValue decoded;
+        if (args && args->is_string() && json_fsm::parse_json(args->str_val, decoded)) args = &decoded;
+        if (args && args->is_string()) s += args->str_val;
+        if (args) for (const auto& kv : args->obj_val) {
+            s += "<arg_key:opensource>" + kv.first + "</arg_key:opensource><arg_value:opensource>";
+            s += kv.second.is_string() ? kv.second.str_val : argument_json(kv.second);
+            s += "</arg_value:opensource>";
+        }
+        s += "</tool_call:opensource>";
+    }
+    s += "</tool_calls:opensource>";
+}
+
 std::string Hy41Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     const std::string& reasoning_effort,
@@ -546,8 +592,6 @@ std::string Hy41Tokenizer::apply_chat_template(
     const std::string r_mode    = "<\xef\xbd\x9creasoning_mode:opensource\xef\xbd\x9c>";
     const std::string think_b   = "<think:opensource>";
     const std::string think_e   = "</think:opensource>";
-    const std::string tc_b      = "<tool_calls:opensource>";
-    const std::string tc_e      = "</tool_calls:opensource>";
     const std::string tr_b      = "<tool_response:opensource>";
     const std::string tr_e      = "</tool_response:opensource>";
 
@@ -565,8 +609,16 @@ std::string Hy41Tokenizer::apply_chat_template(
         s += r_mode + "reasoning_effort:" + effort + hy_end;
     }
 
+    bool history = false;
+    size_t after_user = 0;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (messages[i].role == "user") after_user = i + 1;
+        if (messages[i].role == "tool" || !messages[i].tool_calls_json.empty()) history = true;
+    }
+    std::vector<std::string> ids;
     for (size_t idx = 0; idx < messages.size(); ++idx) {
         const auto& m = messages[idx];
+        if (m.role != "tool" && m.role != "assistant") ids.clear();
         if (m.role == "system") {
             s += hy_start + "system" + hy_mid;
             if (idx == 0) {
@@ -585,14 +637,36 @@ std::string Hy41Tokenizer::apply_chat_template(
             s += hy_start + "user" + hy_mid + m.content + hy_end;
         } else if (m.role == "assistant") {
             s += hy_start + "assistant" + hy_mid;
-            if (effort != "no_think" && !m.reasoning_content.empty()) {
+            if (effort != "no_think" && !m.reasoning_content.empty() &&
+                (!history || !tools_json.empty() || idx >= after_user)) {
                 s += think_b + m.reasoning_content + think_e + m.content;
             } else {
                 s += think_b + think_e + m.content;
             }
+            if (!m.tool_calls_json.empty()) render_calls(m.tool_calls_json, s, ids);
             s += hy_end;
         } else if (m.role == "tool") {
-            s += hy_start + "tool" + hy_mid + tr_b + m.content + tr_e + hy_end;
+            // One tool turn per run of results. Reorder only on a complete,
+            // unambiguous match with the call IDs of the assistant messages before it.
+            size_t end = idx + 1;
+            while (end < messages.size() && messages[end].role == "tool") ++end;
+            std::unordered_map<std::string, size_t> by_id;
+            bool match = ids.size() == end - idx;
+            for (size_t i = idx; match && i < end; ++i)
+                match = by_id.emplace(messages[i].tool_call_id, i).second;
+            std::vector<size_t> order;
+            if (match) for (const auto& id : ids) {
+                auto it = by_id.find(id);
+                if (id.empty() || it == by_id.end()) { match = false; break; }
+                order.push_back(it->second);
+                by_id.erase(it);
+            }
+            s += hy_start + "tool" + hy_mid;
+            for (size_t i = idx; i < end; ++i)
+                s += tr_b + messages[match ? order[i - idx] : i].content + tr_e;
+            s += hy_end;
+            ids.clear();
+            idx = end - 1;
         }
     }
 
@@ -604,7 +678,6 @@ std::string Hy41Tokenizer::apply_chat_template(
             s += think_b;
         }
     }
-    (void)tc_b; (void)tc_e;
     return s;
 }
 

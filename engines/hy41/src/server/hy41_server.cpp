@@ -228,13 +228,15 @@ static bool extract_json_raw(const std::string& body, const std::string& key, st
 
 // Text given either as a string or as a list of strings or {"type":"text"|"input_text"|"output_text","text":...} parts.
 static bool extract_json_text(const std::string& body, const std::string& key, std::string& out,
-                              size_t p = 0, const char* sep = "") {
+                              size_t p = 0, const char* sep = "", bool tool_result = false) {
     if (extract_json_string(body, key, out, p)) return true;
     if (!find_json_key(body, key, p) || body[p] != '[') return false;
     out.clear();
     for_json_array(body, p, [&](size_t part) {
         std::string text;
-        if (!json_read_string(body, part, text) && !extract_json_string(body, "text", text, part)) return;
+        if (!json_read_string(body, part, text) &&
+            !(tool_result && extract_json_text(body, "output", text, part)) &&
+            !extract_json_string(body, "text", text, part)) return;
         if (!out.empty()) out += sep;
         out += text;
     });
@@ -284,6 +286,18 @@ static void extract_json_string_list(const std::string& body, const std::string&
     });
 }
 
+// Keep the original call objects together on the assistant turn, including
+// their IDs. A Responses continuation needs them when it rebuilds the prompt.
+static void append_call(ChatMessage& m, const std::string& body, size_t pos) {
+    size_t end = pos;
+    json_skip_value(body, end);
+    auto& calls = m.tool_calls_json;
+    if (calls.empty()) calls = "[";
+    else calls.back() = ',';
+    calls.append(body, pos, end - pos);
+    calls += ']';
+}
+
 static std::vector<ChatMessage> extract_messages(const std::string& body) {
     std::vector<ChatMessage> msgs;
     size_t p = 0;
@@ -291,8 +305,42 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
     for_json_array(body, p, [&](size_t obj) {
         ChatMessage m;
         extract_json_string(body, "role", m.role, obj);
-        extract_json_text(body, "content", m.content, obj);
+        extract_json_text(body, "content", m.content, obj, "", m.role == "tool");
         extract_json_string(body, "reasoning_content", m.reasoning_content, obj);
+        if (m.role == "tool" && !extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
+            extract_json_string(body, "id", m.tool_call_id, obj);
+        size_t calls = obj;
+        if (m.role == "assistant" && find_json_key(body, "tool_calls", calls) && body[calls] == '[')
+            for_json_array(body, calls, [&](size_t call) { append_call(m, body, call); });
+
+        // Messages can mix tool blocks with text. Keep the user's text after
+        // the results, without inventing an empty user turn for results alone.
+        std::string reasoning;
+        size_t parts = obj;
+        if (find_json_key(body, "content", parts) && body[parts] == '[') {
+            const size_t before = msgs.size();
+            for_json_array(body, parts, [&](size_t part) {
+                std::string type;
+                extract_json_string(body, "type", type, part);
+                if (m.role == "assistant" && type == "thinking") {
+                    std::string text;
+                    if (extract_json_string(body, "thinking", text, part)) reasoning += text;
+                }
+                if (m.role == "assistant" && type == "tool_use") append_call(m, body, part);
+                if (m.role == "user" && type == "tool_result") {
+                    ChatMessage result;
+                    result.role = "tool";
+                    extract_json_string(body, "tool_use_id", result.tool_call_id, part);
+                    extract_json_text(body, "content", result.content, part, "", true);
+                    msgs.push_back(std::move(result));
+                }
+            });
+            if (msgs.size() != before && m.content.empty()) return;
+        }
+        if (!m.tool_calls_json.empty()) {
+            extract_json_string(body, "reasoning", reasoning, obj);
+            if (!reasoning.empty()) m.reasoning_content = std::move(reasoning);
+        }
         if (m.role == "developer") m.role = "system"; // OpenAI's newer name for it
         if (!m.role.empty()) msgs.push_back(std::move(m));
     });
@@ -315,6 +363,21 @@ static std::vector<ChatMessage> extract_responses_input(const std::string& body)
             return;
         }
         ChatMessage m;
+        std::string type;
+        extract_json_string(body, "type", type, elem);
+        if (type == "function_call") {
+            if (msgs.empty() || msgs.back().role != "assistant")
+                msgs.push_back(ChatMessage{"assistant", "", "", "", ""});
+            append_call(msgs.back(), body, elem);
+            return;
+        }
+        if (type == "function_call_output") {
+            m.role = "tool";
+            extract_json_string(body, "call_id", m.tool_call_id, elem);
+            extract_json_text(body, "output", m.content, elem, "", true);
+            msgs.push_back(std::move(m));
+            return;
+        }
         extract_json_string(body, "role", m.role, elem);
         if (!extract_json_text(body, "content", m.content, elem)) {
             extract_json_string(body, "text", m.content, elem);
@@ -410,7 +473,8 @@ public:
     void put(StoredResponse entry) {
         size_t bytes = entry.id.size() + entry.response_json.size() + entry.instructions.size() + 256;
         for (const auto& m : entry.clean_messages) {
-            bytes += m.role.size() + m.content.size() + m.reasoning_content.size() + 64;
+            bytes += m.role.size() + m.content.size() + m.reasoning_content.size() +
+                     m.tool_call_id.size() + m.tool_calls_json.size() + 64;
         }
         entry.approx_bytes = bytes;
         if (entry.approx_bytes > kMaxBytes) return;
