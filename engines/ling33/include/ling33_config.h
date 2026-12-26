@@ -150,6 +150,8 @@ inline constexpr double kJanghBeta[5] = {
 // Pack Binary Format (4096B aligned O_DIRECT `rank{r}.ling33`)
 // ============================================================================
 inline constexpr uint64_t kPackMagic        = 0x3333474E494C4A47ULL; // "GJLING33"
+// In-place draft update. Only the patcher may open this for recovery.
+inline constexpr uint64_t kPackUpdating = kPackMagic ^ 1ULL;
 inline constexpr uint32_t kPackVersion      = 1u;
 inline constexpr size_t   kPackAlign        = 4096ULL;
 inline constexpr uint32_t kPackMaxTensors   = 6144u;

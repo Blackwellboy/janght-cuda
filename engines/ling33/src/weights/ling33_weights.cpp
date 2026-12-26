@@ -10,10 +10,12 @@
 
 #include <cuda_runtime.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -85,9 +87,19 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { if (err) *err = "Cannot open pack file: " + path; return false; }
 
+    // Hold through the last payload read. Otherwise the header can be
+    // valid when read and the tail change underneath the loading threads.
+    if (::flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+        ::close(fd); if (err) *err = "Cannot lock rank pack for reading: " + path; return false;
+    }
     PackHeader hdr{};
     if (::pread(fd, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) {
         ::close(fd); if (err) *err = "Short read on PackHeader"; return false;
+    }
+    if (hdr.magic == kPackUpdating) {
+        ::close(fd);
+        if (err) *err = "Interrupted DSpark update. Rerun --replace-dspark on " + path;
+        return false;
     }
     if (hdr.magic != kPackMagic || hdr.version != kPackVersion) {
         ::close(fd); if (err) *err = "Invalid ling33 pack magic/version"; return false;

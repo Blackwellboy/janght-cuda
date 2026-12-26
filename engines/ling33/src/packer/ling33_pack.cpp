@@ -15,10 +15,12 @@
 #include "ling33_config.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -431,16 +433,21 @@ public:
         if (::ftruncate(fd_, static_cast<off_t>(payload_off_)) != 0) die("ftruncate failed");
     }
 
-    // Open an existing rank{r}.ling33 pack in-place, stripping any trailing ds.* tensors
-    // so clean DSpark weights can be patched at the tail in ~12s without rewriting the 98 GiB backbone!
+    // Keep the backbone and its descriptors untouched, even during recovery.
     static PackWriter open_for_dspark_patch(const std::string& path, int& out_rank, int& out_world) {
         PackWriter pw;
         pw.path_ = path;
         pw.fd_ = ::open(path.c_str(), O_RDWR);
         if (pw.fd_ < 0) die("Cannot open pack for DSpark patch: " + path);
+        if (::flock(pw.fd_, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) die("Cannot lock rank pack for patching: " + path);
         PackHeader hdr{};
         if (::pread(pw.fd_, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) die("Short read PackHeader");
-        if (hdr.magic != kPackMagic || hdr.version != kPackVersion) die("Invalid ling33 pack header");
+        const bool retry = hdr.magic == kPackUpdating;
+        if ((!retry && hdr.magic != kPackMagic) || hdr.version != kPackVersion ||
+            (hdr.tp_world != 1 && hdr.tp_world != 2) || hdr.tp_rank >= hdr.tp_world ||
+            hdr.payload_offset < sizeof(PackHeader) + kPackMaxTensors * sizeof(PackTensorDesc) ||
+            hdr.payload_offset % kPackAlign ||
+            (!retry && hdr.num_tensors > kPackMaxTensors)) die("Invalid ling33 pack header");
         out_rank  = static_cast<int>(hdr.tp_rank);
         out_world = static_cast<int>(hdr.tp_world);
         pw.rank_       = out_rank;
@@ -448,25 +455,33 @@ public:
         pw.has_dspark_ = true;
         pw.payload_off_ = hdr.payload_offset;
 
-        std::vector<PackTensorDesc> old_descs(hdr.num_tensors);
+        // num_tensors and the ds.* entries may be torn. The full writer
+        // always emits moe.proj_meta last in the immutable prefix.
+        std::vector<PackTensorDesc> old_descs(retry ? kPackMaxTensors : hdr.num_tensors);
         const size_t tb = old_descs.size() * sizeof(PackTensorDesc);
         if (::pread(pw.fd_, old_descs.data(), tb, sizeof(PackHeader)) != static_cast<ssize_t>(tb)) die("Short read descs");
-
-        uint64_t min_ds_off = UINT64_MAX;
-        uint64_t max_bb_end = hdr.payload_offset;
+        struct stat st{};
+        if (::fstat(pw.fd_, &st) != 0 || !S_ISREG(st.st_mode)) die("Cannot stat rank pack");
+        uint64_t end = hdr.payload_offset;
         for (const auto& d : old_descs) {
-            if (std::strncmp(d.name, "ds.", 3) == 0) {
-                min_ds_off = std::min(min_ds_off, d.offset);
-            } else {
-                pw.descs_.push_back(d);
-                max_bb_end = std::max(max_bb_end, d.offset + d.nbytes);
+            if (std::strncmp(d.name, "ds.", 3) == 0) die("DSpark precedes backbone boundary");
+            if (d.offset < end || d.offset > uint64_t(st.st_size) || d.nbytes > uint64_t(st.st_size) - d.offset)
+                die("Invalid or truncated backbone");
+            end = d.offset + d.nbytes;
+            pw.descs_.push_back(d);
+            if (std::strncmp(d.name, "moe.proj_meta", sizeof(d.name)) == 0) break;
+        }
+        if (pw.descs_.empty() || std::strncmp(pw.descs_.back().name, "moe.proj_meta", sizeof(PackTensorDesc::name)) != 0)
+            die("Missing backbone boundary");
+        pw.backbone_ = pw.descs_.size();
+        pw.cur_off_ = ((end + kPackAlign - 1) / kPackAlign) * kPackAlign;
+        if (!retry) {
+            for (size_t i = pw.backbone_; i < old_descs.size(); ++i) {
+                const auto& d = old_descs[i];
+                if (std::strncmp(d.name, "ds.", 3) || d.offset < pw.cur_off_)
+                    die("Cannot patch a non-trailing DSpark section");
             }
         }
-        if (min_ds_off < max_bb_end) {
-            die("Cannot tail-patch DSpark: non-ds tensors appear after ds.* tensors in " + path);
-        }
-        pw.cur_off_ = ((max_bb_end + kPackAlign - 1) / kPackAlign) * kPackAlign;
-        if (::ftruncate(pw.fd_, static_cast<off_t>(pw.cur_off_)) != 0) die("ftruncate during DSpark patch failed");
         std::printf("[ling33_pack] Opened %s (TP=%d rank=%d): kept %zu backbone tensors (%.2f GiB), replacing DSpark tail...\n",
                     path.c_str(), out_world, out_rank, pw.descs_.size(),
                     static_cast<double>(pw.cur_off_) / (1024.0 * 1024.0 * 1024.0));
@@ -475,9 +490,12 @@ public:
 
     PackWriter(PackWriter&& o) noexcept
         : path_(std::move(o.path_)), rank_(o.rank_), world_(o.world_), has_dspark_(o.has_dspark_),
-          fd_(o.fd_), payload_off_(o.payload_off_), cur_off_(o.cur_off_), descs_(std::move(o.descs_)) { o.fd_ = -1; }
+          fd_(o.fd_), payload_off_(o.payload_off_), cur_off_(o.cur_off_), descs_(std::move(o.descs_)),
+          backbone_(o.backbone_), staged_(std::move(o.staged_)) { o.fd_ = -1; }
 
     ~PackWriter() { if (fd_ >= 0) ::close(fd_); }
+
+    bool patching() const { return backbone_ > 0; }
 
     void add_tensor(const std::string& name, TensorDtype dtype,
                     const std::vector<uint32_t>& shape, const void* data, size_t nbytes)
@@ -494,6 +512,13 @@ public:
         descs_.push_back(d);
 
         const uint8_t* p = static_cast<const uint8_t*>(data);
+        if (backbone_) {
+            // Stage only this rank's converted draft, including zero padding.
+            staged_.emplace_back((nbytes + kPackAlign - 1) / kPackAlign * kPackAlign);
+            if (nbytes) std::memcpy(staged_.back().data(), p, nbytes);
+            cur_off_ += nbytes;
+            return;
+        }
         size_t done = 0;
         while (done < nbytes) {
             ssize_t w = ::pwrite(fd_, p + done, nbytes - done, static_cast<off_t>(cur_off_ + done));
@@ -505,7 +530,6 @@ public:
 
     void finalize() {
         cur_off_ = ((cur_off_ + kPackAlign - 1) / kPackAlign) * kPackAlign;
-        if (::ftruncate(fd_, static_cast<off_t>(cur_off_)) != 0) die("finalize ftruncate failed");
         PackHeader hdr{};
         hdr.magic            = kPackMagic;
         hdr.version          = kPackVersion;
@@ -517,9 +541,14 @@ public:
         hdr.payload_bytes    = cur_off_ - payload_off_;
         hdr.total_file_bytes = cur_off_;
 
-        if (::pwrite(fd_, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) die("write hdr failed");
-        const size_t tb = descs_.size() * sizeof(PackTensorDesc);
-        if (::pwrite(fd_, descs_.data(), tb, sizeof(PackHeader)) != static_cast<ssize_t>(tb)) die("write descs failed");
+        if (backbone_) {
+            commit_patch(hdr);
+        } else {
+            if (::ftruncate(fd_, static_cast<off_t>(cur_off_)) != 0) die("finalize ftruncate failed");
+            if (::pwrite(fd_, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) die("write hdr failed");
+            const size_t tb = descs_.size() * sizeof(PackTensorDesc);
+            if (::pwrite(fd_, descs_.data(), tb, sizeof(PackHeader)) != static_cast<ssize_t>(tb)) die("write descs failed");
+        }
         if (::fsync(fd_) != 0) die("Cannot sync pack: " + path_);
         if (::close(fd_) != 0) die("Cannot close pack: " + path_);
         fd_ = -1;
@@ -529,6 +558,35 @@ public:
     }
 
 private:
+    void commit_patch(const PackHeader& hdr) {
+        // Clear unused descriptors if the new draft has fewer tensors.
+        descs_.resize(kPackMaxTensors);
+        auto put = [&](uint64_t off, const void* data, size_t n) {
+            if (::pwrite(fd_, data, n, static_cast<off_t>(off)) != static_cast<ssize_t>(n))
+                die("DSpark write failed. Rerun --replace-dspark on " + path_);
+        };
+        auto sync = [&] {
+            if (::fsync(fd_) != 0) die("DSpark sync failed. Rerun --replace-dspark on " + path_);
+        };
+
+        // The marker differs by one bit. Publish valid magic only after
+        // both data and metadata are durable. finalize syncs it last.
+        put(0, &kPackUpdating, sizeof(kPackUpdating));
+        sync();
+        for (size_t i = 0; i < staged_.size(); ++i)
+            put(descs_[backbone_ + i].offset, staged_[i].data(), staged_[i].size());
+        if (::ftruncate(fd_, static_cast<off_t>(cur_off_)) != 0)
+            die("DSpark resize failed. Rerun --replace-dspark on " + path_);
+        sync();
+
+        put(sizeof(PackHeader) + backbone_ * sizeof(PackTensorDesc), descs_.data() + backbone_,
+            (descs_.size() - backbone_) * sizeof(PackTensorDesc));
+        constexpr size_t first = offsetof(PackHeader, has_dspark);
+        put(first, reinterpret_cast<const uint8_t*>(&hdr) + first, offsetof(PackHeader, pad) - first);
+        sync();
+        put(0, &hdr.magic, sizeof(hdr.magic));
+    }
+
     PackWriter() = default;
     std::string path_;
     int rank_ = 0, world_ = 1;
@@ -537,10 +595,13 @@ private:
     uint64_t payload_off_ = 0;
     uint64_t cur_off_ = 0;
     std::vector<PackTensorDesc> descs_;
+    size_t backbone_ = 0;
+    std::vector<std::vector<uint8_t>> staged_;
 };
 
 // Detect upstream zero-hole corruption in layernorm/scale weights!
-void warn_if_corrupted_norm(const std::string& name, const std::vector<uint16_t>& w) {
+// Only a warning in a fresh pack. A replacement stops here, before the working drafter is touched.
+void warn_if_corrupted_norm(const std::string& name, const std::vector<uint16_t>& w, bool stop) {
     size_t zeros = 0;
     for (uint16_t b : w) if ((b & 0x7FFFu) == 0u) ++zeros;
     const double pct = w.empty() ? 0.0 : (100.0 * static_cast<double>(zeros) / static_cast<double>(w.size()));
@@ -548,6 +609,7 @@ void warn_if_corrupted_norm(const std::string& name, const std::vector<uint16_t>
         std::fprintf(stderr,
             "[ling33_pack] WARNING: CORRUPTED TENSOR '%s' has %.1f%% exact zeros (%zu/%zu) — check upstream safetensors integrity!\n",
             name.c_str(), pct, zeros, w.size());
+        if (stop) die("The new drafter is damaged. The pack was not changed.");
     }
 }
 
@@ -592,7 +654,16 @@ MoeProjMeta pack_bf16_experts_to_jangh4(
 
         for (int e = tid; e < E; e += n_thr) {
             const std::string key = layer_pfx + ".mlp.experts." + std::to_string(e) + "." + proj_name;
-            auto w_bf16 = idx.read_as_bf16(key);
+            if (idx.has(key + ".weight")) {
+                const auto& w = idx.get(key + ".weight");
+                if (w.dtype == "BF16" && (w.shape.size() != 2 || w.nbytes != 2ULL * N_full * K_full))
+                    die("Unexpected expert size for " + key);
+            }
+            uint64_t rows = 0, cols = 0;
+            auto w_bf16 = idx.read_as_bf16(key, &rows, &cols);
+            if (rows != static_cast<uint64_t>(N_full) || cols != static_cast<uint64_t>(K_full) ||
+                w_bf16.size() != static_cast<size_t>(N_full) * K_full)
+                die("Unexpected expert dimensions for " + key);
             for (uint32_t r = 0; r < N_loc; ++r) {
                 const uint16_t* src_row = w_bf16.data() + static_cast<size_t>(n0 + r) * K_full + k0;
                 // 1. Exact Sylvester FWHT-32 on each 32-element block
@@ -914,6 +985,92 @@ MoeProjMeta pack_moe_proj(
     return meta;
 }
 
+// Check the source sizes before fixed-size copies and row slicing. A
+// complete safetensors file can still describe a different draft model.
+void check_dspark_patch(const SafetensorsIndex& idx) {
+    auto check = [&](const std::string& key, uint64_t count, uint64_t bytes = 0) {
+        const auto& x = idx.get(key);
+        if (!bytes) {
+            if (x.dtype != "F32" && x.dtype != "BF16" && x.dtype != "F16")
+                die("Unexpected DSpark tensor type: " + key);
+            bytes = x.dtype == "F32" ? 4 : 2;
+        }
+        if (x.nbytes != count * bytes) die("Unexpected DSpark tensor size: " + key);
+    };
+    auto linear = [&](const std::string& p, uint64_t rows, uint64_t cols = 1) {
+        const auto key = idx.has(p + ".weight") ? p + ".weight" : p;
+        const auto& x = idx.get(key);
+        if (idx.has(p + ".scales") && idx.has(p + ".biases")) {
+            const auto& s = idx.get(p + ".scales");
+            if (x.shape.size() != 2 || x.shape[0] != rows || x.shape[1] > cols ||
+                s.shape != std::vector<uint64_t>{rows, cols / 64} || cols % 64)
+                die("Unexpected DSpark affine shape: " + p);
+            check(key, rows * x.shape[1], 4);
+            check(p + ".scales", rows * (cols / 64), 2);
+            check(p + ".biases", rows * (cols / 64), 2);
+        } else {
+            if (cols > 1 && x.shape != std::vector<uint64_t>{rows, cols})
+                die("Unexpected DSpark tensor shape: " + key);
+            check(key, rows * cols);
+        }
+    };
+    linear("dspark.target_proj", kHidden, 3 * kHidden);
+    linear("dspark.target_norm", kHidden);
+    linear("dspark.final_layernorm", kHidden);
+    linear("dspark.markov_head.markov_w1", kVocab, kDsparkMarkovRank);
+    linear("dspark.markov_head.markov_w2", kVocab, kDsparkMarkovRank);
+    check("dspark.confidence_head.proj.weight", kHidden + kDsparkMarkovRank);
+    check("dspark.confidence_head.proj.bias", 1);
+    for (int i = 0; i < kDsparkLayers; ++i) {
+        const auto l = "dspark.layers." + std::to_string(i) + ".";
+        const auto a = l + "attention.";
+        linear(l + "input_layernorm", kHidden);
+        linear(l + "post_attention_layernorm", kHidden);
+        linear(a + "q_a_proj", kQLoraRank, kHidden);
+        linear(a + "kv_a_proj_with_mqa", kKvLoraRank + kQkRopeDim, kHidden);
+        linear(a + "g_proj", kNumHeads, kHidden);
+        linear(a + "q_a_layernorm", kQLoraRank);
+        linear(a + "kv_a_layernorm", kKvLoraRank);
+        linear(a + "q_b_proj", kNumHeads * kQkHeadDim, kQLoraRank);
+        linear(a + "kv_b_proj", kNumHeads * (kQkNopeDim + kVHeadDim), kKvLoraRank);
+        linear(a + "dense", kHidden, kNumHeads * kVHeadDim);
+        linear(l + "mlp.gate", kDsparkExperts, kHidden);
+        check(l + "mlp.gate.expert_bias", kDsparkExperts);
+        for (std::string name : {"gate_proj", "up_proj", "down_proj"}) {
+            const uint64_t n = name == "down_proj" ? kHidden : kMoeInter;
+            const uint64_t k = name == "down_proj" ? kMoeInter : kHidden;
+            linear(l + "mlp.shared_experts." + name, n, k);
+            const auto e = l + "mlp.experts.";
+            if (idx.has(e + "0.gate_proj.weight")) {
+                for (int j = 0; j < kDsparkExperts; ++j) linear(e + std::to_string(j) + "." + name, n, k);
+                continue;
+            }
+            const auto p = e + name + ".";
+            const bool jt = idx.has(p + "jt_packed");
+            const auto pk = p + (jt ? "jt_packed" : "tq2_packed");
+            const auto& shape = idx.get(pk).shape;
+            if (shape.size() != 3 || shape[0] != kDsparkExperts || shape[1] != n || shape[2] > k)
+                die("Unexpected DSpark packed shape: " + pk);
+            check(pk, kDsparkExperts * n * shape[2], 4);
+            if (!jt) {
+                if (shape[2] % (k / 32) || shape[2] < 2 * (k / 32) || shape[2] > 4 * (k / 32))
+                    die("Unexpected DSpark JANGH width: " + pk);
+                check(p + "tq2_scales", kDsparkExperts * n, 2);
+                continue;
+            }
+            check(p + "jt_scale", kDsparkExperts * n);
+            check(p + "jt_su", k);
+            if (idx.has(p + "jt_cs")) check(p + "jt_cs", kDsparkExperts * k);
+            if (idx.has(p + "jt_ocol")) {
+                const auto& oc = idx.get(p + "jt_ocol").shape;
+                if (oc.size() != 2 || oc[1] > 255) die("Unexpected outlier shape: " + p);
+                check(p + "jt_ocol", kDsparkExperts * oc[1], 4);
+                check(p + "jt_wout", kDsparkExperts * n * oc[1], 2);
+            }
+        }
+    }
+}
+
 // Pack DSpark section (supports BOTH pre-quantized JANGT/JANGH AND clean upstream BF16 draft_model.safetensors!)
 void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int rank, int tp_world) {
     const int h_loc     = kNumHeads / tp_world;
@@ -923,8 +1080,8 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
     auto tp = ds_idx.read_as_bf16("dspark.target_proj");
     auto tn = ds_idx.read_as_bf16("dspark.target_norm");
     auto fn = ds_idx.read_as_bf16("dspark.final_layernorm");
-    warn_if_corrupted_norm("dspark.target_norm", tn);
-    warn_if_corrupted_norm("dspark.final_layernorm", fn);
+    warn_if_corrupted_norm("dspark.target_norm", tn, pw.patching());
+    warn_if_corrupted_norm("dspark.final_layernorm", fn, pw.patching());
 
     auto m1 = ds_idx.read_as_bf16("dspark.markov_head.markov_w1");
     auto m2 = ds_idx.read_as_bf16("dspark.markov_head.markov_w2");
@@ -949,8 +1106,8 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
 
         auto in_n = ds_idx.read_as_bf16(lp + ".input_layernorm");
         auto pa_n = ds_idx.read_as_bf16(lp + ".post_attention_layernorm");
-        warn_if_corrupted_norm(lp + ".input_layernorm", in_n);
-        warn_if_corrupted_norm(lp + ".post_attention_layernorm", pa_n);
+        warn_if_corrupted_norm(lp + ".input_layernorm", in_n, pw.patching());
+        warn_if_corrupted_norm(lp + ".post_attention_layernorm", pa_n, pw.patching());
         pw.add_tensor(dp + ".input_norm",     kDtypeBF16, {kHidden}, in_n.data(), in_n.size() * 2);
         pw.add_tensor(dp + ".post_attn_norm", kDtypeBF16, {kHidden}, pa_n.data(), pa_n.size() * 2);
 
@@ -967,8 +1124,8 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
 
         auto qan  = ds_idx.read_as_bf16(lp + ".attention.q_a_layernorm");
         auto kvan = ds_idx.read_as_bf16(lp + ".attention.kv_a_layernorm");
-        warn_if_corrupted_norm(lp + ".attention.q_a_layernorm", qan);
-        warn_if_corrupted_norm(lp + ".attention.kv_a_layernorm", kvan);
+        warn_if_corrupted_norm(lp + ".attention.q_a_layernorm", qan, pw.patching());
+        warn_if_corrupted_norm(lp + ".attention.kv_a_layernorm", kvan, pw.patching());
         pw.add_tensor(dp + ".mla.q_a_norm",  kDtypeBF16, {kQLoraRank},  qan.data(),  qan.size() * 2);
         pw.add_tensor(dp + ".mla.kv_a_norm", kDtypeBF16, {kKvLoraRank}, kvan.data(), kvan.size() * 2);
 
@@ -1048,10 +1205,12 @@ int main(int argc, char** argv) {
         }
         SafetensorsIndex ds_idx;
         if (!ds_idx.add_file(dspark_path)) die("Failed parsing DSpark: " + dspark_path);
+        check_dspark_patch(ds_idx);
         int p_rank = 0, p_world = 1;
         PackWriter pw = PackWriter::open_for_dspark_patch(replace_dspark_pack, p_rank, p_world);
         pack_dspark_section(ds_idx, pw, p_rank, p_world);
         pw.finalize();
+        if (p_world == 2) std::puts("[ling33_pack] Update both rank packs from the same draft before starting.");
         return 0;
     }
 
