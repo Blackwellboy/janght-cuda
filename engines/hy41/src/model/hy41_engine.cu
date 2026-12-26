@@ -2728,6 +2728,8 @@ bool Hy41Engine::generate(
                             (is_last && !need_logits) ? &next_tok : nullptr)) {
             return false;
         }
+        // Every rank has the same completed prefix. No next forward has been sent.
+        if (params.cancel_prefill && params.cancel_prefill()) return false;
     }
     if (need_logits) {
         if (has_pen) penalties.apply(logits_host.data(), kVocab);

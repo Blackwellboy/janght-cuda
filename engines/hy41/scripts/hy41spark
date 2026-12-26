@@ -66,6 +66,19 @@ build_peers_arg() {
   echo "$out"
 }
 
+# TERM requests shutdown. The server can still own the model until the
+# current prompt chunk finishes. Never signal a replacement while waiting.
+stop_rank() {
+  pkill -x "$1" 2>/dev/null || [ "$?" -eq 1 ] || return 1
+  tries=0
+  while [ "$tries" -lt 150 ]; do
+    pgrep -x "$1" >/dev/null || { [ "$?" -eq 1 ] && return 0; return 1; }
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
 case "$CMD" in
   discover)
     echo "=== DGX Spark ConnectX-7 RoCEv2 & GPU Discovery ==="
@@ -85,10 +98,12 @@ case "$CMD" in
     for ((i=0; i<TP; i++)); do
       h="${HOSTS[$i]}"
       if [[ $i -eq 0 ]]; then
-        pkill -x hy41_serve 2>/dev/null || true
-        pkill -x hy41_bench 2>/dev/null || true
+        if ! stop_rank 'hy41_serve|hy41_bench'; then
+          echo "Could not confirm local stop. Check the process before restarting." >&2
+          failed=1
+        fi
       else
-        if ! ssh -n "$h" "pkill -x hy41_worker 2>/dev/null || true"; then
+        if ! ssh -n "$h" "$(declare -f stop_rank); stop_rank hy41_worker"; then
           echo "Could not confirm stop on $h" >&2
           failed=1
         fi
