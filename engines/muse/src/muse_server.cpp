@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -111,8 +112,10 @@ static std::string http_json(int code, const char* msg, const std::string& body)
 static constexpr size_t kMaxRequestBytes = 32u << 20; // as in janght-serve
 static constexpr int kClientTimeoutSec = 30;          // silence after which a client is given up
 static constexpr int kMaxReaders = 128;
+static constexpr size_t kMaxWaiting = 64;             // whole requests that wait for the engine
+static constexpr size_t kMaxHeldBytes = 128u << 20;   // all requests that are being read or wait, together
 
-struct Request { int fd; std::string head, body; };
+struct Request { int fd; std::string head, body; size_t held; };
 
 // Whole requests that wait for the engine, and how many are still being read.
 struct Inbox {
@@ -120,7 +123,26 @@ struct Inbox {
     std::condition_variable cv;
     std::deque<Request> ready;
     std::atomic<int> readers{0};
+    std::atomic<size_t> held{0};
 };
+
+static bool client_gone(int fd) {
+    char c;
+    const ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+static void refuse(int cfd, int status, const char* reason, const char* message) {
+    send_str(cfd, http_json(status, reason, std::string("{\"error\":\"") + message + "\"}"));
+    // Read on for a moment: closing with unread data would reset the connection before the client has the answer.
+    ::shutdown(cfd, SHUT_WR);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const struct timeval tv{1, 0};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[65536];
+    while (std::chrono::steady_clock::now() < end && ::recv(cfd, buf, sizeof(buf), 0) > 0) {}
+    ::close(cfd);
+}
 
 // Reads one request into the inbox. Runs in its own thread, so that a slow client holds up nobody.
 static void read_request(int cfd, Inbox& in) {
@@ -130,19 +152,16 @@ static void read_request(int cfd, Inbox& in) {
     size_t content_len = 0;
     while (true) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
-        if (r <= 0) { ::close(cfd); return; } // gone, or silent for too long
-        req.append(buf, static_cast<size_t>(r));
-        if (req.size() > kMaxRequestBytes) {
-            send_str(cfd, http_json(413, "Payload Too Large", "{\"error\":\"request larger than 32 MiB\"}"));
-            // Read on for a moment: closing with unread data would reset the connection before the client has the answer.
-            ::shutdown(cfd, SHUT_WR);
-            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            const struct timeval tv{1, 0};
-            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            while (std::chrono::steady_clock::now() < end && ::recv(cfd, buf, sizeof(buf), 0) > 0) {}
-            ::close(cfd);
+        if (r <= 0) { in.held -= req.size(); ::close(cfd); return; } // gone, or silent for too long
+        const bool too_large = req.size() + static_cast<size_t>(r) > kMaxRequestBytes;
+        if (too_large || (in.held += static_cast<size_t>(r)) > kMaxHeldBytes) {
+            in.held -= req.size() + (too_large ? 0 : static_cast<size_t>(r));
+            std::string().swap(req);
+            if (too_large) refuse(cfd, 413, "Payload Too Large", "request larger than 32 MiB");
+            else refuse(cfd, 503, "Service Unavailable", "too many requests are waiting");
             return;
         }
+        req.append(buf, static_cast<size_t>(r));
         if (hdr_end == std::string::npos) {
             hdr_end = req.find("\r\n\r\n");
             if (hdr_end != std::string::npos) {
@@ -155,9 +174,24 @@ static void read_request(int cfd, Inbox& in) {
         }
         if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
     }
-    std::lock_guard<std::mutex> lk(in.mu);
-    in.ready.push_back({cfd, req.substr(0, hdr_end), req.substr(hdr_end + 4, content_len)});
-    in.cv.notify_one();
+    Request whole{cfd, req.substr(0, hdr_end), req.substr(hdr_end + 4, content_len), req.size()};
+    std::string().swap(req);
+    {
+        std::lock_guard<std::mutex> lk(in.mu);
+        for (auto it = in.ready.begin(); it != in.ready.end();) { // the ones that left make room
+            if (!client_gone(it->fd)) { ++it; continue; }
+            in.held -= it->held;
+            ::close(it->fd);
+            it = in.ready.erase(it);
+        }
+        if (in.ready.size() < kMaxWaiting) {
+            in.ready.push_back(std::move(whole));
+            in.cv.notify_one();
+            return;
+        }
+    }
+    in.held -= whole.held;
+    refuse(cfd, 503, "Service Unavailable", "too many requests are waiting");
 }
 
 static double extract_num(const std::string& body, const std::string& key, double def) {
@@ -315,7 +349,9 @@ int main(int argc, char** argv) {
             if (!inbox.cv.wait_for(lk, std::chrono::milliseconds(250), [&] { return !inbox.ready.empty(); })) continue;
             r = std::move(inbox.ready.front());
             inbox.ready.pop_front();
+            inbox.held -= r.held;
         }
+        if (client_gone(r.fd)) { ::close(r.fd); continue; } // left while waiting for its turn
         const int cfd = r.fd;
         const std::string& req = r.head;
         const std::string& body = r.body;

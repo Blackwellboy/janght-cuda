@@ -1,4 +1,5 @@
-// CPU check of muse_server: a silent client blocks nobody, half a request gets no answer, a huge one is not kept in memory.
+// CPU check of muse_server: a silent client blocks nobody, half a request gets no answer,
+// a huge one is not kept in memory, and neither are many large ones that wait for a long answer.
 //   g++ -std=c++17 -I engines/muse/include -I <cuda>/include engines/muse/tests/test_connections.cpp
 //       -Wl,--unresolved-symbols=ignore-all -no-pie -lpthread -o /tmp/t && /tmp/t
 #include <cuda_bf16.h>
@@ -16,6 +17,7 @@ bool MuseEngine::init(const EngineOptions&, std::string*) { return true; }
 bool MuseEngine::generate(const std::vector<int32_t>& p, const SamplingParams&, GenerateResult& res,
                           TokenCallback, std::string*) {
     ++g_asked;
+    if (p.size() == 5) ::sleep(4); // a long answer
     res.tokens = {static_cast<int32_t>(p.size()), g_asked};
     return true;
 }
@@ -26,7 +28,7 @@ extern "C" bool _ZNK4muse4comm10DirectComm5aliveEv(const void*) { return true; }
 static int port = 0;
 static int dial() {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    timeval tv{3, 0};
+    timeval tv{8, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -94,6 +96,30 @@ int main() {
     long peak = 0;
     for (std::string line; std::getline(status, line);) if (line.rfind("VmHWM:", 0) == 0) peak = std::stol(line.substr(6)) / 1024;
     check(peak > 0 && peak < 150, "and not held in memory");
+
+    const auto send_all = [](int fd, const std::string& s) { for (size_t n = 0; n < s.size();) { const ssize_t k = ::send(fd, s.data() + n, s.size() - n, MSG_NOSIGNAL); if (k <= 0) break; n += static_cast<size_t>(k); } };
+    const std::string busy_body = "{\"prompt_tokens\":[1,2,3,4,5]}";
+    const int busy = dial();
+    send_all(busy, post(busy_body, busy_body.size()));
+    ::usleep(300000);
+    const std::string large = post(body + std::string(30000000, ' '), body.size() + 30000000);
+    std::vector<int> waiting;
+    int refused = 0;
+    for (int i = 0; i < 20; ++i) {
+        const int c = dial();
+        send_all(c, large);
+        char buf[64] = {};
+        ::usleep(20000);
+        if (::recv(c, buf, sizeof(buf) - 1, MSG_DONTWAIT) > 0 && std::string(buf).find(" 503 ") != std::string::npos) ++refused, ::close(c);
+        else waiting.push_back(c);
+    }
+    std::ifstream again("/proc/" + std::to_string(pid) + "/status");
+    for (std::string line; std::getline(again, line);) if (line.rfind("VmHWM:", 0) == 0) peak = std::stol(line.substr(6)) / 1024;
+    std::printf("beside a long answer: %d of 20 requests of 30 MB refused, server at most %ld MiB\n", refused, peak);
+    check(refused >= 14 && peak < 400, "a busy server refuses what it can't hold");
+    for (const int c : waiting) ::close(c);
+    check(ask(post(body, body.size())).find("[3,3]") != std::string::npos, "and doesn't answer the ones that left");
+    ::close(busy);
 
     const int last = dial(); // silent again: it must not hold up the stop
     ::usleep(200000);
