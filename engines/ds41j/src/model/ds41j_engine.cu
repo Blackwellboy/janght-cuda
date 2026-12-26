@@ -8644,8 +8644,8 @@ janght_rc_t Engine::run_worker_once() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return JANGHT_ERR_BAD_ARG;
     uint32_t op_u = 0;
     if (!comm_.recv_op(&op_u)) {
-        std::fprintf(stderr, "[ds41j_worker] Control link closed; exiting.\n");
-        return JANGHT_ERR_MISSING;
+        std::fprintf(stderr, "[ds41j_worker] Control link lost without a shutdown command; exiting with an error.\n");
+        return JANGHT_ERR_INTERNAL;
     }
     CtrlOp op = static_cast<CtrlOp>(op_u);
     if (op == CtrlOp::Shutdown) {
@@ -8714,8 +8714,9 @@ int Engine::run_worker_loop() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return -1;
     std::printf("[ds41j_worker] Rank %d entering lockstep loop...\n", weights_.rank);
     std::fflush(stdout);
-    while (run_worker_once() == JANGHT_OK) {}
-    return 0;
+    janght_rc_t rc = JANGHT_OK;
+    while (rc == JANGHT_OK) rc = run_worker_once();
+    return rc == JANGHT_ERR_MISSING ? 0 : 1;  // JANGHT_ERR_MISSING: the shutdown command
 }
 
 } // namespace ds41j
