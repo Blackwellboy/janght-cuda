@@ -585,7 +585,8 @@ cmd_start() {
     else
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
     fi
-    echo "$PWD" > "${ARGS_FILE}.dir"
+    rm -f "${ARGS_FILE}.dir"
+    (umask 077; echo "$PWD" > "${ARGS_FILE}.dir")
     echo "${port}" > "${PORT_FILE}"
     probe_host_for_bind "${bind}" > "${HOST_FILE}"
 
@@ -791,7 +792,11 @@ cmd_restart() {
         local saved
         saved="$(cat "${ARGS_FILE}")"
         eval "set -- ${saved}"
-        # Relative paths belong to the folder of that start.
+        # Relative paths from the environment belong to this folder, those in the saved options to the folder of that start.
+        local name
+        for name in BUILD_DIR MODELS_ROOT PACKS_ROOT ENGRAM_DIR_DEFAULT STATE_DIR PID_FILE LOG_FILE PEER_FILE PORT_FILE HOST_FILE ARGS_FILE; do
+            [[ "${!name}" == /* ]] || printf -v "${name}" '%s/%s' "${PWD}" "${!name}"
+        done
         if [[ -f "${ARGS_FILE}.dir" ]]; then
             cd "$(cat "${ARGS_FILE}.dir")" || echo "[janght-spark] WARNING: that start's folder is gone, looking for relative paths here" >&2
         fi

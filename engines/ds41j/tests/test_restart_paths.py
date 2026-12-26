@@ -1,4 +1,5 @@
 """CPU only. A restart from another directory must load the same files."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -72,12 +73,17 @@ echo "tables ${DS41J_ENGRAM_DIR:-}" >> "$HOME/seen\""""}
             ("word tables", "janght-spark", ".", ["--profile", "1x-1.4", "--pack", "packs/rank0.ds41j",
                                                   "--model", "models/HF", "--engram-dir", "models/engram"])]:
         seen = []
-        for folder, command in ((cwd, ["start", "--foreground", *args]), (cwd, ["restart"]), ("elsewhere", ["restart"])):
-            run = subprocess.run(["bash", scripts / name, *command], cwd=home / folder, env=env,
-                                 capture_output=True, text=True, timeout=20)
+        for folder, command in ((cwd, ["start", "--foreground", *args]), (cwd, ["restart"]), ("elsewhere", ["restart"]),
+                                ("elsewhere", ["restart", "relative"])):
+            # Relative paths from the environment belong to the folder of the restart.
+            paths = {k: os.path.relpath(v, home / folder) for k, v in env.items() if k.startswith("DS41J_")}
+            run = subprocess.run(["bash", scripts / name, *command[:1 if command[0] == "restart" else None]],
+                                 cwd=home / folder, env=env | paths if command[-1] == "relative" else env,
+                                 capture_output=True, text=True, timeout=20, umask=0o002)
             assert run.returncode == 0, (what, command, run.stdout, run.stderr)
-            seen.append((home / "seen").read_text())
+            seen.append((home / "seen").read_text().replace("/elsewhere/..", ""))
             (home / "seen").unlink()
+            assert (home / ".last_start_args.dir").stat().st_mode & 0o777 == 0o600, "only the owner may change the folder"
         (home / ".last_peer").unlink(missing_ok=True)
         if len(set(seen)) != 1:
             failed.append((what, seen))
