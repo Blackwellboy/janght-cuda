@@ -1,0 +1,1092 @@
+// ============================================================================
+// ling33_pack.cpp — Single-Pass Streaming Safetensors -> rank{r}.ling33 Packer
+//   Supports BOTH:
+//     - dealignai/Ling-3.3-flash-UNCENSORED-JANGT1.5 (TP=1)
+//     - dealignai/Ling-3.3-flash-UNCENSORED-JANGHT3.0 (TP=2)
+//     - Bundled DSpark (dspark/dspark.safetensors, TP=1 & TP=2)
+//
+//   - Auto-dequants 8-bit/4-bit affine (g64) non-expert tensors -> exact BF16
+//   - Fuses KDA [q|k|v|f|g|b], MLA [q_a|kv_a|g], Dense/Shared [gate|up]
+//   - Splits lossless BF16 kv_b_proj [16384,512] -> w_kc & w_vc [h_loc,128,512]
+//   - Exact TP=2 H128/H32/u32 MoE down_proj sharding + lookahead halo + ocol remap
+//   - Bounded RAM streaming (processes 1 layer at a time, writes 4096B aligned)
+// ============================================================================
+
+#include "ling33_config.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace ling33;
+
+namespace {
+
+[[noreturn]] void die(const std::string& msg) {
+    std::fprintf(stderr, "[ling33_pack] FATAL: %s\n", msg.c_str());
+    std::exit(1);
+}
+
+inline uint16_t f32_to_bf16(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline uint16_t f32_to_f16(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t s = (u >> 16) & 0x8000u;
+    int e = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = u & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return static_cast<uint16_t>(s);
+        m |= 0x800000u;
+        const int sh = 14 - e;
+        const uint32_t half = (m >> sh) + ((m >> (sh - 1)) & 1u);
+        return static_cast<uint16_t>(s | half);
+    }
+    if (e >= 31) return static_cast<uint16_t>(s | 0x7BFFu);
+    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | ((m + 0x1000u) >> 13));
+}
+
+inline uint8_t f32_to_e4m3_cpu(float v) noexcept {
+    const uint8_t s = (v < 0.0f) ? 0x80u : 0x00u;
+    float a = std::fabs(v);
+    if (!(a > 0.0f)) return s;
+    if (a > 448.0f) a = 448.0f;
+    if (a < 0.015625f) {
+        int m = static_cast<int>(std::nearbyint(a * 512.0f));
+        if (m <= 0) return s;
+        if (m >= 8) return static_cast<uint8_t>(s | 0x08u);
+        return static_cast<uint8_t>(s | static_cast<uint8_t>(m));
+    }
+    int e_unb = 0;
+    float frac = std::frexp(a, &e_unb) * 2.0f;
+    --e_unb;
+    int e = e_unb + 7;
+    int m = static_cast<int>(std::nearbyint((frac - 1.0f) * 8.0f));
+    if (m >= 8) { m = 0; ++e; }
+    if (e >= 15 && m >= 7) { e = 15; m = 6; }
+    return static_cast<uint8_t>(s | (e << 3) | m);
+}
+
+inline uint8_t ceil_pow2_ue8m0_cpu(float val) noexcept {
+    if (!(val > 0.0f)) return 1u;
+    uint32_t bits;
+    std::memcpy(&bits, &val, 4);
+    const int exp  = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const int mant = static_cast<int>(bits & ((1u << 23) - 1u));
+    int biased = exp + (mant != 0 ? 1 : 0) + 127;
+    if (biased < 1) biased = 1;
+    if (biased > 254) biased = 254;
+    return static_cast<uint8_t>(biased);
+}
+
+inline size_t swz128x4_off_cpu(int r, int kb, int kb_pad) noexcept {
+    const size_t bm  = static_cast<size_t>(r >> 7);
+    const size_t bk  = static_cast<size_t>(kb >> 2);
+    const size_t kb4 = static_cast<size_t>(kb_pad >> 2);
+    return (bm * kb4 + bk) * 512ULL +
+           static_cast<size_t>(r & 31) * 16ULL +
+           static_cast<size_t>((r >> 5) & 3) * 4ULL +
+           static_cast<size_t>(kb & 3);
+}
+
+inline size_t align256_cpu(size_t x) noexcept { return (x + 255ULL) & ~255ULL; }
+
+inline float bf16_to_f32(uint16_t b) noexcept {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t s = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {
+            e = 1;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+struct StEntry {
+    std::string file;
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    uint64_t data_off = 0; // absolute byte offset in file
+    uint64_t nbytes   = 0;
+};
+
+// Minimal safetensors header parser (handles nested {"dtype":..., "shape":[...], "data_offsets":[a,b]})
+class SafetensorsIndex {
+public:
+    bool add_file(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        uint64_t hlen = 0;
+        if (std::fread(&hlen, 8, 1, f) != 1 || hlen == 0 || hlen > (512ULL << 20)) {
+            std::fclose(f);
+            return false;
+        }
+        std::string hdr(static_cast<size_t>(hlen), '\0');
+        if (std::fread(hdr.data(), 1, static_cast<size_t>(hlen), f) != static_cast<size_t>(hlen)) {
+            std::fclose(f);
+            return false;
+        }
+        std::fclose(f);
+
+        const uint64_t base = 8ULL + hlen;
+        size_t pos = 0;
+        auto skip_ws = [&]() {
+            while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\n' || hdr[pos] == '\r' || hdr[pos] == '\t')) ++pos;
+        };
+        auto parse_str = [&]() -> std::string {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] != '"') return "";
+            ++pos;
+            std::string s;
+            while (pos < hdr.size() && hdr[pos] != '"') {
+                if (hdr[pos] == '\\' && pos + 1 < hdr.size()) { ++pos; s.push_back(hdr[pos++]); }
+                else s.push_back(hdr[pos++]);
+            }
+            if (pos < hdr.size() && hdr[pos] == '"') ++pos;
+            return s;
+        };
+        auto parse_u64 = [&]() -> uint64_t {
+            skip_ws();
+            uint64_t v = 0;
+            while (pos < hdr.size() && hdr[pos] >= '0' && hdr[pos] <= '9') {
+                v = v * 10ULL + static_cast<uint64_t>(hdr[pos++] - '0');
+            }
+            return v;
+        };
+        auto skip_val = [&]() {
+            skip_ws();
+            if (pos >= hdr.size()) return;
+            if (hdr[pos] == '"') { parse_str(); return; }
+            if (hdr[pos] == '{' || hdr[pos] == '[') {
+                char open = hdr[pos], close = (open == '{') ? '}' : ']';
+                int dep = 0;
+                while (pos < hdr.size()) {
+                    if (hdr[pos] == '"') { parse_str(); continue; }
+                    if (hdr[pos] == open) ++dep;
+                    else if (hdr[pos] == close) { --dep; ++pos; if (dep == 0) return; continue; }
+                    ++pos;
+                }
+                return;
+            }
+            while (pos < hdr.size() && hdr[pos] != ',' && hdr[pos] != '}' && hdr[pos] != ']') ++pos;
+        };
+
+        skip_ws();
+        if (pos >= hdr.size() || hdr[pos] != '{') return false;
+        ++pos;
+        while (pos < hdr.size()) {
+            skip_ws();
+            if (hdr[pos] == '}') break;
+            if (hdr[pos] == ',') { ++pos; continue; }
+            std::string key = parse_str();
+            skip_ws();
+            if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+            skip_ws();
+            if (key == "__metadata__") { skip_val(); continue; }
+            if (pos >= hdr.size() || hdr[pos] != '{') { skip_val(); continue; }
+            ++pos;
+            StEntry e{};
+            e.file = path;
+            uint64_t o0 = 0, o1 = 0;
+            while (pos < hdr.size()) {
+                skip_ws();
+                if (hdr[pos] == '}') { ++pos; break; }
+                if (hdr[pos] == ',') { ++pos; continue; }
+                std::string fk = parse_str();
+                skip_ws();
+                if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+                skip_ws();
+                if (fk == "dtype") {
+                    e.dtype = parse_str();
+                } else if (fk == "shape") {
+                    if (hdr[pos] == '[') ++pos;
+                    while (pos < hdr.size()) {
+                        skip_ws();
+                        if (hdr[pos] == ']') { ++pos; break; }
+                        if (hdr[pos] == ',') { ++pos; continue; }
+                        e.shape.push_back(parse_u64());
+                    }
+                } else if (fk == "data_offsets") {
+                    if (hdr[pos] == '[') ++pos;
+                    o0 = parse_u64();
+                    skip_ws();
+                    if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+                    o1 = parse_u64();
+                    skip_ws();
+                    if (pos < hdr.size() && hdr[pos] == ']') ++pos;
+                } else {
+                    skip_val();
+                }
+            }
+            e.data_off = base + o0;
+            e.nbytes   = (o1 >= o0) ? (o1 - o0) : 0;
+            auto [it_ins, inserted] = map_.emplace(key, std::move(e));
+            if (!inserted) die("Duplicate tensor in safetensors shards: " + key + " (" + it_ins->second.file + " and " + path + ")");
+        }
+        return true;
+    }
+
+    bool has(const std::string& k) const { return map_.find(k) != map_.end(); }
+    const StEntry& get(const std::string& k) const {
+        auto it = map_.find(k);
+        if (it == map_.end()) die("Missing tensor in safetensors: " + k);
+        return it->second;
+    }
+
+    std::vector<uint8_t> read_raw(const std::string& k) const {
+        const auto& e = get(k);
+        std::vector<uint8_t> buf(static_cast<size_t>(e.nbytes));
+        int fd = ::open(e.file.c_str(), O_RDONLY);
+        if (fd < 0) die("Cannot open " + e.file);
+        size_t done = 0;
+        while (done < buf.size()) {
+            ssize_t r = ::pread(fd, buf.data() + done, buf.size() - done, static_cast<off_t>(e.data_off + done));
+            if (r <= 0) { ::close(fd); die("Short pread on " + e.file + " for " + k); }
+            done += static_cast<size_t>(r);
+        }
+        ::close(fd);
+        return buf;
+    }
+
+    // Read a linear or 1D/2D tensor as BF16, automatically dequantizing affine U32+scales+biases if present!
+    // Supports row slicing [row0, row0 + rows) to keep peak RAM tiny even on 157K embeddings!
+    std::vector<uint16_t> read_as_bf16(const std::string& prefix, uint64_t* out_r = nullptr, uint64_t* out_c = nullptr) const {
+        const std::string w_key = prefix + ".weight";
+        const std::string s_key = prefix + ".scales";
+        const std::string b_key = prefix + ".biases";
+
+        if (has(w_key) && has(s_key) && has(b_key)) {
+            const auto& ew = get(w_key);
+            const auto& es = get(s_key);
+            const uint64_t N = ew.shape[0];
+            const uint64_t W_u32 = ew.shape[1];
+            const uint64_t G = es.shape[1];
+            const auto raw_w = read_raw(w_key);
+            const auto raw_s = read_raw(s_key);
+            const auto raw_b = read_raw(b_key);
+
+            // Detect bits & group_size from shapes: K = G * gs, W_u32 = K * bits / 32
+            // Ling-3.3 non-expert quantized tensors are 8-bit g64 (W_u32 == G * 16 -> K = G * 64)
+            // Also handle 4-bit g64 (W_u32 == G * 8), 6-bit g64 (W_u32 == G * 12), 8-bit g32 (W_u32 == G * 8)
+            uint64_t gs = 64, bits = 8;
+            if (W_u32 == G * 16)      { gs = 64; bits = 8; }
+            else if (W_u32 == G * 8)  { gs = 64; bits = 4; }
+            else if (W_u32 == G * 12) { gs = 64; bits = 6; }
+            else die("Unsupported affine shape for " + prefix + " W_u32=" + std::to_string(W_u32) + " G=" + std::to_string(G));
+
+            const uint64_t K = G * gs;
+            if (out_r) *out_r = N;
+            if (out_c) *out_c = K;
+
+            std::vector<uint16_t> out(static_cast<size_t>(N * K));
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(raw_w.data());
+            const bool s_bf16 = (es.dtype == "BF16");
+            const uint16_t* sp = reinterpret_cast<const uint16_t*>(raw_s.data());
+            const uint16_t* bp = reinterpret_cast<const uint16_t*>(raw_b.data());
+
+            auto get_sb = [&](const uint16_t* p, size_t idx) -> float {
+                return s_bf16 ? bf16_to_f32(p[idx]) : f16_to_f32(p[idx]);
+            };
+
+            for (uint64_t r = 0; r < N; ++r) {
+                uint16_t* dst = out.data() + r * K;
+                const uint32_t* wr = wp + r * W_u32;
+                for (uint64_t g = 0; g < G; ++g) {
+                    const float sc = get_sb(sp, static_cast<size_t>(r * G + g));
+                    const float bi = get_sb(bp, static_cast<size_t>(r * G + g));
+                    const uint64_t k0 = g * gs;
+                    if (bits == 8) {
+                        const uint8_t* wb = reinterpret_cast<const uint8_t*>(wr + g * 16);
+                        for (uint64_t i = 0; i < gs; ++i) {
+                            dst[k0 + i] = f32_to_bf16(static_cast<float>(wb[i]) * sc + bi);
+                        }
+                    } else if (bits == 4) {
+                        for (uint64_t w = 0; w < 8; ++w) {
+                            const uint32_t word = wr[g * 8 + w];
+                            for (int s = 0; s < 8; ++s) {
+                                const uint32_t q = (word >> (s * 4)) & 0xFu;
+                                dst[k0 + w * 8 + s] = f32_to_bf16(static_cast<float>(q) * sc + bi);
+                            }
+                        }
+                    } else { // 6-bit
+                        const uint32_t* wg = wr + g * 12;
+                        for (uint64_t i = 0; i < gs; ++i) {
+                            const uint32_t bit = static_cast<uint32_t>(i * 6);
+                            const uint32_t wi = bit >> 5, sh = bit & 31u;
+                            uint32_t q = (wg[wi] >> sh);
+                            if (sh > 26u) q |= (wg[wi + 1] << (32u - sh));
+                            dst[k0 + i] = f32_to_bf16(static_cast<float>(q & 0x3Fu) * sc + bi);
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+
+        const std::string key = has(w_key) ? w_key : prefix;
+        const auto& e = get(key);
+        const auto raw = read_raw(key);
+        if (out_r) *out_r = e.shape.empty() ? 1 : e.shape[0];
+        if (out_c) *out_c = (e.shape.size() >= 2) ? e.shape[1] : 1;
+
+        if (e.dtype == "BF16") {
+            std::vector<uint16_t> out(raw.size() / 2);
+            std::memcpy(out.data(), raw.data(), raw.size());
+            return out;
+        } else if (e.dtype == "F16") {
+            const size_t n = raw.size() / 2;
+            std::vector<uint16_t> out(n);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(raw.data());
+            for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16(f16_to_f32(src[i]));
+            return out;
+        } else if (e.dtype == "F32") {
+            const size_t n = raw.size() / 4;
+            std::vector<uint16_t> out(n);
+            const float* src = reinterpret_cast<const float*>(raw.data());
+            for (size_t i = 0; i < n; ++i) out[i] = f32_to_bf16(src[i]);
+            return out;
+        }
+        die("Unsupported dtype " + e.dtype + " for " + key);
+    }
+
+    std::vector<float> read_as_f32(const std::string& key) const {
+        const auto& e = get(key);
+        const auto raw = read_raw(key);
+        if (e.dtype == "F32") {
+            std::vector<float> out(raw.size() / 4);
+            std::memcpy(out.data(), raw.data(), raw.size());
+            return out;
+        } else if (e.dtype == "BF16") {
+            const size_t n = raw.size() / 2;
+            std::vector<float> out(n);
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data());
+            for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(p[i]);
+            return out;
+        } else if (e.dtype == "F16") {
+            const size_t n = raw.size() / 2;
+            std::vector<float> out(n);
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(raw.data());
+            for (size_t i = 0; i < n; ++i) out[i] = f16_to_f32(p[i]);
+            return out;
+        }
+        die("Unsupported F32 conversion dtype " + e.dtype + " for " + key);
+    }
+
+private:
+    std::unordered_map<std::string, StEntry> map_;
+};
+
+// Streaming 4096B-aligned Pack Writer (writes header + descriptor table at end!)
+class PackWriter {
+public:
+    PackWriter(const std::string& path, int rank, int world, bool has_dspark)
+        : path_(path), rank_(rank), world_(world), has_dspark_(has_dspark)
+    {
+        fd_ = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
+        if (fd_ < 0) die("Cannot create pack file: " + path);
+        // Reserve space for PackHeader (4096) + kPackMaxTensors * PackTensorDesc aligned to 4096
+        const size_t table_bytes = static_cast<size_t>(kPackMaxTensors) * sizeof(PackTensorDesc);
+        payload_off_ = ((sizeof(PackHeader) + table_bytes + kPackAlign - 1) / kPackAlign) * kPackAlign;
+        cur_off_ = payload_off_;
+        if (::ftruncate(fd_, static_cast<off_t>(payload_off_)) != 0) die("ftruncate failed");
+    }
+
+    ~PackWriter() { if (fd_ >= 0) ::close(fd_); }
+
+    void add_tensor(const std::string& name, TensorDtype dtype,
+                    const std::vector<uint32_t>& shape, const void* data, size_t nbytes)
+    {
+        if (descs_.size() >= kPackMaxTensors) die("Exceeded kPackMaxTensors");
+        cur_off_ = ((cur_off_ + kPackAlign - 1) / kPackAlign) * kPackAlign;
+        PackTensorDesc d{};
+        std::snprintf(d.name, sizeof(d.name), "%s", name.c_str());
+        d.offset = cur_off_;
+        d.nbytes = nbytes;
+        d.dtype  = static_cast<uint32_t>(dtype);
+        d.ndim   = static_cast<uint32_t>(std::min<size_t>(shape.size(), 4));
+        for (uint32_t i = 0; i < d.ndim; ++i) d.shape[i] = shape[i];
+        descs_.push_back(d);
+
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t w = ::pwrite(fd_, p + done, nbytes - done, static_cast<off_t>(cur_off_ + done));
+            if (w <= 0) die("pwrite failed for " + name);
+            done += static_cast<size_t>(w);
+        }
+        cur_off_ += nbytes;
+    }
+
+    void finalize() {
+        cur_off_ = ((cur_off_ + kPackAlign - 1) / kPackAlign) * kPackAlign;
+        if (::ftruncate(fd_, static_cast<off_t>(cur_off_)) != 0) die("finalize ftruncate failed");
+        PackHeader hdr{};
+        hdr.magic            = kPackMagic;
+        hdr.version          = kPackVersion;
+        hdr.tp_rank          = static_cast<uint32_t>(rank_);
+        hdr.tp_world         = static_cast<uint32_t>(world_);
+        hdr.has_dspark       = has_dspark_ ? 1u : 0u;
+        hdr.num_tensors      = static_cast<uint32_t>(descs_.size());
+        hdr.payload_offset   = payload_off_;
+        hdr.payload_bytes    = cur_off_ - payload_off_;
+        hdr.total_file_bytes = cur_off_;
+
+        if (::pwrite(fd_, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) die("write hdr failed");
+        const size_t tb = descs_.size() * sizeof(PackTensorDesc);
+        if (::pwrite(fd_, descs_.data(), tb, sizeof(PackHeader)) != static_cast<ssize_t>(tb)) die("write descs failed");
+        ::fsync(fd_);
+        ::close(fd_);
+        fd_ = -1;
+        std::printf("[ling33_pack] Rank %d/%d wrote %s: %u tensors, %.2f GiB\n",
+                    rank_, world_, path_.c_str(), hdr.num_tensors,
+                    static_cast<double>(hdr.total_file_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+private:
+    std::string path_;
+    int rank_, world_;
+    bool has_dspark_;
+    int fd_ = -1;
+    uint64_t payload_off_ = 0;
+    uint64_t cur_off_ = 0;
+    std::vector<PackTensorDesc> descs_;
+};
+
+struct PackedMxfp8 {
+    std::vector<uint8_t> fp8;
+    std::vector<uint8_t> scales;
+};
+
+PackedMxfp8 quantize_bf16_to_mxfp8_cpu(const uint16_t* bf16, int N, int K) {
+    const int k_blk  = K >> 5;
+    const int n_pad  = (N + 127) & ~127;
+    const int kb_pad = (k_blk + 3) & ~3;
+    const size_t raw_b = align256_cpu(static_cast<size_t>(N) * k_blk);
+    const size_t swz_b = static_cast<size_t>(n_pad) * kb_pad;
+
+    PackedMxfp8 out;
+    out.fp8.resize(static_cast<size_t>(N) * K);
+    out.scales.assign(raw_b + swz_b, 127u);
+    uint8_t* sc_raw = out.scales.data();
+    uint8_t* sc_swz = out.scales.data() + raw_b;
+
+    for (int r = 0; r < N; ++r) {
+        const uint16_t* row = bf16 + static_cast<size_t>(r) * K;
+        uint8_t* dst = out.fp8.data() + static_cast<size_t>(r) * K;
+        for (int kb = 0; kb < k_blk; ++kb) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                vals[i] = bf16_to_f32(row[kb * 32 + i]);
+                amax = std::max(amax, std::fabs(vals[i]));
+            }
+            const uint8_t sc = ceil_pow2_ue8m0_cpu(amax * (1.0f / 448.0f));
+            const uint32_t inv_u = static_cast<uint32_t>(254u - sc) << 23;
+            float inv_sc;
+            std::memcpy(&inv_sc, &inv_u, 4);
+            for (int i = 0; i < 32; ++i) dst[kb * 32 + i] = f32_to_e4m3_cpu(vals[i] * inv_sc);
+            sc_raw[static_cast<size_t>(r) * k_blk + kb] = sc;
+            sc_swz[swz128x4_off_cpu(r, kb, kb_pad)] = sc;
+        }
+    }
+    return out;
+}
+
+struct PackedQ8 {
+    std::vector<int8_t>   q;
+    std::vector<uint16_t> s;
+};
+
+PackedQ8 quantize_bf16_to_q8_cpu(const uint16_t* bf16, int N, int K) {
+    const int k_blk = K >> 5;
+    PackedQ8 out;
+    out.q.resize(static_cast<size_t>(N) * K);
+    out.s.resize(static_cast<size_t>(N) * k_blk);
+    for (int r = 0; r < N; ++r) {
+        const uint16_t* row = bf16 + static_cast<size_t>(r) * K;
+        int8_t* dq = out.q.data() + static_cast<size_t>(r) * K;
+        for (int kb = 0; kb < k_blk; ++kb) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                vals[i] = bf16_to_f32(row[kb * 32 + i]);
+                amax = std::max(amax, std::fabs(vals[i]));
+            }
+            const uint16_t hs = f32_to_f16((amax > 1e-8f) ? (amax * (1.0f / 127.0f)) : 0.0f);
+            const float esc = f16_to_f32(hs);
+            const float isc = (esc > 0.0f) ? (1.0f / esc) : 0.0f;
+            out.s[static_cast<size_t>(r) * k_blk + kb] = hs;
+            for (int i = 0; i < 32; ++i) {
+                int qi = (esc > 0.0f) ? static_cast<int>(std::nearbyint(vals[i] * isc)) : 0;
+                dq[kb * 32 + i] = static_cast<int8_t>(std::max(-127, std::min(127, qi)));
+            }
+        }
+    }
+    return out;
+}
+
+inline void add_mxfp8_linear(PackWriter& pw, const std::string& pfx, const uint16_t* bf16, int N, int K) {
+    auto mx = quantize_bf16_to_mxfp8_cpu(bf16, N, K);
+    pw.add_tensor(pfx + ".fp8", kDtypeU8, {static_cast<uint32_t>(N), static_cast<uint32_t>(K)}, mx.fp8.data(), mx.fp8.size());
+    pw.add_tensor(pfx + ".sc",  kDtypeU8, {static_cast<uint32_t>(mx.scales.size())}, mx.scales.data(), mx.scales.size());
+}
+
+// Slice 2D BF16 matrix [R, C] -> rows [r0, r0+rc), cols [c0, c0+cc)
+std::vector<uint16_t> slice_bf16_2d(const std::vector<uint16_t>& src, size_t C,
+                                    size_t r0, size_t rc, size_t c0, size_t cc) {
+    std::vector<uint16_t> out(rc * cc);
+    for (size_t r = 0; r < rc; ++r) {
+        std::memcpy(out.data() + r * cc, src.data() + (r0 + r) * C + c0, cc * 2);
+    }
+    return out;
+}
+
+// Pack one MoE projection (gate_proj / up_proj / down_proj) for backbone or DSpark!
+// col_shard == false: shard along N (rows of gate/up: [E, N_full -> N_loc, W])
+// col_shard == true:  shard along K (cols of down: [E, 4096, W_full -> W_rank] + su/cs/ocol!)
+MoeProjMeta pack_moe_proj(
+    const SafetensorsIndex& idx, PackWriter& pw,
+    const std::string& src_pfx, const std::string& dst_pfx,
+    int E, int N_full, int K_full, int rank, int world, bool col_shard)
+{
+    MoeProjMeta meta{};
+    const bool is_jangt = idx.has(src_pfx + ".jt_packed");
+    const bool is_jangh = idx.has(src_pfx + ".tq2_packed");
+    if (!is_jangt && !is_jangh) die("Neither jt_packed nor tq2_packed found for " + src_pfx);
+
+    if (is_jangt) {
+        meta.kind = kMoeJangt;
+        const auto& ep = idx.get(src_pfx + ".jt_packed");
+        const uint32_t W_full = static_cast<uint32_t>(ep.shape[2]);
+        int bits_x2 = -1;
+        for (int b2 = 2; b2 <= 6; ++b2) {
+            if (jangt_words_for_k(static_cast<uint32_t>(K_full), static_cast<uint32_t>(b2)) == W_full) {
+                bits_x2 = b2;
+                break;
+            }
+        }
+        if (bits_x2 < 0) die("Cannot detect JANGT bits_x2 for " + src_pfx + " K=" + std::to_string(K_full) + " W=" + std::to_string(W_full));
+        meta.bits_x2 = static_cast<uint8_t>(bits_x2);
+
+        const bool has_ocol = idx.has(src_pfx + ".jt_ocol");
+        const bool has_cs   = idx.has(src_pfx + ".jt_cs");
+        meta.has_cs = has_cs ? 1u : 0u;
+        uint32_t ocol_w = 0;
+        if (has_ocol) ocol_w = static_cast<uint32_t>(idx.get(src_pfx + ".jt_ocol").shape[1]);
+        meta.ocol_w = static_cast<uint8_t>(ocol_w);
+
+        const auto raw_pk = idx.read_raw(src_pfx + ".jt_packed");
+        const auto sc_f32 = idx.read_as_f32(src_pfx + ".jt_scale");
+        const auto su_f32 = idx.read_as_f32(src_pfx + ".jt_su");
+
+        if (!col_shard) {
+            // Row-shard N_full -> N_loc = N_full / world
+            const uint32_t N_loc = static_cast<uint32_t>(N_full / world);
+            const uint32_t n0    = static_cast<uint32_t>(rank) * N_loc;
+            std::vector<uint32_t> pk_out(static_cast<size_t>(E) * N_loc * W_full);
+            std::vector<float>    sc_out(static_cast<size_t>(E) * N_loc);
+            const uint32_t* pk_src = reinterpret_cast<const uint32_t*>(raw_pk.data());
+            for (int e = 0; e < E; ++e) {
+                std::memcpy(pk_out.data() + static_cast<size_t>(e) * N_loc * W_full,
+                            pk_src + (static_cast<size_t>(e) * N_full + n0) * W_full,
+                            static_cast<size_t>(N_loc) * W_full * 4);
+                std::memcpy(sc_out.data() + static_cast<size_t>(e) * N_loc,
+                            sc_f32.data() + static_cast<size_t>(e) * N_full + n0,
+                            static_cast<size_t>(N_loc) * 4);
+            }
+            pw.add_tensor(dst_pfx + ".packed", kDtypeU32, {static_cast<uint32_t>(E), N_loc, W_full}, pk_out.data(), pk_out.size() * 4);
+            pw.add_tensor(dst_pfx + ".scale",  kDtypeF32, {static_cast<uint32_t>(E), N_loc}, sc_out.data(), sc_out.size() * 4);
+            pw.add_tensor(dst_pfx + ".su",     kDtypeF32, {static_cast<uint32_t>(K_full)}, su_f32.data(), su_f32.size() * 4);
+            if (has_cs) {
+                const auto cs_f32 = idx.read_as_f32(src_pfx + ".jt_cs");
+                pw.add_tensor(dst_pfx + ".cs", kDtypeF32, {static_cast<uint32_t>(E), static_cast<uint32_t>(K_full)}, cs_f32.data(), cs_f32.size() * 4);
+            }
+            if (has_ocol) {
+                const auto raw_oc = idx.read_raw(src_pfx + ".jt_ocol");
+                const auto raw_wo = idx.read_raw(src_pfx + ".jt_wout");
+                pw.add_tensor(dst_pfx + ".ocol", kDtypeI32, {static_cast<uint32_t>(E), ocol_w}, raw_oc.data(), raw_oc.size());
+                std::vector<uint16_t> wo_out(static_cast<size_t>(E) * N_loc * ocol_w);
+                const uint16_t* wo_src = reinterpret_cast<const uint16_t*>(raw_wo.data());
+                for (int e = 0; e < E; ++e) {
+                    std::memcpy(wo_out.data() + static_cast<size_t>(e) * N_loc * ocol_w,
+                                wo_src + (static_cast<size_t>(e) * N_full + n0) * ocol_w,
+                                static_cast<size_t>(N_loc) * ocol_w * 2);
+                }
+                pw.add_tensor(dst_pfx + ".wout", kDtypeF16, {static_cast<uint32_t>(E), N_loc, ocol_w}, wo_out.data(), wo_out.size() * 2);
+            }
+        } else {
+            // Col-shard K_full (1280) -> K_loc (1280/TP = 640 on TP=2 -> 5*H128 exact!)
+            const uint32_t K_loc = static_cast<uint32_t>(K_full / world);
+            const uint32_t k0    = static_cast<uint32_t>(rank) * K_loc;
+            const uint32_t t0    = k0 / 2u;
+            if ((t0 * static_cast<uint32_t>(bits_x2)) % 32u != 0u) die("Unaligned JANGT down_proj bit offset!");
+            const uint32_t w_off = (t0 * static_cast<uint32_t>(bits_x2)) / 32u;
+            const uint32_t w_loc = jangt_words_for_k(K_loc, static_cast<uint32_t>(bits_x2));
+            const uint32_t copy_w = std::min<uint32_t>(w_loc, W_full - w_off);
+
+            std::vector<uint32_t> pk_out(static_cast<size_t>(E) * N_full * w_loc, 0u);
+            const uint32_t* pk_src = reinterpret_cast<const uint32_t*>(raw_pk.data());
+            for (size_t row = 0; row < static_cast<size_t>(E) * N_full; ++row) {
+                std::memcpy(pk_out.data() + row * w_loc, pk_src + row * W_full + w_off, static_cast<size_t>(copy_w) * 4);
+            }
+            pw.add_tensor(dst_pfx + ".packed", kDtypeU32, {static_cast<uint32_t>(E), static_cast<uint32_t>(N_full), w_loc}, pk_out.data(), pk_out.size() * 4);
+            pw.add_tensor(dst_pfx + ".scale",  kDtypeF32, {static_cast<uint32_t>(E), static_cast<uint32_t>(N_full)}, sc_f32.data(), sc_f32.size() * 4);
+            pw.add_tensor(dst_pfx + ".su",     kDtypeF32, {K_loc}, su_f32.data() + k0, static_cast<size_t>(K_loc) * 4);
+            if (has_cs) {
+                const auto cs_f32 = idx.read_as_f32(src_pfx + ".jt_cs");
+                std::vector<float> cs_out(static_cast<size_t>(E) * K_loc);
+                for (int e = 0; e < E; ++e) {
+                    std::memcpy(cs_out.data() + static_cast<size_t>(e) * K_loc,
+                                cs_f32.data() + static_cast<size_t>(e) * K_full + k0,
+                                static_cast<size_t>(K_loc) * 4);
+                }
+                pw.add_tensor(dst_pfx + ".cs", kDtypeF32, {static_cast<uint32_t>(E), K_loc}, cs_out.data(), cs_out.size() * 4);
+            }
+            if (has_ocol) {
+                auto raw_oc = idx.read_raw(src_pfx + ".jt_ocol");
+                int32_t* oc = reinterpret_cast<int32_t*>(raw_oc.data());
+                for (size_t i = 0; i < raw_oc.size() / 4; ++i) {
+                    if (oc[i] >= static_cast<int32_t>(k0) && oc[i] < static_cast<int32_t>(k0 + K_loc))
+                        oc[i] -= static_cast<int32_t>(k0);
+                    else
+                        oc[i] = -1;
+                }
+                pw.add_tensor(dst_pfx + ".ocol", kDtypeI32, {static_cast<uint32_t>(E), ocol_w}, raw_oc.data(), raw_oc.size());
+                const auto raw_wo = idx.read_raw(src_pfx + ".jt_wout");
+                pw.add_tensor(dst_pfx + ".wout", kDtypeF16, {static_cast<uint32_t>(E), static_cast<uint32_t>(N_full), ocol_w}, raw_wo.data(), raw_wo.size());
+            }
+        }
+    } else {
+        // JANGH v2 (OddCubicV2, H32): tq2_packed [E, N, (K/32)*bits], tq2_scales [E, N] F16
+        meta.kind = kMoeJangh;
+        const auto& ep = idx.get(src_pfx + ".tq2_packed");
+        const uint32_t W_full = static_cast<uint32_t>(ep.shape[2]);
+        const uint32_t bits = (W_full * 32u) / static_cast<uint32_t>(K_full);
+        meta.bits_x2 = static_cast<uint8_t>(bits * 2u);
+        const auto raw_pk = idx.read_raw(src_pfx + ".tq2_packed");
+        const auto raw_sc = idx.read_raw(src_pfx + ".tq2_scales");
+        const uint32_t* pk_src = reinterpret_cast<const uint32_t*>(raw_pk.data());
+        const uint16_t* sc_src = reinterpret_cast<const uint16_t*>(raw_sc.data());
+
+        if (!col_shard) {
+            const uint32_t N_loc = static_cast<uint32_t>(N_full / world);
+            const uint32_t n0    = static_cast<uint32_t>(rank) * N_loc;
+            std::vector<uint32_t> pk_out(static_cast<size_t>(E) * N_loc * W_full);
+            std::vector<uint16_t> sc_out(static_cast<size_t>(E) * N_loc);
+            for (int e = 0; e < E; ++e) {
+                std::memcpy(pk_out.data() + static_cast<size_t>(e) * N_loc * W_full,
+                            pk_src + (static_cast<size_t>(e) * N_full + n0) * W_full,
+                            static_cast<size_t>(N_loc) * W_full * 4);
+                std::memcpy(sc_out.data() + static_cast<size_t>(e) * N_loc,
+                            sc_src + static_cast<size_t>(e) * N_full + n0,
+                            static_cast<size_t>(N_loc) * 2);
+            }
+            pw.add_tensor(dst_pfx + ".packed", kDtypeU32, {static_cast<uint32_t>(E), N_loc, W_full}, pk_out.data(), pk_out.size() * 4);
+            pw.add_tensor(dst_pfx + ".scale",  kDtypeF16, {static_cast<uint32_t>(E), N_loc}, sc_out.data(), sc_out.size() * 2);
+        } else {
+            const uint32_t w_loc = W_full / static_cast<uint32_t>(world);
+            const uint32_t w_off = static_cast<uint32_t>(rank) * w_loc;
+            std::vector<uint32_t> pk_out(static_cast<size_t>(E) * N_full * w_loc);
+            for (size_t row = 0; row < static_cast<size_t>(E) * N_full; ++row) {
+                std::memcpy(pk_out.data() + row * w_loc, pk_src + row * W_full + w_off, static_cast<size_t>(w_loc) * 4);
+            }
+            pw.add_tensor(dst_pfx + ".packed", kDtypeU32, {static_cast<uint32_t>(E), static_cast<uint32_t>(N_full), w_loc}, pk_out.data(), pk_out.size() * 4);
+            pw.add_tensor(dst_pfx + ".scale",  kDtypeF16, {static_cast<uint32_t>(E), static_cast<uint32_t>(N_full)}, raw_sc.data(), raw_sc.size());
+        }
+    }
+    return meta;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string model_dir, out_dir, dspark_path;
+    int tp_world = 1;
+    int single_rank = -1;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc)       model_dir = argv[++i];
+        else if (a == "--out" && i + 1 < argc)    out_dir = argv[++i];
+        else if (a == "--tp" && i + 1 < argc)     tp_world = std::atoi(argv[++i]);
+        else if (a == "--rank" && i + 1 < argc)   single_rank = std::atoi(argv[++i]);
+        else if (a == "--dspark" && i + 1 < argc) dspark_path = argv[++i];
+        else die("Unknown arg: " + a);
+    }
+    if (model_dir.empty() || out_dir.empty() || (tp_world != 1 && tp_world != 2)) {
+        std::fprintf(stderr, "Usage: ling33_pack --model <hf_dir> --out <pack_dir> --tp <1|2> [--rank <r>] [--dspark <file>]\n");
+        return 1;
+    }
+
+    fs::create_directories(out_dir);
+
+    // Refuse leaving a stale tokenizer.json from another model in a reused output dir (PR #161 parity)
+    const bool src_has_tok = fs::exists(model_dir + "/tokenizer.json");
+    if (!src_has_tok && fs::exists(out_dir + "/tokenizer.json")) {
+        die("Model dir lacks tokenizer.json, refusing to leave stale tokenizer.json in " + out_dir);
+    }
+    if (!src_has_tok) {
+        std::fprintf(stderr, "[ling33_pack] WARNING: %s/tokenizer.json is missing\n", model_dir.c_str());
+    }
+
+    // Index all backbone safetensors in deterministic sorted order (PR #178 duplicate shard check!)
+    std::vector<std::string> shard_paths;
+    for (const auto& ent : fs::directory_iterator(model_dir)) {
+        const auto p = ent.path().string();
+        if (p.size() > 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0) {
+            shard_paths.push_back(p);
+        }
+    }
+    std::sort(shard_paths.begin(), shard_paths.end());
+    SafetensorsIndex bb_idx;
+    for (const auto& p : shard_paths) {
+        if (!bb_idx.add_file(p)) die("Failed parsing safetensors: " + p);
+    }
+    const int n_shards = static_cast<int>(shard_paths.size());
+    if (n_shards == 0) die("No .safetensors files in " + model_dir);
+    std::printf("[ling33_pack] Indexed %d backbone safetensors shards from %s\n", n_shards, model_dir.c_str());
+
+    // Auto-detect bundled DSpark
+    if (dspark_path.empty()) {
+        const std::string auto_ds = model_dir + "/dspark/dspark.safetensors";
+        if (fs::exists(auto_ds)) dspark_path = auto_ds;
+    }
+    SafetensorsIndex ds_idx;
+    bool has_dspark = false;
+    if (!dspark_path.empty() && fs::exists(dspark_path)) {
+        if (!ds_idx.add_file(dspark_path)) die("Failed parsing DSpark: " + dspark_path);
+        has_dspark = true;
+        std::printf("[ling33_pack] Indexed bundled DSpark: %s\n", dspark_path.c_str());
+    }
+
+    // Copy tokenizer & config files into out_dir (fail loudly on write errors!)
+    for (const char* fn : {"config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"}) {
+        if (fs::exists(model_dir + "/" + fn)) {
+            std::error_code ec;
+            fs::copy_file(model_dir + "/" + fn, out_dir + "/" + fn, fs::copy_options::overwrite_existing, ec);
+            if (ec) die(std::string("Failed copying ") + fn + " to " + out_dir + ": " + ec.message());
+        }
+    }
+
+    const int r_beg = (single_rank >= 0) ? single_rank : 0;
+    const int r_end = (single_rank >= 0) ? (single_rank + 1) : tp_world;
+
+    const int h_loc       = kNumHeads / tp_world;
+    const int kda_dim_loc = h_loc * kKdaHeadDim;
+    const int dense_loc   = kDenseInter / tp_world;
+    const int moe_loc     = kMoeInter / tp_world;
+    const int vocab_loc   = kVocab / tp_world;
+
+    for (int rank = r_beg; rank < r_end; ++rank) {
+        const std::string out_file = out_dir + "/rank" + std::to_string(rank) + ".ling33";
+        PackWriter pw(out_file, rank, tp_world, has_dspark);
+
+        // 1. Embeddings (replicated), Final Norm (replicated), LM Head (vocab-sharded)
+        {
+            auto emb = bb_idx.read_as_bf16("model.word_embeddings");
+            pw.add_tensor("embed_tokens", kDtypeBF16, {kVocab, kHidden}, emb.data(), emb.size() * 2);
+        }
+        {
+            auto fn = bb_idx.read_as_bf16("model.norm");
+            pw.add_tensor("final_norm", kDtypeBF16, {kHidden}, fn.data(), fn.size() * 2);
+        }
+        {
+            auto lm = bb_idx.read_as_bf16("lm_head");
+            auto lm_s = slice_bf16_2d(lm, kHidden, static_cast<size_t>(rank) * vocab_loc, vocab_loc, 0, kHidden);
+            auto lm_q = quantize_bf16_to_q8_cpu(lm_s.data(), vocab_loc, kHidden);
+            pw.add_tensor("lm_head.q8", kDtypeU8,  {static_cast<uint32_t>(vocab_loc), kHidden}, lm_q.q.data(), lm_q.q.size());
+            pw.add_tensor("lm_head.sc", kDtypeF16, {static_cast<uint32_t>(vocab_loc), kHidden / 32}, lm_q.s.data(), lm_q.s.size() * 2);
+        }
+
+        // 2. All 72 Backbone Layers
+        std::vector<MoeProjMeta> moe_meta(kNumMoeLayers * 3);
+        for (int L = 0; L < kNumLayers; ++L) {
+            const std::string lp = "model.layers." + std::to_string(L);
+            const std::string dp = "L" + std::to_string(L);
+
+            auto in_n = bb_idx.read_as_bf16(lp + ".input_layernorm");
+            auto pa_n = bb_idx.read_as_bf16(lp + ".post_attention_layernorm");
+            pw.add_tensor(dp + ".input_norm",     kDtypeBF16, {kHidden}, in_n.data(), in_n.size() * 2);
+            pw.add_tensor(dp + ".post_attn_norm", kDtypeBF16, {kHidden}, pa_n.data(), pa_n.size() * 2);
+
+            if (!is_mla_layer(L)) {
+                // KDA Layer: fuse [q_loc | k_loc | v_loc | f_loc | g_loc | b_loc]
+                auto q_w = bb_idx.read_as_bf16(lp + ".attention.q_proj");
+                auto k_w = bb_idx.read_as_bf16(lp + ".attention.k_proj");
+                auto v_w = bb_idx.read_as_bf16(lp + ".attention.v_proj");
+                auto f_w = bb_idx.read_as_bf16(lp + ".attention.f_proj");
+                auto g_w = bb_idx.read_as_bf16(lp + ".attention.g_proj");
+                auto b_w = bb_idx.read_as_bf16(lp + ".attention.b_proj");
+
+                const size_t r0_dim = static_cast<size_t>(rank) * kda_dim_loc;
+                const size_t r0_h   = static_cast<size_t>(rank) * h_loc;
+                const uint32_t fused_n = static_cast<uint32_t>(5 * kda_dim_loc + h_loc);
+                std::vector<uint16_t> fused(static_cast<size_t>(fused_n) * kHidden);
+                size_t dst_row = 0;
+                auto append_rows = [&](const std::vector<uint16_t>& m, size_t r0, size_t cnt) {
+                    std::memcpy(fused.data() + dst_row * kHidden, m.data() + r0 * kHidden, cnt * kHidden * 2);
+                    dst_row += cnt;
+                };
+                append_rows(q_w, r0_dim, kda_dim_loc);
+                append_rows(k_w, r0_dim, kda_dim_loc);
+                append_rows(v_w, r0_dim, kda_dim_loc);
+                append_rows(f_w, r0_dim, kda_dim_loc);
+                append_rows(g_w, r0_dim, kda_dim_loc);
+                append_rows(b_w, r0_h,   h_loc);
+                add_mxfp8_linear(pw, dp + ".kda.qkvfgb", fused.data(), static_cast<int>(fused_n), kHidden);
+
+                auto qc = slice_bf16_2d(bb_idx.read_as_bf16(lp + ".attention.q_conv1d"), 4, r0_dim, kda_dim_loc, 0, 4);
+                auto kc = slice_bf16_2d(bb_idx.read_as_bf16(lp + ".attention.k_conv1d"), 4, r0_dim, kda_dim_loc, 0, 4);
+                auto vc = slice_bf16_2d(bb_idx.read_as_bf16(lp + ".attention.v_conv1d"), 4, r0_dim, kda_dim_loc, 0, 4);
+                pw.add_tensor(dp + ".kda.q_conv", kDtypeBF16, {static_cast<uint32_t>(kda_dim_loc), 4}, qc.data(), qc.size() * 2);
+                pw.add_tensor(dp + ".kda.k_conv", kDtypeBF16, {static_cast<uint32_t>(kda_dim_loc), 4}, kc.data(), kc.size() * 2);
+                pw.add_tensor(dp + ".kda.v_conv", kDtypeBF16, {static_cast<uint32_t>(kda_dim_loc), 4}, vc.data(), vc.size() * 2);
+
+                auto alog = bb_idx.read_as_f32(lp + ".attention.A_log");
+                auto dtb  = bb_idx.read_as_f32(lp + ".attention.dt_bias");
+                pw.add_tensor(dp + ".kda.a_log",   kDtypeF32, {static_cast<uint32_t>(h_loc)}, alog.data() + r0_h, static_cast<size_t>(h_loc) * 4);
+                pw.add_tensor(dp + ".kda.dt_bias", kDtypeF32, {static_cast<uint32_t>(kda_dim_loc)}, dtb.data() + r0_dim, static_cast<size_t>(kda_dim_loc) * 4);
+
+                auto onw = bb_idx.read_as_bf16(lp + ".attention.o_norm");
+                pw.add_tensor(dp + ".kda.o_norm", kDtypeBF16, {kKdaHeadDim}, onw.data(), onw.size() * 2);
+
+                auto op = bb_idx.read_as_bf16(lp + ".attention.o_proj");
+                auto op_s = slice_bf16_2d(op, kNumHeads * kKdaHeadDim, 0, kHidden, r0_dim, kda_dim_loc);
+                add_mxfp8_linear(pw, dp + ".kda.o_proj", op_s.data(), kHidden, kda_dim_loc);
+            } else {
+                // Sparse CSA-MLA Layer
+                auto qa = bb_idx.read_as_bf16(lp + ".attention.q_a_proj");
+                auto kva = bb_idx.read_as_bf16(lp + ".attention.kv_a_proj_with_mqa");
+                auto gp = bb_idx.read_as_bf16(lp + ".attention.g_proj");
+                const size_t r0_h = static_cast<size_t>(rank) * h_loc;
+                const uint32_t qkvg_n = static_cast<uint32_t>(kQLoraRank + kKvLoraRank + kQkRopeDim + h_loc);
+                std::vector<uint16_t> qkvg(static_cast<size_t>(qkvg_n) * kHidden);
+                size_t dr = 0;
+                std::memcpy(qkvg.data() + dr * kHidden, qa.data(),  static_cast<size_t>(kQLoraRank) * kHidden * 2); dr += kQLoraRank;
+                std::memcpy(qkvg.data() + dr * kHidden, kva.data(), static_cast<size_t>(kKvLoraRank + kQkRopeDim) * kHidden * 2); dr += kKvLoraRank + kQkRopeDim;
+                std::memcpy(qkvg.data() + dr * kHidden, gp.data() + r0_h * kHidden, static_cast<size_t>(h_loc) * kHidden * 2);
+                add_mxfp8_linear(pw, dp + ".mla.qkvg", qkvg.data(), static_cast<int>(qkvg_n), kHidden);
+
+                auto qan = bb_idx.read_as_bf16(lp + ".attention.q_a_layernorm");
+                auto kvan = bb_idx.read_as_bf16(lp + ".attention.kv_a_layernorm");
+                pw.add_tensor(dp + ".mla.q_a_norm",  kDtypeBF16, {kQLoraRank},  qan.data(),  qan.size() * 2);
+                pw.add_tensor(dp + ".mla.kv_a_norm", kDtypeBF16, {kKvLoraRank}, kvan.data(), kvan.size() * 2);
+
+                auto qb = bb_idx.read_as_bf16(lp + ".attention.q_b_proj");
+                auto qb_s = slice_bf16_2d(qb, kQLoraRank, r0_h * kQkHeadDim, static_cast<size_t>(h_loc) * kQkHeadDim, 0, kQLoraRank);
+                add_mxfp8_linear(pw, dp + ".mla.q_b", qb_s.data(), h_loc * kQkHeadDim, kQLoraRank);
+
+                // Split kv_b_proj [64*(128+128), 512] -> w_kc [h_loc, 128, 512], w_vc [h_loc, 128, 512]
+                auto kvb = bb_idx.read_as_bf16(lp + ".attention.kv_b_proj");
+                std::vector<uint16_t> w_kc(static_cast<size_t>(h_loc) * kQkNopeDim * kKvLoraRank);
+                std::vector<uint16_t> w_vc(static_cast<size_t>(h_loc) * kVHeadDim  * kKvLoraRank);
+                for (int h = 0; h < h_loc; ++h) {
+                    const size_t gh = r0_h + h;
+                    const size_t src_base = gh * (kQkNopeDim + kVHeadDim) * kKvLoraRank;
+                    std::memcpy(w_kc.data() + static_cast<size_t>(h) * kQkNopeDim * kKvLoraRank,
+                                kvb.data() + src_base,
+                                static_cast<size_t>(kQkNopeDim) * kKvLoraRank * 2);
+                    std::memcpy(w_vc.data() + static_cast<size_t>(h) * kVHeadDim * kKvLoraRank,
+                                kvb.data() + src_base + static_cast<size_t>(kQkNopeDim) * kKvLoraRank,
+                                static_cast<size_t>(kVHeadDim) * kKvLoraRank * 2);
+                }
+                pw.add_tensor(dp + ".mla.w_kc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kQkNopeDim, kKvLoraRank}, w_kc.data(), w_kc.size() * 2);
+                pw.add_tensor(dp + ".mla.w_vc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kVHeadDim,  kKvLoraRank}, w_vc.data(), w_vc.size() * 2);
+
+                auto dn = bb_idx.read_as_bf16(lp + ".attention.dense");
+                auto dn_s = slice_bf16_2d(dn, kNumHeads * kVHeadDim, 0, kHidden, r0_h * kVHeadDim, static_cast<size_t>(h_loc) * kVHeadDim);
+                add_mxfp8_linear(pw, dp + ".mla.dense", dn_s.data(), kHidden, h_loc * kVHeadDim);
+
+                // BailingCSAIndexer (replicated)
+                auto i_wq  = bb_idx.read_as_bf16(lp + ".attention.indexer.wq_b");
+                auto i_wk  = bb_idx.read_as_bf16(lp + ".attention.indexer.wk");
+                auto i_wkg = bb_idx.read_as_bf16(lp + ".attention.indexer.wk_gate");
+                auto i_ape = bb_idx.read_as_bf16(lp + ".attention.indexer.wk_gate_ape");
+                auto i_knw = bb_idx.read_as_bf16(lp + ".attention.indexer.k_norm.weight");
+                auto i_knb = bb_idx.read_as_bf16(lp + ".attention.indexer.k_norm.bias");
+                auto i_wp  = bb_idx.read_as_bf16(lp + ".attention.indexer.weights_proj");
+                add_mxfp8_linear(pw, dp + ".idx.wq_b", i_wq.data(), kIdxNumHeads * kIdxHeadDim, kQLoraRank);
+                pw.add_tensor(dp + ".idx.wk",         kDtypeBF16, {kIdxHeadDim, kHidden},                   i_wk.data(),  i_wk.size() * 2);
+                pw.add_tensor(dp + ".idx.wk_gate",    kDtypeBF16, {kIdxHeadDim, kHidden},                   i_wkg.data(), i_wkg.size() * 2);
+                pw.add_tensor(dp + ".idx.ape",        kDtypeBF16, {kIdxCompressRatio, kIdxHeadDim},         i_ape.data(), i_ape.size() * 2);
+                pw.add_tensor(dp + ".idx.k_norm_w",   kDtypeBF16, {kIdxHeadDim},                            i_knw.data(), i_knw.size() * 2);
+                pw.add_tensor(dp + ".idx.k_norm_b",   kDtypeBF16, {kIdxHeadDim},                            i_knb.data(), i_knb.size() * 2);
+                pw.add_tensor(dp + ".idx.weights_p",  kDtypeBF16, {kIdxNumHeads, kHidden},                  i_wp.data(),  i_wp.size() * 2);
+            }
+
+            // MLP (Dense on L0..3, Shared + Routed MoE on L4..71)
+            if (L < kFirstKDense) {
+                auto gw = bb_idx.read_as_bf16(lp + ".mlp.gate_proj");
+                auto uw = bb_idx.read_as_bf16(lp + ".mlp.up_proj");
+                auto dw = bb_idx.read_as_bf16(lp + ".mlp.down_proj");
+                const size_t r0 = static_cast<size_t>(rank) * dense_loc;
+                std::vector<uint16_t> gu(static_cast<size_t>(2 * dense_loc) * kHidden);
+                std::memcpy(gu.data(), gw.data() + r0 * kHidden, static_cast<size_t>(dense_loc) * kHidden * 2);
+                std::memcpy(gu.data() + static_cast<size_t>(dense_loc) * kHidden, uw.data() + r0 * kHidden, static_cast<size_t>(dense_loc) * kHidden * 2);
+                add_mxfp8_linear(pw, dp + ".mlp.gu", gu.data(), 2 * dense_loc, kHidden);
+                auto ds = slice_bf16_2d(dw, kDenseInter, 0, kHidden, r0, dense_loc);
+                add_mxfp8_linear(pw, dp + ".mlp.dn", ds.data(), kHidden, dense_loc);
+            } else {
+                // Shared expert
+                auto gw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.gate_proj");
+                auto uw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.up_proj");
+                auto dw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.down_proj");
+                const size_t r0 = static_cast<size_t>(rank) * moe_loc;
+                std::vector<uint16_t> gu(static_cast<size_t>(2 * moe_loc) * kHidden);
+                std::memcpy(gu.data(), gw.data() + r0 * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
+                std::memcpy(gu.data() + static_cast<size_t>(moe_loc) * kHidden, uw.data() + r0 * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
+                add_mxfp8_linear(pw, dp + ".mlp.gu", gu.data(), 2 * moe_loc, kHidden);
+                auto ds = slice_bf16_2d(dw, kMoeInter, 0, kHidden, r0, moe_loc);
+                add_mxfp8_linear(pw, dp + ".mlp.dn", ds.data(), kHidden, moe_loc);
+
+                // Router (replicated)
+                auto rw = bb_idx.read_as_bf16(lp + ".mlp.gate");
+                auto rb = bb_idx.read_as_f32(lp + ".mlp.gate.expert_bias");
+                pw.add_tensor(dp + ".moe.router_w", kDtypeBF16, {kNumRoutedExperts, kHidden}, rw.data(), rw.size() * 2);
+                pw.add_tensor(dp + ".moe.router_b", kDtypeF32,  {kNumRoutedExperts},          rb.data(), rb.size() * 4);
+
+                // Routed Experts (JANGT or JANGH!)
+                const int mi = L - kFirstKDense;
+                moe_meta[mi * 3 + 0] = pack_moe_proj(bb_idx, pw, lp + ".mlp.switch_mlp.gate_proj", dp + ".moe.gate", kNumRoutedExperts, kMoeInter, kHidden, rank, tp_world, false);
+                moe_meta[mi * 3 + 1] = pack_moe_proj(bb_idx, pw, lp + ".mlp.switch_mlp.up_proj",   dp + ".moe.up",   kNumRoutedExperts, kMoeInter, kHidden, rank, tp_world, false);
+                moe_meta[mi * 3 + 2] = pack_moe_proj(bb_idx, pw, lp + ".mlp.switch_mlp.down_proj", dp + ".moe.down", kNumRoutedExperts, kHidden, kMoeInter, rank, tp_world, true);
+            }
+            if ((L + 1) % 12 == 0 || L == kNumLayers - 1) {
+                std::printf("[ling33_pack] Rank %d: packed layer %d/%d\n", rank, L + 1, kNumLayers);
+                std::fflush(stdout);
+            }
+        }
+        pw.add_tensor("moe.proj_meta", kDtypeU32, {kNumMoeLayers, 3}, moe_meta.data(), moe_meta.size() * sizeof(MoeProjMeta));
+
+        // 3. Bundled DSpark (3-layer SWA-2048 MLA + 128E JANGT MoE + Markov + ConfidenceHead)
+        if (has_dspark) {
+            auto tp = ds_idx.read_as_bf16("dspark.target_proj");
+            auto tn = ds_idx.read_as_bf16("dspark.target_norm");
+            auto fn = ds_idx.read_as_bf16("dspark.final_layernorm");
+            auto m1 = ds_idx.read_as_bf16("dspark.markov_head.markov_w1");
+            auto m2 = ds_idx.read_as_bf16("dspark.markov_head.markov_w2");
+            auto m2_s = slice_bf16_2d(m2, kDsparkMarkovRank, static_cast<size_t>(rank) * vocab_loc, vocab_loc, 0, kDsparkMarkovRank);
+            auto cp = ds_idx.read_as_bf16("dspark.confidence_head.proj.weight");
+            auto cb = ds_idx.read_as_f32("dspark.confidence_head.proj.bias");
+
+            add_mxfp8_linear(pw, "ds.target_proj", tp.data(), kHidden, 3 * kHidden);
+            pw.add_tensor("ds.target_norm", kDtypeBF16, {kHidden},              tn.data(), tn.size() * 2);
+            pw.add_tensor("ds.final_norm",  kDtypeBF16, {kHidden},              fn.data(), fn.size() * 2);
+            pw.add_tensor("ds.markov_w1",   kDtypeBF16, {kVocab, kDsparkMarkovRank}, m1.data(), m1.size() * 2);
+            pw.add_tensor("ds.markov_w2",   kDtypeBF16, {static_cast<uint32_t>(vocab_loc), kDsparkMarkovRank}, m2_s.data(), m2_s.size() * 2);
+            pw.add_tensor("ds.conf_proj",   kDtypeBF16, {kHidden + kDsparkMarkovRank}, cp.data(), cp.size() * 2);
+            pw.add_tensor("ds.conf_bias",   kDtypeF32,  {1}, cb.data(), 4);
+
+            std::vector<MoeProjMeta> ds_meta(kDsparkLayers * 3);
+            const size_t r0_h = static_cast<size_t>(rank) * h_loc;
+            const size_t r0_m = static_cast<size_t>(rank) * moe_loc;
+            for (int L = 0; L < kDsparkLayers; ++L) {
+                const std::string lp = "dspark.layers." + std::to_string(L);
+                const std::string dp = "ds.L" + std::to_string(L);
+
+                auto in_n = ds_idx.read_as_bf16(lp + ".input_layernorm");
+                auto pa_n = ds_idx.read_as_bf16(lp + ".post_attention_layernorm");
+                pw.add_tensor(dp + ".input_norm",     kDtypeBF16, {kHidden}, in_n.data(), in_n.size() * 2);
+                pw.add_tensor(dp + ".post_attn_norm", kDtypeBF16, {kHidden}, pa_n.data(), pa_n.size() * 2);
+
+                auto qa  = ds_idx.read_as_bf16(lp + ".attention.q_a_proj");
+                auto kva = ds_idx.read_as_bf16(lp + ".attention.kv_a_proj_with_mqa");
+                auto gp  = ds_idx.read_as_bf16(lp + ".attention.g_proj");
+                const uint32_t qkvg_n = static_cast<uint32_t>(kQLoraRank + kKvLoraRank + kQkRopeDim + h_loc);
+                std::vector<uint16_t> qkvg(static_cast<size_t>(qkvg_n) * kHidden);
+                size_t dr = 0;
+                std::memcpy(qkvg.data() + dr * kHidden, qa.data(),  static_cast<size_t>(kQLoraRank) * kHidden * 2); dr += kQLoraRank;
+                std::memcpy(qkvg.data() + dr * kHidden, kva.data(), static_cast<size_t>(kKvLoraRank + kQkRopeDim) * kHidden * 2); dr += kKvLoraRank + kQkRopeDim;
+                std::memcpy(qkvg.data() + dr * kHidden, gp.data() + r0_h * kHidden, static_cast<size_t>(h_loc) * kHidden * 2);
+                add_mxfp8_linear(pw, dp + ".mla.qkvg", qkvg.data(), static_cast<int>(qkvg_n), kHidden);
+
+                auto qan  = ds_idx.read_as_bf16(lp + ".attention.q_a_layernorm");
+                auto kvan = ds_idx.read_as_bf16(lp + ".attention.kv_a_layernorm");
+                pw.add_tensor(dp + ".mla.q_a_norm",  kDtypeBF16, {kQLoraRank},  qan.data(),  qan.size() * 2);
+                pw.add_tensor(dp + ".mla.kv_a_norm", kDtypeBF16, {kKvLoraRank}, kvan.data(), kvan.size() * 2);
+
+                auto qb = ds_idx.read_as_bf16(lp + ".attention.q_b_proj");
+                auto qb_s = slice_bf16_2d(qb, kQLoraRank, r0_h * kQkHeadDim, static_cast<size_t>(h_loc) * kQkHeadDim, 0, kQLoraRank);
+                add_mxfp8_linear(pw, dp + ".mla.q_b", qb_s.data(), h_loc * kQkHeadDim, kQLoraRank);
+
+                auto kvb = ds_idx.read_as_bf16(lp + ".attention.kv_b_proj");
+                std::vector<uint16_t> w_kc(static_cast<size_t>(h_loc) * kQkNopeDim * kKvLoraRank);
+                std::vector<uint16_t> w_vc(static_cast<size_t>(h_loc) * kVHeadDim  * kKvLoraRank);
+                for (int h = 0; h < h_loc; ++h) {
+                    const size_t gh = r0_h + h;
+                    const size_t sb = gh * (kQkNopeDim + kVHeadDim) * kKvLoraRank;
+                    std::memcpy(w_kc.data() + static_cast<size_t>(h) * kQkNopeDim * kKvLoraRank, kvb.data() + sb, static_cast<size_t>(kQkNopeDim) * kKvLoraRank * 2);
+                    std::memcpy(w_vc.data() + static_cast<size_t>(h) * kVHeadDim  * kKvLoraRank, kvb.data() + sb + static_cast<size_t>(kQkNopeDim) * kKvLoraRank, static_cast<size_t>(kVHeadDim) * kKvLoraRank * 2);
+                }
+                pw.add_tensor(dp + ".mla.w_kc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kQkNopeDim, kKvLoraRank}, w_kc.data(), w_kc.size() * 2);
+                pw.add_tensor(dp + ".mla.w_vc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kVHeadDim,  kKvLoraRank}, w_vc.data(), w_vc.size() * 2);
+
+                auto dn = ds_idx.read_as_bf16(lp + ".attention.dense");
+                auto dn_s = slice_bf16_2d(dn, kNumHeads * kVHeadDim, 0, kHidden, r0_h * kVHeadDim, static_cast<size_t>(h_loc) * kVHeadDim);
+                add_mxfp8_linear(pw, dp + ".mla.dense", dn_s.data(), kHidden, h_loc * kVHeadDim);
+
+                auto gw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.gate_proj");
+                auto uw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.up_proj");
+                auto dw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.down_proj");
+                std::vector<uint16_t> gu(static_cast<size_t>(2 * moe_loc) * kHidden);
+                std::memcpy(gu.data(), gw.data() + r0_m * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
+                std::memcpy(gu.data() + static_cast<size_t>(moe_loc) * kHidden, uw.data() + r0_m * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
+                add_mxfp8_linear(pw, dp + ".sh.gu", gu.data(), 2 * moe_loc, kHidden);
+                auto dw_s = slice_bf16_2d(dw, kMoeInter, 0, kHidden, r0_m, moe_loc);
+                add_mxfp8_linear(pw, dp + ".sh.dn", dw_s.data(), kHidden, moe_loc);
+
+                auto rw = ds_idx.read_as_bf16(lp + ".mlp.gate");
+                auto rb = ds_idx.read_as_f32(lp + ".mlp.gate.expert_bias");
+                pw.add_tensor(dp + ".moe.router_w", kDtypeBF16, {kDsparkExperts, kHidden}, rw.data(), rw.size() * 2);
+                pw.add_tensor(dp + ".moe.router_b", kDtypeF32,  {kDsparkExperts},          rb.data(), rb.size() * 4);
+
+                ds_meta[L * 3 + 0] = pack_moe_proj(ds_idx, pw, lp + ".mlp.experts.gate_proj", dp + ".moe.gate", kDsparkExperts, kMoeInter, kHidden, rank, tp_world, false);
+                ds_meta[L * 3 + 1] = pack_moe_proj(ds_idx, pw, lp + ".mlp.experts.up_proj",   dp + ".moe.up",   kDsparkExperts, kMoeInter, kHidden, rank, tp_world, false);
+                ds_meta[L * 3 + 2] = pack_moe_proj(ds_idx, pw, lp + ".mlp.experts.down_proj", dp + ".moe.down", kDsparkExperts, kHidden, kMoeInter, rank, tp_world, true);
+            }
+            pw.add_tensor("ds.proj_meta", kDtypeU32, {kDsparkLayers, 3}, ds_meta.data(), ds_meta.size() * sizeof(MoeProjMeta));
+        }
+
+        pw.finalize();
+    }
+    return 0;
+}

@@ -1,0 +1,886 @@
+// ============================================================================
+// ling33_server.cpp — Zero-Dependency Production Agent HTTP/1.1 + SSE Server
+//   Full API Parity across OpenAI / Responses / Anthropic / Legacy Endpoints:
+//     - GET/HEAD /health, GET/HEAD /v1/models
+//     - POST /v1/chat/completions (SSE 4ms smooth drip, JSON Schema FSM + LRU,
+//       <think> reasoning_content, <tool_call><arg_key><arg_value> parser,
+//       penalties, stop strings, enable_thinking)
+//     - POST /v1/responses + GET/DELETE /v1/responses/{id} (previous_response_id)
+//     - POST /v1/messages (Anthropic Messages API, exact stop_sequence, SSE)
+//     - POST /v1/completions (echo + logprobs + max_tokens:0)
+//     - 32 MiB payload cap (413), 400 malformed JSON, 503 busy/fault hardening
+// ============================================================================
+
+#define LING33_WITH_CUDA 1
+#include "ling33_server.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+using namespace ling33;
+using namespace ling33::json_fsm;
+
+namespace {
+
+constexpr size_t kMaxBodyBytes = 32ULL * 1024ULL * 1024ULL;
+
+struct StoredResponse {
+    std::string id;
+    std::string model;
+    int64_t created_at = 0;
+    std::vector<Tokenizer::ChatMessage> history;
+    std::string output_text;
+    std::string reasoning_text;
+    std::string status = "completed";
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+};
+
+static bool client_gone(int fd) {
+    struct pollfd pfd{fd, POLLIN | POLLHUP | POLLERR, 0};
+    int r = ::poll(&pfd, 1, 0);
+    if (r <= 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char ch = 0;
+        ssize_t n = ::recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
+    }
+    return false;
+}
+
+// Keep whole UTF-8 code points across streaming chunks (PR #163 parity)
+static std::string take_finished_utf8(std::string& buf) {
+    if (buf.empty()) return "";
+    size_t n = buf.size();
+    size_t cut = n;
+    // Walk back past up to 3 trailing continuation bytes (10xxxxxx)
+    size_t i = n;
+    while (i > 0 && n - i < 4 && (static_cast<unsigned char>(buf[i - 1]) & 0xC0u) == 0x80u) --i;
+    if (i > 0) {
+        unsigned char lead = static_cast<unsigned char>(buf[i - 1]);
+        size_t need = 1;
+        if ((lead & 0xE0u) == 0xC0u) need = 2;
+        else if ((lead & 0xF0u) == 0xE0u) need = 3;
+        else if ((lead & 0xF8u) == 0xF0u) need = 4;
+        if (need > 1 && (n - (i - 1)) < need) cut = i - 1;
+    }
+    std::string out = buf.substr(0, cut);
+    buf.erase(0, cut);
+    return out;
+}
+
+static bool is_tool_choice_none(const JsonValue& req) {
+    const JsonValue* tc = req.find("tool_choice");
+    if (!tc) return false;
+    if (tc->is_string()) return tc->str_val == "none";
+    if (tc->is_object()) {
+        if (auto* ty = tc->find("type"); ty && ty->is_string()) return ty->str_val == "none";
+    }
+    return false;
+}
+
+// Full thinking-toggle precedence ignoring null / {} / {"effort": null} (PR #158 parity)
+static bool resolve_enable_thinking(const JsonValue& req, bool default_on) {
+    bool enabled = default_on;
+    if (auto* et = req.find("enable_thinking"); et && et->is_bool()) enabled = et->bool_val;
+    if (auto* th = req.find("thinking"); th && th->is_object()) {
+        if (auto* ty = th->find("type"); ty && ty->is_string()) {
+            if (ty->str_val == "disabled") enabled = false;
+            else if (ty->str_val == "enabled") enabled = true;
+        }
+    }
+    if (auto* re = req.find("reasoning_effort"); re && re->is_string() && !re->str_val.empty()) {
+        enabled = (re->str_val != "none" && re->str_val != "disabled" && re->str_val != "off");
+    }
+    if (auto* r = req.find("reasoning"); r && r->is_object()) {
+        if (auto* ef = r->find("effort"); ef && ef->is_string() && !ef->str_val.empty()) {
+            enabled = (ef->str_val != "none" && ef->str_val != "disabled" && ef->str_val != "off");
+        }
+        if (auto* en = r->find("enabled"); en && en->is_bool()) enabled = en->bool_val;
+    }
+    if (auto* ctk = req.find("chat_template_kwargs"); ctk && ctk->is_object()) {
+        if (auto* et = ctk->find("enable_thinking"); et && et->is_bool()) enabled = et->bool_val;
+    }
+    return enabled;
+}
+
+static std::mutex g_engine_mu;
+static std::mutex g_resp_mu;
+static std::unordered_map<std::string, StoredResponse> g_responses;
+static std::atomic<uint64_t> g_id_seq{1};
+
+static std::string gen_id(const char* pfx) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%s-%llu-%lld", pfx,
+                  static_cast<unsigned long long>(g_id_seq.fetch_add(1)),
+                  static_cast<long long>(std::time(nullptr)));
+    return buf;
+}
+
+static bool send_all(int fd, const void* data, size_t len) {
+    const char* p = static_cast<const char*>(data);
+    while (len > 0) {
+        ssize_t w = ::send(fd, p, len, MSG_NOSIGNAL);
+        if (w <= 0) { if (w < 0 && errno == EINTR) continue; return false; }
+        p += w; len -= static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static void send_http(int fd, int code, const char* status, const char* ctype, const std::string& body, bool head_only = false) {
+    char hdr[512];
+    int n = std::snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                          "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
+                          "Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n"
+                          "Connection: close\r\n\r\n",
+                          code, status, ctype, body.size());
+    send_all(fd, hdr, static_cast<size_t>(n));
+    if (!head_only && !body.empty()) send_all(fd, body.data(), body.size());
+}
+
+static void send_sse_headers(int fd) {
+    const char* hdr =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    send_all(fd, hdr, std::strlen(hdr));
+}
+
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+// Parse Ling-3.3 XML <tool_call>{name}\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
+// AND fallback JSON <tool_call>{"name":...,"arguments":...}</tool_call>
+static void parse_think_and_tools(
+    const std::string& raw, bool started_in_think, bool allow_tools,
+    std::string& out_reasoning, std::string& out_content,
+    std::vector<ParsedToolCall>& out_tools)
+{
+    std::string rest = raw;
+    if (started_in_think) {
+        size_t ec = rest.find("</think>");
+        if (ec != std::string::npos) {
+            out_reasoning = rest.substr(0, ec);
+            rest = rest.substr(ec + 8);
+        } else {
+            out_reasoning = rest;
+            rest.clear();
+        }
+    } else if (size_t op = rest.find("<think>"); op != std::string::npos) {
+        size_t ec = rest.find("</think>", op + 7);
+        if (ec != std::string::npos) {
+            out_reasoning = rest.substr(op + 7, ec - (op + 7));
+            rest = rest.substr(0, op) + rest.substr(ec + 8);
+        }
+    }
+
+    if (!allow_tools) {
+        out_content = rest;
+        while (!out_content.empty() && (out_content[0] == '\n' || out_content[0] == '\r')) out_content.erase(0, 1);
+        return;
+    }
+
+    // Extract <tool_call>...</tool_call>
+    size_t pos = 0;
+    while (true) {
+        size_t s = rest.find("<tool_call>", pos);
+        if (s == std::string::npos) { out_content += rest.substr(pos); break; }
+        out_content += rest.substr(pos, s - pos);
+        size_t e = rest.find("</tool_call>", s + 11);
+        if (e == std::string::npos) { out_content += rest.substr(s); break; }
+        std::string inner = rest.substr(s + 11, e - (s + 11));
+        pos = e + 12;
+
+        // Trim leading whitespace
+        size_t t0 = inner.find_first_not_of(" \t\r\n");
+        if (t0 == std::string::npos) continue;
+        inner = inner.substr(t0);
+
+        ParsedToolCall tc;
+        tc.id = gen_id("call");
+        if (!inner.empty() && inner[0] == '{') {
+            JsonValue jv;
+            if (parse_json(inner, jv) && jv.is_object()) {
+                if (auto* nm = jv.find("name"); nm && nm->is_string()) tc.name = nm->str_val;
+                if (auto* ag = jv.find("arguments")) tc.arguments_json = ag->is_string() ? ag->str_val : ag->to_json_literal();
+                else tc.arguments_json = "{}";
+                if (!tc.name.empty()) out_tools.push_back(std::move(tc));
+            }
+        } else {
+            size_t nl = inner.find_first_of("\r\n<");
+            tc.name = (nl == std::string::npos) ? inner : inner.substr(0, nl);
+            while (!tc.name.empty() && (tc.name.back() == ' ' || tc.name.back() == '\t')) tc.name.pop_back();
+            std::string args = "{";
+            size_t kp = (nl == std::string::npos) ? inner.size() : nl;
+            bool first = true;
+            while (true) {
+                size_t ks = inner.find("<arg_key>", kp);
+                if (ks == std::string::npos) break;
+                size_t ke = inner.find("</arg_key>", ks + 9);
+                if (ke == std::string::npos) break;
+                size_t vs = inner.find("<arg_value>", ke + 10);
+                if (vs == std::string::npos) break;
+                size_t ve = inner.find("</arg_value>", vs + 11);
+                if (ve == std::string::npos) break;
+                std::string k = inner.substr(ks + 9, ke - (ks + 9));
+                std::string v = inner.substr(vs + 11, ve - (vs + 11));
+                kp = ve + 12;
+                if (!first) args.push_back(',');
+                first = false;
+                // Check if v is already valid JSON literal (number/bool/null/object/array)
+                JsonValue tmp;
+                if (parse_json(v, tmp) && !tmp.is_string()) {
+                    args += "\"" + json_escape_str(k) + "\":" + v;
+                } else {
+                    args += "\"" + json_escape_str(k) + "\":\"" + json_escape_str(v) + "\"";
+                }
+            }
+            args.push_back('}');
+            tc.arguments_json = args;
+            if (!tc.name.empty()) out_tools.push_back(std::move(tc));
+        }
+    }
+    // Trim leading newlines on content after </think>
+    while (!out_content.empty() && (out_content[0] == '\n' || out_content[0] == '\r')) out_content.erase(0, 1);
+}
+
+static bool read_http_request(int fd, std::string& method, std::string& path, std::string& body, int& err_code) {
+    err_code = 0;
+    std::string raw;
+    char buf[8192];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+        if (r <= 0) return false;
+        raw.append(buf, static_cast<size_t>(r));
+        if (raw.size() > 256 * 1024) { err_code = 413; return false; }
+        hdr_end = raw.find("\r\n\r\n");
+    }
+    std::string hdrs = raw.substr(0, hdr_end);
+    body = raw.substr(hdr_end + 4);
+
+    size_t sp1 = hdrs.find(' ');
+    size_t sp2 = (sp1 != std::string::npos) ? hdrs.find(' ', sp1 + 1) : std::string::npos;
+    if (sp1 == std::string::npos || sp2 == std::string::npos) { err_code = 400; return false; }
+    method = hdrs.substr(0, sp1);
+    path   = hdrs.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
+
+    size_t content_len = 0;
+    std::string lower = hdrs;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (size_t cl = lower.find("content-length:"); cl != std::string::npos) {
+        content_len = std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10);
+        if (content_len > kMaxBodyBytes) { err_code = 413; return false; }
+    }
+    while (body.size() < content_len) {
+        ssize_t r = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
+        if (r <= 0) return false;
+        body.append(buf, static_cast<size_t>(r));
+    }
+    return true;
+}
+
+static std::string extract_msg_text(const JsonValue* cv) {
+    if (!cv) return "";
+    if (cv->is_string()) return cv->str_val;
+    if (cv->is_array()) {
+        std::string out;
+        for (const auto& it : cv->arr_val) {
+            if (it.is_object()) {
+                if (auto* t = it.find("text"); t && t->is_string()) out += t->str_val;
+            }
+        }
+        return out;
+    }
+    return "";
+}
+
+static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::vector<std::string>& stop_strs) {
+    if (auto* v = j.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
+    if (auto* v = j.find("top_p");       v && v->is_number()) sp.top_p = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
+    if (auto* v = j.find("top_k");       v && v->is_int())    sp.top_k = static_cast<int>(v->int_val);
+    if (auto* v = j.find("seed");        v && v->is_int())    sp.seed  = static_cast<uint64_t>(v->int_val);
+    if (auto* v = j.find("max_tokens");  v && v->is_int())    sp.max_tokens = static_cast<int>(v->int_val);
+    if (auto* v = j.find("max_completion_tokens"); v && v->is_int()) sp.max_tokens = static_cast<int>(v->int_val);
+    if (auto* v = j.find("max_output_tokens");     v && v->is_int()) sp.max_tokens = static_cast<int>(v->int_val);
+    if (auto* v = j.find("repetition_penalty"); v && v->is_number()) sp.repetition_penalty = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
+    if (auto* v = j.find("presence_penalty");   v && v->is_number()) sp.presence_penalty   = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
+    if (auto* v = j.find("frequency_penalty");  v && v->is_number()) sp.frequency_penalty  = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
+    auto add_stops = [&](const JsonValue* sv) {
+        if (!sv) return;
+        if (sv->is_string() && !sv->str_val.empty()) stop_strs.push_back(sv->str_val);
+        else if (sv->is_array()) {
+            for (const auto& it : sv->arr_val) if (it.is_string() && !it.str_val.empty()) stop_strs.push_back(it.str_val);
+        }
+    };
+    add_stops(j.find("stop"));
+    add_stops(j.find("stop_sequences"));
+}
+
+// Compile JSON Schema FSM (if response_format / text.format requests json_object or json_schema)
+static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, std::string* err) {
+    const JsonValue* rf = j.find("response_format");
+    if (!rf) {
+        if (auto* tx = j.find("text"); tx && tx->is_object()) rf = tx->find("format");
+    }
+    if (!rf || !rf->is_object()) return nullptr;
+    const JsonValue* ty = rf->find("type");
+    if (!ty || !ty->is_string()) return nullptr;
+    std::string schema_str;
+    if (ty->str_val == "json_object") {
+        schema_str = "{\"type\":\"object\"}";
+    } else if (ty->str_val == "json_schema") {
+        const JsonValue* sc = rf->find("schema");
+        if (!sc) {
+            if (auto* js = rf->find("json_schema"); js && js->is_object()) sc = js->find("schema");
+        }
+        if (sc && sc->is_object()) schema_str = sc->to_json_literal();
+    }
+    if (schema_str.empty()) return nullptr;
+    auto cs = std::make_shared<CompiledSchema>();
+    if (!CompiledSchema::compile(schema_str, *cs, err)) return nullptr;
+    return cs;
+}
+
+static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
+                          const VocabIndex& vidx, BitmaskLruCache& bitmask_lru,
+                          const ServerConfig& cfg)
+{
+    std::string method, path, body;
+    int err_code = 0;
+    if (!read_http_request(fd, method, path, body, err_code)) {
+        if (err_code == 413) send_http(fd, 413, "Payload Too Large", "application/json", "{\"error\":\"payload exceeds 32 MiB limit\"}");
+        else if (err_code == 400) send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed HTTP request\"}");
+        ::close(fd);
+        return;
+    }
+
+    const bool is_head = (method == "HEAD");
+    if (method == "OPTIONS") { send_http(fd, 204, "No Content", "text/plain", ""); ::close(fd); return; }
+
+    if ((method == "GET" || is_head) && (path == "/health" || path == "/v1/health")) {
+        send_http(fd, 200, "OK", "application/json", "{\"status\":\"ok\",\"engine\":\"ling33\"}", is_head);
+        ::close(fd); return;
+    }
+    if ((method == "GET" || is_head) && path == "/v1/models") {
+        std::string resp = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape_str(cfg.model_name) +
+                           "\",\"object\":\"model\",\"owned_by\":\"janght-cuda\"}]}";
+        send_http(fd, 200, "OK", "application/json", resp, is_head);
+        ::close(fd); return;
+    }
+
+    // GET / DELETE /v1/responses/{id}
+    if (path.rfind("/v1/responses/", 0) == 0 && (method == "GET" || method == "DELETE")) {
+        std::string rid = path.substr(14);
+        std::lock_guard<std::mutex> lk(g_resp_mu);
+        auto it = g_responses.find(rid);
+        if (it == g_responses.end()) {
+            send_http(fd, 404, "Not Found", "application/json", "{\"error\":\"response not found\"}");
+            ::close(fd); return;
+        }
+        if (method == "DELETE") {
+            g_responses.erase(it);
+            send_http(fd, 200, "OK", "application/json", "{\"id\":\"" + json_escape_str(rid) + "\",\"deleted\":true}");
+            ::close(fd); return;
+        }
+        const auto& r = it->second;
+        std::string inc = (r.status == "incomplete") ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
+        std::string resp = "{\"id\":\"" + json_escape_str(r.id) + "\",\"object\":\"response\",\"status\":\"" +
+                           json_escape_str(r.status) + "\"" + inc + ",\"model\":\"" +
+                           json_escape_str(r.model) + "\",\"created_at\":" + std::to_string(r.created_at) +
+                           ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
+                           json_escape_str(r.output_text) + "\"}]}],\"usage\":{\"input_tokens\":" +
+                           std::to_string(r.prompt_tokens) + ",\"output_tokens\":" + std::to_string(r.completion_tokens) +
+                           ",\"total_tokens\":" + std::to_string(r.prompt_tokens + r.completion_tokens) + "}}";
+        send_http(fd, 200, "OK", "application/json", resp);
+        ::close(fd); return;
+    }
+
+    if (method != "POST") {
+        send_http(fd, 405, "Method Not Allowed", "application/json", "{\"error\":\"method not allowed\"}");
+        ::close(fd); return;
+    }
+
+    JsonValue req;
+    std::string jerr;
+    if (!parse_json(body, req, &jerr) || !req.is_object()) {
+        send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid JSON: " + json_escape_str(jerr) + "\"}");
+        ::close(fd); return;
+    }
+
+    SamplingParams sp;
+    std::vector<std::string> stop_strs;
+    parse_common_sampling(req, sp, stop_strs);
+    const bool stream = (req.find("stream") && req.find("stream")->is_bool() && req.find("stream")->bool_val);
+
+    std::string schema_err;
+    auto schema = maybe_compile_schema(req, &schema_err);
+    if (!schema_err.empty()) {
+        send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"invalid JSON schema: " + json_escape_str(schema_err) + "\"}");
+        ::close(fd); return;
+    }
+
+    bool enable_thinking = resolve_enable_thinking(req, cfg.enable_thinking);
+    if (schema) enable_thinking = false; // direct clean JSON under structured output!
+
+    // Handle /v1/completions (raw prompt, supports echo + max_tokens:0, TP=2 safe!)
+    if (path == "/v1/completions") {
+        std::string prompt = extract_msg_text(req.find("prompt"));
+        auto pids = tok.encode(prompt);
+        if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
+            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
+            ::close(fd); return;
+        }
+        const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
+        std::vector<int32_t> out_ids;
+        StepTiming tm{};
+        {
+            std::lock_guard<std::mutex> lk(g_engine_mu);
+            if (client_gone(fd)) { ::close(fd); return; }
+            engine.generate(pids, sp, out_ids, &tm, [&](int32_t) -> bool { return !client_gone(fd); });
+        }
+        std::string txt = (echo ? prompt : "") + tok.decode(out_ids, true);
+        std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
+                           std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                           "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"stop\"}],"
+                           "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
+                           ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
+                           ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+        send_http(fd, 200, "OK", "application/json", resp);
+        ::close(fd); return;
+    }
+
+    // Build messages list for /v1/chat/completions, /v1/responses, /v1/messages
+    const bool is_anthropic = (path == "/v1/messages");
+    const bool is_responses = (path == "/v1/responses");
+    const bool store_resp   = !(req.find("store") && req.find("store")->is_bool() && !req.find("store")->bool_val);
+    std::vector<Tokenizer::ChatMessage> msgs;
+    std::vector<Tokenizer::ChatMessage> history_msgs; // clean turn history without per-call `instructions` (PR #172)
+
+    if (is_responses) {
+        if (auto* prev = req.find("previous_response_id"); prev && prev->is_string() && !prev->str_val.empty()) {
+            std::lock_guard<std::mutex> lk(g_resp_mu);
+            auto it = g_responses.find(prev->str_val);
+            if (it == g_responses.end()) {
+                send_http(fd, 404, "Not Found", "application/json",
+                          "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"response_not_found\",\"message\":\"previous_response_id not found\"}}");
+                ::close(fd); return;
+            }
+            history_msgs = it->second.history;
+        }
+        if (auto* inp = req.find("input")) {
+            if (inp->is_string()) history_msgs.push_back({"user", inp->str_val, "", ""});
+            else if (inp->is_array()) {
+                for (const auto& it : inp->arr_val) {
+                    if (it.is_object()) {
+                        std::string role = (it.find("role") && it.find("role")->is_string()) ? it.find("role")->str_val : "user";
+                        history_msgs.push_back({role, extract_msg_text(it.find("content")), "", ""});
+                    }
+                }
+            }
+        }
+        if (auto* ins = req.find("instructions"); ins && ins->is_string() && !ins->str_val.empty()) {
+            msgs.push_back({"system", ins->str_val, "", ""});
+        }
+        msgs.insert(msgs.end(), history_msgs.begin(), history_msgs.end());
+    } else {
+        if (is_anthropic) {
+            if (auto* sy = req.find("system")) msgs.push_back({"system", extract_msg_text(sy), "", ""});
+        }
+        if (auto* mv = req.find("messages"); mv && mv->is_array()) {
+            for (const auto& m : mv->arr_val) {
+                if (!m.is_object()) continue;
+                std::string role = (m.find("role") && m.find("role")->is_string()) ? m.find("role")->str_val : "user";
+                std::string content = extract_msg_text(m.find("content"));
+                std::string rc = (m.find("reasoning_content") && m.find("reasoning_content")->is_string()) ? m.find("reasoning_content")->str_val : "";
+                msgs.push_back({role, content, rc, ""});
+            }
+        }
+    }
+
+    if (msgs.empty()) {
+        send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"messages/input cannot be empty\"}");
+        ::close(fd); return;
+    }
+
+    const bool allow_tools = !is_tool_choice_none(req);
+    std::string tools_json;
+    if (allow_tools) {
+        if (auto* tv = req.find("tools"); tv && tv->is_array() && !tv->arr_val.empty()) {
+            for (size_t i = 0; i < tv->arr_val.size(); ++i) {
+                if (i > 0) tools_json.push_back('\n');
+                tools_json += tv->arr_val[i].to_json_literal();
+            }
+        }
+    }
+
+    std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking);
+    auto pids = tok.encode(prompt_str);
+    if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
+        send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
+        ::close(fd); return;
+    }
+
+    // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
+    std::unique_ptr<JsonSchemaConstrainedSession> fsm;
+    if (schema) {
+        fsm = std::make_unique<JsonSchemaConstrainedSession>(*schema, vidx, &bitmask_lru, enable_thinking);
+        sp.logit_mask_fn = [&fsm](const std::vector<int32_t>& gen, std::vector<uint64_t>& bitset) {
+            (*fsm)(gen, bitset);
+        };
+    }
+
+    const std::string req_id = gen_id(is_anthropic ? "msg" : (is_responses ? "resp" : "chatcmpl"));
+    std::string full_raw;
+    std::string matched_stop;
+    std::vector<int32_t> out_ids;
+    StepTiming tm{};
+    bool ended_eos = false;
+    bool aborted_disconnect = false;
+
+    if (stream) {
+        send_sse_headers(fd);
+        if (is_anthropic) {
+            std::string ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + req_id +
+                             "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape_str(cfg.model_name) +
+                             "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0}}}\n\n"
+                             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+            if (!send_all(fd, ev.data(), ev.size())) { ::close(fd); return; }
+        }
+        auto last_send = std::chrono::steady_clock::now();
+        std::string utf8_buf;
+        bool in_think = enable_thinking;
+
+        auto flush_delta = [&](const std::string& txt, bool is_reason) -> bool {
+            if (txt.empty()) return true;
+            if (is_responses && is_reason) return true; // never leak reasoning into output_text.delta
+            if (is_anthropic && is_reason) return true;
+            if (cfg.sse_pace_ms > 0) {
+                auto now = std::chrono::steady_clock::now();
+                auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send).count();
+                if (dt < cfg.sse_pace_ms) std::this_thread::sleep_for(std::chrono::milliseconds(cfg.sse_pace_ms - dt));
+                last_send = std::chrono::steady_clock::now();
+            }
+            std::string chunk;
+            if (is_anthropic) {
+                chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
+                        json_escape_str(txt) + "\"}}\n\n";
+            } else if (is_responses) {
+                chunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" +
+                        json_escape_str(txt) + "\"}\n\n";
+            } else {
+                const char* field = is_reason ? "reasoning_content" : "content";
+                chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                        "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape_str(txt) +
+                        "\"},\"finish_reason\":null}]}\n\n";
+            }
+            if (!send_all(fd, chunk.data(), chunk.size())) { aborted_disconnect = true; return false; }
+            return true;
+        };
+
+        {
+            std::lock_guard<std::mutex> lk(g_engine_mu);
+            if (client_gone(fd)) { ::close(fd); return; }
+            size_t tok_seen = 0;
+            engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
+                ++tok_seen;
+                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (tok.is_special(id) && id != kThinkCloseId) return true;
+                if (id == kThinkCloseId) {
+                    if (!utf8_buf.empty() && !flush_delta(utf8_buf, true)) return false;
+                    utf8_buf.clear();
+                    in_think = false;
+                    full_raw += "</think>";
+                    return true;
+                }
+                // Probe dropped client every 8 tokens during silent /v1/responses thinking (PR #174)
+                if ((is_responses || is_anthropic) && in_think && (tok_seen % 8 == 1)) {
+                    if (!send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
+                }
+                std::string piece = tok.decode_token(id);
+                full_raw += piece;
+                for (const auto& st : stop_strs) {
+                    if (full_raw.size() >= st.size() && full_raw.compare(full_raw.size() - st.size(), st.size(), st) == 0) {
+                        matched_stop = st;
+                        full_raw.resize(full_raw.size() - st.size());
+                        return false;
+                    }
+                }
+                utf8_buf += piece;
+                std::string ready = take_finished_utf8(utf8_buf);
+                return flush_delta(ready, in_think);
+            });
+            if (!aborted_disconnect && !utf8_buf.empty()) flush_delta(utf8_buf, in_think);
+        }
+
+        if (aborted_disconnect) { ::close(fd); return; }
+        const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+
+        if (is_anthropic) {
+            std::string sr = cut_by_len ? "max_tokens" : (matched_stop.empty() ? "end_turn" : "stop_sequence");
+            std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
+            std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                                 "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + sr +
+                                 "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
+                                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            send_all(fd, end_ev.data(), end_ev.size());
+        } else if (is_responses) {
+            std::string rc, ct; std::vector<ParsedToolCall> tcs;
+            parse_think_and_tools(full_raw, enable_thinking, allow_tools, rc, ct, tcs);
+            const std::string st_str = cut_by_len ? "incomplete" : "completed";
+            const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
+            if (store_resp) {
+                StoredResponse sr;
+                sr.id = req_id; sr.model = cfg.model_name; sr.created_at = std::time(nullptr);
+                sr.history = history_msgs;
+                sr.history.push_back({"assistant", ct, rc, ""});
+                sr.output_text = ct; sr.reasoning_text = rc; sr.status = st_str;
+                sr.prompt_tokens = static_cast<int>(pids.size());
+                sr.completion_tokens = static_cast<int>(out_ids.size());
+                std::lock_guard<std::mutex> lk(g_resp_mu);
+                g_responses[req_id] = std::move(sr);
+            }
+            std::string ev_name = cut_by_len ? "response.incomplete" : "response.completed";
+            std::string done_ev = "event: " + ev_name + "\ndata: {\"type\":\"" + ev_name + "\",\"response\":{\"id\":\"" +
+                                  req_id + "\",\"status\":\"" + st_str + "\"" + inc_j +
+                                  ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
+                                  json_escape_str(ct) + "\"}]}],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                                  ",\"output_tokens\":" + std::to_string(out_ids.size()) +
+                                  ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}}\n\n";
+            send_all(fd, done_ev.data(), done_ev.size());
+        } else {
+            const char* fr = cut_by_len ? "length" : "stop";
+            std::string end_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                 std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                                 "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}],\"usage\":{\"prompt_tokens\":" +
+                                 std::to_string(pids.size()) + ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
+                                 ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}\n\ndata: [DONE]\n\n";
+            send_all(fd, end_ev.data(), end_ev.size());
+        }
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(g_engine_mu);
+            if (client_gone(fd)) { ::close(fd); return; }
+            engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
+                if (client_gone(fd)) { aborted_disconnect = true; return false; }
+                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (id == kThinkCloseId) { full_raw += "</think>"; return true; }
+                if (tok.is_special(id)) return true;
+                full_raw += tok.decode_token(id);
+                for (const auto& st : stop_strs) {
+                    if (full_raw.size() >= st.size() && full_raw.compare(full_raw.size() - st.size(), st.size(), st) == 0) {
+                        matched_stop = st;
+                        full_raw.resize(full_raw.size() - st.size());
+                        return false;
+                    }
+                }
+                return true;
+            });
+        }
+        if (aborted_disconnect) { ::close(fd); return; }
+
+        const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        std::string reasoning, content;
+        std::vector<ParsedToolCall> tools;
+        parse_think_and_tools(full_raw, enable_thinking, allow_tools, reasoning, content, tools);
+
+        if (is_responses) {
+            const std::string st_str = cut_by_len ? "incomplete" : "completed";
+            const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
+            const int64_t now_ts = std::time(nullptr);
+            if (store_resp) {
+                StoredResponse sr;
+                sr.id = req_id; sr.model = cfg.model_name; sr.created_at = now_ts;
+                sr.history = history_msgs;
+                sr.history.push_back({"assistant", content, reasoning, ""});
+                sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
+                sr.prompt_tokens = static_cast<int>(pids.size());
+                sr.completion_tokens = static_cast<int>(out_ids.size());
+                std::lock_guard<std::mutex> lk(g_resp_mu);
+                g_responses[req_id] = std::move(sr);
+            }
+
+            std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"status\":\"" + st_str + "\"" + inc_j +
+                               ",\"model\":\"" + json_escape_str(cfg.model_name) + "\",\"created_at\":" + std::to_string(now_ts) +
+                               ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
+                               json_escape_str(content) + "\"}]}],\"usage\":{\"input_tokens\":" +
+                               std::to_string(pids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) +
+                               ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+            send_http(fd, 200, "OK", "application/json", resp);
+        } else if (is_anthropic) {
+            std::string stop_r = !tools.empty() ? "tool_use" : (cut_by_len ? "max_tokens" : (!matched_stop.empty() ? "stop_sequence" : "end_turn"));
+            std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
+            std::string cblocks = "[";
+            bool first = true;
+            if (!reasoning.empty()) { cblocks += "{\"type\":\"thinking\",\"thinking\":\"" + json_escape_str(reasoning) + "\"}"; first = false; }
+            if (!content.empty() || tools.empty()) {
+                if (!first) cblocks.push_back(',');
+                cblocks += "{\"type\":\"text\",\"text\":\"" + json_escape_str(content) + "\"}"; first = false;
+            }
+            for (const auto& tc : tools) {
+                if (!first) cblocks.push_back(',');
+                cblocks += "{\"type\":\"tool_use\",\"id\":\"" + tc.id + "\",\"name\":\"" + json_escape_str(tc.name) + "\",\"input\":" + tc.arguments_json + "}";
+                first = false;
+            }
+            cblocks.push_back(']');
+            std::string resp = "{\"id\":\"" + req_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
+                               json_escape_str(cfg.model_name) + "\",\"content\":" + cblocks +
+                               ",\"stop_reason\":\"" + stop_r + "\",\"stop_sequence\":" + ss_j +
+                               ",\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                               ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}";
+            send_http(fd, 200, "OK", "application/json", resp);
+        } else {
+            std::string fr = !tools.empty() ? "tool_calls" : (static_cast<int>(out_ids.size()) >= sp.max_tokens ? "length" : "stop");
+            std::string msg_j = "{\"role\":\"assistant\",\"content\":\"" + json_escape_str(content) + "\"";
+            if (!reasoning.empty()) msg_j += ",\"reasoning_content\":\"" + json_escape_str(reasoning) + "\"";
+            if (!tools.empty()) {
+                msg_j += ",\"tool_calls\":[";
+                for (size_t i = 0; i < tools.size(); ++i) {
+                    if (i > 0) msg_j.push_back(',');
+                    msg_j += "{\"id\":\"" + tools[i].id + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                             json_escape_str(tools[i].name) + "\",\"arguments\":\"" + json_escape_str(tools[i].arguments_json) + "\"}}";
+                }
+                msg_j.push_back(']');
+            }
+            msg_j.push_back('}');
+            std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
+                               std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                               "\",\"choices\":[{\"index\":0,\"message\":" + msg_j + ",\"finish_reason\":\"" + fr + "\"}],"
+                               "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
+                               ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
+                               ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+            send_http(fd, 200, "OK", "application/json", resp);
+        }
+    }
+    ::close(fd);
+}
+
+static std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) if (!item.empty()) out.push_back(item);
+    return out;
+}
+
+} // namespace
+
+namespace ling33 {
+
+int run_http_server(Ling33Engine& engine, const Tokenizer& tok, const ServerConfig& cfg) {
+    ::signal(SIGPIPE, SIG_IGN);
+    VocabIndex vidx;
+    vidx.build(tok.vocab_size(),
+               [&](int32_t id) { return tok.decode_token(id); },
+               [&](int32_t id) { return tok.is_special(id); },
+               kEosTokId, -1, {"</think>"});
+    BitmaskLruCache bitmask_lru;
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) { std::perror("socket"); return 1; }
+    int one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
+    addr.sin_addr.s_addr = (cfg.host == "0.0.0.0") ? INADDR_ANY : ::inet_addr(cfg.host.c_str());
+
+    if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 64) != 0) {
+        std::perror("bind/listen"); ::close(lfd); return 1;
+    }
+
+    std::printf("[ling33_serve] Listening on http://%s:%d (model=%s, TP=%d, dspark=%d)\n",
+                cfg.host.c_str(), cfg.port, cfg.model_name.c_str(),
+                engine.world_size(), engine.has_dspark() ? 1 : 0);
+    std::fflush(stdout);
+
+    while (true) {
+        int cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd < 0) { if (errno == EINTR) continue; break; }
+        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        std::thread(handle_client, cfd, std::ref(engine), std::cref(tok), std::cref(vidx), std::ref(bitmask_lru), std::cref(cfg)).detach();
+    }
+    ::close(lfd);
+    return 0;
+}
+
+} // namespace ling33
+
+int main(int argc, char** argv) {
+    EngineConfig ecfg;
+    ServerConfig scfg;
+    ecfg.rank = 0; ecfg.world_size = 1;
+    ecfg.comm_cfg.rank = 0; ecfg.comm_cfg.world_size = 1; ecfg.comm_cfg.tcp_port = 29833;
+
+    auto print_usage = []() {
+        std::fprintf(stderr, "Usage: ling33_serve --pack <dir> [--tp 1|2] [--port 8000] [--comm-port 29833] [--ib-devs d0,d1] [--max-ctx 65536] [--draft-k 4] [--no-dspark] [--no-graphs]\n");
+    };
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--help") { print_usage(); return 0; }
+        auto need = [&](const char* opt) -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "[ling33_serve] missing argument for %s\n", opt); std::exit(1); }
+            return argv[++i];
+        };
+        if (a == "--pack")             ecfg.pack_dir = need("--pack");
+        else if (a == "--tp")          ecfg.world_size = ecfg.comm_cfg.world_size = std::atoi(need("--tp"));
+        else if (a == "--comm-port")   ecfg.comm_cfg.tcp_port = std::atoi(need("--comm-port"));
+        else if (a == "--ib-devs")     ecfg.comm_cfg.ib_devs = split_csv(need("--ib-devs"));
+        else if (a == "--gid")         ecfg.comm_cfg.gid_index = std::atoi(need("--gid"));
+        else if (a == "--max-ctx")     ecfg.max_seq_len = std::atoi(need("--max-ctx"));
+        else if (a == "--draft-k")     ecfg.dspark_draft_k = std::atoi(need("--draft-k"));
+        else if (a == "--conf-stop")   ecfg.dspark_conf_stop = std::strtof(need("--conf-stop"), nullptr);
+        else if (a == "--no-dspark")   ecfg.enable_dspark = false;
+        else if (a == "--no-graphs")   ecfg.enable_graphs = false;
+        else if (a == "--host")        scfg.host = need("--host");
+        else if (a == "--port")        scfg.port = std::atoi(need("--port"));
+        else if (a == "--model-name")  scfg.model_name = need("--model-name");
+        else if (a == "--tokenizer")   scfg.tokenizer_dir = need("--tokenizer");
+        else if (a == "--no-thinking") scfg.enable_thinking = false;
+        else if (a == "--sse-pace-ms") scfg.sse_pace_ms = std::atoi(need("--sse-pace-ms"));
+        else { std::fprintf(stderr, "[ling33_serve] unknown option: %s\n", a.c_str()); print_usage(); return 1; }
+    }
+    if (ecfg.pack_dir.empty()) {
+        print_usage();
+        return 1;
+    }
+
+    Tokenizer tok;
+    std::string err;
+    const std::string tdir = scfg.tokenizer_dir.empty() ? ecfg.pack_dir : scfg.tokenizer_dir;
+    if (!tok.load(tdir, &err)) { std::fprintf(stderr, "[ling33_serve] tokenizer: %s\n", err.c_str()); return 1; }
+
+    Ling33Engine engine;
+    if (!engine.init(ecfg, &err)) { std::fprintf(stderr, "[ling33_serve] engine: %s\n", err.c_str()); return 1; }
+
+    int rc = run_http_server(engine, tok, scfg);
+    engine.stop_workers();
+    return rc;
+}

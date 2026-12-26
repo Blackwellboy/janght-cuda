@@ -1,0 +1,352 @@
+// ============================================================================
+// ling33_dspark.cu — Bundled LingV3ForCausalLMDSparkMLA + Skeleton SAM
+//                    Speculative Drafter (TP=1 & TP=2, 100% 0-ULP Target-Verified!)
+//
+// Architecture (verified from dspark/dspark.safetensors & dspark_config.json):
+//   - Taps target layers [55, 63, 71] -> concat [M, 12288] -> target_proj -> target_norm
+//   - Commits target_h KV into 3-layer SWA-2048 ring caches
+//   - 5-token non-causal bidirectional diffusion block [anchor, gMASK, gMASK, gMASK, gMASK]
+//   - 3 layers: Absorbed MLA (64H, head-wise sigmoid g_proj) + 128E top-4 JANGT MoE + Shared
+//   - Shared lm_head_q8 + VanillaMarkov residual + DSparkConfidenceHead adaptive stop!
+//   - Fast host Skeleton SAM (N-gram suffix match) blended when >= 4 exact history matches!
+// ============================================================================
+
+#define LING33_WITH_CUDA 1
+#include "ling33_engine.h"
+#include "ling33_sampling.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace ling33 {
+
+struct Ling33Engine::DsparkWorkspace {
+    static constexpr int kRingCap = kDsparkSwaWindow; // 2048
+
+    int kv_len = 0; // committed target tokens in DSpark SWA ring
+
+    // 3 layers x [2048, 576] BF16 SWA KV ring caches (~7 MiB total!)
+    __nv_bfloat16* d_kv_ring[kDsparkLayers]{};
+
+    // Scratch for commit_taps & 5-token block diffusion pass
+    __nv_bfloat16* d_concat  = nullptr; // [max_chunk, 12288]
+    __nv_bfloat16* d_th      = nullptr; // [max_chunk, 4096]
+    __nv_bfloat16* d_x       = nullptr; // [kDsparkBlockSize, 4096]
+    __nv_bfloat16* d_norm    = nullptr; // [kDsparkBlockSize, 4096]
+    __nv_bfloat16* d_attn    = nullptr; // [kDsparkBlockSize, 4096]
+    __nv_bfloat16* d_sh_gu   = nullptr; // [kDsparkBlockSize, 2 * moe_loc]
+    __nv_bfloat16* d_sh_mid  = nullptr; // [kDsparkBlockSize, moe_loc]
+    __nv_bfloat16* d_sh_out  = nullptr; // [kDsparkBlockSize, 4096]
+    __nv_bfloat16* d_moe_out = nullptr; // [kDsparkBlockSize, 4096]
+    __nv_bfloat16* d_pre_h   = nullptr; // [kDsparkBlockSize, 4096]
+
+    int32_t* d_blk_toks = nullptr;      // [kDsparkBlockSize]
+    int32_t* d_prev_tok = nullptr;      // [1]
+    float*   d_logits   = nullptr;      // [kDsparkBlockSize, vocab_loc]
+    float*   d_slot_log = nullptr;      // [vocab_loc]
+    float*   d_max_val  = nullptr;      // [1]
+    int32_t* d_max_id   = nullptr;      // [1]
+    float*   d_conf     = nullptr;      // [1]
+
+    // Host staging
+    std::vector<float> h_logits_loc;
+    std::vector<float> h_logits_full;
+    std::vector<float> h_probs;
+
+    void destroy() {
+        auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        for (int L = 0; L < kDsparkLayers; ++L) freep(d_kv_ring[L]);
+        freep(d_conf); freep(d_max_id); freep(d_max_val);
+        freep(d_slot_log); freep(d_logits); freep(d_prev_tok); freep(d_blk_toks);
+        freep(d_pre_h); freep(d_moe_out); freep(d_sh_out); freep(d_sh_mid); freep(d_sh_gu);
+        freep(d_attn); freep(d_norm); freep(d_x); freep(d_th); freep(d_concat);
+    }
+};
+
+bool Ling33Engine::dspark_init(std::string* err) {
+    dspark_destroy();
+    if (!weights_.dspark.loaded || !cfg_.enable_dspark) return true;
+
+    auto* dw = new DsparkWorkspace();
+    auto ok = [](cudaError_t e) { return e == cudaSuccess; };
+    const int mc = std::max(cfg_.prefill_chunk, kDsparkBlockSize);
+    const int ml = weights_.moe_loc;
+    const int vl = weights_.vocab_loc;
+
+    bool alloc_ok = true;
+    for (int L = 0; L < kDsparkLayers; ++L) {
+        alloc_ok &= ok(cudaMalloc(&dw->d_kv_ring[L], static_cast<size_t>(DsparkWorkspace::kRingCap) * (kKvLoraRank + kQkRopeDim) * 2));
+        if (alloc_ok) cudaMemset(dw->d_kv_ring[L], 0, static_cast<size_t>(DsparkWorkspace::kRingCap) * (kKvLoraRank + kQkRopeDim) * 2);
+    }
+    alloc_ok &= ok(cudaMalloc(&dw->d_concat,   static_cast<size_t>(mc) * (3 * kHidden) * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_th,       static_cast<size_t>(mc) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_x,        static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_norm,     static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_attn,     static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_sh_gu,    static_cast<size_t>(kDsparkBlockSize) * (2 * ml) * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_sh_mid,   static_cast<size_t>(kDsparkBlockSize) * ml * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_sh_out,   static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_moe_out,  static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_pre_h,    static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
+    alloc_ok &= ok(cudaMalloc(&dw->d_blk_toks, static_cast<size_t>(kDsparkBlockSize) * sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_prev_tok, sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_logits,   static_cast<size_t>(kDsparkBlockSize) * vl * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_slot_log, static_cast<size_t>(vl) * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_max_val,  sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_max_id,   sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_conf,     sizeof(float)));
+
+    if (!alloc_ok) {
+        dw->destroy();
+        delete dw;
+        if (err) *err = "Failed allocating DSpark GPU workspace";
+        return false;
+    }
+
+    dw->h_logits_loc.resize(vl);
+    dw->h_logits_full.resize(kVocab);
+    dw->h_probs.resize(kVocab);
+    dspark_ws_ = dw;
+    return true;
+}
+
+void Ling33Engine::dspark_destroy() {
+    if (dspark_ws_) {
+        dspark_ws_->destroy();
+        delete dspark_ws_;
+        dspark_ws_ = nullptr;
+    }
+}
+
+void Ling33Engine::dspark_reset() {
+    if (dspark_ws_) dspark_ws_->kv_len = 0;
+}
+
+void Ling33Engine::dspark_commit_taps(
+    const __nv_bfloat16* d_h55, const __nv_bfloat16* d_h63,
+    const __nv_bfloat16* d_h71, int n_tokens)
+{
+    if (!dspark_ws_ || !weights_.dspark.loaded || n_tokens <= 0) return;
+    auto* dw = dspark_ws_;
+    const auto& ds = weights_.dspark;
+
+    // 1. Fuse tapped backbone states [55, 63, 71] -> target_proj -> target_norm -> d_th [n_tokens, 4096]
+    kernels::launch_dspark_target_fuse_norm(
+        mxfp8_ws_, d_h55, d_h63, d_h71,
+        ds.target_proj_fp8, ds.target_proj, ds.target_norm,
+        dw->d_concat, dw->d_th, n_tokens, stream_);
+
+    // 2. Write committed target KV directly into all 3 DSpark layers' SWA-2048 rings!
+    for (int L = 0; L < kDsparkLayers; ++L) {
+        const auto& dl = ds.layers[L];
+        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_th, dl.qkvg_fp8, dl.qkvg_bf16, mla_sc_.d_qkvg, n_tokens, stream_);
+        kernels::launch_mla_kv_write_rope(
+            mla_sc_.d_qkvg, dl.q_a_norm, dl.kv_a_norm,
+            mla_sc_.d_q_norm, dw->d_kv_ring[L],
+            nullptr, dw->kv_len, n_tokens, weights_.h_loc,
+            DsparkWorkspace::kRingCap, stream_);
+    }
+    dw->kv_len += n_tokens;
+}
+
+// Fast Skeleton SAM suffix match over token history (O(1) scan of last 4096 tokens!)
+static int skeleton_sam_match(const std::vector<int32_t>& history, int32_t anchor, int max_k, std::vector<int32_t>& out) {
+    const int n = static_cast<int>(history.size());
+    if (n < 6 || max_k <= 0) return 0;
+    const int scan_beg = std::max(0, n - 4096);
+    int best_len = 0, best_pos = -1;
+    for (int i = n - 2; i >= scan_beg + 2; --i) {
+        if (history[i] != anchor) continue;
+        int m = 1;
+        while (m < 8 && (i - m) >= 0 && (n - 1 - m) >= 0 && history[i - m] == history[n - 1 - m]) ++m;
+        if (m >= 4 && m > best_len && i + 1 < n) {
+            best_len = m;
+            best_pos = i + 1;
+            if (best_len >= 6) break;
+        }
+    }
+    if (best_pos < 0) return 0;
+    const int take = std::min(max_k, n - best_pos);
+    out.resize(take);
+    for (int k = 0; k < take; ++k) out[k] = history[best_pos + k];
+    return take;
+}
+
+bool Ling33Engine::dspark_propose(
+    int32_t anchor_tok,
+    const std::vector<int32_t>& history,
+    int draft_k,
+    float temperature, float top_p, uint64_t& rng_state,
+    std::vector<int32_t>& out_draft_toks,
+    std::vector<float>* out_draft_probs)
+{
+    out_draft_toks.clear();
+    if (out_draft_probs) out_draft_probs->clear();
+    if (!dspark_ws_ || !weights_.dspark.loaded || draft_k <= 0) return true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int K = std::min(draft_k, kDsparkMaxDraft);
+
+    // 1. Greedy fast-path: check Skeleton SAM exact suffix match (0.00 ms GPU cost!)
+    if (temperature <= 0.0f && out_draft_probs == nullptr) {
+        std::vector<int32_t> sam_draft;
+        const int sam_n = skeleton_sam_match(history, anchor_tok, K, sam_draft);
+        if (sam_n >= 3) {
+            out_draft_toks = std::move(sam_draft);
+            // Keep ranks synchronized in TP=2!
+            if (comm_.is_distributed()) {
+                int32_t hdr[2] = {1, static_cast<int32_t>(out_draft_toks.size())};
+                comm_.bcast_ctrl(hdr, sizeof(hdr));
+                comm_.bcast_ctrl(out_draft_toks.data(), out_draft_toks.size() * sizeof(int32_t));
+            }
+            return true;
+        }
+        if (comm_.is_distributed()) {
+            int32_t hdr[2] = {0, 0};
+            comm_.bcast_ctrl(hdr, sizeof(hdr));
+        }
+    }
+
+    auto* dw = dspark_ws_;
+    const auto& ds = weights_.dspark;
+    constexpr int B = kDsparkBlockSize; // 5: [anchor, gMASK, gMASK, gMASK, gMASK]
+
+    int32_t h_blk[B] = {anchor_tok, kMaskTokId, kMaskTokId, kMaskTokId, kMaskTokId};
+    cudaMemcpyAsync(dw->d_blk_toks, h_blk, sizeof(h_blk), cudaMemcpyHostToDevice, stream_);
+    kernels::launch_embed_lookup(weights_.embed_tokens, dw->d_blk_toks, dw->d_x, B, kHidden, stream_);
+
+    // 2. Run 3 DSpark layers (non-causal 5-token block over SWA-2048 committed KV!)
+    for (int L = 0; L < kDsparkLayers; ++L) {
+        const auto& dl = ds.layers[L];
+        kernels::launch_rmsnorm(dw->d_x, dl.input_norm, dw->d_norm, B, kHidden, kRmsNormEps, stream_);
+
+        // MLA QKV + temporary block KV write at [dw->kv_len .. dw->kv_len + B - 1]
+        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_norm, dl.qkvg_fp8, dl.qkvg_bf16, mla_sc_.d_qkvg, B, stream_);
+        kernels::launch_mla_kv_write_rope(
+            mla_sc_.d_qkvg, dl.q_a_norm, dl.kv_a_norm,
+            mla_sc_.d_q_norm, dw->d_kv_ring[L],
+            nullptr, dw->kv_len, B, weights_.h_loc,
+            DsparkWorkspace::kRingCap, stream_);
+        kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_q_norm, dl.q_b_fp8, dl.q_b_bf16, mla_sc_.d_q_full, B, stream_);
+        kernels::launch_mla_q_rope_absorb(
+            mxfp8_ws_.cublas, mla_sc_.d_q_full, dl.w_kc,
+            mla_sc_.d_q_abs, mla_sc_.d_q_rope,
+            nullptr, dw->kv_len, B, weights_.h_loc, stream_);
+        kernels::launch_flash_mla_absorbed(
+            mla_sc_.d_q_abs, mla_sc_.d_q_rope, dw->d_kv_ring[L], nullptr,
+            mla_sc_.d_o_lat, mla_sc_,
+            nullptr, dw->kv_len, B, weights_.h_loc,
+            DsparkWorkspace::kRingCap, /*non_causal_block=*/true, stream_);
+        kernels::launch_mla_v_absorb_and_gate(
+            mxfp8_ws_.cublas, mla_sc_.d_o_lat, dl.w_vc, mla_sc_.d_qkvg,
+            mla_sc_.d_o_proj, B, weights_.h_loc, stream_);
+        kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_o_proj, dl.dense_fp8, dl.dense_bf16, dw->d_attn, B, stream_);
+
+        // Fused AllReduce + Residual + Post-Attn RMSNorm
+        comm_.allreduce_residual_norm_bf16(
+            dw->d_attn, nullptr, dw->d_x,
+            reinterpret_cast<const __nv_bfloat16*>(dl.post_attn_norm),
+            dw->d_norm, B, kHidden, kRmsNormEps, stream_);
+
+        // Shared Expert + Routed 128E top-4 JANGT MoE
+        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_norm, dl.sh_gu_fp8, dl.sh_gu_bf16, dw->d_sh_gu, B, stream_);
+        kernels::launch_clamped_swiglu_split(dw->d_sh_gu, dw->d_sh_mid, B, weights_.moe_loc, 0.0f, stream_);
+        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_sh_mid, dl.sh_dn_fp8, dl.sh_dn_bf16, dw->d_sh_out, B, stream_);
+
+        kernels::launch_moe_router(
+            dw->d_norm, dl.router_w, dl.router_bias,
+            moe_sc_.d_route_ids, moe_sc_.d_route_w,
+            B, kDsparkExperts, kDsparkTopK, /*n_groups=*/1, /*topk_groups=*/1, 1.0f, stream_);
+        kernels::launch_ling33_moe(
+            dw->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
+            dl.exp_gate, dl.exp_up, dl.exp_down,
+            dw->d_moe_out, moe_sc_, B, kDsparkTopK, 0.0f, stream_);
+
+        // Fused [moe_out + sh_out] -> AllReduce -> dw->d_x += sum (no norm yet)
+        comm_.allreduce_residual_norm_bf16(
+            dw->d_moe_out, dw->d_sh_out, dw->d_x,
+            nullptr, nullptr, B, kHidden, kRmsNormEps, stream_);
+    }
+
+    // 3. Save pre-norm hidden for DSparkConfidenceHead, apply final_norm, compute base LM logits [B, vocab_loc]
+    cudaMemcpyAsync(dw->d_pre_h, dw->d_x, static_cast<size_t>(B) * kHidden * 2, cudaMemcpyDeviceToDevice, stream_);
+    kernels::launch_rmsnorm(dw->d_x, ds.final_norm, dw->d_norm, B, kHidden, kRmsNormEps, stream_);
+    kernels::launch_q8_lm_head(dw->d_norm, weights_.lm_head_q8, dw->d_logits, B, stream_);
+
+    // 4. Autoregressive Markov + Confidence decoding across draft slots s = 0 .. K-1
+    //    (Slot s predicts draft[s] from base logits[s] + markov(prev_tok))
+    int32_t prev_tok = anchor_tok;
+    const int vl = weights_.vocab_loc;
+
+    for (int s = 0; s < K; ++s) {
+        // Copy base logits[s] -> d_slot_log & add VanillaMarkov residual
+        cudaMemcpyAsync(dw->d_slot_log, dw->d_logits + static_cast<size_t>(s) * vl,
+                        static_cast<size_t>(vl) * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(dw->d_prev_tok, &prev_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        kernels::launch_dspark_markov_add(dw->d_slot_log, dw->d_prev_tok, ds.markov_w1, ds.markov_w2, 1, vl, stream_);
+
+        // Confidence check on slots s >= 1 (always draft at least 1 token!)
+        float conf = 1.0f;
+        if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && ds.conf_proj) {
+            kernels::launch_dspark_confidence(
+                dw->d_pre_h + static_cast<size_t>(s) * kHidden,
+                dw->d_prev_tok, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf, 1, stream_);
+            cudaMemcpyAsync(&conf, dw->d_conf, sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        }
+
+        int32_t tok = 0;
+        if (temperature <= 0.0f && out_draft_probs == nullptr) {
+            kernels::launch_argmax_f32_local(dw->d_slot_log, dw->d_max_val, dw->d_max_id, 1, vl, weights_.vocab_start, stream_);
+            float lv = 0.0f; int32_t li = 0;
+            cudaMemcpyAsync(&lv, dw->d_max_val, 4, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(&li, dw->d_max_id,  4, cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            if (comm_.is_distributed()) {
+                struct { float v; int32_t i; } loc{lv, li}, peer{};
+                comm_.exchange_small(&loc, &peer, sizeof(loc));
+                tok = (peer.v > loc.v || (peer.v == loc.v && peer.i < loc.i)) ? peer.i : loc.i;
+            } else {
+                tok = li;
+            }
+        } else {
+            cudaMemcpyAsync(dw->h_logits_loc.data(), dw->d_slot_log, static_cast<size_t>(vl) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            if (comm_.is_distributed()) {
+                std::vector<float> peer_log(vl);
+                comm_.exchange_small(dw->h_logits_loc.data(), peer_log.data(), static_cast<size_t>(vl) * sizeof(float));
+                if (cfg_.rank == 0) {
+                    std::memcpy(dw->h_logits_full.data(),      dw->h_logits_loc.data(), vl * sizeof(float));
+                    std::memcpy(dw->h_logits_full.data() + vl, peer_log.data(),         vl * sizeof(float));
+                }
+            } else {
+                std::memcpy(dw->h_logits_full.data(), dw->h_logits_loc.data(), vl * sizeof(float));
+            }
+            if (cfg_.rank == 0) {
+                sampling_probs(dw->h_logits_full.data(), kVocab, temperature, -1, top_p, dw->h_probs.data());
+                tok = draw_token(dw->h_probs.data(), kVocab, rng_state);
+                if (out_draft_probs) {
+                    out_draft_probs->insert(out_draft_probs->end(), dw->h_probs.begin(), dw->h_probs.end());
+                }
+            }
+            if (comm_.is_distributed()) comm_.bcast_ctrl(&tok, sizeof(tok));
+        }
+
+        if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && conf < cfg_.dspark_conf_stop) break;
+        out_draft_toks.push_back(tok);
+        prev_tok = tok;
+        if (is_stop_token(tok)) break;
+    }
+
+    if (cfg_.profile_layers) {
+        prof_.dspark_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return true;
+}
+
+} // namespace ling33

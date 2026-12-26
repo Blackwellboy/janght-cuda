@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# ============================================================================
+# ling33spark — Ergonomic 1x / 2x DGX Spark Launcher for Ling-3.3-flash
+#               Supports Ling-3.3-JANGT1.5 (1x) and Ling-3.3-JANGHT3.0 (2x)
+#               Dual-rail 400GbE ConnectX-7 RoCEv2 (zero NCCL) + Bundled DSpark
+# ============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BIN_DIR="${LING33_BIN_DIR:-$ROOT_DIR/build}"
+STATE_DIR="${LING33_STATE_DIR:-$HOME/.ling33spark}"
+mkdir -p "$STATE_DIR"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  ling33spark start --pack <dir> [--tp 1|2] [--peer-host <ssh_host>] [--peer-ip <rank0_ip>]
+                    [--port 8000] [--comm-port 29833] [--ib-devs <r0_d0,r0_d1>]
+                    [--peer-ib-devs <r1_d0,r1_d1>] [--max-ctx 65536] [--draft-k 4]
+                    [--model-name <name>] [--no-dspark] [--no-graphs] [--no-thinking]
+  ling33spark stop
+  ling33spark restart
+  ling33spark status
+EOF
+}
+
+cmd="${1:-}"
+if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
+    usage
+    exit 0
+fi
+shift
+
+stop_cluster() {
+    if [[ -f "$STATE_DIR/server.pid" ]]; then
+        local pid
+        pid="$(cat "$STATE_DIR/server.pid")"
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 30); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        kill -9 "$pid" 2>/dev/null || true
+        rm -f "$STATE_DIR/server.pid"
+    fi
+    if [[ -f "$STATE_DIR/peer_host" ]]; then
+        local ph
+        ph="$(cat "$STATE_DIR/peer_host")"
+        ssh -o BatchMode=yes "$ph" "pkill -f ling33_worker || true" 2>/dev/null || true
+        rm -f "$STATE_DIR/peer_host"
+    fi
+    echo "[ling33spark] stopped"
+}
+
+check_status() {
+    local port="8000"
+    [[ -f "$STATE_DIR/port" ]] && port="$(cat "$STATE_DIR/port")"
+    local body
+    if ! body="$(curl -fs --noproxy '*' --max-time 5 "http://127.0.0.1:${port}/health" 2>/dev/null)"; then
+        echo "[ling33spark] unhealthy (no response on 127.0.0.1:${port})"
+        return 1
+    fi
+    if [[ "$body" != *'"status":"ok"'* ]]; then
+        echo "[ling33spark] unhealthy response: $body"
+        return 1
+    fi
+    echo "[ling33spark] healthy: $body"
+    return 0
+}
+
+case "$cmd" in
+    stop)
+        stop_cluster
+        exit 0
+        ;;
+    status)
+        check_status
+        exit $?
+        ;;
+    restart)
+        if [[ ! -f "$STATE_DIR/args" || ! -f "$STATE_DIR/cwd" ]]; then
+            echo "[ling33spark] no previous start state found in $STATE_DIR" >&2
+            exit 1
+        fi
+        saved_cwd="$(cat "$STATE_DIR/cwd")"
+        mapfile -t saved_args < "$STATE_DIR/args"
+        stop_cluster
+        cd "$saved_cwd"
+        exec "$0" start "${saved_args[@]}"
+        ;;
+    start)
+        ;;
+    *)
+        echo "[ling33spark] unknown command: $cmd" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
+
+ORIG_ARGS=("$@")
+PACK_DIR=""
+TP=1
+PEER_HOST=""
+PEER_IP=""
+PORT=8000
+COMM_PORT=29833
+IB_DEVS="rocep1s0f0,roceP2p1s0f0"
+PEER_IB_DEVS="rocep1s0f1,roceP2p1s0f1"
+MAX_CTX=65536
+DRAFT_K=4
+MODEL_NAME="Ling-3.3-flash"
+EXTRA_SERVE=()
+EXTRA_WORKER=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --pack)         PACK_DIR="$2"; shift 2 ;;
+        --tp)           TP="$2"; shift 2 ;;
+        --peer-host)    PEER_HOST="$2"; shift 2 ;;
+        --peer-ip)      PEER_IP="$2"; shift 2 ;;
+        --port)         PORT="$2"; shift 2 ;;
+        --comm-port)    COMM_PORT="$2"; shift 2 ;;
+        --ib-devs)      IB_DEVS="$2"; shift 2 ;;
+        --peer-ib-devs) PEER_IB_DEVS="$2"; shift 2 ;;
+        --max-ctx)      MAX_CTX="$2"; shift 2 ;;
+        --draft-k)      DRAFT_K="$2"; shift 2 ;;
+        --model-name)   MODEL_NAME="$2"; shift 2 ;;
+        --no-dspark)    EXTRA_SERVE+=(--no-dspark); EXTRA_WORKER+=(--no-dspark); shift ;;
+        --no-graphs)    EXTRA_SERVE+=(--no-graphs); EXTRA_WORKER+=(--no-graphs); shift ;;
+        --no-thinking)  EXTRA_SERVE+=(--no-thinking); shift ;;
+        *)              echo "[ling33spark] unknown option: $1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+if [[ -z "$PACK_DIR" ]]; then
+    echo "[ling33spark] --pack <dir> is required" >&2
+    exit 1
+fi
+PACK_DIR="$(realpath "$PACK_DIR")"
+
+stop_cluster >/dev/null 2>&1 || true
+
+printf '%s\n' "${ORIG_ARGS[@]}" > "$STATE_DIR/args"
+pwd > "$STATE_DIR/cwd"
+echo "$PORT" > "$STATE_DIR/port"
+
+if [[ "$TP" -eq 2 ]]; then
+    if [[ -z "$PEER_HOST" || -z "$PEER_IP" ]]; then
+        echo "[ling33spark] --tp 2 requires --peer-host and --peer-ip" >&2
+        exit 1
+    fi
+    echo "$PEER_HOST" > "$STATE_DIR/peer_host"
+    nohup "$BIN_DIR/ling33_serve" \
+        --pack "$PACK_DIR" --tp 2 --port "$PORT" --comm-port "$COMM_PORT" \
+        --ib-devs "$IB_DEVS" --max-ctx "$MAX_CTX" --draft-k "$DRAFT_K" \
+        --model-name "$MODEL_NAME" "${EXTRA_SERVE[@]}" \
+        > "$STATE_DIR/rank0.log" 2>&1 &
+    echo $! > "$STATE_DIR/server.pid"
+    sleep 0.5
+    ssh -o BatchMode=yes "$PEER_HOST" \
+        "nohup '$BIN_DIR/ling33_worker' --pack '$PACK_DIR' --tp 2 --rank 1 --peer '$PEER_IP' --port '$COMM_PORT' --ib-devs '$PEER_IB_DEVS' --max-ctx '$MAX_CTX' ${EXTRA_WORKER[*]:-} > '$STATE_DIR/rank1.log' 2>&1 </dev/null &"
+else
+    nohup "$BIN_DIR/ling33_serve" \
+        --pack "$PACK_DIR" --tp 1 --port "$PORT" \
+        --max-ctx "$MAX_CTX" --draft-k "$DRAFT_K" \
+        --model-name "$MODEL_NAME" "${EXTRA_SERVE[@]}" \
+        > "$STATE_DIR/rank0.log" 2>&1 &
+    echo $! > "$STATE_DIR/server.pid"
+fi
+
+echo "[ling33spark] waiting for health on 127.0.0.1:${PORT}..."
+for _ in $(seq 1 120); do
+    if check_status >/dev/null 2>&1; then
+        check_status
+        exit 0
+    fi
+    sleep 1
+done
+echo "[ling33spark] timed out waiting for server; tail of $STATE_DIR/rank0.log:" >&2
+tail -n 30 "$STATE_DIR/rank0.log" >&2 || true
+exit 1
