@@ -141,7 +141,7 @@ int main() {
         {"role":"user","content":[{"type":"text","text":"HEL\"LO] "},{"type":"image_url","image_url":{"url":"x","text":{"text":"no"}}},{"text":"WORLD","type":"text"}]}]})");
     CHECK(has(p, "<|system|>BE BRIEF<|user|>HEL\"LO] WORLD<|assistant|>"), "prompt was: %s", p.c_str());
     p = prompt(R"({"messages":[{"role":"user","content":[]},{"role":"assistant","content":null},{"role":"user","content":"plain"}]})");
-    CHECK(has(p, "<|user|><|assistant|><|user|>plain<|assistant|>"), "prompt was: %s", p.c_str());
+    CHECK(has(p, "<|user|><|assistant|><think></think><|user|>plain<|assistant|>"), "prompt was: %s", p.c_str());
 
     // The body arrives whatever the case of the header names, and also in chunks.
     const std::string b = R"({"messages":[{"role":"user","content":"HELLO THERE"}]})";
@@ -184,10 +184,27 @@ int main() {
     p = prompt(R"({"prompt":["Once"," upon"],"max_tokens":7})", "/v1/completions");
     CHECK(p == "Once upon" && g_sp.max_tokens == 7, "prompt list: '%s'", p.c_str());
 
+    // Earlier assistant turns have exactly one thinking span, even before a tool call.
+    for (const char* msg : {R"("content":"answer","reasoning_content":"plan")",
+                            R"("content":"<think>plan</think>answer")"}) {
+        p = prompt(std::string(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant",)") +
+                   msg + R"(},{"role":"user","content":"more"}]})");
+        CHECK(has(p, "<|user|>go<|assistant|><think>plan</think>answer<|user|>more"), "history: %s", p.c_str());
+    }
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},
+                 {"type":"text","text":"answer"}]},{"role":"user","content":"more"}]})", "/v1/messages");
+    CHECK(has(p, "<|assistant|><think>plan</think>answer<|user|>more"), "thinking block: %s", p.c_str());
+
+    // One observation per run of results. A new turn starts a new observation.
+    p = prompt(R"({"messages":[{"role":"tool","content":"A"},{"role":"tool","content":"B"},
+                {"role":"user","content":"again"},{"role":"tool","content":"C"}]})");
+    CHECK(has(p, "<|observation|><tool_response>A</tool_response><tool_response>B</tool_response>"
+                 "<|user|>again<|observation|><tool_response>C</tool_response>"), "grouped results: %s", p.c_str());
+
     // The model's own tool calls stay in the history, before their results.
-    const std::string turn = "<|assistant|>Looking.<tool_call>read<arg_key>path</arg_key><arg_value>a \"b\"</arg_value><arg_key>n</arg_key>"
+    const std::string turn = "<|assistant|><think></think>Looking.<tool_call>read<arg_key>path</arg_key><arg_value>a \"b\"</arg_value><arg_key>n</arg_key>"
         "<arg_value>5</arg_value></tool_call><tool_call>ls</tool_call><|observation|><tool_response>AAA</tool_response>"
-        "<|observation|><tool_response>BBB</tool_response>";
+        "<tool_response>BBB</tool_response>";
     p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","tool_calls":[
         {"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a \\\"b\\\"\",\"n\":5}"}},
         {"id":"c2","type":"function","function":{"name":"ls","arguments":"{}"}}],"content":"Looking."},
@@ -212,7 +229,7 @@ int main() {
         const size_t at = first.find("\"id\":\"resp_") + 5;
         p = prompt("{\"previous_response_id\":" + first.substr(at, first.find('"', at + 1) + 1 - at) +
                    R"(,"input":[{"type":"function_call_output","call_id":"c","output":"AAA"}]})", "/v1/responses");
-        CHECK(has(p, "<|user|>go<|assistant|>Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call><|observation|>"
+        CHECK(has(p, "<|user|>go<|assistant|><think></think>Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call><|observation|>"
                      "<tool_response>AAA</tool_response>"), "stored history (stream %s) was: %s", stream, p.c_str());
     }
 

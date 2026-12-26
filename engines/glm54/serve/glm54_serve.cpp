@@ -1132,6 +1132,7 @@ private:
 struct ChatMsg {
     std::string role;
     std::string content;
+    std::string reasoning{};
 };
 
 struct StoredResponse {
@@ -1145,7 +1146,7 @@ struct StoredResponse {
     static size_t compute_bytes(const StoredResponse& e) noexcept {
         size_t b = sizeof(StoredResponse) + e.id.size() + e.response_json.size() + e.instructions.size();
         for (const auto& m : e.clean_messages) {
-            b += sizeof(ChatMsg) + m.role.size() + m.content.size();
+            b += sizeof(ChatMsg) + m.role.size() + m.content.size() + m.reasoning.size();
         }
         return b;
     }
@@ -1472,6 +1473,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
                     else if (mk == "content") parse_text(body, i, cm.content);
+                    else if (mk == "reasoning_content" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.reasoning);
                     else {
                         const size_t at = i;
                         skip_jval(body, i);
@@ -1764,7 +1766,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                 if (body[p] == ',') { ++p; continue; }
                                 if (body[p] != '{') { const size_t at = p; skip_jval(body, p); if (p == at) ++p; continue; }
                                 ++p;
-                                std::string btype, btext, bcontent, bname, binput;
+                                std::string btype, btext, bcontent, bname, binput, thought;
                                 while (p < i) {
                                     skip_ws(body, p);
                                     if (p >= i || body[p] == '}') { if (p < i) ++p; break; }
@@ -1776,6 +1778,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     skip_ws(body, p);
                                     if (bk == "type") parse_jstr(body, p, btype);
                                     else if (bk == "text") parse_jstr(body, p, btext);
+                                    else if (bk == "thinking" && p < i && body[p] == '"') parse_jstr(body, p, thought);
                                     else if (bk == "content") parse_text(body, p, bcontent);
                                     else if (bk == "name") parse_jstr(body, p, bname);
                                     else {
@@ -1788,6 +1791,8 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                 if (btype == "tool_result") {
                                     r.messages.push_back({"tool", std::move(bcontent)}); // one message a result; text beside them stays the user's
                                     has_results = true;
+                                } else if (btype == "thinking") {
+                                    cm.reasoning += thought;
                                 } else if (btype == "tool_use") {
                                     cm.content += tool_call_text(bname, binput);
                                 } else if (!btext.empty()) {
@@ -1846,11 +1851,23 @@ static std::string format_glm54_chat(const ParsedReq& req) {
                "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
                "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
     }
+    bool in_results = false;
     for (const auto& m : req.messages) {
         if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
         else if (m.role == "user")      out += "<|user|>" + m.content;
-        else if (m.role == "assistant") out += "<|assistant|>" + m.content;
-        else if (m.role == "tool")      out += "<|observation|><tool_response>" + m.content + "</tool_response>";
+        else if (m.role == "assistant") {
+            // The template includes the thinking span even on turns with no reasoning.
+            out += "<|assistant|>";
+            if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && m.content.find("</think>") != std::string::npos)
+                out += m.content;
+            else
+                out += "<think>" + m.reasoning + "</think>" + m.content;
+        }
+        else if (m.role == "tool") {
+            if (!in_results) out += "<|observation|>";
+            out += "<tool_response>" + m.content + "</tool_response>";
+        }
+        in_results = m.role == "tool";
     }
     out += req.enable_thinking ? "<|assistant|><think>" : "<|assistant|><think></think>";
     return out;
