@@ -1123,6 +1123,8 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
     }
 
     ::close(lfd);
+    // A request that is reading a long prompt only notices the stop at its next token. The engine must outlive it.
+    { std::lock_guard<std::mutex> lk(state.eng_mu); }
     for (int w = 0; w < 200 && state.active_conns.load(std::memory_order_relaxed) > 0; ++w) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
