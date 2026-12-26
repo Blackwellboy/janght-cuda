@@ -852,6 +852,25 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
     return true;
 }
 
+// On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand
+static size_t reclaimable_free_bytes() {
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return 0;
+    int dev = 0, unified = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess || !unified) return free_b;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+        }
+        std::fclose(f);
+        free_b = std::max<size_t>(free_b, static_cast<size_t>(kb) * 1024ULL);
+    }
+    return free_b;
+}
+
 bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string* err) {
     if (d_dp_arena_) { cudaFree(d_dp_arena_); d_dp_arena_ = nullptr; dp_bytes_ = 0; }
     if (tp_world_ <= 1 || !layers[0].attn.qkvl_mx.valid()) return true;
@@ -860,8 +879,7 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     if (dp_env && std::atoi(dp_env) == 0) return true;
 
     // Check UMA RAM headroom across all ranks (requires >= 14 GiB free so >= 8 GiB remains for KV cache!)
-    size_t free_b = 0, tot_b = 0;
-    cudaMemGetInfo(&free_b, &tot_b);
+    const size_t free_b = reclaimable_free_bytes();
     uint32_t my_ok = (free_b >= (14ULL << 30)) ? 1u : 0u;
     uint32_t all_ok[comm::kMaxWorld]{};
     if (!comm.allgather_small(&my_ok, all_ok, sizeof(uint32_t))) {
