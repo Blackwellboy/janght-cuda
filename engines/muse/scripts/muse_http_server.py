@@ -1711,11 +1711,16 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------------
     def _handle_openai_completions(self, body: Dict[str, Any]) -> None:
         prompt = body.get("prompt", "")
+        if isinstance(prompt, list) and prompt and not isinstance(prompt[0], int):
+            if len(prompt) > 1:
+                self._send_json(400, {"error": {"message": "Batched prompts are not supported, send one per request", "type": "invalid_request_error"}})
+                return
+            prompt = prompt[0]
         if isinstance(prompt, list):
-            if prompt and isinstance(prompt[0], int):
-                prompt_ids = [int(x) for x in prompt]
-            else:
-                prompt_ids = self.state.encode_raw(str(prompt[0]) if prompt else "")
+            if not all(isinstance(x, int) for x in prompt):
+                self._send_json(400, {"error": {"message": "prompt must be a string or a list of token IDs", "type": "invalid_request_error"}})
+                return
+            prompt_ids = [int(x) for x in prompt]
         else:
             prompt_ids = self.state.encode_raw(str(prompt))
 
