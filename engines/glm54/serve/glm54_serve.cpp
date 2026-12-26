@@ -16,6 +16,7 @@
 // ============================================================================
 
 #include "glm54_capi.h"
+#include "glm54_unicode.h"
 #include "glm54_config.h"
 #include "glm54_json_fsm.h"
 
@@ -570,6 +571,29 @@ public:
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
         special_trie_.build(special_list_);
 
+        // Read only model.ignore_merges. A vocabulary entry or nested
+        // field with the same name is not a tokenizer option.
+        auto member = [&](size_t pos, const char* name) -> size_t {
+            if (pos == std::string::npos) return pos;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != '{') return std::string::npos;
+            for (;;) {
+                skip_ws(s, pos);
+                std::string key;
+                if (!parse_jstr(s, pos, key)) break;
+                skip_ws(s, pos);
+                if (pos >= s.size() || s[pos++] != ':') break;
+                skip_ws(s, pos);
+                if (key == name) return pos;
+                if (!skip_jval(s, pos)) break;
+                skip_ws(s, pos);
+                if (pos >= s.size() || s[pos++] != ',') break;
+            }
+            return std::string::npos;
+        };
+        const size_t flag = member(member(0, "model"), "ignore_merges");
+        ignore_merges_ = flag != std::string::npos && s.compare(flag, 4, "true") == 0;
+
         // 2. Parse model.vocab
         size_t mpos = s.find("\"model\"");
         size_t vpos = (mpos != std::string::npos) ? s.find("\"vocab\"", mpos) : s.find("\"vocab\"");
@@ -735,6 +759,16 @@ private:
 
     void bpe_chunk(const std::string& chunk, std::vector<int32_t>& out) const {
         if (chunk.empty()) return;
+        if (ignore_merges_) {
+            std::string whole;
+            whole.reserve(chunk.size());
+            for (unsigned char b : chunk) whole += byte_to_utf8_[b];
+            const auto it = piece_to_id_.find(whole);
+            if (it != piece_to_id_.end()) {
+                out.push_back(it->second);
+                return;
+            }
+        }
         std::vector<std::string> syms;
         syms.reserve(chunk.size());
         for (unsigned char b : chunk) syms.push_back(byte_to_utf8_[b]);
@@ -773,10 +807,39 @@ private:
         }
     }
 
-    void encode_plain(const std::string& text, std::vector<int32_t>& out) const {
+    void encode_plain(const std::string& bytes, std::vector<int32_t>& out) const {
+        // Keep ASCII (including contractions) verbatim. Give each other
+        // character one class byte, so the same matcher counts characters.
+        std::string classes;
+        std::vector<size_t> offsets;
+        const size_t first = std::find_if(bytes.begin(), bytes.end(),
+            [](unsigned char c) { return c >= 0x80; }) - bytes.begin();
+        if (first < bytes.size()) {
+            classes.assign(bytes, 0, first);
+            for (size_t i = first; i < bytes.size();) {
+                offsets.push_back(i);
+                const auto b = static_cast<unsigned char>(bytes[i]);
+                if (b < 0x80) { classes.push_back(bytes[i++]); continue; }
+                size_t len = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+                uint32_t cp = b & (0x7F >> len);
+                for (size_t k = 1; k < len; ++k) {
+                    if (i+k >= bytes.size() || (bytes[i+k] & 0xC0) != 0x80) { len = 1; break; }
+                    cp = (cp << 6) | (bytes[i+k] & 0x3F);
+                }
+                classes.push_back(len == 1 ? '.' : split_class(cp));
+                i += len;
+            }
+            offsets.push_back(bytes.size());
+        }
+        const auto& text = offsets.empty() ? bytes : classes;
+        auto offset = [&](size_t i) { return i <= first ? i : offsets[i-first]; };
+        auto emit = [&](size_t i, size_t count) {
+            bpe_chunk(bytes.substr(offset(i), offset(i + count) - offset(i)), out);
+        };
+
         // Exact GLM-5.4 / cl100k_base pre-tokenizer regex:
         // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-        auto is_letter = [](unsigned char c) { return std::isalpha(c) || c >= 0x80; };
+        auto is_letter = [](unsigned char c) { return std::isalpha(c) != 0; };
         auto is_digit  = [](unsigned char c) { return std::isdigit(c) != 0; };
         auto is_ws     = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; };
         auto is_nl     = [](unsigned char c) { return c == '\n' || c == '\r'; };
@@ -789,28 +852,28 @@ private:
                 char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i + 1])));
                 char c2 = (i + 2 < n) ? static_cast<char>(std::tolower(static_cast<unsigned char>(text[i + 2]))) : '\0';
                 if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                    bpe_chunk(text.substr(i, 2), out); i += 2; continue;
+                    emit(i, 2); i += 2; continue;
                 }
                 if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                    bpe_chunk(text.substr(i, 3), out); i += 3; continue;
+                    emit(i, 3); i += 3; continue;
                 }
             }
             // 2. [^\r\n\p{L}\p{N}]?\p{L}+
             if (is_letter(c)) {
                 size_t j = i + 1;
                 while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
-                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+                emit(i, j - i); i = j; continue;
             }
             if (!is_nl(c) && !is_digit(c) && i + 1 < n && is_letter(static_cast<unsigned char>(text[i + 1]))) {
                 size_t j = i + 2;
                 while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
-                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+                emit(i, j - i); i = j; continue;
             }
             // 3. \p{N}{1,3} (NO leading space!)
             if (is_digit(c)) {
                 size_t j = i + 1;
                 while (j < n && j - i < 3 && is_digit(static_cast<unsigned char>(text[j]))) ++j;
-                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+                emit(i, j - i); i = j; continue;
             }
             // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
             if ((!is_ws(c) && !is_letter(c) && !is_digit(c)) ||
@@ -824,7 +887,7 @@ private:
                     ++j;
                 }
                 while (j < n && is_nl(static_cast<unsigned char>(text[j]))) ++j;
-                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+                emit(i, j - i); i = j; continue;
             }
             // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
             if (is_ws(c)) {
@@ -836,19 +899,20 @@ private:
                 }
                 if (last_nl != std::string::npos) {
                     size_t end_nl = last_nl + 1;
-                    bpe_chunk(text.substr(i, end_nl - i), out); i = end_nl; continue;
+                    emit(i, end_nl - i); i = end_nl; continue;
                 }
                 if (j < n && j - i > 1) {
                     // \s+(?!\S): leave last space for the next token!
-                    bpe_chunk(text.substr(i, (j - 1) - i), out); i = j - 1; continue;
+                    emit(i, (j - 1) - i); i = j - 1; continue;
                 }
-                bpe_chunk(text.substr(i, j - i), out); i = j; continue;
+                emit(i, j - i); i = j; continue;
             }
-            bpe_chunk(text.substr(i, 1), out);
+            emit(i, 1);
             ++i;
         }
     }
 
+    bool ignore_merges_ = false;
     std::string byte_to_utf8_[256];
     std::unordered_map<std::string, uint8_t> utf8_to_byte_;
     std::unordered_map<std::string, int32_t> piece_to_id_;
