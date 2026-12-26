@@ -258,9 +258,10 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     });
     let ack = match state
         .driver
-        .submit_with_masker(spec, prompt_ids, prepared_images, masker)
+        .submit_checked(spec, prompt_ids, prepared_images, masker, stream.queued_peer_check())
     {
         Ok(a) => a,
+        Err(_) if stream.is_peer_closed() => return,
         Err(rc) => {
             let (st, msg) = map_openai_submit_error(rc);
             let _ = write_simple_error(stream, st, &msg).await;
@@ -1071,8 +1072,9 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
     } else {
         String::new()
     };
-    let ack = match state.driver.submit(spec, prompt_ids, Vec::new()) {
+    let ack = match state.driver.submit_checked(spec, prompt_ids, Vec::new(), None, stream.queued_peer_check()) {
         Ok(a) => a,
+        Err(_) if stream.is_peer_closed() => return,
         Err(rc) => {
             let (st, msg) = map_openai_submit_error(rc);
             let _ = write_simple_error(stream, st, &msg).await;

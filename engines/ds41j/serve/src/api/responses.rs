@@ -405,9 +405,10 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     });
     let ack = match state
         .driver
-        .submit_with_masker(spec, prompt_ids, prepared_images, masker)
+        .submit_checked(spec, prompt_ids, prepared_images, masker, stream.queued_peer_check())
     {
         Ok(a) => a,
+        Err(_) if stream.is_peer_closed() => return,
         Err(rc) => {
             let (st, msg) = map_openai_submit_error(rc);
             let _ = write_simple_error(stream, st, &msg).await;

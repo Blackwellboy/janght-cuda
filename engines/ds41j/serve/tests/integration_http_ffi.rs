@@ -1314,6 +1314,7 @@ async fn test_driver_goes_idle_after_cancel_without_a_final_event() {
 
 /// An engine whose submit does not return until the test lets it.
 struct StuckBackend {
+    submits: std::sync::atomic::AtomicUsize,
     inner: Arc<ScriptedBackend>,
     gate: (Mutex<bool>, std::sync::Condvar),
 }
@@ -1323,6 +1324,7 @@ impl EngineBackend for StuckBackend {
         self.inner.caps
     }
     fn submit(&self, spec: &SubmitSpec, prompt: &[i32], imgs: &[JanghtImageC]) -> Result<u32, i32> {
+        self.submits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut open = self.gate.0.lock().unwrap();
         while !*open {
             open = self.gate.1.wait(open).unwrap();
@@ -1350,6 +1352,7 @@ impl EngineBackend for StuckBackend {
 async fn test_requests_waiting_for_the_engine_do_not_hold_up_other_connections() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = Arc::new(StuckBackend {
+        submits: Default::default(),
         inner: ScriptedBackend::new(tok.encode_literal("ok"), true),
         gate: (Mutex::new(false), std::sync::Condvar::new()),
     });
@@ -1526,4 +1529,74 @@ async fn test_head_of_a_single_model_matches_get() {
         assert_eq!(head.2, "");
     }
     drv.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_queued_disconnect_skips_submit() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = Arc::new(StuckBackend {
+        submits: Default::default(),
+        inner: ScriptedBackend::new(tok.encode_literal("ok"), true),
+        gate: (Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    // Always release the engine, even if an assertion fails.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::clone(&backend);
+    let opener = std::thread::spawn(move || {
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+        *gate.gate.0.lock().unwrap() = true;
+        gate.gate.1.notify_all();
+    });
+    let live = || {
+        let st = Arc::clone(&st);
+        tokio::spawn(async move {
+            post_json(&st, "/v1/completions", &json!({"prompt":"keep"}), "").await.0
+        })
+    };
+    let first = live();
+    let wait = || tokio::time::sleep(Duration::from_millis(5));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while backend.submits.load(Relaxed) == 0 { wait().await; }
+    }).await.unwrap();
+
+    let mut clients = Vec::new();
+    let mut handlers = Vec::new();
+    for stream in [false, true] {
+        let messages = json!([{"role":"user","content":"read this ".repeat(400)}]);
+        for (route, mut body) in [
+            ("completions", json!({"prompt":"read this ".repeat(400)})),
+            ("chat/completions", json!({"messages":messages})),
+            ("messages", json!({"messages":messages, "max_tokens":16})),
+            ("responses", json!({"input":"read this ".repeat(400)})),
+        ] {
+            body["stream"] = json!(stream);
+            let body = body.to_string();
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let st = Arc::clone(&st);
+            handlers.push(tokio::spawn(async move {
+                let req = read_http_request(&mut server, MAX_REQ_BYTES, READ_TIMEOUT).await.unwrap();
+                handle_http_request(&st, &req, &mut server).await;
+            }));
+            let raw = format!("POST /v1/{route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            client.write_all(raw.as_bytes()).await.unwrap();
+            clients.push(client);
+        }
+    }
+    let survivor = live();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while drv.snapshot_telemetry().queue_depth != 9 { wait().await; }
+    }).await.unwrap();
+    drop(clients);
+    tx.send(()).unwrap();
+    opener.join().unwrap();
+    for handler in handlers { handler.await.unwrap(); }
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(survivor.await.unwrap(), 200);
+    assert_eq!(live().await.unwrap(), 200);
+    assert_eq!(drv.snapshot_telemetry().queue_depth, 0);
+    drv.shutdown();
+    assert_eq!(backend.submits.load(Relaxed), 3, "submitted a disconnected prompt");
 }
