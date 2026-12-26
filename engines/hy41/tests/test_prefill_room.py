@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU test, no GPU: files the system keeps in memory count as free on a Spark when the full-width reading weights are made."""
+"""CPU test, no GPU: the Sparks agree on whether there is room for the full-width reading weights."""
 import pathlib, subprocess as sp, sys, tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
@@ -27,9 +27,12 @@ MAIN = r'''
 #include <cstdlib>
 #include <string>
 constexpr size_t GiB = 1ULL << 30;
-static size_t gpu_free, available; static int integrated; static uint32_t vote;
-cudaError_t fake_malloc(void** p, size_t n) { *p = std::malloc(n); return cudaSuccess; }
-cudaError_t cudaFree(void* p) { std::free(p); return cudaSuccess; }
+static size_t gpu_free, available; static int integrated; static uint32_t vote, peer = 1; static int allocs, fail_at, live;
+cudaError_t fake_malloc(void** p, size_t) {
+    if (++allocs == fail_at) return cudaError_t(2);
+    ++live; *p = std::malloc(1); return cudaSuccess;
+}
+cudaError_t cudaFree(void* p) { if (p) --live; std::free(p); return cudaSuccess; }
 cudaError_t cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
 cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
 cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = gpu_free; *t = 128 * GiB; return cudaSuccess; }
@@ -42,17 +45,23 @@ extern "C" FILE* __wrap_fopen(const char* name, const char* mode) {
     std::rewind(f);
     return f;
 }
+namespace hy41::kernels { size_t mxfp8_swz_scale_bytes(int, int) noexcept { return 256; } }
 namespace hy41::comm {
 DirectComm::~DirectComm() {}
-// This rank's vote is all the test needs, so end here
-bool DirectComm::allgather_small(const void* mine, void*, size_t) { vote = *static_cast<const uint32_t*>(mine); return false; }
+// The exchange needs a GPU, so with two yes votes end here
+bool DirectComm::allgather_small(const void* mine, void* all, size_t) {
+    vote = *static_cast<const uint32_t*>(mine);
+    static_cast<uint32_t*>(all)[0] = vote; static_cast<uint32_t*>(all)[1] = peer;
+    return !(vote && peer);
+}
 }
 static uint32_t votes(size_t free_gib, size_t available_gib, int unified) {
     static uint8_t w; std::string err;
     hy41::ModelWeights m; hy41::comm::DirectComm c;
     auto& a = m.layers[0].attn.qkvl_mx; a.w_fp8 = a.sc_raw = &w; a.N = a.K = 32;
-    m.tp_world_ = 2; gpu_free = free_gib * GiB; available = available_gib * GiB; integrated = unified; vote = 9;
-    m.build_dp_prefill_weights(c, &err);
+    m.tp_world_ = 2; gpu_free = free_gib * GiB; available = available_gib * GiB; integrated = unified; vote = 9; allocs = live = 0;
+    const bool ok = m.build_dp_prefill_weights(c, &err);
+    if (live != 0 || m.d_dp_arena_ || ok != !(vote && peer)) return 8;  // memory kept, or a no vote that stops the start
     return vote;
 }
 int main() {
@@ -62,6 +71,10 @@ int main() {
     check(votes(6, 9, 1) == 0, "Spark with 9 GiB in all: no room");
     check(votes(20, 5, 1) == 1, "Spark with 20 GiB free: room");
     check(votes(6, 100, 0) == 0, "a card with its own memory: the computer's memory doesn't count");
+    for (fail_at = 1; fail_at <= 3; ++fail_at)
+        check(votes(20, 20, 1) == 0, "an allocation that fails is a no vote, the start goes on and nothing stays allocated");
+    fail_at = 0; peer = 0;
+    check(votes(20, 20, 1) == 1, "another Spark without room: this one frees its memory and goes on");
     return bad != 0;
 }
 '''

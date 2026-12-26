@@ -878,23 +878,6 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     const char* dp_env = std::getenv("HY41_DP_PREFILL");
     if (dp_env && std::atoi(dp_env) == 0) return true;
 
-    // Check UMA RAM headroom across all ranks (requires >= 14 GiB free so >= 8 GiB remains for KV cache!)
-    const size_t free_b = reclaimable_free_bytes();
-    uint32_t my_ok = (free_b >= (14ULL << 30)) ? 1u : 0u;
-    uint32_t all_ok[comm::kMaxWorld]{};
-    if (!comm.allgather_small(&my_ok, all_ok, sizeof(uint32_t))) {
-        if (err) *err = "DP-Prefill RAM check allgather failed";
-        return false;
-    }
-    for (int r = 0; r < tp_world_; ++r) {
-        if (!all_ok[r]) {
-            if (tp_rank_ == 0) {
-                std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <14 GiB free UMA)\n", r);
-            }
-            return true;
-        }
-    }
-
     const auto t0 = std::chrono::steady_clock::now();
     auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
 
@@ -941,22 +924,32 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     }
     tot = align256(tot);
 
-    cudaError_t ce = cudaMalloc(&d_dp_arena_, tot);
-    if (ce != cudaSuccess) {
-        if (err) *err = std::string("cudaMalloc DP-Prefill arena failed: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    dp_bytes_ = tot;
-
+    // Needs >= 14 GiB free, so >= 8 GiB remains for KV cache. Allocate before the vote: a rank that failed after it
+    // would leave the others waiting in the exchange below.
     uint8_t* d_tmp_fp8 = nullptr;
     uint8_t* d_tmp_sc  = nullptr;
-    if (cudaMalloc(&d_tmp_fp8, max_tmp_fp8) != cudaSuccess || cudaMalloc(&d_tmp_sc, max_tmp_sc) != cudaSuccess) {
+    const uint32_t my_ok = reclaimable_free_bytes() >= (14ULL << 30) &&
+                           cudaMalloc(&d_dp_arena_, tot) == cudaSuccess &&
+                           cudaMalloc(&d_tmp_fp8, max_tmp_fp8) == cudaSuccess &&
+                           cudaMalloc(&d_tmp_sc, max_tmp_sc) == cudaSuccess ? 1u : 0u;
+    uint32_t all_ok[comm::kMaxWorld]{};
+    const bool voted = comm.allgather_small(&my_ok, all_ok, sizeof(uint32_t));
+    int no_room = -1;
+    for (int r = tp_world_ - 1; r >= 0; --r) if (!all_ok[r]) no_room = r;
+    if (!voted || no_room >= 0) {
         if (d_tmp_fp8) cudaFree(d_tmp_fp8);
         if (d_tmp_sc)  cudaFree(d_tmp_sc);
-        cudaFree(d_dp_arena_); d_dp_arena_ = nullptr; dp_bytes_ = 0;
-        if (err) *err = "cudaMalloc DP-Prefill staging failed";
-        return false;
+        if (d_dp_arena_) { cudaFree(d_dp_arena_); d_dp_arena_ = nullptr; }
+        if (!voted) {
+            if (err) *err = "DP-Prefill RAM check allgather failed";
+            return false;
+        }
+        if (tp_rank_ == 0) {
+            std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <14 GiB free UMA or its allocation failed)\n", no_room);
+        }
+        return true;
     }
+    dp_bytes_ = tot;
 
     uint8_t* base = static_cast<uint8_t*>(d_dp_arena_);
     size_t cur = 0;
