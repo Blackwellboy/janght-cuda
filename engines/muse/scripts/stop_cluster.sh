@@ -15,6 +15,14 @@ fi
 if [[ ! -f "$FLEET_CONF" ]]; then
   pkill -x muse_server 2>/dev/null || true
   pkill -x muse_worker 2>/dev/null || true
+  # The web server of `start --local`. The number may belong to another program by now.
+  HTTP_PID_FILE="${RUN_DIR:-$HOME/musespark/run}/http.pid"
+  HTTP_PID="$(cat "$HTTP_PID_FILE" 2>/dev/null || true)"
+  if [[ "$HTTP_PID" =~ ^[0-9]+$ && "$(ps -o args= -p "$HTTP_PID" 2>/dev/null)" == *"$ROOT_DIR/scripts/muse_http_server.py"* ]]; then
+    kill "$HTTP_PID" 2>/dev/null || true
+    for _ in $(seq 1 30); do kill -0 "$HTTP_PID" 2>/dev/null || break; sleep 0.1; done
+  fi
+  rm -f "$HTTP_PID_FILE"
   echo "Stopped local muse processes."
   exit 0
 fi
