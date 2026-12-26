@@ -621,3 +621,39 @@ async fn test_chained_responses_keep_the_pictures_of_earlier_turns() {
     }
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "ok");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let turns = [
+        (json!("Be brief."), "Rule one.", "First turn"),
+        (Value::Null, "Rule two.", "Second turn"),
+        (json!("Be verbose."), "Rule three.", "Third turn"),
+    ];
+    let mut prev = Value::Null;
+    for (instructions, rule, text) in turns {
+        let body = json!({
+            "instructions": instructions, "previous_response_id": prev, "reasoning": {"effort": "none"},
+            "input": [{"role": "developer", "content": rule}, {"role": "user", "content": text}]
+        });
+        let (code, b) = send_req(&st, "POST", "/v1/responses", Some(&body)).await;
+        assert_eq!(code, 200, "{b}");
+        prev = serde_json::from_str::<Value>(&b).unwrap()["id"].clone();
+    }
+    let prompts: Vec<String> = backend.prompts.lock().unwrap().iter().map(|p| tok.decode(p)).collect();
+    let wants: [&[&str]; 3] = [
+        &["Be brief.", "Rule one.", "First turn"],
+        &["Be brief.", "Rule one.", "First turn", "Rule two.", "Second turn"],
+        &["Be verbose.", "Rule one.", "First turn", "Rule two.", "Second turn", "Rule three.", "Third turn"],
+    ];
+    for (prompt, want) in prompts.iter().zip(wants) {
+        let at: Vec<Option<usize>> = want.iter().map(|w| prompt.find(w)).collect();
+        assert!(at.iter().all(Option::is_some) && at.windows(2).all(|w| w[0] < w[1]), "{want:?} in {prompt}");
+    }
+    assert!(!prompts[2].contains("Be brief."), "{}", prompts[2]);
+    assert_eq!(prompts[1].matches("Be brief.").count(), 1);
+    drv.shutdown();
+}

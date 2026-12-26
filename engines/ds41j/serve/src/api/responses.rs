@@ -279,18 +279,11 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                 tool_calls: Vec::new(),
             });
         }
-        for m in &prev.clean_messages {
-            if m.role == ChatRole::System && effective_instructions.is_some() {
-                continue;
-            }
-            combined.push(m.clone());
-        }
-        for m in parsed_messages {
-            if m.role == ChatRole::System && explicit_instructions.is_some() {
-                continue;
-            }
-            combined.push(m);
-        }
+        // The instructions, where there are any, are the first message of either list. Other
+        // system and developer messages belong to the conversation.
+        let first = |instructions: &Option<String>| usize::from(instructions.is_some());
+        combined.extend(prev.clean_messages.iter().skip(first(&prev.instructions)).cloned());
+        combined.extend(parsed_messages.into_iter().skip(first(&explicit_instructions)));
         combined
     } else {
         parsed_messages
