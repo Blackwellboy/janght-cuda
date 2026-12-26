@@ -608,7 +608,7 @@ std::string Hy41Tokenizer::apply_chat_template(
     std::vector<std::string> ids;
     for (size_t idx = 0; idx < messages.size(); ++idx) {
         const auto& m = messages[idx];
-        if (m.role != "tool") ids.clear();
+        if (m.role != "tool" && m.role != "assistant") ids.clear();
         if (m.role == "system") {
             s += hy_start + "system" + hy_mid;
             if (idx == 0) {
@@ -637,7 +637,7 @@ std::string Hy41Tokenizer::apply_chat_template(
             s += hy_end;
         } else if (m.role == "tool") {
             // One tool turn per run of results. Reorder only on a complete,
-            // unambiguous match with the preceding assistant's call IDs.
+            // unambiguous match with the call IDs of the assistant messages before it.
             size_t end = idx + 1;
             while (end < messages.size() && messages[end].role == "tool") ++end;
             std::unordered_map<std::string, size_t> by_id;
@@ -655,11 +655,12 @@ std::string Hy41Tokenizer::apply_chat_template(
             for (size_t i = idx; i < end; ++i)
                 s += tr_b + messages[match ? order[i - idx] : i].content + tr_e;
             s += hy_end;
+            ids.clear();
             idx = end - 1;
         }
     }
 
-    if (add_generation_prompt && !(history && messages.back().role == "assistant")) {
+    if (add_generation_prompt) {
         s += hy_start + "assistant" + hy_mid;
         if (effort == "no_think") {
             s += think_b + think_e;

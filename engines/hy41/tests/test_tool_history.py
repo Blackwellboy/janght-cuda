@@ -114,6 +114,24 @@ def test_tool_history():
         result = "<tool_response:opensource>" + VALUE + "</tool_response:opensource>"
         assert server.prompts()[-1] == FULL.replace(result + empty, empty + result)
 
+        # Calls and results still belong together when the calls are spread over assistant messages.
+        turn = "<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>"
+        responses, blocks = (turns for _, _, turns in inputs()[1:])
+        responses.insert(3, responses.pop(1))  # call, call, text, results
+        server.post("/v1/responses", dict(input=responses, **options))
+        calls_end = "</tool_calls:opensource>"
+        assert server.prompts()[-1] == FULL.replace("Checking", "").replace(calls_end, calls_end + turn + "Checking")
+        blocks[1:2] = [dict(blocks[1], content=blocks[1]["content"][:2]), dict(blocks[1], content=blocks[1]["content"][2:])]
+        server.post("/v1/messages", dict(messages=blocks, **options))
+        second = "<tool_call:opensource>check"
+        assert server.prompts()[-1] == FULL.replace(second, calls_end + turn + "<tool_calls:opensource>" + second)
+
+        # The answer needs an open turn after an assistant message at the end too.
+        for effort, end in (("no_think", "</think:opensource>"), ("high", "")):
+            server.post("/v1/messages", dict(messages=[*inputs()[-1][-1][:3], {"role": "assistant", "content": "So"}],
+                                             reasoning_effort=effort))
+            assert server.prompts()[-1].endswith(turn.replace("</think:opensource>", "") + end), server.prompts()[-1]
+
         # No extra user turn when an Anthropic user sends just a tool result.
         blocks = inputs()[-1][-1]
         blocks[-1]["content"].pop()
