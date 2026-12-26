@@ -482,6 +482,9 @@ cmd_start() {
     else
         printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
     fi
+    rm -f "${STATE_ARGS_FILE}.dir"
+    (umask 077; : > "${STATE_ARGS_FILE}.dir")
+    chmod 600 "${STATE_ARGS_FILE}.dir"
     echo "$PWD" > "${STATE_ARGS_FILE}.dir"
     echo "${port}" > "${STATE_PORT_FILE}"
     probe_host_for_bind "${bind}" > "${STATE_HOST_FILE}"
@@ -609,7 +612,11 @@ cmd_restart() {
         local saved
         saved="$(cat "${STATE_ARGS_FILE}")"
         eval "set -- ${saved}"
-        # Relative paths belong to the folder of that start.
+        # Relative paths from the environment belong to this folder, those in the saved options to the folder of that start.
+        local name
+        for name in BUILD_DIR MODELS_ROOT PACKS_ROOT PID_FILE LOG_FILE STATE_ARGS_FILE STATE_PORT_FILE STATE_HOST_FILE; do
+            [[ "${!name}" == /* ]] || printf -v "${name}" '%s/%s' "${PWD}" "${!name}"
+        done
         if [[ -f "${STATE_ARGS_FILE}.dir" ]]; then
             cd "$(cat "${STATE_ARGS_FILE}.dir")" || echo "[janght-rtxpro] WARNING: that start's folder is gone, looking for relative paths here" >&2
         fi
