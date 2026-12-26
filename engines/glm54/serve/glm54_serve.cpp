@@ -1787,6 +1787,7 @@ static std::string format_glm54_chat(const ParsedReq& req) {
                "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
                "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
     }
+    bool in_results = false;
     for (const auto& m : req.messages) {
         if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
         else if (m.role == "user")      out += "<|user|>" + m.content;
@@ -1798,7 +1799,11 @@ static std::string format_glm54_chat(const ParsedReq& req) {
             else
                 out += "<think>" + m.reasoning + "</think>" + m.content;
         }
-        else if (m.role == "tool")      out += "<|observation|><tool_response>" + m.content + "</tool_response>";
+        else if (m.role == "tool") {
+            if (!in_results) out += "<|observation|>";
+            out += "<tool_response>" + m.content + "</tool_response>";
+        }
+        in_results = m.role == "tool";
     }
     out += req.enable_thinking ? "<|assistant|><think>" : "<|assistant|><think></think>";
     return out;

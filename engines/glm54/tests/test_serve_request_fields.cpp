@@ -195,10 +195,16 @@ int main() {
                  {"type":"text","text":"answer"}]},{"role":"user","content":"more"}]})", "/v1/messages");
     CHECK(has(p, "<|assistant|><think>plan</think>answer<|user|>more"), "thinking block: %s", p.c_str());
 
+    // One observation per run of results. A new turn starts a new observation.
+    p = prompt(R"({"messages":[{"role":"tool","content":"A"},{"role":"tool","content":"B"},
+                {"role":"user","content":"again"},{"role":"tool","content":"C"}]})");
+    CHECK(has(p, "<|observation|><tool_response>A</tool_response><tool_response>B</tool_response>"
+                 "<|user|>again<|observation|><tool_response>C</tool_response>"), "grouped results: %s", p.c_str());
+
     // The model's own tool calls stay in the history, before their results.
     const std::string turn = "<|assistant|><think></think>Looking.<tool_call>read<arg_key>path</arg_key><arg_value>a \"b\"</arg_value><arg_key>n</arg_key>"
         "<arg_value>5</arg_value></tool_call><tool_call>ls</tool_call><|observation|><tool_response>AAA</tool_response>"
-        "<|observation|><tool_response>BBB</tool_response>";
+        "<tool_response>BBB</tool_response>";
     p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","tool_calls":[
         {"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a \\\"b\\\"\",\"n\":5}"}},
         {"id":"c2","type":"function","function":{"name":"ls","arguments":"{}"}}],"content":"Looking."},
