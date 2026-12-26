@@ -712,6 +712,7 @@ static void handle_client(int cfd, ServerState& st) {
     }
     sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
     sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
+    sp.top_k       = static_cast<int>(extract_json_num(body, "top_k", -1));
     sp.seed        = static_cast<uint64_t>(extract_json_num(body, "seed", 42));
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);

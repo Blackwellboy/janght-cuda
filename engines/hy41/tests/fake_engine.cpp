@@ -28,6 +28,8 @@ bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingPara
     std::ofstream log(std::getenv("FAKE_PROMPTS"), std::ios::app);
     for (int32_t id : prompt) log << id << ' ';
     log << std::endl;
+    // $FAKE_SAMPLING gets the seed and top_k of each request
+    if (const char* f = std::getenv("FAKE_SAMPLING")) std::ofstream(f, std::ios::app) << sp.seed << ' ' << sp.top_k << std::endl;
 
     std::ifstream f(std::getenv("FAKE_REPLY"));
     std::string line, next;
