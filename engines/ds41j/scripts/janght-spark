@@ -396,11 +396,12 @@ cmd_start() {
         exec "${REPO_ROOT}/engines/kimi/k3spark" up ${pass[@]+"${pass[@]}"}
     fi
 
-    # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
+    # Allow `--model` to point directly to a rank0.ds41j file, a pack directory OR an HF model directory
     if [[ -n "${model_arg}" ]]; then
         if [[ -f "${model_arg}" && "${model_arg}" == *.ds41j ]]; then
             pack="${pack:-${model_arg}}"
         elif [[ -d "${model_arg}" ]]; then
+            [[ -f "${model_arg}/rank0.ds41j" ]] && pack="${pack:-${model_arg}/rank0.ds41j}"
             [[ -f "${model_arg}/tokenizer.json" ]] && tokenizer="${tokenizer:-${model_arg}/tokenizer.json}"
             [[ -d "${model_arg}/engram" && "${engram_dir}" == "${ENGRAM_DIR_DEFAULT}" ]] && engram_dir="${model_arg}/engram"
             [[ -z "${model_name}" ]] && model_name="$(basename "${model_arg}")"
