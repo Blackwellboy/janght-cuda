@@ -854,7 +854,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return stop.empty() && !client_gone(fd);
             });
         }
-        const bool cut = stop.empty() && !out_ids.empty() && !is_stop_token(out_ids.back()) &&
+        const bool cut = stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
                          static_cast<int>(out_ids.size()) >= sp.max_tokens;
         std::string txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
         txt.resize(finished_utf8_size(txt));
@@ -984,7 +984,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     size_t span_start = 0;
     auto cut_by_limit = [&] {
         // The engine records EOS in out_ids but can stop before calling the token callback.
-        return matched_stop.empty() && !out_ids.empty() && !is_stop_token(out_ids.back()) &&
+        return matched_stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
                static_cast<int>(out_ids.size()) >= sp.max_tokens;
     };
     bool aborted_disconnect = false;

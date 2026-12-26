@@ -8,7 +8,8 @@ def test_end_at_limit():
     cases = [(route, stream, ids, limit, cut)
              for route in routes for stream in (False, True)
              for ids, limit, cut in [([97, 98, EOS], 5, False), ([97, 98, EOS], 3, False),
-                                     ([97, 98, 156892], 3, False), ([97, 98, EOS], 2, True)]]
+                                     ([97, 98, 156892], 3, False), ([97, 98, EOS], 2, True),
+                                     ([97, 98, EOS], 0, True)]]
     with server(*(case[2] for case in cases)) as srv:
         for route, stream, ids, limit, cut in cases:
             body = dict(routes[route], stream=stream, max_tokens=limit, enable_thinking=False)
