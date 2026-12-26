@@ -15,11 +15,14 @@
 using namespace ling33;
 
 thread_local int t_rank = 0;
+thread_local size_t t_free = 100ULL << 30;              // what cudaMemGetInfo says
+thread_local int t_unified = 0;                         // 1 = a Spark, whose /proc/meminfo says 100 GiB in this test
 thread_local std::vector<uint64_t>* t_drafts = nullptr; // what the drafter could see at each proposal
 
 cudaError_t cudaMalloc_(void** p, size_t n) { *p = std::calloc(1, n ? n : 1); return cudaSuccess; }
 cudaError_t cudaFree(void* p) { std::free(p); return cudaSuccess; }
-cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = 100ULL << 30; *t = 128ULL << 30; return cudaSuccess; }
+cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = t_free; *t = 128ULL << 30; return cudaSuccess; }
+cudaError_t cudaDeviceGetAttribute(int* v, int, int) { *v = t_unified; return cudaSuccess; }
 
 static uint64_t mix(uint64_t h, uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ULL; return h ^ (h >> 29); }
 template <typename T> static uint64_t get(const T* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
@@ -213,10 +216,10 @@ static std::vector<int32_t> ask(Ling33Engine& e, const std::vector<int32_t>& pro
     return out;
 }
 
-static EngineConfig config(int rank, int world, int chunk = 256) {
+static EngineConfig config(int rank, int world, int chunk = 256, int slots = 0) {
     EngineConfig c;
     c.rank = c.comm_cfg.rank = rank; c.world_size = c.comm_cfg.world_size = world;
-    c.max_seq_len = 8192; c.prefill_chunk = chunk; c.enable_graphs = false; c.prefix_slots = 0;
+    c.max_seq_len = 8192; c.prefill_chunk = chunk; c.enable_graphs = false; c.prefix_slots = slots;
     return c;
 }
 
@@ -260,10 +263,59 @@ static void two_sparks() {
     worker.join();
 }
 
+// After loading a pack, most of a Spark's free memory is page cache, which cudaMemGetInfo leaves out.
+static void saved_chats() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    const auto first = words(200, 60), other = words(150, 61);
+    auto next = first; // the next turn of the first chat, after another chat
+    for (int w : words(30, 62)) next.push_back(w);
+    int cached = 0;
+    auto ask_again = [&](Ling33Engine& e) {
+        ask(e, first, 0.0f, false);
+        ask(e, other, 0.0f, false);
+        std::vector<int32_t> out;
+        SamplingParams sp;
+        sp.temperature = 0.0f; sp.max_tokens = 40; sp.use_dspark = false;
+        StepTiming t;
+        e.generate(next, sp, out, &t);
+        cached = t.cached_tokens;
+        return out;
+    };
+    Ling33Engine fresh;
+    fresh.init(config(0, 1));
+    const auto want = ask(fresh, next, 0.0f, false);
+
+    t_free = 1ULL << 30;
+    for (int spark : {1, 0}) {
+        t_unified = spark;
+        Ling33Engine e;
+        e.init(config(0, 1, 256, 3));
+        check(ask_again(e) == want && (cached > 0) == (spark == 1),
+              spark ? "a Spark saves chats when its free memory is page cache" : "a full graphics card saves none");
+    }
+    t_unified = 1;
+    for (int room : {0, 1}) {
+        std::thread second([room] {
+            t_rank = 1; t_free = 3ULL << 30; t_unified = room;
+            Ling33Engine e;
+            e.init(config(1, 2, 256, 3));
+            e.run_worker_loop();
+        });
+        Ling33Engine e;
+        e.init(config(0, 2, 256, 3));
+        check(ask_again(e) == want && (cached > 0) == (room == 1),
+              room ? "two Sparks save and find the same chat" : "no chat is saved when the second Spark has no room");
+        e.stop_workers();
+        second.join();
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
     else if (name == "long-read") long_read();
+    else if (name == "saved-chats") saved_chats();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }
