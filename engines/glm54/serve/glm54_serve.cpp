@@ -1133,6 +1133,14 @@ struct ChatMsg {
     std::string role;
     std::string content;
     std::string reasoning{};
+    std::string result_id{};
+    std::vector<std::string> call_ids{};
+    size_t first_call = std::string::npos;
+
+    void append_calls(const std::string& markup) {
+        if (first_call == std::string::npos) first_call = content.size();
+        content += markup;
+    }
 };
 
 struct StoredResponse {
@@ -1146,7 +1154,8 @@ struct StoredResponse {
     static size_t compute_bytes(const StoredResponse& e) noexcept {
         size_t b = sizeof(StoredResponse) + e.id.size() + e.response_json.size() + e.instructions.size();
         for (const auto& m : e.clean_messages) {
-            b += sizeof(ChatMsg) + m.role.size() + m.content.size() + m.reasoning.size();
+            b += sizeof(ChatMsg) + m.role.size() + m.content.size() + m.reasoning.size() + m.result_id.size();
+            for (const auto& id : m.call_ids) b += sizeof(id) + id.size();
         }
         return b;
     }
@@ -1378,13 +1387,21 @@ static std::string tool_call_text(const std::string& name, const std::string& ar
     return out + "</tool_call>";
 }
 
+// The template uses tool_call_id first, then id.
+static std::string history_id(const json_fsm::detail::JsonValue& item) {
+    const auto* id = item.find("tool_call_id");
+    if (!id || id->sval.empty()) id = item.find("id");
+    return id ? id->sval : "";
+}
+
 // The "tool_calls" list of an OpenAI assistant message.
-static std::string openai_calls_text(const std::string& raw) {
+static std::string openai_calls_text(const std::string& raw, std::vector<std::string>& ids) {
     using V = json_fsm::detail::JsonValue;
     std::string out;
     V list;
     if (!json_fsm::detail::JsonParser(raw).parse(list)) return out;
     for (const V& tc : list.arr) {
+        ids.push_back(history_id(tc));
         const V* fn = tc.find("function");
         const V* name = fn ? fn->find("name") : nullptr;
         const V* args = fn ? fn->find("arguments") : nullptr;
@@ -1461,7 +1478,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
-                std::string calls;
+                std::string calls, id;
+                size_t parts = std::string::npos;
                 while (i < body.size()) {
                     skip_ws(body, i);
                     if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1472,16 +1490,41 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     if (i < body.size() && body[i] == ':') ++i;
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
-                    else if (mk == "content") parse_text(body, i, cm.content);
+                    else if (mk == "content") {
+                        if (i < body.size() && body[i] == '[') parts = i;
+                        parse_text(body, i, cm.content);
+                    }
+                    else if (mk == "id" && i < body.size() && body[i] == '"') parse_jstr(body, i, id);
+                    else if (mk == "tool_call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
                     else if (mk == "reasoning_content" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.reasoning);
                     else {
                         const size_t at = i;
                         skip_jval(body, i);
-                        if (mk == "tool_calls") calls = openai_calls_text(body.substr(at, i - at));
+                        if (mk == "tool_calls") calls = openai_calls_text(body.substr(at, i - at), cm.call_ids);
                         if (i == at) ++i;
                     }
                 }
-                cm.content += calls;
+                if (cm.role == "tool") {
+                    if (cm.result_id.empty()) cm.result_id = std::move(id);
+                    // A single tool message can carry several {id, output} results.
+                    if (parts != std::string::npos) {
+                        size_t end = parts;
+                        skip_jval(body, end);
+                        json_fsm::detail::JsonValue list;
+                        if (json_fsm::detail::JsonParser(body.substr(parts, end - parts)).parse(list) &&
+                            !list.arr.empty() && list.arr.front().find("output")) {
+                            for (const auto& entry : list.arr) {
+                                const auto* output = entry.find("output");
+                                std::string text;
+                                size_t pos = 0;
+                                if (output) parse_text(output->to_canonical_json(), pos, text);
+                                r.messages.push_back({"tool", std::move(text), {}, history_id(entry)});
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if (!calls.empty()) cm.append_calls(calls);
                 r.messages.push_back(std::move(cm));
             }
         } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
@@ -1653,16 +1696,18 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         if (mk == "type") parse_jstr(body, i, item_type);
                         else if (mk == "role") parse_jstr(body, i, cm.role);
                         else if (mk == "content") parse_text(body, i, cm.content);
+                        else if (mk == "call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
                         else if (mk == "output") parse_text(body, i, fn_output);
                         else if (mk == "name") parse_jstr(body, i, fn_name);
                         else if (mk == "arguments") parse_jstr(body, i, fn_args);
                         else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
                     }
                     if (item_type == "function_call_output") {
-                        rr.base.messages.push_back({"tool", std::move(fn_output)});
+                        rr.base.messages.push_back({"tool", std::move(fn_output), {}, std::move(cm.result_id)});
                     } else if (item_type == "function_call") { // part of the same turn as the text and calls before it
                         if (rr.base.messages.empty() || rr.base.messages.back().role != "assistant") rr.base.messages.push_back({"assistant", ""});
-                        rr.base.messages.back().content += tool_call_text(fn_name, fn_args);
+                        rr.base.messages.back().call_ids.push_back(std::move(cm.result_id));
+                        rr.base.messages.back().append_calls(tool_call_text(fn_name, fn_args));
                     } else if (item_type.empty() || item_type == "message") { // a "reasoning" item is not a user message
                         if (cm.role.empty()) cm.role = "user";
                         rr.base.messages.push_back(std::move(cm));
@@ -1766,7 +1811,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                 if (body[p] == ',') { ++p; continue; }
                                 if (body[p] != '{') { const size_t at = p; skip_jval(body, p); if (p == at) ++p; continue; }
                                 ++p;
-                                std::string btype, btext, bcontent, bname, binput, thought;
+                                std::string btype, btext, bcontent, bname, binput, thought, bid, use_id;
                                 while (p < i) {
                                     skip_ws(body, p);
                                     if (p >= i || body[p] == '}') { if (p < i) ++p; break; }
@@ -1781,6 +1826,8 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     else if (bk == "thinking" && p < i && body[p] == '"') parse_jstr(body, p, thought);
                                     else if (bk == "content") parse_text(body, p, bcontent);
                                     else if (bk == "name") parse_jstr(body, p, bname);
+                                    else if (bk == "id" && p < i && body[p] == '"') parse_jstr(body, p, bid);
+                                    else if (bk == "tool_use_id" && p < i && body[p] == '"') parse_jstr(body, p, use_id);
                                     else {
                                         const size_t at = p;
                                         skip_jval(body, p);
@@ -1789,12 +1836,13 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     }
                                 }
                                 if (btype == "tool_result") {
-                                    r.messages.push_back({"tool", std::move(bcontent)}); // one message a result; text beside them stays the user's
+                                    r.messages.push_back({"tool", std::move(bcontent), {}, std::move(use_id)}); // one message a result; text beside them stays the user's
                                     has_results = true;
                                 } else if (btype == "thinking") {
                                     cm.reasoning += thought;
                                 } else if (btype == "tool_use") {
-                                    cm.content += tool_call_text(bname, binput);
+                                    cm.call_ids.push_back(std::move(bid));
+                                    cm.append_calls(tool_call_text(bname, binput));
                                 } else if (!btext.empty()) {
                                     cm.content += btext;
                                 }
@@ -1834,6 +1882,51 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
     return r;
 }
 
+// Order a consecutive result group only when every result maps to a unique
+// call on the preceding turn. The template allows a subset of the calls.
+static void append_results(std::string& out, const std::vector<ChatMsg>& msgs, size_t first, size_t end) {
+    auto emit = [&](const ChatMsg& m) { out += "<tool_response>" + m.content + "</tool_response>"; };
+    out += "<|observation|>";
+    if (end - first > 1 && first && msgs[first - 1].role == "assistant") {
+        const auto& ids = msgs[first - 1].call_ids;
+        std::unordered_map<std::string, const ChatMsg*> by_id;
+        bool matched = true;
+        for (const auto& id : ids) {
+            if (id.empty() || !by_id.emplace(id, nullptr).second) { matched = false; break; }
+        }
+        for (size_t j = first; matched && j < end; ++j) {
+            auto it = by_id.find(msgs[j].result_id);
+            if (it == by_id.end() || it->second) { matched = false; break; }
+            it->second = &msgs[j];
+        }
+        if (matched) {
+            for (const auto& id : ids) if (auto* result = by_id.at(id)) emit(*result);
+            return;
+        }
+    }
+    for (size_t j = first; j < end; ++j) emit(msgs[j]);
+}
+
+// Match the template's str.strip() on complete UTF-8 characters, independent of locale.
+static void append_stripped(std::string& out, const std::string& text, size_t begin, size_t end) {
+    static const std::string spaces =
+        "\t\n\v\f\r\x1c\x1d\x1e\x1f \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+        "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+    while (begin < end) {
+        size_t next = begin + 1;
+        while (next < end && (text[next] & 0xc0) == 0x80) ++next;
+        if (spaces.find(text.data() + begin, 0, next - begin) == std::string::npos) break;
+        begin = next;
+    }
+    while (end > begin) {
+        size_t last = end - 1;
+        while (last > begin && (text[last] & 0xc0) == 0x80) --last;
+        if (spaces.find(text.data() + last, 0, end - last) == std::string::npos) break;
+        end = last;
+    }
+    out.append(text, begin, end - begin);
+}
+
 static std::string format_glm54_chat(const ParsedReq& req) {
     std::string out = "[gMASK]<sop>";
     std::string eff = "Max";
@@ -1851,23 +1944,30 @@ static std::string format_glm54_chat(const ParsedReq& req) {
                "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
                "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
     }
-    bool in_results = false;
-    for (const auto& m : req.messages) {
+    for (size_t i = 0; i < req.messages.size(); ++i) {
+        const auto& m = req.messages[i];
         if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
         else if (m.role == "user")      out += "<|user|>" + m.content;
         else if (m.role == "assistant") {
             // The template includes the thinking span even on turns with no reasoning.
             out += "<|assistant|>";
-            if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && m.content.find("</think>") != std::string::npos)
-                out += m.content;
-            else
-                out += "<think>" + m.reasoning + "</think>" + m.content;
+            const size_t end = std::min(m.first_call, m.content.size());
+            const size_t close = m.content.find("</think>");
+            size_t begin = 0;
+            if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && close < end) {
+                begin = close + 8;
+                out.append(m.content, 0, begin);
+            } else {
+                out += "<think>" + m.reasoning + "</think>";
+            }
+            append_stripped(out, m.content, begin, end);
+            out.append(m.content, end, std::string::npos); // Keep calls and any later blocks in place.
         }
         else if (m.role == "tool") {
-            if (!in_results) out += "<|observation|>";
-            out += "<tool_response>" + m.content + "</tool_response>";
+            const size_t first = i;
+            while (i + 1 < req.messages.size() && req.messages[i + 1].role == "tool") ++i;
+            append_results(out, req.messages, first, i + 1);
         }
-        in_results = m.role == "tool";
     }
     out += req.enable_thinking ? "<|assistant|><think>" : "<|assistant|><think></think>";
     return out;
@@ -2005,6 +2105,16 @@ static std::string tool_call_fields(const std::string& cid, size_t k, const std:
     return "\"id\":\"call_" + cid.substr(cid.rfind('-') + 1) + "_" + std::to_string(k) +
            "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.first) +
            "\",\"arguments\":\"" + json_escape(tc.second) + "\"}}";
+}
+
+static ChatMsg saved_answer(const std::string& rid, const std::string& text,
+                            const std::vector<std::pair<std::string, std::string>>& calls) {
+    ChatMsg m{"assistant", text};
+    for (const auto& tc : calls) {
+        m.call_ids.push_back("call_" + rid + "_" + std::to_string(m.call_ids.size()));
+        m.append_calls(tool_call_text(tc.first, tc.second));
+    }
+    return m;
 }
 
 // The k-th tool call of response `rid` as an output item.
@@ -2614,9 +2724,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     status, sctx.full_reasoning, clean_content, tcs, st);
 
                 if (rr.store) {
-                    std::string said = clean_content;
-                    for (const auto& tc : tcs) said += tool_call_text(tc.first, tc.second);
-                    clean_history.push_back({"assistant", std::move(said)});
+                    clean_history.push_back(saved_answer(rid, clean_content, tcs));
                     StoredResponse entry{};
                     entry.id = rid;
                     entry.response_json = final_json;
@@ -2672,9 +2780,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 status, res.reasoning, res.content, res.tool_calls, res.stats);
 
             if (rr.store) {
-                std::string said = res.content;
-                for (const auto& tc : res.tool_calls) said += tool_call_text(tc.first, tc.second);
-                clean_history.push_back({"assistant", std::move(said)});
+                clean_history.push_back(saved_answer(rid, res.content, res.tool_calls));
                 StoredResponse entry{};
                 entry.id = rid;
                 entry.response_json = resp_json;

@@ -195,6 +195,37 @@ int main() {
                  {"type":"text","text":"answer"}]},{"role":"user","content":"more"}]})", "/v1/messages");
     CHECK(has(p, "<|assistant|><think>plan</think>answer<|user|>more"), "thinking block: %s", p.c_str());
 
+    // Send the server's own assistant message back, including the whitespace it returned.
+    reply(" plan </think>\n\nDone. \n");
+    const auto chat_reply = post("/v1/chat/completions", R"({"messages":[{"role":"user","content":" go "}]})");
+    const auto msg_start = chat_reply.find("\"message\":");
+    CHECK(msg_start != std::string::npos, "missing assistant message");
+    if (msg_start != std::string::npos) {
+        const size_t start = msg_start + 10;
+        size_t end = start;
+        skip_jval(chat_reply, end);
+        const std::string msg = chat_reply.substr(start, end - start);
+        CHECK(joined(msg, "content") == "\n\nDone. \n", "reply itself changed");
+        p = prompt(R"({"messages":[{"role":"user","content":" go "},)" + msg +
+                   R"(,{"role":"user","content":" again "}]})");
+        CHECK(has(p, "<|user|> go <|assistant|><think> plan </think>Done.<|user|> again "), "reply replay: %s", p.c_str());
+    }
+    reply("ok");
+    p = prompt(R"({"messages":[{"role":"assistant","content":"<think> plan </think>\n\u3000Done.\u00a0 "}]})");
+    CHECK(has(p, "<|assistant|><think> plan </think>Done.<|assistant|>"), "inline thinking: %s", p.c_str());
+    p = prompt(R"({"input":[{"role":"assistant","content":"\tDone.\n "},
+        {"type":"function_call","call_id":"x","name":"read","arguments":"{\"path\":\" a \"}"},
+        {"type":"function_call_output","call_id":"x","output":" b "}]})", "/v1/responses");
+    CHECK(has(p, "</think>Done.<tool_call>read<arg_key>path</arg_key><arg_value> a </arg_value></tool_call>"
+                 "<|observation|><tool_response> b </tool_response>"), "assistant before tool: %s", p.c_str());
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":" plan "},
+        {"type":"text","text":" \n\t "},{"type":"tool_use","id":"x","name":"read","input":{}}]}]})", "/v1/messages");
+    CHECK(has(p, "<think> plan </think><tool_call>read</tool_call>"), "whitespace before call: %s", p.c_str());
+
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"text","text":"Before."},
+        {"type":"tool_use","id":"x","name":"get","input":{}},{"type":"text","text":"After."}]}]})", "/v1/messages");
+    CHECK(has(p, "</think>Before.<tool_call>get</tool_call>After."), "moved a text block: %s", p.c_str());
+
     // One observation per run of results. A new turn starts a new observation.
     p = prompt(R"({"messages":[{"role":"tool","content":"A"},{"role":"tool","content":"B"},
                 {"role":"user","content":"again"},{"role":"tool","content":"C"}]})");
@@ -221,6 +252,46 @@ int main() {
         {"type":"function_call","call_id":"c2","name":"ls","arguments":"{}"},
         {"type":"function_call_output","call_id":"c1","output":"AAA"},{"type":"function_call_output","call_id":"c2","output":"BBB"}]})", "/v1/responses");
     CHECK(has(p, "<|user|>go" + turn + "<|assistant|>"), "responses history was: %s", p.c_str());
+
+    // The template uses the previous turn's call order, even for a subset of the results.
+    const std::string ab = "<|observation|><tool_response>A</tool_response><tool_response>B</tool_response>";
+    const std::string ba = "<|observation|><tool_response>B</tool_response><tool_response>A</tool_response>";
+    auto results = [&](const char* a, const char* b, const char* first, const char* second) {
+        return prompt(std::string(R"({"messages":[{"role":"assistant","tool_calls":[{"id":")") + a +
+            R"(","function":{"name":"read"}},{"id":"other","function":{"name":"ls"}},{"id":")" + b +
+            R"(","function":{"name":"read"}}]},{"role":"tool","tool_call_id":")" + first +
+            R"(","content":"B"},{"role":"tool","tool_call_id":")" + second + R"(","content":"A"}]})");
+    };
+    CHECK(has(results("z","Z","Z","z"), ab), "out-of-order subset");
+    CHECK(has(results("z","Z","z","Z"), ba), "already in order");
+    CHECK(has(results("z","Z","Z",""), ba) && has(results("z","Z","Z","x"), ba) &&
+          has(results("z","Z","Z","Z"), ba) && has(results("z","z","other","z"), ba) &&
+          has(results("z","","other","z"), ba), "missing, unknown or duplicate ID reordered results");
+
+    p = prompt(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"z","function":{"name":"read"}},
+        {"id":"a","function":{"name":"ls"}}]},{"role":"tool","content":[{"id":"a","output":"B"},{"tool_call_id":"z","output":"A"}]}]})");
+    CHECK(has(p, ab), "list of outputs: %s", p.c_str());
+    p = prompt(R"({"input":[{"type":"function_call","id":"fc1","call_id":"z","name":"read","arguments":"{}"},
+        {"type":"function_call","id":"fc2","call_id":"a","name":"ls","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"B"},
+        {"type":"function_call_output","call_id":"z","output":"A"}]})", "/v1/responses");
+    CHECK(has(p, ab), "responses call_id: %s", p.c_str());
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"z","name":"read","input":{}},
+        {"type":"tool_use","id":"a","name":"ls","input":{}}]},{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"B"}]},
+        {"type":"tool_result","tool_use_id":"z","content":"A"},{"type":"text","text":"more"}]}]})", "/v1/messages");
+    CHECK(has(p, ab + "<|user|>more"), "messages tool_use_id: %s", p.c_str());
+
+    for (const char* stream : {"false", "true"}) {
+        reply("<tool_call>read</tool_call><tool_call>ls</tool_call>");
+        const auto first = post("/v1/responses", std::string(R"({"input":"go","stream":)") + stream + "}");
+        const auto start = first.find("\"id\":\"resp_") + 6;
+        const auto id = first.substr(start, first.find('"', start) - start);
+        CHECK(has(first, "call_" + id + "_0") && has(first, "call_" + id + "_1"), "missing call ids");
+        p = prompt("{\"previous_response_id\":\"" + id + R"(","input":[{"type":"function_call_output","call_id":"call_)" +
+            id + R"(_1","output":"B"},{"type":"function_call_output","call_id":"call_)" + id + R"(_0","output":"A"}]})", "/v1/responses");
+        CHECK(has(p, ab), "stored results (stream %s): %s", stream, p.c_str());
+    }
 
     // The same when the server keeps the conversation.
     for (const char* stream : {"false", "true"}) {
