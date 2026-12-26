@@ -1354,6 +1354,7 @@ struct ParsedReq {
     std::vector<std::string> tools_json;
     std::vector<std::string> stop_sequences;
     bool text_only = false;
+    bool require_tool = false;
     std::string prompt; // for /v1/completions
     std::string reasoning_effort = "max";
     bool stream = false;
@@ -1425,6 +1426,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
     ParsedReq r{};
     r.sp = default_sample_params();
 
+    bool have_completion_limit = false;
     size_t i = body.find('{');
     if (i == std::string::npos) return r;
     ++i;
@@ -1461,7 +1463,10 @@ static ParsedReq parse_openai_req(const std::string& body) {
         else if (k == "presence_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.presence_penalty)) r.bad_setting = "presence_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "frequency_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.frequency_penalty)) r.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "max_tokens" || k == "max_completion_tokens") {
-            r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
+            if (!have_completion_limit || k == "max_completion_tokens") {
+                r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
+                have_completion_limit = k == "max_completion_tokens";
+            }
             skip_jval(body, i);
         } else if (k == "seed")          { r.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
         else if (k == "stop")            { parse_stop_field(body, i, r.stop_sequences); }
@@ -1529,7 +1534,10 @@ static ParsedReq parse_openai_req(const std::string& body) {
             }
         } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
             std::string choice;
-            if (parse_jstr(body, i, choice)) r.text_only = choice == "none";
+            if (parse_jstr(body, i, choice)) {
+                r.text_only = choice == "none";
+                r.require_tool = choice == "required";
+            }
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
@@ -1718,6 +1726,9 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                 skip_jval(body, i);
                 if (i == at) ++i;
             }
+        } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
+            std::string choice;
+            if (parse_jstr(body, i, choice)) rr.base.require_tool = choice == "required";
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
@@ -1934,9 +1945,10 @@ static std::string format_glm54_chat(const ParsedReq& req) {
     else if (req.reasoning_effort == "high") eff = "High";
     out += "<|system|>Reasoning Effort: " + eff;
     if (!req.tools_json.empty()) {
-        out += "<|system|>\n# Tools\n\n"
-               "You may call one or more functions to assist with the user query.\n\n"
-               "You are provided with function signatures within <tools></tools> XML tags:\n"
+        out += "<|system|>\n# Tools\n\n";
+        out += req.require_tool ? "You MUST call at least one tool in your next response.\n\n"
+                                : "You may call one or more functions to assist with the user query.\n\n";
+        out += "You are provided with function signatures within <tools></tools> XML tags:\n"
                "<tools>\n";
         for (const auto& tj : req.tools_json) out += tj + "\n";
         out += "</tools>\n\n"
@@ -2518,6 +2530,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     // ------------------------------------------------------------------------
     if (method == "POST" && path == "/v1/responses") {
         ParsedResponsesReq rr = parse_responses_req(body);
+        if (rr.base.require_tool && rr.base.tools_json.empty())
+            rr.base.bad_setting = "tool_choice required needs at least one tool";
         if (const std::string& bad = rr.base.bad_setting; !bad.empty()) {
             send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
             ::close(cfd);
@@ -3083,6 +3097,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     if (method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions")) {
         bool is_chat = (path == "/v1/chat/completions");
         ParsedReq pr = parse_openai_req(body);
+        if (is_chat && pr.messages.empty()) pr.bad_setting = "messages must be a non-empty array";
+        else if (is_chat && pr.require_tool && pr.tools_json.empty())
+            pr.bad_setting = "tool_choice required needs at least one tool";
         if (const std::string& bad = pr.bad_setting; !bad.empty()) {
             send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
             ::close(cfd);
