@@ -137,7 +137,12 @@ case "$CMD" in
     ;;
 
   status)
-    curl -s "http://127.0.0.1:${PORT}/health" && echo "" || echo "not running"
+    if health=$(curl -fs --noproxy '*' --max-time 5 "http://127.0.0.1:${PORT}/health") && [[ "$health" == *'"status":"ok"'* ]]; then
+      echo "$health"
+    else
+      echo "No healthy hy41_serve response on port $PORT" >&2
+      exit 1
+    fi
     ;;
 
   *)
