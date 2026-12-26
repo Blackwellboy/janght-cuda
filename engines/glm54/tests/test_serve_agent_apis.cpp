@@ -822,7 +822,7 @@ static void test_stateful_responses_api() {
     CHECK(id2 != id1 && !id2.empty(), "Turn 2 id should be distinct");
     CHECK(extract_jstr_field(b2, "output_text") == "Second answer.", "Turn 2 output_text mismatch: %s", b2.c_str());
     std::string p2 = tok.decode(g_prompt);
-    CHECK(has(p2, "<|user|>Hello turn 1<|assistant|>First answer.<|user|>Follow up 2"),
+    CHECK(has(p2, "<|user|>Hello turn 1<|assistant|><think></think>First answer.<|user|>Follow up 2"),
           "Turn 2 prompt did not prepend clean_messages: %s", p2.c_str());
 
     // Turn 3 chains off Turn 2: verify thinking trace ("secret thought") was NOT leaked into clean_messages!
@@ -831,7 +831,7 @@ static void test_stateful_responses_api() {
                               "{\"previous_response_id\":\"" + id2 + "\",\"input\":\"Turn 3\"}");
     CHECK(has(r3, "HTTP/1.1 200 OK"), "Turn 3 failed");
     std::string p3 = tok.decode(g_prompt);
-    CHECK(has(p3, "<|assistant|>Second answer.<|user|>Turn 3") && !has(p3, "secret thought"),
+    CHECK(has(p3, "<|assistant|><think></think>Second answer.<|user|>Turn 3") && !has(p3, "secret thought"),
           "Turn 3 clean_messages leaked reasoning or lost history: %s", p3.c_str());
 
     // 3d. 404 on unknown previous_response_id, GET, DELETE
