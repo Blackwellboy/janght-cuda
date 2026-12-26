@@ -722,6 +722,8 @@ static void handle_client(int cfd, ServerState& st) {
         } else if (extract_json_raw(body, "chat_template_kwargs", r_raw)) {
             if (!extract_json_bool(r_raw, "enable_thinking", true)) {
                 reasoning_effort = "no_think";
+            } else {
+                extract_json_string(r_raw, "reasoning_effort", reasoning_effort); // the template's own name for it
             }
         } else if (extract_json_raw(body, "thinking", r_raw)) {
             std::string ttype;
@@ -730,6 +732,8 @@ static void handle_client(int cfd, ServerState& st) {
             }
         }
     }
+
+    if (reasoning_effort == "none") reasoning_effort = "no_think"; // OpenAI's name for it
 
     // Parse stop sequences (`stop_sequences` on Anthropic, `stop` on OpenAI endpoints)
     StopSequenceFilter stop_filter;
