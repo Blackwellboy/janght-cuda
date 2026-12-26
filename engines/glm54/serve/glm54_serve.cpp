@@ -2830,6 +2830,15 @@ int main(int argc, char** argv) {
     cfg.peers             = peers.empty() ? nullptr : peers.c_str();
     cfg.verbs             = verbs.empty() ? nullptr : verbs.c_str();
 
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, host == "localhost" ? "127.0.0.1" : host.c_str(), &addr.sin_addr) != 1) {
+        // Going on would leave the address at 0.0.0.0, open to the whole network.
+        std::fprintf(stderr, "glm54_serve: --host needs an IPv4 address or localhost, not \"%s\"\n", host.c_str());
+        return 1;
+    }
+
     HfBpeTokenizer tok;
     if (!tok.load(tok_path)) {
         std::fprintf(stderr, "glm54_serve: failed loading tokenizer %s\n", tok_path.c_str());
@@ -2841,10 +2850,6 @@ int main(int argc, char** argv) {
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     int yes = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 64) != 0) {
         std::fprintf(stderr, "glm54_serve: bind/listen %s:%d failed\n", host.c_str(), port);
         glm54_engine_close(eng);

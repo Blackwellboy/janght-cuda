@@ -140,16 +140,30 @@ int main() {
     char path[] = "/tmp/glm54_tok_XXXXXX";
     ::close(::mkstemp(path));
     std::ofstream(path) << R"({"model":{"vocab":{"a":0},"merges":[]}})";
-    auto start = [&] {
+    auto start = [&](const char* host = "127.0.0.1") {
         const pid_t pid = ::fork();
         if (pid != 0) return pid;
         g_reply.assign(600, 0); // a 6 s reply
         g_token_ms = 10;
         std::string p = std::to_string(port);
-        const char* av[] = {"glm54_serve", "--pack", "x", "--tokenizer", path, "--host", "127.0.0.1", "--port", p.c_str()};
+        const char* av[] = {"glm54_serve", "--pack", "x", "--tokenizer", path, "--host", host, "--port", p.c_str()};
         ::_exit(glm54_serve_main(9, const_cast<char**>(av)));
     };
-    pid_t pid = start();
+    // --host must never quietly open the server to the whole network.
+    pid_t pid = start("localhost");
+    CHECK(healthy(port), "--host localhost does not answer");
+    const int other = ::socket(AF_INET, SOCK_STREAM, 0);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1); // 127.0.0.2 stands for any other address of this machine
+    CHECK(::connect(other, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0, "--host localhost listens on every address");
+    ::close(other);
+    ::kill(pid, SIGKILL); ::waitpid(pid, nullptr, 0);
+    pid = start("no-such-address");
+    ::usleep(1000000);
+    int refused = 0;
+    CHECK(::waitpid(pid, &refused, WNOHANG) == pid && WIFEXITED(refused) && WEXITSTATUS(refused) == 1, "an unknown --host is not refused");
+    ::kill(pid, SIGKILL); ::waitpid(pid, nullptr, 0);
+
+    pid = start();
     auto stops = [&](const char* when) {
         ::kill(pid, SIGTERM);
         int st = 0, waited = 0;
