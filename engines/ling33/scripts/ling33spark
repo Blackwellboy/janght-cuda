@@ -53,9 +53,31 @@ stop_cluster() {
     echo "[ling33spark] stopped"
 }
 
+# The server binds an IPv4 socket. /health alone could belong to a
+# different model on the same port, even before our server has loaded.
+listener() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] || return 1
+    awk -v port="$(printf ':%04X' "$((10#$1))")" '$4 == "0A" && substr($2, 9) == port {print $10; exit}' /proc/net/tcp
+}
+
+own_listener() {
+    local pid fd
+    [[ -n "$1" && -s "$STATE_DIR/server.pid" ]] || return 1
+    pid="$(cat "$STATE_DIR/server.pid")"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    for fd in /proc/"$pid"/fd/*; do
+        if [[ -S "$fd" && "$(readlink "$fd")" == "socket:[$1]" ]]; then return 0; fi
+    done
+    return 1
+}
+
 check_status() {
     local port="8000"
     [[ -f "$STATE_DIR/port" ]] && port="$(cat "$STATE_DIR/port")"
+    if ! own_listener "$(listener "$port")"; then
+        echo "[ling33spark] no managed server listening on port $port"
+        return 1
+    fi
     local body
     if ! body="$(curl -fs --noproxy '*' --max-time 5 "http://127.0.0.1:${port}/health" 2>/dev/null)"; then
         echo "[ling33spark] unhealthy (no response on 127.0.0.1:${port})"
@@ -138,6 +160,16 @@ if [[ -z "$PACK_DIR" ]]; then
     exit 1
 fi
 PACK_DIR="$(realpath "$PACK_DIR")"
+
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+    echo "[ling33spark] invalid port: $PORT" >&2
+    exit 1
+fi
+inode="$(listener "$PORT")"
+if [[ -n "$inode" ]] && ! own_listener "$inode"; then
+    echo "[ling33spark] port $PORT is already in use" >&2
+    exit 1
+fi
 
 stop_cluster >/dev/null 2>&1 || true
 
