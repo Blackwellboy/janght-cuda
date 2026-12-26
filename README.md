@@ -1,5 +1,9 @@
 # janght-cuda
 
+> **This branch is a modified copy** of [jjang-ai/janght-cuda](https://github.com/jjang-ai/janght-cuda) (MIT, by Eric / jjang-ai), kept by @Blackwellboy.
+> It adds Hy4.1-flash packs with experts smaller than 4 bits (JANGHT, 2 to 3.5 bits): see [engines/hy41/README.md](engines/hy41/README.md#smaller-experts-janght).
+> For everything else use the original.
+
 Unified, frontier-speed CUDA & Blackwell inference runtime for **JANGHT** (`JANGT` Hadamard-Trellis + `JANGH` OddCubicV2 + `MXFP8`) quantized models on **NVIDIA DGX Spark (`GB10`, `sm_121a`)** and **NVIDIA RTX PRO 6000 Blackwell (`sm_120a`)**.
 
 ## Supported Hardware & Models

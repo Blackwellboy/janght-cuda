@@ -97,9 +97,21 @@ shapes: `include/hy41_janght.h`. Trunk stays BF16. Pack sizes per rank, all 41 M
 | Experts | 1x | 2x | 4x |
 |---|---:|---:|---:|
 | NVFP4 | 92.48 GiB | 47.41 GiB | 24.87 GiB |
+| JANGT 3.5 bit | 76.26 GiB | 39.49 GiB | 21.10 GiB |
 | JANGT 3 bit | 67.61 GiB | 35.16 GiB | 18.93 GiB |
 | JANGT 2.5 bit | 58.97 GiB | 30.83 GiB | 16.76 GiB |
 | JANGT 2 bit | 50.32 GiB | 26.51 GiB | 14.60 GiB |
+
+A model folder that already holds JANGHT experts needs no switch. On one Spark, from the root of this repository:
+
+```bash
+# MODEL: the downloaded folder, with lyber's four word-table files (word-tables.txt names them) in it
+./engines/hy41/scripts/hy41spark pack  --model MODEL --out PACK --tp 1    # writes the pack and the word tables
+./engines/hy41/scripts/hy41spark start --tp 1 --pack PACK --port 8000
+```
+
+The load log says `JANGHT expert layers=41`. The programs in `bin/dgx-spark/` on this branch are built from it
+(`sm_121a` only); the ones in the original repository refuse these packs.
 
 Decode is exact. Prefill above 64 rows rounds activations and decoded weights to 4-bit floats for speed;
 `HY41_PREFILL_JANGHT_EXACT=1` turns that off to measure what it costs.
