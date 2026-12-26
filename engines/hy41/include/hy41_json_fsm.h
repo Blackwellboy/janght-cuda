@@ -857,8 +857,10 @@ private:
             }
             if (tv->is_array() && !tv->arr_val.empty()) {
                 std::vector<uint32_t> br;
+                std::vector<std::string> seen;
                 for (const auto& elem : tv->arr_val) {
-                    if (!elem.is_string()) continue;
+                    if (!elem.is_string() || std::find(seen.begin(), seen.end(), elem.str_val) != seen.end()) continue;
+                    seen.push_back(elem.str_val);
                     uint32_t bid = 0;
                     if (!compile_single_type(elem.str_val, schema, root, ref_cache, depth, bid, err)) return false;
                     br.push_back(bid);
@@ -971,7 +973,7 @@ public:
         FsmState st;
         if (!schema.valid()) return st;
         FsmThread root;
-        push_and_expand(schema, root, schema.root_node, st.threads, 0);
+        push_and_expand(schema, root, schema.root_node, st.threads);
         st.dedup();
         return st;
     }
@@ -1088,12 +1090,20 @@ private:
     }
 
     static void push_and_expand(const CompiledSchema& schema, const FsmThread& base,
-                                uint32_t node_id, std::vector<FsmThread>& out, int exp_depth) {
-        if (out.size() >= kMaxThreads || exp_depth > 16 || base.frames.size() >= kMaxNestDepth) return;
+                                uint32_t node_id, std::vector<FsmThread>& out) {
+        std::vector<uint32_t> unions; // already followed: a union can lead back to itself
+        push_and_expand(schema, base, node_id, out, unions);
+    }
+
+    static void push_and_expand(const CompiledSchema& schema, const FsmThread& base,
+                                uint32_t node_id, std::vector<FsmThread>& out, std::vector<uint32_t>& unions) {
+        if (out.size() >= kMaxThreads || base.frames.size() >= kMaxNestDepth) return;
         const SchemaNode& nd = schema.nodes[node_id];
         if (nd.kind == NodeKind::Union) {
+            if (std::find(unions.begin(), unions.end(), node_id) != unions.end()) return;
+            unions.push_back(node_id);
             for (uint32_t b_id : nd.branches) {
-                push_and_expand(schema, base, b_id, out, exp_depth + 1);
+                push_and_expand(schema, base, b_id, out, unions);
                 if (out.size() >= kMaxThreads) return;
             }
             return;
@@ -1110,7 +1120,7 @@ private:
                                          uint32_t node_id, uint8_t b,
                                          std::vector<FsmThread>& out, int rec_depth) {
         std::vector<FsmThread> expanded;
-        push_and_expand(schema, base, node_id, expanded, 0);
+        push_and_expand(schema, base, node_id, expanded);
         for (const auto& eth : expanded) {
             dispatch_byte(schema, eth, b, out, rec_depth + 1);
             if (out.size() >= kMaxThreads) return;
@@ -1439,7 +1449,7 @@ private:
                                                 : nd.additional_props_node;
                         f.substate = kSubObjAfterVal;
                         f.active_prop = -1;
-                        push_and_expand(schema, th, val_node, out, 0);
+                        push_and_expand(schema, th, val_node, out);
                     }
                     return;
                 }
