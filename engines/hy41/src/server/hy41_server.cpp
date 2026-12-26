@@ -958,8 +958,10 @@ static void handle_client(int cfd, ServerState& st) {
     if (stream) {
         send_sse_headers(cfd);
         SsePacer pacer(st.active_prefills, st.sse_pace_ms);
+        bool stream_lost = false;
         auto raw_send = [&](const std::string& chunk) -> bool {
-            return send_all(cfd, chunk.data(), chunk.size());
+            if (!stream_lost && !send_all(cfd, chunk.data(), chunk.size())) stream_lost = true;
+            return !stream_lost;
         };
 
         bool in_think = thinking;
@@ -1033,7 +1035,11 @@ static void handle_client(int cfd, ServerState& st) {
         engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
             // Token 0 arrived: prefill is complete!
             pf_guard.mark_done();
-            if (g_stop.load()) return false;
+            if (g_stop.load() || stream_lost) return false;
+            // Responses sends no reasoning deltas. On EOF, confirm with an SSE comment
+            // so a client that closed only its writing side can still read the answer.
+            if (is_resp && in_think && out_ids.size() % 8 == 1 && client_gone(cfd) &&
+                !raw_send(":\n\n")) return false;
             if (tid == kEosTokId) return true;
             std::string piece = st.tok.decode_token(tid);
 
@@ -1074,6 +1080,7 @@ static void handle_client(int cfd, ServerState& st) {
             return true;
         });
         pf_guard.mark_done();
+        if (stream_lost) return; // Do not save a partial answer for the next turn.
 
         if (!stop_filter.triggered) {
             std::string tail;
