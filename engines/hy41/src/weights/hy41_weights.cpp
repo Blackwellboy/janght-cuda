@@ -881,7 +881,7 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     const auto t0 = std::chrono::steady_clock::now();
     auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
 
-    // 1. Compute exact arena byte size (~5.93 GiB)
+    // 1. Compute exact arena byte size (~6.5 GiB)
     size_t tot = 0;
     size_t max_tmp_fp8 = 0, max_tmp_sc = 0;
     auto add_mx = [&](int N, int K) {
@@ -924,11 +924,11 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     }
     tot = align256(tot);
 
-    // Needs >= 14 GiB free, so >= 8 GiB remains for KV cache. Allocate before the vote: a rank that failed after it
+    // Keep >= 8 GiB for KV cache. Allocate before the vote: a rank that failed after it
     // would leave the others waiting in the exchange below.
     uint8_t* d_tmp_fp8 = nullptr;
     uint8_t* d_tmp_sc  = nullptr;
-    const uint32_t my_ok = reclaimable_free_bytes() >= (14ULL << 30) &&
+    const uint32_t my_ok = reclaimable_free_bytes() >= tot + (8ULL << 30) &&
                            cudaMalloc(&d_dp_arena_, tot) == cudaSuccess &&
                            cudaMalloc(&d_tmp_fp8, max_tmp_fp8) == cudaSuccess &&
                            cudaMalloc(&d_tmp_sc, max_tmp_sc) == cudaSuccess ? 1u : 0u;
@@ -945,7 +945,8 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
             return false;
         }
         if (tp_rank_ == 0) {
-            std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <14 GiB free UMA or its allocation failed)\n", no_room);
+            std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <%.1f GiB free UMA or its allocation failed)\n",
+                         no_room, tot / double(1ULL << 30) + 8.0);
         }
         return true;
     }
