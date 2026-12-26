@@ -11,6 +11,8 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BIN_DIR="${LING33_BIN_DIR:-$ROOT_DIR/build}"
 STATE_DIR="${LING33_STATE_DIR:-$HOME/.ling33spark}"
 mkdir -p "$STATE_DIR"
+STATE_DIR="$(realpath "$STATE_DIR")"
+[[ "$BIN_DIR" == /* ]] || BIN_DIR="$PWD/$BIN_DIR"
 
 usage() {
     cat <<'EOF'
@@ -107,9 +109,8 @@ case "$cmd" in
         fi
         saved_cwd="$(cat "$STATE_DIR/cwd")"
         mapfile -t saved_args < "$STATE_DIR/args"
-        stop_cluster
         cd "$saved_cwd"
-        exec "$0" start "${saved_args[@]}"
+        set -- "${saved_args[@]}"
         ;;
     start)
         ;;
@@ -160,7 +161,36 @@ if [[ -z "$PACK_DIR" ]]; then
     exit 1
 fi
 PACK_DIR="$(realpath "$PACK_DIR")"
-
+if [[ "$TP" != 1 && "$TP" != 2 ]]; then
+    echo "[ling33spark] --tp must be 1 or 2" >&2
+    exit 1
+fi
+if [[ "$TP" == 2 && ( -z "$PEER_HOST" || -z "$PEER_IP" ) ]]; then
+    echo "[ling33spark] --tp 2 requires --peer-host and --peer-ip" >&2
+    exit 1
+fi
+if [[ "$cmd" == start ]]; then
+    pid=""
+    if [[ -f "$STATE_DIR/server.pid" ]]; then pid="$(cat "$STATE_DIR/server.pid")"; fi
+    if [[ -f "$STATE_DIR/peer_host" ]] || { [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; }; then
+        echo "[ling33spark] already started; use restart, or stop before changing packs" >&2
+        exit 1
+    fi
+fi
+rank="$PACK_DIR/rank0.ling33"
+if [[ ! -x "$BIN_DIR/ling33_serve" || ! -f "$rank" || ! -r "$rank" || ! -s "$PACK_DIR/tokenizer.json" ]]; then
+    echo "[ling33spark] need ling33_serve, rank0.ling33 and tokenizer.json for $PACK_DIR" >&2
+    exit 1
+fi
+# Match the pack header before stopping the old process. Only rank 0 is local.
+if ! read -r magic < <(od -An -tx8 -N8 "$rank") ||
+   ! read -r version rank_id world < <(od -An -tu4 -j8 -N12 "$rank") ||
+   ! read -r bytes < <(od -An -tu8 -j48 -N8 "$rank") ||
+   [[ "$magic" != 3333474e494c4a47 || "$version" != 1 || "$rank_id" != 0 || "$world" != "$TP" ||
+      "$bytes" != "$(stat -c %s "$rank")" ]] || (( bytes < 4096 )); then
+    echo "[ling33spark] invalid or incomplete rank0.ling33 for --tp $TP" >&2
+    exit 1
+fi
 if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
     echo "[ling33spark] invalid port: $PORT" >&2
     exit 1
@@ -170,18 +200,11 @@ if [[ -n "$inode" ]] && ! own_listener "$inode"; then
     echo "[ling33spark] port $PORT is already in use" >&2
     exit 1
 fi
+if [[ "$cmd" == restart ]]; then stop_cluster >/dev/null; fi
 
-stop_cluster >/dev/null 2>&1 || true
-
-printf '%s\n' "${ORIG_ARGS[@]}" > "$STATE_DIR/args"
-pwd > "$STATE_DIR/cwd"
 echo "$PORT" > "$STATE_DIR/port"
 
 if [[ "$TP" -eq 2 ]]; then
-    if [[ -z "$PEER_HOST" || -z "$PEER_IP" ]]; then
-        echo "[ling33spark] --tp 2 requires --peer-host and --peer-ip" >&2
-        exit 1
-    fi
     echo "$PEER_HOST" > "$STATE_DIR/peer_host"
     nohup "$BIN_DIR/ling33_serve" \
         --pack "$PACK_DIR" --tp 2 --port "$PORT" --comm-port "$COMM_PORT" \
@@ -206,6 +229,9 @@ server_pid="$(cat "$STATE_DIR/server.pid")"
 for _ in $(seq 1 120); do
     if check_status >/dev/null 2>&1; then
         check_status
+        # Only now: a restart after a failed start goes back to the last one that worked.
+        printf '%s\n' "${ORIG_ARGS[@]}" > "$STATE_DIR/args"
+        pwd > "$STATE_DIR/cwd"
         exit 0
     fi
     if ! kill -0 "$server_pid" 2>/dev/null; then
