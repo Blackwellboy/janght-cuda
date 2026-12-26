@@ -47,6 +47,9 @@ int main(int argc, char** argv) {
                         "--rank <1..3> --world-size 4 [--max-ctx 16384] [--mtp 3] [--fp8-attn|--bf16-attn] "
                         "[--cuda-graphs|--no-graphs] [--dflash2 <path>] [--verbs ...]\n");
             return 0;
+        } else {
+            std::fprintf(stderr, "glm54_worker: unknown option %s (see --help)\n", a.c_str());
+            return 1;
         }
     }
     if (pack_path.empty() || peers.empty()) {
