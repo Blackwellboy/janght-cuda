@@ -96,5 +96,17 @@ def test_stops_while_busy():
         assert s.proc.wait(timeout=5) == 0
 
 
+def test_stops_when_the_client_stopped_reading():
+    """The stream is stuck in send(), which would only give up after 30 seconds."""
+    os.environ["HY41_SSE_PACE_MS"] = "0"
+    try:
+        with Server([*b"x" * 60000, EOS]) as s, send_only(s.port, dict(ASK, stream=True, max_tokens=60000)):
+            time.sleep(1)
+            s.proc.send_signal(signal.SIGTERM)
+            assert s.proc.wait(timeout=6) == 0
+    finally:
+        del os.environ["HY41_SSE_PACE_MS"]
+
+
 if __name__ == "__main__":
     run(globals())
