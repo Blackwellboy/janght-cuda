@@ -53,6 +53,14 @@ static std::string post(const std::string& body, size_t length) {
     return "POST /v1/token_completions HTTP/1.1\r\nContent-Length: " + std::to_string(length) + "\r\n\r\n" + body;
 }
 
+static void send_all(int fd, const std::string& s) {
+    for (size_t n = 0; n < s.size();) {
+        const ssize_t k = ::send(fd, s.data() + n, s.size() - n, MSG_NOSIGNAL);
+        if (k <= 0) break;
+        n += static_cast<size_t>(k);
+    }
+}
+
 int main() {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0); // a free port: bind to 0, read the number, let the server have it
     sockaddr_in a{};
@@ -86,6 +94,10 @@ int main() {
     ::shutdown(half, SHUT_WR);
     check(answer(half).empty(), "half a request gets no answer");
     check(ask(post(body, body.size())).find("[3,1]") != std::string::npos, "a whole one does, as the engine's first");
+    const int closed = dial();
+    send_all(closed, post(body, body.size()));
+    ::shutdown(closed, SHUT_WR);
+    check(answer(closed).find("[3,2]") != std::string::npos, "and so does one whose client only closed its sending side");
 
     const int big = dial();
     const std::string head = post("", 300000000), mb(1000000, ' ');
@@ -97,12 +109,13 @@ int main() {
     for (std::string line; std::getline(status, line);) if (line.rfind("VmHWM:", 0) == 0) peak = std::stol(line.substr(6)) / 1024;
     check(peak > 0 && peak < 150, "and not held in memory");
 
-    const auto send_all = [](int fd, const std::string& s) { for (size_t n = 0; n < s.size();) { const ssize_t k = ::send(fd, s.data() + n, s.size() - n, MSG_NOSIGNAL); if (k <= 0) break; n += static_cast<size_t>(k); } };
     const std::string busy_body = "{\"prompt_tokens\":[1,2,3,4,5]}";
     const int busy = dial();
     send_all(busy, post(busy_body, busy_body.size()));
     ::usleep(300000);
-    const std::string large = post(body + std::string(30000000, ' '), body.size() + 30000000);
+    // 32 MiB with its header, so that four of them are exactly all the server holds.
+    const size_t rest = (32u << 20) - post("", 32u << 20).size();
+    const std::string large = post(body + std::string(rest - body.size(), ' '), rest);
     std::vector<int> waiting;
     int refused = 0;
     for (int i = 0; i < 20; ++i) {
@@ -115,10 +128,11 @@ int main() {
     }
     std::ifstream again("/proc/" + std::to_string(pid) + "/status");
     for (std::string line; std::getline(again, line);) if (line.rfind("VmHWM:", 0) == 0) peak = std::stol(line.substr(6)) / 1024;
-    std::printf("beside a long answer: %d of 20 requests of 30 MB refused, server at most %ld MiB\n", refused, peak);
+    std::printf("beside a long answer: %d of 20 requests of 32 MiB refused, server at most %ld MiB\n", refused, peak);
     check(refused >= 14 && peak < 400, "a busy server refuses what it can't hold");
     for (const int c : waiting) ::close(c);
-    check(ask(post(body, body.size())).find("[3,3]") != std::string::npos, "and doesn't answer the ones that left");
+    ::usleep(100000);
+    check(ask(post(body, body.size())).find("[3,4]") != std::string::npos, "the ones that left make room, and aren't answered");
     ::close(busy);
 
     const int last = dial(); // silent again: it must not hold up the stop

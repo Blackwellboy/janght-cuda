@@ -126,10 +126,21 @@ struct Inbox {
     std::atomic<size_t> held{0};
 };
 
-static bool client_gone(int fd) {
+static bool connection_broken(int fd) {
     char c;
-    const ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    return ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+}
+
+// Makes room by dropping the waiting requests whose client has closed. Only when room is needed: a client may
+// also close just its sending side and still want the answer, which looks the same from here. Needs in.mu.
+static void drop_closed(Inbox& in) {
+    for (auto it = in.ready.begin(); it != in.ready.end();) {
+        char c;
+        if (::recv(it->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) != 0 && !connection_broken(it->fd)) { ++it; continue; }
+        in.held -= it->held;
+        ::close(it->fd);
+        it = in.ready.erase(it);
+    }
 }
 
 static void refuse(int cfd, int status, const char* reason, const char* message) {
@@ -154,7 +165,13 @@ static void read_request(int cfd, Inbox& in) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
         if (r <= 0) { in.held -= req.size(); ::close(cfd); return; } // gone, or silent for too long
         const bool too_large = req.size() + static_cast<size_t>(r) > kMaxRequestBytes;
-        if (too_large || (in.held += static_cast<size_t>(r)) > kMaxHeldBytes) {
+        bool full = !too_large && (in.held += static_cast<size_t>(r)) > kMaxHeldBytes;
+        if (full) {
+            std::lock_guard<std::mutex> lk(in.mu);
+            drop_closed(in);
+            full = in.held > kMaxHeldBytes;
+        }
+        if (too_large || full) {
             in.held -= req.size() + (too_large ? 0 : static_cast<size_t>(r));
             std::string().swap(req);
             if (too_large) refuse(cfd, 413, "Payload Too Large", "request larger than 32 MiB");
@@ -178,12 +195,7 @@ static void read_request(int cfd, Inbox& in) {
     std::string().swap(req);
     {
         std::lock_guard<std::mutex> lk(in.mu);
-        for (auto it = in.ready.begin(); it != in.ready.end();) { // the ones that left make room
-            if (!client_gone(it->fd)) { ++it; continue; }
-            in.held -= it->held;
-            ::close(it->fd);
-            it = in.ready.erase(it);
-        }
+        if (in.ready.size() >= kMaxWaiting) drop_closed(in);
         if (in.ready.size() < kMaxWaiting) {
             in.ready.push_back(std::move(whole));
             in.cv.notify_one();
@@ -351,7 +363,7 @@ int main(int argc, char** argv) {
             inbox.ready.pop_front();
             inbox.held -= r.held;
         }
-        if (client_gone(r.fd)) { ::close(r.fd); continue; } // left while waiting for its turn
+        if (connection_broken(r.fd)) { ::close(r.fd); continue; }
         const int cfd = r.fd;
         const std::string& req = r.head;
         const std::string& body = r.body;
