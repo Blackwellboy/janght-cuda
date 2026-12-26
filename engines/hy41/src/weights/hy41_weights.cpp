@@ -922,13 +922,13 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     }
     tot = align256(tot);
 
-    // Keep >= 8 GiB strictly free, or all that the start still needs if cached files count as free. Allocate before the vote: a rank that failed after it
+    // Room is 14 GiB strictly free, or with cached files enough for all that the start still needs. Allocate before the vote: a rank that failed after it
     // would leave the others waiting in the exchange below.
     uint8_t* d_tmp_fp8 = nullptr;
     uint8_t* d_tmp_sc  = nullptr;
     size_t free_b = 0, tot_b = 0;
     if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) free_b = 0;
-    const uint32_t my_ok = (free_b >= tot + (8ULL << 30) || reclaimable_free_bytes(free_b) >= tot + dp_spare_bytes) &&
+    const uint32_t my_ok = (free_b >= (14ULL << 30) || reclaimable_free_bytes(free_b) >= tot + dp_spare_bytes) &&
                            cudaMalloc(&d_dp_arena_, tot) == cudaSuccess &&
                            cudaMalloc(&d_tmp_fp8, max_tmp_fp8) == cudaSuccess &&
                            cudaMalloc(&d_tmp_sc, max_tmp_sc) == cudaSuccess ? 1u : 0u;
@@ -945,8 +945,8 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
             return false;
         }
         if (tp_rank_ == 0) {
-            std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <%.1f GiB free UMA, <%.1f GiB with cached files, or its allocation failed)\n",
-                         no_room, tot / double(1ULL << 30) + 8.0, (tot + dp_spare_bytes) / double(1ULL << 30));
+            std::fprintf(stderr, "[hy41_weights] DP-Prefill disabled (rank %d has <14 GiB free UMA, <%.1f GiB with cached files, or its allocation failed)\n",
+                         no_room, (tot + dp_spare_bytes) / double(1ULL << 30));
         }
         return true;
     }

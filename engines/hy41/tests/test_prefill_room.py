@@ -78,6 +78,8 @@ int main() {
     check(votes(6, 30, 1, 29) == 0, "Spark with 6 GiB free and 24 GiB of cached files, but a very long context: no room");
     check(votes(6, 9, 1) == 0, "Spark with 9 GiB in all: no room");
     check(votes(20, 5, 1) == 1, "Spark with 20 GiB free: room");
+    check(votes(14, 14, 1) == 1, "Spark with 14 GiB free: room, as before");
+    check(votes(13, 13, 1) == 0, "Spark with 13 GiB free and no cached files: no room");
     check(votes(6, 100, 0) == 0, "a card with its own memory: the computer's memory doesn't count");
     for (fail_at = 1; fail_at <= 3; ++fail_at)
         check(votes(20, 20, 1) == 0, "an allocation that fails is a no vote, the start goes on and nothing stays allocated");
