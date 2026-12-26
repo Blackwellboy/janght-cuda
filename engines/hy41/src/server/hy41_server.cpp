@@ -34,6 +34,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -489,6 +490,15 @@ static std::string build_responses_json(const std::string& rid, int64_t created_
            ",\"total_tokens\":" + std::to_string(input_tokens + output_tokens) + "}}";
 }
 
+// Clients keep these ids and send them back later. A plain count would start over with the server,
+// and an old id would then open someone else's conversation.
+static std::string new_response_id() {
+    std::random_device rd;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "resp_%08x%08x%08x%08x", rd(), rd(), rd(), rd());
+    return buf;
+}
+
 struct PrefillGuard {
     std::atomic<int>& cnt;
     bool active = true;
@@ -785,7 +795,7 @@ static void handle_client(int cfd, ServerState& st) {
     }
 
     const uint64_t req_num = st.req_counter.fetch_add(1, std::memory_order_relaxed);
-    const std::string rid = (is_resp ? "resp_" : "hy41-") + std::to_string(req_num);
+    const std::string rid = is_resp ? new_response_id() : "hy41-" + std::to_string(req_num);
     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
     std::vector<int32_t> out_ids;
     StepTiming tm{};
