@@ -203,7 +203,7 @@ fi
 
 echo "[ling33spark] waiting for health on 127.0.0.1:${PORT}..."
 server_pid="$(cat "$STATE_DIR/server.pid")"
-for _ in $(seq 1 120); do
+for _ in $(seq 1 900); do # a large pack can take minutes to read
     if check_status >/dev/null 2>&1; then
         check_status
         exit 0
