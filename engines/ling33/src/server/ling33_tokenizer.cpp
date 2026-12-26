@@ -610,11 +610,55 @@ std::string Tokenizer::format_chat(
         if (m.role == "user") {
             out += "<role>HUMAN</role>" + m.content + "<|role_end|>";
         } else if (m.role == "assistant") {
-            out += "<role>ASSISTANT</role>\n<think>" + m.reasoning_content + "</think>" + m.content;
-            if (!m.tool_calls_raw.empty()) out += "\n" + m.tool_calls_raw;
+            auto content = m.content;
+            auto reasoning = m.reasoning_content;
+            if (reasoning.empty() && content.find("</think>") != std::string::npos) {
+                reasoning = content.substr(0, content.find("</think>"));
+                const auto open = reasoning.rfind("<think>");
+                if (open != std::string::npos) reasoning.erase(0, open + 7);
+                content.erase(0, content.rfind("</think>") + 8);
+                content.erase(0, content.find_first_not_of('\n'));
+            }
+            if (!reasoning.empty()) {
+                reasoning.erase(0, reasoning.find_first_not_of('\n'));
+                reasoning.erase(reasoning.find_last_not_of('\n') + 1);
+                content.erase(0, content.find_first_not_of('\n'));
+            }
+            if (!m.tool_calls_raw.empty()) content.erase(content.find_last_not_of('\n') + 1);
+            out += "<role>ASSISTANT</role>\n<think>" + reasoning + "</think>" + content;
+            if (!m.tool_calls_raw.empty()) {
+                if (!content.empty()) out += '\n';
+                out += m.tool_calls_raw;
+            }
             out += "<|role_end|>";
         } else if (m.role == "tool") {
-            out += "<role>OBSERVATION</role>\n<tool_response>\n" + m.content + "\n</tool_response><|role_end|>";
+            // Results are positional. Reorder only on a complete one-to-one
+            // match with the preceding calls, just like the model template.
+            const size_t first = i;
+            while (i + 1 < messages.size() && messages[i + 1].role == "tool") ++i;
+            std::vector<size_t> order;
+            if (i > first && first && messages[first-1].role == "assistant" &&
+                messages[first-1].call_ids.size() == i - first + 1) {
+                std::unordered_map<std::string, size_t> by_id;
+                for (size_t j = first; j <= i; ++j) {
+                    const auto& item = messages[j];
+                    if (!item.result_id.empty() && item.content.find("<|image_pad|>") == std::string::npos &&
+                        item.content.find("<|video_pad|>") == std::string::npos)
+                        by_id.emplace(item.result_id, j);
+                }
+                for (const auto& id : messages[first-1].call_ids) {
+                    auto it = by_id.find(id);
+                    if (it == by_id.end()) { order.clear(); break; }
+                    order.push_back(it->second);
+                    by_id.erase(it);
+                }
+            }
+            out += "<role>OBSERVATION</role>";
+            for (size_t j = first; j <= i; ++j)
+                out += "\n<tool_response>\n" + messages[order.empty() ? j : order[j-first]].content + "\n</tool_response>";
+            out += "<|role_end|>";
+        } else if (m.role == "system") {
+            out += "<role>SYSTEM</role>" + m.content + "<|role_end|>";
         } else {
             out += "<role>" + m.role + "</role>" + m.content + "<|role_end|>";
         }

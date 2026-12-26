@@ -32,6 +32,8 @@ public:
         std::string content;
         std::string reasoning_content;
         std::string tool_calls_raw;
+        std::vector<std::string> call_ids{};
+        std::string result_id{};
     };
     std::string format_chat(
         const std::vector<ChatMessage>& messages,

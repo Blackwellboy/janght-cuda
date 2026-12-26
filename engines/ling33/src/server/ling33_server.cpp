@@ -324,6 +324,87 @@ static std::string extract_msg_text(const JsonValue* cv) {
     return "";
 }
 
+// The template uses tojson(ensure_ascii=False) for non-string arguments.
+static std::string argument_json(const json_fsm::JsonValue& v) {
+    if (!v.is_object() && !v.is_array()) return v.to_json_literal();
+    std::string s = v.is_object() ? "{" : "[";
+    for (const auto& kv : v.obj_val) {
+        if (s.size() > 1) s += ", ";
+        s += "\"" + json_fsm::json_escape_str(kv.first) + "\": " + argument_json(kv.second);
+    }
+    for (const auto& item : v.arr_val) {
+        if (s.size() > 1) s += ", ";
+        s += argument_json(item);
+    }
+    return s + (v.is_object() ? "}" : "]");
+}
+
+using ChatMessage = Tokenizer::ChatMessage;
+
+static std::string field(const JsonValue& obj, const char* key) {
+    const auto* v = obj.find(key);
+    return v && v->is_string() ? v->str_val : "";
+}
+
+static std::string call_id(const JsonValue& obj, const char* key) {
+    const auto* v = obj.find(key);
+    return v && (v->is_int() || (v->is_string() && !v->str_val.empty())) ? v->to_json_literal() : "";
+}
+
+static void append_call(ChatMessage& msg, const JsonValue& call) {
+    const auto* fn = call.find("function");
+    if (!fn) fn = &call;
+    const auto name = field(*fn, "name");
+    if (name.empty()) return;
+    const auto* args = fn->find("arguments");
+    if (!args) args = fn->find("input");
+    JsonValue decoded;
+    if (args && args->is_string() && parse_json(args->str_val, decoded)) args = &decoded;
+    msg.call_ids.push_back(call_id(call, call.find("call_id") ? "call_id" : "id"));
+    if (!msg.tool_calls_raw.empty()) msg.tool_calls_raw += '\n';
+    msg.tool_calls_raw += "<tool_call>" + name;
+    if (args) for (const auto& kv : args->obj_val) {
+        msg.tool_calls_raw += "\n<arg_key>" + kv.first + "</arg_key>\n<arg_value>" +
+            (kv.second.is_string() ? kv.second.str_val : argument_json(kv.second)) + "</arg_value>";
+    }
+    msg.tool_calls_raw += "\n</tool_call>";
+}
+
+static void append_history(std::vector<ChatMessage>& history, const JsonValue& m, bool messages) {
+    const auto type = field(m, "type");
+    if (type == "function_call") {
+        if (history.empty() || history.back().role != "assistant")
+            history.push_back({"assistant", "", "", ""});
+        append_call(history.back(), m);
+        return;
+    }
+    if (type == "function_call_output") {
+        history.push_back({"tool", extract_msg_text(m.find("output")), "", "", {}, call_id(m, "call_id")});
+        return;
+    }
+    const auto role = field(m, "role");
+    const auto* body = m.find("content");
+    ChatMessage msg{role.empty() ? "user" : role, extract_msg_text(body), field(m, "reasoning_content"), ""};
+    if (const auto* calls = m.find("tool_calls"))
+        for (const auto& call : calls->arr_val) append_call(msg, call);
+    if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
+    if (messages && body && body->is_array()) {
+        bool result = false;
+        for (const auto& part : body->arr_val) {
+            const auto kind = field(part, "type");
+            if (kind == "tool_use" && msg.role == "assistant") append_call(msg, part);
+            if (kind == "thinking" && msg.role == "assistant") msg.reasoning_content += field(part, "thinking");
+            if (kind == "tool_result" && msg.role == "user") {
+                history.push_back({"tool", extract_msg_text(part.find("content")), "", "",
+                                   {}, call_id(part, "tool_use_id")});
+                result = true;
+            }
+        }
+        if (result && msg.content.empty()) return;
+    }
+    history.push_back(std::move(msg));
+}
+
 static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::vector<std::string>& stop_strs) {
     if (auto* v = j.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("top_p");       v && v->is_number()) sp.top_p = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
@@ -532,10 +613,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (inp->is_string()) history_msgs.push_back({"user", inp->str_val, "", ""});
             else if (inp->is_array()) {
                 for (const auto& it : inp->arr_val) {
-                    if (it.is_object()) {
-                        std::string role = (it.find("role") && it.find("role")->is_string()) ? it.find("role")->str_val : "user";
-                        history_msgs.push_back({role, extract_msg_text(it.find("content")), "", ""});
-                    }
+                    if (it.is_object()) append_history(history_msgs, it, false);
                 }
             }
         }
@@ -549,11 +627,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         if (auto* mv = req.find("messages"); mv && mv->is_array()) {
             for (const auto& m : mv->arr_val) {
-                if (!m.is_object()) continue;
-                std::string role = (m.find("role") && m.find("role")->is_string()) ? m.find("role")->str_val : "user";
-                std::string content = extract_msg_text(m.find("content"));
-                std::string rc = (m.find("reasoning_content") && m.find("reasoning_content")->is_string()) ? m.find("reasoning_content")->str_val : "";
-                msgs.push_back({role, content, rc, ""});
+                if (m.is_object()) append_history(msgs, m, is_anthropic);
             }
         }
     }
