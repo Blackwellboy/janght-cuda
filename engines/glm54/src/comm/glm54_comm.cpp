@@ -509,7 +509,7 @@ static void ignore_connection(int fd) {
     socklen_t len = sizeof(from);
     char ip[INET_ADDRSTRLEN] = "?";
     if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&from), &len) == 0) ::inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
-    std::fprintf(stderr, "[glm54_comm] startup: ignored a connection from %s that isn't a worker, still waiting\n", ip);
+    std::fprintf(stderr, "[glm54_comm] startup: ignored a connection from %s (a stranger, or a worker of another build), still waiting\n", ip);
     ::close(fd);
 }
 
