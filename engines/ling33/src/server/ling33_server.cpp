@@ -50,6 +50,7 @@ struct StoredResponse {
     std::string model;
     int64_t created_at = 0;
     std::vector<Tokenizer::ChatMessage> history;
+    std::string serialized;
     std::string output_text;
     std::string reasoning_text;
     std::string status = "completed";
@@ -451,6 +452,12 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
     }
     const auto role = field(m, "role");
     const auto* body = m.find("content");
+    // One assistant turn can have text both before and after a call.
+    if (type == "message" && role == "assistant" && !history.empty() &&
+        history.back().role == "assistant" && !history.back().call_ids.empty()) {
+        history.back().content += extract_msg_text(body);
+        return;
+    }
     ChatMessage msg{role.empty() ? "user" : role, extract_msg_text(body), field(m, "reasoning_content"), ""};
     if (const auto* calls = m.find("tool_calls"))
         for (const auto& call : calls->arr_val) append_call(msg, call);
@@ -544,6 +551,73 @@ static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, 
     return cs;
 }
 
+// Responses items have the same IDs and order on the wire, in the final
+// object and in storage. A message starts only when there is visible text.
+struct ResponseItems {
+    ResponseItems(const std::string& id, bool streaming) : rid(id), stream(streaming) {}
+    const std::string& rid;
+    bool stream;
+    size_t index = 0, sequence = 0, sent = 0;
+    std::string output, events;
+
+    void event(const std::string& type, const std::string& fields) {
+        if (!stream) return;
+        events += "event: response." + type + "\ndata: {\"type\":\"response." + type +
+                  "\",\"sequence_number\":" + std::to_string(sequence++) + "," + fields + "}\n\n";
+    }
+
+    std::string position() const { return "\"output_index\":" + std::to_string(index); }
+    std::string message_id() const { return "msg_" + rid + "_" + std::to_string(index); }
+    std::string text_ref() const {
+        return position() + ",\"item_id\":\"" + message_id() + "\",\"content_index\":0";
+    }
+    void done(const std::string& item) {
+        event("output_item.done", position() + ",\"item\":" + item);
+        if (index) output += ',';
+        ++index;
+        output += item;
+    }
+
+    void delta(const std::string& text, bool thinking = false) {
+        if (thinking || !stream || text.empty()) return;
+        if (!sent) {
+            event("output_item.added", position() + ",\"item\":{\"type\":\"message\",\"id\":\"" +
+                  message_id() + "\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}");
+            event("content_part.added", text_ref() +
+                  ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+        }
+        event("output_text.delta", text_ref() + ",\"logprobs\":[],\"delta\":\"" + json_escape_str(text) + "\"");
+        sent += text.size();
+    }
+
+    void text(const std::string& text, bool thinking, bool cut) {
+        if (thinking || text.empty()) return;
+        if (stream) delta(text.substr(sent));
+        const auto escaped = json_escape_str(text);
+        const auto part = "{\"type\":\"output_text\",\"text\":\"" + escaped + "\",\"annotations\":[]}";
+        event("output_text.done", text_ref() + ",\"logprobs\":[],\"text\":\"" + escaped + "\"");
+        event("content_part.done", text_ref() + ",\"part\":" + part);
+        done("{\"id\":\"" + message_id() + "\",\"type\":\"message\",\"status\":\"" +
+             (cut ? "incomplete" : "completed") + "\",\"role\":\"assistant\",\"content\":[" + part + "]}");
+        sent = 0;
+    }
+
+    void tool(const ParsedToolCall& call) {
+        const auto key = rid + "_" + std::to_string(index);
+        const auto name = "\"name\":\"" + json_escape_str(call.name) + "\"";
+        const auto args = "\"" + json_escape_str(call.arguments_json) + "\"";
+        const auto head = "{\"type\":\"function_call\",\"id\":\"fc_" + key +
+                          "\",\"call_id\":\"call_" + key + "\"," + name;
+        const auto ref = position() + ",\"item_id\":\"fc_" + key + "\",";
+        event("output_item.added", position() + ",\"item\":" + head +
+              ",\"status\":\"in_progress\",\"arguments\":\"\"}");
+        event("function_call_arguments.delta", ref + "\"delta\":" + args);
+        event("function_call_arguments.done", ref + name + ",\"arguments\":" + args);
+        const auto item = head + ",\"status\":\"completed\",\"arguments\":" + args + "}";
+        done(item);
+    }
+};
+
 static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                           const VocabIndex& vidx, BitmaskLruCache& bitmask_lru,
                           const ServerConfig& cfg)
@@ -586,6 +660,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             ::close(fd); return;
         }
         const auto& r = it->second;
+        if (!r.serialized.empty()) {
+            send_http(fd, 200, "OK", "application/json", r.serialized);
+            ::close(fd); return;
+        }
         std::string inc = (r.status == "incomplete") ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
         std::string resp = "{\"id\":\"" + json_escape_str(r.id) + "\",\"object\":\"response\",\"status\":\"" +
                            json_escape_str(r.status) + "\"" + inc + ",\"model\":\"" +
@@ -711,8 +789,25 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     if (allow_tools) {
         const auto* choice = req.find("tool_choice");
         const auto* selected = choice ? choice->find("function") : nullptr;
-        const auto name = selected ? field(*selected, "name") : "";
+        const auto name = selected ? field(*selected, "name") : (choice ? field(*choice, "name") : "");
+        const auto* allowed = choice && field(*choice, "type") == "allowed_tools" ? choice->find("tools") : nullptr;
         if (const auto* tv = req.find("tools")) for (const auto& tool : tv->arr_val) {
+            if (is_responses && !tool.find("function")) {
+                // Convert the flat Responses form to the template's chat form.
+                if (field(tool, "type") != "function") continue;
+                const auto n = field(tool, "name");
+                if (n.empty() || (!name.empty() && name != n)) continue;
+                if (allowed && std::none_of(allowed->arr_val.begin(), allowed->arr_val.end(),
+                    [&](const auto& item) { return field(item, "name") == n; })) continue;
+                auto fn = tool;
+                auto& fields = fn.obj_val;
+                fields.erase(std::remove_if(fields.begin(), fields.end(),
+                    [](const auto& kv) { return kv.first == "type"; }), fields.end());
+                if (const auto* p = fn.find("parameters")) spec.params[n] = *p;
+                if (!tools_json.empty()) tools_json += '\n';
+                tools_json += "{\"type\": \"function\", \"function\": " + argument_json(fn) + "}";
+                continue;
+            }
             if (const auto* fn = tool.find("function")) {
                 auto n = field(*fn, "name");
                 if (!name.empty() && name != n) continue;
@@ -752,7 +847,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     // before filtering special tokens or streaming its arguments as text.
     std::vector<ParsedToolCall> tools;
     std::string pending_call;
-    const bool chat_tools = !tools_json.empty() && path == "/v1/chat/completions";
+    const bool chat_tools = !tools_json.empty() && (is_responses || path == "/v1/chat/completions");
     bool thinking = enable_thinking;
     auto read_chat_call = [&](int32_t id) {
         if (!chat_tools) return false;
@@ -771,6 +866,88 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         return true;
     };
+
+    // Finish the current span at each real delimiter. Text can stream
+    // immediately, while a call is emitted only once its closing token arrives.
+    auto generate_items = [&](auto& items) {
+        auto flush = [&]() {
+            if (!stream || items.events.empty()) return true;
+            const bool ok = send_all(fd, items.events.data(), items.events.size());
+            items.events.clear();
+            return ok;
+        };
+        if (stream) send_sse_headers(fd);
+        if (!flush()) return false;
+        std::string span, utf8;
+        size_t released = 0;
+        auto finish = [&](bool cut) {
+            span.resize(finished_utf8_size(span));
+            items.text(span, thinking, cut);
+            span.clear();
+            utf8.clear();
+            released = 0;
+        };
+        {
+            std::lock_guard<std::mutex> lk(g_engine_mu);
+            if (client_gone(fd)) return false;
+            engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
+                if (client_gone(fd)) { aborted_disconnect = true; return false; }
+                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (id == kThinkCloseId || id == kThinkOpenId ||
+                    (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
+                const auto count = tools.size();
+                if (read_chat_call(id)) {
+                    if (tools.size() != count) items.tool(tools.back());
+                } else if (!tok.is_special(id)) {
+                    const auto safe = append_piece(span, tok.decode_token(id), stop_strs, matched_stop, released);
+                    if (stream) {
+                        utf8.append(span, released, safe - released);
+                        released = safe;
+                        items.delta(take_finished_utf8(utf8), thinking);
+                    }
+                }
+                if (!flush()) aborted_disconnect = true;
+                return !aborted_disconnect && matched_stop.empty();
+            });
+        }
+        if (aborted_disconnect) return false;
+        finish(matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens);
+        return flush();
+    };
+
+    if (is_responses && chat_tools) {
+        ResponseItems items(req_id, stream);
+        const auto head = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"created_at\":" +
+            std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+            "\",\"tools\":" + req.find("tools")->to_json_literal() + ",\"status\":\"";
+        const auto started = "\"response\":" + head + "in_progress\",\"output\":[]}";
+        items.event("created", started);
+        items.event("in_progress", started);
+        if (!generate_items(items)) { ::close(fd); return; }
+        const bool cut = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const std::string status = cut ? "incomplete" : "completed";
+        const auto response = head + status + "\",\"incomplete_details\":" +
+            (cut ? "{\"reason\":\"max_output_tokens\"}" : "null") + ",\"output\":[" + items.output +
+            "],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+            ",\"output_tokens\":" + std::to_string(out_ids.size()) +
+            ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+        if (store_resp) {
+            StoredResponse saved;
+            saved.serialized = response;
+            saved.history = std::move(history_msgs);
+            // Replay the very same items that a client could send back.
+            JsonValue output;
+            if (parse_json("[" + items.output + "]", output))
+                for (const auto& item : output.arr_val) append_history(saved.history, item, false);
+            std::lock_guard<std::mutex> lk(g_resp_mu);
+            g_responses[req_id] = std::move(saved);
+        }
+        if (stream) {
+            items.event(status, "\"response\":" + response);
+            send_all(fd, items.events.data(), items.events.size());
+        } else send_http(fd, 200, "OK", "application/json", response);
+        ::close(fd); return;
+    }
 
     if (stream) {
         send_sse_headers(fd);
