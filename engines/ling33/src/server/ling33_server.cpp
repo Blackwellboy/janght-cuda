@@ -599,6 +599,29 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     bool ended_eos = false;
     bool aborted_disconnect = false;
 
+    // The tokenizer marks the delimiters special. Capture a complete call
+    // before filtering special tokens or streaming its arguments as text.
+    std::vector<ParsedToolCall> tools;
+    std::string pending_call;
+    const bool chat_tools = !tools_json.empty() && path == "/v1/chat/completions";
+    bool thinking = enable_thinking;
+    auto read_chat_call = [&](int32_t id) {
+        if (!chat_tools) return false;
+        if (id == kThinkOpenId || id == kThinkCloseId) {
+            thinking = id == kThinkOpenId;
+            pending_call.clear();
+            return false;
+        }
+        if (thinking || (pending_call.empty() && id != kToolCallOpenId)) return false;
+        pending_call += tok.decode_token(id);
+        if (id == kToolCallCloseId) {
+            std::string reasoning, content;
+            parse_think_and_tools(pending_call, false, true, reasoning, content, tools);
+            pending_call.clear();
+        }
+        return true;
+    };
+
     if (stream) {
         send_sse_headers(fd);
         if (is_anthropic) {
@@ -654,6 +677,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 ++tok_seen;
                 if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (read_chat_call(id)) return true;
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (id == kThinkCloseId) {
                     if (released != full_raw.size() && !release_to(full_raw.size())) return false;
@@ -712,7 +736,17 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                   ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}}\n\n";
             send_all(fd, done_ev.data(), done_ev.size());
         } else {
-            const char* fr = cut_by_len ? "length" : "stop";
+            for (size_t i = 0; i < tools.size(); ++i) {
+                const auto& tc = tools[i];
+                std::string ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                    std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                    "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" + std::to_string(i) +
+                    ",\"id\":\"" + tc.id + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                    json_escape_str(tc.name) + "\",\"arguments\":\"" + json_escape_str(tc.arguments_json) +
+                    "\"}}]},\"finish_reason\":null}]}\n\n";
+                if (!send_all(fd, ev.data(), ev.size())) { ::close(fd); return; }
+            }
+            const char* fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
             std::string end_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                  std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
                                  "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}],\"usage\":{\"prompt_tokens\":" +
@@ -727,6 +761,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (read_chat_call(id)) return true;
                 if (id == kThinkCloseId) {
                     full_raw.resize(finished_utf8_size(full_raw));
                     full_raw += "</think>";
@@ -743,7 +778,6 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
-        std::vector<ParsedToolCall> tools;
         parse_think_and_tools(full_raw, enable_thinking, allow_tools, reasoning, content, tools);
 
         if (is_responses) {
