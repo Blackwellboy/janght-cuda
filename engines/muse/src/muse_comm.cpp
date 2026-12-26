@@ -111,12 +111,11 @@ static bool recv_exact(int fd, void* buf, size_t n) {
 }
 
 // A peer process that exits closes its control socket. RDMA alone does not show that to a rank waiting to receive.
+// poll() sees the close even behind a command that nobody has read yet; reading ahead would not.
 static bool ctrl_closed(const int* fds, int n) {
     for (int i = 0; i < n; ++i) {
-        if (fds[i] < 0) continue;
-        uint8_t b;
-        const ssize_t r = ::recv(fds[i], &b, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return true;
+        struct pollfd p{fds[i], POLLRDHUP, 0};  // a negative fd is skipped
+        if (::poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR))) return true;
     }
     return false;
 }

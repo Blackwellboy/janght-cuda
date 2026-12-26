@@ -117,7 +117,7 @@ static void test_answer_fails() {
 static int nic_poll(ibv_cq*, int, ibv_wc*) { return 0; }
 static int nic_send(ibv_qp*, ibv_send_wr*, ibv_send_wr**) { return 0; }
 
-template <class F> static void test_wait_ends(const char* what, F wait) {
+template <class F> static void test_wait_ends(const char* what, F wait, bool unread = false) {
     using namespace comm;
     int fd[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
@@ -143,13 +143,14 @@ template <class F> static void test_wait_ends(const char* what, F wait) {
     for (auto& p : im->tp4_recv_ptrs[0]) p = buf;
     im->tcp_fd = im->tp4_fds[2] = fd[0];
 
+    if (unread) CHECK(::send(fd[1], "x", 1, 0) == 1);  // a command that nobody has read when the peer dies
     std::packaged_task<bool()> task([=] { return wait(im); });
     auto done = task.get_future();
     std::thread(std::move(task)).detach();
     CHECK(done.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);  // a live peer may take its time
     ::close(fd[1]);
     const bool ended = done.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
-    if (!ended) std::printf("still waiting for the dead peer: %s\n", what);
+    if (!ended) std::printf("still waiting for the dead peer: %s%s\n", what, unread ? ", with an unread command" : "");
     CHECK(ended);
     if (ended) CHECK(!done.get());
 }
@@ -157,10 +158,12 @@ template <class F> static void test_wait_ends(const char* what, F wait) {
 int main() {
     using Impl = comm::DirectComm::Impl;
     test_answer_fails();
-    test_wait_ends("2 Sparks", [](Impl* im) { return im->raw_post(1, 0, 13312) && im->raw_wait(1, 13312); });
-    test_wait_ends("4 Sparks, decode", [](Impl* im) { return im->tp4_xchg(0, 13312, false); });
-    test_wait_ends("4 Sparks, draft verify", [](Impl* im) { return im->tp4_xchg(0, 212992, false); });
-    test_wait_ends("4 Sparks, prefill", [](Impl* im) { return im->tp4_rs4(0, 109824); });
+    for (bool unread : {false, true}) {
+        test_wait_ends("2 Sparks", [](Impl* im) { return im->raw_post(1, 0, 13312) && im->raw_wait(1, 13312); }, unread);
+        test_wait_ends("4 Sparks, decode", [](Impl* im) { return im->tp4_xchg(0, 13312, false); }, unread);
+        test_wait_ends("4 Sparks, draft verify", [](Impl* im) { return im->tp4_xchg(0, 212992, false); }, unread);
+        test_wait_ends("4 Sparks, prefill", [](Impl* im) { return im->tp4_rs4(0, 109824); }, unread);
+    }
     std::printf(g_fail ? "%d checks failed\n" : "OK\n", g_fail);
     std::fflush(stdout);
     std::_Exit(g_fail != 0);
