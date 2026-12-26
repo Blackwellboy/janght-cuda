@@ -832,9 +832,20 @@ int main(int argc, char** argv) {
     }
 
     bool has_dfly2 = weight_map.count("model.dfly_layers.0.input_layernorm.weight") > 0;
-    const bool is_jang =
-        weight_map.count("model.layers.1.mlp.experts.gate_up_proj.weight") > 0 ||
-        weight_map.count("model.layers.1.mlp.experts.gate_up_proj.tq2_packed") > 0;
+    // Classify the entire index. A missing first projection must not select NVFP4.
+    bool is_jang = false, has_nvfp4 = false;
+    for (const auto& item : weight_map) {
+        const auto& key = item.first;
+        auto at = key.find(".mlp.experts.");
+        if (at == std::string::npos) continue;
+        at += sizeof(".mlp.experts.") - 1;
+        if (key.compare(at, 13, "gate_up_proj.") == 0 || key.compare(at, 10, "down_proj.") == 0) is_jang = true;
+        else if (at < key.size() && key[at] >= '0' && key[at] <= '9') has_nvfp4 = true;
+    }
+    if (is_jang && has_nvfp4) {
+        std::fprintf(stderr, "[hy41_pack] ERROR: mixed stacked and individual expert weights\n");
+        return 1;
+    }
 
     // Detect per-layer expert quantization profile for JANG_4M / JANGH2 models!
     LayerQuantTable qkinds{};
@@ -856,33 +867,35 @@ int main(int argc, char** argv) {
             const std::string pref = "model.layers." + std::to_string(i) + ".mlp.experts.";
             for (int p = 0; p < 2; ++p) {
                 const std::string proj = (p == 0) ? "gate_up_proj" : "down_proj";
-                if (const auto* ti = get_tensor_info(pref + proj + ".tq2_packed")) {
-                    const uint64_t wc = ti->shape.back();
-                    if (wc == 96)       qkinds[i][p] = kExpJangh2;
-                    else if (wc == 144) qkinds[i][p] = kExpJangh3;
-                    else {
-                        std::fprintf(stderr, "[hy41_pack] ERROR: unsupported tq2_packed word cols %llu at L%d %s\n",
-                                     static_cast<unsigned long long>(wc), i, proj.c_str());
-                        return 1;
+                const std::string key = pref + proj + ".";
+                const uint64_t rows = p == 0 ? 2 * kMoeInter : kLatentDim;
+                const uint32_t cols = p == 0 ? kLatentDim : kMoeInter;
+                auto matches = [&](const char* field, const char* dtype, uint64_t width) {
+                    const auto* ti = get_tensor_info(key + field);
+                    if (!ti || ti->dtype != dtype) return false;
+                    std::vector<uint64_t> shape{kNumRoutedExperts, rows};
+                    if (width || ti->shape.size() == 3) shape.push_back(width ? width : 1);
+                    return ti->shape == shape && ti->nbytes == kNumRoutedExperts * rows *
+                           (width ? width : 1) * (ti->dtype == "U32" ? 4 : 2);
+                };
+                // Each projection may use its own encoding, but only one writer per output tensor.
+                for (auto kind : {kExpAffine4G64, kExpAffine4G32, kExpAffine6G64, kExpJangh2, kExpJangh3}) {
+                    if (is_affine_exp_kind(kind)) {
+                        const auto groups = exp_group_cols(kind, cols);
+                        if (weight_map.count(key + "tq2_packed") || weight_map.count(key + "tq2_scales") ||
+                            !matches("weight", "U32", exp_word_cols(kind, cols)) ||
+                            !matches("scales", "BF16", groups) || !matches("biases", "BF16", groups)) continue;
+                    } else {
+                        if (weight_map.count(key + "weight") || weight_map.count(key + "scales") ||
+                            weight_map.count(key + "biases") || !matches("tq2_packed", "U32", exp_word_cols(kind, cols)) ||
+                            !matches("tq2_scales", "F16", 0)) continue;
                     }
-                } else if (const auto* ti = get_tensor_info(pref + proj + ".weight")) {
-                    const auto* si = get_tensor_info(pref + proj + ".scales");
-                    if (!si) {
-                        std::fprintf(stderr, "[hy41_pack] ERROR: missing scales for L%d %s\n", i, proj.c_str());
-                        return 1;
-                    }
-                    const uint64_t wc = ti->shape.back();
-                    const uint64_t gc = si->shape.back();
-                    if (wc == 192 && gc == 24)      qkinds[i][p] = kExpAffine4G64;
-                    else if (wc == 192 && gc == 48) qkinds[i][p] = kExpAffine4G32;
-                    else if (wc == 288 && gc == 24) qkinds[i][p] = kExpAffine6G64;
-                    else {
-                        std::fprintf(stderr, "[hy41_pack] ERROR: unsupported affine expert shape wc=%llu gc=%llu at L%d %s\n",
-                                     static_cast<unsigned long long>(wc), static_cast<unsigned long long>(gc), i, proj.c_str());
-                        return 1;
-                    }
-                } else {
-                    std::fprintf(stderr, "[hy41_pack] ERROR: missing expert tensor at L%d %s\n", i, proj.c_str());
+                    qkinds[i][p] = kind;
+                    break;
+                }
+                if (qkinds[i][p] == kExpNvfp4) {
+                    std::fprintf(stderr, "[hy41_pack] ERROR: missing or inconsistent JANG tensors for %s%s\n",
+                                 pref.c_str(), proj.c_str());
                     return 1;
                 }
             }
