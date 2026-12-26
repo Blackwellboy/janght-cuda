@@ -1820,6 +1820,38 @@ static std::string tool_call_fields(const std::string& cid, size_t k, const std:
            "\",\"arguments\":\"" + json_escape(tc.second) + "\"}}";
 }
 
+// The k-th tool call of response `rid` as an output item.
+static std::string function_call_item(const std::string& rid, size_t k, const std::string& name, const std::string& args) {
+    const std::string id = json_escape(rid) + "_" + std::to_string(k);
+    return "{\"id\":\"fc_" + id + "\",\"type\":\"function_call\",\"call_id\":\"call_" + id +
+           "\",\"name\":\"" + json_escape(name) + "\",\"arguments\":\"" + json_escape(args) + "\"}";
+}
+
+// Takes the text to show out of `held`: finished <tool_call> blocks are left out, what may still become one waits unless `last`.
+static std::string take_plain_text(std::string& held, bool last) {
+    static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
+    std::string out;
+    while (!held.empty()) {
+        size_t at = held.find(kOpen);
+        const bool open = at != std::string::npos;
+        if (!open) {
+            at = held.size();
+            for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !last; --n) {
+                if (held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
+            }
+        }
+        out += held.substr(0, at);
+        held.erase(0, at);
+        const size_t end = open ? held.find(kClose) : std::string::npos;
+        if (end == std::string::npos) {
+            if (last) { out += held; held.clear(); }
+            break;
+        }
+        held.erase(0, end + kClose.size());
+    }
+    return out;
+}
+
 static void send_json(int fd, int code, const char* status, const std::string& body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
@@ -2004,10 +2036,7 @@ static std::string build_responses_json(
         << "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
         << json_escape(content) << "\",\"annotations\":[]}]}";
     for (size_t k = 0; k < tool_calls.size(); ++k) {
-        oss << ",{\"id\":\"fc_" << json_escape(rid) << "_" << k
-            << "\",\"type\":\"function_call\",\"call_id\":\"call_" << json_escape(rid) << "_" << k
-            << "\",\"name\":\"" << json_escape(tool_calls[k].first)
-            << "\",\"arguments\":\"" << json_escape(tool_calls[k].second) << "\"}";
+        oss << "," << function_call_item(rid, k, tool_calls[k].first, tool_calls[k].second);
     }
     oss << "],\"output_text\":\"" << json_escape(content)
         << "\",\"usage\":{\"input_tokens\":" << st.prompt_tokens
@@ -2217,8 +2246,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string think_buf;
                 std::string full_reasoning;
                 std::string full_content;
+                std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}};
+            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}};
             sctx.stop_matcher.reset(rr.base.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2260,8 +2290,10 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                 if (!ctx->in_think) {
                     std::string emit_c = ctx->stop_matcher.push(c_part, fin != 0);
+                    ctx->full_content += emit_c;
+                    ctx->held += emit_c;
+                    emit_c = take_plain_text(ctx->held, fin != 0 || ctx->stop_matcher.hit());
                     if (!emit_c.empty()) {
-                        ctx->full_content += emit_c;
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
                                          "\"response.output_text.delta\",\"item_id\":\"msg_" +
                                          json_escape(ctx->rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
@@ -2286,8 +2318,10 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             if (!sctx.client_gone) {
                 if (!sctx.stop_matcher.hit() && !sctx.in_think) {
                     std::string tail = sctx.stop_matcher.push("", true);
+                    sctx.full_content += tail;
+                    sctx.held += tail;
+                    tail = take_plain_text(sctx.held, true);
                     if (!tail.empty()) {
-                        sctx.full_content += tail;
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
                                          "\"response.output_text.delta\",\"item_id\":\"msg_" +
                                          json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
@@ -2325,7 +2359,22 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,"
                     "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
                     "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                    json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n" +
+                    json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n";
+                for (size_t k = 0; k < tcs.size(); ++k) {
+                    const std::string idx = "\"output_index\":" + std::to_string(k + 1);
+                    const std::string at = "\"item_id\":\"fc_" + json_escape(rid) + "_" + std::to_string(k) + "\"," + idx;
+                    const std::string args = json_escape(tcs[k].second);
+                    done_evs +=
+                        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + idx +
+                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, "") + "}\n\n" +
+                        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\"," +
+                        at + ",\"delta\":\"" + args + "\"}\n\n" +
+                        "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\"," +
+                        at + ",\"arguments\":\"" + args + "\"}\n\n" +
+                        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\"," + idx +
+                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, tcs[k].second) + "}\n\n";
+                }
+                done_evs +=
                     "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + final_json + "}\n\n";
                 pacer.send_event(done_evs, true);
             }

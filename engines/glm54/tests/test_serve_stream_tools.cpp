@@ -136,6 +136,33 @@ int main() {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);
         CHECK(has(out, "\"finish_reason\":\"length\"") && !has(out, "\"finish_reason\":\"stop\""), "cut reply is not marked as length");
     }
+
+    // /v1/responses: calls are items of their own, never answer text.
+    auto deltas = [&](const char* type) {
+        std::string all, part;
+        const std::string ev = std::string("event: ") + type + "\n";
+        for (size_t p = 0; (p = out.find(ev, p)) != std::string::npos; ++p) {
+            size_t d = out.find("\"delta\":", p) + 8;
+            if (parse_jstr(out, d, part)) all += part;
+        }
+        return all;
+    };
+    for (const char* extra : {"", ",\"stop\":\"ZZ\""}) {
+        const std::string rs = std::string(R"({"stream":true,"input":"hi")") + extra + "}";
+        reply("Looking." + call + call);
+        out = post("/v1/responses", rs);
+        CHECK(deltas("response.output_text.delta") == "Looking.", "responses text%s: %s", extra, deltas("response.output_text.delta").c_str());
+        CHECK(deltas("response.function_call_arguments.delta") == args + args, "responses arguments%s: %s", extra, deltas("response.function_call_arguments.delta").c_str());
+        size_t items = 0;
+        for (size_t p = 0; (p = out.find("event: response.output_item.done\n", p)) != std::string::npos; ++p)
+            items += out.substr(p, out.find("\n\n", p) - p).find("\"type\":\"function_call\"") != std::string::npos;
+        CHECK(items == 2, "%zu function_call items%s", items, extra);
+        for (const char* text : {"if a < b: <tool> <tool_call", "x<tool_call>read<arg_key>"}) {
+            reply(text);
+            out = post("/v1/responses", rs);
+            CHECK(deltas("response.output_text.delta") == text, "responses text lost%s: %s", extra, deltas("response.output_text.delta").c_str());
+        }
+    }
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
