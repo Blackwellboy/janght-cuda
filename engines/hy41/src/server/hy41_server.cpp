@@ -248,7 +248,7 @@ static bool read_num_in(const std::string& s, size_t i, double lo, double hi, fl
     if (i >= end || (s[i] != '-' && (s[i] < '0' || s[i] > '9'))) return false;
     char* stop = nullptr;
     const double v = std::strtod(s.c_str() + i, &stop);
-    if (stop != s.c_str() + end || !(v >= lo && v <= hi)) return false;
+    if (stop != s.c_str() + end || (v != 0.0 && !(v >= lo && v <= hi))) return false; // 0 = off
     out = static_cast<float>(v);
     return true;
 }
@@ -682,12 +682,13 @@ static void handle_client(int cfd, ServerState& st) {
         size_t p = 0;
         if (!find_json_key(body, key, p) || body.compare(p, 4, "null") == 0 || read_num_in(body, p, lo, hi, v)) return false;
         char msg[160];
-        std::snprintf(msg, sizeof(msg), "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"%s must be a number from %g to %g\"}}", key, lo, hi);
+        std::snprintf(msg, sizeof(msg), "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"%s must be a number from %g to %g%s\"}}", key, lo, hi, lo > 0 ? ", or 0 for off" : "");
         send_http(cfd, 400, "application/json", msg);
         return true;
     };
     if (bad_penalty("repetition_penalty", 0.01, 100, sp.repetition_penalty) || bad_penalty("presence_penalty", -2, 2, sp.presence_penalty) ||
         bad_penalty("frequency_penalty", -2, 2, sp.frequency_penalty)) return;
+    if (sp.repetition_penalty == 0.0f) sp.repetition_penalty = 1.0f;
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);
 
