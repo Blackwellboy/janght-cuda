@@ -15,6 +15,7 @@ CODE = r"""
 #include <cstdlib>
 #include <cstring>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <string>
 #include <thread>
 #include <unistd.h>
