@@ -885,6 +885,19 @@ def _normalize_response_format(fmt: Optional[Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _responses_text(content: Any) -> str:
+    """Text of a Responses `content` / `output` field: a string, a list of parts, or null."""
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text"):
+                parts.append(str(part.get("text", "")))
+        return "".join(parts)
+    return "" if content is None else str(content)
+
+
 def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
     """Convert OpenAI Responses API `input` (str or item array) to OpenAI chat messages."""
     if isinstance(inp, str):
@@ -904,7 +917,7 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
                 {
                     "role": "tool",
                     "tool_call_id": str(item.get("call_id") or ""),
-                    "content": str(item.get("output", "")),
+                    "content": _responses_text(item.get("output")),
                 }
             )
             continue
@@ -932,19 +945,12 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
                 }
             )
             continue
+        if itype not in (None, "message"):
+            continue  # e.g. a `reasoning` item sent back from an earlier output: not something the user said
         role = str(item.get("role") or "user")
         if role == "developer":
             role = "system"
-        content = item.get("content", "")
-        if isinstance(content, list):
-            parts: List[str] = []
-            for part in content:
-                if isinstance(part, str):
-                    parts.append(part)
-                elif isinstance(part, dict) and part.get("type") in ("input_text", "output_text", "text"):
-                    parts.append(str(part.get("text", "")))
-            content = "".join(parts)
-        messages.append({"role": role, "content": str(content)})
+        messages.append({"role": role, "content": _responses_text(item.get("content"))})
     return messages
 
 

@@ -339,6 +339,28 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         self.assertEqual(st_del2, 404)
         self.assertEqual(json.loads(raw_del2)["error"]["code"], "response_not_found")
 
+    def test_responses_input_accepts_earlier_output_items(self):
+        self.TOKENS = chat_tokens("ok")
+        call = {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "weather", "arguments": '{"city":"Paris"}'}
+        st, _ = self.request(
+            "POST",
+            "/v1/responses",
+            {
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "Weather?"}]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "hm"}]},
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "content": None},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Let me look."}]},
+                    call,
+                    {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "sunny"}]},
+                ]
+            },
+        )
+        self.assertEqual(st, 200)
+        msgs = RecordingByteTokenizer.last_messages
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "assistant", "tool"])
+        self.assertEqual([m["content"] for m in msgs], ["Weather?", "Let me look.", None, "sunny"])
+
     def test_streaming_responses_and_text_format_forwarding(self):
         schema = {
             "type": "object",
