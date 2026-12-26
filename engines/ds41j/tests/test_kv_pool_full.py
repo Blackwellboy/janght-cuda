@@ -34,13 +34,14 @@ pool = re.sub(r"k_\w+<<<.*?>>>\(", "launch(", pool, flags=re.S)
 methods = "".join(method(engine, "Engine", n) for n in (
     "free_pool_entry", "evict_one_host_prefix_entry", "demote_parked_slot_to_pool", "evict_one_gpu_prefix_entry",
     "allocate_slot", "ensure_kv_capacity", "kv_pool_fits", "stop_if_pool_full", "maybe_capture_checkpoint",
-    "count_checkpoints", "trim_checkpoints", "park_or_free_slot", "submit_impl"))
+    "count_checkpoints", "trim_checkpoints", "park_or_free_slot", "submit_impl", "answer_next"))
 for line in ("allocate_slot(int protect_slot", "evict_one_gpu_prefix_entry(int protect_slot"):
     methods = methods.replace(line, line + " = -1", 1)
 methods = methods.replace("demote_parked_slot_to_pool(int slot_idx, bool capture_tip)",
                           "demote_parked_slot_to_pool(int slot_idx, bool capture_tip = true)")
 methods = methods.replace("uint64_t protect_entry_id)", "uint64_t protect_entry_id = 0)")
 methods = methods.replace("kv_pool_fits(int extra_tokens)", "kv_pool_fits(int extra_tokens = 0)")
+methods = methods.replace("kv_pool_fits(int extra_tokens, size_t extra_pages)", "kv_pool_fits(int extra_tokens = 0, size_t extra_pages = 0)")
 
 code = r"""
 #include <algorithm>
@@ -121,7 +122,7 @@ struct Engine {
     vector<ParkedPrefixEntry> parked_pool_;
     uint64_t tick_counter_ = 0, pool_id_counter_ = 0;
     size_t ram_prefix_used_bytes_ = 0, ram_prefix_budget_bytes_ = 0;
-    int stream_ = 0, max_prefill_chunk_ = 4096;
+    int stream_ = 0, max_prefill_chunk_ = 4096, answers_since_read_ = 0;
     int32_t* d_tokens_ = nullptr;
     bool initialized_ = true, loop_guard_enabled_ = false;
     atomic<uint64_t> saved_points_{0}, prefix_cache_hits_{0}, prefix_cache_misses_{0};
@@ -253,6 +254,48 @@ int main() {
         }
         check(alive, "two growing replies do not empty the pool");
         check(stopped == 2 && e.slot_of(1) >= 0, "the newer reply ends with the length reason, the older goes on");
+    }
+    {   // A long prompt arrives while replies are being written. Replies take turns with the reading (DS41J_ANSWER_TURNS), but none
+        // may be cut before the prompt is read, however full the pool is. `rows` is what one step writes: 1 word, or 33 with drafts.
+        int cut = 0, runs = 0, tight = 0, roomy = 0, roomy_pieces = 0;
+        for (int slots : {2, 4, 8}) for (int writers = 1; writers < slots && writers < 4; ++writers)
+        for (int rows : {1, 33}) for (int size = 9000; size <= 16384; size += 61) {
+            Engine e(slots, 16384);
+            e.cfg_.max_ctx_len = 32768;
+            for (int w = 1; w <= writers; ++w) { e.submit(w, prompt(90 + w, 30 + w)); e.read(w); }
+            e.answer_next();
+            if (e.submit(9, prompt(size, 21)) != JANGHT_OK) continue;
+            ++runs;
+            const int s = e.slot_of(9);
+            int turns = 0, pieces = 0;
+            while (e.slots_[s].prefill_done < size) {
+                if (e.answer_next()) {
+                    int ids[8], n = 0;
+                    janght_token_event_t out[8]{};
+                    for (int w = 1; w <= writers; ++w) {
+                        const int i = e.slot_of(w);
+                        if (i < 0) continue;
+                        if (!e.pass(i, rows)) { check(false, "a turn finds its pages"); return 1; }
+                        out[n].request_id = w;
+                        ids[n++] = i;
+                    }
+                    @stop@
+                    for (int i = 0; i < n; ++i) cut += out[i].finished;
+                    ++turns;
+                } else {
+                    const int n = min(1024, size - e.slots_[s].prefill_done);
+                    if (!e.pass(s, n)) { check(false, "the prompt finds its pages"); return 1; }
+                    e.slots_[s].prefill_done += n;
+                    ++pieces;
+                }
+            }
+            tight += turns < pieces - 1;
+            if (size < 10000) { roomy += turns; roomy_pieces += pieces - 1; }
+        }
+        printf("     %d runs, %d short of room for every turn, %d replies cut\n", runs, tight, cut);
+        check(cut == 0, "no reply is cut while a prompt is read");
+        check(runs > 500 && tight > 0, "and the pool was tight in some runs");
+        check(roomy >= roomy_pieces, "with room to spare, replies get a step after every piece");
     }
     return errors != 0;
 }

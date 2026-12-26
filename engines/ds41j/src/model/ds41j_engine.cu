@@ -5629,12 +5629,13 @@ bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
 }
 
 // Can every request in progress finish reading its prompt and write one more pass, once all parked chats are evicted?
-// `extra_tokens` is a prompt about to be read outside the slots. Every rank holds the same pages, so every rank gets the same answer.
-bool Engine::kv_pool_fits(int extra_tokens) const {
+// `extra_tokens` is a prompt about to be read outside the slots, `extra_pages` are pages to keep free on top.
+// Every rank holds the same pages, so every rank gets the same answer.
+bool Engine::kv_pool_fits(int extra_tokens, size_t extra_pages) const {
     auto pages_for = [](int len, int src) {
         return static_cast<size_t>((len / kKvCompressRatios[src] + attn::kPageEntries) / attn::kPageEntries);
     };
-    size_t held = 0, grow = 0;
+    size_t held = 0, grow = extra_pages;
     int active = 0;
     for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
         const auto& sl = slots_[i];
@@ -6478,16 +6479,20 @@ janght_rc_t Engine::abort_all() {
 bool Engine::answer_next() {
     static const int turns = []() {
         const char* e = std::getenv("DS41J_ANSWER_TURNS");
-        return e ? std::clamp(std::atoi(e), 0, 64) : 0;
+        // Default 1: replies already being written don't stand still until a long prompt has been read.
+        return e ? std::clamp(std::atoi(e), 0, 64) : 1;
     }();
     if (turns == 0) return false;
-    bool reading = false, answering = false;
+    bool reading = false;
+    size_t answering = 0;
     for (const auto& sl : slots_) {
-        reading   = reading   || sl.state == SlotState::Prefill;
-        answering = answering || sl.state == SlotState::Decode;
+        reading    = reading || sl.state == SlotState::Prefill;
+        answering += sl.state == SlotState::Decode;
     }
     if (!reading) { answers_since_read_ = turns; return false; }
-    if (answering && answers_since_read_ < turns) { ++answers_since_read_; return true; }
+    // Only when what these replies write now (up to 8 pages each, see kv_pool_fits) fits beside the pages kept for the prompt.
+    // Otherwise stop_if_pool_full would cut a reply that has room once the prompt is read.
+    if (answering > 0 && answers_since_read_ < turns && kv_pool_fits(0, 8 * answering)) { ++answers_since_read_; return true; }
     answers_since_read_ = 0;
     return false;
 }
