@@ -1713,16 +1713,43 @@ static std::string format_glm54_chat(const ParsedReq& req) {
     return out;
 }
 
-// JSON types a parameter's schema allows, also for "type": [..] and anyOf / oneOf; "any" where it names none (a $ref).
-static void schema_types(const json_fsm::detail::JsonValue& s, std::vector<std::string>& out) {
+// What a "#/..." reference points at, or nullptr.
+static const json_fsm::detail::JsonValue* schema_at(const json_fsm::detail::JsonValue& root, const std::string& ref) {
+    if (ref.empty() || ref[0] != '#') return nullptr;
+    const json_fsm::detail::JsonValue* at = &root;
+    for (size_t p = 1; at && p < ref.size();) {
+        const size_t e = std::min(ref.find('/', p + 1), ref.size());
+        at = at->find(ref.substr(p + 1, e - p - 1).c_str());
+        p = e;
+    }
+    return at;
+}
+
+// JSON types a parameter's schema allows, also through $ref, enum, const and anyOf / oneOf / allOf. "any" where it says
+// nothing about the type; "string" where the reference can't be followed, so that the argument stays as written.
+static void schema_types(const json_fsm::detail::JsonValue& s, const json_fsm::detail::JsonValue& root,
+                         std::vector<std::string>& out, int depth = 0) {
     using V = json_fsm::detail::JsonValue;
     const size_t before = out.size();
+    if (const V* ref = s.find("$ref")) {
+        const V* target = depth < 16 ? schema_at(root, ref->sval) : nullptr;
+        if (target) schema_types(*target, root, out, depth + 1);
+        else out.push_back("string");
+        return;
+    }
     if (const V* t = s.find("type")) {
         if (t->kind == V::kString) out.push_back(t->sval);
         for (const V& x : t->arr) out.push_back(x.sval);
+        return;
     }
-    for (const char* kw : {"anyOf", "oneOf"}) {
-        if (const V* alts = s.find(kw)) for (const V& x : alts->arr) schema_types(x, out);
+    auto add_value = [&](const V& v) {
+        static const char* const names[] = {"null", "boolean", "number", "string", "array", "object"}; // as V::Kind
+        out.push_back(names[v.kind]);
+    };
+    if (const V* c = s.find("const")) add_value(*c);
+    if (const V* en = s.find("enum")) for (const V& x : en->arr) add_value(x);
+    for (const char* kw : {"anyOf", "oneOf", "allOf"}) {
+        if (const V* alts = s.find(kw); alts && depth < 16) for (const V& x : alts->arr) schema_types(x, root, out, depth + 1);
     }
     if (out.size() == before) out.push_back("any");
 }
@@ -1745,7 +1772,7 @@ static std::string arg_json(const std::vector<std::string>& tools, const std::st
             const V* param = props ? props->find(key.c_str()) : nullptr;
             if (!param) break;
             std::vector<std::string> types;
-            schema_types(*param, types);
+            schema_types(*param, *schema, types);
             auto allows = [&](const char* t) { return std::find(types.begin(), types.end(), t) != types.end(); };
             const bool str = allows("string"), any = allows("any");
             if ((parsed.kind == V::kNull && allows("null")) ||
@@ -2224,13 +2251,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
                 "in_progress", "", "", {}, glm54_gen_stats_t{});
             std::string init_evs =
-                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n" +
-                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
-                "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
-                "\"role\":\"assistant\",\"content\":[]}}\n\n" +
-                "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" +
-                json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\","
-                "\"text\":\"\",\"annotations\":[]}}\n\n";
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n";
             if (!pacer.send_immediate(init_evs)) { ::close(cfd); return; }
 
             ActivePrefillGuard prefill_guard(g_active_prefills);
@@ -2248,6 +2269,29 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string full_content;
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 StopSequenceMatcher stop_matcher;
+                bool opened = false;
+
+                // Place of the message in the finished response: behind the reasoning, if there was any.
+                std::string msg_index() const { return full_reasoning.empty() ? "0" : "1"; }
+                // The reasoning is over: report it as an item and open the message.
+                bool open_message() {
+                    if (opened) return true;
+                    opened = true;
+                    std::string ev;
+                    if (!full_reasoning.empty()) {
+                        const std::string item = "\"output_index\":0,\"item\":{\"id\":\"rs_" + json_escape(rid) + "\",\"type\":\"reasoning\",\"summary\":[";
+                        ev = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + item + "]}}\n\n"
+                             "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\"," + item +
+                             "{\"type\":\"summary_text\",\"text\":\"" + json_escape(full_reasoning) + "\"}]}}\n\n";
+                    }
+                    ev += "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + msg_index() +
+                          ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
+                          "\"role\":\"assistant\",\"content\":[]}}\n\n" +
+                          "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" +
+                          json_escape(rid) + "\",\"output_index\":" + msg_index() + ",\"content_index\":0,\"part\":{\"type\":\"output_text\","
+                          "\"text\":\"\",\"annotations\":[]}}\n\n";
+                    return pacer->send_event(ev, false);
+                }
             } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}};
             sctx.stop_matcher.reset(rr.base.stop_sequences);
 
@@ -2294,9 +2338,10 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     ctx->held += emit_c;
                     emit_c = take_plain_text(ctx->held, fin != 0 || ctx->stop_matcher.hit());
                     if (!emit_c.empty()) {
+                        if (!ctx->open_message()) { ctx->client_gone = true; return 1; }
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
                                          "\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                         json_escape(ctx->rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                         json_escape(ctx->rid) + "\",\"output_index\":" + ctx->msg_index() + ",\"content_index\":0,\"delta\":\"" +
                                          json_escape(emit_c) + "\"}\n\n";
                         if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
                     }
@@ -2322,9 +2367,10 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     sctx.held += tail;
                     tail = take_plain_text(sctx.held, true);
                     if (!tail.empty()) {
+                        sctx.open_message();
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
                                          "\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                         json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                         json_escape(rid) + "\",\"output_index\":" + sctx.msg_index() + ",\"content_index\":0,\"delta\":\"" +
                                          json_escape(tail) + "\"}\n\n";
                         pacer.send_event(ev, false);
                     }
@@ -2352,16 +2398,17 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     default_response_store().put(std::move(entry));
                 }
 
+                sctx.open_message();
                 std::string done_evs =
                     "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
-                    json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" +
+                    json_escape(rid) + "\",\"output_index\":" + sctx.msg_index() + ",\"content_index\":0,\"text\":\"" +
                     json_escape(clean_content) + "\"}\n\n" +
-                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,"
-                    "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
+                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + sctx.msg_index() +
+                    ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
                     "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
                     json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n";
                 for (size_t k = 0; k < tcs.size(); ++k) {
-                    const std::string idx = "\"output_index\":" + std::to_string(k + 1);
+                    const std::string idx = "\"output_index\":" + std::to_string(k + (sctx.full_reasoning.empty() ? 1 : 2));
                     const std::string at = "\"item_id\":\"fc_" + json_escape(rid) + "_" + std::to_string(k) + "\"," + idx;
                     const std::string args = json_escape(tcs[k].second);
                     done_evs +=

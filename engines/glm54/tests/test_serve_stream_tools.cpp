@@ -111,12 +111,15 @@ int main() {
     // Arguments get the JSON type the tool's schema asks for; text stays text, also when it looks like a number.
     const std::string props = R"({"type":"object","properties":{"n":{"type":"integer"},"all":{"type":"boolean"},
         "opt":{"anyOf":[{"type":"number"},{"type":"null"}]},"list":{"type":"array","items":{"type":"string"}},
-        "ref":{"$ref":"#/$defs/P"},"zip":{"type":"string"},"sn":{"type":["string","null"]},"bad":{"type":"integer"}}})";
+        "ref":{"$ref":"#/$defs/P"},"text":{"$ref":"#/$defs/T"},"lost":{"$ref":"#/$defs/X"},"loop":{"$ref":"#/$defs/L"},
+        "word":{"enum":["{}","[1]"]},"pick":{"enum":[1,2]},"all1":{"allOf":[{"$ref":"#/$defs/P"}]},"free":{"description":"d"},"zip":{"type":"string"},"sn":{"type":["string","null"]},"bad":{"type":"integer"}},
+        "$defs":{"P":{"type":"object"},"T":{"type":"string"},"L":{"$ref":"#/$defs/L"}}})";
     const char* kv[][2] = {{"n", "5"}, {"all", "true"}, {"opt", "null"}, {"list", "[\"a\", \"b\"]"}, {"ref", "{\"x\":1}"},
+                           {"text", "{\"a\":1}"}, {"lost", "[1]"}, {"loop", "[1]"}, {"word", "{}"}, {"pick", "2"}, {"all1", "{}"}, {"free", "[1]"},
                            {"zip", "02139"}, {"zip", "7"}, {"sn", "null"}, {"bad", "05 x"}, {"unknown", "1"}};
     std::string typed = "<tool_call>f";
     for (const auto& a : kv) typed += std::string("<arg_key>") + a[0] + "</arg_key><arg_value>" + a[1] + "</arg_value>";
-    const std::string want = R"({"n":5,"all":true,"opt":null,"list":["a", "b"],"ref":{"x":1},"zip":"02139","zip":"7","sn":null,"bad":"05 x","unknown":"1"})";
+    const std::string want = R"({"n":5,"all":true,"opt":null,"list":["a", "b"],"ref":{"x":1},"text":"{\"a\":1}","lost":"[1]","loop":"[1]","word":"{}","pick":2,"all1":{},"free":[1],"zip":"02139","zip":"7","sn":null,"bad":"05 x","unknown":"1"})";
     const std::string oai = R"("tools":[{"type":"function","function":{"name":"g","parameters":{}}},{"type":"function","function":{"name":"f","parameters":)" + props + "}}],";
     const std::string resp = R"({"input":"hi","tools":[{"type":"function","name":"f","parameters":)" + props + "}]";
     const std::string anth = R"("enable_thinking":true,"tools":[{"name":"f","input_schema":)" + props + "}],";
@@ -161,6 +164,30 @@ int main() {
             reply(text);
             out = post("/v1/responses", rs);
             CHECK(deltas("response.output_text.delta") == text, "responses text lost%s: %s", extra, deltas("response.output_text.delta").c_str());
+        }
+    }
+    // Every event names the place its item has in the finished response, with reasoning before the message or without.
+    for (const char* think : {"plan", ""}) {
+        reply(std::string(think) + "</think>Looking." + call + call);
+        out = post("/v1/responses", R"({"stream":true,"input":"hi","enable_thinking":true})");
+        const std::string end = out.substr(out.find("\"output\":[", out.find("event: response.completed\n")));
+        const size_t rid = out.find("\"id\":\"") + 6;
+        const std::string r = out.substr(rid, out.find('"', rid) - rid); // the response's id
+        size_t n = 0, at = 0;
+        for (const std::string& id : {"rs_" + r, "msg_" + r, "fc_" + r + "_0", "fc_" + r + "_1"}) {
+            const size_t p = end.find("\"id\":\"" + id + "\"");
+            if (id[0] == 'r' && !*think) { CHECK(p == std::string::npos, "reasoning item without reasoning"); continue; }
+            CHECK(p != std::string::npos && p >= at, "%s is missing or out of order", id.c_str());
+            at = p;
+            size_t events = 0;
+            for (size_t q = 0; (q = out.find("\"output_index\":", q)) != std::string::npos; ++q) {
+                const size_t b = out.rfind("\ndata: ", q), e = out.find("\n\n", q);
+                if (out.substr(b, e - b).find("id\":\"" + id + "\"") == std::string::npos) continue;
+                ++events;
+                CHECK(std::strtoul(out.c_str() + q + 15, nullptr, 10) == n, "%s: output_index is not %zu: %s", id.c_str(), n, out.substr(b, e - b).c_str());
+            }
+            CHECK(events >= 2, "%s: %zu events", id.c_str(), events);
+            ++n;
         }
     }
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
