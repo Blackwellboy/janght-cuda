@@ -667,19 +667,19 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     const int n_rails = static_cast<int>(std::min<uint32_t>(my_n, peer_n));
     int active = 0;
     for (int r = 0; r < n_rails; ++r) {
-        if (!impl_->rails[r].init_local(req_devs[r], h_send_, h_recv_, buf_bytes_,
-                                        h_small_send_, h_small_recv_, cfg.gid_index, rank_)) {
-            break;
-        }
+        // Never leave the setup loop on just one rank. Zero QPN marks
+        // a local setup failure, so the peer still gets a full descriptor.
+        auto& rail = impl_->rails[r];
+        const bool ready = rail.init_local(req_devs[r], h_send_, h_recv_, buf_bytes_,
+                                           h_small_send_, h_small_recv_, cfg.gid_index, rank_);
+        const QpWireInfo local = ready ? rail.local_info : QpWireInfo{};
         QpWireInfo rem{};
-        if (rank_ == 0) {
-            if (!send_exact(impl_->tcp_fd, &impl_->rails[r].local_info, sizeof(QpWireInfo)) ||
-                !recv_exact(impl_->tcp_fd, &rem, sizeof(QpWireInfo))) break;
-        } else {
-            if (!recv_exact(impl_->tcp_fd, &rem, sizeof(QpWireInfo)) ||
-                !send_exact(impl_->tcp_fd, &impl_->rails[r].local_info, sizeof(QpWireInfo))) break;
-        }
-        if (!impl_->rails[r].connect_remote(rem)) break;
+        if (!exchange_small(&local, &rem, sizeof(local))) return false;
+        if (!ready || rem.qpn == 0) break;
+        const uint32_t connected = rail.connect_remote(rem) ? 1u : 0u;
+        uint32_t peer_connected = 0;
+        if (!exchange_small(&connected, &peer_connected, sizeof(connected))) return false;
+        if (!connected || !peer_connected) break;
         ++active;
     }
     num_rails_ = active;

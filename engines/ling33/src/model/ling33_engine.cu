@@ -604,7 +604,8 @@ bool Ling33Engine::forward_tokens(
         // so ONE single CUDA Graph per M works across all 4 ring slots (4x faster warmup, 100% hit rate!)
         const int gslot = 0;
         const bool can_graph = cfg_.enable_graphs && cur <= Workspace::kMaxGraphM && cur_lr == cur &&
-                               ((cur == 1 && !record_rollback) || (cur > 1 && record_rollback));
+                               ((cur == 1 && !record_rollback) || (cur > 1 && record_rollback)) &&
+                               (!comm_.is_distributed() || comm_.ring_active());
         if (can_graph) {
             if (!ws_->graph_warm[cur][gslot]) {
                 forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
