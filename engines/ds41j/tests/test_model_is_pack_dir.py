@@ -1,6 +1,7 @@
 """Linux CPU test. `start --model <directory with rank0.ds41j>` must serve that pack, not the profile's default one."""
 from pathlib import Path
 import shutil
+import struct
 import subprocess as sp
 import tempfile
 
@@ -24,6 +25,20 @@ for name, build in (("janght-spark", "build-spark"), ("janght-rtxpro", "build-rt
             (packs / d / "rank0.ds41j").touch()
         plain = tmp / "hf"
         plain.mkdir()
+
+        # Without --profile the pack decides how many GPUs it runs on, not their number: here two GPUs, or two linked Sparks.
+        (tmp / "bin").mkdir()
+        (tmp / "bin/nvidia-smi").write_text("#!/bin/sh\nprintf '0\\n1\\n'\n")
+        (tmp / "bin/nvidia-smi").chmod(0o755)
+        (tmp / "scripts").mkdir()
+        (tmp / "scripts/discover_sparks.sh").write_text(
+            "echo SPARK_PEER_HOST=localhost SPARK_LOCAL_VERBS=a SPARK_PEER_VERBS=b SPARK_PEERS_ARG=h0:1,h1:1 SPARK_MATCHED_RAILS=1\n")
+        (packs / "one").mkdir()
+        (packs / "one/rank0.ds41j").write_bytes(struct.pack("<8s4I", b"DS41JPAK", 1, 0, 1, 0))
+        env = dict(PATH=f"{tmp}/bin:/usr/bin:/bin", HOME=folder, DS41J_STATE_DIR=folder, DS41J_PACKS_ROOT=str(packs))
+        for given in (("--model", packs / "one"), ("--model", packs / "one/rank0.ds41j"), ("--pack", packs / "one/rank0.ds41j")):
+            run = sp.run(["bash", scripts / name, "start", "--foreground", *given], env=env, text=True, capture_output=True)
+            assert run.returncode == 0 and "--world-size 1 " in run.stdout, f"{name} {given}: {run.returncode} {run.stdout} {run.stderr}"
 
         def served(*args):
             env = dict(PATH="/usr/bin:/bin", HOME=folder, DS41J_STATE_DIR=folder, DS41J_PACKS_ROOT=str(packs))
