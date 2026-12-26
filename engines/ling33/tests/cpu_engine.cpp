@@ -1,0 +1,269 @@
+// Runs the real ling33_engine.cu and ling33_dspark.cu on the CPU with a toy model, on one rank or on two threads.
+// The toy next word depends on the whole KDA state and the whole MLA cache, so any wrong restore or rollback changes the reply.
+// A control message of the wrong length ends the run: on two Sparks the mailbox would wait for it forever.
+#define LING33_WITH_CUDA 1
+#include "ling33_engine.h"
+
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+using namespace ling33;
+
+thread_local int t_rank = 0;
+thread_local std::vector<uint64_t>* t_drafts = nullptr; // what the drafter could see at each proposal
+
+cudaError_t cudaMalloc_(void** p, size_t n) { *p = std::calloc(1, n ? n : 1); return cudaSuccess; }
+cudaError_t cudaFree(void* p) { std::free(p); return cudaSuccess; }
+cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = 100ULL << 30; *t = 128ULL << 30; return cudaSuccess; }
+
+static uint64_t mix(uint64_t h, uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ULL; return h ^ (h >> 29); }
+template <typename T> static uint64_t get(const T* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+template <typename T> static void put(T* p, uint64_t v) { std::memcpy(p, &v, 8); }
+static int32_t easy_next(int32_t tok) { return 1000 + (tok * 7 + 3) % 40; }
+
+// ---- two ranks: one queue each way, with message lengths ----
+static std::mutex g_mu;
+static std::condition_variable g_cv;
+static std::deque<std::string> g_q[2];
+static void push(int to, const void* p, size_t n) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_q[to].emplace_back(static_cast<const char*>(p), n);
+    g_cv.notify_all();
+}
+static void pop(int me, void* p, size_t n) {
+    std::unique_lock<std::mutex> lk(g_mu);
+    if (!g_cv.wait_for(lk, std::chrono::seconds(20), [&] { return !g_q[me].empty(); })) { std::puts("FAIL no message"); std::_Exit(3); }
+    if (g_q[me].front().size() != n) {
+        std::printf("FAIL rank %d waits for %zu bytes, got %zu\n", me, n, g_q[me].front().size());
+        std::fflush(stdout);
+        std::_Exit(3);
+    }
+    std::memcpy(p, g_q[me].front().data(), n);
+    g_q[me].pop_front();
+}
+namespace ling33::comm {
+DirectComm::~DirectComm() = default;
+bool DirectComm::init(const CommConfig& c, std::string*) { rank_ = c.rank; world_size_ = c.world_size; return true; }
+void DirectComm::destroy() {}
+void DirectComm::expect_close() {}
+bool DirectComm::ring_wait_idle() { return true; }
+bool DirectComm::bcast_ctrl(void* b, size_t n) {
+    if (world_size_ > 1 && n) { if (rank_ == 0) push(1, b, n); else pop(1, b, n); }
+    return true;
+}
+bool DirectComm::send_step(uint32_t op) { return bcast_ctrl(&op, 4); }
+bool DirectComm::recv_op(uint32_t* op) { return bcast_ctrl(op, 4); }
+bool DirectComm::exchange_small(const void* s, void* r, size_t n) {
+    if (world_size_ > 1 && n) { push(1 - rank_, s, n); pop(rank_, r, n); }
+    return true;
+}
+void DirectComm::allreduce_residual_norm_bf16(const __nv_bfloat16* loc, const __nv_bfloat16*, __nv_bfloat16* res,
+                                              const __nv_bfloat16*, __nv_bfloat16* norm, int M, int H, float, cudaStream_t) {
+    for (int m = 0; m < M; ++m) put(res + m * H + 4, mix(get(res + m * H + 4), get(loc + m * H + 4)));
+    uint64_t mine = get(res + (M - 1) * H + 4), peer = mine;
+    exchange_small(&mine, &peer, 8);
+    if (mine != peer) { std::puts("FAIL the ranks hold different states"); std::fflush(stdout); std::_Exit(4); }
+    if (norm) std::memcpy(norm, res, static_cast<size_t>(M) * H * 2);
+}
+} // namespace ling33::comm
+
+bool ModelWeights::load_pack(const std::string&, int r, int w, bool, std::string*) {
+    tp_rank = r; tp_world = w;
+    h_loc = kNumHeads / w; kda_dim_loc = h_loc * kKdaHeadDim; dense_loc = kDenseInter / w; moe_loc = kMoeInter / w;
+    vocab_loc = kVocab / w; vocab_start = r * vocab_loc;
+    auto lin = [](Mxfp8Linear& l, int N, int K) { l.N = N; l.K = K; };
+    const int qkvg = kQLoraRank + kKvLoraRank + kQkRopeDim + h_loc;
+    for (int L = 0; L < kNumLayers; ++L) {
+        auto& w_ = layers[L];
+        w_.is_mla = is_mla_layer(L); w_.is_moe = L >= kFirstKDense;
+        lin(w_.kda.qkvfgb_fp8, 5 * kda_dim_loc + h_loc, kHidden); lin(w_.kda.o_proj_fp8, kHidden, kda_dim_loc);
+        lin(w_.mla.qkvg_fp8, qkvg, kHidden); lin(w_.mla.dense_fp8, kHidden, h_loc * kVHeadDim);
+    }
+    for (auto& d : dspark.layers) { lin(d.qkvg_fp8, qkvg, kHidden); lin(d.dense_fp8, kHidden, h_loc * kVHeadDim); }
+    lm_head_q8.N = vocab_loc; lm_head_q8.K = kHidden;
+    dspark.loaded = true;
+    return true;
+}
+bool ModelWeights::build_runtime_shadows(bool, std::string*) { return true; }
+void ModelWeights::destroy() {}
+
+namespace ling33::kernels {
+using B = __nv_bfloat16;
+using S = cudaStream_t;
+bool Mxfp8Workspace::init(int, int) { return true; }
+void Mxfp8Workspace::destroy() {}
+bool MoeScratch::alloc(int, int) { return true; }
+void MoeScratch::destroy() {}
+bool KdaPrefillScratch::alloc(int, int) { return true; }
+void KdaPrefillScratch::destroy() {}
+bool MlaScratch::alloc(int m, int h, int) {
+    const size_t n = static_cast<size_t>(m);
+    for (auto [p, w] : {std::pair<B**, int>{&d_qkvg, kQLoraRank + kKvLoraRank + kQkRopeDim + h}, {&d_o_lat, h * kKvLoraRank}, {&d_o_proj, h * kVHeadDim}})
+        cudaMalloc(p, n * w * 2);
+    return true;
+}
+void MlaScratch::destroy() {}
+// Words 0-1 of a row hold the token, words 4-7 a hash of everything read so far.
+void launch_embed_lookup(const uint16_t*, const int32_t* t, B* o, int M, int H, S) {
+    for (int m = 0; m < M; ++m) { std::memset(o + m * H, 0, H * 2); std::memcpy(o + m * H, t + m, 4); }
+}
+void launch_rmsnorm(const B* i, const uint16_t*, B* o, int M, int D, float, S) { std::memcpy(o, i, static_cast<size_t>(M) * D * 2); }
+void launch_clamped_swiglu_split(const B*, B*, int, int, float, S) {}
+void launch_moe_router(cublasHandle_t, const B*, const uint16_t*, const float*, float*, int32_t*, float*, int, int, int, int, int, float, S) {}
+void launch_ling33_moe(const B*, const int32_t*, const float*, const MoeProjWeights&, const MoeProjWeights&, const MoeProjWeights&, B* o, MoeScratch&, int M, int, float, S) {
+    std::memset(o, 0, static_cast<size_t>(M) * kHidden * 2);
+}
+void launch_mxfp8_linear(Mxfp8Workspace&, const B* x, const Mxfp8Linear& w, const uint16_t*, B* y, int M, S) {
+    if (w.N && w.K) for (int m = 0; m < M; ++m) std::memcpy(y + static_cast<size_t>(m) * w.N, x + static_cast<size_t>(m) * w.K, 16);
+}
+// While drafts are checked the state stays as it was; the state after all of them goes to js, the inputs to save.
+static void kda(const B* in, float* st, float* js, B* save, B* out, int M, int h) {
+    const int stride = 5 * h * kKdaHeadDim + h, dim = h * kKdaHeadDim;
+    uint64_t v = get(st);
+    for (int m = 0; m < M; ++m) {
+        int32_t tok; std::memcpy(&tok, in + static_cast<size_t>(m) * stride, 4);
+        v = mix(v, static_cast<uint64_t>(tok));
+        if (out) put(out + static_cast<size_t>(m) * dim + 4, v);
+    }
+    put(js ? js : st, v);
+    if (save) std::memcpy(save, in, static_cast<size_t>(M) * stride * 2);
+}
+void launch_kda_step_smem(const B* q, const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*, const uint16_t*, B*, B*, B*, float* s,
+                          B*, B*, B*, float* js, B* o, int M, int h, S, B* save) { kda(q, s, js, save, o, M, h); }
+void launch_kda_prefill_chunked(const B* q, const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*, const uint16_t*, B*, B*, B*, float* s,
+                                B* o, KdaPrefillScratch&, int M, int h, S) { kda(q, s, nullptr, nullptr, o, M, h); }
+void launch_bf16_gemm(cublasHandle_t, const B*, const B*, B*, int, int, int, bool, S) {}
+void launch_csa_indexer_update_and_topk(cublasHandle_t, B*, const B*, const B*, const uint16_t*, const uint16_t*, const uint16_t*, const float*, B*, B*, B*, B*, B*, float*, B*, size_t, int32_t*, const int32_t*, int, int, int, S) {}
+void launch_mla_kv_write_rope(const B* q, const uint16_t*, const uint16_t*, B*, B* kv, const int32_t* dp, int p, int M, int h, int ring, S) {
+    const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h, w = kKvLoraRank + kQkRopeDim;
+    if (dp) p = *dp;
+    // On a GPU all rows go at once; here the last goes first, so two rows for one slot leave the wrong one.
+    for (int m = M; m-- > 0;) std::memcpy(kv + static_cast<size_t>(ring ? (p + m) % ring : p + m) * w, q + static_cast<size_t>(m) * stride, 16);
+}
+void launch_mla_q_rope_absorb(cublasHandle_t, const B*, const uint16_t*, B*, B*, const int32_t*, int, int, int, S) {}
+void launch_flash_mla_absorbed(const B*, const B*, const B* kv, const int32_t*, B* o, MlaScratch&, const int32_t* dp, int p, int M, int h, int win, bool, S) {
+    const int w = kKvLoraRank + kQkRopeDim;
+    if (dp) p = *dp;
+    if (win) { // the drafter: note what its memory holds
+        uint64_t v = static_cast<uint64_t>(p);
+        for (int i = std::max(0, p - win + M); i < p; ++i) v = mix(v, get(kv + static_cast<size_t>(i % win) * w + 4));
+        if (t_drafts) t_drafts->push_back(v);
+        return;
+    }
+    uint64_t v = 0;
+    for (int i = 0; i < p; ++i) v = mix(v, get(kv + static_cast<size_t>(i) * w));
+    for (int m = 0; m < M; ++m) { v = mix(v, get(kv + static_cast<size_t>(p + m) * w)); put(o + static_cast<size_t>(m) * h * kKvLoraRank + 4, v); }
+}
+void launch_mla_v_absorb_and_gate(cublasHandle_t, const B* o, const uint16_t*, const B*, B* y, int M, int h, S) {
+    for (int m = 0; m < M; ++m) std::memcpy(y + static_cast<size_t>(m) * h * kVHeadDim, o + static_cast<size_t>(m) * h * kKvLoraRank, 16);
+}
+static void bump(float* row, int n, int32_t tok, float v) { tok -= t_rank * n; if (tok >= 0 && tok < n) row[tok] += v; }
+void launch_q8_lm_head(const B* x, const Q8Linear& w, float* lg, int M, S) {
+    for (int m = 0; m < M; ++m) {
+        int32_t tok; std::memcpy(&tok, x + static_cast<size_t>(m) * w.K, 4);
+        const uint64_t v = get(x + static_cast<size_t>(m) * w.K + 4);
+        float* row = lg + static_cast<size_t>(m) * w.N;
+        std::fill(row, row + w.N, -20.0f);
+        if (tok == kMaskTokId || t_drafts == nullptr) continue;
+        bump(row, w.N, easy_next(tok), v % 4 ? 26.0f : 24.0f);
+        bump(row, w.N, 2000 + static_cast<int>(v % 50), 25.0f);
+    }
+}
+void launch_argmax_f32_local(const float* lg, float* mv, int32_t* mi, int M, int n, int start, S) {
+    for (int m = 0; m < M; ++m) {
+        const float* r = lg + static_cast<size_t>(m) * n;
+        const int i = static_cast<int>(std::max_element(r, r + n) - r);
+        mv[m] = r[i]; mi[m] = i + start;
+    }
+}
+void launch_dspark_target_fuse_norm(Mxfp8Workspace&, const B* a, const B*, const B*, const Mxfp8Linear&, const uint16_t*, const uint16_t*, B*, B* o, int M, S) {
+    std::memcpy(o, a, static_cast<size_t>(M) * kHidden * 2);
+}
+void launch_dspark_markov_add(float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, int, int n, S) { bump(lg, n, easy_next(*prev), 30.0f); }
+void launch_dspark_markov_argmax_fused(const float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, float*, int32_t*, int32_t* next, int n, int start, S) {
+    std::vector<float> row(lg, lg + n);
+    bump(row.data(), n, easy_next(*prev), 30.0f);
+    *next = static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin()) + start;
+}
+void launch_dspark_confidence(const B*, const int32_t*, const uint16_t*, const uint16_t*, float, float*, int, S) {}
+} // namespace ling33::kernels
+
+// ---- the checks ----
+static int g_bad = 0;
+static void check(bool ok, const char* what) { std::printf("%s %s\n", ok ? "ok  " : "FAIL", what); g_bad += !ok; }
+
+static std::vector<int32_t> words(int n, int seed) {
+    std::vector<int32_t> v(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) v[i] = 3000 + (i * 7919 + seed * 104729) % 90000;
+    return v;
+}
+
+static std::vector<int32_t> ask(Ling33Engine& e, const std::vector<int32_t>& prompt, float temperature, bool draft) {
+    std::vector<int32_t> out;
+    SamplingParams sp;
+    sp.temperature = temperature; sp.top_p = 0.95f; sp.top_k = 20; sp.max_tokens = 40; sp.use_dspark = draft; sp.seed = 42;
+    StepTiming t;
+    e.generate(prompt, sp, out, &t);
+    if (draft && temperature == 0) check(t.dspark_accepted > 0 && t.dspark_accepted < t.dspark_drafted, "some drafts are kept, some are not");
+    return out;
+}
+
+static EngineConfig config(int rank, int world, int chunk = 256) {
+    EngineConfig c;
+    c.rank = c.comm_cfg.rank = rank; c.world_size = c.comm_cfg.world_size = world;
+    c.max_seq_len = 8192; c.prefill_chunk = chunk; c.enable_graphs = false; c.prefix_slots = 0;
+    return c;
+}
+
+// The drafter keeps the last 2,048 words.
+static void long_read() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    const auto prompt = words(3500, 30);
+    std::vector<uint64_t> seen[2];
+    for (int i = 0; i < 2; ++i) {
+        Ling33Engine e;
+        e.init(config(0, 1, i ? 4096 : 256));
+        drafts.clear();
+        ask(e, prompt, 0.0f, true);
+        seen[i] = drafts;
+    }
+    check(!seen[0].empty() && seen[0] == seen[1], "the drafter sees the same after a long read");
+}
+
+static void two_sparks() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    std::thread worker([] {
+        t_rank = 1;
+        std::vector<uint64_t> own;
+        t_drafts = &own;
+        Ling33Engine e;
+        e.init(config(1, 2));
+        check(e.run_worker_loop() == 0, "the worker ends when told to");
+    });
+    Ling33Engine one, two;
+    check(one.init(config(0, 1)) && two.init(config(0, 2)), "start");
+    int seed = 1;
+    for (float temperature : {0.0f, 1.0f})
+        for (bool draft : {false, true}) {
+            const auto prompt = words(300, seed++);
+            const auto a = ask(one, prompt, temperature, draft), b = ask(two, prompt, temperature, draft);
+            check(a.size() == 40 && a == b, "two Sparks give the reply of one");
+        }
+    two.stop_workers();
+    worker.join();
+}
+
+int main(int argc, char** argv) {
+    const std::string name = argc > 1 ? argv[1] : "";
+    if (name == "two-sparks") two_sparks();
+    else if (name == "long-read") long_read();
+    else check(false, "no such check");
+    return g_bad ? 1 : 0;
+}
