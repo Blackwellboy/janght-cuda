@@ -347,7 +347,7 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
         ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-        if (r <= 0) return false;
+        if (r <= 0) { if (!raw.empty()) err_code = 400; return false; }
         raw.append(buf, static_cast<size_t>(r));
         if (raw.size() > 256 * 1024) { err_code = 413; return false; }
         hdr_end = raw.find("\r\n\r\n");
@@ -363,18 +363,91 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
     if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
 
     size_t content_len = 0;
-    std::string lower = hdrs;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (size_t cl = lower.find("content-length:"); cl != std::string::npos) {
-        content_len = std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10);
-        if (content_len > kMaxBodyBytes) { err_code = 413; return false; }
+    bool has_length = false, chunked = false;
+    err_code = 400;
+    std::transform(hdrs.begin(), hdrs.end(), hdrs.begin(), [](unsigned char c) { return std::tolower(c); });
+    std::istringstream headers(hdrs);
+    std::string line;
+    std::getline(headers, line);
+    while (std::getline(headers, line)) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const auto key = line.substr(0, colon);
+        const size_t start = line.find_first_not_of(" \t", colon + 1);
+        const auto value = start == std::string::npos ? "" : line.substr(start, line.find_last_not_of(" \t\r") - start + 1);
+        if (key == "content-length") {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) return false;
+            const auto len = std::strtoull(value.c_str(), nullptr, 10);
+            if (len > kMaxBodyBytes) { err_code = 413; return false; }
+            if (has_length && len != content_len) return false;
+            content_len = len;
+            has_length = true;
+        } else if (key == "transfer-encoding") {
+            if (chunked || value != "chunked") return false;
+            chunked = true;
+        }
     }
-    while (body.size() < content_len) {
-        ssize_t r = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
-        if (r <= 0) return false;
-        body.append(buf, static_cast<size_t>(r));
+    if (!chunked) {
+        if (!has_length) return true; // GET or an already buffered legacy request
+        if (body.size() > content_len) body.resize(content_len); // some clients send a line break after it
+        while (body.size() < content_len) {
+            ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
+            if (n <= 0) return false;
+            body.append(buf, static_cast<size_t>(n));
+        }
+        return true;
     }
-    return true;
+    if (has_length) return false;
+
+    // Keep only unread wire data. The limit applies to the decoded body across all chunks.
+    std::string wire;
+    wire.swap(body);
+    size_t pos = 0;
+    auto more = [&]() {
+        wire.erase(0, pos);
+        pos = 0;
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+        wire.append(buf, static_cast<size_t>(n));
+        return true;
+    };
+    auto read_line = [&]() {
+        size_t end;
+        while ((end = wire.find("\r\n", pos)) == std::string::npos)
+            if (wire.size() - pos > 8192 || !more()) return false;
+        if (end - pos > 8192) return false;
+        line.assign(wire, pos, end - pos);
+        pos = end + 2;
+        return true;
+    };
+    while (read_line()) {
+        auto hex = line.substr(0, line.find(';'));
+        hex.resize(hex.find_last_not_of(" \t") + 1);
+        if (hex.empty() || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        const auto n = std::strtoull(hex.c_str(), nullptr, 16);
+        if (n > kMaxBodyBytes - body.size()) { err_code = 413; return false; }
+        if (!n) {
+            size_t trailers = 0;
+            while (read_line()) {
+                if (line.empty()) return true;
+                trailers += line.size() + 2;
+                if (trailers > 256 * 1024 || line.find(':') == std::string::npos) return false;
+            }
+            return false;
+        }
+        size_t left = static_cast<size_t>(n);
+        while (left) {
+            if (wire.size() == pos && !more()) return false;
+            const size_t take = std::min(left, wire.size() - pos);
+            body.append(wire, pos, take);
+            pos += take;
+            left -= take;
+        }
+        while (wire.size() - pos < 2) if (!more()) return false;
+        if (wire.compare(pos, 2, "\r\n") != 0) return false;
+        pos += 2;
+    }
+    return false;
 }
 
 static std::string extract_msg_text(const JsonValue* cv) {
