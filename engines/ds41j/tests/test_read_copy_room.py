@@ -45,14 +45,13 @@ struct Comm {
         return true;
     }
 };
-struct Engram { struct S { size_t cache_budget_mib; } s; S stats() const { return s; } };
-struct Engine { Weights weights_; Comm comm_; struct { uint32_t max_slots; } cfg_; Engram engram_; std::vector<int> full_attn_; void drop_read_copy_if_tight(); };
+struct Engine { Weights weights_; Comm comm_; struct { uint32_t max_slots; } cfg_; std::vector<int> full_attn_; void drop_read_copy_if_tight(); };
 ''' + func + r'''
 int main() {
     static uint8_t copy[8];
     int bad = 0, total = 0;
-    // what heavy use takes: word-row cache + saved chats + 1.5 GiB
-    struct { size_t points, cache_mib, need_mib; uint32_t slots; } sizes[] = {{160, 1024, 3360, 16}, {160, 256, 2592, 8}, {SIZE_MAX, 1024, 1024 + (24 * 2 + 160) * 5 + 1536, 2}};
+    // what heavy use takes: saved chats + 2.25 GiB. The word-row cache is in memory before the check, so it must not count
+    struct { size_t points, need_mib; uint32_t slots; } sizes[] = {{160, 3104, 16}, {40, 2504, 8}, {SIZE_MAX, (24 * 2 + 160) * 5 + 2304, 2}};
     // mask: ranks that are short of memory. missing: rank whose loader made no copy
     for (auto& z : sizes) for (int heads : {0, 1}) for (int uma : {1, 0}) for (int keep : {0, 1}) for (int n : {1, 2, 4}) for (int mask = 0; mask < (1 << n); ++mask) for (int missing = -1; missing < n; ++missing) {
         keep ? setenv("DS41J_PF_DENSE_NVFP4", "1", 1) : unsetenv("DS41J_PF_DENSE_NVFP4");
@@ -63,7 +62,7 @@ int main() {
         bool ok = true;
         for (int pass = 0; pass < 2; ++pass) for (int r = 0; r < n; ++r) {   // the second time with everyone's votes
             uint8_t* mine = r == missing ? nullptr : copy;
-            Engine e{{uma != 0, r, n, mine, mine ? size_t(2) << 30 : 0, {}}, {n, r}, {z.slots}, {{z.cache_mib}}, std::vector<int>(heads)};
+            Engine e{{uma != 0, r, n, mine, mine ? size_t(2) << 30 : 0, {}}, {n, r}, {z.slots}, std::vector<int>(heads)};
             for (auto& l : e.weights_.layers) std::fill_n(&l.wq_a, 9, MxFp8Linear{mine, mine, 1.0f});
             avail_now = (mask >> r) & 1 ? (z.need_mib << 20) - 1 : z.need_mib << 20;
             freed = 0;
@@ -79,7 +78,7 @@ int main() {
         if (!ok) std::printf("FAIL need=%zu heads=%d uma=%d keep=%d ranks=%d short=%d missing=%d\n", z.need_mib, heads, uma, keep, n, mask, missing);
     }
     {   // free memory unknown: leave the copy alone
-        Engine e{{true, 0, 1, copy, 8, {}}, {1, 0}, {16}, {{1024}}, {}};
+        Engine e{{true, 0, 1, copy, 8, {}}, {1, 0}, {16}, {}};
         avail_now = 0; freed = 0; unsetenv("DS41J_PF_DENSE_NVFP4");
         e.drop_read_copy_if_tight();
         ++total; bad += freed != 0;

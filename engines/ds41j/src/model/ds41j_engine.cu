@@ -693,15 +693,16 @@ static size_t reclaimable_free_bytes_eng(bool uma) {
 }
 
 // The loader makes the 4-bit copy for reading prompts before the engine's buffers exist, so it can't know what is left to run.
-// Called at the end of the start. Heavy use still adds the word-row cache as it fills, the saved chats and about 0.5 GiB with
-// the first requests, and the server refuses new requests under DS41_MIN_FREE_MIB (1 GiB from the launchers). If that doesn't
-// fit on some rank, every rank gives its copy back. DS41J_PF_DENSE_NVFP4=1 keeps it. DP-Heads only start with 4 GiB to spare.
+// Called at the end of the start, when the word-row cache is already in memory. Heavy use still adds the saved chats and about
+// 1 GiB (measured on two Sparks), and the server refuses new requests under DS41_MIN_FREE_MIB (1 GiB from the launchers). If
+// that and 0.25 GiB to spare don't fit on some rank, every rank gives its copy back. DS41J_PF_DENSE_NVFP4=1 keeps it. DP-Heads
+// only start with 4 GiB to spare.
 void Engine::drop_read_copy_if_tight() {
     if (!weights_.is_uma || !full_attn_.empty()) return;
     const char* env = std::getenv("DS41J_PF_DENSE_NVFP4");
     const bool keep = env != nullptr && std::atoi(env) != 0;
     const size_t points = std::min(ckpt_max(true), static_cast<size_t>(cfg_.max_slots) * 24 + 160);
-    const size_t need = (engram_.stats().cache_budget_mib << 20) + points * kCheckpointBytes + (1536ULL << 20);
+    const size_t need = points * kCheckpointBytes + (2304ULL << 20);
     const size_t avail = mem_available_bytes_eng();
     int32_t tight = (weights_.d_nvfp4_slab != nullptr && !keep && avail != 0 && avail < need) ? 1 : 0;
     if (comm_.is_distributed()) {
