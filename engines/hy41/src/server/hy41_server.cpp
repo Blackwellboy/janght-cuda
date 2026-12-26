@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -666,6 +667,17 @@ static void handle_client(int cfd, ServerState& st) {
     sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
     sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
     sp.seed        = static_cast<uint64_t>(extract_json_num(body, "seed", 42));
+    sp.repetition_penalty = static_cast<float>(extract_json_num(body, "repetition_penalty", 1.0));
+    sp.presence_penalty   = static_cast<float>(extract_json_num(body, "presence_penalty", 0.0));
+    sp.frequency_penalty  = static_cast<float>(extract_json_num(body, "frequency_penalty", 0.0));
+    const char* bad_penalty = !(sp.repetition_penalty > 0.0f && sp.repetition_penalty <= 100.0f) ? "repetition_penalty must be above 0 and at most 100"
+                            : !(std::fabs(sp.presence_penalty) <= 2.0f)  ? "presence_penalty must be between -2 and 2"
+                            : !(std::fabs(sp.frequency_penalty) <= 2.0f) ? "frequency_penalty must be between -2 and 2" : nullptr;
+    if (bad_penalty) {
+        send_http(cfd, 400, "application/json",
+                  std::string("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"") + bad_penalty + "\"}}");
+        return;
+    }
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);
 

@@ -48,6 +48,9 @@ struct SamplingParams {
     int      top_k       = -1;
     uint64_t seed        = 42;
     int      max_tokens  = 256;
+    float    repetition_penalty = 1.0f; // > 0; 1 = off
+    float    presence_penalty   = 0.0f;
+    float    frequency_penalty  = 0.0f;
     bool     use_dfly2   = true;
     std::vector<int32_t> stop_tokens;
     // Optional token-level logit mask (e.g., JSON Schema FSM).
