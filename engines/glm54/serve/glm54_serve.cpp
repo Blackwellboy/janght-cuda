@@ -2456,6 +2456,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         ctx->think_buf.clear();
                     } else if (ctx->think_buf.size() > 7) {
                         size_t emit_n = ctx->think_buf.size() - 7;
+                        while (emit_n && (static_cast<unsigned char>(ctx->think_buf[emit_n]) & 0xC0) == 0x80) --emit_n;
                         r_part = ctx->think_buf.substr(0, emit_n);
                         ctx->think_buf.erase(0, emit_n);
                     }
@@ -2686,6 +2687,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         ctx->think_buf.clear();
                     } else if (ctx->think_buf.size() > 7) {
                         size_t emit_n = ctx->think_buf.size() - 7;
+                        while (emit_n && (static_cast<unsigned char>(ctx->think_buf[emit_n]) & 0xC0) == 0x80) --emit_n;
                         r_part = ctx->think_buf.substr(0, emit_n);
                         ctx->think_buf.erase(0, emit_n);
                     }
