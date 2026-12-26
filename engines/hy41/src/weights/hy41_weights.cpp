@@ -151,15 +151,15 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     vocab_loc_ = kVocab / expected_world;
     vocab_off_ = expected_rank * vocab_loc_;
 
-    // On TP=1 (single DGX Spark 121.69 GiB UMA), load shadowed BF16 linear matrices (~13.1 GiB) into
-    // a temporary GPU buffer `d_bf16_tmp_` and free it right after build_runtime_shadows() builds MXFP8 /
-    // INT4-g32 shadows -> drops total resident weights below 90 GiB and unlocks +11 GiB free UMA!
+    // On TP=1 & TP=2 (121.69 GiB UMA per DGX Spark), load shadowed BF16 linear matrices (~13.1 GiB TP=1,
+    // ~6.8 GiB TP=2) into a temporary GPU buffer `d_bf16_tmp_` and free it right after build_runtime_shadows()
+    // builds MXFP8 / INT4-g32 shadows -> unlocks +6.8..13.1 GiB free UMA for DP-Prefill + RAM-resident Engram!
     const char* ex_env       = std::getenv("HY41_EXACT_BF16");
     const char* dfly_i4_env  = std::getenv("HY41_DFLY_INT4");
     const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
-    const bool  split_tmp_bf16 = (tp_world_ == 1) && !(ex_env && std::atoi(ex_env) != 0);
+    const bool  split_tmp_bf16 = (tp_world_ <= 2) && !(ex_env && std::atoi(ex_env) != 0);
     const bool  reclaim_dfly   = split_tmp_bf16 && (dfly_i4_env == nullptr || std::atoi(dfly_i4_env) != 0);
-    const bool  reclaim_swa_uv = split_tmp_bf16 && (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+    const bool  reclaim_swa_uv = split_tmp_bf16 && (tp_world_ == 1) && (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
 
     auto ends_with = [](const std::string& s, const char* suf) {
         size_t sl = std::strlen(suf);

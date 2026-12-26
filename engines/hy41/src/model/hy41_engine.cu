@@ -276,6 +276,7 @@ struct Hy41Engine::Workspace {
         int      logit_rows      = 0;
         bool     record_rollback = false;
         bool     has_engram      = false;
+        bool     sparse_mode     = false;
         int      num_subgraphs   = 0;
         cudaGraphExec_t exec[kNumEngramLayers + 1]{};
         uint64_t ring_ops[kNumEngramLayers + 1]{};
@@ -407,76 +408,12 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     const bool want_cert  = cfg_.enable_cert_lm && !force_bf16 && (cert_env == nullptr || std::atoi(cert_env) != 0);
     if (!weights_.build_runtime_shadows(want_mxfp8, want_cert, err)) return false;
 
-    // 3. Initialize SSD io_uring Engram + negotiate distributed ownership across all ranks!
+    // 3. Allocate workspace container & Wave 6C DP-Prefill weights BEFORE Engram RAM preloading
+    //    so DP-Prefill ALWAYS fits on 2x JANG_4M and Engram sees exact true post-CUDA free UMA!
     ws_ = std::make_unique<Workspace>();
-    if (cfg_.enable_engram) {
-        engram::EngramConfig ecfg;
-        ecfg.dir = cfg_.engram_dir;
-        ecfg.rank = cfg_.rank;
-        ecfg.world_size = cfg_.world_size;
-        ecfg.lru_bytes = cfg_.engram_lru_mb << 20;
-        if (!engram_.init(ecfg, weights_.engram_lookup_table, weights_.engram_head_primes, err)) return false;
-
-        uint32_t my_mask = 0u;
-        uint32_t my_ram  = 0u;
-        for (int s = 0; s < kNumEngramLayers; ++s) {
-            if (engram_.local_owns(s))      my_mask |= (1u << s);
-            if (engram_.is_ram_resident(s)) my_ram  |= (1u << s);
-        }
-        // With one rank no peer can supply a missing table. Keep automatic no-table mode.
-        if (cfg_.world_size == 1 && (my_mask || !cfg.engram_dir.empty())) {
-            for (int s = 0; s < kNumEngramLayers; ++s) {
-                if (my_mask & (1u << s)) continue;
-                if (err) *err = "Cannot open engram_L" + std::to_string(kEngramLayerIds[s]) +
-                                ".bin in " + cfg_.engram_dir + ". Supply all four tables or use --no-engram.";
-                return false;
-            }
-        }
-        uint32_t my_packed = my_mask | (my_ram << 8);
-        uint32_t all_packed[comm::kMaxWorld]{};
-        if (!comm_.allgather_small(&my_packed, all_packed, sizeof(uint32_t))) {
-            if (err) *err = "Engram ownership allgather failed";
-            return false;
-        }
-        bool every_slot_ram = true;
-        for (int s = 0; s < kNumEngramLayers; ++s) {
-            bool all_have = true;
-            bool all_ram  = true;
-            for (int r = 0; r < cfg_.world_size; ++r) {
-                if (!((all_packed[r] & 0xFFu) & (1u << s))) all_have = false;
-                if (!(((all_packed[r] >> 8) & 0xFFu) & (1u << s))) all_ram = false;
-            }
-            if (all_have) {
-                ws_->eng_owner[s] = -1; // Every rank reads locally!
-                if (!all_ram) every_slot_ram = false;
-            } else {
-                int pref = s % cfg_.world_size;
-                if ((all_packed[pref] & 0xFFu) & (1u << s)) {
-                    ws_->eng_owner[s] = pref;
-                } else {
-                    ws_->eng_owner[s] = -2;
-                    for (int r = 0; r < cfg_.world_size; ++r) {
-                        if ((all_packed[r] & 0xFFu) & (1u << s)) { ws_->eng_owner[s] = r; break; }
-                    }
-                }
-                if (ws_->eng_owner[s] >= 0 && !(((all_packed[ws_->eng_owner[s]] >> 8) & 0xFFu) & (1u << s))) {
-                    every_slot_ram = false;
-                }
-            }
-        }
-        ws_->all_eng_ram = every_slot_ram && (ws_->eng_owner[0] != -2);
-        engram_.set_owners(ws_->eng_owner);
-        if (cfg_.rank == 0) {
-            std::fprintf(stderr, "[hy41_engine] Engram owners (L1,L11,L21,L31) = [%d, %d, %d, %d] | AllRAM=%s (1-Graph=%s)\n",
-                         ws_->eng_owner[0], ws_->eng_owner[1], ws_->eng_owner[2], ws_->eng_owner[3],
-                         ws_->all_eng_ram ? "YES" : "NO", ws_->all_eng_ram ? "ON" : "5-Sub");
-        }
-    }
-
-    // 3b. Wave 6C: Gather full-head DP-Prefill MXFP8 weights (~5.93 GiB in ~0.16s, ZERO Attention AllReduces!)
     if (want_mxfp8 && cfg_.world_size > 1) {
-        // Work areas and 64K tokens of context take ~6 GiB on two Sparks, the Engram LRU up to 7 GiB, more context 23 KiB a token.
-        weights_.dp_spare_bytes = (14ULL << 30) + static_cast<size_t>(std::max(cfg_.max_seq_len - 65536, 0)) * (24ULL << 10);
+        // Work areas and 64K tokens of context take ~6 GiB on two Sparks, plus Engram LRU / headroom.
+        weights_.dp_spare_bytes = (12ULL << 30) + static_cast<size_t>(std::max(cfg_.max_seq_len - 65536, 0)) * (24ULL << 10);
         if (!weights_.build_dp_prefill_weights(comm_, err)) return false;
     }
 
@@ -588,7 +525,8 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
     alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
     alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
-    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(256) * kTopK * kLatentDim);
+    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(max_m) * kTopK * kLatentDim);
+    ws_->moe_sc.pair_out_cap = max_m;
 
     ws_->has_jang_moe = false;
     for (int l = 1; l < kNumLayers; ++l) {
@@ -691,6 +629,81 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     // 8. Initialize DFly2.1 drafter workspace if weights present
     if (weights_.dfly.present && cfg_.enable_dfly2) {
         if (!dfly2_init(err)) return false;
+    }
+
+    // 9. Initialize SSD io_uring / Auto-RAM Engram AFTER all CUDA allocations so MemAvailable is exact!
+    if (cfg_.enable_engram) {
+        engram::EngramConfig ecfg;
+        ecfg.dir = cfg_.engram_dir;
+        ecfg.rank = cfg_.rank;
+        ecfg.world_size = cfg_.world_size;
+        ecfg.lru_bytes = cfg_.engram_lru_mb << 20;
+        if (!engram_.init(ecfg, weights_.engram_lookup_table, weights_.engram_head_primes, err)) return false;
+
+        uint32_t my_mask = 0u;
+        uint32_t my_ram  = 0u;
+        for (int s = 0; s < kNumEngramLayers; ++s) {
+            if (engram_.local_owns(s))      my_mask |= (1u << s);
+            if (engram_.is_ram_resident(s)) my_ram  |= (1u << s);
+        }
+        // With one rank no peer can supply a missing table. Keep automatic no-table mode.
+        if (cfg_.world_size == 1 && (my_mask || !cfg.engram_dir.empty())) {
+            for (int s = 0; s < kNumEngramLayers; ++s) {
+                if (my_mask & (1u << s)) continue;
+                if (err) *err = "Cannot open engram_L" + std::to_string(kEngramLayerIds[s]) +
+                                ".bin in " + cfg_.engram_dir + ". Supply all four tables or use --no-engram.";
+                return false;
+            }
+        }
+        uint32_t my_packed = my_mask | (my_ram << 8);
+        uint32_t all_packed[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&my_packed, all_packed, sizeof(uint32_t))) {
+            if (err) *err = "Engram ownership allgather failed";
+            return false;
+        }
+        bool every_slot_ram = true;
+        for (int s = 0; s < kNumEngramLayers; ++s) {
+            bool all_have = true;
+            bool all_ram  = true;
+            bool any_ram  = false;
+            for (int r = 0; r < cfg_.world_size; ++r) {
+                if (!((all_packed[r] & 0xFFu) & (1u << s))) all_have = false;
+                const bool r_ram = (((all_packed[r] >> 8) & 0xFFu) & (1u << s)) != 0;
+                if (!r_ram) all_ram = false;
+                if (r_ram)  any_ram = true;
+            }
+            if (all_have && (all_ram || !any_ram)) {
+                ws_->eng_owner[s] = -1; // Every rank reads locally (all RAM-resident or all SSD)!
+                if (!all_ram) every_slot_ram = false;
+            } else {
+                int pref = s % cfg_.world_size;
+                const bool pref_ram  = (((all_packed[pref] >> 8) & 0xFFu) & (1u << s)) != 0;
+                const bool pref_have = ((all_packed[pref] & 0xFFu) & (1u << s)) != 0;
+                if (pref_ram || (!any_ram && pref_have)) {
+                    ws_->eng_owner[s] = pref;
+                } else {
+                    ws_->eng_owner[s] = -2;
+                    for (int r = 0; r < cfg_.world_size; ++r) {
+                        if ((((all_packed[r] >> 8) & 0xFFu) & (1u << s)) != 0) { ws_->eng_owner[s] = r; break; }
+                    }
+                    if (ws_->eng_owner[s] == -2) {
+                        for (int r = 0; r < cfg_.world_size; ++r) {
+                            if ((all_packed[r] & 0xFFu) & (1u << s)) { ws_->eng_owner[s] = r; break; }
+                        }
+                    }
+                }
+                if (ws_->eng_owner[s] >= 0 && !(((all_packed[ws_->eng_owner[s]] >> 8) & 0xFFu) & (1u << s))) {
+                    every_slot_ram = false;
+                }
+            }
+        }
+        ws_->all_eng_ram = every_slot_ram && (ws_->eng_owner[0] != -2);
+        engram_.set_owners(ws_->eng_owner);
+        if (cfg_.rank == 0) {
+            std::fprintf(stderr, "[hy41_engine] Engram owners (L1,L11,L21,L31) = [%d, %d, %d, %d] | AllRAM=%s (1-Graph=%s)\n",
+                         ws_->eng_owner[0], ws_->eng_owner[1], ws_->eng_owner[2], ws_->eng_owner[3],
+                         ws_->all_eng_ram ? "YES" : "NO", ws_->all_eng_ram ? "ON" : "5-Sub");
+        }
     }
 
     reset_sequence();
@@ -1615,17 +1628,21 @@ bool Hy41Engine::execute_forward_impl(
     }
 
     // ------------------------------------------------------------------------
-    // FAST PATH: 5-Subgraph Distributed CUDA Graphs for M=1 AR & M=2..8 Verify!
-    // Cuts ~1,000 host kernel launches + 48 D2D memcpys per step -> 5 graph launches!
+    // FAST PATH: Distributed CUDA Graphs for M=1 AR & M=2..16 Verify — BOTH
+    // Short Context (<=2048 Dense) AND Long Context (>2048 Sparse Indexer -> 1M ctx!)
+    // Cuts ~1,000 host kernel launches + 48 D2D memcpys per step -> 1..5 graph launches!
     // ------------------------------------------------------------------------
+    const bool need_sparse = (prev_len + n > kIdxCandidateTopK);
+    const bool can_graph_sparse = !need_sparse || (state_.dsa[0].group_count >= kIdxHistTopK);
     const bool use_graph = allow_graph && cfg_.enable_graphs && !need_full_logits &&
                            (n == 1 || (record_rollback && n <= 16)) &&
-                           (prev_len + n <= kIdxCandidateTopK);
+                           can_graph_sparse;
     if (use_graph) {
         Workspace::GraphPlan* plan = nullptr;
         for (auto& p : ws_->graph_plans) {
             if (p.n == n && p.logit_rows == logit_rows &&
-                p.record_rollback == record_rollback && p.has_engram == has_engram) {
+                p.record_rollback == record_rollback && p.has_engram == has_engram &&
+                p.sparse_mode == need_sparse) {
                 plan = &p;
                 break;
             }
@@ -1643,6 +1660,7 @@ bool Hy41Engine::execute_forward_impl(
             np.logit_rows      = logit_rows;
             np.record_rollback = record_rollback;
             np.has_engram      = has_engram;
+            np.sparse_mode     = need_sparse;
             const bool split_subs = has_engram && !ws_->all_eng_ram;
             np.num_subgraphs   = split_subs ? (kNumEngramLayers + 1) : 1;
 
@@ -1765,11 +1783,40 @@ bool Hy41Engine::execute_forward_impl(
                             record_rollback ? dsa.d_saved_tok_keys : nullptr,
                             ix.key_val_w, ix.key_gate_w, ix.intra_ape, ix.key_norm_w, d_inv_freq_dsa_,
                             dsa.d_grp_keys, ws_->d_graph_meta, n, kRmsNormEps, stream_);
-                        kernels::launch_absorbed_flash_mla(
-                            ws_->d_q_abs, ws_->d_q_pe, dsa.d_c_kv, dsa.d_k_pe,
-                            reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks),
-                            nullptr, ws_->d_out_lat, ws_->d_mla_split,
-                            n, H_loc, 0, 0, 0, 0, kMlaSoftmaxScale, stream_, d_pos_ptr);
+                        if (need_sparse) {
+                            kernels::launch_mxfp8_linear(
+                                ws_->d_q_c, ix.q_proj_mx, reinterpret_cast<const __nv_bfloat16*>(ix.q_proj_w), nullptr,
+                                ws_->d_ix_q, n, kIdxNumHeads * kIdxHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
+                            kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, n, 0, stream_, d_pos_ptr);
+                            kernels::launch_bf16_linear(
+                                ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(ix.head_w_proj_w), nullptr,
+                                ws_->d_ix_w, n, kIdxNumHeads, kHidden, cublas_, stream_);
+                            kernels::launch_indexer_score_topk_expand_meta(
+                                ws_->d_ix_q, ws_->d_ix_w, dsa.d_grp_keys,
+                                ws_->d_ix_scores, ws_->d_ix_tok_ids, ws_->d_graph_meta, n, kIdxHistTopK, stream_);
+                            if (record_rollback) {
+                                HY41_CUDA_CHECK(cudaMemcpyAsync(
+                                    dsa.d_prev_topk_row, dsa.d_last_topk_row,
+                                    static_cast<size_t>(kIdxCandidateTopK) * 4, cudaMemcpyDeviceToDevice, stream_));
+                                HY41_CUDA_CHECK(cudaMemcpyAsync(
+                                    dsa.d_saved_topk_rows, ws_->d_ix_tok_ids,
+                                    static_cast<size_t>(n) * kIdxCandidateTopK * 4, cudaMemcpyDeviceToDevice, stream_));
+                            }
+                            HY41_CUDA_CHECK(cudaMemcpyAsync(
+                                dsa.d_last_topk_row, ws_->d_ix_tok_ids + static_cast<size_t>(n - 1) * kIdxCandidateTopK,
+                                static_cast<size_t>(kIdxCandidateTopK) * 4, cudaMemcpyDeviceToDevice, stream_));
+                            kernels::launch_absorbed_flash_mla(
+                                ws_->d_q_abs, ws_->d_q_pe, dsa.d_c_kv, dsa.d_k_pe,
+                                reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks),
+                                ws_->d_ix_tok_ids, ws_->d_out_lat, ws_->d_mla_split,
+                                n, H_loc, 0, kIdxCandidateTopK, 0, 0, kMlaSoftmaxScale, stream_, d_pos_ptr);
+                        } else {
+                            kernels::launch_absorbed_flash_mla(
+                                ws_->d_q_abs, ws_->d_q_pe, dsa.d_c_kv, dsa.d_k_pe,
+                                reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks),
+                                nullptr, ws_->d_out_lat, ws_->d_mla_split,
+                                n, H_loc, 0, 0, 0, 0, kMlaSoftmaxScale, stream_, d_pos_ptr);
+                        }
                     } else {
                         SwaLayerState& swa = state_.swa[swa_cursor++];
                         kernels::launch_kv_append(ws_->d_c_kv_cur, ws_->d_k_pe_cur, swa.d_c_kv, swa.d_k_pe, n, 0, SwaLayerState::kRingCap, stream_, d_pos_ptr);
@@ -2018,14 +2065,14 @@ bool Hy41Engine::execute_forward_impl(
                 dsa.saved_grp_count = prev_gc;
                 dsa.saved_tail_len  = prev_tl;
                 dsa.saved_tail_base = base_pos;
-                dsa.prev_topk_k     = 0;
-                dsa.saved_topk_k    = 0;
+                dsa.prev_topk_k     = dsa.last_topk_k;
+                dsa.saved_topk_k    = need_sparse ? kIdxCandidateTopK : 0;
             }
             dsa.len           = prev_len + n;
             dsa.group_count   = prev_gc + n_new;
             dsa.tail_len      = rem;
             dsa.tail_base_pos = base_pos + usable;
-            dsa.last_topk_k   = 0;
+            dsa.last_topk_k   = need_sparse ? kIdxCandidateTopK : 0;
         }
         for (auto& swa : state_.swa) swa.len = prev_len + n;
         state_.seq_len = prev_len + n;

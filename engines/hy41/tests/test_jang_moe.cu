@@ -234,7 +234,8 @@ static bool test_case(ExpertQuantKind gu_k, ExpertQuantKind dn_k, int inter_loc)
     cudaMalloc(&nv.d_active_exps, kNumRoutedExperts * 4);
     cudaMalloc(&nv.d_num_active, 4);
     cudaMalloc(&nv.d_out_f32, size_t(M_MAX) * kLatentDim * 4);
-    cudaMalloc(&nv.d_pair_out, size_t(256) * kTopK * kLatentDim * 4);
+    cudaMalloc(&nv.d_pair_out, size_t(M_MAX) * kTopK * kLatentDim * 4);
+    nv.pair_out_cap = M_MAX;
     cudaMalloc(&js.d_xq, max_pairs * max_k);
     cudaMalloc(&js.d_dx, max_pairs * (max_k / 32) * 4);
     cudaMalloc(&js.d_sx, max_pairs * (max_k / 32) * 4);

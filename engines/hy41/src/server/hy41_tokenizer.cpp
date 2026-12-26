@@ -152,7 +152,7 @@ static uint8_t char_kind(uint32_t cp) {
     }
     const auto* it = std::upper_bound(std::begin(kCharRanges), std::end(kCharRanges), cp,
                                       [](uint32_t c, const CharRange& r) { return c < r.first; });
-    return it != std::begin(kCharRanges) && cp <= it[-1].last ? it[-1].kind : kOther;
+    return it != std::begin(kCharRanges) && cp <= it[-1].last ? it[-1].kind : static_cast<uint8_t>(kOther);
 }
 
 static bool is_space(uint32_t cp) {

@@ -745,10 +745,12 @@ bool EngramProvider::init(
         // On TP=1 JANGH2 (~79 GiB free, 4 tables): 2 tables load 100% in RAM + large LRU for the other 2!
         const char* ram_env = std::getenv("HY41_ENGRAM_RAM");
         const bool allow_ram = (ram_env == nullptr || std::atoi(ram_env) != 0);
-        size_t min_headroom = 16ULL << 30;
+        // Engram initializes AFTER all CUDA weights, DP-Prefill, KV cache, workspaces, & DFly2 are allocated,
+        // so 5 GiB post-allocation OS headroom lets 2x JANG_4M fit 2/2 RAM-resident tables (AllRAM=YES, 1-Graph=ON)!
+        size_t min_headroom = 5ULL << 30;
         if (const char* hr_env = std::getenv("HY41_ENGRAM_HEADROOM_GIB")) {
             int hr = std::atoi(hr_env);
-            if (hr >= 6 && hr <= 64) min_headroom = static_cast<size_t>(hr) << 30;
+            if (hr >= 4 && hr <= 64) min_headroom = static_cast<size_t>(hr) << 30;
         }
         size_t avail = allow_ram ? query_mem_available_bytes() : 0ULL;
         int ram_cnt = 0;

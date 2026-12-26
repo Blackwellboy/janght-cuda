@@ -301,7 +301,8 @@ __global__ __launch_bounds__(256)
 void k_indexer_q_rope(
     __nv_bfloat16* __restrict__ q,
     const float* __restrict__ inv_freq,
-    int M, int pos_offset)
+    int M, int pos_offset,
+    const int32_t* __restrict__ d_pos_ptr)
 {
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int total = M * kIdxNumHeads * 32;
@@ -309,7 +310,8 @@ void k_indexer_q_rope(
     const int pair = idx & 31;
     const int h = (idx >> 5) & 15;
     const int m = idx >> 9;
-    float pos = static_cast<float>(pos_offset + m);
+    const int base_pos = d_pos_ptr ? d_pos_ptr[0] : pos_offset;
+    float pos = static_cast<float>(base_pos + m);
     float s, c;
     sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
     size_t base = (static_cast<size_t>(m) * kIdxNumHeads + h) * 128 + 64 + pair * 2;
@@ -389,6 +391,71 @@ void k_indexer_scores(
     }
     if (lane == 0) {
         scores[static_cast<size_t>(m) * g_total + g] = total;
+    }
+}
+
+// Persistent grid-stride Indexer Scoring for Long-Context (>2048) CUDA Graphs!
+// Loads Q[m, 16, 128] ONCE per CTA and strides across all g_total groups (works from 2K to 1M ctx!).
+__global__ __launch_bounds__(256)
+void k_indexer_scores_meta(
+    const __nv_bfloat16* __restrict__ ix_q,     // [M, 16, 128]
+    const __nv_bfloat16* __restrict__ ix_w,     // [M, 16]
+    const __nv_bfloat16* __restrict__ grp_keys, // [max_groups, 128]
+    float* __restrict__ scores,                 // [M, g_total]
+    const GraphStepMeta* __restrict__ d_meta,
+    int M)
+{
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int prev_len = d_meta->prev_len;
+    const int g_total  = d_meta->dsa_gc + ((d_meta->dsa_tl + M) / kIdxCompressRatio);
+    const int valid_end = min((prev_len + m) / kIdxCompressRatio, g_total);
+
+    __shared__ __nv_bfloat16 q_sh[16][128];
+    __shared__ float w_sh[16];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    {
+        const uint4* qp = reinterpret_cast<const uint4*>(ix_q + static_cast<size_t>(m) * 16 * 128);
+        reinterpret_cast<uint4*>(&q_sh[0][0])[tid] = qp[tid];
+    }
+    if (tid < 16) {
+        constexpr float kScale = 0.0220970869f;
+        w_sh[tid] = __bfloat162float(ix_w[m * 16 + tid]) * kScale;
+    }
+    __syncthreads();
+
+    const int g_step = gridDim.x * 8;
+    for (int g0 = blockIdx.x * 8; g0 < g_total; g0 += g_step) {
+        const int g = g0 + warp;
+        if (g >= g_total) continue;
+        if (g >= valid_end) {
+            if (lane == 0) scores[static_cast<size_t>(m) * g_total + g] = -INFINITY;
+            continue;
+        }
+        const uint2 k2 = reinterpret_cast<const uint2*>(grp_keys + static_cast<size_t>(g) * 128)[lane];
+        float k0  = __uint_as_float((k2.x & 0xFFFFu) << 16);
+        float k1  = __uint_as_float(k2.x & 0xFFFF0000u);
+        float k2f = __uint_as_float((k2.y & 0xFFFFu) << 16);
+        float k3  = __uint_as_float(k2.y & 0xFFFF0000u);
+
+        float total = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 16; ++h) {
+            uint2 q2 = reinterpret_cast<const uint2*>(&q_sh[h][0])[lane];
+            float dot = fmaf(__uint_as_float((q2.x & 0xFFFFu) << 16), k0,
+                        fmaf(__uint_as_float(q2.x & 0xFFFF0000u), k1,
+                        fmaf(__uint_as_float((q2.y & 0xFFFFu) << 16), k2f,
+                             __uint_as_float(q2.y & 0xFFFF0000u) * k3)));
+            dot = warp_sum(dot);
+            if (dot > 0.0f) total = fmaf(dot, w_sh[h], total);
+        }
+        if (lane == 0) {
+            scores[static_cast<size_t>(m) * g_total + g] = total;
+        }
     }
 }
 
@@ -514,10 +581,15 @@ __global__ __launch_bounds__(256)
 void k_indexer_topk_expand(
     const float* __restrict__ scores,   // [M, g_total]
     int32_t*     __restrict__ tok_ids,  // [M, out_topk] (out_topk = (hist_k + 1) * 4)
-    int M, int prev_len, int g_total, int hist_k)
+    int M, int prev_len, int g_total, int hist_k,
+    const GraphStepMeta* __restrict__ d_meta = nullptr)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
+    if (d_meta) {
+        prev_len = d_meta->prev_len;
+        g_total  = d_meta->dsa_gc + ((d_meta->dsa_tl + M) / kIdxCompressRatio);
+    }
     const int tid = threadIdx.x;
     const int q_slot = prev_len + m;
     const int valid_end = min(q_slot / kIdxCompressRatio, g_total);
@@ -2943,10 +3015,11 @@ void launch_dsa_tail_and_pool_meta(
 }
 
 void launch_indexer_q_rope(
-    __nv_bfloat16* d_q, const float* d_inv_freq, int M, int pos_offset, cudaStream_t stream)
+    __nv_bfloat16* d_q, const float* d_inv_freq, int M, int pos_offset, cudaStream_t stream,
+    const int32_t* d_pos_ptr)
 {
     int total = M * kIdxNumHeads * 32;
-    k_indexer_q_rope<<<(total + 255) / 256, 256, 0, stream>>>(d_q, d_inv_freq, M, pos_offset);
+    k_indexer_q_rope<<<(total + 255) / 256, 256, 0, stream>>>(d_q, d_inv_freq, M, pos_offset, d_pos_ptr);
 }
 
 void launch_indexer_score_topk_expand(
@@ -2961,7 +3034,17 @@ void launch_indexer_score_topk_expand(
             d_ix_q, d_ix_w, d_grp_keys, d_scores, M, prev_len, g_total);
     }
     k_indexer_topk_expand<<<M, 256, 0, stream>>>(
-        d_scores, d_tok_ids, M, prev_len, g_total, hist_k);
+        d_scores, d_tok_ids, M, prev_len, g_total, hist_k, nullptr);
+}
+
+void launch_indexer_score_topk_expand_meta(
+    const __nv_bfloat16* d_ix_q, const __nv_bfloat16* d_ix_w, const __nv_bfloat16* d_grp_keys,
+    float* d_scores, int32_t* d_tok_ids, const GraphStepMeta* d_meta, int M, int hist_k, cudaStream_t stream)
+{
+    k_indexer_scores_meta<<<dim3(96, M), 256, 0, stream>>>(
+        d_ix_q, d_ix_w, d_grp_keys, d_scores, d_meta, M);
+    k_indexer_topk_expand<<<M, 256, 0, stream>>>(
+        d_scores, d_tok_ids, M, 0, 0, hist_k, d_meta);
 }
 
 void launch_kv_append(

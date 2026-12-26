@@ -459,7 +459,8 @@ void launch_index_pool_r4(
 // In-place interleaved RoPE on Indexer Q [M, 16, 128] (trailing 64 dims)
 void launch_indexer_q_rope(
     __nv_bfloat16* d_q, const float* d_inv_freq,
-    int M, int pos_offset, cudaStream_t stream);
+    int M, int pos_offset, cudaStream_t stream,
+    const int32_t* d_pos_ptr = nullptr);
 
 // Compressed Indexer ReLU-MQA Scoring + Top-511 Historical Groups + Expand to 2048 Token IDs
 void launch_indexer_score_topk_expand(
@@ -469,6 +470,17 @@ void launch_indexer_score_topk_expand(
     float*               d_scores,    // [M, g_total] F32 scratch
     int32_t*             d_tok_ids,   // [M, out_topk] output token indices (-1 masked)
     int M, int prev_len, int g_total, int hist_k,
+    cudaStream_t stream);
+
+// CUDA-Graph-safe long-context (>2048) Compressed Indexer Scoring + Top-511 + Expand (reads prev_len & g_total from d_meta!)
+void launch_indexer_score_topk_expand_meta(
+    const __nv_bfloat16* d_ix_q,      // [M, 16, 128]
+    const __nv_bfloat16* d_ix_w,      // [M, 16]
+    const __nv_bfloat16* d_grp_keys,  // [max_groups, 128]
+    float*               d_scores,    // [M, max_groups] F32 scratch
+    int32_t*             d_tok_ids,   // [M, (hist_k+1)*4] output token indices
+    const GraphStepMeta* d_meta,
+    int M, int hist_k,
     cudaStream_t stream);
 
 // 100% device-side DSA tail concat + optional rollback copy + conditional 4:1 IndexPool (CUDA-Graph safe!)
@@ -599,7 +611,8 @@ struct Nvfp4MoeScratch {
     uint8_t*       d_act_sf       = nullptr; // [M_max * 16, max(1536, inter_loc)/16]
     float*         d_act_row_s2   = nullptr; // [M_max * 16]
     float*         d_out_f32      = nullptr; // [M_max, 1536]
-    float*         d_pair_out     = nullptr; // [16 * 16, 1536] deterministic M=2..16 down reduce
+    float*         d_pair_out     = nullptr; // [pair_out_cap * 16, 1536] deterministic zero-atomic down reduce
+    int            pair_out_cap   = 256;
 };
 
 void launch_nvfp4_latent_moe(
