@@ -27,10 +27,10 @@ class LocalStop(unittest.TestCase):
             (Path(tmp) / "pkill").chmod(0o755)
             run_dir = Path(tmp) / "musespark/run"
             run_dir.mkdir(parents=True)
-            env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"])
+            env = dict(HOME=tmp, COLUMNS="40", PATH=tmp + os.pathsep + os.environ["PATH"])
 
-            def launch(script):
-                p = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+            def launch(*args):
+                p = subprocess.Popen([sys.executable, *map(str, args)], stdout=subprocess.PIPE, text=True)
                 self.addCleanup(p.kill)
                 self.assertEqual(p.stdout.readline(), "up\n")
                 threading.Thread(target=p.wait, daemon=True).start()
@@ -48,6 +48,19 @@ class LocalStop(unittest.TestCase):
             stop()
             self.assertIsNone(other.poll(), "stopped another program")
             self.assertIsNone(ours.poll())
+            # Neither is a program that only names our server, or the server of another copy, whose record stays.
+            names = launch(Path(tmp) / "other.py", root / "scripts/muse_http_server.py")
+            editor = subprocess.Popen(["vi", str(root / "scripts/muse_http_server.py")], executable=sys.executable,
+                                      env=env, stdout=subprocess.DEVNULL)
+            self.addCleanup(editor.kill)
+            (Path(tmp) / "copy/scripts").mkdir(parents=True)
+            shutil.copy(root / "scripts/muse_http_server.py", Path(tmp) / "copy/scripts")
+            copy = launch(Path(tmp) / "copy/scripts/muse_http_server.py")
+            for p, kept in ((names, False), (editor, False), (copy, True)):
+                (run_dir / "http.pid").write_text(f"{p.pid}\n")
+                stop()
+                self.assertIsNone(p.poll(), f"stopped {p.args}")
+                self.assertEqual((run_dir / "http.pid").exists(), kept)
             (run_dir / "http.pid").write_text(f"{ours.pid}\n")
             stop()
             self.assertFalse(Path(f"/proc/{ours.pid}/cwd").exists(), "the web server still runs")
