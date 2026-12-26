@@ -65,6 +65,7 @@ struct ServerConfig {
     std::string tokenizer_dir;
     bool        enable_thinking = true;
     int         sse_pace_ms     = 4; // 4 ms smooth SSE drip
+    SamplingParams sampling;          // for fields a request leaves out: the pack's generation_config.json
 };
 
 int run_http_server(Ling33Engine& engine, const Tokenizer& tok, const ServerConfig& cfg);

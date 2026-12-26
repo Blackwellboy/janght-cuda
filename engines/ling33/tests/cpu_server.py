@@ -57,7 +57,7 @@ class Server:
 
 
 @contextmanager
-def server(*replies, merges=()):
+def server(*replies, merges=(), generation=None, separate_tokenizer=False):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         keep = {*range(33, 127), *range(161, 173), *range(174, 256)}
@@ -68,11 +68,20 @@ def server(*replies, merges=()):
         added = [dict(id=i, content=t, special=True) for t, i in SPECIAL.items()]
         (path / "tokenizer.json").write_text(json.dumps(dict(added_tokens=added, model=dict(vocab=vocab, merges=merges))))
         (path / "replies").write_text("".join(" ".join(map(str, row)) + "\n" for row in replies))
+        if generation is not None:
+            (path / "generation_config.json").write_text(json.dumps(generation))
+        args = []
+        if separate_tokenizer:
+            tok = path / "tokens"
+            tok.mkdir()
+            (path / "tokenizer.json").rename(tok / "tokenizer.json")
+            (tok / "generation_config.json").write_text('{"temperature": 0.125}')
+            args = ["--tokenizer", tok]
         host = socket.gethostbyname("localhost")
         with socket.socket() as s:
             s.bind((host, 0))
             port = s.getsockname()[1]
-        proc = subprocess.Popen([build(), "--pack", path, "--host", host, "--port", str(port), "--sse-pace-ms", "0"])
+        proc = subprocess.Popen([build(), "--pack", path, *args, "--host", host, "--port", str(port), "--sse-pace-ms", "0"])
         try:
             srv = Server(path, port)
             for _ in range(100):
