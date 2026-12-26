@@ -1279,6 +1279,7 @@ struct ParsedReq {
     std::vector<ChatMsg> messages;
     std::vector<std::string> tools_json;
     std::vector<std::string> stop_sequences;
+    bool text_only = false;
     std::string prompt; // for /v1/completions
     std::string reasoning_effort = "max";
     bool stream = false;
@@ -1417,6 +1418,9 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 cm.content += calls;
                 r.messages.push_back(std::move(cm));
             }
+        } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
+            std::string choice;
+            if (parse_jstr(body, i, choice)) r.text_only = choice == "none";
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
@@ -1449,6 +1453,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
+    if (r.text_only) r.tools_json.clear();
     return r;
 }
 
@@ -2020,7 +2025,8 @@ static NonStreamResult run_non_streaming(
     glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
     void* mask_ctx = fsm_session;
 
-    if (stop_sequences.empty()) {
+    // The incremental path can separate reasoning without interpreting tool tags.
+    if (stop_sequences.empty() && (tools || !started_in_think)) {
         struct SimpleCtx {
             std::vector<int32_t> out_ids;
             ActivePrefillGuard* guard;
@@ -2940,6 +2946,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 const std::vector<std::string>* tools;
                 std::string cid;
                 std::string model;
+                bool text_only = false;
                 bool is_chat;
                 bool in_think;
                 bool client_gone;
@@ -2947,7 +2954,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
+            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, cid, model_name, pr.text_only, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2981,8 +2988,10 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                         // Hold a <tool_call> back until it is complete, then send it as tool_calls instead of text.
                         std::string calls;
-                        ctx->held += c_part;
-                        c_part.clear();
+                        if (!ctx->text_only) {
+                            ctx->held += c_part;
+                            c_part.clear();
+                        }
                         while (!ctx->held.empty()) {
                             static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
                             size_t at = ctx->held.find(kOpen);
@@ -3064,7 +3073,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
-                is_chat ? &pr.tools_json : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
+                is_chat && !pr.text_only ? &pr.tools_json : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
                           engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
