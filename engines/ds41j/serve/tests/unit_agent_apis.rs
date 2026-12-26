@@ -549,6 +549,36 @@ fn test_schema_leaves_room_for_a_tool_call() {
     // Once the tag has begun it must be finished.
     assert_eq!(refused("<{", false, true), Some(1));
     assert_eq!(refused("<｜DSML｜ invoke", false, true), Some(3));
+    // After the calls the reply is over. After a block without a call it still has to be the JSON.
+    let empty = "<｜DSML｜ calls></｜DSML｜ calls>";
+    assert_eq!(refused(&format!("{call}not JSON"), false, true), Some(encode(call).len()));
+    assert_eq!(refused(&format!("{empty}not JSON"), false, true), Some(encode(empty).len()));
+    assert_eq!(refused(&format!("{empty}{{\"ok\": true}}"), false, true), None);
+    // A closing tag inside a value is text.
+    let quoted = "<｜DSML｜ parameter name=\"p\" string=\"true\">é</｜DSML｜ calls> x</｜DSML｜ parameter>";
+    let quoted = call.replace("\"f\">\n", &format!("\"f\">\n{quoted}\n"));
+    assert_eq!(refused(&quoted, false, true), None);
+}
+
+#[test]
+fn test_long_chains_of_refs() {
+    // `end` is reached through 20,000 `$ref`s, on a thread with a small stack.
+    let chain = |link: fn(Value) -> Value| {
+        let mut defs = serde_json::Map::new();
+        for i in 0..20_000 {
+            defs.insert(format!("d{i}"), link(json!({"$ref": format!("#/$defs/d{}", i + 1)})));
+        }
+        defs.insert("d20000".to_string(), json!({"type": "integer"}));
+        json!({"$ref": "#/$defs/d0", "$defs": defs})
+    };
+    let aliases = chain(|next| next);
+    let unions = chain(|next| json!({"anyOf": [next, {"type": "null"}]}));
+    let check = move || {
+        let fsm = JsonFsm::new(CompiledSchema::compile(&aliases).unwrap());
+        assert!(fsm.validates_full("7") && !fsm.validates_full("true"));
+        assert!(CompiledSchema::compile(&unions).unwrap_err().contains("too many nested unions"));
+    };
+    std::thread::Builder::new().stack_size(256 << 10).spawn(check).unwrap().join().unwrap();
 }
 
 #[tokio::test]

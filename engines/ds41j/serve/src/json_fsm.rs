@@ -13,7 +13,7 @@
 //! - Local `$ref` into `$defs` / `definitions` (depth-bounded).
 //! - Thinking-mode passthrough (`<think>...</think>` before JSON starts).
 
-use crate::dsml::DSML_CALLS_OPEN;
+use crate::dsml::{StreamEvent, StreamingDsmlParser, DSML_CALLS_OPEN};
 use crate::tokenizer::ModelTokenizer;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 const MAX_DEPTH: usize = 32;
 const MAX_ACTIVE_BRANCHES: usize = 32;
 const MAX_REF_DEPTH: usize = 16;
+const MAX_UNION_STEPS: usize = 1_000_000;
 pub const BITMASK_LRU_SLOTS: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -92,6 +93,7 @@ impl CompiledSchema {
             let node = compile_node(&defs[&target], &defs, &mut refs, &mut nodes, 0)?;
             nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
         }
+        flatten_unions(&mut nodes)?;
         let canon = serde_json::to_vec(schema).unwrap_or_default();
         let fingerprint = fnv1a_bytes(&canon);
         Ok(Arc::new(Self {
@@ -100,6 +102,37 @@ impl CompiledSchema {
             fingerprint,
         }))
     }
+}
+
+/// Point every `AnyOf` straight at the nodes it ends in. `$ref`s can chain them to any depth and back to themselves,
+/// so following them while decoding could overflow the stack.
+fn flatten_unions(nodes: &mut [SchemaNode]) -> Result<(), String> {
+    let mut seen = vec![usize::MAX; nodes.len()];
+    let mut steps = 0;
+    // A `$ref` target has a higher id than the reference, so going down meets most unions already flat.
+    for u in (0..nodes.len()).rev() {
+        if !matches!(nodes[u], SchemaNode::AnyOf(_)) {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        let mut todo = vec![u as u32];
+        while let Some(id) = todo.pop() {
+            if std::mem::replace(&mut seen[id as usize], u) == u {
+                continue;
+            }
+            if let SchemaNode::AnyOf(subs) = &nodes[id as usize] {
+                steps += subs.len();
+                if steps > MAX_UNION_STEPS {
+                    return Err("json_schema has too many nested unions".to_string());
+                }
+                todo.extend(subs.iter().rev());
+            } else {
+                leaves.push(id);
+            }
+        }
+        nodes[u] = SchemaNode::AnyOf(leaves);
+    }
+    Ok(())
 }
 
 fn collect_defs(root: &Value) -> HashMap<String, Value> {
@@ -503,7 +536,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
             if br.stack.len() >= MAX_DEPTH {
                 return;
             }
-            step_value_start(schema, br, *node_id, b, &mut Vec::new(), out);
+            step_value_start(schema, br, *node_id, b, out);
         }
         Frame::StringBody {
             escaped,
@@ -964,7 +997,6 @@ fn step_value_start(
     br: &Branch,
     node_id: u32,
     b: u8,
-    unions: &mut Vec<u32>, // `AnyOf` nodes already tried here: a `$ref` can lead back to one
     out: &mut Vec<Branch>,
 ) {
     match &schema.nodes[node_id as usize] {
@@ -1136,12 +1168,9 @@ fn step_value_start(
             }
         }
         SchemaNode::AnyOf(subs) => {
-            if unions.contains(&node_id) {
-                return;
-            }
-            unions.push(node_id);
+            // One level deep: `flatten_unions` left no `AnyOf` among them.
             for &sub_id in subs {
-                step_value_start(schema, br, sub_id, b, unions, out);
+                step_value_start(schema, br, sub_id, b, out);
             }
         }
     }
@@ -1516,7 +1545,10 @@ enum ReplyKind {
     /// What was written so far (whitespace and part of `<｜DSML｜ calls>`).
     Undecided(Vec<u8>),
     Json,
-    ToolCalls,
+    /// Inside the block of calls. The bytes are the start of a character that isn't complete yet.
+    ToolCalls(Box<StreamingDsmlParser>, Vec<u8>),
+    /// The block closed after at least one call: the reply is over.
+    Called,
 }
 
 /// Can `reply` be, or become, a reply that opens a block of tool calls?
@@ -1568,10 +1600,39 @@ impl ConstrainedMasker {
             if !may_open_tool_calls(head) {
                 self.reply = ReplyKind::Json;
             } else if head.trim_ascii_start().starts_with(DSML_CALLS_OPEN.as_bytes()) {
-                self.reply = ReplyKind::ToolCalls;
+                let head = std::mem::take(head);
+                self.reply = ReplyKind::ToolCalls(Box::new(StreamingDsmlParser::new(false, true)), Vec::new());
+                return self.feed(&head);
             }
         }
-        let _ = self.fsm.advance_bytes(bytes);
+        let ReplyKind::ToolCalls(parser, rest) = &mut self.reply else {
+            let _ = self.fsm.advance_bytes(bytes);
+            return;
+        };
+        rest.extend_from_slice(bytes);
+        let whole = match std::str::from_utf8(rest) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => rest.len(),
+        };
+        let text = String::from_utf8_lossy(&rest[..whole]).into_owned();
+        rest.drain(..whole);
+        let mut events = Vec::new();
+        parser.push(&text, &mut events);
+        if !parser.in_prose() {
+            return;
+        }
+        if parser.completed_tool_calls() > 0 {
+            self.reply = ReplyKind::Called;
+            return;
+        }
+        // A block without a call: the JSON is still to come.
+        self.reply = ReplyKind::Json;
+        self.fsm = JsonFsm::new(Arc::clone(self.fsm.schema()));
+        for event in events {
+            if let StreamEvent::TextDelta(after) = event {
+                let _ = self.fsm.advance_bytes(after.as_bytes());
+            }
+        }
     }
 
     /// Synchronize FSM state with newly generated tokens and write allowed vocab bitset into `out_bits`.
@@ -1612,7 +1673,7 @@ impl ConstrainedMasker {
                 let tok = Arc::clone(&self.tokenizer);
                 if let Some((bytes, is_special)) = tok.token_bytes(tid) {
                     // `｜DSML｜` is a special token
-                    if !bytes.is_empty() && (!is_special || matches!(self.reply, ReplyKind::Undecided(_))) {
+                    if !bytes.is_empty() && (!is_special || matches!(self.reply, ReplyKind::Undecided(_) | ReplyKind::ToolCalls(..))) {
                         self.feed(bytes);
                     }
                 }
@@ -1622,8 +1683,17 @@ impl ConstrainedMasker {
         if self.in_thinking {
             return false; // Unrestricted while reasoning inside <think>...</think>
         }
-        if matches!(self.reply, ReplyKind::ToolCalls) {
+        if matches!(self.reply, ReplyKind::ToolCalls(..)) {
             return false; // The schema is for the final answer, not for a tool call
+        }
+        if matches!(self.reply, ReplyKind::Called) {
+            let eos = self.tokenizer.eos_token_id();
+            out_bits.fill(0);
+            let Some(word) = usize::try_from(eos).ok().and_then(|e| out_bits.get_mut(e >> 6)) else {
+                return false;
+            };
+            *word = 1u64 << (eos & 63);
+            return true;
         }
 
         let bits = self.cache.get_or_compute(&self.fsm, &self.tokenizer, vocab_size);
