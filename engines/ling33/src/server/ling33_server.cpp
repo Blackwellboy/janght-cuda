@@ -762,8 +762,29 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     // Handle /v1/completions (raw prompt, supports echo + max_tokens:0, TP=2 safe!)
     if (path == "/v1/completions") {
-        std::string prompt = extract_msg_text(req.find("prompt"));
-        auto pids = tok.encode(prompt);
+        // The API also takes a list with one text, or the token IDs themselves.
+        const auto* pv = req.find("prompt");
+        if (pv && pv->is_array() && pv->arr_val.size() == 1 && !pv->arr_val[0].is_number()) pv = &pv->arr_val[0];
+        std::string prompt;
+        std::vector<int32_t> pids;
+        bool prompt_ok = true;
+        if (pv && pv->is_string()) {
+            prompt = pv->str_val;
+            pids = tok.encode(prompt);
+        } else if (pv && pv->is_array() && !pv->arr_val.empty()) {
+            for (const auto& id : pv->arr_val) {
+                prompt_ok = id.is_number() && id.double_val >= 0 && id.double_val < kVocab && std::trunc(id.double_val) == id.double_val;
+                if (!prompt_ok) break;
+                pids.push_back(static_cast<int32_t>(id.double_val));
+            }
+            if (prompt_ok) prompt = tok.decode(pids, false);
+        } else {
+            prompt_ok = false;
+        }
+        if (!prompt_ok) {
+            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt must be one text or one list of token IDs\"}");
+            ::close(fd); return;
+        }
         if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
             send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
             ::close(fd); return;
