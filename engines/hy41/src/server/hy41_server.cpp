@@ -1115,6 +1115,7 @@ static void handle_client(int cfd, ServerState& st) {
                     rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
             }
             const std::string part = "{\"type\":\"output_text\",\"text\":\"" + json_escape(resp_acc_text) + "\",\"annotations\":[]}";
+            const std::string terminal = cut ? "response.incomplete" : "response.completed";
             std::string end_ev =
                 "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
                 rid + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" + json_escape(resp_acc_text) + "\"}\n\n"
@@ -1123,7 +1124,7 @@ static void handle_client(int cfd, ServerState& st) {
                 "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_" +
                 rid + "\",\"type\":\"message\",\"status\":\"" + (cut ? "incomplete" : "completed") +
                 "\",\"role\":\"assistant\",\"content\":[" + part + "]}}\n\n"
-                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + resp_json + "}\n\n";
+                "event: " + terminal + "\ndata: {\"type\":\"" + terminal + "\",\"response\":" + resp_json + "}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
         } else {
             const std::string finish = stopped_by_seq ? "stop" : (cut ? "length" : "stop");
