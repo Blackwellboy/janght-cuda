@@ -199,6 +199,11 @@ class IncrementalTextDecoder:
         self._ctx_text = ""
 
 
+def _tools_disabled(body: Dict[str, Any]) -> bool:
+    choice = body.get("tool_choice")
+    return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
+
+
 class MuseChannelParser:
     """
     Zero-latency token-ID-driven state machine for Muse-Glimmer output streams.
@@ -214,7 +219,10 @@ class MuseChannelParser:
         tokenizer: Any,
         special_ids: Dict[str, Optional[int]],
         tool_schemas: Optional[Dict[str, Dict[str, Any]]] = None,
+        *,
+        allow_tools: bool = True,
     ) -> None:
+        self._allow_tools = allow_tools
         self._tok = tokenizer
         self._id_start = special_ids.get("start")
         self._id_message = special_ids.get("message")
@@ -241,6 +249,9 @@ class MuseChannelParser:
             return []
         if self._channel == "thinking":
             return [("thinking", chunk)]
+
+        if not self._allow_tools:
+            return [("text", chunk)]
 
         # Guard against rare inline `<atem:function_calls>` inside `user` channel
         events: List[Tuple[str, Any]] = []
@@ -345,7 +356,7 @@ class MuseChannelParser:
             self._recipient = rec
             if rec == "self":
                 self._channel = "thinking"
-            elif rec in ("user", "commentary", ""):
+            elif not self._allow_tools or rec in ("user", "commentary", ""):
                 self._channel = "text"
             else:
                 self._channel = "tool"
@@ -1414,6 +1425,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
+        if _tools_disabled(body):
+            body.pop("tools", None)
+
         if path == "/v1/chat/completions":
             self._handle_openai_chat(body)
         elif path == "/v1/completions":
@@ -1491,7 +1505,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
 
         payload = self._build_backend_payload(prompt_ids, body, default_max=4096, response_format=resp_fmt)
-        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas)
+        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
+                                   allow_tools=not _tools_disabled(body))
 
         if not stream:
             content_parts: List[str] = []
@@ -1947,7 +1962,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
 
         payload = self._build_backend_payload(prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf)
-        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas)
+        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
+                                   allow_tools=not _tools_disabled(body))
 
         def function_call_item(tc: Dict[str, Any]) -> Dict[str, Any]:
             return {
@@ -2282,7 +2298,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         max_tokens = int(body.get("max_tokens") or 4096)
 
         payload = self._build_backend_payload(prompt_ids, body, default_max=4096)
-        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas)
+        parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
+                                   allow_tools=not _tools_disabled(body))
 
         if not stream:
             think_parts: List[str] = []
