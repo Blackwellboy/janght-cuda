@@ -564,6 +564,33 @@ static size_t parse_content_length(const std::string& req, size_t hdr_end) {
     return 0;
 }
 
+static bool is_chunked(const std::string& req, size_t hdr_end) {
+    std::string head = req.substr(0, hdr_end);
+    std::transform(head.begin(), head.end(), head.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const size_t p = head.find("\r\ntransfer-encoding:");
+    return p != std::string::npos && head.substr(p, head.find("\r\n", p + 2) - p).find("chunked") != std::string::npos;
+}
+
+// Moves the chunks that have arrived whole from req[pos..] to `body`.
+// Returns 1 after the last one, 0 when more has to be read, -1 if it is not chunked data.
+static int take_chunks(const std::string& req, size_t& pos, std::string& body) {
+    while (true) {
+        const size_t eol = req.find("\r\n", pos);
+        if (eol == std::string::npos) return req.size() - pos > 4096 ? -1 : 0;
+        if (!std::isxdigit(static_cast<unsigned char>(req[pos]))) return -1;
+        const size_t len = std::strtoull(req.c_str() + pos, nullptr, 16);
+        if (len > (1ULL << 32)) return -1;
+        if (len == 0) { // trailer lines, then an empty one
+            return req.find("\r\n\r\n", eol) != std::string::npos ? 1 : 0;
+        }
+        const size_t data = eol + 2;
+        if (req.size() < data + len + 2) return 0;
+        if (req.compare(data + len, 2, "\r\n") != 0) return -1;
+        body.append(req, data, len);
+        pos = data + len + 2;
+    }
+}
+
 static void handle_client(int cfd, ServerState& st) {
     struct ConnGuard {
         std::atomic<int>& c;
@@ -577,6 +604,10 @@ static void handle_client(int cfd, ServerState& st) {
     char buf[4096];
     size_t hdr_end = std::string::npos;
     size_t content_len = 0;
+    bool chunked = false;
+    int chunks_done = 0;
+    size_t chunk_pos = 0;
+    std::string body;
     while (true) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
         if (r <= 0) break;
@@ -585,14 +616,25 @@ static void handle_client(int cfd, ServerState& st) {
             hdr_end = req.find("\r\n\r\n");
             if (hdr_end != std::string::npos) {
                 content_len = parse_content_length(req, hdr_end);
+                chunked = is_chunked(req, hdr_end);
+                chunk_pos = hdr_end + 4;
             }
+        }
+        if (chunked) {
+            chunks_done = take_chunks(req, chunk_pos, body);
+            if (chunks_done != 0) break;
+            continue;
         }
         if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
     }
 
-    if (hdr_end == std::string::npos || req.size() < hdr_end + 4 + content_len) return; // gone, or silent for too long
+    if (chunks_done < 0) {
+        send_http(cfd, 400, "application/json", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad chunked request body\"}}");
+        return;
+    }
+    if (hdr_end == std::string::npos || (chunked ? chunks_done == 0 : req.size() < hdr_end + 4 + content_len)) return; // gone, or silent for too long
     std::string head = req.substr(0, hdr_end);
-    std::string body = req.substr(hdr_end + 4, content_len);
+    if (!chunked) body = req.substr(hdr_end + 4, content_len);
 
     size_t sp1 = head.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? head.find(' ', sp1 + 1) : std::string::npos;
