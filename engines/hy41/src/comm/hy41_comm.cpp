@@ -111,28 +111,45 @@ static bool recv_exact(int fd, void* buf, size_t n) {
     return true;
 }
 
-// Only while waiting for a new peer or its four-byte handshake. A connected
-// worker can spend much longer loading weights or waiting for a request.
+// How long rank 0 waits for all workers. A connected worker can spend much longer loading weights or waiting for a request.
 static constexpr int kJoinSeconds = 300;
+// The first word on a new connection. The startup port is open to the network, so whatever else connects there
+// (a port scan, a health check) is closed and the wait goes on. A worker sends its word at once.
+static constexpr uint32_t kHelloMagic = 0x4D555345u;
+static constexpr int kHelloSeconds = 5;
 
-static bool join_timeout(int fd, int seconds) {
-    timeval tv{seconds, 0};
+using JoinClock = std::chrono::steady_clock;
+
+static bool recv_timeout(int fd, JoinClock::duration left) {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(left).count();
+    const timeval tv{static_cast<time_t>(us / 1000000), static_cast<suseconds_t>(us % 1000000)};
     return ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
 }
 
-static int accept_worker(int listener) {
-    if (!join_timeout(listener, kJoinSeconds)) return -1;
+static bool recv_word(int fd, int seconds, uint32_t* word) {
+    return recv_timeout(fd, std::chrono::seconds(seconds)) && recv_exact(fd, word, sizeof(*word)) && recv_timeout(fd, {});
+}
+
+// The next connection and its first word (0 if it sent none), or -1 with errno if nobody comes before `end`.
+static int accept_worker(int listener, JoinClock::time_point end, uint32_t* word) {
     int fd;
-    do { fd = ::accept(listener, nullptr, nullptr); } while (fd < 0 && errno == EINTR);
-    if (fd >= 0 && !join_timeout(fd, 0)) {
-        ::close(fd);
-        return -1;
-    }
+    do {
+        const auto left = end - JoinClock::now();
+        if (left < std::chrono::milliseconds(1)) { errno = EAGAIN; return -1; }
+        if (!recv_timeout(listener, left)) return -1;
+        fd = ::accept(listener, nullptr, nullptr);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0 && !recv_word(fd, kHelloSeconds, word)) *word = 0;
     return fd;
 }
 
-static bool recv_hello(int fd, uint32_t* value) {
-    return join_timeout(fd, kJoinSeconds) && recv_exact(fd, value, sizeof(*value)) && join_timeout(fd, 0);
+static void ignore_connection(int fd) {
+    struct sockaddr_in from{};
+    socklen_t len = sizeof(from);
+    char ip[INET_ADDRSTRLEN] = "?";
+    if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&from), &len) == 0) ::inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+    std::fprintf(stderr, "[hy41_comm] startup: ignored a connection from %s that isn't a worker, still waiting\n", ip);
+    ::close(fd);
 }
 
 static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port, std::string* err) {
@@ -151,7 +168,12 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
             ::close(lfd);
             return -1;
         }
-        sock = accept_worker(lfd);
+        const auto end = JoinClock::now() + std::chrono::seconds(kJoinSeconds);
+        uint32_t hello = 0;
+        while ((sock = accept_worker(lfd, end, &hello)) >= 0) {
+            if (hello == kHelloMagic && send_exact(sock, &kHelloMagic, sizeof(kHelloMagic))) break;
+            ignore_connection(sock);
+        }
         if (sock < 0 && err) *err = (errno == EAGAIN || errno == EWOULDBLOCK)
             ? "timed out waiting for rank 1" : "accept() failed";
         ::close(lfd);
@@ -179,6 +201,12 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
             if (err) *err = "connect() to " + peer_ip + ":" + std::to_string(port) + " timed out";
             return -1;
         }
+        uint32_t ack = 0;
+        if (!send_exact(sock, &kHelloMagic, sizeof(kHelloMagic)) || !recv_word(sock, kJoinSeconds, &ack) || ack != kHelloMagic) {
+            if (err) *err = "rank 0 at " + peer_ip + ":" + std::to_string(port) + " didn't answer the handshake";
+            ::close(sock);
+            return -1;
+        }
     }
     int one = 1;
     ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -187,7 +215,6 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
 
 static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port, int out_fds[kMaxWorld], std::string* err) {
     for (int i = 0; i < kMaxWorld; ++i) out_fds[i] = -1;
-    constexpr uint32_t kHelloMagic = 0x4D555345u;
     if (rank == 0) {
         int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (lfd < 0) { if (err) *err = "tp4 socket() failed"; return false; }
@@ -202,9 +229,11 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port, int 
             ::close(lfd);
             return false;
         }
+        const auto end = JoinClock::now() + std::chrono::seconds(kJoinSeconds);
         int accepted = 0;
         while (accepted < 3) {
-            int cfd = accept_worker(lfd);
+            uint32_t peer_rank = 0;
+            int cfd = accept_worker(lfd, end, &peer_rank);
             if (cfd < 0) {
                 if (err) *err = (errno == EAGAIN || errno == EWOULDBLOCK)
                     ? "tp4 timed out waiting for workers, joined " + std::to_string(accepted) + " of 3"
@@ -214,11 +243,13 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port, int 
                 return false;
             }
             ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            uint32_t peer_rank = 0;
-            if (!recv_hello(cfd, &peer_rank) ||
-                peer_rank < 1u || peer_rank > 3u || out_fds[peer_rank] >= 0) {
+            if (peer_rank < 1u || peer_rank > 3u) {
+                ignore_connection(cfd);
+                continue;
+            }
+            if (out_fds[peer_rank] >= 0) {
                 ::close(cfd);
-                if (err) *err = "tp4 missing or invalid worker rank handshake";
+                if (err) *err = "tp4 duplicate worker rank " + std::to_string(peer_rank);
                 ::close(lfd);
                 for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
                 return false;
@@ -264,7 +295,7 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port, int 
         ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         uint32_t my_r = static_cast<uint32_t>(rank);
         uint32_t ack = 0;
-        if (!send_exact(sock, &my_r, sizeof(my_r)) || !recv_hello(sock, &ack) || ack != kHelloMagic) {
+        if (!send_exact(sock, &my_r, sizeof(my_r)) || !recv_word(sock, kJoinSeconds, &ack) || ack != kHelloMagic) {
             ::close(sock);
             if (err) *err = "tp4 rank handshake failed";
             return false;
