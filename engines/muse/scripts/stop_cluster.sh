@@ -18,11 +18,21 @@ if [[ ! -f "$FLEET_CONF" ]]; then
   # The web server of `start --local`. The number may belong to another program by now.
   HTTP_PID_FILE="${RUN_DIR:-$HOME/musespark/run}/http.pid"
   HTTP_PID="$(cat "$HTTP_PID_FILE" 2>/dev/null || true)"
-  if [[ "$HTTP_PID" =~ ^[0-9]+$ && "$(ps -o args= -p "$HTTP_PID" 2>/dev/null)" == *"$ROOT_DIR/scripts/muse_http_server.py"* ]]; then
+  HTTP_ARGS=()
+  if [[ "$HTTP_PID" =~ ^[0-9]+$ && -r "/proc/$HTTP_PID/cmdline" ]]; then
+    mapfile -d '' -t HTTP_ARGS 2>/dev/null < "/proc/$HTTP_PID/cmdline" || true
+  fi
+  # The script that process runs, started the way start_cluster.sh does it, so not an editor that has the file open.
+  HTTP_SCRIPT=""
+  [[ "${HTTP_ARGS[2]:-}" == --model-dir ]] && HTTP_SCRIPT="${HTTP_ARGS[1]:-}"
+  if [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" ]]; then
     kill "$HTTP_PID" 2>/dev/null || true
     for _ in $(seq 1 30); do kill -0 "$HTTP_PID" 2>/dev/null || break; sleep 0.1; done
   fi
-  rm -f "$HTTP_PID_FILE"
+  # Keep the record of a web server from another copy of this folder: its next start needs it.
+  if [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" || "$HTTP_SCRIPT" != */muse_http_server.py ]]; then
+    rm -f "$HTTP_PID_FILE"
+  fi
   echo "Stopped local muse processes."
   exit 0
 fi
