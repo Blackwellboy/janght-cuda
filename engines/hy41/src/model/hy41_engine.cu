@@ -2617,7 +2617,7 @@ bool Hy41Engine::generate(
     const bool use_dfly = params.use_dfly2 && has_dfly2() && cfg_.dfly_draft_k > 0 &&
                           (!has_mask || mask_env == nullptr || std::atoi(mask_env) != 0);
     const char* sam_env = std::getenv("HY41_SAM");
-    const bool use_sam  = use_dfly && greedy && (sam_env == nullptr || std::atoi(sam_env) != 0);
+    const bool use_sam  = use_dfly && (sam_env == nullptr || std::atoi(sam_env) != 0);
 
     const int logits_rows = !need_logits ? 0 : (!use_dfly ? 1 : ((use_sam && cfg_.world_size > 1) ? 16 : kDflyBlockSize));
     std::vector<float> logits_host(static_cast<size_t>(logits_rows) * kVocab);
@@ -2760,12 +2760,13 @@ bool Hy41Engine::generate(
                 bonus_tok = tgt_greedy[accepted];
             } else {
                 // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h).
+                // A copied word has no draft odds: the model draws its own word as in plain sampling, and the copy stands while the two agree.
                 // Row j is penalized and masked for the text up to d_j, so only once d_1..d_j stand: neither ever counts a refused draft.
                 for (;; ++accepted) {
                     float* row = logits_host.data() + static_cast<size_t>(accepted) * kVocab;
                     if (has_pen) penalties.apply(row, kVocab);
                     if (has_mask) apply_logit_mask(row);
-                    if (greedy || accepted == actual_k) {
+                    if (greedy || used_sam || accepted == actual_k) {
                         sample_token_from_logits(row, kVocab, params, rng, bonus_tok);
                         if (accepted == actual_k || bonus_tok != draft_toks[accepted]) break;
                     } else {
