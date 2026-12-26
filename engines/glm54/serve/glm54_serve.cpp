@@ -1071,6 +1071,12 @@ struct ChatMsg {
     std::string reasoning{};
     std::string result_id{};
     std::vector<std::string> call_ids{};
+    size_t first_call = std::string::npos;
+
+    void append_calls(const std::string& markup) {
+        if (first_call == std::string::npos) first_call = content.size();
+        content += markup;
+    }
 };
 
 struct StoredResponse {
@@ -1454,7 +1460,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                         }
                     }
                 }
-                cm.content += calls;
+                if (!calls.empty()) cm.append_calls(calls);
                 r.messages.push_back(std::move(cm));
             }
         } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
@@ -1637,7 +1643,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     } else if (item_type == "function_call") { // part of the same turn as the text and calls before it
                         if (rr.base.messages.empty() || rr.base.messages.back().role != "assistant") rr.base.messages.push_back({"assistant", ""});
                         rr.base.messages.back().call_ids.push_back(std::move(cm.result_id));
-                        rr.base.messages.back().content += tool_call_text(fn_name, fn_args);
+                        rr.base.messages.back().append_calls(tool_call_text(fn_name, fn_args));
                     } else if (item_type.empty() || item_type == "message") { // a "reasoning" item is not a user message
                         if (cm.role.empty()) cm.role = "user";
                         rr.base.messages.push_back(std::move(cm));
@@ -1772,7 +1778,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     cm.reasoning += thought;
                                 } else if (btype == "tool_use") {
                                     cm.call_ids.push_back(std::move(bid));
-                                    cm.content += tool_call_text(bname, binput);
+                                    cm.append_calls(tool_call_text(bname, binput));
                                 } else if (!btext.empty()) {
                                     cm.content += btext;
                                 }
@@ -1837,6 +1843,26 @@ static void append_results(std::string& out, const std::vector<ChatMsg>& msgs, s
     for (size_t j = first; j < end; ++j) emit(msgs[j]);
 }
 
+// Match the template's str.strip() on complete UTF-8 characters, independent of locale.
+static void append_stripped(std::string& out, const std::string& text, size_t begin, size_t end) {
+    static const std::string spaces =
+        "\t\n\v\f\r\x1c\x1d\x1e\x1f \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+        "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+    while (begin < end) {
+        size_t next = begin + 1;
+        while (next < end && (text[next] & 0xc0) == 0x80) ++next;
+        if (spaces.find(text.data() + begin, 0, next - begin) == std::string::npos) break;
+        begin = next;
+    }
+    while (end > begin) {
+        size_t last = end - 1;
+        while (last > begin && (text[last] & 0xc0) == 0x80) --last;
+        if (spaces.find(text.data() + last, 0, end - last) == std::string::npos) break;
+        end = last;
+    }
+    out.append(text, begin, end - begin);
+}
+
 static std::string format_glm54_chat(const ParsedReq& req) {
     std::string out = "[gMASK]<sop>";
     std::string eff = "Max";
@@ -1861,10 +1887,17 @@ static std::string format_glm54_chat(const ParsedReq& req) {
         else if (m.role == "assistant") {
             // The template includes the thinking span even on turns with no reasoning.
             out += "<|assistant|>";
-            if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && m.content.find("</think>") != std::string::npos)
-                out += m.content;
-            else
-                out += "<think>" + m.reasoning + "</think>" + m.content;
+            const size_t end = std::min(m.first_call, m.content.size());
+            const size_t close = m.content.find("</think>");
+            size_t begin = 0;
+            if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && close < end) {
+                begin = close + 8;
+                out.append(m.content, 0, begin);
+            } else {
+                out += "<think>" + m.reasoning + "</think>";
+            }
+            append_stripped(out, m.content, begin, end);
+            out.append(m.content, end, std::string::npos); // Keep calls and any later blocks in place.
         }
         else if (m.role == "tool") {
             const size_t first = i;
@@ -2015,7 +2048,7 @@ static ChatMsg saved_answer(const std::string& rid, const std::string& text,
     ChatMsg m{"assistant", text};
     for (const auto& tc : calls) {
         m.call_ids.push_back("call_" + rid + "_" + std::to_string(m.call_ids.size()));
-        m.content += tool_call_text(tc.first, tc.second);
+        m.append_calls(tool_call_text(tc.first, tc.second));
     }
     return m;
 }

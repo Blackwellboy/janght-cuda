@@ -195,6 +195,37 @@ int main() {
                  {"type":"text","text":"answer"}]},{"role":"user","content":"more"}]})", "/v1/messages");
     CHECK(has(p, "<|assistant|><think>plan</think>answer<|user|>more"), "thinking block: %s", p.c_str());
 
+    // Send the server's own assistant message back, including the whitespace it returned.
+    reply(" plan </think>\n\nDone. \n");
+    const auto chat_reply = post("/v1/chat/completions", R"({"messages":[{"role":"user","content":" go "}]})");
+    const auto msg_start = chat_reply.find("\"message\":");
+    CHECK(msg_start != std::string::npos, "missing assistant message");
+    if (msg_start != std::string::npos) {
+        const size_t start = msg_start + 10;
+        size_t end = start;
+        skip_jval(chat_reply, end);
+        const std::string msg = chat_reply.substr(start, end - start);
+        CHECK(joined(msg, "content") == "\n\nDone. \n", "reply itself changed");
+        p = prompt(R"({"messages":[{"role":"user","content":" go "},)" + msg +
+                   R"(,{"role":"user","content":" again "}]})");
+        CHECK(has(p, "<|user|> go <|assistant|><think> plan </think>Done.<|user|> again "), "reply replay: %s", p.c_str());
+    }
+    reply("ok");
+    p = prompt(R"({"messages":[{"role":"assistant","content":"<think> plan </think>\n\u3000Done.\u00a0 "}]})");
+    CHECK(has(p, "<|assistant|><think> plan </think>Done.<|assistant|>"), "inline thinking: %s", p.c_str());
+    p = prompt(R"({"input":[{"role":"assistant","content":"\tDone.\n "},
+        {"type":"function_call","call_id":"x","name":"read","arguments":"{\"path\":\" a \"}"},
+        {"type":"function_call_output","call_id":"x","output":" b "}]})", "/v1/responses");
+    CHECK(has(p, "</think>Done.<tool_call>read<arg_key>path</arg_key><arg_value> a </arg_value></tool_call>"
+                 "<|observation|><tool_response> b </tool_response>"), "assistant before tool: %s", p.c_str());
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":" plan "},
+        {"type":"text","text":" \n\t "},{"type":"tool_use","id":"x","name":"read","input":{}}]}]})", "/v1/messages");
+    CHECK(has(p, "<think> plan </think><tool_call>read</tool_call>"), "whitespace before call: %s", p.c_str());
+
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"text","text":"Before."},
+        {"type":"tool_use","id":"x","name":"get","input":{}},{"type":"text","text":"After."}]}]})", "/v1/messages");
+    CHECK(has(p, "</think>Before.<tool_call>get</tool_call>After."), "moved a text block: %s", p.c_str());
+
     // One observation per run of results. A new turn starts a new observation.
     p = prompt(R"({"messages":[{"role":"tool","content":"A"},{"role":"tool","content":"B"},
                 {"role":"user","content":"again"},{"role":"tool","content":"C"}]})");
