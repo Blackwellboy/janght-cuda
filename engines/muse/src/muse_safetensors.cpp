@@ -763,13 +763,19 @@ bool load_muse_weights(
     c.tie_word_embeddings    = tc->get("tie_word_embeddings") ? tc->get("tie_word_embeddings")->as_bool(false) : false;
 
     c.eos_token_ids.clear();
-    if (const auto* eos = tc->get("eos_token_id")) {
-        if (eos->is_arr()) {
-            for (const auto& e : eos->as_arr()) c.eos_token_ids.push_back(e.as_int());
-        } else if (eos->is_num()) {
-            c.eos_token_ids.push_back(eos->as_int());
-        }
-    }
+    auto add_eos = [&](const JVal* eos) {
+        if (!eos) return;
+        auto add = [&](const JVal& e) {
+            if (e.is_num() && std::find(c.eos_token_ids.begin(), c.eos_token_ids.end(), e.as_int()) == c.eos_token_ids.end())
+                c.eos_token_ids.push_back(e.as_int());
+        };
+        if (eos->is_arr()) for (const auto& e : eos->as_arr()) add(e);
+        else add(*eos);
+    };
+    add_eos(tc->get("eos_token_id"));
+    // Meta lists <|eot|>, which ends every answer, only in generation_config.json.
+    JVal gen;
+    if (parse_json_file(model_dir + "/generation_config.json", gen)) add_eos(gen.get("eos_token_id"));
     if (c.eos_token_ids.empty()) c.eos_token_ids = {200001, 200008};
 
     // Detect tensor prefix
