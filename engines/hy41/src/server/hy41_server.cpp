@@ -856,7 +856,11 @@ static void handle_client(int cfd, ServerState& st) {
             std::string ev = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"" + rid +
                              "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) +
                              ",\"status\":\"in_progress\",\"model\":\"" + json_escape(st.cfg.served_name) +
-                             "\",\"output\":[]}}\n\n";
+                             "\",\"output\":[]}}\n\n"
+                             "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
+                             "\"item\":{\"id\":\"msg_" + rid + "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+                             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" + rid +
+                             "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n";
             raw_send(ev);
         }
 
@@ -975,9 +979,15 @@ static void handle_client(int cfd, ServerState& st) {
                 st.response_store.put(StoredResponse{
                     rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
             }
+            const std::string part = "{\"type\":\"output_text\",\"text\":\"" + json_escape(resp_acc_text) + "\",\"annotations\":[]}";
             std::string end_ev =
                 "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
                 rid + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" + json_escape(resp_acc_text) + "\"}\n\n"
+                "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_" +
+                rid + "\",\"output_index\":0,\"content_index\":0,\"part\":" + part + "}\n\n"
+                "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_" +
+                rid + "\",\"type\":\"message\",\"status\":\"" + (cut ? "incomplete" : "completed") +
+                "\",\"role\":\"assistant\",\"content\":[" + part + "]}}\n\n"
                 "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + resp_json + "}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
         } else {
