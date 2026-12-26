@@ -35,6 +35,18 @@ def identity(pid, rank, binary, legacy_time=None):
     return current
 
 
+def ending(pid, saved):
+    # The kernel drops the program path first, then frees the memory, which can
+    # take seconds for a loaded model. Start time and boot still identify it.
+    if record(pid, saved["rank"], saved["exe"]) != saved:
+        return False
+    try:
+        os.readlink(f"/proc/{pid}/exe")
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def launch(path, rank, log, binary, *args):
     # Only publish a complete record. The child writes its own identity before
     # exec, so even a failed write cannot leave an unrecorded engine running.
@@ -113,18 +125,27 @@ def check(action, path, rank, binary):
         fd = os.pidfd_open(pid)
         poll = select.poll()
         poll.register(fd, select.POLLIN)
-        current = identity(pid, rank, binary, st.st_mtime if legacy else None)
-        if not unchanged() or (not legacy and saved != current) or poll.poll(0):
-            raise ValueError
-        if action == "status":
-            print(pid)
-            return True
-        print(f"[janght-spark] Stopping rank {rank} (PID {pid}) gracefully...")
-        signal.pidfd_send_signal(fd, signal.SIGTERM)
-        if not poll.poll(15000 if rank == "0" else 5000):
-            if not unchanged() or identity(pid, rank, binary) != current:
+        # A worker ends by itself when rank 0 stops, so it may be on its way out.
+        if action == "stop" and not legacy and ending(pid, saved):
+            print(f"[janght-spark] Rank {rank} (PID {pid}) is already stopping...")
+        else:
+            current = identity(pid, rank, binary, st.st_mtime if legacy else None)
+            if not unchanged() or (not legacy and saved != current) or poll.poll(0):
                 raise ValueError
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            if action == "status":
+                print(pid)
+                return True
+            print(f"[janght-spark] Stopping rank {rank} (PID {pid}) gracefully...")
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            if not poll.poll(15000 if rank == "0" else 5000) and not ending(pid, current):
+                if not unchanged() or identity(pid, rank, binary) != current:
+                    raise ValueError
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        # Its memory is free only once it is gone. Keep the record until then.
+        if not poll.poll(30000):
+            sys.exit(f"Rank {rank} (PID {pid}) is still shutting down. Run stop again before starting.")
+    except ProcessLookupError:
+        print(f"[janght-spark] Rank {rank} had already stopped.", file=sys.stderr)
     except (OSError, ValueError, KeyError, OverflowError, TypeError, IndexError, RecursionError):
         print(f"Cannot verify rank {rank}. Sending no signal.", file=sys.stderr)
     try:
