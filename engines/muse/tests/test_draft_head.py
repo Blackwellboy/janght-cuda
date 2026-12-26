@@ -44,7 +44,7 @@ struct TopKCand { float val; int32_t id; };
 PREDICATE
 static float score(int word) { return static_cast<float>((static_cast<uint32_t>(word) * 2654435761u) >> 8); }
 struct Scratch { int8_t* d_xq = nullptr; float *d_dx = nullptr, *d_sx = nullptr; void ensure(size_t) {} };
-static Scratch& scratch_q8() { static Scratch s; return s; }
+static Scratch& scratch_q8(size_t = 0) { static Scratch s; return s; }
 static void quantize_bf16_to_q8(const __nv_bfloat16*, int8_t*, float*, float*, int, int, int, cudaStream_t) {}
 static void lm_head_forward_f32(const LinearWeight& w, const __nv_bfloat16*, float* out, int M, float, float, cudaStream_t,
                                 const int8_t*, const float*, const float*, int) {
