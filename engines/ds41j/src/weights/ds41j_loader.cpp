@@ -53,22 +53,6 @@ static size_t align256(size_t v) noexcept {
     return (v + 255ULL) & ~255ULL;
 }
 
-// On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand.
-static size_t reclaimable_free_bytes(bool uma) {
-    size_t vfree = 0, vtot = 0;
-    cudaMemGetInfo(&vfree, &vtot);
-    if (FILE* f = uma ? std::fopen("/proc/meminfo", "r") : nullptr) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
-        }
-        std::fclose(f);
-        vfree = std::max<size_t>(vfree, static_cast<size_t>(kb) * 1024ULL);
-    }
-    return vfree;
-}
-
 } // namespace
 
 LoadedRankWeights::~LoadedRankWeights() { destroy(); }
@@ -807,7 +791,8 @@ bool LoadedRankWeights::load_from_pack(
         const bool build_head_i4 = head.valid() && ((head.K & 31) == 0);
         const char* hi8_env = std::getenv("DS41J_CERT_HEAD_I8");
         const bool want_head_i8 = (hi8_env != nullptr) ? (std::atoi(hi8_env) != 0) : is_uma;
-        const size_t vf_hi8 = want_head_i8 ? reclaimable_free_bytes(is_uma) : 0;
+        size_t vf_hi8 = 0, vt_hi8 = 0;
+        if (want_head_i8) cudaMemGetInfo(&vf_hi8, &vt_hi8);
         const bool build_head_i8 = want_head_i8 && head.valid() &&
                                    (head.bits == 6 || head.bits == 8 || head.bits == 16) &&
                                    ((head.K & 63) == 0) && ((head.N & 7) == 0) &&
@@ -968,7 +953,8 @@ bool LoadedRankWeights::load_from_pack(
             nvf4_tot = align256(nvf4_tot) + kernels::mxfp8_nvfp4_w_bytes(p->N, p->K);
             nvf4_tot = align256(nvf4_tot) + kernels::mxfp8_nvfp4_s_bytes(p->N, p->K);
         }
-        const size_t vf_now = reclaimable_free_bytes(is_uma);
+        size_t vf_now = 0, vt_now = 0;
+        cudaMemGetInfo(&vf_now, &vt_now);
         if (nvf4_tot > 0 && vf_now > nvf4_tot + (4ULL << 30) &&
             cudaMalloc(&d_nvfp4_slab, nvf4_tot) == cudaSuccess) {
             d_nvfp4_bytes = nvf4_tot;
@@ -992,8 +978,8 @@ bool LoadedRankWeights::load_from_pack(
             d_nvfp4_slab = nullptr;
             d_nvfp4_bytes = 0;
             if (nvf4_tot > 0) {
-                std::printf("[ds41j_loader] Rank %d: no 4-bit copy for reading prompts, reading is slower (needs %.2f GiB + 4 GiB spare, %.2f GiB free)\n",
-                            rank, nvf4_tot / 1073741824.0, vf_now / 1073741824.0);
+                std::printf("[ds41j_loader] Rank %d: no 4-bit copy for reading prompts, so reading is slower (needs %.2f GiB + 4 GiB spare, %.2f GiB free%s)\n",
+                            rank, nvf4_tot / 1073741824.0, vf_now / 1073741824.0, is_uma ? " without cached files" : "");
             }
         }
     }
