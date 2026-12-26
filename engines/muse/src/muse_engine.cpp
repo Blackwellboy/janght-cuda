@@ -538,6 +538,12 @@ void MuseEngine::forward_rows(
     const bool use_graph = opts_.enable_graphs && (M >= 1 && M <= 16) &&
                            (!comm_.is_distributed() || comm_.ring_bulk_ok());
 
+    // Same split budget for one word, a cached suffix and a verification batch.
+    const int kv_len = start_pos + M;
+    const int bucket = (kv_len < 512) ? 0 : ((kv_len < 2048) ? 1 : ((kv_len < 8192) ? 2 : 3));
+    const int swa_splits  = (bucket == 0) ? 4 : 8;
+    const int full_splits = 4 << bucket;
+
     if (use_graph) {
         std::memcpy(h_tokens_pin_, h_tokens, M * sizeof(int32_t));
         *h_start_pos_ = start_pos;
@@ -551,14 +557,6 @@ void MuseEngine::forward_rows(
             std::memcpy(h_mask_pin_, h_tree_mask, M * sizeof(uint32_t));
             MUSE_CUDA_CHECK(cudaMemcpyAsync(d_tree_mask_, h_mask_pin_, M * sizeof(uint32_t), cudaMemcpyHostToDevice, stream_));
         }
-
-        // Graph-stable split-KV buckets (supports 1x & 2x Spark, 0 re-capture as pos advances!)
-        const int kv_len = start_pos + M;
-        const int bucket = (kv_len < 512) ? 0 : ((kv_len < 2048) ? 1 : ((kv_len < 8192) ? 2 : 3));
-        const int swa_splits  = (M <= 4) ? ((bucket == 0) ? 4 : 8) : 4;
-        const int full_splits = (M <= 4)
-            ? ((bucket == 0) ? 4 : ((bucket == 1) ? 8 : ((bucket == 2) ? 16 : 32)))
-            : ((bucket == 0) ? 4 : ((bucket == 1) ? 8 : ((bucket == 2) ? 12 : 16)));
 
         const int slot_par = comm_.is_distributed() ? comm_.next_slot() : 0;
         const uint64_t gkey = (static_cast<uint64_t>(M) << 24)
@@ -602,7 +600,7 @@ void MuseEngine::forward_rows(
     }
     forward_rows_body(M, start_pos, need_logits, capture_taps,
                       h_positions != nullptr, h_tree_mask != nullptr,
-                      nullptr, 0, 0);
+                      nullptr, swa_splits, full_splits);
 }
 
 void MuseEngine::apply_logit_mask_words(const uint64_t* h_words, size_t n_words) {
