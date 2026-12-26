@@ -78,6 +78,7 @@ static size_t ckpt_max(bool uma) {
     static const long v = [] { const char* e = std::getenv("DS41J_CKPT_MAX"); return (e && *e) ? std::atol(e) : -1L; }();
     return v > 0 ? static_cast<size_t>(v) : (v < 0 && uma ? 160 : SIZE_MAX);
 }
+static constexpr size_t kCheckpointBytes = static_cast<size_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(uint16_t);
 // Rows one Spark writing step may hold for all its replies together, from two replies up.
 static int uma_batch_rows(int world_size) {
     static const int env_cap = [] {
@@ -673,19 +674,58 @@ static size_t mxfp8_slab_bytes_eng(int N, int K, bool with_nvfp4) {
     return tot;
 }
 
+static size_t mem_available_bytes_eng() {   // 0 = unknown
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+    }
+    std::fclose(f);
+    return static_cast<size_t>(kb) * 1024ULL;
+}
+
 static size_t reclaimable_free_bytes_eng(bool uma) {
     size_t vfree = 0, vtot = 0;
     CUDA_CHECK(cudaMemGetInfo(&vfree, &vtot));
-    if (FILE* f = uma ? std::fopen("/proc/meminfo", "r") : nullptr) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
-        }
-        std::fclose(f);
-        vfree = std::max<size_t>(vfree, static_cast<size_t>(kb) * 1024ULL);
+    return uma ? std::max(vfree, mem_available_bytes_eng()) : vfree;
+}
+
+// The loader makes the 4-bit copy for reading prompts before the engine's buffers exist, so it can't know what is left to run.
+// Called at the end of the start. Heavy use still adds the word-row cache as it fills, the saved chats and about 0.5 GiB with
+// the first requests, and the server refuses new requests under DS41_MIN_FREE_MIB (1 GiB from the launchers). If that doesn't
+// fit on some rank, every rank gives its copy back. DS41J_PF_DENSE_NVFP4=1 keeps it. DP-Heads only start with 4 GiB to spare.
+void Engine::drop_read_copy_if_tight() {
+    if (!weights_.is_uma || !full_attn_.empty()) return;
+    const char* env = std::getenv("DS41J_PF_DENSE_NVFP4");
+    const bool keep = env != nullptr && std::atoi(env) != 0;
+    const size_t points = std::min(ckpt_max(true), static_cast<size_t>(cfg_.max_slots) * 24 + 160);
+    const size_t need = (engram_.stats().cache_budget_mib << 20) + points * kCheckpointBytes + (1536ULL << 20);
+    const size_t avail = mem_available_bytes_eng();
+    int32_t tight = (weights_.d_nvfp4_slab != nullptr && !keep && avail != 0 && avail < need) ? 1 : 0;
+    if (comm_.is_distributed()) {
+        int32_t all[comm::kMaxWorld]{};
+        if (!comm_.allgather_small(&tight, all, sizeof(int32_t))) die("Read copy consensus failed");
+        tight = *std::max_element(all, all + weights_.world_size);
     }
-    return vfree;
+    if (weights_.d_nvfp4_slab == nullptr) return;
+    std::printf("[ds41j] Rank %d: %s the 4-bit copy for reading prompts (%.2f GiB): %.2f GiB free, heavy use needs %.2f GiB%s\n",
+                weights_.rank, tight ? "gave back" : "kept", weights_.d_nvfp4_bytes / 1073741824.0, avail / 1073741824.0, need / 1073741824.0,
+                tight ? " on every rank. Reading is slower without it; DS41J_PF_DENSE_NVFP4=1 keeps it" : "");
+    if (!tight) return;
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (auto& lw : weights_.layers) {
+        for (MxFp8Linear* p : {&lw.wq_a, &lw.wq_b, &lw.wkv, &lw.wo_a, &lw.wo_b,
+                               &lw.engram_wkv, &lw.shared_w1, &lw.shared_w3, &lw.shared_w2}) {
+            p->w_nvfp4 = nullptr;
+            p->s_nvfp4 = nullptr;
+            p->nvfp4_gscale = 0.0f;
+        }
+    }
+    CUDA_CHECK(cudaFree(weights_.d_nvfp4_slab));
+    weights_.d_nvfp4_slab = nullptr;
+    weights_.d_nvfp4_bytes = 0;
 }
 
 bool Engine::alloc_full_attn(bool with_shared, bool with_nvfp4) {
@@ -1379,6 +1419,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     ram_prefix_used_bytes_ = 0;
     ram_prefix_budget_bytes_ = static_cast<size_t>(prefix_budget_bytes());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+    drop_read_copy_if_tight();
     if (comm_.is_distributed()) {
         // Every rank uses the smallest short-prompt cutoff, so cache reuse (and with it each prefill's rows) matches.
         int32_t mine = short_prompt_most();
@@ -1638,7 +1679,7 @@ janght_rc_t Engine::metrics(janght_telemetry_t* out) const {
 }
 
 uint64_t Engine::saved_chat_bytes() const {
-    return saved_points_.load() * (static_cast<uint64_t>(kNumLayers) * kSwaWindow * kHeadDim * sizeof(uint16_t));
+    return saved_points_.load() * kCheckpointBytes;
 }
 
 // ============================================================================
