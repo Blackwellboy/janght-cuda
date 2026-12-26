@@ -380,6 +380,8 @@ enum Frame {
         node_id: u32,
         seen_mask: u64,
         need_comma: bool,
+        /// A `,` was just read: a key must follow, `}` would be a trailing comma.
+        after_comma: bool,
     },
     /// Matching a fixed property key (`additionalProperties: false`, opening `"` already consumed).
     /// `cand_mask` has bit `i` set iff `props[i]` is unvisited and matches all bytes seen so far.
@@ -634,6 +636,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
             node_id,
             seen_mask,
             need_comma,
+            after_comma,
         } => {
             if is_ws(b) {
                 push_unique(out, br.clone());
@@ -649,7 +652,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 _ => return,
             };
             if b == b'}' {
-                if (*seen_mask & req_mask) == req_mask {
+                if !*after_comma && (*seen_mask & req_mask) == req_mask {
                     let mut next = br.clone();
                     complete_value(&mut next.stack);
                     push_unique(out, next);
@@ -676,6 +679,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                             node_id: *node_id,
                             seen_mask: *seen_mask,
                             need_comma: false,
+                            after_comma: true,
                         };
                         push_unique(out, next);
                     }
@@ -872,6 +876,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                     node_id: *node_id,
                     seen_mask: *seen_mask,
                     need_comma: true,
+                    after_comma: false,
                 };
                 next.stack.push(Frame::Value(*val_node));
                 push_unique(out, next);
@@ -896,7 +901,8 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 _ => return,
             };
             if b == b']' {
-                if (*count as usize) >= min_items {
+                // Right after a `,` (elements seen, no comma due) a value must follow.
+                if (*need_comma || *count == 0) && (*count as usize) >= min_items {
                     let mut next = br.clone();
                     complete_value(&mut next.stack);
                     push_unique(out, next);
@@ -946,6 +952,7 @@ fn step_value_start(
                     node_id,
                     seen_mask: 0,
                     need_comma: false,
+                    after_comma: false,
                 };
                 push_unique(out, next);
             }
@@ -1026,6 +1033,7 @@ fn step_value_start(
                     node_id,
                     seen_mask: 0,
                     need_comma: false,
+                    after_comma: false,
                 };
                 push_unique(out, next);
             }
@@ -1241,9 +1249,13 @@ impl JsonFsm {
                         node_id,
                         seen_mask,
                         need_comma,
+                        after_comma,
                     } => {
                         fnv1a_u64(&mut h, 5);
-                        fnv1a_u64(&mut h, ((*node_id as u64) << 1) | (*need_comma as u64));
+                        fnv1a_u64(
+                            &mut h,
+                            ((*node_id as u64) << 2) | ((*after_comma as u64) << 1) | (*need_comma as u64),
+                        );
                         fnv1a_u64(&mut h, *seen_mask);
                     }
                     Frame::ObjectFixedKey {

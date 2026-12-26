@@ -425,3 +425,27 @@ async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
     }
     assert!(t1.elapsed() >= Duration::from_millis(12), "active pacer did not pace: {:?}", t1.elapsed());
 }
+
+#[test]
+fn test_json_fsm_never_ends_after_a_comma() {
+    let parse = |v: Value| parse_response_format(v.as_object().unwrap()).unwrap().unwrap();
+    let any = parse(json!({"response_format": {"type": "json_object"}}));
+    let schema = parse(json!({"response_format": {"type": "json_schema", "json_schema": {"schema": {
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {"type": "array", "items": {"type": "integer"}, "maxItems": 3}
+        },
+        "required": ["a"],
+        "additionalProperties": false
+    }}}}));
+    for text in [
+        r#"{"a":1}"#, r#"{"a":1,"b":[]}"#, r#"{"a":1,"b":[1]}"#, r#"{"a":1,"b":[1, 2]}"#, r#"{ "a" : 1 , "b" : [ ] }"#,
+        r#"{"a":1,}"#, r#"{"a":1, }"#, r#"{"b":[1],"a":1,}"#, r#"{"a":1,"b":[1,]}"#, r#"{"a":1,"b":[1,2, ]}"#,
+        r#"{,"a":1}"#, r#"{"a":1,"b":[,]}"#, r#"{"a":1,,"b":[]}"#,
+    ] {
+        let valid = serde_json::from_str::<Value>(text).is_ok();
+        assert_eq!(JsonFsm::new(Arc::clone(&any)).validates_full(text), valid, "json_object: {text}");
+        assert_eq!(JsonFsm::new(Arc::clone(&schema)).validates_full(text), valid, "json_schema: {text}");
+    }
+}
