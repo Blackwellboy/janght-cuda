@@ -1509,3 +1509,21 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
     }
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_head_of_a_single_model_matches_get() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let eng = open_mock_engine(4, 4096, false, None, None);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&eng), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    for (id, status) in [(st.openai_model_name(), 200), ("nope".to_string(), 404)] {
+        let path = format!("/v1/models/{id}");
+        let get = get_path(&st, &path, "").await;
+        let raw = format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let head = dispatch_raw(&st, raw.as_bytes()).await;
+        assert_eq!((head.0, get.0), (status, status), "{path}");
+        assert_eq!(head.1, get.1, "same headers");
+        assert_eq!(head.2, "");
+    }
+    drv.shutdown();
+}
