@@ -70,8 +70,7 @@ static bool client_gone(int fd) {
 }
 
 // Keep whole UTF-8 code points across streaming chunks (PR #163 parity)
-static std::string take_finished_utf8(std::string& buf) {
-    if (buf.empty()) return "";
+static size_t finished_utf8_size(const std::string& buf) {
     size_t n = buf.size();
     size_t cut = n;
     // Walk back past up to 3 trailing continuation bytes (10xxxxxx)
@@ -85,6 +84,11 @@ static std::string take_finished_utf8(std::string& buf) {
         else if ((lead & 0xF8u) == 0xF0u) need = 4;
         if (need > 1 && (n - (i - 1)) < need) cut = i - 1;
     }
+    return cut;
+}
+
+static std::string take_finished_utf8(std::string& buf) {
+    const size_t cut = finished_utf8_size(buf);
     std::string out = buf.substr(0, cut);
     buf.erase(0, cut);
     return out;
@@ -465,6 +469,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t) -> bool { return !client_gone(fd); });
         }
         std::string txt = (echo ? prompt : "") + tok.decode(out_ids, true);
+        txt.resize(finished_utf8_size(txt));
         std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
                            std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
                            "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"stop\"}],"
@@ -613,7 +618,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (is_stop_token(id)) { ended_eos = true; return true; }
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (id == kThinkCloseId) {
-                    if (!utf8_buf.empty() && !flush_delta(utf8_buf, true)) return false;
+                    full_raw.resize(finished_utf8_size(full_raw));
                     utf8_buf.clear();
                     in_think = false;
                     full_raw += "</think>";
@@ -636,7 +641,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 std::string ready = take_finished_utf8(utf8_buf);
                 return flush_delta(ready, in_think);
             });
-            if (!aborted_disconnect && !utf8_buf.empty()) flush_delta(utf8_buf, in_think);
+            // The pending bytes are an unfinished code point at the token limit.
+            full_raw.resize(finished_utf8_size(full_raw));
         }
 
         if (aborted_disconnect) { ::close(fd); return; }
@@ -690,7 +696,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) { ended_eos = true; return true; }
-                if (id == kThinkCloseId) { full_raw += "</think>"; return true; }
+                if (id == kThinkCloseId) {
+                    full_raw.resize(finished_utf8_size(full_raw));
+                    full_raw += "</think>";
+                    return true;
+                }
                 if (tok.is_special(id)) return true;
                 full_raw += tok.decode_token(id);
                 for (const auto& st : stop_strs) {
@@ -706,6 +716,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (aborted_disconnect) { ::close(fd); return; }
 
         const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
         std::vector<ParsedToolCall> tools;
         parse_think_and_tools(full_raw, enable_thinking, allow_tools, reasoning, content, tools);
