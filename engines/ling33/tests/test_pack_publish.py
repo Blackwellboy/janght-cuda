@@ -1,0 +1,62 @@
+"""CPU only. Exercise the packer executable with a tiny embedding and output head."""
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def model(folder, value):
+    folder.mkdir(exist_ok=True)
+    header, data = {}, bytearray()
+    for name, shape in [("model.word_embeddings", [8, 128]), ("model.norm", [128]),
+                        ("lm_head", [8, 128])]:
+        start = len(data)
+        data.extend(bytes([value, 63]) * (128 if len(shape) == 1 else 1024))
+        header[name + ".weight"] = dict(dtype="BF16", shape=shape, data_offsets=[start, len(data)])
+    raw = json.dumps(header).encode()
+    (folder / "model.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+    (folder / "tokenizer.json").write_text(json.dumps({"version": value}))
+
+
+def test_repack():
+    with tempfile.TemporaryDirectory() as temp:
+        tmp = Path(temp)
+        # Shrink only the dimensions in a private copy of the config.
+        config = (ROOT / "include/ling33_config.h").read_text()
+        for name, value in dict(kNumLayers=0, kFirstKDense=0, kHidden=128, kVocab=8).items():
+            config, n = re.subn(r"(\b" + name + r"\s*=\s*)\d+;", rf"\g<1>{value};", config)
+            assert n == 1
+        (tmp / "ling33_config.h").write_text(config)
+        exe = tmp / "pack"
+        subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-I", str(tmp),
+                        str(ROOT / "src/packer/ling33_pack.cpp"), "-o", str(exe)], check=True)
+        src = tmp / "src"
+        for tp in (1, 2):
+            out = tmp / str(tp)
+            cmd = [exe, "--model", src, "--out", out, "--tp", str(tp)]
+            model(src, 1)
+            subprocess.run(cmd, check=True)
+            saved = {p.name: p.read_bytes() for p in out.iterdir()}
+            for rank in range(tp):
+                assert struct.unpack_from("<II", saved[f"rank{rank}.ling33"], 12) == (rank, tp)
+            model(src, 2)
+            shard = src / "model.safetensors"
+            shard.write_bytes(shard.read_bytes()[:-1])
+            result = subprocess.run(cmd, capture_output=True)
+            assert result.returncode and b"Short pread" in result.stderr, result.stderr
+            for name, contents in saved.items():
+                assert (out / name).read_bytes() == contents, name
+            assert set(p.name for p in out.iterdir()) == set(saved)
+            model(src, 2)
+            subprocess.run(cmd, check=True)
+            for name, contents in saved.items():
+                assert (out / name).read_bytes() != contents, name
+
+
+if __name__ == "__main__":
+    test_repack()
