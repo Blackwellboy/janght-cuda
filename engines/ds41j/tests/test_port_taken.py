@@ -45,6 +45,14 @@ with tempfile.TemporaryDirectory() as folder:
             run = start(script, other.server_port)
             assert run.returncode != 0 and "READY" not in run.stdout, (script, run.stdout)
             assert "already listens on" in run.stderr and not pid_file.exists(), (script, run.stderr)
+            with socket.socket() as busy, socket.socket() as a, socket.socket() as b:  # a server that accepts nobody, with its queue full
+                busy.bind(("127.0.0.1", 0))
+                busy.listen(0)
+                for waiting in (a, b):
+                    waiting.setblocking(False)
+                    waiting.connect_ex(busy.getsockname())
+                run = start(script, busy.getsockname()[1], "--no-wait")
+                assert run.returncode != 0 and "already listens on" in run.stderr, (script, run.stderr)
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 free = s.getsockname()[1]
