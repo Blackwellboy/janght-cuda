@@ -1463,3 +1463,49 @@ async fn test_text_offset_points_into_the_echoed_text() {
     }
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let eng = open_mock_engine(4, 4096, false, None, None);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&eng), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let run = |extra: Value, stream: bool| {
+        let st = Arc::clone(&st);
+        async move {
+            let mut req = json!({"prompt": "Once upon", "max_tokens": 5, "temperature": 0, "stream": stream});
+            req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (code, hdrs, body) = post_json(&st, "/v1/completions", &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            if !stream {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                return (v["choices"][0].clone(), v["usage"].clone());
+            }
+            assert!(hdrs.contains("text/event-stream"), "{extra}: {hdrs}");
+            assert!(body.ends_with("data: [DONE]\n\n"));
+            let frames = body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]");
+            let (mut choice, mut usage, mut text) = (Value::Null, Value::Null, String::new());
+            for v in frames.map(|d| serde_json::from_str::<Value>(d).unwrap()) {
+                if let Some(c) = v["choices"].get(0) {
+                    text.push_str(c["text"].as_str().unwrap());
+                    choice = c.clone();
+                } else {
+                    usage = v["usage"].clone();
+                }
+            }
+            choice["text"] = json!(text);
+            (choice, usage)
+        }
+    };
+    let plain = run(json!({}), false).await.0["text"].as_str().unwrap().to_string();
+    for stream in [false, true] {
+        let echoed = run(json!({"echo": true}), stream).await.0;
+        assert_eq!(echoed["text"], format!("Once upon{plain}"), "stream={stream}");
+        assert_eq!(run(json!({}), stream).await.0["text"], plain);
+    }
+    for max_tokens in [0, 1] {
+        let req = json!({"echo": true, "logprobs": 1, "max_tokens": max_tokens});
+        assert_eq!(run(req.clone(), true).await, run(req, false).await);
+    }
+    drv.shutdown();
+}

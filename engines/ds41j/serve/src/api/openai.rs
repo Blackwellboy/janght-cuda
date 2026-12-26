@@ -986,6 +986,19 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                         "prompt_tokens_details": { "cached_tokens": 0 },
                     }
                 });
+                if want_stream {
+                    // The whole answer is ready: one chunk, then the usage as in any other stream.
+                    let (mut chunk, mut usage) = (resp.clone(), resp);
+                    if let Some(o) = chunk.as_object_mut() {
+                        o.shift_remove("usage");
+                    }
+                    usage["choices"] = json!([]);
+                    let frames = format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+                    if write_sse_headers(stream).await.is_ok() {
+                        let _ = write_sse_frame(stream, frames.as_bytes()).await;
+                    }
+                    return;
+                }
                 let _ = write_json_response(stream, 200, &resp.to_string()).await;
             }
             Err(JANGHT_ERR_MISSING) => {
@@ -1050,6 +1063,11 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         cache_breakpoint: completion_bp,
     };
 
+    let echo_text = if echo {
+        prompt_text_opt.unwrap_or_else(|| state.tokenizer.decode(&prompt_ids))
+    } else {
+        String::new()
+    };
     let ack = match state.driver.submit(spec, prompt_ids, Vec::new()) {
         Ok(a) => a,
         Err(rc) => {
@@ -1091,7 +1109,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     "model": model,
                     "choices": [{
                         "index": 0,
-                        "text": gen.raw_text,
+                        "text": format!("{echo_text}{}", gen.raw_text),
                         "logprobs": Value::Null,
                         "finish_reason": finish_reason,
                     }],
@@ -1132,6 +1150,23 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
     let mut finished = false;
     let mut stream_err: Option<GenError> = None;
     let mut delta_buf = String::new();
+
+    if !echo_text.is_empty() {
+        let chunk = json!({
+            "id": cmpl_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "text": echo_text, "logprobs": Value::Null, "finish_reason": Value::Null}],
+        });
+        if write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes())
+            .await
+            .is_err()
+        {
+            state.driver.cancel(req_id);
+            return;
+        }
+    }
 
     while !finished {
         let now = Instant::now();
