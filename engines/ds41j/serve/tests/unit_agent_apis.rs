@@ -657,3 +657,32 @@ async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
     assert_eq!(prompts[1].matches("Be brief.").count(), 1);
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_chained_tool_results_follow_the_order_of_the_stored_calls() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let calls = "<｜DSML｜ calls><｜DSML｜ invoke name=\"paris\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"oslo\"></｜DSML｜ invoke></｜DSML｜ calls>";
+    let backend = RecordingBackend::new(Arc::clone(&tok), calls);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let tools = json!([{"type": "function", "name": "paris"}, {"type": "function", "name": "oslo"}]);
+    let ask = |input: Value, prev: Value| {
+        json!({"input": input, "previous_response_id": prev, "tools": tools, "reasoning": {"effort": "none"}})
+    };
+    let (_, b) = send_req(&st, "POST", "/v1/responses", Some(&ask(json!("Weather?"), Value::Null))).await;
+    let first: Value = serde_json::from_str(&b).unwrap();
+    let ids: Vec<&Value> = first["output"].as_array().unwrap().iter().map(|c| &c["call_id"]).collect();
+    assert_eq!(ids.len(), 2, "{b}");
+    // The second tool was faster.
+    let results = json!([
+        {"type": "function_call_output", "call_id": ids[1], "output": "snow"},
+        {"type": "function_call_output", "call_id": ids[0], "output": "sun"}
+    ]);
+    let (code, b) = send_req(&st, "POST", "/v1/responses", Some(&ask(results, first["id"].clone()))).await;
+    assert_eq!(code, 200, "{b}");
+    let prompt = tok.decode(&backend.prompts.lock().unwrap()[1]);
+    let at = |s: &str| prompt.find(s).unwrap();
+    assert!(at("invoke name=\"paris\"") < at("invoke name=\"oslo\""));
+    assert!(at("sun") < at("snow"), "{prompt}");
+    drv.shutdown();
+}

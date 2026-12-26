@@ -17,7 +17,7 @@ use crate::json_fsm::{parse_response_format, ConstrainedMasker};
 use crate::params::{
     auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, default_openai_max_tokens,
     parse_bool_field, parse_cache_controls, parse_explicit_max_tokens, parse_json_strict,
-    parse_openai_stops, parse_render_opts, parse_responses_input, parse_sampling,
+    parse_openai_stops, parse_render_opts, parse_responses_input_after, parse_sampling,
     parse_tool_choice, parse_tools, resolve_openai_thinking,
 };
 use crate::template::{
@@ -257,7 +257,17 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             return;
         }
     };
-    let (parsed_messages, new_images) = match parse_responses_input(root, state.vision_enabled) {
+    let earlier_calls: Vec<&str> = prev_resp
+        .iter()
+        .filter_map(|p| p.response_json["output"].as_array())
+        .flatten()
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
+    let (parsed_messages, new_images) = match parse_responses_input_after(
+        root,
+        state.vision_enabled,
+        &earlier_calls,
+    ) {
         Ok(r) => r,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
