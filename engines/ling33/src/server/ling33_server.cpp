@@ -346,6 +346,31 @@ static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::v
     add_stops(j.find("stop_sequences"));
 }
 
+// Only a match touching the new piece can be new. Return the end of
+// the safe-to-stream prefix, holding back any unfinished stop string.
+static size_t append_piece(std::string& text, const std::string& piece,
+                           const std::vector<std::string>& stops, std::string& matched, size_t released = 0) {
+    const size_t old = text.size();
+    text += piece;
+    size_t cut = text.size(), safe = cut;
+    for (const auto& stop : stops) {
+        const size_t start = old >= stop.size() ? old - stop.size() + 1 : 0;
+        const size_t hit = text.find(stop, std::max(start, released));
+        if (hit < cut) {
+            cut = hit;
+            matched = stop;
+        }
+        for (size_t n = std::min(text.size() - released, stop.size() - 1); n; --n) {
+            if (text.compare(text.size() - n, n, stop, 0, n) == 0) {
+                safe = std::min(safe, text.size() - n);
+                break;
+            }
+        }
+    }
+    if (!matched.empty()) text.resize(cut);
+    return matched.empty() ? safe : cut;
+}
+
 // Compile JSON Schema FSM (if response_format / text.format requests json_object or json_schema)
 static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, std::string* err) {
     const JsonValue* rf = j.find("response_format");
@@ -462,13 +487,18 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
         std::vector<int32_t> out_ids;
+        std::string generated, stop;
         StepTiming tm{};
         {
             std::lock_guard<std::mutex> lk(g_engine_mu);
             if (client_gone(fd)) { ::close(fd); return; }
-            engine.generate(pids, sp, out_ids, &tm, [&](int32_t) -> bool { return !client_gone(fd); });
+            engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
+                if (!stop_strs.empty() && !tok.is_special(id))
+                    append_piece(generated, tok.decode_token(id), stop_strs, stop);
+                return stop.empty() && !client_gone(fd);
+            });
         }
-        std::string txt = (echo ? prompt : "") + tok.decode(out_ids, true);
+        std::string txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
         txt.resize(finished_utf8_size(txt));
         std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
                            std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
@@ -565,6 +595,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     std::string matched_stop;
     std::vector<int32_t> out_ids;
     StepTiming tm{};
+    size_t span_start = 0;
     bool ended_eos = false;
     bool aborted_disconnect = false;
 
@@ -609,6 +640,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             return true;
         };
 
+        size_t released = 0;
+        auto release_to = [&](size_t end) {
+            utf8_buf.append(full_raw, released, end - released);
+            released = end;
+            return flush_delta(take_finished_utf8(utf8_buf), in_think);
+        };
+
         {
             std::lock_guard<std::mutex> lk(g_engine_mu);
             if (client_gone(fd)) { ::close(fd); return; }
@@ -618,29 +656,22 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (is_stop_token(id)) { ended_eos = true; return true; }
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (id == kThinkCloseId) {
+                    if (released != full_raw.size() && !release_to(full_raw.size())) return false;
                     full_raw.resize(finished_utf8_size(full_raw));
                     utf8_buf.clear();
                     in_think = false;
                     full_raw += "</think>";
+                    released = full_raw.size();
                     return true;
                 }
                 // Probe dropped client every 8 tokens during silent /v1/responses thinking (PR #174)
                 if ((is_responses || is_anthropic) && in_think && (tok_seen % 8 == 1)) {
                     if (!send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
                 }
-                std::string piece = tok.decode_token(id);
-                full_raw += piece;
-                for (const auto& st : stop_strs) {
-                    if (full_raw.size() >= st.size() && full_raw.compare(full_raw.size() - st.size(), st.size(), st) == 0) {
-                        matched_stop = st;
-                        full_raw.resize(full_raw.size() - st.size());
-                        return false;
-                    }
-                }
-                utf8_buf += piece;
-                std::string ready = take_finished_utf8(utf8_buf);
-                return flush_delta(ready, in_think);
+                size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released);
+                return release_to(safe) && matched_stop.empty();
             });
+            if (!aborted_disconnect && released < full_raw.size()) release_to(full_raw.size());
             // The pending bytes are an unfinished code point at the token limit.
             full_raw.resize(finished_utf8_size(full_raw));
         }
@@ -699,18 +730,12 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (id == kThinkCloseId) {
                     full_raw.resize(finished_utf8_size(full_raw));
                     full_raw += "</think>";
+                    span_start = full_raw.size();
                     return true;
                 }
                 if (tok.is_special(id)) return true;
-                full_raw += tok.decode_token(id);
-                for (const auto& st : stop_strs) {
-                    if (full_raw.size() >= st.size() && full_raw.compare(full_raw.size() - st.size(), st.size(), st) == 0) {
-                        matched_stop = st;
-                        full_raw.resize(full_raw.size() - st.size());
-                        return false;
-                    }
-                }
-                return true;
+                append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, span_start);
+                return matched_stop.empty();
             });
         }
         if (aborted_disconnect) { ::close(fd); return; }
@@ -767,7 +792,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}";
             send_http(fd, 200, "OK", "application/json", resp);
         } else {
-            std::string fr = !tools.empty() ? "tool_calls" : (static_cast<int>(out_ids.size()) >= sp.max_tokens ? "length" : "stop");
+            std::string fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
             std::string msg_j = "{\"role\":\"assistant\",\"content\":\"" + json_escape_str(content) + "\"";
             if (!reasoning.empty()) msg_j += ",\"reasoning_content\":\"" + json_escape_str(reasoning) + "\"";
             if (!tools.empty()) {
