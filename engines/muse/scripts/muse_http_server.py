@@ -2273,7 +2273,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self.state.response_store.put(
                 resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
             )
-        self._write_sse({"type": "response.completed", "response": resp_obj}, event="response.completed")
+        self._write_sse({"type": f"response.{status}", "response": resp_obj}, event=f"response.{status}")
 
     # ------------------------------------------------------------------------
     # Anthropic /v1/messages
