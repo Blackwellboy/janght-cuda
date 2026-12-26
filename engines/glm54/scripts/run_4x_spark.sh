@@ -5,6 +5,13 @@
 # ============================================================================
 set -euo pipefail
 
+if [ $# -gt 0 ]; then
+  echo "run_4x_spark: this script takes no options (got: $*). It always starts four Sparks." >&2
+  echo "Set GLM54_MAX_CTX, GLM54_PORT, GLM54_PACK_DIR and so on instead (list at the top of $0)," >&2
+  echo "or start bin/dgx-spark/glm54_serve yourself for another number of Sparks (see its --help)." >&2
+  exit 2
+fi
+
 BIN_DIR="${GLM54_BIN_DIR:-$(cd "$(dirname "$0")/../../.." && pwd)/bin/dgx-spark}"
 PACK_DIR="${GLM54_PACK_DIR:-/home/eric/models/glm54-tp4}"
 TOK_PATH="${GLM54_TOKENIZER:-/home/eric/models/GLM-5.4-NVFP4/tokenizer.json}"
