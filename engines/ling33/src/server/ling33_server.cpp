@@ -34,6 +34,8 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <cmath>
 #include <vector>
 
 using namespace ling33;
@@ -177,12 +179,78 @@ struct ParsedToolCall {
     std::string arguments_json;
 };
 
+struct LingTools {
+    using Value = JsonValue;
+    std::unordered_map<std::string, Value> params;
+    bool parallel = true;
+
+    // As in glm54_serve, use the schema to recover types, not to validate
+    // the model's choice of function, required fields or argument values.
+    using Types = std::unordered_set<std::string>;
+    static void schema_types(const Value& s, const Value& root, Types& types,
+                             std::unordered_set<const Value*>& visited) {
+        if (!visited.insert(&s).second) return;
+        if (visited.size() > 64) { types.insert("string"); return; }
+        if (const auto* ref = s.find("$ref")) {
+            const auto& path = ref->str_val;
+            const Value* at = path.compare(0, 2, "#/") == 0 ? &root : nullptr;
+            for (size_t i = 1; at && i < path.size();) {
+                const auto end = std::min(path.find('/', i + 1), path.size());
+                at = at->find(path.substr(i + 1, end - i - 1));
+                i = end;
+            }
+            if (at) schema_types(*at, root, types, visited);
+            else types.insert("string");
+            return;
+        }
+        if (const auto* t = s.find("type")) {
+            if (t->is_string()) types.insert(t->str_val);
+            for (const auto& item : t->arr_val) types.insert(item.str_val);
+            return;
+        }
+        auto literal = [&](const Value& v) {
+            types.insert(v.is_number() ? "number" : v.is_bool() ? "boolean" : v.is_null() ? "null" :
+                         v.is_array() ? "array" : v.is_object() ? "object" : "string");
+        };
+        if (const auto* c = s.find("const")) literal(*c);
+        if (const auto* en = s.find("enum")) for (const auto& x : en->arr_val) literal(x);
+        for (const char* key : {"anyOf", "oneOf", "allOf"})
+            if (const auto* opts = s.find(key))
+                for (const auto& x : opts->arr_val) schema_types(x, root, types, visited);
+    }
+
+    static std::string arg_json(const Value* params, const std::string& key, const std::string& raw) {
+        Value v;
+        if (json_fsm::parse_json(raw, v) && !v.is_string()) {
+            const auto* props = params ? params->find("properties") : nullptr;
+            Types types;
+            std::unordered_set<const Value*> visited;
+            if (const auto* p = props ? props->find(key) : nullptr) {
+                schema_types(*p, *params, types, visited);
+                if (types.empty() && p->find("$ref")) types.insert("string");
+            }
+            // An unconstrained argument can carry any JSON value. Preserve
+            // ambiguous strings such as a digit-only account number.
+            if (types.empty() || (v.is_null() && types.count("null"))) return raw;
+            if (!types.count("string")) {
+                if (v.is_bool() && types.count("boolean")) return raw;
+                if (v.is_array() && types.count("array")) return raw;
+                if (v.is_object() && types.count("object")) return raw;
+                if (v.is_number() && types.count("number")) return raw;
+                if (v.is_number() && types.count("integer") && std::isfinite(v.double_val) &&
+                    std::trunc(v.double_val) == v.double_val) return raw;
+            }
+        }
+        return "\"" + json_fsm::json_escape_str(raw) + "\"";
+    }
+};
+
 // Parse Ling-3.3 XML <tool_call>{name}\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
 // AND fallback JSON <tool_call>{"name":...,"arguments":...}</tool_call>
 static void parse_think_and_tools(
     const std::string& raw, bool started_in_think, bool allow_tools,
     std::string& out_reasoning, std::string& out_content,
-    std::vector<ParsedToolCall>& out_tools)
+    std::vector<ParsedToolCall>& out_tools, const LingTools* spec = nullptr)
 {
     std::string rest = raw;
     if (started_in_think) {
@@ -255,13 +323,12 @@ static void parse_think_and_tools(
                 kp = ve + 12;
                 if (!first) args.push_back(',');
                 first = false;
-                // Check if v is already valid JSON literal (number/bool/null/object/array)
-                JsonValue tmp;
-                if (parse_json(v, tmp) && !tmp.is_string()) {
-                    args += "\"" + json_escape_str(k) + "\":" + v;
-                } else {
-                    args += "\"" + json_escape_str(k) + "\":\"" + json_escape_str(v) + "\"";
+                const JsonValue* params = nullptr;
+                if (spec) {
+                    auto it = spec->params.find(tc.name);
+                    if (it != spec->params.end()) params = &it->second;
                 }
+                args += "\"" + json_escape_str(k) + "\":" + LingTools::arg_json(params, k, v);
             }
             args.push_back('}');
             tc.arguments_json = args;
@@ -638,13 +705,21 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     }
 
     const bool allow_tools = !is_tool_choice_none(req);
+    LingTools spec;
+    if (const auto* p = req.find("parallel_tool_calls"); p && p->is_bool()) spec.parallel = p->bool_val;
     std::string tools_json;
     if (allow_tools) {
-        if (auto* tv = req.find("tools"); tv && tv->is_array() && !tv->arr_val.empty()) {
-            for (size_t i = 0; i < tv->arr_val.size(); ++i) {
-                if (i > 0) tools_json.push_back('\n');
-                tools_json += tv->arr_val[i].to_json_literal();
+        const auto* choice = req.find("tool_choice");
+        const auto* selected = choice ? choice->find("function") : nullptr;
+        const auto name = selected ? field(*selected, "name") : "";
+        if (const auto* tv = req.find("tools")) for (const auto& tool : tv->arr_val) {
+            if (const auto* fn = tool.find("function")) {
+                auto n = field(*fn, "name");
+                if (!name.empty() && name != n) continue;
+                if (const auto* p = fn->find("parameters")) spec.params[n] = *p;
             }
+            if (!tools_json.empty()) tools_json += '\n';
+            tools_json += argument_json(tool);
         }
     }
 
@@ -690,7 +765,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         pending_call += tok.decode_token(id);
         if (id == kToolCallCloseId) {
             std::string reasoning, content;
-            parse_think_and_tools(pending_call, false, true, reasoning, content, tools);
+            if (spec.parallel || tools.empty())
+                parse_think_and_tools(pending_call, false, true, reasoning, content, tools, &spec);
             pending_call.clear();
         }
         return true;
@@ -852,7 +928,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
-        parse_think_and_tools(full_raw, enable_thinking, allow_tools, reasoning, content, tools);
+        parse_think_and_tools(full_raw, enable_thinking, allow_tools && !chat_tools, reasoning, content, tools);
 
         if (is_responses) {
             const std::string st_str = cut_by_len ? "incomplete" : "completed";

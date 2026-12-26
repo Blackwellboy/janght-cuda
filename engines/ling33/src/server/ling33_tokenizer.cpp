@@ -598,7 +598,8 @@ std::string Tokenizer::format_chat(
             + tools_json +
             "\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\n"
             "If you need to use a function, for each function call, output the function name and arguments within the following XML format:\n"
-            "<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n...\n</tool_call>\n";
+            "<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n"
+            "<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n";
     }
     if (!has_think_instr) {
         out += enable_thinking ? "detailed thinking on" : "detailed thinking off";
