@@ -17,6 +17,7 @@
 #include "muse_json_fsm.h"
 
 #include <arpa/inet.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -136,7 +137,9 @@ static bool connection_broken(int fd) {
 static void drop_closed(Inbox& in) {
     for (auto it = in.ready.begin(); it != in.ready.end();) {
         char c;
-        if (::recv(it->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) != 0 && !connection_broken(it->fd)) { ++it; continue; }
+        // One look only: a reset is reported once, the next look says "closed".
+        const ssize_t r = ::recv(it->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) { ++it; continue; }
         in.held -= it->held;
         ::close(it->fd);
         it = in.ready.erase(it);
@@ -202,6 +205,7 @@ static void read_request(int cfd, Inbox& in) {
             return;
         }
     }
+    std::string().swap(whole.body); // refuse() takes a while: free the memory before others may use its share
     in.held -= whole.held;
     refuse(cfd, 503, "Service Unavailable", "too many requests are waiting");
 }
@@ -295,6 +299,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[muse_server] init failed: %s\n", err.c_str());
         return 1;
     }
+
+    // Otherwise glibc keeps the memory of finished large requests, up to 64 MiB for each thread that read one.
+    ::mallopt(M_MMAP_THRESHOLD, 1 << 20);
 
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;

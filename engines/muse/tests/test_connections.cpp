@@ -110,6 +110,33 @@ int main() {
     check(peak > 0 && peak < 150, "and not held in memory");
 
     const std::string busy_body = "{\"prompt_tokens\":[1,2,3,4,5]}";
+    const auto full_house = [&](std::vector<int>& queue) { // a long answer, and as many small requests as may wait
+        const int c = dial();
+        send_all(c, post(busy_body, busy_body.size()));
+        ::usleep(200000);
+        for (int i = 0; i < 64; ++i) send_all(queue.emplace_back(dial()), post(body, body.size()));
+        ::usleep(200000);
+        return c;
+    };
+    std::vector<int> queue, large_ones;
+    const int first = full_house(queue);
+    const std::string mb24 = post(body + std::string((24u << 20) - body.size(), ' '), 24u << 20);
+    for (int i = 0; i < 12; ++i) send_all(large_ones.emplace_back(dial()), mb24); // refused, but these don't hang up
+    ::usleep(100000);
+    std::ifstream after("/proc/" + std::to_string(pid) + "/status");
+    for (std::string line; std::getline(after, line);) if (line.rfind("VmHWM:", 0) == 0) peak = std::stol(line.substr(6)) / 1024;
+    std::printf("12 refused requests of 24 MiB: server at most %ld MiB\n", peak);
+    check(peak < 200, "refused requests don't stay in memory");
+    for (const int c : large_ones) check(answer(c).find(" 503 ") != std::string::npos, "each is told so");
+    for (const int c : queue) {
+        const linger now{1, 0}; // closes with a reset
+        ::setsockopt(c, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+        ::close(c);
+    }
+    ::usleep(100000);
+    check(ask(post(body, body.size())).find("[3,4]") != std::string::npos, "waiting clients that reset the connection make room at once");
+    ::close(first);
+
     const int busy = dial();
     send_all(busy, post(busy_body, busy_body.size()));
     ::usleep(300000);
@@ -132,7 +159,7 @@ int main() {
     check(refused >= 14 && peak < 400, "a busy server refuses what it can't hold");
     for (const int c : waiting) ::close(c);
     ::usleep(100000);
-    check(ask(post(body, body.size())).find("[3,4]") != std::string::npos, "the ones that left make room, and aren't answered");
+    check(ask(post(body, body.size())).find("[3,6]") != std::string::npos, "the ones that left make room, and aren't answered");
     ::close(busy);
 
     const int last = dial(); // silent again: it must not hold up the stop
