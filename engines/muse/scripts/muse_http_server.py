@@ -1938,6 +1938,16 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 "arguments": json.dumps(tc["arguments"], ensure_ascii=False),
             }
 
+        reason_item_id = f"rs_{uuid.uuid4().hex[:24]}"
+
+        def reasoning_item(text: str) -> Dict[str, Any]:
+            return {
+                "id": reason_item_id,
+                "type": "reasoning",
+                "status": "completed",
+                "summary": [{"type": "summary_text", "text": text}],
+            }
+
         def build_response_obj(
             status: str,
             full_text: str,
@@ -1945,17 +1955,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tool_calls: List[Dict[str, Any]],
             stats_d: Dict[str, Any],
             tok_n: int,
+            reason_index: int = 0,
         ) -> Dict[str, Any]:
             output_items: List[Dict[str, Any]] = []
-            if full_reason:
-                output_items.append(
-                    {
-                        "id": f"rs_{uuid.uuid4().hex[:24]}",
-                        "type": "reasoning",
-                        "status": "completed",
-                        "summary": [{"type": "summary_text", "text": full_reason}],
-                    }
-                )
             if full_text or not tool_calls:
                 output_items.append(
                     {
@@ -1966,6 +1968,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         "content": [{"type": "output_text", "text": full_text, "annotations": []}],
                     }
                 )
+            if full_reason:
+                output_items.insert(reason_index, reasoning_item(full_reason))
             output_items.extend(function_call_item(tc) for tc in tool_calls)
             prompt_n = int(stats_d.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats_d.get("cached_tokens", 0))
@@ -2068,13 +2072,26 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         tok_count = 0
         text_item_opened = False
         msg_output_index = 0
+        reason_output_index = 0
         pacer = self._new_sse_pacer()
 
+        def ensure_reason_item_open() -> bool:
+            nonlocal reason_output_index
+            if len(reason_parts) > 1:
+                return True
+            reason_output_index = int(text_item_opened)
+            item = {"id": reason_item_id, "type": "reasoning", "status": "in_progress", "summary": []}
+            return self._write_sse(
+                {"type": "response.output_item.added", "output_index": reason_output_index, "item": item},
+                event="response.output_item.added",
+            )
+
         def ensure_text_item_open() -> bool:
-            nonlocal text_item_opened
+            nonlocal text_item_opened, msg_output_index
             if text_item_opened:
                 return True
             text_item_opened = True
+            msg_output_index = int(bool(reason_parts))
             if not self._write_sse(
                 {
                     "type": "response.output_item.added",
@@ -2104,7 +2121,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         def emit_resp_events(events: List[Tuple[str, Any]]) -> bool:
             for ev_type, ev_val in events:
                 if ev_type == "thinking":
+                    if not ev_val:
+                        continue
                     reason_parts.append(ev_val)
+                    if not ensure_reason_item_open():
+                        return False
                 elif ev_type == "text":
                     if not ev_val:
                         continue
@@ -2149,6 +2170,15 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         full_text = "".join(text_parts)
         full_reason = "".join(reason_parts)
+
+        def finish_reason_item() -> None:
+            self._write_sse(
+                {"type": "response.output_item.done", "output_index": reason_output_index, "item": reasoning_item(full_reason)},
+                event="response.output_item.done",
+            )
+
+        if full_reason and not reason_output_index:
+            finish_reason_item()
         if text_item_opened:
             self._write_sse(
                 {
@@ -2186,7 +2216,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             )
 
         # Clients read tool calls from their own items, not from response.completed
-        for output_index, tc in enumerate(tool_calls, msg_output_index + int(text_item_opened)):
+        if reason_output_index:
+            finish_reason_item()
+        for output_index, tc in enumerate(tool_calls, int(text_item_opened) + int(bool(full_reason))):
             item = function_call_item(tc)
             ref = {"item_id": item["id"], "output_index": output_index}
             for event, fields in (
@@ -2199,7 +2231,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
         status = "incomplete" if is_incomplete else "completed"
-        resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count)
+        resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_output_index)
         if store_flag:
             self.state.response_store.put(
                 resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created

@@ -424,20 +424,27 @@ class TestStatefulResponsesApi(AgentApiTestCase):
             )
 
         tool = {"type": "function", "name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
-        for text in ("", "Let me look."):
-            self.TOKENS = segment("self", "hm") + (segment("user", text) if text else []) + segment("weather", call("Paris") + call("Rome"))
+        think, say = segment("self", "hm"), segment("user", "Let me look.")
+        calls_only = segment("weather", call("Paris") + call("Rome"))
+        for before, types in (([], []), (think, ["reasoning"]), (say, ["message"]), (think + say, ["reasoning", "message"]),
+                              (say + think, ["message", "reasoning"]), (think + say + think, ["reasoning", "message"])):
+            self.TOKENS = before + calls_only
             self.TOKENS.append(SPECIAL["<|eot|>"])
             st, raw = self.request("POST", "/v1/responses", {"input": "Weather?", "stream": True, "tools": [tool]})
             self.assertEqual(st, 200)
             evs = self.sse_events(raw)
             items = [d for t, d in evs if t == "response.output_item.done"]
-            self.assertEqual([d["output_index"] for d in items], list(range(len(items))))
+            self.assertEqual([d["item"]["type"] for d in sorted(items, key=lambda d: d["output_index"])], types + ["function_call"] * 2)
             calls = [d["item"] for d in items if d["item"]["type"] == "function_call"]
             self.assertEqual([(c["name"], json.loads(c["arguments"])) for c in calls], [("weather", {"city": "Paris"}), ("weather", {"city": "Rome"})])
             for c in calls:
                 self.assertEqual("".join(d["delta"] for t, d in evs if t == "response.function_call_arguments.delta" and d["item_id"] == c["id"]), c["arguments"])
             completed = [d["response"] for t, d in evs if t == "response.completed"][-1]
             self.assertEqual([i for i in completed["output"] if i["type"] == "function_call"], calls)
+            # Every event names the place its item has in the finished response
+            places = {i["id"]: n for n, i in enumerate(completed["output"])}
+            seen = {(d.get("item_id") or d["item"]["id"], d["output_index"]) for _, d in evs if "output_index" in d}
+            self.assertEqual(seen, set(places.items()))
 
 
 class TestDefaultReasoningEffort(AgentApiTestCase):
