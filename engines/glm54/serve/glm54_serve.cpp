@@ -1252,6 +1252,34 @@ static glm54_sample_params_t default_sample_params() {
     return sp;
 }
 
+// A tool call from the history, written the way format_glm54_chat asks the model to write one. `args` is a JSON object.
+static std::string tool_call_text(const std::string& name, const std::string& args) {
+    using V = json_fsm::detail::JsonValue;
+    std::string out = "<tool_call>" + name;
+    V a;
+    if (!json_fsm::detail::JsonParser(args).parse(a)) out += args;
+    for (const auto& kv : a.obj) {
+        out += "<arg_key>" + kv.first + "</arg_key><arg_value>" +
+               (kv.second.kind == V::kString ? kv.second.sval : kv.second.to_canonical_json()) + "</arg_value>";
+    }
+    return out + "</tool_call>";
+}
+
+// The "tool_calls" list of an OpenAI assistant message.
+static std::string openai_calls_text(const std::string& raw) {
+    using V = json_fsm::detail::JsonValue;
+    std::string out;
+    V list;
+    if (!json_fsm::detail::JsonParser(raw).parse(list)) return out;
+    for (const V& tc : list.arr) {
+        const V* fn = tc.find("function");
+        const V* name = fn ? fn->find("name") : nullptr;
+        const V* args = fn ? fn->find("arguments") : nullptr;
+        if (name) out += tool_call_text(name->sval, !args ? "{}" : args->kind == V::kString ? args->sval : args->to_canonical_json());
+    }
+    return out;
+}
+
 static ParsedReq parse_openai_req(const std::string& body) {
     ParsedReq r{};
     r.sp = default_sample_params();
@@ -1297,6 +1325,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
+                std::string calls;
                 while (i < body.size()) {
                     skip_ws(body, i);
                     if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1308,8 +1337,14 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
                     else if (mk == "content") parse_text(body, i, cm.content);
-                    else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
+                    else {
+                        const size_t at = i;
+                        skip_jval(body, i);
+                        if (mk == "tool_calls") calls = openai_calls_text(body.substr(at, i - at));
+                        if (i == at) ++i;
+                    }
                 }
+                cm.content += calls;
                 r.messages.push_back(std::move(cm));
             }
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
@@ -1462,7 +1497,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     ++i;
                     ChatMsg cm{};
                     std::string item_type;
-                    std::string fn_output;
+                    std::string fn_output, fn_name, fn_args;
                     while (i < body.size()) {
                         skip_ws(body, i);
                         if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1476,11 +1511,16 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         else if (mk == "role") parse_jstr(body, i, cm.role);
                         else if (mk == "content") parse_text(body, i, cm.content);
                         else if (mk == "output") parse_text(body, i, fn_output);
+                        else if (mk == "name") parse_jstr(body, i, fn_name);
+                        else if (mk == "arguments") parse_jstr(body, i, fn_args);
                         else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
                     }
                     if (item_type == "function_call_output") {
                         rr.base.messages.push_back({"tool", std::move(fn_output)});
-                    } else {
+                    } else if (item_type == "function_call") { // part of the same turn as the text and calls before it
+                        if (rr.base.messages.empty() || rr.base.messages.back().role != "assistant") rr.base.messages.push_back({"assistant", ""});
+                        rr.base.messages.back().content += tool_call_text(fn_name, fn_args);
+                    } else if (item_type.empty() || item_type == "message") { // a "reasoning" item is not a user message
                         if (cm.role.empty()) cm.role = "user";
                         rr.base.messages.push_back(std::move(cm));
                     }
@@ -1556,6 +1596,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
                 ++i;
                 ChatMsg cm{};
+                bool has_results = false;
                 while (i < body.size()) {
                     skip_ws(body, i);
                     if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1580,7 +1621,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                 if (body[p] == ',') { ++p; continue; }
                                 if (body[p] != '{') { const size_t at = p; skip_jval(body, p); if (p == at) ++p; continue; }
                                 ++p;
-                                std::string btype, btext, bcontent;
+                                std::string btype, btext, bcontent, bname, binput;
                                 while (p < i) {
                                     skip_ws(body, p);
                                     if (p >= i || body[p] == '}') { if (p < i) ++p; break; }
@@ -1593,11 +1634,19 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     if (bk == "type") parse_jstr(body, p, btype);
                                     else if (bk == "text") parse_jstr(body, p, btext);
                                     else if (bk == "content") parse_text(body, p, bcontent);
-                                    else { const size_t at = p; skip_jval(body, p); if (p == at) ++p; }
+                                    else if (bk == "name") parse_jstr(body, p, bname);
+                                    else {
+                                        const size_t at = p;
+                                        skip_jval(body, p);
+                                        if (bk == "input") binput = body.substr(at, p - at);
+                                        if (p == at) ++p;
+                                    }
                                 }
                                 if (btype == "tool_result") {
-                                    cm.role = "tool";
-                                    cm.content += bcontent;
+                                    r.messages.push_back({"tool", std::move(bcontent)}); // one message a result; text beside them stays the user's
+                                    has_results = true;
+                                } else if (btype == "tool_use") {
+                                    cm.content += tool_call_text(bname, binput);
                                 } else if (!btext.empty()) {
                                     cm.content += btext;
                                 }
@@ -1612,7 +1661,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                     }
                 }
                 if (cm.role.empty()) cm.role = "user";
-                r.messages.push_back(std::move(cm));
+                if (!has_results || !cm.content.empty()) r.messages.push_back(std::move(cm));
             }
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
             ++i;
@@ -2257,7 +2306,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     status, sctx.full_reasoning, clean_content, tcs, st);
 
                 if (rr.store) {
-                    clean_history.push_back({"assistant", clean_content});
+                    std::string said = clean_content;
+                    for (const auto& tc : tcs) said += tool_call_text(tc.first, tc.second);
+                    clean_history.push_back({"assistant", std::move(said)});
                     StoredResponse entry{};
                     entry.id = rid;
                     entry.response_json = final_json;
@@ -2297,7 +2348,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 status, res.reasoning, res.content, res.tool_calls, res.stats);
 
             if (rr.store) {
-                clean_history.push_back({"assistant", res.content});
+                std::string said = res.content;
+                for (const auto& tc : res.tool_calls) said += tool_call_text(tc.first, tc.second);
+                clean_history.push_back({"assistant", std::move(said)});
                 StoredResponse entry{};
                 entry.id = rid;
                 entry.response_json = resp_json;
