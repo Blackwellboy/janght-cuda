@@ -222,6 +222,46 @@ int main() {
         {"type":"function_call_output","call_id":"c1","output":"AAA"},{"type":"function_call_output","call_id":"c2","output":"BBB"}]})", "/v1/responses");
     CHECK(has(p, "<|user|>go" + turn + "<|assistant|>"), "responses history was: %s", p.c_str());
 
+    // The template uses the previous turn's call order, even for a subset of the results.
+    const std::string ab = "<|observation|><tool_response>A</tool_response><tool_response>B</tool_response>";
+    const std::string ba = "<|observation|><tool_response>B</tool_response><tool_response>A</tool_response>";
+    auto results = [&](const char* a, const char* b, const char* first, const char* second) {
+        return prompt(std::string(R"({"messages":[{"role":"assistant","tool_calls":[{"id":")") + a +
+            R"(","function":{"name":"read"}},{"id":"other","function":{"name":"ls"}},{"id":")" + b +
+            R"(","function":{"name":"read"}}]},{"role":"tool","tool_call_id":")" + first +
+            R"(","content":"B"},{"role":"tool","tool_call_id":")" + second + R"(","content":"A"}]})");
+    };
+    CHECK(has(results("z","Z","Z","z"), ab), "out-of-order subset");
+    CHECK(has(results("z","Z","z","Z"), ba), "already in order");
+    CHECK(has(results("z","Z","Z",""), ba) && has(results("z","Z","Z","x"), ba) &&
+          has(results("z","Z","Z","Z"), ba) && has(results("z","z","other","z"), ba) &&
+          has(results("z","","other","z"), ba), "missing, unknown or duplicate ID reordered results");
+
+    p = prompt(R"({"messages":[{"role":"assistant","tool_calls":[{"id":"z","function":{"name":"read"}},
+        {"id":"a","function":{"name":"ls"}}]},{"role":"tool","content":[{"id":"a","output":"B"},{"tool_call_id":"z","output":"A"}]}]})");
+    CHECK(has(p, ab), "list of outputs: %s", p.c_str());
+    p = prompt(R"({"input":[{"type":"function_call","id":"fc1","call_id":"z","name":"read","arguments":"{}"},
+        {"type":"function_call","id":"fc2","call_id":"a","name":"ls","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"B"},
+        {"type":"function_call_output","call_id":"z","output":"A"}]})", "/v1/responses");
+    CHECK(has(p, ab), "responses call_id: %s", p.c_str());
+    p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"z","name":"read","input":{}},
+        {"type":"tool_use","id":"a","name":"ls","input":{}}]},{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"B"}]},
+        {"type":"tool_result","tool_use_id":"z","content":"A"},{"type":"text","text":"more"}]}]})", "/v1/messages");
+    CHECK(has(p, ab + "<|user|>more"), "messages tool_use_id: %s", p.c_str());
+
+    for (const char* stream : {"false", "true"}) {
+        reply("<tool_call>read</tool_call><tool_call>ls</tool_call>");
+        const auto first = post("/v1/responses", std::string(R"({"input":"go","stream":)") + stream + "}");
+        const auto start = first.find("\"id\":\"resp_") + 6;
+        const auto id = first.substr(start, first.find('"', start) - start);
+        CHECK(has(first, "call_" + id + "_0") && has(first, "call_" + id + "_1"), "missing call ids");
+        p = prompt("{\"previous_response_id\":\"" + id + R"(","input":[{"type":"function_call_output","call_id":"call_)" +
+            id + R"(_1","output":"B"},{"type":"function_call_output","call_id":"call_)" + id + R"(_0","output":"A"}]})", "/v1/responses");
+        CHECK(has(p, ab), "stored results (stream %s): %s", stream, p.c_str());
+    }
+
     // The same when the server keeps the conversation.
     for (const char* stream : {"false", "true"}) {
         reply("Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call>");
