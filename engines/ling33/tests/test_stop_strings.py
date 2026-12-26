@@ -45,5 +45,18 @@ def test_stops():
             assert text == expected, (r, stream, text, expected)
 
 
+def test_long_stop():
+    # Each request has five seconds. An unfinished match may not be searched again on every token.
+    text = "a" * 15000 + "b" + "a" * 15000
+    msg = {"messages": [{"role": "user", "content": "Hi"}]}
+    with server(*([[*text.encode(), EOS]] * 3)) as srv:
+        body = dict(max_tokens=40000, stop="a" * 45000 + "c", enable_thinking=False)
+        assert srv.request("/v1/completions", dict(body, prompt="Hi"))["choices"][0]["text"] == text
+        assert srv.request("/v1/chat/completions", dict(body, **msg))["choices"][0]["message"]["content"] == text
+        data = srv.request("/v1/chat/completions", dict(body, **msg, stream=True))
+        assert "".join(e["choices"][0]["delta"].get("content", "") for e in data) == text
+
+
 if __name__ == "__main__":
     test_stops()
+    test_long_stop()
