@@ -96,14 +96,16 @@ PYTHON
     setsid "$BIN_SRC/muse_server" --model "$MODEL_DIR" --host 127.0.0.1 --port "$BACKEND_PORT" \
       --max-ctx "$MAX_CTX" --chunk "$CHUNK_VAL" --model-name "$MODEL_NAME" $DF_FLAG \
       > "$LOG_DIR/rank0.log" 2>&1 < /dev/null &
-  echo $! > "$RUN_DIR/rank0.pid"
+  rank0_pid=$!
+  echo $rank0_pid > "$RUN_DIR/rank0.pid"
   setsid "$PY_BIN" "$ROOT_DIR/scripts/muse_http_server.py" \
       --model-dir "$MODEL_DIR" --model-name "$MODEL_NAME" \
       --backend-host 127.0.0.1 --backend-port "$BACKEND_PORT" \
       --host 0.0.0.0 --port "$HTTP_PORT" --default-reasoning-effort "$EFFORT" \
       ${API_KEY:+--api-key "$API_KEY"} \
       > "$LOG_DIR/http.log" 2>&1 < /dev/null &
-  echo $! > "$RUN_DIR/http.pid"
+  http_pid=$!
+  echo $http_pid > "$RUN_DIR/http.pid"
   if [[ "$WAIT_READY" == "1" ]]; then
     echo -n "[musespark] Loading $MODEL_NAME locally (TP=1)"
     for _ in $(seq 1 90); do
@@ -114,6 +116,27 @@ PYTHON
       fi
       echo -n "."
       sleep 1
+      # A child which exited during load cannot become ready on a later poll.
+      failed=""
+      kill -0 "$rank0_pid" 2>/dev/null || failed=rank0
+      kill -0 "$http_pid" 2>/dev/null || failed=http
+      if [[ -n "$failed" ]]; then
+        echo "Local $failed exited during startup. Check $LOG_DIR/$failed.log" >&2
+        running() { grep -qx "$1" <<< "$(jobs -pr)"; }
+        for name in rank0 http; do
+          pid=$rank0_pid
+          [[ "$name" == http ]] && pid=$http_pid
+          # A muse_server that is still loading answers TERM only afterwards.
+          if running "$pid"; then
+            kill "$pid" 2>/dev/null || true
+            for _ in $(seq 1 50); do running "$pid" || break; sleep 0.1; done
+            if running "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+            wait "$pid" 2>/dev/null || true
+          fi
+          if [[ "$(cat "$RUN_DIR/$name.pid" 2>/dev/null)" == "$pid" ]]; then rm -f "$RUN_DIR/$name.pid"; fi
+        done
+        exit 1
+      fi
     done
     echo ""
     echo "Warning: Still starting. Check $LOG_DIR/rank0.log and $LOG_DIR/http.log" >&2
