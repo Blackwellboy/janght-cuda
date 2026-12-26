@@ -2436,8 +2436,6 @@ static ScratchQ8& scratch_q8(size_t elems) {
     return s;
 }
 
-void reserve_scratch_q8() { scratch_q8(1); }
-
 template <u32 BITS>
 static void launch_affine_tc(
     const LinearWeight& w,
@@ -2525,6 +2523,8 @@ static void launch_fused_mlp_tc(
 }
 
 } // namespace
+
+void reserve_scratch_q8() { scratch_q8(1); }
 
 // ============================================================================
 // Public Dispatch Entry Points

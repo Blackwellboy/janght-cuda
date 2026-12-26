@@ -25,6 +25,10 @@ mlp = body(KERNELS, "void fused_gate_up_swiglu_forward(")
 mlp = re.sub(r"\bk_\w+(<[^;<>]*>)?<<<.*?>>>\(", "launched(", mlp)
 init = body(ENGINE, "bool MuseEngine::init(")
 reserve = "reserve_scratch_q8();" if "reserve_scratch_q8();" in init else ""
+define = "\nvoid reserve_scratch_q8() {"
+if reserve:  # after the unnamed namespace, or the engine can't find it at startup
+    assert KERNELS.index(define) > KERNELS.index("\n} // namespace\n"), "reserve_scratch_q8() can't be called from the engine"
+    scratch += body(KERNELS, define)
 
 CODE = r"""
 #include "muse_config.h"
