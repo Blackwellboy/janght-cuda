@@ -332,7 +332,8 @@ struct PackLayout {
             d.shape[i++] = s;
             elems *= s;
         }
-        uint64_t esz = (dt == kDtypeF32 || dt == kDtypeI32) ? 4 : (dt == kDtypeBF16 ? 2 : 1);
+        uint64_t esz = (dt == kDtypeF32 || dt == kDtypeI32 || dt == kDtypeU32) ? 4
+                     : ((dt == kDtypeBF16 || dt == kDtypeF16) ? 2 : 1);
         d.nbytes = elems * esz;
         cur_off = align_up(cur_off, align);
         d.offset = cur_off;
@@ -346,7 +347,9 @@ struct PackLayout {
     }
 };
 
-static PackLayout build_layout(int rank, int world, bool has_dfly2) {
+using LayerQuantTable = std::array<std::array<ExpertQuantKind, 2>, kNumLayers>;
+
+static PackLayout build_layout(int rank, int world, bool has_dfly2, bool is_jang, const LayerQuantTable& qkinds) {
     PackLayout L;
     L.rank = rank;
     L.world = world;
@@ -368,6 +371,9 @@ static PackLayout build_layout(int rank, int world, bool has_dfly2) {
     // Engram metadata (stored inside pack so loader doesn't need extra files)
     L.add("engram.lookup_table", kDtypeI32, {kVocab});
     L.add("engram.head_primes", kDtypeI32, {kNumEngramLayers, kEngramHeads});
+    if (is_jang) {
+        L.add("moe.quant_kinds", kDtypeU8, {kNumLayers, 2});
+    }
 
     for (int i = 0; i < kNumLayers; ++i) {
         const std::string p = "L" + std::to_string(i) + ".";
@@ -436,16 +442,36 @@ static PackLayout build_layout(int rank, int world, bool has_dfly2) {
             L.add(p + "moe.sh_dn_w", kDtypeBF16, {kHidden, inter_loc}, 4096);
             L.add(p + "moe.combine_norm", kDtypeBF16, {kHidden});
 
-            L.add(p + "moe.exp_gu_w", kDtypeU8, {kNumRoutedExperts, 2 * inter_loc, kLatentDim / 2}, 4096);
-            L.add(p + "moe.exp_gu_s", kDtypeFP8, {kNumRoutedExperts, 2 * inter_loc, kLatentDim / 16}, 4096);
-            L.add(p + "moe.exp_g_s2", kDtypeF32, {kNumRoutedExperts});
-            L.add(p + "moe.exp_u_s2", kDtypeF32, {kNumRoutedExperts});
-            L.add(p + "moe.exp_gu_in_gs", kDtypeF32, {kNumRoutedExperts});
+            const ExpertQuantKind gu_k = qkinds[i][0];
+            const ExpertQuantKind dn_k = qkinds[i][1];
+            if (gu_k == kExpNvfp4) {
+                L.add(p + "moe.exp_gu_w", kDtypeU8, {kNumRoutedExperts, 2 * inter_loc, kLatentDim / 2}, 4096);
+                L.add(p + "moe.exp_gu_s", kDtypeFP8, {kNumRoutedExperts, 2 * inter_loc, kLatentDim / 16}, 4096);
+                L.add(p + "moe.exp_g_s2", kDtypeF32, {kNumRoutedExperts});
+                L.add(p + "moe.exp_u_s2", kDtypeF32, {kNumRoutedExperts});
+                L.add(p + "moe.exp_gu_in_gs", kDtypeF32, {kNumRoutedExperts});
+            } else if (is_affine_exp_kind(gu_k)) {
+                L.add(p + "moe.exp_gu_u32",  kDtypeU32,  {kNumRoutedExperts, 2 * inter_loc, exp_word_cols(gu_k, kLatentDim)}, 4096);
+                L.add(p + "moe.exp_gu_sb",   kDtypeBF16, {kNumRoutedExperts, 2 * inter_loc, exp_group_cols(gu_k, kLatentDim)}, 4096);
+                L.add(p + "moe.exp_gu_bias", kDtypeBF16, {kNumRoutedExperts, 2 * inter_loc, exp_group_cols(gu_k, kLatentDim)}, 4096);
+            } else {
+                L.add(p + "moe.exp_gu_u32",  kDtypeU32,  {kNumRoutedExperts, 2 * inter_loc, exp_word_cols(gu_k, kLatentDim)}, 4096);
+                L.add(p + "moe.exp_gu_sb",   kDtypeF16,  {kNumRoutedExperts, 2 * inter_loc}, 4096);
+            }
 
-            L.add(p + "moe.exp_dn_w", kDtypeU8, {kNumRoutedExperts, kLatentDim, inter_loc / 2}, 4096);
-            L.add(p + "moe.exp_dn_s", kDtypeFP8, {kNumRoutedExperts, kLatentDim, inter_loc / 16}, 4096);
-            L.add(p + "moe.exp_dn_s2", kDtypeF32, {kNumRoutedExperts});
-            L.add(p + "moe.exp_dn_in_gs", kDtypeF32, {kNumRoutedExperts});
+            if (dn_k == kExpNvfp4) {
+                L.add(p + "moe.exp_dn_w", kDtypeU8, {kNumRoutedExperts, kLatentDim, inter_loc / 2}, 4096);
+                L.add(p + "moe.exp_dn_s", kDtypeFP8, {kNumRoutedExperts, kLatentDim, inter_loc / 16}, 4096);
+                L.add(p + "moe.exp_dn_s2", kDtypeF32, {kNumRoutedExperts});
+                L.add(p + "moe.exp_dn_in_gs", kDtypeF32, {kNumRoutedExperts});
+            } else if (is_affine_exp_kind(dn_k)) {
+                L.add(p + "moe.exp_dn_u32",  kDtypeU32,  {kNumRoutedExperts, kLatentDim, exp_word_cols(dn_k, inter_loc)}, 4096);
+                L.add(p + "moe.exp_dn_sb",   kDtypeBF16, {kNumRoutedExperts, kLatentDim, exp_group_cols(dn_k, inter_loc)}, 4096);
+                L.add(p + "moe.exp_dn_bias", kDtypeBF16, {kNumRoutedExperts, kLatentDim, exp_group_cols(dn_k, inter_loc)}, 4096);
+            } else {
+                L.add(p + "moe.exp_dn_u32",  kDtypeU32,  {kNumRoutedExperts, kLatentDim, exp_word_cols(dn_k, inter_loc)}, 4096);
+                L.add(p + "moe.exp_dn_sb",   kDtypeF16,  {kNumRoutedExperts, kLatentDim}, 4096);
+            }
         }
     }
 
@@ -599,6 +625,132 @@ static bool write_kv_b_split(
     return true;
 }
 
+// Stream-pack 3D stacked experts.gate_up_proj [512, 3072, row_bytes] (non-interleaved Gate[0..1536), Up[1536..3072))
+// into per-rank [512, 2*inter_loc, row_bytes] with bounded RAM (~24 MiB/thread).
+static bool stream_pack_3d_gate_up(
+    int src_fd, uint64_t src_off, uint64_t row_bytes,
+    const std::vector<int>& fds, const std::vector<PackLayout>& layouts,
+    const std::string& dst_name)
+{
+    const size_t W = fds.size();
+    const uint64_t inter_loc = static_cast<uint64_t>(kMoeInter / W);
+    const uint64_t exp_src_bytes = static_cast<uint64_t>(2 * kMoeInter) * row_bytes;
+    const uint64_t exp_dst_bytes = static_cast<uint64_t>(2 * inter_loc) * row_bytes;
+    const uint64_t half_dst_bytes = inter_loc * row_bytes;
+    constexpr int kBatch = 8;
+    std::vector<uint8_t> buf(static_cast<size_t>(kBatch) * exp_src_bytes);
+    std::vector<uint8_t> dst_buf(static_cast<size_t>(kBatch) * exp_dst_bytes);
+
+    for (int e0 = 0; e0 < kNumRoutedExperts; e0 += kBatch) {
+        const int eb = std::min(kBatch, kNumRoutedExperts - e0);
+        if (!pread_exact(src_fd, buf.data(), static_cast<size_t>(eb) * exp_src_bytes,
+                         src_off + static_cast<uint64_t>(e0) * exp_src_bytes)) {
+            return false;
+        }
+        if (W == 1) {
+            if (!pwrite_exact(fds[0], buf.data(), static_cast<size_t>(eb) * exp_dst_bytes,
+                              layouts[0].off_of(dst_name) + static_cast<uint64_t>(e0) * exp_dst_bytes)) {
+                return false;
+            }
+            continue;
+        }
+        for (size_t r = 0; r < W; ++r) {
+            const uint64_t gate_src_off = r * half_dst_bytes;
+            const uint64_t up_src_off   = static_cast<uint64_t>(kMoeInter) * row_bytes + r * half_dst_bytes;
+            for (int i = 0; i < eb; ++i) {
+                const uint8_t* se = buf.data() + static_cast<size_t>(i) * exp_src_bytes;
+                uint8_t* de       = dst_buf.data() + static_cast<size_t>(i) * exp_dst_bytes;
+                std::memcpy(de, se + gate_src_off, static_cast<size_t>(half_dst_bytes));
+                std::memcpy(de + half_dst_bytes, se + up_src_off, static_cast<size_t>(half_dst_bytes));
+            }
+            if (!pwrite_exact(fds[r], dst_buf.data(), static_cast<size_t>(eb) * exp_dst_bytes,
+                              layouts[r].off_of(dst_name) + static_cast<uint64_t>(e0) * exp_dst_bytes)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Stream-pack 3D stacked experts.down_proj [512, 1536, total_col_bytes] -> col-sharded [512, 1536, total_col_bytes/TP]
+static bool stream_pack_3d_down_col_sharded(
+    int src_fd, uint64_t src_off, uint64_t total_col_bytes,
+    const std::vector<int>& fds, const std::vector<PackLayout>& layouts,
+    const std::string& dst_name)
+{
+    const size_t W = fds.size();
+    const uint64_t loc_col_bytes = total_col_bytes / W;
+    const uint64_t exp_src_bytes = static_cast<uint64_t>(kLatentDim) * total_col_bytes;
+    const uint64_t exp_dst_bytes = static_cast<uint64_t>(kLatentDim) * loc_col_bytes;
+    constexpr int kBatch = 8;
+    std::vector<uint8_t> buf(static_cast<size_t>(kBatch) * exp_src_bytes);
+    std::vector<uint8_t> dst_buf(static_cast<size_t>(kBatch) * exp_dst_bytes);
+
+    for (int e0 = 0; e0 < kNumRoutedExperts; e0 += kBatch) {
+        const int eb = std::min(kBatch, kNumRoutedExperts - e0);
+        if (!pread_exact(src_fd, buf.data(), static_cast<size_t>(eb) * exp_src_bytes,
+                         src_off + static_cast<uint64_t>(e0) * exp_src_bytes)) {
+            return false;
+        }
+        if (W == 1) {
+            if (!pwrite_exact(fds[0], buf.data(), static_cast<size_t>(eb) * exp_dst_bytes,
+                              layouts[0].off_of(dst_name) + static_cast<uint64_t>(e0) * exp_dst_bytes)) {
+                return false;
+            }
+            continue;
+        }
+        for (size_t r = 0; r < W; ++r) {
+            const uint64_t c_off = r * loc_col_bytes;
+            for (int i = 0; i < eb; ++i) {
+                const uint8_t* se = buf.data() + static_cast<size_t>(i) * exp_src_bytes;
+                uint8_t* de       = dst_buf.data() + static_cast<size_t>(i) * exp_dst_bytes;
+                for (int row = 0; row < kLatentDim; ++row) {
+                    std::memcpy(de + static_cast<size_t>(row) * loc_col_bytes,
+                                se + static_cast<size_t>(row) * total_col_bytes + c_off,
+                                static_cast<size_t>(loc_col_bytes));
+                }
+            }
+            if (!pwrite_exact(fds[r], dst_buf.data(), static_cast<size_t>(eb) * exp_dst_bytes,
+                              layouts[r].off_of(dst_name) + static_cast<uint64_t>(e0) * exp_dst_bytes)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Dequantize MLX/JANG 8-bit affine g64 (U32 weight [N, K/4], BF16/F16 scales & biases [N, K/64]) -> exact BF16 [N, K]
+static void dequant_affine8_g64_to_bf16(
+    const uint32_t* w_u32,
+    const uint16_t* scales, const std::string& s_dtype,
+    const uint16_t* biases, const std::string& b_dtype,
+    size_t rows, size_t K, uint16_t* dst_bf16)
+{
+    const size_t words_per_row = K / 4;
+    const size_t grps_per_row  = K / 64;
+    const bool s_f16 = (s_dtype == "F16");
+    const bool b_f16 = (b_dtype == "F16");
+    for (size_t r = 0; r < rows; ++r) {
+        const uint32_t* wr = w_u32 + r * words_per_row;
+        const uint16_t* sr = scales + r * grps_per_row;
+        const uint16_t* br = biases + r * grps_per_row;
+        uint16_t* dr       = dst_bf16 + r * K;
+        for (size_t g = 0; g < grps_per_row; ++g) {
+            const float sc = s_f16 ? f16_to_f32(sr[g]) : bf16_to_f32(sr[g]);
+            const float bi = b_f16 ? f16_to_f32(br[g]) : bf16_to_f32(br[g]);
+            const size_t w0 = g * 16;
+            const size_t k0 = g * 64;
+            for (size_t wi = 0; wi < 16; ++wi) {
+                const uint32_t word = wr[w0 + wi];
+                dr[k0 + wi * 4 + 0] = f32_to_bf16_rn(static_cast<float>( word        & 0xFFu) * sc + bi);
+                dr[k0 + wi * 4 + 1] = f32_to_bf16_rn(static_cast<float>((word >>  8) & 0xFFu) * sc + bi);
+                dr[k0 + wi * 4 + 2] = f32_to_bf16_rn(static_cast<float>((word >> 16) & 0xFFu) * sc + bi);
+                dr[k0 + wi * 4 + 3] = f32_to_bf16_rn(static_cast<float>((word >> 24) & 0xFFu) * sc + bi);
+            }
+        }
+    }
+}
+
 static bool extract_engram_stream(
     int src_fd, uint64_t src_off, uint64_t nbytes, const std::string& dst_path)
 {
@@ -673,8 +825,65 @@ int main(int argc, char** argv) {
     }
 
     bool has_dfly2 = weight_map.count("model.dfly_layers.0.input_layernorm.weight") > 0;
-    std::fprintf(stderr, "[hy41_pack] Model: %s | TP=%d | DFly2.1=%s | threads=%d | skip_engram=%d\n",
-                 model_dir.c_str(), tp, has_dfly2 ? "YES" : "NO", threads, skip_engram ? 1 : 0);
+    const bool is_jang =
+        weight_map.count("model.layers.1.mlp.experts.gate_up_proj.weight") > 0 ||
+        weight_map.count("model.layers.1.mlp.experts.gate_up_proj.tq2_packed") > 0;
+
+    // Detect per-layer expert quantization profile for JANG_4M / JANGH2 models!
+    LayerQuantTable qkinds{};
+    for (int i = 0; i < kNumLayers; ++i) { qkinds[i][0] = kExpNvfp4; qkinds[i][1] = kExpNvfp4; }
+    std::unordered_map<std::string, std::unordered_map<std::string, SafetensorInfo>> shard_hdr_cache;
+    auto get_tensor_info = [&](const std::string& tname, std::string* out_shard = nullptr) -> const SafetensorInfo* {
+        auto wit = weight_map.find(tname);
+        if (wit == weight_map.end()) return nullptr;
+        if (out_shard) *out_shard = wit->second;
+        auto& sh_map = shard_hdr_cache[wit->second];
+        if (sh_map.empty()) {
+            if (!parse_safetensors_header(model_dir + "/" + wit->second, sh_map)) return nullptr;
+        }
+        auto tit = sh_map.find(tname);
+        return (tit != sh_map.end()) ? &tit->second : nullptr;
+    };
+    if (is_jang) {
+        for (int i = 1; i < kNumLayers; ++i) {
+            const std::string pref = "model.layers." + std::to_string(i) + ".mlp.experts.";
+            for (int p = 0; p < 2; ++p) {
+                const std::string proj = (p == 0) ? "gate_up_proj" : "down_proj";
+                if (const auto* ti = get_tensor_info(pref + proj + ".tq2_packed")) {
+                    const uint64_t wc = ti->shape.back();
+                    if (wc == 96)       qkinds[i][p] = kExpJangh2;
+                    else if (wc == 144) qkinds[i][p] = kExpJangh3;
+                    else {
+                        std::fprintf(stderr, "[hy41_pack] ERROR: unsupported tq2_packed word cols %llu at L%d %s\n",
+                                     static_cast<unsigned long long>(wc), i, proj.c_str());
+                        return 1;
+                    }
+                } else if (const auto* ti = get_tensor_info(pref + proj + ".weight")) {
+                    const auto* si = get_tensor_info(pref + proj + ".scales");
+                    if (!si) {
+                        std::fprintf(stderr, "[hy41_pack] ERROR: missing scales for L%d %s\n", i, proj.c_str());
+                        return 1;
+                    }
+                    const uint64_t wc = ti->shape.back();
+                    const uint64_t gc = si->shape.back();
+                    if (wc == 192 && gc == 24)      qkinds[i][p] = kExpAffine4G64;
+                    else if (wc == 192 && gc == 48) qkinds[i][p] = kExpAffine4G32;
+                    else if (wc == 288 && gc == 24) qkinds[i][p] = kExpAffine6G64;
+                    else {
+                        std::fprintf(stderr, "[hy41_pack] ERROR: unsupported affine expert shape wc=%llu gc=%llu at L%d %s\n",
+                                     static_cast<unsigned long long>(wc), static_cast<unsigned long long>(gc), i, proj.c_str());
+                        return 1;
+                    }
+                } else {
+                    std::fprintf(stderr, "[hy41_pack] ERROR: missing expert tensor at L%d %s\n", i, proj.c_str());
+                    return 1;
+                }
+            }
+        }
+    }
+
+    std::fprintf(stderr, "[hy41_pack] Model: %s | Format=%s | TP=%d | DFly2.1=%s | threads=%d | skip_engram=%d\n",
+                 model_dir.c_str(), is_jang ? "JANG-v2" : "NVFP4-v1", tp, has_dfly2 ? "YES" : "NO", threads, skip_engram ? 1 : 0);
 
     // A skipped external table may be the only tensor in its shard.
     if (skip_engram) {
@@ -699,7 +908,7 @@ int main(int argc, char** argv) {
     std::vector<int> out_fds(tp, -1);
     std::vector<PackHeader> headers(tp); // written last, so an unfinished pack is never loadable
     for (int r = 0; r < tp; ++r) {
-        layouts[r] = build_layout(r, tp, has_dfly2);
+        layouts[r] = build_layout(r, tp, has_dfly2, is_jang, qkinds);
         std::string ppath = out_dir + "/rank" + std::to_string(r) + ".hy41";
         out_fds[r] = ::open(ppath.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         if (out_fds[r] < 0) {
@@ -712,7 +921,7 @@ int main(int argc, char** argv) {
         }
         PackHeader& hdr = headers[r];
         hdr.magic            = kPackMagic;
-        hdr.version          = kPackVersion;
+        hdr.version          = is_jang ? kPackVersionJang : kPackVersion;
         hdr.tp_rank          = static_cast<uint32_t>(r);
         hdr.tp_world         = static_cast<uint32_t>(tp);
         hdr.has_dfly2        = has_dfly2 ? 1u : 0u;
@@ -734,6 +943,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[hy41_pack] ERROR: writing engram.head_primes failed for rank %d\n", r);
             return 1;
         }
+        if (is_jang) {
+            uint8_t qk_u8[kNumLayers][2];
+            for (int i = 0; i < kNumLayers; ++i) {
+                qk_u8[i][0] = static_cast<uint8_t>(qkinds[i][0]);
+                qk_u8[i][1] = static_cast<uint8_t>(qkinds[i][1]);
+            }
+            if (!pwrite_exact(out_fds[r], qk_u8, sizeof(qk_u8), layouts[r].off_of("moe.quant_kinds"))) {
+                std::fprintf(stderr, "[hy41_pack] ERROR: writing moe.quant_kinds failed for rank %d\n", r);
+                return 1;
+            }
+        }
     }
     std::fprintf(stderr, "[hy41_pack] Per-rank pack size: %.2f GiB (%zu tensors)\n",
                  layouts[0].cur_off / double(1ULL << 30), layouts[0].descs.size());
@@ -744,8 +964,41 @@ int main(int argc, char** argv) {
     std::atomic<bool> failed{false};
     std::mutex err_mu;
 
+    std::mutex hdr_cache_mu;
+    auto read_companion_tensor = [&](const std::string& tname,
+                                     const std::string& cur_sh, int cur_fd,
+                                     const std::unordered_map<std::string, SafetensorInfo>& cur_hdr,
+                                     std::vector<uint8_t>& out_buf, std::string& out_dtype) -> bool {
+        auto wit = weight_map.find(tname);
+        if (wit == weight_map.end()) return false;
+        if (wit->second == cur_sh) {
+            auto tit = cur_hdr.find(tname);
+            if (tit == cur_hdr.end()) return false;
+            out_dtype = tit->second.dtype;
+            out_buf.resize(static_cast<size_t>(tit->second.nbytes));
+            return pread_exact(cur_fd, out_buf.data(), out_buf.size(), tit->second.data_off);
+        }
+        SafetensorInfo ti_copy;
+        {
+            std::lock_guard<std::mutex> lk(hdr_cache_mu);
+            auto& sh_map = shard_hdr_cache[wit->second];
+            if (sh_map.empty() && !parse_safetensors_header(model_dir + "/" + wit->second, sh_map)) return false;
+            auto tit = sh_map.find(tname);
+            if (tit == sh_map.end()) return false;
+            ti_copy = tit->second;
+        }
+        int sfd = ::open((model_dir + "/" + wit->second).c_str(), O_RDONLY);
+        if (sfd < 0) return false;
+        out_dtype = ti_copy.dtype;
+        out_buf.resize(static_cast<size_t>(ti_copy.nbytes));
+        bool ok = pread_exact(sfd, out_buf.data(), out_buf.size(), ti_copy.data_off);
+        ::close(sfd);
+        return ok;
+    };
+
     auto worker = [&]() {
         std::vector<uint8_t> raw_buf;
+        std::vector<uint8_t> sc_buf, bi_buf;
         std::vector<float> f32_buf;
         std::vector<uint16_t> bf16_buf;
 
@@ -800,6 +1053,61 @@ int main(int argc, char** argv) {
                     continue;
                 }
 
+                // JANG-v2: stream 3D stacked routed experts directly (bounded RAM!) and skip non-expert .scales/.biases
+                if (is_jang) {
+                    if (name.find(".mlp.experts.gate_up_proj.") != std::string::npos ||
+                        name.find(".mlp.experts.down_proj.") != std::string::npos) {
+                        size_t d1 = name.find('.', 13);
+                        int layer = std::atoi(name.substr(13, d1 - 13).c_str());
+                        std::string p = "L" + std::to_string(layer) + ".";
+                        const bool is_gu = (name.find(".experts.gate_up_proj.") != std::string::npos);
+                        const size_t last_dot = name.rfind('.');
+                        const std::string field = name.substr(last_dot + 1);
+                        bool ok_exp = true;
+                        if (is_gu) {
+                            if (field == "weight" || field == "tq2_packed") {
+                                ok_exp = stream_pack_3d_gate_up(fd, ti.data_off, ti.shape[2] * 4ULL, out_fds, layouts, p + "moe.exp_gu_u32");
+                            } else if (field == "scales") {
+                                ok_exp = stream_pack_3d_gate_up(fd, ti.data_off, ti.shape[2] * 2ULL, out_fds, layouts, p + "moe.exp_gu_sb");
+                            } else if (field == "biases") {
+                                ok_exp = stream_pack_3d_gate_up(fd, ti.data_off, ti.shape[2] * 2ULL, out_fds, layouts, p + "moe.exp_gu_bias");
+                            } else if (field == "tq2_scales") {
+                                ok_exp = stream_pack_3d_gate_up(fd, ti.data_off, 2ULL, out_fds, layouts, p + "moe.exp_gu_sb");
+                            }
+                        } else {
+                            if (field == "weight" || field == "tq2_packed") {
+                                ok_exp = stream_pack_3d_down_col_sharded(fd, ti.data_off, ti.shape[2] * 4ULL, out_fds, layouts, p + "moe.exp_dn_u32");
+                            } else if (field == "scales") {
+                                ok_exp = stream_pack_3d_down_col_sharded(fd, ti.data_off, ti.shape[2] * 2ULL, out_fds, layouts, p + "moe.exp_dn_sb");
+                            } else if (field == "biases") {
+                                ok_exp = stream_pack_3d_down_col_sharded(fd, ti.data_off, ti.shape[2] * 2ULL, out_fds, layouts, p + "moe.exp_dn_bias");
+                            } else if (field == "tq2_scales") {
+                                raw_buf.resize(static_cast<size_t>(ti.nbytes));
+                                ok_exp = pread_exact(fd, raw_buf.data(), raw_buf.size(), ti.data_off) &&
+                                         write_all_ranks(out_fds, layouts, p + "moe.exp_dn_sb", 0, raw_buf.data(), raw_buf.size());
+                            }
+                        }
+                        if (!ok_exp) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            std::fprintf(stderr, "[hy41_pack] ERROR: failed streaming 3D expert tensor %s\n", name.c_str());
+                            failed.store(true);
+                            ::close(fd);
+                            return;
+                        }
+                        tensors_packed.fetch_add(1);
+                        continue;
+                    }
+                    // Non-expert .scales / .biases are consumed alongside their companion .weight
+                    auto ends_w = [](const std::string& s, const char* suf) {
+                        size_t sl = std::strlen(suf);
+                        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+                    };
+                    if (ends_w(name, ".scales") || ends_w(name, ".biases")) {
+                        tensors_packed.fetch_add(1);
+                        continue;
+                    }
+                }
+
                 raw_buf.resize(static_cast<size_t>(ti.nbytes));
                 if (!pread_exact(fd, raw_buf.data(), raw_buf.size(), ti.data_off)) {
                     std::lock_guard<std::mutex> lk(err_mu);
@@ -810,6 +1118,27 @@ int main(int argc, char** argv) {
                 }
 
                 auto as_bf16 = [&]() -> const uint16_t* {
+                    if (ti.dtype == "U32" && is_jang && name.size() > 7 &&
+                        name.compare(name.size() - 7, 7, ".weight") == 0) {
+                        const std::string base = name.substr(0, name.size() - 7);
+                        std::string s_dt, b_dt;
+                        if (!read_companion_tensor(base + ".scales", sh, fd, hdr, sc_buf, s_dt) ||
+                            !read_companion_tensor(base + ".biases", sh, fd, hdr, bi_buf, b_dt)) {
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            std::fprintf(stderr, "[hy41_pack] ERROR: missing affine scales/biases for %s\n", name.c_str());
+                            failed.store(true);
+                            return nullptr;
+                        }
+                        const size_t rows = static_cast<size_t>(ti.shape[0]);
+                        const size_t K    = static_cast<size_t>(ti.shape[1]) * 4ULL;
+                        bf16_buf.resize(rows * K);
+                        dequant_affine8_g64_to_bf16(
+                            reinterpret_cast<const uint32_t*>(raw_buf.data()),
+                            reinterpret_cast<const uint16_t*>(sc_buf.data()), s_dt,
+                            reinterpret_cast<const uint16_t*>(bi_buf.data()), b_dt,
+                            rows, K, bf16_buf.data());
+                        return bf16_buf.data();
+                    }
                     size_t elems = (ti.dtype == "BF16" || ti.dtype == "F16") ? (ti.nbytes / 2) : (ti.nbytes / 4);
                     if (ti.dtype == "BF16") return reinterpret_cast<const uint16_t*>(raw_buf.data());
                     bf16_buf.resize(elems);

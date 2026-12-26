@@ -739,12 +739,17 @@ bool EngramProvider::init(
     if (opened == 0 && cfg.world_size <= 1) return true;
 
     if (opened > 0) {
-        // Auto-load locally owned Engram tables into UMA RAM whenever >= 22 GiB headroom remains!
+        // Auto-load locally owned Engram tables into UMA RAM whenever >= headroom remains!
         // On TP=4 (85 GiB free, 1 table = 29.5 GiB): ALL 4 tables fit 100% in RAM -> 0.00ms SSD wait!
-        // On TP=2 (60 GiB free, 2 tables): 1st table loads 100% in RAM + 4 GiB LRU for 2nd table!
+        // On TP=2 JANG_4M (~81 GiB free, 2 tables = 59 GiB): BOTH tables load 100% in RAM -> 0.00ms SSD wait!
+        // On TP=1 JANGH2 (~79 GiB free, 4 tables): 2 tables load 100% in RAM + large LRU for the other 2!
         const char* ram_env = std::getenv("HY41_ENGRAM_RAM");
         const bool allow_ram = (ram_env == nullptr || std::atoi(ram_env) != 0);
-        constexpr size_t kMinHeadroom = 22ULL << 30;
+        size_t min_headroom = 16ULL << 30;
+        if (const char* hr_env = std::getenv("HY41_ENGRAM_HEADROOM_GIB")) {
+            int hr = std::atoi(hr_env);
+            if (hr >= 6 && hr <= 64) min_headroom = static_cast<size_t>(hr) << 30;
+        }
         size_t avail = allow_ram ? query_mem_available_bytes() : 0ULL;
         int ram_cnt = 0;
         int ssd_cnt = 0;
@@ -755,7 +760,7 @@ bool EngramProvider::init(
             const bool is_my_slot = (cfg.world_size == 1) || ((s % cfg.world_size) == cfg.rank) || (opened < 4);
             struct stat st{};
             size_t fsz = (::fstat(impl_->buf_fd[s], &st) == 0 && st.st_size > 0) ? static_cast<size_t>(st.st_size) : 0ULL;
-            if (allow_ram && is_my_slot && fsz > 0 && avail >= fsz + kMinHeadroom) {
+            if (allow_ram && is_my_slot && fsz > 0 && avail >= fsz + min_headroom) {
                 std::string path = cfg.dir + "/engram_L" + std::to_string(kEngramLayerIds[s]) + ".bin";
                 if (load_engram_file_to_ram(path, fsz, impl_->ram_table[s])) {
                     impl_->ram_bytes[s] = fsz;
@@ -767,10 +772,17 @@ bool EngramProvider::init(
             }
             ++ssd_cnt;
         }
-        // If any slot remains on SSD and we have extra RAM, scale LRU dynamically (up to 6 GiB on TP=1)!
+        // If any slot remains on SSD and we have extra RAM, scale LRU dynamically (up to 16 GiB)!
         size_t active_lru_bytes = cfg.lru_bytes;
-        if (ssd_cnt > 0 && avail >= (12ULL << 30)) {
-            const size_t target_lru = (avail >= (16ULL << 30)) ? (6ULL << 30) : (4ULL << 30);
+        if (ssd_cnt > 0 && avail >= (10ULL << 30)) {
+            size_t target_lru = (avail >= (28ULL << 30)) ? (16ULL << 30)
+                              : (avail >= (20ULL << 30)) ? (10ULL << 30)
+                              : (avail >= (14ULL << 30)) ? (6ULL << 30)
+                              : (4ULL << 30);
+            if (const char* lru_env = std::getenv("HY41_ENGRAM_LRU_GIB")) {
+                int g = std::atoi(lru_env);
+                if (g >= 0 && g <= 32) target_lru = static_cast<size_t>(g) << 30;
+            }
             if (target_lru > active_lru_bytes) {
                 active_lru_bytes = target_lru;
                 const size_t per_sh = (active_lru_bytes / (kRowBytes + 48)) / Impl::kLruShards;

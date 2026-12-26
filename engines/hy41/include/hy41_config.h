@@ -100,9 +100,10 @@ inline constexpr int engram_index_of_layer(int layer) noexcept {
     return -1;
 }
 
-// Pack binary header (version 1, 4096-byte aligned payload for O_DIRECT)
+// Pack binary header (version 1 = NVFP4, version 2 = JANG_4M / JANGH2; 4096B aligned for O_DIRECT)
 inline constexpr uint64_t kPackMagic        = 0x31345948474E414AULL; // "JANGHY41"
 inline constexpr uint32_t kPackVersion      = 1u;
+inline constexpr uint32_t kPackVersionJang  = 2u;
 inline constexpr size_t   kPackAlign        = 4096ULL;
 inline constexpr uint32_t kPackMaxTensors   = 4096u;
 
@@ -112,6 +113,51 @@ enum TensorDtype : uint32_t {
     kDtypeU8    = 2, // NVFP4 packed E2M1x2 or raw bytes
     kDtypeFP8   = 3, // NVFP4 UE4M3 block-16 scales
     kDtypeI32   = 4,
+    kDtypeF16   = 5, // JANGH2 tq2_scales
+    kDtypeU32   = 6, // JANG_4M affine / JANGH2 tq2_packed 32-bit packed words
+};
+
+enum ExpertQuantKind : uint8_t {
+    kExpNvfp4      = 0, // NVFP4 E2M1 + UE4M3 block-16
+    kExpAffine4G64 = 1, // JANG_4M: 4-bit unsigned affine, g=64, BF16 scales/biases
+    kExpAffine4G32 = 2, // JANG_4M: 4-bit unsigned affine, g=32, BF16 scales/biases
+    kExpAffine6G64 = 3, // JANG_4M: 6-bit unsigned affine, g=64, BF16 scales/biases
+    kExpJangh2     = 4, // JANGH2:  2-bit OddCubicV2 + H32, F16 per-row scales
+    kExpJangh3     = 5, // JANGH2:  3-bit OddCubicV2 + H32, F16 per-row scales
+};
+
+inline constexpr bool is_affine_exp_kind(ExpertQuantKind k) noexcept {
+    return k == kExpAffine4G64 || k == kExpAffine4G32 || k == kExpAffine6G64;
+}
+inline constexpr bool is_jangh_exp_kind(ExpertQuantKind k) noexcept {
+    return k == kExpJangh2 || k == kExpJangh3;
+}
+inline constexpr uint32_t exp_word_cols(ExpertQuantKind k, uint32_t K) noexcept {
+    switch (k) {
+        case kExpAffine4G64:
+        case kExpAffine4G32: return K / 8u;
+        case kExpAffine6G64: return (K * 3u) / 16u;
+        case kExpJangh2:     return K / 16u;
+        case kExpJangh3:     return (K * 3u) / 32u;
+        default:             return K / 2u;
+    }
+}
+inline constexpr uint32_t exp_group_cols(ExpertQuantKind k, uint32_t K) noexcept {
+    switch (k) {
+        case kExpAffine4G64:
+        case kExpAffine6G64: return K / 64u;
+        case kExpAffine4G32: return K / 32u;
+        default:             return 0u;
+    }
+}
+
+// Exact OddCubicV2 (H32) codebook constants matching dealignai/jang & ds41j
+inline constexpr float kJangh2Lut[4] = {
+    -1.51044375f, -0.45283125f, 0.45283125f, 1.51044375f
+};
+inline constexpr float kJangh3Lut[8] = {
+    -2.146725f, -1.359375f, -0.746025f, -0.237075f,
+     0.237075f,  0.746025f,  1.359375f,  2.146725f
 };
 
 struct PackTensorDesc {

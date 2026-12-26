@@ -82,7 +82,7 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         if (err) *err = "Failed reading PackHeader from " + pack_path;
         return false;
     }
-    if (hdr.magic != kPackMagic || hdr.version != kPackVersion) {
+    if (hdr.magic != kPackMagic || (hdr.version != kPackVersion && hdr.version != kPackVersionJang)) {
         ::close(fd_hdr);
         if (err) *err = "Invalid magic/version in " + pack_path;
         return false;
@@ -117,6 +117,12 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         for (int s = 0; s < kNumEngramLayers; ++s)
             for (int h = 0; h < kEngramHeads; ++h)
                 engram_head_primes[s][h] = tmp[s][h];
+    }
+    uint8_t qk_u8[kNumLayers][2]{};
+    if (hdr.version == kPackVersionJang) {
+        if (auto it = by_name.find("moe.quant_kinds"); it != by_name.end()) {
+            pread_full(fd_hdr, qk_u8, sizeof(qk_u8), it->second.offset);
+        }
     }
     ::close(fd_hdr);
 
@@ -320,6 +326,7 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     };
     auto p16 = [&](const std::string& n) { return reinterpret_cast<const uint16_t*>(ptr(n)); };
     auto pf32 = [&](const std::string& n) { return reinterpret_cast<const float*>(ptr(n)); };
+    auto pu32 = [&](const std::string& n) { return reinterpret_cast<const uint32_t*>(ptr(n)); };
     auto pu8 = [&](const std::string& n) { return ptr(n); };
 
     embed_tokens  = p16("embed_tokens");
@@ -399,15 +406,29 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
             L.moe.sh_gu_w       = p16(p + "moe.sh_gu_w");
             L.moe.sh_dn_w       = p16(p + "moe.sh_dn_w");
             L.moe.combine_norm  = p16(p + "moe.combine_norm");
-            L.moe.exp_gu_w      = pu8(p + "moe.exp_gu_w");
-            L.moe.exp_gu_s      = pu8(p + "moe.exp_gu_s");
-            L.moe.exp_g_s2      = pf32(p + "moe.exp_g_s2");
-            L.moe.exp_u_s2      = pf32(p + "moe.exp_u_s2");
-            L.moe.exp_gu_in_gs  = pf32(p + "moe.exp_gu_in_gs");
-            L.moe.exp_dn_w      = pu8(p + "moe.exp_dn_w");
-            L.moe.exp_dn_s      = pu8(p + "moe.exp_dn_s");
-            L.moe.exp_dn_s2     = pf32(p + "moe.exp_dn_s2");
-            L.moe.exp_dn_in_gs  = pf32(p + "moe.exp_dn_in_gs");
+            L.moe.exp_gu_kind   = static_cast<ExpertQuantKind>(qk_u8[i][0]);
+            L.moe.exp_dn_kind   = static_cast<ExpertQuantKind>(qk_u8[i][1]);
+            if (L.moe.exp_gu_kind == kExpNvfp4) {
+                L.moe.exp_gu_w      = pu8(p + "moe.exp_gu_w");
+                L.moe.exp_gu_s      = pu8(p + "moe.exp_gu_s");
+                L.moe.exp_g_s2      = pf32(p + "moe.exp_g_s2");
+                L.moe.exp_u_s2      = pf32(p + "moe.exp_u_s2");
+                L.moe.exp_gu_in_gs  = pf32(p + "moe.exp_gu_in_gs");
+            } else {
+                L.moe.exp_gu_u32    = pu32(p + "moe.exp_gu_u32");
+                L.moe.exp_gu_sb     = p16(p + "moe.exp_gu_sb");
+                L.moe.exp_gu_bias   = p16(p + "moe.exp_gu_bias");
+            }
+            if (L.moe.exp_dn_kind == kExpNvfp4) {
+                L.moe.exp_dn_w      = pu8(p + "moe.exp_dn_w");
+                L.moe.exp_dn_s      = pu8(p + "moe.exp_dn_s");
+                L.moe.exp_dn_s2     = pf32(p + "moe.exp_dn_s2");
+                L.moe.exp_dn_in_gs  = pf32(p + "moe.exp_dn_in_gs");
+            } else {
+                L.moe.exp_dn_u32    = pu32(p + "moe.exp_dn_u32");
+                L.moe.exp_dn_sb     = p16(p + "moe.exp_dn_sb");
+                L.moe.exp_dn_bias   = p16(p + "moe.exp_dn_bias");
+            }
         }
     }
 

@@ -149,6 +149,10 @@ struct LatentMoeWeights {
     MxFp8Weight     sh_gu_full_mx;
     MxFp8Weight     sh_dn_full_mx;
 
+    // Routed Experts Quantization Kind (NVFP4, JANG_4M Affine 4b/6b, or JANGH2 OddCubicV2 2b/3b)
+    ExpertQuantKind exp_gu_kind   = kExpNvfp4;
+    ExpertQuantKind exp_dn_kind   = kExpNvfp4;
+
     // NVFP4 Routed Experts (E=512, inter_loc = 1536/TP, latent = 1536):
     // Gate+Up fused per expert: [512, 2*inter_loc, 768] U8 + [512, 2*inter_loc, 96] FP8
     const uint8_t*  exp_gu_w      = nullptr;
@@ -162,6 +166,14 @@ struct LatentMoeWeights {
     const uint8_t*  exp_dn_s      = nullptr;
     const float*    exp_dn_s2     = nullptr; // F32 [512] = 1.0f / down.weight_global_scale
     const float*    exp_dn_in_gs  = nullptr; // F32 [512] = down.input_global_scale
+
+    // JANG_4M Affine (U32 packed + BF16 scales + BF16 biases) / JANGH2 (U32 tq2_packed + F16 tq2_scales)
+    const uint32_t* exp_gu_u32    = nullptr; // [512, 2*inter_loc, words]
+    const uint16_t* exp_gu_sb     = nullptr; // Affine scales BF16 [512, 2*inter_loc, G] OR JANGH F16 [512, 2*inter_loc]
+    const uint16_t* exp_gu_bias   = nullptr; // Affine biases BF16 [512, 2*inter_loc, G] (nullptr for JANGH)
+    const uint32_t* exp_dn_u32    = nullptr; // [512, 1536, words]
+    const uint16_t* exp_dn_sb     = nullptr; // Affine scales BF16 [512, 1536, G] OR JANGH F16 [512, 1536]
+    const uint16_t* exp_dn_bias   = nullptr; // Affine biases BF16 [512, 1536, G] (nullptr for JANGH)
 };
 
 struct LayerWeights {

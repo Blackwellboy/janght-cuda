@@ -653,6 +653,62 @@ void launch_nvfp4_latent_moe_prequant(
     cudaStream_t stream);
 
 // ============================================================================
+// 4B. Blackwell JANG_4M (Affine 4b/6b) & JANGH2 (OddCubicV2+H32 2b/3b) LatentMoE
+//     - M=1:     Exact-activation 2-launch streaming GEMV (0 atomics, 0% idle!)
+//     - M=2..16: Expert-grouped exact-activation verify (100% 0-ULP == M=1!)
+//     - M>16:    Blackwell sm_121a INT8 m16n8k32.s8 TC (JANG_4M) &
+//                FP8 m16n8k32.e4m3 TC (JANGH2) extreme cold prefill!
+// ============================================================================
+
+struct JangMoeScratch {
+    // Shared with Nvfp4MoeScratch (routed grouping + d_mid + d_out_f32 + d_pair_out), plus:
+    int8_t*        d_xq        = nullptr; // [max_m * 16, max(1536, inter_loc)] INT8 or FP8 activations
+    float*         d_dx        = nullptr; // [max_m * 16, max(48, inter_loc/32)] per-group scale (or row scale)
+    float*         d_sx        = nullptr; // [max_m * 16, max(48, inter_loc/32)] per-group sum (affine bias!)
+    __nv_bfloat16* d_h32_rot   = nullptr; // [max_m * 16, max(1536, inter_loc)] H32-rotated exact BF16 (M<=16 JANGH)
+    int32_t*       d_tile_meta = nullptr; // [max_tiles * 4] work-stealing tile descriptors (e, tok0, cnt, n_tile)
+    int32_t*       d_tile_cnt  = nullptr; // [1]
+    int32_t*       d_tile_ctr  = nullptr; // [1]
+    size_t         max_tiles   = 0;
+};
+
+// DP-Prefill MoE AllGather pack for JANG_4M / JANGH2:
+// Packs [1536*2B BF16 latent (3072B) | 32B u16 route_ids | 64B f32 route_w | 16B pad] = 3184 B/tok (lossless BF16!)
+inline constexpr size_t kMoeAgPackBf16Bytes = 3184ULL;
+
+void launch_pack_moe_ag_bf16(
+    const __nv_bfloat16* d_latent_in_loc, // [M_loc, 1536]
+    const int32_t*       d_route_ids_loc, // [M_loc, 16]
+    const float*         d_route_w_loc,   // [M_loc, 16]
+    uint8_t*             d_pack_out,      // [M_loc, 3184]
+    int M_loc, int valid_loc, cudaStream_t stream);
+
+void launch_unpack_moe_ag_bf16(
+    const uint8_t* d_pack_all,    // [M_pad, 3184]
+    __nv_bfloat16* d_latent_all,  // [M_pad, 1536]
+    int32_t*       d_route_ids,   // [M_pad, 16]
+    float*         d_route_w,     // [M_pad, 16]
+    int M_pad, cudaStream_t stream);
+
+void launch_jang_latent_moe(
+    const __nv_bfloat16* d_latent_in,  // [M, 1536]
+    const int32_t*       d_route_ids,  // [M, 16]
+    const float*         d_route_w,    // [M, 16]
+    ExpertQuantKind      gu_kind,
+    const uint32_t*      d_gu_u32,
+    const uint16_t*      d_gu_sb,      // BF16 scales (affine) or F16 scales (JANGH)
+    const uint16_t*      d_gu_bias,    // BF16 biases (affine) or nullptr (JANGH)
+    ExpertQuantKind      dn_kind,
+    const uint32_t*      d_dn_u32,
+    const uint16_t*      d_dn_sb,
+    const uint16_t*      d_dn_bias,
+    __nv_bfloat16*       d_latent_out, // [M, 1536]
+    Nvfp4MoeScratch&     nv_sc,
+    JangMoeScratch&      j_sc,
+    int M, int inter_loc, float swiglu_limit,
+    cudaStream_t stream);
+
+// ============================================================================
 // 5. DFly2.1 Helpers (MTP fuse012, KV/Index share gather, Logit Correction, Confidence)
 // ============================================================================
 
