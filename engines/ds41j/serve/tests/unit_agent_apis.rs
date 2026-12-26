@@ -160,6 +160,8 @@ struct RecordingBackend {
     next_reply: Mutex<String>,
     active: Mutex<HashMap<u64, Vec<i32>>>,
     constrained_calls: Mutex<usize>,
+    /// Bytes the mask let each constrained reply begin with.
+    first_bytes: Mutex<Vec<Vec<u8>>>,
 }
 
 impl RecordingBackend {
@@ -170,6 +172,7 @@ impl RecordingBackend {
             next_reply: Mutex::new(reply.to_string()),
             active: Mutex::new(HashMap::new()),
             constrained_calls: Mutex::new(0),
+            first_bytes: Mutex::new(Vec::new()),
         })
     }
 }
@@ -211,6 +214,8 @@ impl EngineBackend for RecordingBackend {
             let rc = unsafe { cb(spec.request_id, std::ptr::null(), 0, bits.as_mut_ptr(), 512, mask_ctx) };
             assert!(rc == 0 || rc == 1);
             *self.constrained_calls.lock().unwrap() += 1;
+            let allowed = |b: &u8| (bits[(*b as usize + 10) >> 6] >> ((*b as usize + 10) & 63)) & 1 == 1;
+            self.first_bytes.lock().unwrap().push((0..=255u8).filter(allowed).collect());
         }
         self.submit(spec, prompt_tokens, images)
     }
@@ -489,4 +494,81 @@ fn test_recursive_schema_is_compiled_once_and_enforced_at_any_depth() {
     let fsm = JsonFsm::new(loops.unwrap());
     assert!(fsm.validates_full("[null,[[],null]]") && fsm.validates_full("null"));
     assert!(!fsm.validates_full("[1]"));
+}
+
+#[test]
+fn test_schema_leaves_room_for_a_tool_call() {
+    let schema = CompiledSchema::compile(&json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}));
+    let schema = schema.unwrap();
+    let tok = ModelTokenizer::builtin_fallback();
+    let vocab = 129_280usize;
+    let dsml = tok.special_token_id("｜DSML｜").unwrap();
+    let encode = |text: &str| {
+        let mut ids = Vec::new();
+        for (i, part) in text.split("｜DSML｜").enumerate() {
+            if i > 0 {
+                ids.push(dsml);
+            }
+            ids.extend_from_slice(&tok.encode_literal(part));
+        }
+        ids
+    };
+    // Index of the first token of `reply` that the mask forbids.
+    let refused = |reply: &str, thinking: bool, tools: bool| {
+        let cache = Arc::new(BitmaskLruCache::new());
+        let mut m = ConstrainedMasker::new(Arc::clone(&schema), Arc::clone(&tok), cache, thinking).with_tools(tools);
+        let ids = encode(reply);
+        let mut bits = vec![0u64; vocab.div_ceil(64)];
+        let think_end = if thinking { reply.find("</think>").unwrap() + "</think>".len() } else { 0 };
+        (0..ids.len()).find(|&i| {
+            let masked = m.fill_allowed_bitset(&ids[..i], vocab, &mut bits);
+            assert!(masked || tools || i < think_end, "unmasked at {i}: {reply}");
+            masked && (bits[ids[i] as usize >> 6] >> (ids[i] as usize & 63)) & 1 == 0
+        })
+    };
+
+    let call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for reply in [call.to_string(), format!("\n\n{call}")] {
+        assert_eq!(refused(&reply, false, true), None, "{reply}");
+        assert!(refused(&reply, false, false).is_some(), "no tools, no call: {reply}");
+    }
+    let thought = format!("let me look: {{ </think>\n\n{call}");
+    assert_eq!(refused(&thought, true, true), None);
+    for tools in [false, true] {
+        assert_eq!(refused("{\"ok\": true}", false, tools), None);
+        assert_eq!(refused("hello", false, tools), Some(0));
+        assert_eq!(refused("{\"ok\": 1}", false, tools), Some(7));
+        assert_eq!(refused("{<｜DSML｜ calls>", false, tools), Some(1));
+        assert_eq!(refused("｜DSML｜", false, tools), Some(0));
+    }
+    // Once the tag has begun it must be finished.
+    assert_eq!(refused("<{", false, true), Some(1));
+    assert_eq!(refused("<｜DSML｜ invoke", false, true), Some(3));
+}
+
+#[tokio::test]
+async fn test_tools_with_response_format_may_begin_a_call() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "{}");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let format = json!({"type": "json_object"});
+    let tools = json!([{"type": "function", "name": "f", "parameters": {"type": "object"}}]);
+    for (choice, may_call) in [("auto", true), ("none", false)] {
+        let chat = json!({
+            "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none",
+            "response_format": format, "tools": tools, "tool_choice": choice
+        });
+        let resp = json!({
+            "input": "hi", "reasoning": {"effort": "none"}, "text": {"format": format},
+            "tools": tools, "tool_choice": choice
+        });
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", resp)] {
+            assert_eq!(send_req(&st, "POST", path, Some(&body)).await.0, 200);
+            let first = backend.first_bytes.lock().unwrap().pop().unwrap();
+            assert!(first.contains(&b'{') && !first.contains(&b'a'), "{path} {choice}");
+            assert_eq!(first.contains(&b'<'), may_call, "{path} {choice}");
+        }
+    }
+    drv.shutdown();
 }

@@ -13,6 +13,7 @@
 //! - Local `$ref` into `$defs` / `definitions` (depth-bounded).
 //! - Thinking-mode passthrough (`<think>...</think>` before JSON starts).
 
+use crate::dsml::DSML_CALLS_OPEN;
 use crate::tokenizer::ModelTokenizer;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -1506,6 +1507,23 @@ pub struct ConstrainedMasker {
     think_end_id: Option<i32>,
     think_tail: String,
     consumed_tokens: usize,
+    tools_active: bool,
+    reply: ReplyKind,
+}
+
+/// With tools, a reply is the constrained JSON or a tool call: which one shows in its first bytes.
+enum ReplyKind {
+    /// What was written so far (whitespace and part of `<｜DSML｜ calls>`).
+    Undecided(Vec<u8>),
+    Json,
+    ToolCalls,
+}
+
+/// Can `reply` be, or become, a reply that opens a block of tool calls?
+fn may_open_tool_calls(reply: &[u8]) -> bool {
+    let head = reply.trim_ascii_start();
+    let open = DSML_CALLS_OPEN.as_bytes();
+    head.starts_with(open) || open.starts_with(head)
 }
 
 impl ConstrainedMasker {
@@ -1524,7 +1542,36 @@ impl ConstrainedMasker {
             think_end_id,
             think_tail: String::new(),
             consumed_tokens: 0,
+            tools_active: false,
+            reply: ReplyKind::Json,
         }
+    }
+
+    /// Let the model answer with a tool call instead of the JSON.
+    pub fn with_tools(mut self, tools_active: bool) -> Self {
+        self.tools_active = tools_active;
+        self.reply = self.new_reply();
+        self
+    }
+
+    fn new_reply(&self) -> ReplyKind {
+        if self.tools_active {
+            ReplyKind::Undecided(Vec::new())
+        } else {
+            ReplyKind::Json
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if let ReplyKind::Undecided(head) = &mut self.reply {
+            head.extend_from_slice(bytes);
+            if !may_open_tool_calls(head) {
+                self.reply = ReplyKind::Json;
+            } else if head.trim_ascii_start().starts_with(DSML_CALLS_OPEN.as_bytes()) {
+                self.reply = ReplyKind::ToolCalls;
+            }
+        }
+        let _ = self.fsm.advance_bytes(bytes);
     }
 
     /// Synchronize FSM state with newly generated tokens and write allowed vocab bitset into `out_bits`.
@@ -1533,6 +1580,7 @@ impl ConstrainedMasker {
         if generated.len() < self.consumed_tokens {
             // Rollback / reset safety
             self.fsm = JsonFsm::new(Arc::clone(self.fsm.schema()));
+            self.reply = self.new_reply();
             self.consumed_tokens = 0;
             self.think_tail.clear();
         }
@@ -1551,7 +1599,7 @@ impl ConstrainedMasker {
                             self.in_thinking = false;
                             self.think_tail.clear();
                             if !after.is_empty() {
-                                let _ = self.fsm.advance_bytes(after.as_bytes());
+                                self.feed(after.as_bytes());
                             }
                         } else if self.think_tail.len() > 32 {
                             let keep = self.think_tail.len() - 16;
@@ -1560,9 +1608,13 @@ impl ConstrainedMasker {
                         }
                     }
                 }
-            } else if let Some((bytes, is_special)) = self.tokenizer.token_bytes(tid) {
-                if !is_special && !bytes.is_empty() {
-                    let _ = self.fsm.advance_bytes(bytes);
+            } else {
+                let tok = Arc::clone(&self.tokenizer);
+                if let Some((bytes, is_special)) = tok.token_bytes(tid) {
+                    // `｜DSML｜` is a special token
+                    if !bytes.is_empty() && (!is_special || matches!(self.reply, ReplyKind::Undecided(_))) {
+                        self.feed(bytes);
+                    }
                 }
             }
         }
@@ -1570,10 +1622,28 @@ impl ConstrainedMasker {
         if self.in_thinking {
             return false; // Unrestricted while reasoning inside <think>...</think>
         }
+        if matches!(self.reply, ReplyKind::ToolCalls) {
+            return false; // The schema is for the final answer, not for a tool call
+        }
 
         let bits = self.cache.get_or_compute(&self.fsm, &self.tokenizer, vocab_size);
         let n = out_bits.len().min(bits.len());
         out_bits[..n].copy_from_slice(&bits[..n]);
+        if let ReplyKind::Undecided(head) = &self.reply {
+            if !head.trim_ascii_start().is_empty() {
+                out_bits[..n].fill(0); // the opening tag has begun: finish it
+            }
+            let mut next = head.clone();
+            for id in 0..vocab_size.min(n * 64) {
+                if let Some((bytes, _)) = self.tokenizer.token_bytes(id as i32).filter(|(b, _)| !b.is_empty()) {
+                    next.truncate(head.len());
+                    next.extend_from_slice(bytes);
+                    if !next.trim_ascii_start().is_empty() && may_open_tool_calls(&next) {
+                        out_bits[id >> 6] |= 1u64 << (id & 63);
+                    }
+                }
+            }
+        }
         true
     }
 }
