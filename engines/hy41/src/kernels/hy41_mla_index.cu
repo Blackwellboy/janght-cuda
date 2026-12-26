@@ -527,9 +527,8 @@ void k_indexer_topk_expand(
 
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t thresh_key;
-    __shared__ uint32_t gt_count;
     __shared__ uint32_t eq_limit;
-    __shared__ uint32_t out_cnt;
+    __shared__ uint32_t warp_cnt[8];
     __shared__ int32_t  sel_grp[512];
 
     if (valid_end <= hist_k) {
@@ -614,34 +613,41 @@ void k_indexer_topk_expand(
             }
             thresh_key = (prefix22 << 10) | b3;
             eq_limit = rem_k2 - acc;
-            gt_count = 0;
-            out_cnt = 0;
         }
         __syncthreads();
 
-        // Collect all strictly-greater groups + up to eq_limit equal-threshold groups
+        // Collect all strictly-greater groups + the oldest eq_limit equal-threshold groups, in ascending group order:
+        // the attention's float sums depend on the order. Same compaction as in glm54, one chunk of 256 at a time.
         const uint32_t tk = thresh_key;
-        for (int g = tid; g < valid_end; g += 256) {
-            uint32_t ord = f2ord(sr[g]);
-            if (ord > tk) {
-                uint32_t pos = atomicAdd(&out_cnt, 1u);
-                if (pos < static_cast<uint32_t>(hist_k)) sel_grp[pos] = g;
+        const int wid = tid >> 5, lane = tid & 31;
+        for (int i = tid; i < 512; i += 256) sel_grp[i] = -1;
+        auto rank_in_chunk = [&](bool v, uint32_t& total) {
+            const uint32_t b = __ballot_sync(0xFFFFFFFFu, v);
+            if (lane == 0) warp_cnt[wid] = __popc(b);
+            __syncthreads();
+            uint32_t before = __popc(b & ((1u << lane) - 1u));
+            total = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t c = warp_cnt[w];
+                if (w < wid) before += c;
+                total += c;
             }
-        }
-        __syncthreads();
-        for (int g = tid; g < valid_end; g += 256) {
-            uint32_t ord = f2ord(sr[g]);
-            if (ord == tk) {
-                uint32_t eqi = atomicAdd(&gt_count, 1u);
-                if (eqi < eq_limit) {
-                    uint32_t pos = atomicAdd(&out_cnt, 1u);
-                    if (pos < static_cast<uint32_t>(hist_k)) sel_grp[pos] = g;
-                }
-            }
-        }
-        __syncthreads();
-        for (int i = tid; i < hist_k; i += 256) {
-            if (i >= static_cast<int>(out_cnt)) sel_grp[i] = -1;
+            __syncthreads();
+            return before;
+        };
+        uint32_t ties_left = eq_limit, base_out = 0u; // the same in every thread
+        for (int base = 0; base < valid_end; base += 256) {
+            const int g = base + tid;
+            const uint32_t ord = (g < valid_end) ? f2ord(sr[g]) : 0u;
+            const bool is_eq = (g < valid_end) && (ord == tk);
+            uint32_t n_eq, n_take;
+            const uint32_t eq_rank = rank_in_chunk(is_eq, n_eq);
+            const bool take = ((g < valid_end) && (ord > tk)) || (is_eq && eq_rank < ties_left);
+            const uint32_t pos = base_out + rank_in_chunk(take, n_take);
+            if (take && pos < static_cast<uint32_t>(hist_k)) sel_grp[pos] = g;
+            ties_left -= min(ties_left, n_eq);
+            base_out += n_take;
         }
         __syncthreads();
     }

@@ -940,6 +940,53 @@ void k_moe_scatter_mcta(
     }
 }
 
+// For M > 256 the 16 expert results of a token are added in whatever order the experts finish, and float sums
+// depend on that order. The sum is exact in any order when each result is first rounded to a multiple of one
+// step per token, small enough for 24 bits to hold the largest possible sum. These two kernels find that step.
+// 1: an upper bound of |result| for each pair, from the scales alone: |weight| <= 6 * 448 * s2, |mid| <= 6 * sf * s2.
+__global__ __launch_bounds__(256)
+void k_moe_pair_bound(
+    const uint8_t* __restrict__ mid_sf,       // [M * 16, n_sf] (sorted slot order)
+    const float*   __restrict__ route_w,
+    const int32_t* __restrict__ route_ids,
+    const int32_t* __restrict__ exp_offsets,
+    const int32_t* __restrict__ sorted_pairs,
+    const float*   __restrict__ dn_s2,
+    float*         __restrict__ pair_bound,   // [M * 16]
+    int n_sf)
+{
+    const int slot = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (slot >= exp_offsets[kNumRoutedExperts]) return;
+    float sf = 0.0f;
+    for (int g = lane; g < n_sf; g += 32) sf += ue4m3_to_f32(mid_sf[static_cast<size_t>(slot) * n_sf + g]);
+    sf = warp_sum(sf);
+    if (lane == 0) {
+        const int p = sorted_pairs[slot];
+        pair_bound[p] = fabsf(route_w[p]) * dn_s2[route_ids[p]] * (6.0f * 448.0f) * (sf * 16.0f * 6.0f * kMidNvfp4S2);
+    }
+}
+
+// 2: the step of each token, a power of two with 2^24 steps >= the sum of its bounds.
+__global__ __launch_bounds__(256)
+void k_moe_sum_step(
+    const float*   __restrict__ pair_bound,
+    const int32_t* __restrict__ route_ids,
+    float*         __restrict__ sum_step,     // [M]
+    int M)
+{
+    const int m = blockIdx.x * 256 + threadIdx.x;
+    if (m >= M) return;
+    float bound = 0.0f;
+    for (int k = 0; k < kTopK; ++k) {
+        const int e = route_ids[m * kTopK + k];
+        if (e >= 0 && e < kNumRoutedExperts) bound += pair_bound[m * kTopK + k];
+    }
+    // The exponent of the bound, minus 23. Outside this range (zero, NaN, inf) any step will do.
+    sum_step[m] = (bound > 1e-28f && bound < 1e28f)
+        ? __uint_as_float((__float_as_uint(bound) & 0x7F800000u) - (23u << 23)) : 1.0f;
+}
+
 // M_TILE = 128, 2 CTAs/SM (16 warps/SM hides scattered act_fp4 gather latency -> 174ms vs 246ms!), 0 spills!
 __global__ __launch_bounds__(256, 2)
 void k_moe_tc_gu_swiglu_fp4(
@@ -1179,7 +1226,8 @@ void k_moe_tc_down_persist(
     const uint8_t* __restrict__ dn_w,
     const uint8_t* __restrict__ dn_s,
     const float*   __restrict__ dn_s2,
-    float*         __restrict__ out_f32)
+    float*         __restrict__ out_f32,
+    const float*   __restrict__ sum_step)     // [M], only without DET_PAIR
 {
     const int n_tile  = blockIdx.z * 4 + (blockIdx.x & 3);
     const int act_idx = blockIdx.y * 32 + (blockIdx.x >> 2);
@@ -1219,6 +1267,7 @@ void k_moe_tc_down_persist(
     __shared__ int32_t  s_pair[128];
     __shared__ int32_t  s_tok[128];
     __shared__ float    s_scale[128];
+    __shared__ float    s_step[128];
 
     const int lr  = tid >> 2;
     const int lc4 = tid & 3;
@@ -1244,6 +1293,10 @@ void k_moe_tc_down_persist(
                 s_pair[tid]  = p;
                 s_tok[tid]   = p >> 4;
                 s_scale[tid] = route_w[p] * sd2;
+                if constexpr (!DET_PAIR) {
+                    s_step[tid]  = sum_step[p >> 4];
+                    s_scale[tid] = s_scale[tid] / s_step[tid]; // exact, a power of two
+                }
             } else {
                 s_pair[tid]  = 0;
                 s_tok[tid]   = 0;
@@ -1341,8 +1394,9 @@ void k_moe_tc_down_persist(
                 if constexpr (DET_PAIR) {
                     *reinterpret_cast<float4*>(out_f32 + static_cast<size_t>(s_pair[h_base + ci]) * kLatentDim + n0 + c4 * 4) = v;
                 } else {
+                    const float st = s_step[h_base + ci];
                     red_add_f32x4(out_f32 + static_cast<size_t>(s_tok[h_base + ci]) * kLatentDim + n0 + c4 * 4,
-                                  v.x, v.y, v.z, v.w);
+                                  rintf(v.x) * st, rintf(v.y) * st, rintf(v.z) * st, rintf(v.w) * st);
                 }
             }
             __syncthreads();
@@ -1366,7 +1420,8 @@ void k_moe_tc_down(
     const uint8_t* __restrict__ dn_s,
     const float*   __restrict__ dn_s2,
     float*         __restrict__ out_f32,
-    int inter_loc)
+    int inter_loc,
+    const float*   __restrict__ sum_step)     // [M], only without DET_PAIR
 {
     const int n_tile  = blockIdx.z * 4 + (blockIdx.x & 3);
     const int act_idx = blockIdx.y * 32 + (blockIdx.x >> 2);
@@ -1407,6 +1462,7 @@ void k_moe_tc_down(
     __shared__ int32_t  s_pair[128];
     __shared__ int32_t  s_tok[128];
     __shared__ float    s_scale[128];
+    __shared__ float    s_step[128];
 
     const int lr  = tid >> 2;
     const int lc4 = tid & 3;
@@ -1420,6 +1476,10 @@ void k_moe_tc_down(
                 s_pair[tid]  = p;
                 s_tok[tid]   = p >> 4;
                 s_scale[tid] = route_w[p] * sd2;
+                if constexpr (!DET_PAIR) {
+                    s_step[tid]  = sum_step[p >> 4];
+                    s_scale[tid] = s_scale[tid] / s_step[tid]; // exact, a power of two
+                }
             } else {
                 s_pair[tid]  = 0;
                 s_tok[tid]   = 0;
@@ -1519,13 +1579,29 @@ void k_moe_tc_down(
                 if constexpr (DET_PAIR) {
                     *reinterpret_cast<float4*>(out_f32 + static_cast<size_t>(s_pair[h_base + ci]) * kLatentDim + n0 + c4 * 4) = v;
                 } else {
+                    const float st = s_step[h_base + ci];
                     red_add_f32x4(out_f32 + static_cast<size_t>(s_tok[h_base + ci]) * kLatentDim + n0 + c4 * 4,
-                                  v.x, v.y, v.z, v.w);
+                                  rintf(v.x) * st, rintf(v.y) * st, rintf(v.z) * st, rintf(v.w) * st);
                 }
             }
             __syncthreads();
         }
     }
+}
+
+// Returns the step of each token, kept behind the FP4 activations in d_mid (they fill 9 / 32 of it).
+const float* launch_sum_step(
+    const uint8_t* mid_sf, const int32_t* d_route_ids, const float* d_route_w, const float* d_dn_s2,
+    Nvfp4MoeScratch& sc, int M, int inter_loc, cudaStream_t stream)
+{
+    const int pairs = M * kTopK, n_sf = inter_loc >> 4;
+    const size_t used = static_cast<size_t>(mid_sf - reinterpret_cast<const uint8_t*>(sc.d_mid)) + static_cast<size_t>(pairs) * n_sf;
+    float* pair_bound = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(sc.d_mid) + ((used + 255ULL) & ~255ULL));
+    float* sum_step   = pair_bound + pairs;
+    k_moe_pair_bound<<<(pairs + 7) / 8, 256, 0, stream>>>(
+        mid_sf, d_route_w, d_route_ids, sc.d_exp_offsets, sc.d_sorted_pairs, d_dn_s2, pair_bound, n_sf);
+    k_moe_sum_step<<<(M + 255) / 256, 256, 0, stream>>>(pair_bound, d_route_ids, sum_step, M);
+    return sum_step;
 }
 
 } // namespace
@@ -1636,21 +1712,22 @@ void launch_nvfp4_latent_moe(
             d_gu_w, d_gu_s, d_g_s2, d_u_s2,
             mid_fp4, mid_sf, inter_loc, swiglu_limit);
         const dim3 dn_grid(4 * 32, (max_act + 31) / 32, (kLatentDim / 64) / 4); // 6 waves x 4 n_tiles (8.4 MiB L2!) x 32 experts
+        const float* sum_step = nullptr;
         auto run_down = [&](bool det, float* dst_f32) {
             if (det) {
                 if (inter_loc == 384)
-                    k_moe_tc_down_persist<true, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32);
+                    k_moe_tc_down_persist<true, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, nullptr);
                 else if (inter_loc == 768)
-                    k_moe_tc_down_persist<true, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32);
+                    k_moe_tc_down_persist<true, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, nullptr);
                 else
-                    k_moe_tc_down<true><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, inter_loc);
+                    k_moe_tc_down<true><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, inter_loc, nullptr);
             } else {
                 if (inter_loc == 384)
-                    k_moe_tc_down_persist<false, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32);
+                    k_moe_tc_down_persist<false, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, sum_step);
                 else if (inter_loc == 768)
-                    k_moe_tc_down_persist<false, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32);
+                    k_moe_tc_down_persist<false, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, sum_step);
                 else
-                    k_moe_tc_down<false><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, inter_loc);
+                    k_moe_tc_down<false><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, dst_f32, inter_loc, sum_step);
             }
         };
         if (M <= 256 && sc.d_pair_out) {
@@ -1658,6 +1735,7 @@ void launch_nvfp4_latent_moe(
             k_moe_det_sum16<<<dim3(kLatentDim / 256, M), 256, 0, stream>>>(sc.d_pair_out, d_latent_out, M);
             return;
         }
+        sum_step = launch_sum_step(mid_sf, d_route_ids, d_route_w, d_dn_s2, sc, M, inter_loc, stream);
         run_down(false, sc.d_out_f32);
     } else {
         k_moe_grouped_w4a16_gu<<<dim3(inter_loc / 8, max_act), 128, 0, stream>>>(
@@ -1831,20 +1909,21 @@ void launch_nvfp4_latent_moe_prequant(
     const dim3 dn_grid(4 * 32, (max_act + 31) / 32, (kLatentDim / 64) / 4);
     if (M <= 256 && sc.d_pair_out) {
         if (inter_loc == 384)
-            k_moe_tc_down_persist<true, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_pair_out);
+            k_moe_tc_down_persist<true, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_pair_out, nullptr);
         else if (inter_loc == 768)
-            k_moe_tc_down_persist<true, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_pair_out);
+            k_moe_tc_down_persist<true, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_pair_out, nullptr);
         else
-            k_moe_tc_down<true><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_pair_out, inter_loc);
+            k_moe_tc_down<true><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_pair_out, inter_loc, nullptr);
         k_moe_det_sum16<<<dim3(kLatentDim / 256, M), 256, 0, stream>>>(sc.d_pair_out, d_latent_out, M);
         return;
     }
+    const float* sum_step = launch_sum_step(mid_sf, d_route_ids, d_route_w, d_dn_s2, sc, M, inter_loc, stream);
     if (inter_loc == 384)
-        k_moe_tc_down_persist<false, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_out_f32);
+        k_moe_tc_down_persist<false, 3><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_out_f32, sum_step);
     else if (inter_loc == 768)
-        k_moe_tc_down_persist<false, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_out_f32);
+        k_moe_tc_down_persist<false, 6><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_out_f32, sum_step);
     else
-        k_moe_tc_down<false><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_out_f32, inter_loc);
+        k_moe_tc_down<false><<<dn_grid, 256, 0, stream>>>(mid_fp4, mid_sf, d_route_w, sc.d_exp_counts, sc.d_exp_offsets, sc.d_sorted_pairs, sc.d_active_exps, sc.d_num_active, d_dn_w, d_dn_s, d_dn_s2, sc.d_out_f32, inter_loc, sum_step);
 
     size_t n_out = static_cast<size_t>(M) * kLatentDim;
     k_cast_f32_to_bf16<<<(n_out + 255) / 256, 256, 0, stream>>>(sc.d_out_f32, d_latent_out, n_out);
