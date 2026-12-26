@@ -142,6 +142,16 @@ int main() {
     CHECK(g_sp.max_tokens == 2048 && g_sp.temperature == 0.7f && g_sp.top_p == 0.95f && g_sp.repetition_penalty == 1.0f && g_sp.seed == 42,
           "null settings are not the defaults: max_tokens=%d temperature=%g", g_sp.max_tokens, g_sp.temperature);
 
+    // The usual ways to turn thinking off or on.
+    for (const char* f : {R"("enable_thinking":false)", R"("enable_thinking":false,"reasoning_effort":"low")", R"("reasoning_effort":"none")", R"("chat_template_kwargs":{"enable_thinking":false})"}) {
+        p = prompt(std::string("{") + f + R"(,"messages":[{"role":"user","content":"HELLO"}]})");
+        CHECK(has(p, "<|assistant|><think></think>"), "%s did not turn thinking off: %s", f, p.c_str());
+    }
+    for (const char* f : {R"("reasoning_effort":"low")", R"("chat_template_kwargs":{"enable_thinking":true})", R"("chat_template_kwargs":{})", R"("chat_template_kwargs":7)"}) {
+        p = prompt(std::string("{") + f + R"(,"messages":[{"role":"user","content":"HELLO"}]})");
+        CHECK(has(p, "<|user|>HELLO<|assistant|><think>") && !has(p, "</think>"), "%s turned thinking off: %s", f, p.c_str());
+    }
+
     p = prompt(R"({"prompt":["Once"," upon"],"max_tokens":7})", "/v1/completions");
     CHECK(p == "Once upon" && g_sp.max_tokens == 7, "prompt list: '%s'", p.c_str());
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);

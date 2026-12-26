@@ -1285,7 +1285,17 @@ static ParsedReq parse_openai_req(const std::string& body) {
         if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
         else if (k == "model")            parse_jstr(body, i, r.model);
         else if (k == "prompt")           parse_text(body, i, r.prompt);
-        else if (k == "reasoning_effort") parse_jstr(body, i, r.reasoning_effort);
+        else if (k == "reasoning_effort") { parse_jstr(body, i, r.reasoning_effort); if (r.reasoning_effort == "none") r.enable_thinking = false; }
+        else if (k == "chat_template_kwargs") {
+            const size_t beg = i;
+            skip_jval(body, i);
+            const std::string raw = body.substr(beg, i - beg); // the parser keeps a reference
+            json_fsm::detail::JsonValue kw;
+            json_fsm::detail::JsonParser(raw).parse(kw);
+            const auto* et = kw.find("enable_thinking");
+            if (et && et->kind == json_fsm::detail::JsonValue::kBool) r.enable_thinking = et->bval;
+            if (i == beg) ++i;
+        }
         else if (k == "stream")          { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking") { r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "temperature")     { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
