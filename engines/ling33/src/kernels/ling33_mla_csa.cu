@@ -6,7 +6,7 @@
 //   - Interleaved RoPE (theta = 20,000,000) for MLA K/Q & leading-64 CSA Indexer
 //   - Exact BailingCSAIndexer (r=4 softmax-weighted pooling + LayerNorm + top-512 blocks)
 //   - Split-K Absorbed FlashMLA Decode/Verify (M <= 16, CUDA-Graph safe via d_pos_dev)
-//   - Tiled Absorbed FlashMLA Prefill (M > 16, dense <= 2052, sparse top-512 > 2052)
+//   - Tiled Absorbed FlashMLA Prefill (M > 16, dense < 2052, sparse top-512 >= 2052)
 //   - DSpark SWA-2048 non-causal bidirectional 5-token block support
 //   - Head-wise sigmoid gate (g_proj [64, 4096]) fused into V unembed!
 // ============================================================================
@@ -451,7 +451,56 @@ void k_csa_indexer_score_blocks(
     if (lane == 0) idx_scores[static_cast<size_t>(m) * max_blocks + b] = total_score;
 }
 
-// Fast top-512 block selection per token via histogram threshold + gather
+// Unsigned order of FP32 scores. Both zeros tie, NaNs rank below -infinity.
+__device__ __forceinline__ uint32_t csa_score_key(float score) {
+    const uint32_t u = __float_as_uint(score);
+    const uint32_t mag = u & 0x7fffffffu;
+    if (mag > 0x7f800000u) return 0;
+    if (mag == 0) return 0x80000000u;
+    return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
+// Keep only the bucket containing the last required score. Stop early
+// when the whole bucket fits, including any unexamined low bits.
+__device__ __forceinline__ bool csa_refine(
+    const int* hist, int shift, uint32_t& cutoff, int& need)
+{
+    for (int bin = 255; bin >= 0; --bin) {
+        const int count = hist[bin];
+        if (count >= need) {
+            cutoff |= static_cast<uint32_t>(bin) << shift;
+            return count == need;
+        }
+        need -= count;
+    }
+    return false;
+}
+
+// Each warp owns a contiguous interval. Count it first, then write using
+// prefixes from earlier intervals and lanes, independent of arrival order.
+template <bool Write>
+__device__ __forceinline__ void csa_scan_range(
+    const float* sc, int32_t* dst, int begin, int end, int lane,
+    uint32_t cutoff, int need, int& higher, int& tied)
+{
+    const uint32_t earlier = (1u << lane) - 1u;
+    for (int base = begin; base < end; base += 32) {
+        const int b = base + lane;
+        const uint32_t key = b < end ? csa_score_key(sc[b]) : 0;
+        const uint32_t gt = __ballot_sync(0xffffffffu, key > cutoff);
+        const uint32_t eq = __ballot_sync(0xffffffffu, b < end && key == cutoff);
+        if constexpr (Write) {
+            const int before = tied + __popc(eq & earlier);
+            if (key > cutoff || (b < end && key == cutoff && before < need)) {
+                const int pos = higher + __popc(gt & earlier) + min(before, need);
+                dst[pos] = b;
+            }
+        }
+        higher += __popc(gt);
+        tied += __popc(eq);
+    }
+}
+
 __global__ __launch_bounds__(256)
 void k_csa_select_topk512(
     const float*   __restrict__ idx_scores, // [M, max_blocks]
@@ -470,92 +519,43 @@ void k_csa_select_topk512(
     int32_t* dst = topk_blk + static_cast<size_t>(m) * kIdxBudgetBlocks;
     const int tid = threadIdx.x;
 
-    // 256-bin score histogram binary refinement (exact top-512 in 2 passes!)
-    __shared__ uint32_t s_hist[256];
-    __shared__ float s_min, s_max;
-    __shared__ int s_cnt;
-
-    float lmin = CUDART_INF_F, lmax = -CUDART_INF_F;
-    for (int b = tid; b < n_blks; b += 256) {
-        const float v = sc[b];
-        if (v < lmin) lmin = v;
-        if (v > lmax) lmax = v;
-    }
-    // Block min/max
-    __shared__ float sm_mn[8], sm_mx[8];
-    const int lane = tid & 31, wid = tid >> 5;
-    float wmn = lmin, wmx = lmax;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        wmn = fminf(wmn, __shfl_xor_sync(0xFFFFFFFFu, wmn, off));
-        wmx = fmaxf(wmx, __shfl_xor_sync(0xFFFFFFFFu, wmx, off));
-    }
-    if (lane == 0) { sm_mn[wid] = wmn; sm_mx[wid] = wmx; }
-    __syncthreads();
-    if (tid == 0) {
-        float mn = sm_mn[0], mx = sm_mx[0];
-        for (int i = 1; i < 8; ++i) { mn = fminf(mn, sm_mn[i]); mx = fmaxf(mx, sm_mx[i]); }
-        s_min = mn; s_max = mx;
-    }
-    __syncthreads();
-
-    float lo = s_min, hi = s_max;
-    // 2 refinement rounds narrow threshold to 1/65536 precision!
-    for (int round = 0; round < 2; ++round) {
-        s_hist[tid] = 0u;
+    // Find the exact cutoff, refining just one byte of its key per pass.
+    __shared__ int hist[256];
+    __shared__ uint32_t cutoff;
+    __shared__ int need, done;
+    if (tid == 0) { cutoff = 0; need = kIdxBudgetBlocks; }
+    uint32_t mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
         __syncthreads();
-        const float inv_r = (hi > lo) ? (255.0f / (hi - lo)) : 0.0f;
+        const uint32_t prefix = cutoff;
         for (int b = tid; b < n_blks; b += 256) {
-            const float v = sc[b];
-            if (v >= lo) {
-                int bin = (hi > lo) ? min(255, max(0, static_cast<int>((v - lo) * inv_r))) : 255;
-                atomicAdd(&s_hist[bin], 1u);
+            const uint32_t key = csa_score_key(sc[b]);
+            if ((key & mask) == prefix) {
+                const int bin = (key >> shift) & 255u;
+                atomicAdd(&hist[bin], 1);
             }
         }
         __syncthreads();
-        if (tid == 0) {
-            int acc = 0, cut = 0;
-            for (int bin = 255; bin >= 0; --bin) {
-                acc += static_cast<int>(s_hist[bin]);
-                if (acc >= kIdxBudgetBlocks) { cut = bin; break; }
-            }
-            const float step = (hi - lo) * (1.0f / 256.0f);
-            const float new_lo = lo + static_cast<float>(cut) * step;
-            const float new_hi = lo + static_cast<float>(cut + 1) * step;
-            s_min = new_lo; s_max = new_hi;
-        }
+        if (tid == 0) done = csa_refine(hist, shift, cutoff, need);
         __syncthreads();
-        lo = s_min; hi = s_max;
+        if (done) break;
+        mask |= 255u << shift;
     }
 
-    if (tid == 0) s_cnt = 0;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int begin = n_blks * warp / 8, end = n_blks * (warp + 1) / 8;
+    __shared__ int n_higher[8], n_tied[8];
+    int higher = 0, tied = 0;
+    csa_scan_range<false>(sc, dst, begin, end, lane, cutoff, need, higher, tied);
+    if (lane == 0) { n_higher[warp] = higher; n_tied[warp] = tied; }
     __syncthreads();
-
-    // Pass 1: strictly > lo
-    for (int b = tid; b < n_blks; b += 256) {
-        if (sc[b] > lo) {
-            int pos_out = atomicAdd(&s_cnt, 1);
-            if (pos_out < kIdxBudgetBlocks) dst[pos_out] = b;
-        }
+    higher = tied = 0;
+    for (int w = 0; w < warp; ++w) {
+        higher += n_higher[w];
+        tied += n_tied[w];
     }
-    __syncthreads();
-    // Pass 2: tie-break == lo up to 512
-    for (int b = tid; b < n_blks; b += 256) {
-        if (s_cnt >= kIdxBudgetBlocks) break;
-        if (sc[b] <= lo && sc[b] >= lo - 1e-6f) {
-            int pos_out = atomicAdd(&s_cnt, 1);
-            if (pos_out < kIdxBudgetBlocks) dst[pos_out] = b;
-        }
-    }
-    __syncthreads();
-    // Safety fill if fewer than 512
-    for (int b = tid; b < n_blks; b += 256) {
-        if (s_cnt >= kIdxBudgetBlocks) break;
-        if (sc[b] < lo - 1e-6f) {
-            int pos_out = atomicAdd(&s_cnt, 1);
-            if (pos_out < kIdxBudgetBlocks) dst[pos_out] = b;
-        }
-    }
+    csa_scan_range<true>(sc, dst, begin, end, lane, cutoff, need, higher, tied);
 }
 
 // ============================================================================

@@ -334,10 +334,77 @@ void k_lmoe_det_sum(const float* __restrict__ pair_out, __nv_bfloat16* __restric
     out_bf16[static_cast<size_t>(m) * kHidden + d] = __float2bfloat16_rn(sum);
 }
 
+// Down weights in the FP8 dot include a factor of 32. In unscaled
+// units the JANGT LUT and every 2/3/4-bit JANGH code are bounded by 3.
+// Use the actual quantized activation after rotation, plus the unrotated
+// outlier terms. Store by original pair so scatter order cannot affect a step.
+__global__ void k_lmoe_pair_bounds(
+    const int* offsets, const int* pairs, const float* route_w,
+    const uint8_t* fp8, const float* xs, const __nv_bfloat16* mid,
+    const float* scales, const __half* hsc, const int* oc, const __half* wo,
+    int width, int K, bool sorted, float* bounds)
+{
+    const int e = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int begin = offsets[e], end = offsets[e + 1];
+    if (begin == end) return;
+    float a = 0, b = 0;
+    for (int i = tid; i < kHidden; i += 256) {
+        const int j = e * kHidden + i;
+        a = fmaxf(a, fabsf(scales ? scales[j] : __half2float(hsc[j])));
+    }
+    if (wo && oc) {
+        for (int i = tid; i < kHidden * width; i += 256)
+            b = fmaxf(b, fabsf(__half2float(wo[e * kHidden * width + i])));
+    }
+    __shared__ float2 maxima[8];
+    a = warp_max(a); b = warp_max(b);
+    if (!lane) maxima[warp] = make_float2(a, b);
+    __syncthreads();
+    a = warp_max(maxima[lane & 7].x);
+    b = warp_max(maxima[lane & 7].y);
+    for (int j = begin + warp; j < end; j += 8) {
+        const int p = pairs[j], row = sorted ? j : p;
+        float sum = 0;
+        for (int i = lane; i < K; i += 32) {
+            __nv_fp8_e4m3 v;
+            v.__x = fp8[static_cast<size_t>(row) * K + i] & 127;
+            sum += static_cast<float>(v);
+        }
+        sum = warp_sum(sum);
+        if (!lane) {
+            float extra = 0;
+            if (oc && wo) for (int i = 0; i < width; ++i) {
+                const int col = oc[e * width + i];
+                if (col >= 0) extra += fabsf(__bfloat162float(mid[static_cast<size_t>(row) * K + col]));
+            }
+            bounds[p] = (sum * xs[row] * (3.f * a) + extra * b) * fabsf(route_w[p]);
+        }
+    }
+}
+
+__global__ void k_lmoe_sum_steps(const float* bounds, const int* ids, int E,
+                                 int M, int top_k, float2* steps) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    float total = 0;
+    for (int k = 0; k < top_k; ++k) {
+        const int p = m * top_k + k;
+        if (static_cast<unsigned>(ids[p]) < static_cast<unsigned>(E)) total += bounds[p];
+    }
+    // Reserve 1/1024 for FP32 arithmetic and up to eight half-step errors.
+    // Even the absolute sum in step units fits in 24 bits. Both powers are
+    // normal. If the bound overflows, 2^108 covers eight finite FP32 values.
+    const int exp = int(__float_as_uint(total * 1.0009765625f) >> 23);
+    const int s = exp >= 255 ? 235 : max(1, exp - 23);
+    steps[m] = make_float2(__uint_as_float(unsigned(s) << 23),
+                           __uint_as_float(unsigned(254 - s) << 23));
+}
+
 __global__ __launch_bounds__(256)
-void k_lmoe_cast_f32_bf16(const float* __restrict__ in_f32, __nv_bfloat16* __restrict__ out_bf16, size_t n) {
+void k_lmoe_cast_f32_bf16(const float* __restrict__ in_f32, __nv_bfloat16* __restrict__ out_bf16,
+                          size_t n, const float2* steps) {
     const size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (i < n) out_bf16[i] = __float2bfloat16_rn(in_f32[i]);
+    if (i < n) out_bf16[i] = __float2bfloat16_rn(in_f32[i] * steps[i / kHidden].x);
 }
 
 // ============================================================================
@@ -1604,13 +1671,14 @@ void k_lmoe_pf_fp8_down_jangt(
     const int32_t*       __restrict__ d_ocol,   const __half* __restrict__ d_wout,
     int d_wpr, int d_ocol_w, JangtDeviceConsts d_jc, const uint16_t* __restrict__ g_lut,
     float*               __restrict__ dst_f32,
-    int inter_loc, int top_k)
+    int inter_loc, int top_k, const float2* steps = nullptr)
 {
     __shared__ alignas(16) uint8_t  sA[64 * 64];   // 4 KiB
     __shared__ alignas(16) uint8_t  sB[64 * 64];   // 4 KiB
     __shared__ alignas(16) uint16_t s_lut[4096];   // 8 KiB
     __shared__ alignas(16) float    s_ep[32 * 64]; // 8 KiB (total 24 KiB -> 4 CTAs/SM!)
     __shared__ int32_t s_pair[64];
+    __shared__ float s_inv[64];
     __shared__ float   s_sc[64];
     __shared__ int32_t s_tidx;
 
@@ -1633,6 +1701,7 @@ void k_lmoe_pf_fp8_down_jangt(
             if (tid < mc) {
                 const int p = sorted_pairs[off0 + tid];
                 s_pair[tid] = p;
+                if constexpr (!DET_OUT) s_inv[tid] = steps[p / top_k].y;
                 s_sc[tid]   = x_sc_sorted[off0 + tid] * kInvFp8WScale;
             } else {
                 s_pair[tid] = -1;
@@ -1721,8 +1790,8 @@ void k_lmoe_pf_fp8_down_jangt(
                         if (n0 + lane + 32 < kHidden) dst_row[lane + 32] = s_ep[lr * 64 + lane + 32];
                     } else {
                         float* dst_row = dst_f32 + static_cast<size_t>(p / top_k) * kHidden + n0;
-                        if (n0 + lane < kHidden)      atomicAdd(dst_row + lane,      s_ep[lr * 64 + lane]);
-                        if (n0 + lane + 32 < kHidden) atomicAdd(dst_row + lane + 32, s_ep[lr * 64 + lane + 32]);
+                        if (n0 + lane < kHidden)      atomicAdd(dst_row + lane, rintf(s_ep[lr * 64 + lane] * s_inv[r]));
+                        if (n0 + lane + 32 < kHidden) atomicAdd(dst_row + lane + 32, rintf(s_ep[lr * 64 + lane + 32] * s_inv[r]));
                     }
                 }
             }
@@ -1743,12 +1812,13 @@ void k_lmoe_pf_fp8_down_jangh(
     int32_t*       __restrict__ tile_ctr,
     const uint32_t* __restrict__ d_packed, const __half* __restrict__ d_sc,
     float*         __restrict__ dst_f32,
-    int inter_loc, int top_k, bool x_is_sorted)
+    int inter_loc, int top_k, bool x_is_sorted, const float2* steps = nullptr)
 {
     __shared__ alignas(16) uint8_t sA[64 * 64];
     __shared__ alignas(16) uint8_t sB[64 * 64];
     __shared__ alignas(16) float   s_ep[32 * 64];
     __shared__ int32_t s_pair[64];
+    __shared__ float s_inv[64];
     __shared__ float   s_sc[64];
     __shared__ int32_t s_tidx;
 
@@ -1770,6 +1840,7 @@ void k_lmoe_pf_fp8_down_jangh(
             if (tid < mc) {
                 const int p = sorted_pairs[off0 + tid];
                 s_pair[tid] = p;
+                if constexpr (!DET_OUT) s_inv[tid] = steps[p / top_k].y;
                 s_sc[tid]   = x_sc[x_is_sorted ? (off0 + tid) : p] * kInvFp8WScale * route_w[p];
             } else {
                 s_pair[tid] = -1;
@@ -1876,8 +1947,8 @@ void k_lmoe_pf_fp8_down_jangh(
                         if (n0 + lane + 32 < kHidden) dst_row[lane + 32] = s_ep[lr * 64 + lane + 32];
                     } else {
                         float* dst_row = dst_f32 + static_cast<size_t>(p / top_k) * kHidden + n0;
-                        if (n0 + lane < kHidden)      atomicAdd(dst_row + lane,      s_ep[lr * 64 + lane]);
-                        if (n0 + lane + 32 < kHidden) atomicAdd(dst_row + lane + 32, s_ep[lr * 64 + lane + 32]);
+                        if (n0 + lane < kHidden)      atomicAdd(dst_row + lane, rintf(s_ep[lr * 64 + lane] * s_inv[r]));
+                        if (n0 + lane + 32 < kHidden) atomicAdd(dst_row + lane + 32, rintf(s_ep[lr * 64 + lane + 32] * s_inv[r]));
                     }
                 }
             }
@@ -2164,6 +2235,20 @@ void launch_ling33_moe(
     if (use_det) cudaMemsetAsync(sc.d_pair_out, 0, static_cast<size_t>(total_pairs) * kHidden * sizeof(float), stream);
     else         cudaMemsetAsync(sc.d_out_f32,  0, static_cast<size_t>(M) * kHidden * sizeof(float), stream);
 
+    // Gate/up finished on this stream. Down uses at most max_pairs*K
+    // bytes at the start of the double FP8 buffer. Reuse the tail for a
+    // float2 per token and a float per pair. No new device allocation.
+    static_assert(kMoeInter + sizeof(float2) + sizeof(float) <= 2 * kHidden);
+    auto* steps = reinterpret_cast<float2*>(sc.d_x_fp8 + static_cast<size_t>(sc.max_pairs) * kMoeInter);
+    auto prepare_steps = [&](bool sorted) {
+        float* bounds = reinterpret_cast<float*>(steps + M);
+        k_lmoe_pair_bounds<<<E, 256, 0, stream>>>(
+            sc.d_exp_offsets, sc.d_sorted_pairs, d_route_w, sc.d_x_fp8, sc.d_x_sc, sc.d_mid,
+            w_down.scale, reinterpret_cast<const __half*>(w_down.scale_f16), w_down.ocol,
+            reinterpret_cast<const __half*>(w_down.wout), w_down.meta.ocol_w, inter_loc, sorted, bounds);
+        k_lmoe_sum_steps<<<(M + 255) / 256, 256, 0, stream>>>(bounds, d_route_ids, E, M, top_k, steps);
+    };
+
     constexpr int kDnCtas = 144;
     if (w_down.meta.kind == kMoeJangt) {
         k_lmoe_pf_prep_jangt_fp8<<<total_pairs, 256, 0, stream>>>(
@@ -2182,11 +2267,12 @@ void launch_ling33_moe(
                     w_down.packed, w_down.scale, w_down.ocol, reinterpret_cast<const __half*>(w_down.wout),
                     w_down.words_per_row, w_down.meta.ocol_w, d_jc, d_lut, dst_f32, inter_loc, top_k);
             } else {
+                prepare_steps(true);
                 k_lmoe_pf_fp8_down_jangt<R, false><<<kDnCtas, 256, 0, stream>>>(
                     sc.d_x_fp8, sc.d_x_sc, sc.d_mid, d_route_w, sc.d_sorted_pairs,
                     sc.d_tile_meta, sc.d_tile_cnt, sc.d_tile_ctr,
                     w_down.packed, w_down.scale, w_down.ocol, reinterpret_cast<const __half*>(w_down.wout),
-                    w_down.words_per_row, w_down.meta.ocol_w, d_jc, d_lut, dst_f32, inter_loc, top_k);
+                    w_down.words_per_row, w_down.meta.ocol_w, d_jc, d_lut, dst_f32, inter_loc, top_k, steps);
             }
         };
         if (dn_rate == 0)      launch_dn(std::integral_constant<int, 0>{});
@@ -2205,10 +2291,11 @@ void launch_ling33_moe(
                     sc.d_tile_meta, sc.d_tile_cnt, sc.d_tile_ctr,
                     w_down.packed, ds, dst_f32, inter_loc, top_k, mid_is_sorted);
             } else {
+                prepare_steps(mid_is_sorted);
                 k_lmoe_pf_fp8_down_jangh<B, false><<<kDnCtas, 256, 0, stream>>>(
                     sc.d_x_fp8, sc.d_x_sc, d_route_w, sc.d_sorted_pairs,
                     sc.d_tile_meta, sc.d_tile_cnt, sc.d_tile_ctr,
-                    w_down.packed, ds, dst_f32, inter_loc, top_k, mid_is_sorted);
+                    w_down.packed, ds, dst_f32, inter_loc, top_k, mid_is_sorted, steps);
             }
         };
         if (db == 2)      launch_jh(std::integral_constant<int, 2>{});
@@ -2220,7 +2307,7 @@ void launch_ling33_moe(
         k_lmoe_det_sum<<<dim3(kHidden / 256, M), 256, 0, stream>>>(sc.d_pair_out, d_out, M, top_k);
     } else {
         const size_t n_out = static_cast<size_t>(M) * kHidden;
-        k_lmoe_cast_f32_bf16<<<static_cast<unsigned>((n_out + 255) / 256), 256, 0, stream>>>(sc.d_out_f32, d_out, n_out);
+        k_lmoe_cast_f32_bf16<<<static_cast<unsigned>((n_out + 255) / 256), 256, 0, stream>>>(sc.d_out_f32, d_out, n_out, steps);
     }
 }
 
