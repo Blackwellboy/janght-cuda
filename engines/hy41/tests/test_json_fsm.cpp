@@ -344,6 +344,10 @@ void test_enum_const_array_anyof_ref() {
     CHECK(accepts_full(sc, R"([["a","b"],["c","d"]])") && !accepts_full(sc, R"([["a"]])") &&
           !accepts_full(sc, R"([["a","b","c"]])") && !accepts_full(sc, R"([["a","b"],["c","d"],["e","f"]])"), "nested arrays are counted apart");
     CHECK(!CompiledSchema::compile(R"({"type":"array","minItems":3,"maxItems":2})", sc, &err), "minItems above maxItems is an error");
+    CHECK(CompiledSchema::compile(R"({"maxItems":1})", sc, &err), "compile maxItems without a type");
+    CHECK(accepts_full(sc, "[1]") && !accepts_full(sc, "[1,2]"), "a limit without a type means an array, as items does");
+    CHECK(CompiledSchema::compile(R"({"anyOf":[{"type":"null"},{"minItems":1,"maxItems":1}]})", sc, &err), "compile a limit inside anyOf");
+    CHECK(accepts_full(sc, "null") && accepts_full(sc, "[1]") && !accepts_full(sc, "[]") && !accepts_full(sc, "[1,2]"), "a limit inside anyOf");
 
     // anyOf / oneOf discriminated union (diverges AFTER {"kind":")
     const std::string u_schema = R"({

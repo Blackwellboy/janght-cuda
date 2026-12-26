@@ -891,7 +891,7 @@ private:
         if (schema.find("properties") || schema.find("required") || schema.find("additionalProperties")) {
             return compile_single_type("object", schema, root, ref_cache, depth, out_id, err);
         }
-        if (schema.find("items")) {
+        if (schema.find("items") || schema.find("minItems") || schema.find("maxItems")) {
             return compile_single_type("array", schema, root, ref_cache, depth, out_id, err);
         }
 
