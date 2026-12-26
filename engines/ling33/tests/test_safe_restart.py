@@ -67,7 +67,11 @@ HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Healthy).
         (pack / "saved").rename(rank)
         rank.write_bytes(header)
         assert run("restart", cwd=other).returncode and old.poll() is None
-        rank.write_bytes(header.ljust(12288, b"\0"))
+        # A good pack behind a link, and a program folder relative to the first start.
+        (pack / "real").write_bytes(header.ljust(12288, b"\0"))
+        rank.unlink()
+        rank.symlink_to("real")
+        env["LING33_BIN_DIR"] = "."
         waiter = threading.Thread(target=old.wait)
         waiter.start()
         start = time.monotonic()
