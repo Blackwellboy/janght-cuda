@@ -48,11 +48,14 @@ def test_stop_in_call():
 
 
 def test_client_leaves_during_call():
-    call = [OPEN, *b"weather\n", -500, *b"a" * 500]
+    call = [OPEN, *b"weather\n", -1000, *b"a" * 500]
     with server(*([call] * 3)) as srv:
         for n, route in enumerate(ROUTES, 1):
             sock = post(srv, route, dict(ROUTES[route], stream=True, enable_thinking=False))
-            sock.recv(1)  # the stream has started
+            for _ in range(100):  # leave during the pause, not before the reply is begun
+                if (srv.path / "prompts").exists() and len(srv.prompts()) == n:
+                    break
+                time.sleep(.03)
             sock.close()
             assert generated(srv, n) < 100, (route, "kept generating for a client that has left")
 
