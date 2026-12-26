@@ -14,6 +14,8 @@
 #include <sstream>
 #include <unordered_map>
 
+#include "hy41_unicode.h"
+
 namespace hy41::server {
 namespace {
 
@@ -141,85 +143,93 @@ static const ByteLevelTables& bl_tables() {
     return t;
 }
 
-static bool is_ascii_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-static bool is_ascii_digit(unsigned char c)  { return (c >= '0' && c <= '9'); }
-static bool is_ascii_punct(unsigned char c)  { return (c >= 33 && c <= 126) && !is_ascii_letter(c) && !is_ascii_digit(c); }
+static uint8_t char_kind(uint32_t cp) {
+    if (cp < 0x80) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return kLetter;
+        if (cp >= '0' && cp <= '9') return kNumber;
+        return cp > 32 && cp < 127 ? kPunct : kOther;
+    }
+    const auto* it = std::upper_bound(std::begin(kCharRanges), std::end(kCharRanges), cp,
+                                      [](uint32_t c, const CharRange& r) { return c < r.first; });
+    return it != std::begin(kCharRanges) && cp <= it[-1].last ? it[-1].kind : kOther;
+}
 
-// Fast pre-tokenization matching Hy4.1's Split(digits{1,3} | CJK | word/punct/ws)
+static bool is_space(uint32_t cp) {
+    return (cp >= 9 && cp <= 13) || cp == ' ' || cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+           cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+
+// The three Split rules of Hy4.1's tokenizer.json, one after the other:
+//   1. \p{N}{1,3}
+//   2. [一-龥\u3040-ゟ゠-ヿ]+
+//   3. [!-/:-@\[-`{-~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 static std::vector<std::string> pretokenize_plain(const std::string& text) {
+    struct Char { uint32_t cp; size_t at; uint8_t kind; };
+    std::vector<Char> ch;
+    ch.reserve(text.size() + 1);
+    for (size_t i = 0; i < text.size();) {
+        const auto b = static_cast<unsigned char>(text[i]);
+        size_t len = b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+        uint32_t cp = len == 1 ? b : b & (0x7F >> len);
+        for (size_t k = 1; k < len; ++k) {
+            const auto c = i + k < text.size() ? static_cast<unsigned char>(text[i + k]) : 0;
+            if ((c & 0xC0) != 0x80) { len = 1; break; }
+            cp = cp << 6 | (c & 0x3F);
+        }
+        if (len == 1 && b >= 0x80) cp = 0xFFFD; // a stray byte, kept as it is
+        ch.push_back({cp, i, char_kind(cp)});
+        i += len;
+    }
+    const size_t n = ch.size();
+    ch.push_back({0, text.size(), kOther});
+
     std::vector<std::string> out;
-    const size_t n = text.size();
-    size_t i = 0;
-    while (i < n) {
-        unsigned char c = static_cast<unsigned char>(text[i]);
-        // 1. 1..3 ASCII digits
-        if (is_ascii_digit(c)) {
-            size_t j = i;
-            while (j < n && j - i < 3 && is_ascii_digit(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
+    auto add = [&](size_t from, size_t to) {
+        if (to > from) out.push_back(text.substr(ch[from].at, ch[to].at - ch[from].at));
+    };
+    auto cjk = [&](size_t i) {
+        return (ch[i].cp >= 0x4E00 && ch[i].cp <= 0x9FA5) || (ch[i].cp >= 0x3040 && ch[i].cp <= 0x30FF);
+    };
+    auto newline = [&](size_t i) { return ch[i].cp == '\r' || ch[i].cp == '\n'; };
+    auto word = [&](size_t i) { return ch[i].kind == kLetter || ch[i].kind == kMark; };
+
+    // Rule 3 at position i of a stretch that ends at end. Returns where the match ends, or i.
+    auto match = [&](size_t i, size_t end) {
+        auto run = [&](size_t j, auto&& in) { while (j < end && in(j)) ++j; return j; };
+        auto ascii_letter = [&](size_t j) { return ch[j].cp < 0x80 && ch[j].kind == kLetter; };
+        auto punct = [&](size_t j) { return ch[j].kind == kPunct; };
+        if (ch[i].cp < 0x80 && punct(i)) {
+            const size_t j = run(i + 1, ascii_letter);
+            if (j > i + 1) return j;
         }
-        // 2. Newline run
-        if (c == '\r' || c == '\n') {
-            size_t j = i;
-            while (j < n && (text[j] == '\r' || text[j] == '\n')) ++j;
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        // 3. Space + word (GPT-2 / Hy4 style ` word`)
-        if (c == ' ' && i + 1 < n && is_ascii_letter(static_cast<unsigned char>(text[i + 1]))) {
-            size_t j = i + 2;
-            while (j < n && is_ascii_letter(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        // 4. Plain ASCII word
-        if (is_ascii_letter(c)) {
-            size_t j = i + 1;
-            while (j < n && is_ascii_letter(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        // 5. Space + punct or punct run
-        if (c == ' ' && i + 1 < n && is_ascii_punct(static_cast<unsigned char>(text[i + 1]))) {
-            size_t j = i + 2;
-            while (j < n && is_ascii_punct(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        if (is_ascii_punct(c)) {
-            size_t j = i + 1;
-            while (j < n && is_ascii_punct(static_cast<unsigned char>(text[j]))) ++j;
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        // 6. Whitespace run
-        if (c == ' ' || c == '\t') {
-            size_t j = i + 1;
-            while (j < n && (text[j] == ' ' || text[j] == '\t')) ++j;
-            if (j < n && j - i > 1 && text[j - 1] == ' ' &&
-                (is_ascii_letter(static_cast<unsigned char>(text[j])) || is_ascii_punct(static_cast<unsigned char>(text[j])))) {
-                --j; // keep leading space for next word!
-            }
-            out.push_back(text.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        // 7. Non-ASCII UTF-8 sequence (CJK / Unicode)
+        const bool lead = !newline(i) && ch[i].kind != kLetter && !punct(i) && i + 1 < end && word(i + 1);
+        if (lead || word(i)) return run(i + lead, word);
+        const size_t p = i + (ch[i].cp == ' ');
+        if (p < end && punct(p)) return run(run(p, punct), newline);
+        const size_t ws = run(i, [&](size_t j) { return is_space(ch[j].cp); });
+        for (size_t j = ws; j > i; --j)
+            if (newline(j - 1)) return j;
+        return ws < end && ws - i > 1 ? ws - 1 : ws; // the last space goes with the next word
+    };
+
+    for (size_t i = 0; i < n;) {
         size_t j = i;
-        while (j < n && static_cast<unsigned char>(text[j]) >= 0x80) {
-            unsigned char b = static_cast<unsigned char>(text[j]);
-            size_t clen = (b < 0xE0) ? 2 : ((b < 0xF0) ? 3 : 4);
-            j = std::min(n, j + clen);
+        if (ch[i].kind == kNumber) {
+            while (j < n && j - i < 3 && ch[j].kind == kNumber) ++j;
+            add(i, j);
+        } else {
+            const bool in_cjk = cjk(i);
+            while (j < n && ch[j].kind != kNumber && cjk(j) == in_cjk) ++j;
+            size_t rest = i; // characters that no rule matches stay together
+            for (size_t k = i; k < j;) {
+                const size_t e = match(k, j);
+                if (e == k) { ++k; continue; }
+                add(rest, k);
+                add(k, e);
+                rest = k = e;
+            }
+            add(rest, j);
         }
-        if (j == i) ++j;
-        out.push_back(text.substr(i, j - i));
         i = j;
     }
     return out;
