@@ -2861,6 +2861,8 @@ int main(int argc, char** argv) {
 
     std::mutex eng_mu;
     std::atomic<int> active_conns{0};
+    std::mutex conns_mu;
+    std::vector<int> conns; // a second descriptor of every open connection, to end it at the stop
     const timeval io_timeout{g_client_timeout_sec, 0};
     while (!g_stop.load()) {
         pollfd pf{lfd, POLLIN, 0};
@@ -2874,14 +2876,26 @@ int main(int argc, char** argv) {
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         active_conns.fetch_add(1, std::memory_order_relaxed);
-        std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns]() {
+        std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns, &conns_mu, &conns]() {
+            const int fd2 = ::dup(cfd);
+            { std::lock_guard<std::mutex> lk(conns_mu); conns.push_back(fd2); }
             handle_client(cfd, eng, tok, eng_mu, model_name);
+            {
+                std::lock_guard<std::mutex> lk(conns_mu);
+                conns.erase(std::find(conns.begin(), conns.end(), fd2));
+                ::close(fd2);
+            }
             active_conns.fetch_sub(1, std::memory_order_relaxed);
         }).detach();
     }
 
     ::close(lfd);
-    while (active_conns.load(std::memory_order_relaxed) > 0) {
+    // After 2 s, end what is left: a silent client, or a reply stuck in send(), would hold up the stop for 30 s.
+    for (int w = 0; active_conns.load(std::memory_order_relaxed) > 0; ++w) {
+        if (w >= 200) {
+            std::lock_guard<std::mutex> lk(conns_mu);
+            for (int fd : conns) ::shutdown(fd, SHUT_RDWR);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     glm54_engine_close(eng);

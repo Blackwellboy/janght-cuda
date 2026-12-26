@@ -167,9 +167,9 @@ int main() {
     auto stops = [&](const char* when) {
         ::kill(pid, SIGTERM);
         int st = 0, waited = 0;
-        while (::waitpid(pid, &st, WNOHANG) == 0 && waited++ < 30) ::usleep(100000);
-        CHECK(waited < 30 && WIFEXITED(st) && WEXITSTATUS(st) == 0, "still running 3 s after SIGTERM %s", when);
-        if (waited >= 30) { ::kill(pid, SIGKILL); ::waitpid(pid, &st, 0); }
+        while (::waitpid(pid, &st, WNOHANG) == 0 && waited++ < 40) ::usleep(100000);
+        CHECK(waited < 40 && WIFEXITED(st) && WEXITSTATUS(st) == 0, "still running 4 s after SIGTERM %s", when);
+        if (waited >= 40) { ::kill(pid, SIGKILL); ::waitpid(pid, &st, 0); }
     };
     CHECK(healthy(port), "server did not start");
     const int idle = dial(port); // connects and says nothing, like a browser's spare connection
@@ -187,6 +187,12 @@ int main() {
     pid = start();
     CHECK(healthy(port), "server did not start again");
     stops("while idle");
+    pid = start();
+    CHECK(healthy(port), "server did not start again");
+    const int silent = dial(port); // the server waits up to 30 s for its request
+    ::usleep(100000);
+    stops("while a client is silent");
+    ::close(silent);
 
     // A client that left, then one that stopped reading: the next request must get its turn.
     ::setenv("GLM54_SSE_PACE_MS", "0", 1);
