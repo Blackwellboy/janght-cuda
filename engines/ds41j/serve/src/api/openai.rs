@@ -288,11 +288,14 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         .await
         {
             Ok(gen) => {
-                let parsed = parse_assistant_output(
+                let mut parsed = parse_assistant_output(
                     &gen.raw_text,
                     encoded.output_starts_in_thinking,
                     encoded.tools_active,
                 );
+                if gen.matched_stop.is_none() {
+                    parsed.show_unfinished_call();
+                }
                 let finish_reason = openai_finish_reason(
                     gen.matched_stop.is_some(),
                     parsed.truncated_tool_call,

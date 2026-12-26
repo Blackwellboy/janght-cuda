@@ -987,6 +987,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return !aborted_disconnect && matched_stop.empty();
             });
         }
+        if (!pending_call.empty()) span = std::move(pending_call); // the reply ended inside a call: show it as text
         if (aborted_disconnect) return false;
         finish(matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens);
         return flush();
@@ -1128,6 +1129,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released, true);
                 return release_to(safe) && matched_stop.empty();
             });
+            full_raw += pending_call; // the reply ended inside a call: show it as text
             if (!aborted_disconnect && released < full_raw.size()) release_to(full_raw.size());
             // The pending bytes are an unfinished code point at the token limit.
             full_raw.resize(finished_utf8_size(full_raw));
@@ -1206,6 +1208,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return matched_stop.empty();
             });
         }
+        full_raw += pending_call; // the reply ended inside a call: show it as text
         if (aborted_disconnect) { ::close(fd); return; }
 
         const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;

@@ -15,12 +15,14 @@ def weather(city):
 
 def test_tools():
     first, second = weather("東京"), weather("Oslo")
+    unfinished = "<tool_call>" + bytes(first[1:-1]).decode()
     cases = [
         ([*b"Fine", EOS], False, {}, "Fine", [], "stop"),
         ([*b"Sure", *first, EOS], False, {}, "Sure", ["東京"], "tool_calls"),
         ([*b"plan", THINK_END, *first, *second, EOS], True, {}, "", ["東京", "Oslo"], "tool_calls"),
         ([*first, THINK_END, *b"Done", EOS], True, {}, "Done", [], "stop"),
-        ([*first, EOS], False, {"max_tokens": len(first) - 1}, "", [], "length"),
+        ([*first, EOS], False, {"max_tokens": len(first) - 1}, unfinished, [], "length"),
+        ([*first, *second, EOS], False, {"max_tokens": len(first) + 20}, "<tool_call>weather\n<arg_key>ci", ["東京"], "tool_calls"),
         ([*b"Fine", EOS], False, {"tool_choice": "none"}, "Fine", [], "stop"),
         ([*b"Fine", EOS], False, {"tools": []}, "Fine", [], "stop"),
     ]
