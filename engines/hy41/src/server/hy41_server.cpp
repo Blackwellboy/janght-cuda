@@ -535,7 +535,7 @@ struct ServerState {
                 [&](int32_t id) { return tok.is_special_token(id); },
                 tok.eos_id(),
                 think_end_id,
-                {"</think:opensource>", "</think>"});
+                {"</think:opensource>"}); // this model's only one: a plain </think> is text it thinks about
         });
         return vocab_index;
     }
