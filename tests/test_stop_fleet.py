@@ -36,3 +36,17 @@ with tempfile.TemporaryDirectory() as folder:
             expected = [f"{prefix}{i}" for i in range(4)] if prefix else []
             assert targets == expected, (family, targets)
         print(f"{family} stop targets passed")
+
+        if family == "kimi":
+            continue  # has no restart
+        (tmp / "scripts/start_cluster.sh").write_text('printf "%s\\n" "$@" > "$HOME/started"\n')
+        given = ["--model", "a model", "--fleet", str(chosen)]
+        for args, prefix, started in ((given, "chosen", given), ([], "chosen", given),   # without options: those of the last start
+                                      (["--model", "x"], "default", ["--model", "x"])):
+            log.write_text("")
+            result = sp.run(["bash", tmp / name, "restart", *args], cwd=tmp, env=env, text=True, capture_output=True, timeout=5)
+            assert result.returncode == 0, (family, result.stderr)
+            assert log.read_text().splitlines() == [f"{prefix}{i}" for i in range(4)], (family, args, log.read_text())
+            assert (tmp / "started").read_text().splitlines() == started, (family, args)
+        (tmp / ".last_start_args").unlink()
+        print(f"{family} restart targets passed")
