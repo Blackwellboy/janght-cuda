@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -52,7 +54,10 @@ struct Ling33Engine::DsparkWorkspace {
     float*   d_slot_log = nullptr;      // [vocab_loc]
     float*   d_max_val  = nullptr;      // [1]
     int32_t* d_max_id   = nullptr;      // [1]
-    float*   d_conf     = nullptr;      // [1]
+    float*   d_conf     = nullptr;      // [kDsparkBlockSize]
+    int32_t* d_chain    = nullptr;      // [kDsparkBlockSize + 1] (zero-sync TP=1 chain!)
+    float*   d_part_val = nullptr;      // [192]
+    int32_t* d_part_id  = nullptr;      // [192]
 
     // Host staging
     std::vector<float> h_logits_loc;
@@ -62,6 +67,7 @@ struct Ling33Engine::DsparkWorkspace {
     void destroy() {
         auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         for (int L = 0; L < kDsparkLayers; ++L) freep(d_kv_ring[L]);
+        freep(d_part_id); freep(d_part_val); freep(d_chain);
         freep(d_conf); freep(d_max_id); freep(d_max_val);
         freep(d_slot_log); freep(d_logits); freep(d_prev_tok); freep(d_blk_toks);
         freep(d_pre_h); freep(d_moe_out); freep(d_sh_out); freep(d_sh_mid); freep(d_sh_gu);
@@ -100,7 +106,10 @@ bool Ling33Engine::dspark_init(std::string* err) {
     alloc_ok &= ok(cudaMalloc(&dw->d_slot_log, static_cast<size_t>(vl) * sizeof(float)));
     alloc_ok &= ok(cudaMalloc(&dw->d_max_val,  sizeof(float)));
     alloc_ok &= ok(cudaMalloc(&dw->d_max_id,   sizeof(int32_t)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_conf,     sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_conf,     static_cast<size_t>(kDsparkBlockSize) * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_chain,    static_cast<size_t>(kDsparkBlockSize + 1) * sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_part_val, 192 * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_part_id,  192 * sizeof(int32_t)));
 
     if (!alloc_ok) {
         dw->destroy();
@@ -260,9 +269,10 @@ bool Ling33Engine::dspark_propose(
         kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_sh_mid, dl.sh_dn_fp8, dl.sh_dn_bf16, dw->d_sh_out, B, stream_);
 
         kernels::launch_moe_router(
-            dw->d_norm, dl.router_w, dl.router_bias,
+            mxfp8_ws_.cublas,
+            dw->d_norm, dl.router_w, dl.router_bias, moe_sc_.d_router_logits,
             moe_sc_.d_route_ids, moe_sc_.d_route_w,
-            B, kDsparkExperts, kDsparkTopK, /*n_groups=*/1, /*topk_groups=*/1, 1.0f, stream_);
+            B, kDsparkExperts, kDsparkTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_);
         kernels::launch_ling33_moe(
             dw->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
             dl.exp_gate, dl.exp_up, dl.exp_down,
@@ -280,67 +290,99 @@ bool Ling33Engine::dspark_propose(
     kernels::launch_q8_lm_head(dw->d_norm, weights_.lm_head_q8, dw->d_logits, B, stream_);
 
     // 4. Autoregressive Markov + Confidence decoding across draft slots s = 0 .. K-1
-    //    (Slot s predicts draft[s] from base logits[s] + markov(prev_tok))
-    int32_t prev_tok = anchor_tok;
+    //    sample_from_anchor = true: ALL 5 block positions [0..4] predict draft[0..4]!
+    //    Row 0 (anchor_tok) predicts draft[0] with markov(anchor_tok);
+    //    Row s (gMASK)      predicts draft[s] with markov(draft[s-1]).
     const int vl = weights_.vocab_loc;
 
-    for (int s = 0; s < K; ++s) {
-        // Copy base logits[s] -> d_slot_log & add VanillaMarkov residual
-        cudaMemcpyAsync(dw->d_slot_log, dw->d_logits + static_cast<size_t>(s) * vl,
-                        static_cast<size_t>(vl) * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
-        cudaMemcpyAsync(dw->d_prev_tok, &prev_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        kernels::launch_dspark_markov_add(dw->d_slot_log, dw->d_prev_tok, ds.markov_w1, ds.markov_w2, 1, vl, stream_);
-
-        // Confidence check on slots s >= 1 (always draft at least 1 token!)
-        float conf = 1.0f;
-        if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && ds.conf_proj) {
-            kernels::launch_dspark_confidence(
-                dw->d_pre_h + static_cast<size_t>(s) * kHidden,
-                dw->d_prev_tok, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf, 1, stream_);
-            cudaMemcpyAsync(&conf, dw->d_conf, sizeof(float), cudaMemcpyDeviceToHost, stream_);
-        }
-
-        int32_t tok = 0;
-        if (temperature <= 0.0f && out_draft_probs == nullptr) {
-            kernels::launch_argmax_f32_local(dw->d_slot_log, dw->d_max_val, dw->d_max_id, 1, vl, weights_.vocab_start, stream_);
-            float lv = 0.0f; int32_t li = 0;
-            cudaMemcpyAsync(&lv, dw->d_max_val, 4, cudaMemcpyDeviceToHost, stream_);
-            cudaMemcpyAsync(&li, dw->d_max_id,  4, cudaMemcpyDeviceToHost, stream_);
-            cudaStreamSynchronize(stream_);
-            if (comm_.is_distributed()) {
-                struct { float v; int32_t i; } loc{lv, li}, peer{};
-                comm_.exchange_small(&loc, &peer, sizeof(loc));
-                tok = (peer.v > loc.v || (peer.v == loc.v && peer.i < loc.i)) ? peer.i : loc.i;
-            } else {
-                tok = li;
+    // Zero-Sync TP=1 Greedy Fast Path: runs ALL K slots asynchronously on GPU with 0 D2D copies and 1 final 40B sync!
+    if (!comm_.is_distributed() && temperature <= 0.0f && out_draft_probs == nullptr) {
+        cudaMemcpyAsync(dw->d_chain, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        const bool do_conf = (cfg_.dspark_conf_stop > 0.0f && ds.conf_proj != nullptr);
+        for (int s = 0; s < K; ++s) {
+            if (s >= 1 && do_conf) {
+                kernels::launch_dspark_confidence(
+                    dw->d_pre_h + static_cast<size_t>(s) * kHidden,
+                    dw->d_chain + s, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf + s, 1, stream_);
             }
-        } else {
-            cudaMemcpyAsync(dw->h_logits_loc.data(), dw->d_slot_log, static_cast<size_t>(vl) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-            cudaStreamSynchronize(stream_);
-            if (comm_.is_distributed()) {
-                std::vector<float> peer_log(vl);
-                comm_.exchange_small(dw->h_logits_loc.data(), peer_log.data(), static_cast<size_t>(vl) * sizeof(float));
+            kernels::launch_dspark_markov_argmax_fused(
+                dw->d_logits + static_cast<size_t>(s) * vl,
+                dw->d_chain + s, ds.markov_w1, ds.markov_w2,
+                dw->d_part_val, dw->d_part_id, dw->d_chain + (s + 1),
+                vl, weights_.vocab_start, stream_);
+        }
+        int32_t h_chain[kDsparkBlockSize + 1]{};
+        float   h_conf[kDsparkBlockSize]{};
+        cudaMemcpyAsync(h_chain, dw->d_chain, static_cast<size_t>(K + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        if (do_conf) {
+            cudaMemcpyAsync(h_conf, dw->d_conf, static_cast<size_t>(K) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        }
+        cudaStreamSynchronize(stream_);
+        for (int s = 0; s < K; ++s) {
+            if (s >= 1 && do_conf && h_conf[s] < cfg_.dspark_conf_stop) break;
+            const int32_t tok = h_chain[s + 1];
+            out_draft_toks.push_back(tok);
+            if (is_stop_token(tok)) break;
+        }
+    } else {
+        int32_t prev_tok = anchor_tok;
+        for (int s = 0; s < K; ++s) {
+            const int row_idx = s;
+            cudaMemcpyAsync(dw->d_slot_log, dw->d_logits + static_cast<size_t>(row_idx) * vl,
+                            static_cast<size_t>(vl) * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(dw->d_prev_tok, &prev_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            kernels::launch_dspark_markov_add(dw->d_slot_log, dw->d_prev_tok, ds.markov_w1, ds.markov_w2, 1, vl, stream_);
+
+            float conf = 1.0f;
+            if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && ds.conf_proj) {
+                kernels::launch_dspark_confidence(
+                    dw->d_pre_h + static_cast<size_t>(row_idx) * kHidden,
+                    dw->d_prev_tok, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf, 1, stream_);
+                cudaMemcpyAsync(&conf, dw->d_conf, sizeof(float), cudaMemcpyDeviceToHost, stream_);
+            }
+
+            int32_t tok = 0;
+            if (temperature <= 0.0f && out_draft_probs == nullptr) {
+                kernels::launch_argmax_f32_local(dw->d_slot_log, dw->d_max_val, dw->d_max_id, 1, vl, weights_.vocab_start, stream_);
+                float lv = 0.0f; int32_t li = 0;
+                cudaMemcpyAsync(&lv, dw->d_max_val, 4, cudaMemcpyDeviceToHost, stream_);
+                cudaMemcpyAsync(&li, dw->d_max_id,  4, cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                if (comm_.is_distributed()) {
+                    struct { float v; int32_t i; } loc{lv, li}, peer{};
+                    comm_.exchange_small(&loc, &peer, sizeof(loc));
+                    tok = (peer.v > loc.v || (peer.v == loc.v && peer.i < loc.i)) ? peer.i : loc.i;
+                } else {
+                    tok = li;
+                }
+            } else {
+                cudaMemcpyAsync(dw->h_logits_loc.data(), dw->d_slot_log, static_cast<size_t>(vl) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                if (comm_.is_distributed()) {
+                    std::vector<float> peer_log(vl);
+                    comm_.exchange_small(dw->h_logits_loc.data(), peer_log.data(), static_cast<size_t>(vl) * sizeof(float));
+                    if (cfg_.rank == 0) {
+                        std::memcpy(dw->h_logits_full.data(),      dw->h_logits_loc.data(), vl * sizeof(float));
+                        std::memcpy(dw->h_logits_full.data() + vl, peer_log.data(),         vl * sizeof(float));
+                    }
+                } else {
+                    std::memcpy(dw->h_logits_full.data(), dw->h_logits_loc.data(), vl * sizeof(float));
+                }
                 if (cfg_.rank == 0) {
-                    std::memcpy(dw->h_logits_full.data(),      dw->h_logits_loc.data(), vl * sizeof(float));
-                    std::memcpy(dw->h_logits_full.data() + vl, peer_log.data(),         vl * sizeof(float));
+                    sampling_probs(dw->h_logits_full.data(), kVocab, temperature, -1, top_p, dw->h_probs.data());
+                    tok = draw_token(dw->h_probs.data(), kVocab, rng_state);
+                    if (out_draft_probs) {
+                        out_draft_probs->insert(out_draft_probs->end(), dw->h_probs.begin(), dw->h_probs.end());
+                    }
                 }
-            } else {
-                std::memcpy(dw->h_logits_full.data(), dw->h_logits_loc.data(), vl * sizeof(float));
+                if (comm_.is_distributed()) comm_.bcast_ctrl(&tok, sizeof(tok));
             }
-            if (cfg_.rank == 0) {
-                sampling_probs(dw->h_logits_full.data(), kVocab, temperature, -1, top_p, dw->h_probs.data());
-                tok = draw_token(dw->h_probs.data(), kVocab, rng_state);
-                if (out_draft_probs) {
-                    out_draft_probs->insert(out_draft_probs->end(), dw->h_probs.begin(), dw->h_probs.end());
-                }
-            }
-            if (comm_.is_distributed()) comm_.bcast_ctrl(&tok, sizeof(tok));
-        }
 
-        if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && conf < cfg_.dspark_conf_stop) break;
-        out_draft_toks.push_back(tok);
-        prev_tok = tok;
-        if (is_stop_token(tok)) break;
+            if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && conf < cfg_.dspark_conf_stop) break;
+            out_draft_toks.push_back(tok);
+            prev_tok = tok;
+            if (is_stop_token(tok)) break;
+        }
     }
 
     if (cfg_.profile_layers) {

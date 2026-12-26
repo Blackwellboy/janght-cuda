@@ -26,9 +26,9 @@ struct EngineConfig {
     int         rank           = 0;
     int         world_size     = 1;       // 1 or 2
     int         max_seq_len    = 65536;
-    int         prefill_chunk  = 2048;    // chunked WY/UT KDA + FP8 TC MoE prefill
+    int         prefill_chunk  = 4096;    // chunked WY/UT-32 KDA + BM=128 FP8 TC MoE prefill (reads 84 GiB experts ONCE!)
     bool        enable_dspark  = true;    // Bundled DSpark + Skeleton SAM
-    int         dspark_draft_k = 4;       // 1..4 (block_size = 5 -> 4 mask slots)
+    int         dspark_draft_k = 5;       // 1..5 (sample_from_anchor=true: all 5 block positions draft!)
     float       dspark_conf_stop = 0.45f; // DSparkConfidenceHead adaptive stop (0 = off)
     bool        enable_graphs  = true;
     bool        reclaim_bf16   = true;    // Free temp BF16 after MXFP8 shadow build (more UMA for prefix cache!)
@@ -85,11 +85,12 @@ struct KdaState {
     __nv_bfloat16* d_conv_v = nullptr; // [63, dim_loc, 3]
     float*         d_ssm    = nullptr; // [63, h_loc, 128, 128] FP32 (261 MiB TP=1, 131 MiB TP=2!)
 
-    // Rollback journal for M <= 8 DSpark verify (100% 0-ULP O(1) rollback!)
-    __nv_bfloat16* d_j_conv_q = nullptr; // [8, 63, dim_loc, 3]
-    __nv_bfloat16* d_j_conv_k = nullptr; // [8, 63, dim_loc, 3]
-    __nv_bfloat16* d_j_conv_v = nullptr; // [8, 63, dim_loc, 3]
-    float*         d_j_ssm    = nullptr; // [8, 63, h_loc, 128, 128] (only allocated if DSpark enabled)
+    // Zero-journal verify backup for M <= 6 DSpark verify (1x backup = 261 MiB instead of 6x = 1.56 GiB!)
+    __nv_bfloat16* d_j_conv_q = nullptr; // [63, dim_loc, 3] final conv backup
+    __nv_bfloat16* d_j_conv_k = nullptr; // [63, dim_loc, 3]
+    __nv_bfloat16* d_j_conv_v = nullptr; // [63, dim_loc, 3]
+    float*         d_j_ssm    = nullptr; // [63, h_loc, 128, 128] final SSM backup (1x!)
+    __nv_bfloat16* d_j_qkv    = nullptr; // [63, 6, 5*dim_loc + h_loc] saved verify qkvfgb (31 MiB!)
 };
 
 struct MlaState {
@@ -98,9 +99,9 @@ struct MlaState {
     __nv_bfloat16* d_k_buf[kNumMlaLayers]{};      // [4, 128] partial block staging
     __nv_bfloat16* d_kg_buf[kNumMlaLayers]{};     // [4, 128] partial block staging
 
-    // Rollback snapshot for partial block staging
-    __nv_bfloat16* d_saved_k_buf[kNumMlaLayers]{};
-    __nv_bfloat16* d_saved_kg_buf[kNumMlaLayers]{};
+    // 6-slot rollback journal for partial block staging (exact 0-ULP > 2052 ctx!)
+    __nv_bfloat16* d_saved_k_buf[kNumMlaLayers]{};  // [6, 4, 128]
+    __nv_bfloat16* d_saved_kg_buf[kNumMlaLayers]{}; // [6, 4, 128]
 };
 
 // Compact Hybrid Branching Prefix Cache Checkpoint!

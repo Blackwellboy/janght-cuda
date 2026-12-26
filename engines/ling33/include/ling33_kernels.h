@@ -27,6 +27,7 @@ struct MoeScratch {
     int max_tiles  = 0;
 
     // Routing + Grouping
+    float*   d_router_logits = nullptr; // [max_tokens, 512] FP32 router logits
     int32_t* d_route_ids    = nullptr; // [M, top_k]
     float*   d_route_w      = nullptr; // [M, top_k]
     int32_t* d_exp_counts   = nullptr; // [512]
@@ -51,8 +52,7 @@ struct MoeScratch {
     float*         d_x_sc    = nullptr; // [max(max_tokens, max_pairs)]
     float*         d_pair_out= nullptr; // [min(256, max_tokens) * 8, 4096] deterministic sum
     float*         d_out_f32 = nullptr; // [max_tokens, 4096] atomic sum for M > 256
-    // JANGT prefill weight-dequant cache for BM=64xBN=64 FP8 TC
-    // (on-the-fly in SMEM — zero extra global weight cache needed!)
+    uint16_t*      d_jangt_lut = nullptr; // [5, 4096] bit-exact precomputed E4M3x2 LUT (40 KiB!)
 
     bool alloc(int max_m, int moe_loc);
     void destroy();
@@ -63,16 +63,16 @@ struct KdaPrefillScratch {
     int max_tokens = 0;
     int h_loc      = 0;
 
-    // TF32 Tensor-Core Chunkwise Parallel WY/UT buffers (BT = 16, head-contiguous!)
+    // BF16 Tensor-Core Chunkwise Parallel WY/UT buffers (BT = 16, head-contiguous, 2x less DRAM!)
     __nv_bfloat16* d_q_conv  = nullptr; // [M, dim_loc]
     __nv_bfloat16* d_k_conv  = nullptr; // [M, dim_loc]
     __nv_bfloat16* d_v_conv  = nullptr; // [M, dim_loc]
-    float*         d_w       = nullptr; // [h_loc, M_pad, 128]
-    float*         d_u       = nullptr; // [h_loc, M_pad, 128] (reused in-place for O_raw)
-    float*         d_q_dec   = nullptr; // [h_loc, M_pad, 128]
-    float*         d_k_end   = nullptr; // [h_loc, M_pad, 128]
+    __nv_bfloat16* d_w       = nullptr; // [h_loc, M_pad, 128]
+    __nv_bfloat16* d_u       = nullptr; // [h_loc, M_pad, 128] (reused in-place for O_raw)
+    __nv_bfloat16* d_q_dec   = nullptr; // [h_loc, M_pad, 128]
+    __nv_bfloat16* d_k_end   = nullptr; // [h_loc, M_pad, 128]
     float*         d_g_last  = nullptr; // [h_loc, max_chunks, 128]
-    float*         d_attn    = nullptr; // [h_loc, max_chunks, 16, 16]
+    __nv_bfloat16* d_attn    = nullptr; // [h_loc, max_chunks, 16, 16]
 
     bool alloc(int max_m, int h_loc);
     void destroy();
@@ -97,6 +97,8 @@ struct MlaScratch {
     __nv_bfloat16* d_idx_kg   = nullptr; // [M, 128]
     float*         d_idx_w    = nullptr; // [M, 32]
     float*         d_idx_scores = nullptr; // [M, max_blocks]
+    __nv_bfloat16* d_idx_gemm = nullptr; // [32 MiB] cuBLAS TC block-scoring scratch
+    size_t         idx_gemm_elems = 0;
     int32_t*       d_topk_blk = nullptr; // [M, 512]
     // Split-K FlashMLA decode buffers (M <= 16)
     float*         d_split_m  = nullptr; // [16, h_loc, 32]
@@ -133,9 +135,11 @@ void launch_add_inplace(
     size_t n, cudaStream_t stream);
 
 // Exact BailingMoeV3Gate: FP32 sigmoid + expert_bias + group_limited_topk (8G/4G/top-8)
-// Also supports DSpark (128E, no-group top-4, routed_scale=1.0) when n_groups == 1!
+// Uses 64-CTA parallel GEMV for M<=16 (all 48 SMs!) and cuBLAS BF16 TC for M>16!
 void launch_moe_router(
+    cublasHandle_t cublas,
     const __nv_bfloat16* d_x, const uint16_t* d_w, const float* d_bias,
+    float* d_router_logits,
     int32_t* d_route_ids, float* d_route_w,
     int M, int E, int top_k, int n_groups, int topk_groups,
     float routed_scale, cudaStream_t stream);
@@ -208,13 +212,16 @@ void launch_kda_step_smem(
     __nv_bfloat16*       d_conv_k,    // [dim_loc, 3]
     __nv_bfloat16*       d_conv_v,    // [dim_loc, 3]
     float*               d_ssm_state, // [h_loc, 128, 128] FP32 (updated in-place)
-    // Optional rollback journal for M > 1 DSpark verify (nullptr if not snapshotting)
-    __nv_bfloat16*       d_j_conv_q,  // [M, dim_loc, 3]
-    __nv_bfloat16*       d_j_conv_k,  // [M, dim_loc, 3]
-    __nv_bfloat16*       d_j_conv_v,  // [M, dim_loc, 3]
-    float*               d_j_ssm,     // [M, h_loc, 128, 128]
-    __nv_bfloat16*       d_out,       // [M, dim_loc] (ready for o_proj)
-    int M, int h_loc, cudaStream_t stream);
+    // Optional zero-journal verify outputs for M > 1 DSpark verify (nullptr = in-place update!)
+    // When d_j_ssm != nullptr: reads d_ssm_state/d_conv_* READ-ONLY, writes ONLY final M-th state
+    // to d_j_ssm/d_j_conv_* (6x less DRAM!) and saves qkvfgb into d_j_qkv_save for exact O(retained) replay!
+    __nv_bfloat16*       d_j_conv_q,  // [dim_loc, 3] final conv backup (when recording)
+    __nv_bfloat16*       d_j_conv_k,  // [dim_loc, 3]
+    __nv_bfloat16*       d_j_conv_v,  // [dim_loc, 3]
+    float*               d_j_ssm,     // [h_loc, 128, 128] final SSM backup (when recording)
+    __nv_bfloat16*       d_out,       // [M, dim_loc] (nullptr = state-only exact replay!)
+    int M, int h_loc, cudaStream_t stream,
+    __nv_bfloat16*       d_j_qkv_save = nullptr);
 
 void launch_kda_prefill_chunked(
     const __nv_bfloat16* d_qkvfgb,
@@ -258,7 +265,8 @@ void launch_mla_q_rope_absorb(
 
 // BailingCSAIndexer: append block-compressed K [n_blk, 128] & score/select top-512 blocks
 void launch_csa_indexer_update_and_topk(
-    const __nv_bfloat16* d_idx_q,        // [M, 32, 128]
+    cublasHandle_t       cublas,
+    __nv_bfloat16*       d_idx_q,        // [M, 32, 128] (RoPE applied in-place on M > 16!)
     const __nv_bfloat16* d_idx_k_tok,    // [M, 128]
     const __nv_bfloat16* d_idx_kg,       // [M, 128]
     const uint16_t*      d_idx_ape,      // [4, 128]
@@ -267,8 +275,12 @@ void launch_csa_indexer_update_and_topk(
     const float*         d_idx_w,        // [M, 32]
     __nv_bfloat16*       d_k_tok_buf,    // [4, 128] partial block staging
     __nv_bfloat16*       d_kg_tok_buf,   // [4, 128] partial block staging
+    __nv_bfloat16*       d_j_k_buf,      // optional [6, 4, 128] rollback journal
+    __nv_bfloat16*       d_j_kg_buf,     // optional [6, 4, 128] rollback journal
     __nv_bfloat16*       d_idx_k_cache,  // [max_blocks, 128]
     float*               d_idx_scores,   // [M, max_blocks]
+    __nv_bfloat16*       d_idx_gemm,     // TC block-scoring scratch
+    size_t               idx_gemm_elems,
     int32_t*             d_topk_blk,     // [M, 512]
     const int32_t*       d_pos_dev,
     int pos0_host, int M, int max_blocks, cudaStream_t stream);
@@ -336,6 +348,18 @@ void launch_dspark_markov_add(
     const uint16_t*      d_markov_w1,  // [157184, 256]
     const uint16_t*      d_markov_w2,  // [vocab_loc, 256]
     int M, int vocab_loc, cudaStream_t stream);
+
+// Zero-Sync Fused VanillaMarkov + Argmax step (TP=1): reads d_base_logits[vocab] + markov_w1[d_prev_tok[0]] @ markov_w2
+// and writes argmax token directly into d_next_tok[0] on GPU without D2D copy or host sync!
+void launch_dspark_markov_argmax_fused(
+    const float*         d_base_logits, // [vocab_loc]
+    const int32_t*       d_prev_tok,    // [1] device ptr
+    const uint16_t*      d_markov_w1,   // [157184, 256]
+    const uint16_t*      d_markov_w2,   // [vocab_loc, 256]
+    float*               d_part_val,    // [192]
+    int32_t*             d_part_id,     // [192]
+    int32_t*             d_next_tok,    // [1] device ptr
+    int vocab_loc, int vocab_start, cudaStream_t stream);
 
 // DSparkConfidenceHead: sigmoid(dot(pre_norm_h, conf_proj[:4096]) + dot(markov_emb, conf_proj[4096:]) + conf_bias)
 void launch_dspark_confidence(

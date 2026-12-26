@@ -85,8 +85,8 @@ inline constexpr int kda_index_of_layer(int layer) noexcept {
 // Bundled DSpark (LingV3ForCausalLMDSparkMLA) Constants
 inline constexpr int   kDsparkLayers       = 3;
 inline constexpr int   kDsparkTapLayers[3] = {55, 63, 71};
-inline constexpr int   kDsparkBlockSize    = 5;    // 1 anchor + 4 mask tokens
-inline constexpr int   kDsparkMaxDraft     = 4;
+inline constexpr int   kDsparkBlockSize    = 5;    // 1 anchor + 4 mask tokens (sample_from_anchor=true -> 5 predictions!)
+inline constexpr int   kDsparkMaxDraft     = 5;    // all 5 query positions predict draft[0..4] + bonus = up to 6 tok/step!
 inline constexpr int   kDsparkSwaWindow    = 2048;
 inline constexpr int   kDsparkExperts      = 128;
 inline constexpr int   kDsparkTopK         = 4;

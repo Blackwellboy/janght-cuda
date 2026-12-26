@@ -123,13 +123,15 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
         return false;
     }
     if (cfg_.enable_dspark && weights_.dspark.loaded) {
-        // Journal for up to 6 verify tokens (5 drafted + 1 bonus) -> 100% 0-ULP O(1) rollback!
-        constexpr size_t kJ = 6ULL;
-        if (!ok(cudaMalloc(&kda_state_.d_j_conv_q, kJ * conv_el * 2)) ||
-            !ok(cudaMalloc(&kda_state_.d_j_conv_k, kJ * conv_el * 2)) ||
-            !ok(cudaMalloc(&kda_state_.d_j_conv_v, kJ * conv_el * 2)) ||
-            !ok(cudaMalloc(&kda_state_.d_j_ssm,    kJ * ssm_el * 4))) {
-            if (err) *err = "Failed allocating KDA rollback journal";
+        // Zero-Journal 1x verify backup (261 MiB instead of 1.56 GiB!) + 31 MiB saved verify qkvfgb!
+        const size_t qkv_stride = static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
+        const size_t qkv_el     = static_cast<size_t>(kNumKdaLayers) * 6ULL * qkv_stride;
+        if (!ok(cudaMalloc(&kda_state_.d_j_conv_q, conv_el * 2)) ||
+            !ok(cudaMalloc(&kda_state_.d_j_conv_k, conv_el * 2)) ||
+            !ok(cudaMalloc(&kda_state_.d_j_conv_v, conv_el * 2)) ||
+            !ok(cudaMalloc(&kda_state_.d_j_ssm,    ssm_el * 4)) ||
+            !ok(cudaMalloc(&kda_state_.d_j_qkv,    qkv_el * 2))) {
+            if (err) *err = "Failed allocating KDA verify backup";
             return false;
         }
     }
@@ -141,8 +143,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
             !ok(cudaMalloc(&mla_state_.d_idx_k[i],        static_cast<size_t>(max_blks) * kIdxHeadDim * 2)) ||
             !ok(cudaMalloc(&mla_state_.d_k_buf[i],        4ULL * kIdxHeadDim * 2)) ||
             !ok(cudaMalloc(&mla_state_.d_kg_buf[i],       4ULL * kIdxHeadDim * 2)) ||
-            !ok(cudaMalloc(&mla_state_.d_saved_k_buf[i],  4ULL * kIdxHeadDim * 2)) ||
-            !ok(cudaMalloc(&mla_state_.d_saved_kg_buf[i], 4ULL * kIdxHeadDim * 2))) {
+            !ok(cudaMalloc(&mla_state_.d_saved_k_buf[i],  6ULL * 4ULL * kIdxHeadDim * 2)) ||
+            !ok(cudaMalloc(&mla_state_.d_saved_kg_buf[i], 6ULL * 4ULL * kIdxHeadDim * 2))) {
             if (err) *err = "Failed allocating MLA KV state";
             return false;
         }
@@ -194,6 +196,7 @@ void Ling33Engine::destroy() {
         freep(mla_state_.d_idx_k[i]);        freep(mla_state_.d_kv_cache[i]);
     }
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(kda_state_.d_j_qkv);
     freep(kda_state_.d_j_ssm); freep(kda_state_.d_j_conv_v); freep(kda_state_.d_j_conv_k); freep(kda_state_.d_j_conv_q);
     freep(kda_state_.d_ssm);   freep(kda_state_.d_conv_v);   freep(kda_state_.d_conv_k);   freep(kda_state_.d_conv_q);
     mla_sc_.destroy();
@@ -345,13 +348,17 @@ bool Ling33Engine::forward_chunk_impl(
     const size_t kda_ssm_stride  = static_cast<size_t>(weights_.h_loc) * kKdaHeadDim * kKdaHeadDim;
     const int max_blks = (cfg_.max_seq_len + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
 
-    // Save MLA partial-block staging before rollback-eligible verify
-    if (record_rollback) {
-        for (int i = 0; i < kNumMlaLayers; ++i) {
-            cudaMemcpyAsync(mla_state_.d_saved_k_buf[i],  mla_state_.d_k_buf[i],  4ULL * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(mla_state_.d_saved_kg_buf[i], mla_state_.d_kg_buf[i], 4ULL * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_);
-        }
-    }
+    const bool do_prof = cfg_.profile_layers && !capture_safe && (n == 1 || n == 5 || n == 6 || n >= 1024);
+    double t_qkv = 0, t_kda = 0, t_mla = 0, t_o = 0, t_sh = 0, t_rtr = 0, t_moe = 0, t_lm = 0, t_norm = 0;
+    auto mark = [&](double& acc) {
+        if (!do_prof) return;
+        cudaStreamSynchronize(stream_);
+        static auto prev = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
+        acc += std::chrono::duration<double, std::milli>(now - prev).count();
+        prev = now;
+    };
+    if (do_prof) { double dummy = 0; mark(dummy); }
 
     // Token Embedding -> ws_->d_x [n, 4096]
     kernels::launch_embed_lookup(weights_.embed_tokens, d_toks, ws_->d_x, n, kHidden, stream_);
@@ -363,11 +370,13 @@ bool Ling33Engine::forward_chunk_impl(
         if (L == 0) {
             kernels::launch_rmsnorm(ws_->d_x, lw.input_norm, ws_->d_norm, n, kHidden, kRmsNormEps, stream_);
         }
+        mark(t_norm);
 
         // 2. Attention Sublayer (KDA on 63 layers, Sparse CSA-MLA on 9 layers)
         if (!lw.is_mla) {
             const int ki = kda_index_of_layer(L);
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.kda.qkvfgb_fp8, lw.kda.qkvfgb_bf16, ws_->d_kda_qkv, n, stream_);
+            mark(t_qkv);
 
             __nv_bfloat16* cq = kda_state_.d_conv_q + static_cast<size_t>(ki) * kda_conv_stride;
             __nv_bfloat16* ck = kda_state_.d_conv_k + static_cast<size_t>(ki) * kda_conv_stride;
@@ -375,22 +384,26 @@ bool Ling33Engine::forward_chunk_impl(
             float*         ss = kda_state_.d_ssm    + static_cast<size_t>(ki) * kda_ssm_stride;
 
             if (n <= 16) {
-                __nv_bfloat16* jcq = (record_rollback && kda_state_.d_j_conv_q) ? (kda_state_.d_j_conv_q + static_cast<size_t>(ki) * kda_conv_stride * 6ULL) : nullptr;
-                __nv_bfloat16* jck = (record_rollback && kda_state_.d_j_conv_k) ? (kda_state_.d_j_conv_k + static_cast<size_t>(ki) * kda_conv_stride * 6ULL) : nullptr;
-                __nv_bfloat16* jcv = (record_rollback && kda_state_.d_j_conv_v) ? (kda_state_.d_j_conv_v + static_cast<size_t>(ki) * kda_conv_stride * 6ULL) : nullptr;
-                float*         jss = (record_rollback && kda_state_.d_j_ssm)    ? (kda_state_.d_j_ssm    + static_cast<size_t>(ki) * kda_ssm_stride  * 6ULL) : nullptr;
+                const size_t qkv_layer_el = 6ULL * static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
+                __nv_bfloat16* jcq = (record_rollback && kda_state_.d_j_conv_q) ? (kda_state_.d_j_conv_q + static_cast<size_t>(ki) * kda_conv_stride) : nullptr;
+                __nv_bfloat16* jck = (record_rollback && kda_state_.d_j_conv_k) ? (kda_state_.d_j_conv_k + static_cast<size_t>(ki) * kda_conv_stride) : nullptr;
+                __nv_bfloat16* jcv = (record_rollback && kda_state_.d_j_conv_v) ? (kda_state_.d_j_conv_v + static_cast<size_t>(ki) * kda_conv_stride) : nullptr;
+                float*         jss = (record_rollback && kda_state_.d_j_ssm)    ? (kda_state_.d_j_ssm    + static_cast<size_t>(ki) * kda_ssm_stride)  : nullptr;
+                __nv_bfloat16* jqv = (record_rollback && kda_state_.d_j_qkv)    ? (kda_state_.d_j_qkv    + static_cast<size_t>(ki) * qkv_layer_el)    : nullptr;
                 kernels::launch_kda_step_smem(
                     ws_->d_kda_qkv, lw.kda.q_conv_w, lw.kda.k_conv_w, lw.kda.v_conv_w,
                     lw.kda.a_log, lw.kda.dt_bias, lw.kda.o_norm_w,
-                    cq, ck, cv, ss, jcq, jck, jcv, jss, ws_->d_kda_out, n, weights_.h_loc, stream_);
+                    cq, ck, cv, ss, jcq, jck, jcv, jss, ws_->d_kda_out, n, weights_.h_loc, stream_, jqv);
             } else {
                 kernels::launch_kda_prefill_chunked(
                     ws_->d_kda_qkv, lw.kda.q_conv_w, lw.kda.k_conv_w, lw.kda.v_conv_w,
                     lw.kda.a_log, lw.kda.dt_bias, lw.kda.o_norm_w,
                     cq, ck, cv, ss, ws_->d_kda_out, kda_sc_, n, weights_.h_loc, stream_);
             }
+            mark(t_kda);
 
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_kda_out, lw.kda.o_proj_fp8, lw.kda.o_proj_bf16, ws_->d_attn_out, n, stream_);
+            mark(t_o);
         } else {
             const int mi = mla_index_of_layer(L);
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mla.qkvg_fp8, lw.mla.qkvg_bf16, mla_sc_.d_qkvg, n, stream_);
@@ -414,10 +427,14 @@ bool Ling33Engine::forward_chunk_impl(
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             }
             kernels::launch_csa_indexer_update_and_topk(
+                mxfp8_ws_.cublas,
                 mla_sc_.d_idx_q, mla_sc_.d_idx_k_tok, mla_sc_.d_idx_kg,
                 lw.mla.idx_wk_gate_ape, lw.mla.idx_k_norm_w, lw.mla.idx_k_norm_b,
                 mla_sc_.d_idx_w, mla_state_.d_k_buf[mi], mla_state_.d_kg_buf[mi],
-                mla_state_.d_idx_k[mi], mla_sc_.d_idx_scores, mla_sc_.d_topk_blk,
+                record_rollback ? mla_state_.d_saved_k_buf[mi] : nullptr,
+                record_rollback ? mla_state_.d_saved_kg_buf[mi] : nullptr,
+                mla_state_.d_idx_k[mi], mla_sc_.d_idx_scores,
+                mla_sc_.d_idx_gemm, mla_sc_.idx_gemm_elems, mla_sc_.d_topk_blk,
                 d_pos, pos0, n, max_blks, stream_);
 
             // Absorbed FlashMLA
@@ -433,6 +450,7 @@ bool Ling33Engine::forward_chunk_impl(
                 mxfp8_ws_.cublas, mla_sc_.d_o_lat, lw.mla.w_vc, mla_sc_.d_qkvg,
                 mla_sc_.d_o_proj, n, weights_.h_loc, stream_);
             kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_o_proj, lw.mla.dense_fp8, lw.mla.dense_bf16, ws_->d_attn_out, n, stream_);
+            mark(t_mla);
         }
 
         // 3. 1-Launch Fused AllReduce + Residual + Post-Attn RMSNorm!
@@ -440,6 +458,7 @@ bool Ling33Engine::forward_chunk_impl(
             ws_->d_attn_out, nullptr, ws_->d_x,
             reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_norm),
             ws_->d_norm, n, kHidden, kRmsNormEps, stream_);
+        mark(t_norm);
 
         // 4. MLP Sublayer (Dense L0..3, Shared + 512E Top-8 JANGT/JANGH MoE L4..71)
         const float sw_lim = swiglu_limit_for_layer(L);
@@ -449,34 +468,41 @@ bool Ling33Engine::forward_chunk_impl(
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mlp_gu_fp8, lw.mlp_gu_bf16, ws_->d_mlp_gu, n, stream_);
             kernels::launch_clamped_swiglu_split(ws_->d_mlp_gu, ws_->d_mlp_mid, n, weights_.dense_loc, sw_lim, stream_);
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_mlp_mid, lw.mlp_dn_fp8, lw.mlp_dn_bf16, ws_->d_sh_out, n, stream_);
+            mark(t_sh);
             comm_.allreduce_residual_norm_bf16(
                 ws_->d_sh_out, nullptr, ws_->d_x,
                 reinterpret_cast<const __nv_bfloat16*>(next_norm_w),
                 ws_->d_norm, n, kHidden, kRmsNormEps, stream_);
+            mark(t_norm);
         } else {
             // Shared expert
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mlp_gu_fp8, lw.mlp_gu_bf16, ws_->d_mlp_gu, n, stream_);
             kernels::launch_clamped_swiglu_split(ws_->d_mlp_gu, ws_->d_mlp_mid, n, weights_.moe_loc, sw_lim, stream_);
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_mlp_mid, lw.mlp_dn_fp8, lw.mlp_dn_bf16, ws_->d_sh_out, n, stream_);
+            mark(t_sh);
 
             // Routed 512E top-8 (8G/4G) JANGT/JANGH MoE
             kernels::launch_moe_router(
-                ws_->d_norm, lw.router_w, lw.router_bias,
+                mxfp8_ws_.cublas,
+                ws_->d_norm, lw.router_w, lw.router_bias, moe_sc_.d_router_logits,
                 moe_sc_.d_route_ids, moe_sc_.d_route_w,
                 n, kNumRoutedExperts, kTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_);
+            mark(t_rtr);
             kernels::launch_ling33_moe(
                 ws_->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 ws_->d_moe_out, moe_sc_, n, kTopK, sw_lim, stream_);
+            mark(t_moe);
 
             // 1-Launch Fused [moe_out + sh_out] -> AllReduce -> ws_->d_x += sum -> NEXT layer's input_norm (or final_norm)!
             comm_.allreduce_residual_norm_bf16(
                 ws_->d_moe_out, ws_->d_sh_out, ws_->d_x,
                 reinterpret_cast<const __nv_bfloat16*>(next_norm_w),
                 ws_->d_norm, n, kHidden, kRmsNormEps, stream_);
+            mark(t_norm);
         }
 
-        // Tap layers {55, 63, 71} for bundled DSpark!
+        // Tap backbone layers {55, 63, 71} (last 3 CSA layers, pre-norm residual) for bundled DSpark!
         if (dspark_ws_ && (L == 55 || L == 63 || L == 71)) {
             __nv_bfloat16* dst = (L == 55) ? ws_->d_tap55 : ((L == 63) ? ws_->d_tap63 : ws_->d_tap71);
             cudaMemcpyAsync(dst, ws_->d_x, static_cast<size_t>(n) * kHidden * 2, cudaMemcpyDeviceToDevice, stream_);
@@ -492,6 +518,18 @@ bool Ling33Engine::forward_chunk_impl(
         kernels::launch_argmax_f32_local(
             ws_->d_logits, ws_->d_max_val, ws_->d_max_id,
             logit_rows, weights_.vocab_loc, weights_.vocab_start, stream_);
+        mark(t_lm);
+    }
+    if (do_prof) {
+        static int pcnt_m1 = 0, pcnt_mv = 0, pcnt_pf = 0;
+        int& cnt = (n == 1) ? pcnt_m1 : ((n < 1024) ? pcnt_mv : pcnt_pf);
+        if (cnt < 4) {
+            std::printf("[PROF M=%4d] qkv=%.1f kda=%.1f mla=%.1f o=%.1f sh=%.1f rtr=%.1f moe=%.1f lm=%.1f norm=%.1f | tot=%.1f ms\n",
+                        n, t_qkv, t_kda, t_mla, t_o, t_sh, t_rtr, t_moe, t_lm, t_norm,
+                        t_qkv + t_kda + t_mla + t_o + t_sh + t_rtr + t_moe + t_lm + t_norm);
+            std::fflush(stdout);
+            ++cnt;
+        }
     }
 
     return true;
@@ -623,31 +661,53 @@ bool Ling33Engine::rollback_verify(int retained, int verify_n) {
     const size_t conv_s = static_cast<size_t>(weights_.kda_dim_loc) * 3ULL;
     const size_t ssm_s  = static_cast<size_t>(weights_.h_loc) * kKdaHeadDim * kKdaHeadDim;
 
-    // 1. Restore exact KDA conv & SSM state at slot = retained - 1 (0-ULP exact!)
-    if (retained < verify_n && kda_state_.d_j_ssm) {
-        for (int ki = 0; ki < kNumKdaLayers; ++ki) {
-            const size_t j_c_off = (static_cast<size_t>(ki) * 6ULL + slot) * conv_s;
-            const size_t j_s_off = (static_cast<size_t>(ki) * 6ULL + slot) * ssm_s;
-            cudaMemcpyAsync(kda_state_.d_conv_q + static_cast<size_t>(ki) * conv_s, kda_state_.d_j_conv_q + j_c_off, conv_s * 2, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(kda_state_.d_conv_k + static_cast<size_t>(ki) * conv_s, kda_state_.d_j_conv_k + j_c_off, conv_s * 2, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(kda_state_.d_conv_v + static_cast<size_t>(ki) * conv_s, kda_state_.d_j_conv_v + j_c_off, conv_s * 2, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(kda_state_.d_ssm    + static_cast<size_t>(ki) * ssm_s,  kda_state_.d_j_ssm    + j_s_off, ssm_s * 4,  cudaMemcpyDeviceToDevice, stream_);
-        }
-        // Restore MLA partial block buffers if crossing a block boundary wasn't fully retained
-        for (int mi = 0; mi < kNumMlaLayers; ++mi) {
-            cudaMemcpyAsync(mla_state_.d_k_buf[mi],  mla_state_.d_saved_k_buf[mi],  4ULL * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(mla_state_.d_kg_buf[mi], mla_state_.d_saved_kg_buf[mi], 4ULL * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_);
+    // 1. Commit or exact 0-ULP replay of KDA conv & SSM state (Zero-Journal: 6x less verify writes!)
+    if (kda_state_.d_j_ssm) {
+        if (retained == verify_n) {
+            // Full accept: 4 contiguous bulk D2D copies across all 63 layers (instead of 252 launches!)
+            const size_t conv_tot = static_cast<size_t>(kNumKdaLayers) * conv_s * 2ULL;
+            const size_t ssm_tot  = static_cast<size_t>(kNumKdaLayers) * ssm_s * 4ULL;
+            cudaMemcpyAsync(kda_state_.d_conv_q, kda_state_.d_j_conv_q, conv_tot, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(kda_state_.d_conv_k, kda_state_.d_j_conv_k, conv_tot, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(kda_state_.d_conv_v, kda_state_.d_j_conv_v, conv_tot, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(kda_state_.d_ssm,    kda_state_.d_j_ssm,    ssm_tot,  cudaMemcpyDeviceToDevice, stream_);
+        } else {
+            // Partial accept: d_ssm / d_conv_* are still untouched at pre-verify state -> exact 0-ULP replay of `retained` steps!
+            const size_t qkv_layer_el = 6ULL * static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
+            for (int L = 0; L < kNumLayers; ++L) {
+                const auto& lw = weights_.layers[L];
+                if (lw.is_mla) continue;
+                const int ki = kda_index_of_layer(L);
+                kernels::launch_kda_step_smem(
+                    kda_state_.d_j_qkv + static_cast<size_t>(ki) * qkv_layer_el,
+                    lw.kda.q_conv_w, lw.kda.k_conv_w, lw.kda.v_conv_w,
+                    lw.kda.a_log, lw.kda.dt_bias, lw.kda.o_norm_w,
+                    kda_state_.d_conv_q + static_cast<size_t>(ki) * conv_s,
+                    kda_state_.d_conv_k + static_cast<size_t>(ki) * conv_s,
+                    kda_state_.d_conv_v + static_cast<size_t>(ki) * conv_s,
+                    kda_state_.d_ssm    + static_cast<size_t>(ki) * ssm_s,
+                    nullptr, nullptr, nullptr, nullptr, /*d_out=*/nullptr,
+                    retained, weights_.h_loc, stream_, nullptr);
+            }
         }
     }
 
-    // 2. Commit ONLY the `retained` tapped states into DSpark SWA ring!
+    if (retained < verify_n) {
+        // Restore exact MLA partial block staging at slot = retained - 1 (0-ULP even > 2052 ctx!)
+        const size_t mla_slot_off = static_cast<size_t>(slot) * 4ULL * kIdxHeadDim;
+        for (int mi = 0; mi < kNumMlaLayers; ++mi) {
+            cudaMemcpyAsync(mla_state_.d_k_buf[mi],  mla_state_.d_saved_k_buf[mi]  + mla_slot_off, 4ULL * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(mla_state_.d_kg_buf[mi], mla_state_.d_saved_kg_buf[mi] + mla_slot_off, 4ULL * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_);
+        }
+    }
+
+    // 2. Commit ONLY the `retained` tapped states into DSpark SWA ring (async on same stream_!)
     if (dspark_ws_) {
         dspark_commit_taps(ws_->d_tap55, ws_->d_tap63, ws_->d_tap71, retained);
     }
 
     seq_len_ = saved_seq_len_ + retained;
     token_history_.resize(static_cast<size_t>(seq_len_));
-    cudaStreamSynchronize(stream_);
     return true;
 }
 

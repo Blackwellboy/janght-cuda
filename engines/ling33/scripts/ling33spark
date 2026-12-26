@@ -170,13 +170,21 @@ else
 fi
 
 echo "[ling33spark] waiting for health on 127.0.0.1:${PORT}..."
+server_pid="$(cat "$STATE_DIR/server.pid")"
 for _ in $(seq 1 120); do
     if check_status >/dev/null 2>&1; then
         check_status
         exit 0
     fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+        echo "[ling33spark] rank0 exited during startup; tail of $STATE_DIR/rank0.log:" >&2
+        tail -n 30 "$STATE_DIR/rank0.log" >&2 || true
+        stop_cluster >/dev/null 2>&1 || true
+        exit 1
+    fi
     sleep 1
 done
 echo "[ling33spark] timed out waiting for server; tail of $STATE_DIR/rank0.log:" >&2
 tail -n 30 "$STATE_DIR/rank0.log" >&2 || true
+stop_cluster >/dev/null 2>&1 || true
 exit 1

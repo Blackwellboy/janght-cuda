@@ -159,6 +159,18 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
             if (m.ocol_w > 0) {
                 dst.ocol = static_cast<int32_t*>(ptr_of(pfx + ".ocol"));
                 dst.wout = static_cast<uint16_t*>(ptr_of(pfx + ".wout"));
+                if (dst.ocol) {
+                    const size_t n_oc = static_cast<size_t>(E) * m.ocol_w;
+                    std::vector<int32_t> h_oc(n_oc);
+                    cudaMemcpy(h_oc.data(), dst.ocol, n_oc * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    bool any_valid = false;
+                    for (int32_t v : h_oc) { if (v >= 0) { any_valid = true; break; } }
+                    if (!any_valid) {
+                        dst.meta.ocol_w = 0;
+                        dst.ocol = nullptr;
+                        dst.wout = nullptr;
+                    }
+                }
             }
         } else {
             dst.scale_f16 = static_cast<uint16_t*>(ptr_of(pfx + ".scale"));

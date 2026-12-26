@@ -157,117 +157,182 @@ void k_add_inplace(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restr
 }
 
 // ============================================================================
-// Exact FP32 BailingMoeV3Gate Router (1 CTA = 1 token, 256 threads = 8 warps)
-//   Step 1: Exact FP32 logits[e] = dot(x, router_w[e]) -> sigmoid -> scores[e]
-//   Step 2: sel[e] = scores[e] + bias[e]
-//   Step 3: If n_groups > 1 (8G/4G/top-8): group_score = sum(top-2 sel in group)
-//           -> pick topk_groups groups -> pick top_k experts across winning groups
-//           Else (DSpark 128E top-4): pick top_k experts directly across all E!
-//   Step 4: w[k] = (scores[id[k]] / (sum + 1e-20f)) * routed_scale
+// Exact FP32 BailingMoeV3Gate Router:
+//   Step 1a (M <= 16): Multi-CTA GEMV (64 CTAs on 48 SMs, 8 experts/CTA, __ldg!)
+//   Step 1b (M > 16):  cuBLAS BF16 Tensor Core GEMM (CUBLAS_COMPUTE_32F -> FP32!)
+//   Step 2: Exact FP32 sigmoid + bias + 8G/4G/top-8 (or 128E/1G/top-4) selection!
 // ============================================================================
-__global__ __launch_bounds__(256, 2)
-void k_moe_router_f32(
+__global__ __launch_bounds__(256, 3)
+void k_moe_router_logits_mcta(
     const __nv_bfloat16* __restrict__ x_in,
     const uint16_t*      __restrict__ w_in,
-    const float*         __restrict__ bias,
-    int32_t*             __restrict__ out_ids,
-    float*               __restrict__ out_w,
+    float*               __restrict__ logits_out,
+    int M, int E)
+{
+    const int e_base = blockIdx.x * 8;
+    const int m      = blockIdx.y;
+    if (m >= M || e_base >= E) return;
+
+    __shared__ alignas(16) float s_x[kHidden]; // 16 KiB
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint4* xr = reinterpret_cast<const uint4*>(x_in + static_cast<size_t>(m) * kHidden);
+    for (int i = tid; i < (kHidden >> 3); i += 256) {
+        const uint4 xv = __ldg(&xr[i]);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+        float4* dst = reinterpret_cast<float4*>(s_x + (i << 3));
+        dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+    __syncthreads();
+
+    const int e = e_base + warp;
+    if (e >= E) return;
+    const __nv_bfloat16* w_bf = reinterpret_cast<const __nv_bfloat16*>(w_in);
+    const uint4* wr = reinterpret_cast<const uint4*>(w_bf + static_cast<size_t>(e) * kHidden);
+    float acc = 0.0f;
+    for (int i = lane; i < (kHidden >> 3); i += 32) {
+        const uint4 wv = __ldg(&wr[i]);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        const int d0 = i << 3;
+        const float4 x0 = *reinterpret_cast<const float4*>(s_x + d0);
+        const float4 x1 = *reinterpret_cast<const float4*>(s_x + d0 + 4);
+        acc = fmaf(f0.x, x0.x, acc); acc = fmaf(f0.y, x0.y, acc);
+        acc = fmaf(f1.x, x0.z, acc); acc = fmaf(f1.y, x0.w, acc);
+        acc = fmaf(f2.x, x1.x, acc); acc = fmaf(f2.y, x1.y, acc);
+        acc = fmaf(f3.x, x1.z, acc); acc = fmaf(f3.y, x1.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) logits_out[static_cast<size_t>(m) * E + e] = acc;
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_moe_router_topk_only(
+    const float* __restrict__ logits_in,
+    const float* __restrict__ bias,
+    int32_t*     __restrict__ out_ids,
+    float*       __restrict__ out_w,
     int M, int E, int top_k, int n_groups, int topk_groups, float routed_scale)
 {
     const int m = blockIdx.x;
     if (m >= M) return;
 
-    __shared__ alignas(16) float s_x[kHidden];     // 16 KiB
-    __shared__ float s_scores[kNumRoutedExperts];  // 2 KiB
-    __shared__ float s_sel[kNumRoutedExperts];     // 2 KiB
+    __shared__ float   s_scores[kNumRoutedExperts];
+    __shared__ float   s_sel[kNumRoutedExperts];
     __shared__ float   s_g_score[16];
     __shared__ int32_t s_chosen[16];
     __shared__ float   s_chosen_sc[16];
+    __shared__ float   s_wv[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ uint32_t s_grp_mask;
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-
-    const __nv_bfloat16* xr = x_in + static_cast<size_t>(m) * kHidden;
-    for (int i = tid; i < kHidden; i += 256) s_x[i] = __bfloat162float(xr[i]);
-    __syncthreads();
-
-    const __nv_bfloat16* w_bf = reinterpret_cast<const __nv_bfloat16*>(w_in);
-    for (int e = warp; e < E; e += 8) {
-        const uint4* wr = reinterpret_cast<const uint4*>(w_bf + static_cast<size_t>(e) * kHidden);
-        float acc = 0.0f;
-        for (int i = lane; i < (kHidden >> 3); i += 32) {
-            const uint4 wv = wr[i];
-            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
-            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
-            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
-            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
-            const float2 f0 = __bfloat1622float2(b0);
-            const float2 f1 = __bfloat1622float2(b1);
-            const float2 f2 = __bfloat1622float2(b2);
-            const float2 f3 = __bfloat1622float2(b3);
-            const int d0 = i << 3;
-            const float4 x0 = *reinterpret_cast<const float4*>(s_x + d0);
-            const float4 x1 = *reinterpret_cast<const float4*>(s_x + d0 + 4);
-            acc = fmaf(f0.x, x0.x, acc); acc = fmaf(f0.y, x0.y, acc);
-            acc = fmaf(f1.x, x0.z, acc); acc = fmaf(f1.y, x0.w, acc);
-            acc = fmaf(f2.x, x1.x, acc); acc = fmaf(f2.y, x1.y, acc);
-            acc = fmaf(f3.x, x1.z, acc); acc = fmaf(f3.y, x1.w, acc);
-        }
-        acc = warp_sum(acc);
-        if (lane == 0) {
-            const float sc = 1.0f / (1.0f + expf(-acc));
-            s_scores[e] = sc;
-            s_sel[e]    = sc + (bias ? bias[e] : 0.0f);
-        }
+    const float* row = logits_in + static_cast<size_t>(m) * E;
+    for (int e = tid; e < E; e += 256) {
+        const float sc = 1.0f / (1.0f + __expf(-row[e]));
+        s_scores[e] = sc;
+        s_sel[e]    = sc + (bias ? __ldg(&bias[e]) : 0.0f);
     }
     __syncthreads();
 
-    if (tid == 0) {
-        uint32_t grp_mask = 0xFFFFFFFFu;
-        if (n_groups > 1) {
-            const int per_g = E / n_groups;
-            for (int g = 0; g < n_groups; ++g) {
-                float m1 = -1e30f, m2 = -1e30f;
-                const int base = g * per_g;
-                for (int i = 0; i < per_g; ++i) {
-                    const float v = s_sel[base + i];
-                    if (v > m1) { m2 = m1; m1 = v; }
-                    else if (v > m2) { m2 = v; }
-                }
-                s_g_score[g] = m1 + m2;
+    // Parallel group scoring: 1 warp per group (for n_groups <= 8)!
+    if (n_groups > 1) {
+        const int per_g = E / n_groups;
+        if (warp < n_groups) {
+            const int base = warp * per_g;
+            float m1 = -1e30f, m2 = -1e30f;
+            int   i1 = -1;
+            for (int i = lane; i < per_g; i += 32) {
+                const float v = s_sel[base + i];
+                if (v > m1) { m2 = m1; m1 = v; i1 = i; }
+                else if (v > m2) { m2 = v; }
             }
-            grp_mask = 0u;
+            // Warp max1 + idx1
+            float wm1 = m1; int wi1 = i1;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, wm1, off);
+                const int   oi = __shfl_xor_sync(0xFFFFFFFFu, wi1, off);
+                if (ov > wm1 || (ov == wm1 && oi < wi1)) { wm1 = ov; wi1 = oi; }
+            }
+            // Exclude global max1 element and find max2 across warp
+            float cand2 = (i1 == wi1) ? m2 : m1;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                cand2 = fmaxf(cand2, __shfl_xor_sync(0xFFFFFFFFu, cand2, off));
+            }
+            if (lane == 0) s_g_score[warp] = wm1 + cand2;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t gm = 0u;
             for (int t = 0; t < topk_groups; ++t) {
-                int best_g = -1;
-                float best_v = -1e30f;
+                int best_g = -1; float best_v = -1e30f;
                 for (int g = 0; g < n_groups; ++g) {
-                    if ((grp_mask & (1u << g)) == 0u && s_g_score[g] > best_v) {
-                        best_v = s_g_score[g];
-                        best_g = g;
+                    if ((gm & (1u << g)) == 0u && s_g_score[g] > best_v) {
+                        best_v = s_g_score[g]; best_g = g;
                     }
                 }
-                if (best_g >= 0) grp_mask |= (1u << best_g);
+                if (best_g >= 0) gm |= (1u << best_g);
             }
+            s_grp_mask = gm;
         }
+        __syncthreads();
+    } else if (tid == 0) {
+        s_grp_mask = 0xFFFFFFFFu;
+    }
+    __syncthreads();
 
-        const int per_g = (n_groups > 1) ? (E / n_groups) : E;
+    const uint32_t grp_mask = s_grp_mask;
+    const int per_g = (n_groups > 1) ? (E / n_groups) : E;
+    // Mask out losing groups in parallel
+    if (n_groups > 1) {
+        for (int e = tid; e < E; e += 256) {
+            if ((grp_mask & (1u << (e / per_g))) == 0u) s_sel[e] = -1e30f;
+        }
+        __syncthreads();
+    }
+
+    // Parallel top-k across 256 threads (each step: 2 loads/thread + warp reduce + 8-way reduce!)
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -1e30f; int bi = 0;
+        for (int e = tid; e < E; e += 256) {
+            const float v = s_sel[e];
+            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { s_wv[warp] = bv; s_wi[warp] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float gb = s_wv[0]; int gi = s_wi[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_wv[w] > gb || (s_wv[w] == gb && s_wi[w] < gi)) { gb = s_wv[w]; gi = s_wi[w]; }
+            }
+            s_sel[gi]      = -1e30f;
+            s_chosen[k]    = gi;
+            s_chosen_sc[k] = s_scores[gi];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
         float denom = 0.0f;
-
-        for (int k = 0; k < top_k; ++k) {
-            int best_e = 0;
-            float best_v = -1e30f;
-            for (int e = 0; e < E; ++e) {
-                if (n_groups > 1 && ((grp_mask & (1u << (e / per_g))) == 0u)) continue;
-                const float v = s_sel[e];
-                if (v > best_v) { best_v = v; best_e = e; }
-            }
-            s_sel[best_e]  = -1e30f;
-            s_chosen[k]    = best_e;
-            s_chosen_sc[k] = s_scores[best_e];
-            denom         += s_chosen_sc[k];
-        }
-
+        for (int k = 0; k < top_k; ++k) denom += s_chosen_sc[k];
         const float inv_d = routed_scale / (denom + 1e-20f);
         for (int k = 0; k < top_k; ++k) {
             out_ids[m * top_k + k] = s_chosen[k];
@@ -403,6 +468,109 @@ void k_dspark_confidence(
     if (threadIdx.x == 0) out_conf[m] = 1.0f / (1.0f + expf(-tot));
 }
 
+// Fused VanillaMarkov + Argmax (192 CTAs x 256 thr -> 4 CTAs/SM, 128-bit uint4 w2 loads, 0 D2D copy!)
+__global__ __launch_bounds__(256, 4)
+void k_dspark_markov_argmax_part(
+    const float*    __restrict__ base_logits,
+    const int32_t*  __restrict__ prev_tok,
+    const uint16_t* __restrict__ w1,
+    const uint16_t* __restrict__ w2,
+    float*          __restrict__ part_val,
+    int32_t*        __restrict__ part_id,
+    int vocab_loc, int vocab_start)
+{
+    __shared__ alignas(16) float s_emb[kDsparkMarkovRank]; // 1 KiB
+    __shared__ float   s_wv[8];
+    __shared__ int32_t s_wi[8];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int32_t pt = prev_tok[0];
+    if (pt < 0 || pt >= kVocab) pt = 0;
+    const __nv_bfloat16* w1_row = reinterpret_cast<const __nv_bfloat16*>(w1) + static_cast<size_t>(pt) * kDsparkMarkovRank;
+    s_emb[tid] = __bfloat162float(__ldg(&w1_row[tid]));
+    __syncthreads();
+
+    float   best_v = -CUDART_INF_F;
+    int32_t best_i = 0;
+
+    // Each warp owns 1 vocab row per stride (8 rows/CTA x 192 CTAs = 1536 rows/wave!)
+    const int v_stride = gridDim.x * 8;
+    for (int v = blockIdx.x * 8 + warp; v < vocab_loc; v += v_stride) {
+        const uint4* w2_u4 = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(w2) + static_cast<size_t>(v) * kDsparkMarkovRank);
+        // 256 BF16 = 32 uint4 -> EXACTLY 1 uint4 per lane!
+        const uint4 wv = __ldg(&w2_u4[lane]);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        const float4 e0 = *reinterpret_cast<const float4*>(s_emb + (lane << 3));
+        const float4 e1 = *reinterpret_cast<const float4*>(s_emb + (lane << 3) + 4);
+        float acc = fmaf(f0.x, e0.x, 0.0f);
+        acc = fmaf(f0.y, e0.y, acc); acc = fmaf(f1.x, e0.z, acc); acc = fmaf(f1.y, e0.w, acc);
+        acc = fmaf(f2.x, e1.x, acc); acc = fmaf(f2.y, e1.y, acc); acc = fmaf(f3.x, e1.z, acc); acc = fmaf(f3.y, e1.w, acc);
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            const float tot = __ldg(&base_logits[v]) + acc;
+            if (tot > best_v || (tot == best_v && v < best_i)) {
+                best_v = tot;
+                best_i = v;
+            }
+        }
+    }
+    if (lane == 0) { s_wv[warp] = best_v; s_wi[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float   bv = (lane < 8) ? s_wv[lane] : -CUDART_INF_F;
+        int32_t bi = (lane < 8) ? s_wi[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            part_val[blockIdx.x] = bv;
+            part_id [blockIdx.x] = bi + vocab_start;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_dspark_markov_argmax_reduce(
+    const float*   __restrict__ part_val,
+    const int32_t* __restrict__ part_id,
+    int32_t*       __restrict__ out_tok,
+    int n_parts)
+{
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float   bv = (tid < n_parts) ? part_val[tid] : -CUDART_INF_F;
+    int32_t bi = (tid < n_parts) ? part_id [tid] : 0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    if (lane == 0) { s_v[warp] = bv; s_i[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? s_v[lane] : -CUDART_INF_F;
+        bi = (lane < 8) ? s_i[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) out_tok[0] = bi;
+    }
+}
+
 } // namespace
 
 void launch_embed_lookup(
@@ -443,13 +611,30 @@ void launch_add_inplace(
 }
 
 void launch_moe_router(
+    cublasHandle_t cublas,
     const __nv_bfloat16* d_x, const uint16_t* d_w, const float* d_bias,
+    float* d_router_logits,
     int32_t* d_route_ids, float* d_route_w,
     int M, int E, int top_k, int n_groups, int topk_groups,
     float routed_scale, cudaStream_t stream)
 {
-    k_moe_router_f32<<<M, 256, 0, stream>>>(
-        d_x, d_w, d_bias, d_route_ids, d_route_w,
+    if (M <= 16 || cublas == nullptr) {
+        k_moe_router_logits_mcta<<<dim3((E + 7) / 8, M), 256, 0, stream>>>(
+            d_x, d_w, d_router_logits, M, E);
+    } else {
+        cublasSetStream(cublas, stream);
+        const float alpha = 1.0f, beta = 0.0f;
+        cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            E, M, kHidden, &alpha,
+            d_w, CUDA_R_16BF, kHidden,
+            d_x, CUDA_R_16BF, kHidden,
+            &beta,
+            d_router_logits, CUDA_R_32F, E,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    k_moe_router_topk_only<<<M, 256, 0, stream>>>(
+        d_router_logits, d_bias, d_route_ids, d_route_w,
         M, E, top_k, n_groups, topk_groups, routed_scale);
 }
 
@@ -480,6 +665,20 @@ void launch_dspark_markov_add(
 {
     k_dspark_markov_add<<<dim3((vocab_loc + 7) / 8, M), 256, 0, stream>>>(
         d_logits, d_prev_toks, d_markov_w1, d_markov_w2, M, vocab_loc);
+}
+
+void launch_dspark_markov_argmax_fused(
+    const float* d_base_logits, const int32_t* d_prev_tok,
+    const uint16_t* d_markov_w1, const uint16_t* d_markov_w2,
+    float* d_part_val, int32_t* d_part_id, int32_t* d_next_tok,
+    int vocab_loc, int vocab_start, cudaStream_t stream)
+{
+    constexpr int kParts = 192;
+    k_dspark_markov_argmax_part<<<kParts, 256, 0, stream>>>(
+        d_base_logits, d_prev_tok, d_markov_w1, d_markov_w2,
+        d_part_val, d_part_id, vocab_loc, vocab_start);
+    k_dspark_markov_argmax_reduce<<<1, 256, 0, stream>>>(
+        d_part_val, d_part_id, d_next_tok, kParts);
 }
 
 void launch_dspark_confidence(

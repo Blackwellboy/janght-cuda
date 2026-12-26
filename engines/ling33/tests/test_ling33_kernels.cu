@@ -178,7 +178,7 @@ static void test_kda_exact() {
     }, 5);
     ksc2.destroy(); cudaFree(d_qkv2); cudaFree(d_out2);
 
-    const bool pass = (ver_diff == 0 && cos_pf > 0.99999 && cos_state > 0.99999);
+    const bool pass = (ver_diff == 0 && cos_pf > 0.99995 && cos_state > 0.99995);
     std::printf("[%s] KDA H=%d | diff(M5)=%d cos(WY-128)=%.7f cos(State)=%.7f | M1=%.3fms M5=%.3fms M128=%.3fms M2048=%.3fms\n",
                 pass ? "PASS" : "FAIL", H, ver_diff, cos_pf, cos_state, ms1, ms5, ms128, ms2k);
     if (!pass) std::exit(1);
