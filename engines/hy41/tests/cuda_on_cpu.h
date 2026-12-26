@@ -24,6 +24,7 @@
 struct uint2 { unsigned x, y; };
 struct alignas(16) uint4 { unsigned x, y, z, w; };
 struct float2 { float x, y; };
+static inline float2 make_float2(float a, float b) { return {a,b}; }
 struct alignas(16) float4 { float x, y, z, w; };
 struct dim3 { int x, y, z; dim3(int a = 1, int b = 1, int c = 1) : x(a), y(b), z(c) {} };
 static inline uint2 make_uint2(unsigned a, unsigned b) { return {a, b}; }
@@ -63,11 +64,16 @@ static inline float2 __half22float2(__half2 h) { return {h.x, h.y}; }
 struct __nv_fp8_e4m3 {
     uint8_t __x = 0;
     __nv_fp8_e4m3() = default;
-    explicit __nv_fp8_e4m3(float f) {            // 0 to 448, to nearest, ties to even
+    explicit __nv_fp8_e4m3(float f) {            // -448 to 448, nearest even
+        const int sign = f < 0 ? 128 : 0;
+        f = std::fabs(f);
         const int e = std::max(-9, f > 0 ? std::ilogb(f) - 3 : -9), n = static_cast<int>(std::nearbyint(std::ldexp(f, -e)));
-        __x = (e + 9) * 8 + n;
+        __x = sign | ((e + 9) * 8 + n);
     }
-    explicit operator float() const { const int e = (__x >> 3) & 15, m = __x & 7; return e ? std::ldexp(8.0f + m, e - 10) : std::ldexp(float(m), -9); }
+    explicit operator float() const {
+        const int e = (__x >> 3) & 15, m = __x & 7;
+        return (__x & 128 ? -1 : 1) * (e ? std::ldexp(8.0f + m, e - 10) : std::ldexp(float(m), -9));
+    }
 };
 static inline int cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { std::memset(p, v, n); return 0; }
 template <class T> static inline T __ldg(const T* p) { return *p; }
@@ -98,7 +104,7 @@ inline void entry() {                           // a fiber stays, and runs its t
 }
 }  // namespace cpu
 
-inline dim3 blockIdx, threadIdx, gridDim;
+inline dim3 blockIdx, threadIdx, gridDim, blockDim;
 alignas(16) inline uint8_t smem_raw[128 * 1024];    // the dynamic shared memory
 
 static inline int __popc(unsigned v) { return __builtin_popcount(v); }
@@ -120,6 +126,61 @@ template <class T> static inline T __shfl_xor_sync(unsigned, T v, int mask) {
     T o; std::memcpy(&o, &cpu::lanes[me ^ mask][0], 4);
     cpu::warp_meet();
     return o;
+}
+
+// The JANG kernels use signed bytes, or signed E4M3, and four 8x8 tiles per ldmatrix.
+using __half = _Float16;
+static inline float __half2float(__half v) { return v; }
+static inline int __float2int_rn(float v) { return int(std::nearbyint(v)); }
+static inline int __float_as_int(float v) { return int(__float_as_uint(v)); }
+static inline float __int_as_float(int v) { return __uint_as_float(v); }
+struct int4 { int x, y, z, w; };
+static inline int4 make_int4(int x, int y, int z, int w) { return {x,y,z,w}; }
+static inline int atomicSub(int* p, int v) { return atomicAdd(p, -v); }
+static inline uint32_t __funnelshift_r(uint32_t x, uint32_t y, int s) { return ((uint64_t(y) << 32) | x) >> (s & 31); }
+static inline uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t sel) {
+    uint32_t out = 0;
+    for (int i = 0; i < 4; ++i)
+        out |= (uint32_t(((uint64_t(y) << 32) | x) >> (8 * ((sel >> (4*i)) & 7))) & 255u) << (8*i);
+    return out;
+}
+static inline unsigned __shfl_sync(unsigned mask, unsigned x, int src) {
+    return __shfl_xor_sync(mask, x, (cpu::now ^ src) & 31);
+}
+static inline void cpu_ldmatrix(uint32_t (&d)[4], const void* ptr) {
+    static const void* rows[1024];
+    const int me = cpu::now;
+    rows[me] = ptr;
+    cpu::warp_meet();
+    for (int m = 0; m < 4; ++m)
+        std::memcpy(&d[m], static_cast<const char*>(rows[(me & ~31) + m*8 + (me%32)/4]) + (me%4)*4, 4);
+    cpu::warp_meet();
+}
+template<class T> static void cpu_mma8(T& d0, T& d1, T& d2, T& d3, const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    const int me = cpu::now, base = me & ~31;
+    const uint32_t mine[] = {a[0], a[1], a[2], a[3], b0, b1};
+    std::memcpy(cpu::lanes[me], mine, sizeof mine);
+    cpu::warp_meet();
+    static const auto lut = [] {
+        std::vector<T> v(256);
+        for (int i = 0; i < 256; ++i) {
+            __nv_fp8_e4m3 x; x.__x = i;
+            v[i] = std::is_same<T, int>::value ? T(int8_t(i)) : T(float(x));
+        }
+        return v;
+    }();
+    auto dot = [&](int half, int col) {
+        T s = 0;
+        for (int i = 0; i < 8; ++i) {
+            auto x = cpu::lanes[base + (me & 28) + i%4][half + 2*(i/4)];
+            auto y = cpu::lanes[base + 4*col + i%4][4 + i/4];
+            for (int k = 0; k < 32; k += 8) s += lut[(x >> k) & 255] * lut[(y >> k) & 255];
+        }
+        return s;
+    };
+    const int c = 2*(me%4);
+    d0 += dot(0,c); d1 += dot(0,c+1); d2 += dot(1,c); d3 += dot(1,c+1);
+    cpu::warp_meet();
 }
 
 // mma.sync m16n8k16, BF16 in and F32 out: D[16, 8] += A[16, 16] @ B[16, 8]
@@ -179,7 +240,7 @@ static inline void cpu_mma_nvfp4_m16n8k64(float& d0, float& d1, float& d2, float
 static void cpu_launch(dim3 grid, int threads, const std::function<void()>& fn) {
     using namespace cpu;
     if (fibers.empty()) fibers.resize(1024);        // started fibers must not move
-    n_threads = threads; body = &fn; gridDim = grid;
+    n_threads = threads; body = &fn; gridDim = grid; blockDim = dim3(threads);
     const int blocks = grid.x * grid.y * grid.z;
     for (int nth = 0; nth < blocks; ++nth) {
         const int b = blocks_reversed ? blocks - 1 - nth : nth, x = b % grid.x, y = b / grid.x % grid.y, z = b / grid.x / grid.y;

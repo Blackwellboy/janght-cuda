@@ -354,9 +354,9 @@ void k_jmoe_det_sum16(
 }
 
 __global__ __launch_bounds__(256)
-void k_jmoe_cast_f32_to_bf16(const float* __restrict__ in_f32, __nv_bfloat16* __restrict__ out_bf16, size_t n) {
+void k_jmoe_cast_f32_to_bf16(const float* __restrict__ in_f32, __nv_bfloat16* __restrict__ out_bf16, size_t n, const float2* steps) {
     const size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (i < n) out_bf16[i] = __float2bfloat16_rn(in_f32[i]);
+    if (i < n) out_bf16[i] = __float2bfloat16_rn(in_f32[i] * steps[i / kLatentDim].x);
 }
 
 // ============================================================================
@@ -1195,7 +1195,7 @@ void k_jmoe_h32_quant_fp8(
     const __nv_bfloat16* __restrict__ in_bf16,
     uint8_t*             __restrict__ out_fp8,
     float*               __restrict__ out_sc,
-    int rows, int K)
+    int rows, int K, float* abs_sum)
 {
     const int row = blockIdx.x;
     if (row >= rows) return;
@@ -1231,7 +1231,28 @@ void k_jmoe_h32_quant_fp8(
     if (tid == 0) out_sc[row] = sc;
 
     uint8_t* dst = out_fp8 + static_cast<size_t>(row) * K;
-    for (int i = tid; i < K; i += 256) dst[i] = f32_to_fp8_u8(s_rot[i] * inv);
+    float sum = 0;
+    for (int i = tid; i < K; i += 256) {
+        dst[i] = f32_to_fp8_u8(s_rot[i] * inv);
+        if (abs_sum) {
+            __nv_fp8_e4m3 q;
+            q.__x = dst[i] & 127;
+            sum += static_cast<float>(q);
+        }
+    }
+    // Bound the actual rotated and quantized row. A zero row has scale
+    // one, so 448*K*scale would lose precision for all its other experts.
+    if (abs_sum) {
+        __shared__ float partial[8];
+        sum = warp_sum(sum);
+        if (!lane) partial[warp] = sum;
+        __syncthreads();
+        if (!tid) {
+            float total = 0;
+            for (int w = 0; w < 8; ++w) total += partial[w];
+            abs_sum[row] = total;
+        }
+    }
 }
 
 // 256-thread coalesced loader for [BN=64, 64] zero-centered affine weights (1 task/thread for 4-bit, 4 passes for 6-bit!)
@@ -1500,6 +1521,80 @@ void k_aff_pf_int8_gu_swiglu(
     }
 }
 
+// One bound per active expert, over every output column and group.
+// The signed codes lie in [-center, center-1]. Include the shifted bias
+// separately: the kernel uses the original group sum for this term.
+__global__ void k_jmoe_dn_bounds(
+    const int* active, const int* n_active, const uint16_t* scales,
+    const uint16_t* bias, int groups, float center, float2* bounds)
+{
+    if (blockIdx.x >= *n_active) return;
+    const int e = active[blockIdx.x], tid = threadIdx.x;
+    const int n = kLatentDim * (groups ? groups : 1);
+    float a = 0, b = 0;
+    for (int i = tid; i < n; i += 256) {
+        const int j = e * n + i;
+        if (groups) {
+            const float s = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(scales)[j]);
+            const float z = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(bias)[j]);
+            a = fmaxf(a, fabsf(center * s));
+            b = fmaxf(b, fabsf(z + center * s));
+        } else {
+            a = fmaxf(a, fabsf(__half2float(reinterpret_cast<const __half*>(scales)[j])));
+        }
+    }
+    __shared__ float2 partial[8];
+    a = warp_max(a); b = warp_max(b);
+    if (!(tid & 31)) partial[tid >> 5] = make_float2(a, b);
+    __syncthreads();
+    if (tid < 32) {
+        const float2 v = partial[tid & 7];
+        a = warp_max(v.x); b = warp_max(v.y);
+        if (!tid) bounds[e] = make_float2(groups ? a : a * center, b);
+    }
+}
+
+// Sum absolute bounds, never signed estimates. Each affine group has a
+// signed-byte dot times dx*scale AND an independent sum*shifted_bias.
+// JANGH uses the scale AFTER the H32 rotation. E4M3 magnitudes are <=448,
+// and the largest codebook entries after scaling by 32 round to 48 and 72.
+__global__ void k_jmoe_sum_step(
+    const int* ids, const float* route_w, const float2* bounds, const float* dx,
+    const float* sx, int K, int groups, float2* steps)
+{
+    const int t = threadIdx.x, p = blockIdx.x * kTopK + (t >> 4), e = ids[p];
+    static_assert(kTopK == 16);
+    float v = 0;
+    if (e >= 0 && e < kNumRoutedExperts) {
+        const float2 b = bounds[e];
+        if (groups) {
+            for (int g = t & 15; g < groups; g += 16) {
+                const int i = p * groups + g;
+                v += (128.f * (K / groups)) * dx[i] * b.x + fabsf(sx[i]) * b.y;
+            }
+        } else if (!(t & 15)) {
+            v = sx[p] * dx[p] * b.x;  // sx holds sum(abs(E4M3)) for this path
+        }
+        v *= fabsf(route_w[p]);
+    }
+    __shared__ float part[8];
+    v = warp_sum(v);
+    if (!(t & 31)) part[t >> 5] = v;
+    __syncthreads();
+    if (!t) {
+        float bound = 0;
+        for (int i = 0; i < 8; ++i) bound += part[i];
+        // Allow 1/1024 for FP32 arithmetic (K <= 1536) and 16 half-step
+        // roundings. The absolute sum in step units fits in 24 bits, so
+        // every partial sum is exact. Keep both powers of two normal.
+        // On bound overflow use 2^108: even 16 rounded FLT_MAX terms fit.
+        const int exp = int(__float_as_uint(bound * 1.0009765625f) >> 23);
+        const int s = exp == 255 ? 127 + 108 : max(1, exp - 23);
+        steps[blockIdx.x] = make_float2(__uint_as_float(unsigned(s) << 23),
+                                        __uint_as_float(unsigned(254 - s) << 23));
+    }
+}
+
 // Work-Stealing Blackwell INT8 TC Down Projection (BM=64, BN=64, 8 warps = 256t!)
 template <int BITS, int GS, bool DET_PAIR>
 __global__ __launch_bounds__(256, 2)
@@ -1516,7 +1611,7 @@ void k_aff_pf_int8_down(
     const __nv_bfloat16* __restrict__ dn_s,
     const __nv_bfloat16* __restrict__ dn_b,
     float*               __restrict__ dst_f32,
-    int inter_loc)
+    int inter_loc, const float2* __restrict__ steps)
 {
     __shared__ alignas(16) uint8_t s_xq[64][64];
     __shared__ alignas(16) uint8_t s_wq[64][64];
@@ -1527,6 +1622,7 @@ void k_aff_pf_int8_down(
     __shared__ int32_t s_pair[64];
     __shared__ float s_rw[64];
     __shared__ int4 s_meta;
+    __shared__ float s_inv[64];
 
     const int ntiles = *tile_cnt;
     if (ntiles == 0) return;
@@ -1567,6 +1663,7 @@ void k_aff_pf_int8_down(
         if (tid < 64) {
             int p = (tid < cnt) ? sorted_pairs[off0 + tid] : -1;
             s_pair[tid] = p;
+            if constexpr (!DET_PAIR) s_inv[tid] = p >= 0 ? steps[p / kTopK].y : 0.f;
             s_rw[tid]   = (p >= 0) ? route_w[p] : 0.0f;
         }
         __syncthreads();
@@ -1679,8 +1776,8 @@ void k_aff_pf_int8_down(
                         dst_f32[static_cast<size_t>(p0) * kLatentDim + c0 + 1] = acc[nt][1] * w0;
                     } else {
                         const int tok0 = p0 / kTopK;
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0],     acc[nt][0] * w0);
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0 + 1], acc[nt][1] * w0);
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0],     rintf((acc[nt][0] * w0) * s_inv[r0]));
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0 + 1], rintf((acc[nt][1] * w0) * s_inv[r0]));
                     }
                 }
                 if (p1 >= 0) {
@@ -1689,8 +1786,8 @@ void k_aff_pf_int8_down(
                         dst_f32[static_cast<size_t>(p1) * kLatentDim + c0 + 1] = acc[nt][3] * w1;
                     } else {
                         const int tok1 = p1 / kTopK;
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0],     acc[nt][2] * w1);
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0 + 1], acc[nt][3] * w1);
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0],     rintf((acc[nt][2] * w1) * s_inv[r1]));
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0 + 1], rintf((acc[nt][3] * w1) * s_inv[r1]));
                     }
                 }
             }
@@ -1915,13 +2012,14 @@ void k_jangh_pf_fp8_down(
     const uint32_t* __restrict__ dn_u32,
     const __half*   __restrict__ dn_sc,
     float*          __restrict__ dst_f32,
-    int inter_loc)
+    int inter_loc, const float2* __restrict__ steps)
 {
     __shared__ alignas(16) uint8_t s_x[64][64];
     __shared__ alignas(16) uint8_t s_w[64][64];
     __shared__ int32_t s_pair[64];
     __shared__ float s_xsc[64];
     __shared__ int4 s_meta;
+    __shared__ float s_inv[64];
 
     const int ntiles = *tile_cnt;
     if (ntiles == 0) return;
@@ -1970,6 +2068,7 @@ void k_jangh_pf_fp8_down(
         if (tid < 64) {
             int p = (tid < cnt) ? sorted_pairs[off0 + tid] : -1;
             s_pair[tid] = p;
+            if constexpr (!DET_PAIR) s_inv[tid] = p >= 0 ? steps[p / kTopK].y : 0.f;
             s_xsc[tid]  = (p >= 0) ? (x_sc[p] * route_w[p] * kInvFp8WeightScale) : 0.0f;
         }
         __syncthreads();
@@ -2041,8 +2140,8 @@ void k_jangh_pf_fp8_down(
                         dst_f32[static_cast<size_t>(p0) * kLatentDim + c0 + 1] = v1;
                     } else {
                         const int tok0 = p0 / kTopK;
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0],     v0);
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0 + 1], v1);
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0],     rintf(v0 * s_inv[r0]));
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok0) * kLatentDim + c0 + 1], rintf(v1 * s_inv[r0]));
                     }
                 }
                 if (p1 >= 0) {
@@ -2053,8 +2152,8 @@ void k_jangh_pf_fp8_down(
                         dst_f32[static_cast<size_t>(p1) * kLatentDim + c0 + 1] = v1;
                     } else {
                         const int tok1 = p1 / kTopK;
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0],     v0);
-                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0 + 1], v1);
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0],     rintf(v0 * s_inv[r1]));
+                        atomicAdd(&dst_f32[static_cast<size_t>(tok1) * kLatentDim + c0 + 1], rintf(v1 * s_inv[r1]));
                     }
                 }
             }
@@ -2332,7 +2431,7 @@ void launch_jang_latent_moe(
         }
     } else {
         uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(j_sc.d_xq);
-        k_jmoe_h32_quant_fp8<<<M, 256, 0, stream>>>(d_latent_in, x_fp8, j_sc.d_dx, M, kLatentDim);
+        k_jmoe_h32_quant_fp8<<<M, 256, 0, stream>>>(d_latent_in, x_fp8, j_sc.d_dx, M, kLatentDim, nullptr);
         if (gu_kind == kExpJangh2) {
             k_jangh_pf_fp8_gu_swiglu<2><<<kWorkCtas, 256, 0, stream>>>(
                 x_fp8, j_sc.d_dx, nv_sc.d_sorted_pairs,
@@ -2359,76 +2458,95 @@ void launch_jang_latent_moe(
         cudaMemsetAsync(nv_sc.d_out_f32, 0, static_cast<size_t>(M) * kLatentDim * sizeof(float), stream);
     }
 
+    // Once the down inputs have been quantized, d_mid is dead. We need
+    // 8*(M+512) bytes, versus 2*M*16*inter_loc available (inter_loc >= 384).
+    float2* steps = reinterpret_cast<float2*>(nv_sc.d_mid);
+    auto prepare_steps = [&] {
+        if (use_det) return;
+        float2* bounds = steps + M;
+        const int groups = exp_group_cols(dn_kind, inter_loc);
+        const float center = groups ? (dn_kind == kExpAffine6G64 ? 32.f : 8.f)
+                                    : (dn_kind == kExpJangh2 ? 48.f : 72.f) * kInvFp8WeightScale;
+        k_jmoe_dn_bounds<<<kNumRoutedExperts, 256, 0, stream>>>(
+            nv_sc.d_active_exps, nv_sc.d_num_active, d_dn_sb, d_dn_bias, groups, center, bounds);
+        k_jmoe_sum_step<<<M, 256, 0, stream>>>(
+            d_route_ids, d_route_w, bounds, j_sc.d_dx, j_sc.d_sx, inter_loc, groups, steps);
+    };
+
     if (is_affine_exp_kind(dn_kind)) {
         if (dn_kind == kExpAffine4G32) {
             const int warps = total_pairs * (inter_loc / 32);
             k_jmoe_quant_bf16_to_q8<32><<<(warps + 7) / 8, 256, 0, stream>>>(nv_sc.d_mid, j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, total_pairs, inter_loc);
+            prepare_steps();
             if (use_det) {
                 k_aff_pf_int8_down<4, 32, true><<<kWorkCtas, 256, 0, stream>>>(
                     j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, d_route_w, nv_sc.d_sorted_pairs,
                     j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                    d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc);
+                    d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc, steps);
             } else {
                 k_aff_pf_int8_down<4, 32, false><<<kWorkCtas, 256, 0, stream>>>(
                     j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, d_route_w, nv_sc.d_sorted_pairs,
                     j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                    d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc);
+                    d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc, steps);
             }
         } else {
             const int warps = total_pairs * (inter_loc / 64);
             k_jmoe_quant_bf16_to_q8<64><<<(warps + 7) / 8, 256, 0, stream>>>(nv_sc.d_mid, j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, total_pairs, inter_loc);
+            prepare_steps();
             if (dn_kind == kExpAffine4G64) {
                 if (use_det) {
                     k_aff_pf_int8_down<4, 64, true><<<kWorkCtas, 256, 0, stream>>>(
                         j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, d_route_w, nv_sc.d_sorted_pairs,
                         j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc);
+                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc, steps);
                 } else {
                     k_aff_pf_int8_down<4, 64, false><<<kWorkCtas, 256, 0, stream>>>(
                         j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, d_route_w, nv_sc.d_sorted_pairs,
                         j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc);
+                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc, steps);
                 }
             } else {
                 if (use_det) {
                     k_aff_pf_int8_down<6, 64, true><<<kWorkCtas, 256, 0, stream>>>(
                         j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, d_route_w, nv_sc.d_sorted_pairs,
                         j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc);
+                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc, steps);
                 } else {
                     k_aff_pf_int8_down<6, 64, false><<<kWorkCtas, 256, 0, stream>>>(
                         j_sc.d_xq, j_sc.d_dx, j_sc.d_sx, d_route_w, nv_sc.d_sorted_pairs,
                         j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc);
+                        d_dn_u32, dn_s_bf16, dn_b_bf16, dst_f32, inter_loc, steps);
                 }
             }
         }
     } else {
         uint8_t* x_fp8 = reinterpret_cast<uint8_t*>(j_sc.d_xq);
-        k_jmoe_h32_quant_fp8<<<total_pairs, 256, 0, stream>>>(nv_sc.d_mid, x_fp8, j_sc.d_dx, total_pairs, inter_loc);
+        k_jmoe_h32_quant_fp8<<<total_pairs, 256, 0, stream>>>(nv_sc.d_mid, x_fp8, j_sc.d_dx, total_pairs, inter_loc,
+            use_det ? nullptr : j_sc.d_sx);
+        prepare_steps();
         if (dn_kind == kExpJangh2) {
             if (use_det) {
                 k_jangh_pf_fp8_down<2, true><<<kWorkCtas, 256, 0, stream>>>(
                     x_fp8, j_sc.d_dx, d_route_w, nv_sc.d_sorted_pairs,
                     j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                    d_dn_u32, dn_s_f16, dst_f32, inter_loc);
+                    d_dn_u32, dn_s_f16, dst_f32, inter_loc, steps);
             } else {
                 k_jangh_pf_fp8_down<2, false><<<kWorkCtas, 256, 0, stream>>>(
                     x_fp8, j_sc.d_dx, d_route_w, nv_sc.d_sorted_pairs,
                     j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                    d_dn_u32, dn_s_f16, dst_f32, inter_loc);
+                    d_dn_u32, dn_s_f16, dst_f32, inter_loc, steps);
             }
         } else {
             if (use_det) {
                 k_jangh_pf_fp8_down<3, true><<<kWorkCtas, 256, 0, stream>>>(
                     x_fp8, j_sc.d_dx, d_route_w, nv_sc.d_sorted_pairs,
                     j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                    d_dn_u32, dn_s_f16, dst_f32, inter_loc);
+                    d_dn_u32, dn_s_f16, dst_f32, inter_loc, steps);
             } else {
                 k_jangh_pf_fp8_down<3, false><<<kWorkCtas, 256, 0, stream>>>(
                     x_fp8, j_sc.d_dx, d_route_w, nv_sc.d_sorted_pairs,
                     j_sc.d_tile_meta, j_sc.d_tile_cnt, j_sc.d_tile_ctr,
-                    d_dn_u32, dn_s_f16, dst_f32, inter_loc);
+                    d_dn_u32, dn_s_f16, dst_f32, inter_loc, steps);
             }
         }
     }
@@ -2437,7 +2555,7 @@ void launch_jang_latent_moe(
         k_jmoe_det_sum16<<<dim3(kLatentDim / 256, M), 256, 0, stream>>>(nv_sc.d_pair_out, d_latent_out, M);
     } else {
         const size_t n_out = static_cast<size_t>(M) * kLatentDim;
-        k_jmoe_cast_f32_to_bf16<<<(n_out + 255) / 256, 256, 0, stream>>>(nv_sc.d_out_f32, d_latent_out, n_out);
+        k_jmoe_cast_f32_to_bf16<<<(n_out + 255) / 256, 256, 0, stream>>>(nv_sc.d_out_f32, d_latent_out, n_out, steps);
     }
 }
 

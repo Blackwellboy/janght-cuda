@@ -15,7 +15,7 @@ def closing(text, i):
     sys.exit("run_on_cpu.py: unbalanced brackets")
 
 
-# 8-bit and ldmatrix code cannot run here: a function that uses it stops the test when it is called
+# Outside the JANG emulation below, unsupported instructions stop the test when called.
 GPU_ONLY = re.compile(r"mma_fp8|ldmatrix|ld\.global\.cs\.v2|(?<!__nv_fp8)_e4m3|pack_e4m3")
 
 
@@ -31,6 +31,25 @@ def without_gpu_only(text):
 
 
 def convert(text):
+    if "k_aff_pf_int8_down" in text:
+        # A persistent block drains the whole queue on this CPU. Reverse the work
+        # tickets too, otherwise reversing block IDs leaves the sum unchanged.
+        ticket = "int ti = atomicAdd(tile_ctr, 1);"
+        if text.count(ticket) != 4:
+            sys.exit("run_on_cpu.py: check the JANG work ticket order")
+        text = text.replace(ticket,
+            "int ti = atomicAdd(tile_ctr, 1); if (cpu::blocks_reversed && ti < ntiles) ti = ntiles-1-ti;")
+        for name, body in {
+            "ld_stream_u32": "return *p;",
+            "prmt_b32": "return __byte_perm(a,b,sel);",
+            "ldmatrix_x4": "cpu_ldmatrix(d,smem_ptr);",
+            "mma_s8s8_init": "c[0]=c[1]=c[2]=c[3]=0; cpu_mma8(c[0],c[1],c[2],c[3],a,b0,b1);",
+            "mma_s8s8_acc": "cpu_mma8(c[0],c[1],c[2],c[3],a,b0,b1);",
+            "mma_e4m3_acc": "cpu_mma8(d0,d1,d2,d3,a,b0,b1);"
+        }.items():
+            i = text.index("{", text.index(" " + name + "("))
+            text = text[:i+1] + body + text[closing(text, i):]
+        return convert_launches(text.replace("__shared__ alignas(16)", "alignas(16) __shared__"))
     text = without_gpu_only(text)
     m = re.search(r"void mma_bf16_m16n8k16\([^)]*\)\s*{", text)     # the one asm block a CPU cannot skip
     if m:
@@ -38,6 +57,10 @@ def convert(text):
     m = re.search(r"void mma_nvfp4_m16n8k64\([^)]*\)\s*{", text)
     if m:
         text = text[:m.end()] + " cpu_mma_nvfp4_m16n8k64(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb); }" + text[closing(text, m.end() - 1) + 1:]
+    return convert_launches(text)
+
+
+def convert_launches(text):
     text = text.replace("extern __shared__ uint8_t smem_raw[];", "")
     out, at = [], 0
     for m in re.finditer(r"(\bk_\w+(?:<[^<>]*>)?)<<<(.*?)>>>\(", text, re.S):
