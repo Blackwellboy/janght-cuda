@@ -328,6 +328,8 @@ with tempfile.TemporaryDirectory() as temp:
     subprocess.run(["c++", "-std=c++17", "-g", "-fsanitize=address,undefined", "-x", "c++", "-", "-o", exe],
                    input=code, text=True, check=True, timeout=120)
     env = {k: v for k, v in os.environ.items() if not k.startswith("DS41J_")}
+    if os.uname().machine == "aarch64":   # on a DGX Spark the address checker hangs partway with this check on
+        env["ASAN_OPTIONS"] = "detect_stack_use_after_return=0"
     failed = subprocess.run([exe], env=env, timeout=60).returncode != 0
 if calls != 3:
     print("FAIL the step must check the pool after a prompt and in both decode paths, found", calls)
