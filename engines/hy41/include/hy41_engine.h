@@ -148,6 +148,8 @@ public:
 
     // Reset active sequence state (clears prefix cache history on explicit reset if requested)
     void reset_sequence();
+    // The same on every rank. Rank 0 calls it before forward_tokens() starts another text.
+    void start_sequence();
 
     // Forward `n` tokens, updating KV/Indexer/Engram state, writing FP32 logits for the last
     // `logit_rows` tokens (`1..n`) into `out_logits_f32` (on rank 0 if non-null, full vocab [logit_rows, 120832]).
@@ -220,6 +222,8 @@ private:
     // DFly2.1 workspace buffers (defined in hy41_dfly2.cu)
     struct DflyWorkspace;
     DflyWorkspace* dfly_ws_ = nullptr;
+
+    void launch_latent_moe(const LatentMoeWeights& moe, int n);
 
     // Last post-norm hidden state [3072] for DFly2.1 anchor!
     __nv_bfloat16* d_last_post_norm_ = nullptr;

@@ -96,9 +96,9 @@ bool DirectComm::init(const CommConfig& cfg, std::string*) { rank_ = cfg.rank; w
 void DirectComm::destroy() {}
 void DirectComm::expect_close() {}
 bool DirectComm::tcp_barrier() { return true; }
-bool DirectComm::send_step(uint32_t) { return true; }
-bool DirectComm::recv_op(uint32_t*) { return false; }
-bool DirectComm::bcast_step(void*, size_t) { return true; }
+__attribute__((weak)) bool DirectComm::send_step(uint32_t) { return true; }
+__attribute__((weak)) bool DirectComm::recv_op(uint32_t*) { return false; }
+__attribute__((weak)) bool DirectComm::bcast_step(void*, size_t) { return true; }
 bool DirectComm::ring_wait_idle() { return true; }
 bool DirectComm::allgather_small(const void* mine, void* all, size_t n) {
     std::memcpy(all, engram_masks, n * world_size_);
