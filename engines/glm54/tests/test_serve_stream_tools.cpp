@@ -108,6 +108,29 @@ int main() {
     out = post("/v1/chat/completions", stream);
     CHECK(joined(out, "content") == "x<tool_call>read<arg_key>", "unfinished call lost: %s", joined(out, "content").c_str());
 
+    // Arguments get the JSON type the tool's schema asks for; text stays text, also when it looks like a number.
+    const std::string props = R"({"type":"object","properties":{"n":{"type":"integer"},"all":{"type":"boolean"},
+        "opt":{"anyOf":[{"type":"number"},{"type":"null"}]},"list":{"type":"array","items":{"type":"string"}},
+        "ref":{"$ref":"#/$defs/P"},"zip":{"type":"string"},"sn":{"type":["string","null"]},"bad":{"type":"integer"}}})";
+    const char* kv[][2] = {{"n", "5"}, {"all", "true"}, {"opt", "null"}, {"list", "[\"a\", \"b\"]"}, {"ref", "{\"x\":1}"},
+                           {"zip", "02139"}, {"zip", "7"}, {"sn", "null"}, {"bad", "05 x"}, {"unknown", "1"}};
+    std::string typed = "<tool_call>f";
+    for (const auto& a : kv) typed += std::string("<arg_key>") + a[0] + "</arg_key><arg_value>" + a[1] + "</arg_value>";
+    const std::string want = R"({"n":5,"all":true,"opt":null,"list":["a", "b"],"ref":{"x":1},"zip":"02139","zip":"7","sn":null,"bad":"05 x","unknown":"1"})";
+    const std::string oai = R"("tools":[{"type":"function","function":{"name":"g","parameters":{}}},{"type":"function","function":{"name":"f","parameters":)" + props + "}}],";
+    const std::string resp = R"({"input":"hi","tools":[{"type":"function","name":"f","parameters":)" + props + "}]";
+    const std::string anth = R"("enable_thinking":true,"tools":[{"name":"f","input_schema":)" + props + "}],";
+    for (const char* s : {"", "\"stream\":true,", "\"stop\":\"ZZ\","}) {
+        reply("</think>" + typed + "</tool_call>");
+        out = post("/v1/chat/completions", "{" + (s + oai) + ask);
+        CHECK(joined(out, "arguments") == want, "chat %s arguments: %s", s, joined(out, "arguments").c_str());
+        out = post("/v1/messages", "{" + (s + anth) + ask);
+        CHECK(has(out, "\"input\":" + want) || joined(out, "partial_json") == want, "messages %s input: %s", s, out.c_str());
+        reply(typed + "</tool_call>");
+        out = post("/v1/responses", resp + (*s ? "," + std::string(s, std::strlen(s) - 1) : "") + "}");
+        CHECK(has(joined(out, "arguments"), want), "responses %s arguments: %s", s, joined(out, "arguments").c_str());
+    }
+
     reply("abcdef", false);
     for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[]})"}) {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);

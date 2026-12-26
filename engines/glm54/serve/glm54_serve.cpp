@@ -1664,9 +1664,55 @@ static std::string format_glm54_chat(const ParsedReq& req) {
     return out;
 }
 
+// JSON types a parameter's schema allows, also for "type": [..] and anyOf / oneOf; "any" where it names none (a $ref).
+static void schema_types(const json_fsm::detail::JsonValue& s, std::vector<std::string>& out) {
+    using V = json_fsm::detail::JsonValue;
+    const size_t before = out.size();
+    if (const V* t = s.find("type")) {
+        if (t->kind == V::kString) out.push_back(t->sval);
+        for (const V& x : t->arr) out.push_back(x.sval);
+    }
+    for (const char* kw : {"anyOf", "oneOf"}) {
+        if (const V* alts = s.find(kw)) for (const V& x : alts->arr) schema_types(x, out);
+    }
+    if (out.size() == before) out.push_back("any");
+}
+
+// The model writes every argument as plain text. Give numbers, booleans, null, lists and objects their JSON type back
+// where the tool's schema asks for one; anything else stays a string.
+static std::string arg_json(const std::vector<std::string>& tools, const std::string& fname,
+                            const std::string& key, const std::string& val) {
+    using V = json_fsm::detail::JsonValue;
+    V parsed;
+    if (json_fsm::detail::JsonParser(val).parse(parsed) && parsed.kind != V::kString) {
+        for (const auto& tj : tools) {
+            V tool;
+            if (!json_fsm::detail::JsonParser(tj).parse(tool)) continue;
+            const V* name = tool.find("name");
+            if (!name || name->sval != fname) continue;
+            const V* schema = tool.find("parameters");
+            if (!schema) schema = tool.find("input_schema");
+            const V* props = schema ? schema->find("properties") : nullptr;
+            const V* param = props ? props->find(key.c_str()) : nullptr;
+            if (!param) break;
+            std::vector<std::string> types;
+            schema_types(*param, types);
+            auto allows = [&](const char* t) { return std::find(types.begin(), types.end(), t) != types.end(); };
+            const bool str = allows("string"), any = allows("any");
+            if ((parsed.kind == V::kNull && allows("null")) ||
+                (parsed.kind == V::kBool && !str && allows("boolean")) ||
+                (parsed.kind == V::kNumber && !str && (allows("integer") || allows("number"))) ||
+                (parsed.kind == V::kArray && !str && (any || allows("array"))) ||
+                (parsed.kind == V::kObject && !str && (any || allows("object")))) return val;
+            break;
+        }
+    }
+    return "\"" + json_escape(val) + "\"";
+}
+
 // Parse <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call> blocks from assistant content
 static void split_reasoning_and_tools(
-    const std::string& raw, bool started_in_think,
+    const std::string& raw, bool started_in_think, const std::vector<std::string>& tools,
     std::string& reasoning, std::string& content,
     std::vector<std::pair<std::string, std::string>>& tool_calls)
 {
@@ -1709,7 +1755,7 @@ static void split_reasoning_and_tools(
             std::string av = inner.substr(vb + 11, ve - (vb + 11));
             if (!first_arg) args += ",";
             first_arg = false;
-            args += "\"" + json_escape(ak) + "\":\"" + json_escape(av) + "\"";
+            args += "\"" + json_escape(ak) + "\":" + arg_json(tools, fname, ak, av);
             kp = inner.find("<arg_key>", ve + 12);
         }
         args += "}";
@@ -1769,7 +1815,7 @@ static NonStreamResult run_non_streaming(
     const std::vector<int32_t>& prompt_ids,
     const glm54_sample_params_t& sp,
     bool started_in_think,
-    bool parse_tools,
+    const std::vector<std::string>* tools, // null: do not look for tool calls
     const std::vector<std::string>& stop_sequences,
     json_fsm::JsonFsmSession* fsm_session,
     int client_fd)
@@ -1796,8 +1842,8 @@ static NonStreamResult run_non_streaming(
         res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
         std::string raw = tok.decode(sctx.out_ids, true);
         std::string text = take_utf8(raw, true);
-        if (parse_tools) {
-            split_reasoning_and_tools(text, started_in_think, res.reasoning, res.content, res.tool_calls);
+        if (tools) {
+            split_reasoning_and_tools(text, started_in_think, *tools, res.reasoning, res.content, res.tool_calls);
         } else {
             res.content = std::move(text);
         }
@@ -1864,9 +1910,9 @@ static NonStreamResult run_non_streaming(
     res.matched_stop = sctx.matcher.matched();
     res.ended_with_eos = sctx.ended_eos;
     res.reasoning = std::move(sctx.reasoning);
-    if (parse_tools) {
+    if (tools) {
         std::string dummy_r;
-        split_reasoning_and_tools(sctx.content_raw, false, dummy_r, res.content, res.tool_calls);
+        split_reasoning_and_tools(sctx.content_raw, false, *tools, dummy_r, res.content, res.tool_calls);
     } else {
         res.content = std::move(sctx.content_raw);
     }
@@ -2202,7 +2248,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 }
                 std::string dummy_r, clean_content;
                 std::vector<std::pair<std::string, std::string>> tcs;
-                split_reasoning_and_tools(sctx.full_content, false, dummy_r, clean_content, tcs);
+                split_reasoning_and_tools(sctx.full_content, false, rr.base.tools_json, dummy_r, clean_content, tcs);
                 const bool cut_len = (!sctx.stop_matcher.hit() && !sctx.ended_eos &&
                                       static_cast<int>(st.generated_tokens) >= rr.base.sp.max_tokens);
                 const std::string status = cut_len ? "incomplete" : "completed";
@@ -2235,7 +2281,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
-                true, rr.base.stop_sequences, fsm_session.get(), cfd);
+                &rr.base.tools_json, rr.base.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2304,6 +2350,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
+                const std::vector<std::string>* tools;
                 std::string mid;
                 bool in_think;
                 bool client_gone;
@@ -2318,7 +2365,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string think_buf;
                 std::string held;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, mid, pr.enable_thinking, false, false, false,
+            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, mid, pr.enable_thinking, false, false, false,
                    false, false, 0, 0, 0, {}, {}, {}, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
@@ -2406,7 +2453,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             break;
                         }
                         std::string dummy_r, dummy_c;
-                        split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, dummy_r, dummy_c, ready_tcs);
+                        split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->tools, dummy_r, dummy_c, ready_tcs);
                         ctx->held.erase(0, end + kClose.size());
                     }
 
@@ -2496,7 +2543,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
         } else {
             NonStreamResult res = run_non_streaming(
-                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, true, pr.stop_sequences, nullptr, cfd);
+                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, &pr.tools_json, pr.stop_sequences, nullptr, cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2589,6 +2636,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
+                const std::vector<std::string>* tools;
                 std::string cid;
                 std::string model;
                 bool is_chat;
@@ -2598,7 +2646,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
+            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2655,7 +2703,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             }
                             std::string reasoning, content;
                             std::vector<std::pair<std::string, std::string>> tcs;
-                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, reasoning, content, tcs);
+                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->tools, reasoning, content, tcs);
                             ctx->held.erase(0, end + kClose.size());
                             for (const auto& tc : tcs) {
                                 if (!calls.empty()) calls += ",";
@@ -2715,7 +2763,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
-                is_chat, pr.stop_sequences, fsm_session.get(), cfd);
+                is_chat ? &pr.tools_json : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
                           engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
