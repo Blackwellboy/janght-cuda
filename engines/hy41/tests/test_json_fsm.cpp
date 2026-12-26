@@ -331,6 +331,20 @@ void test_enum_const_array_anyof_ref() {
     CHECK(!accepts_full(sc, "[1, 2]"), "array rejects invalid item");
     CHECK(!accepts_full(sc, "[1,]"), "array rejects trailing comma");
 
+    // minItems / maxItems
+    CHECK(CompiledSchema::compile(R"({"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":3})", sc, &err), "compile minItems + maxItems");
+    CHECK(accepts_full(sc, "[1, 2]") && accepts_full(sc, "[1,2,3]"), "2 and 3 items accepted");
+    CHECK(!accepts_full(sc, "[]") && !accepts_full(sc, "[1]"), "fewer than minItems rejected");
+    CHECK(!accepts_full(sc, "[1,2,3,4]"), "more than maxItems rejected");
+    CHECK(CompiledSchema::compile(R"({"type":"array","items":{"type":"integer"},"minItems":1})", sc, &err), "compile minItems alone");
+    CHECK(!accepts_full(sc, "[]") && accepts_full(sc, "[1]") && accepts_full(sc, "[1,2,3,4,5]"), "minItems alone");
+    CHECK(CompiledSchema::compile(R"({"type":"array","maxItems":0})", sc, &err), "compile maxItems 0");
+    CHECK(accepts_full(sc, "[ ]") && !accepts_full(sc, "[1]"), "maxItems 0 allows only an empty array");
+    CHECK(CompiledSchema::compile(R"({"type":"array","minItems":1,"maxItems":2,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}}})", sc, &err), "compile nested limits");
+    CHECK(accepts_full(sc, R"([["a","b"],["c","d"]])") && !accepts_full(sc, R"([["a"]])") &&
+          !accepts_full(sc, R"([["a","b","c"]])") && !accepts_full(sc, R"([["a","b"],["c","d"],["e","f"]])"), "nested arrays are counted apart");
+    CHECK(!CompiledSchema::compile(R"({"type":"array","minItems":3,"maxItems":2})", sc, &err), "minItems above maxItems is an error");
+
     // anyOf / oneOf discriminated union (diverges AFTER {"kind":")
     const std::string u_schema = R"({
         "oneOf": [
