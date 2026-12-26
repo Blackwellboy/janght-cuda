@@ -520,7 +520,7 @@ def _anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Op
             )
 
     # Map Anthropic `thinking` parameter -> Muse `reasoning_effort`
-    effort = body.get("reasoning_effort") or "medium"
+    effort = body.get("reasoning_effort") or ""  # empty: the server default (--effort)
     thinking = body.get("thinking")
     if isinstance(thinking, dict):
         ttype = thinking.get("type")

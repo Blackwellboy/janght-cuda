@@ -440,6 +440,23 @@ class TestStatefulResponsesApi(AgentApiTestCase):
             self.assertEqual([i for i in completed["output"] if i["type"] == "function_call"], calls)
 
 
+class TestDefaultReasoningEffort(AgentApiTestCase):
+    def test_server_default_applies_to_every_api(self):
+        self.TOKENS = chat_tokens("ok")
+        self.front.muse_state.default_effort = "high"
+        msgs = [{"role": "user", "content": "hi"}]
+        for path, body, want in (
+            ("/v1/chat/completions", {"messages": msgs}, "high"),
+            ("/v1/responses", {"input": "hi"}, "high"),
+            ("/v1/messages", {"messages": msgs}, "high"),
+            ("/v1/messages", {"messages": msgs, "reasoning_effort": "low"}, "low"),
+            ("/v1/messages", {"messages": msgs, "thinking": {"type": "disabled"}}, "low"),
+        ):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.request("POST", path, body)[0], 200)
+                self.assertEqual(RecordingByteTokenizer.last_kwargs["reasoning_effort"], want)
+
+
 class TestExactAnthropicStopSequence(AgentApiTestCase):
     def test_non_streaming_exact_stop_sequence(self):
         self.TOKENS = chat_tokens("Answer: 42STOP_B trailing")
