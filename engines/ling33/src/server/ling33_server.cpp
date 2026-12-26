@@ -914,6 +914,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     // before filtering special tokens or streaming its arguments as text.
     std::vector<ParsedToolCall> tools;
     std::string pending_call;
+    size_t call_text = 0; // start of the text after the last special token
     const bool chat_tools = !tools_json.empty() && (is_responses || is_anthropic || path == "/v1/chat/completions");
     bool thinking = enable_thinking;
     auto read_chat_call = [&](int32_t id) {
@@ -924,7 +925,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             return false;
         }
         if (thinking || (pending_call.empty() && id != kToolCallOpenId)) return false;
-        pending_call += tok.decode_token(id);
+        if (tok.is_special(id)) {
+            pending_call += tok.decode_token(id);
+            call_text = pending_call.size();
+        } else {
+            append_piece(pending_call, tok.decode_token(id), stop_strs, matched_stop, call_text);
+            if (!matched_stop.empty()) pending_call.clear(); // an unfinished call is not reported
+        }
         if (id == kToolCallCloseId) {
             std::string reasoning, content;
             if (spec.parallel || tools.empty())
@@ -946,7 +953,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (stream) send_sse_headers(fd);
         if (!flush()) return false;
         std::string span, utf8;
-        size_t released = 0;
+        size_t released = 0, quiet = 0;
         auto finish = [&](bool cut) {
             span.resize(finished_utf8_size(span));
             items.text(span, thinking, cut);
@@ -966,13 +973,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (read_chat_call(id)) {
                     if (tools.size() != count) items.tool(tools.back());
                 } else if (!tok.is_special(id)) {
-                    const auto safe = append_piece(span, tok.decode_token(id), stop_strs, matched_stop, released);
+                    const auto safe = append_piece(span, tok.decode_token(id), stop_strs, matched_stop, released, stream);
                     if (stream) {
                         utf8.append(span, released, safe - released);
                         released = safe;
                         items.delta(take_finished_utf8(utf8), thinking);
                     }
                 }
+                // Hidden thinking and a call being collected send nothing for a long time.
+                if (!items.events.empty()) quiet = 0;
+                else if (stream && ++quiet % 8 == 0) items.events = ":\n\n";
                 if (!flush()) aborted_disconnect = true;
                 return !aborted_disconnect && matched_stop.empty();
             });
@@ -1095,8 +1105,12 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             size_t tok_seen = 0;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 ++tok_seen;
+                if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) { ended_eos = true; return true; }
-                if (read_chat_call(id)) return true;
+                if (read_chat_call(id)) {
+                    if (tok_seen % 8 == 1 && !send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
+                    return matched_stop.empty();
+                }
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (id == kThinkCloseId) {
                     if (released != full_raw.size() && !release_to(full_raw.size())) return false;
@@ -1180,7 +1194,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) { ended_eos = true; return true; }
-                if (read_chat_call(id)) return true;
+                if (read_chat_call(id)) return matched_stop.empty();
                 if (id == kThinkCloseId) {
                     full_raw.resize(finished_utf8_size(full_raw));
                     full_raw += "</think>";

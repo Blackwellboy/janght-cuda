@@ -1,9 +1,12 @@
 // Replay one line of token IDs per request, using the real engine's callback order.
+// A negative ID pauses for that many milliseconds.
 #include "ling33_engine.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 namespace ling33 {
 namespace comm { DirectComm::~DirectComm() = default; }
@@ -32,9 +35,14 @@ bool Ling33Engine::generate(const std::vector<int32_t>& prompt, const SamplingPa
     int32_t id;
     out.clear();
     while (static_cast<int>(out.size()) < sp.max_tokens && ids >> id) {
+        if (id < 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(-id));
+            continue;
+        }
         out.push_back(id);
         if (is_stop_token(id) || (cb && !cb(id))) break;
     }
+    std::ofstream(cfg_.pack_dir + "/generated", std::ios::app) << out.size() << std::endl;
     return true;
 }
 } // namespace ling33
