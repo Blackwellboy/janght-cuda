@@ -24,7 +24,7 @@ use crate::template::{
     encode_messages_1214_with_opts, ChatMessage, ChatRole, ContentBlock, ToolCallSpec,
 };
 use crate::tokenizer::StreamingUtf8Decoder;
-use crate::vision::{prepare_request_images, VisionError};
+use crate::vision::{prepare_request_images, RawImageSource, VisionError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,8 +71,14 @@ pub async fn handle_delete_response<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn estimate_stored_bytes(resp: &Value, msgs: &[ChatMessage]) -> usize {
+fn estimate_stored_bytes(resp: &Value, msgs: &[ChatMessage], images: &[RawImageSource]) -> usize {
     let mut bytes = resp.to_string().len() + 128;
+    for im in images {
+        bytes += match im {
+            RawImageSource::DataUrl(url) => url.len(),
+            RawImageSource::Base64 { data, .. } => data.len(),
+        };
+    }
     for m in msgs {
         for b in &m.blocks {
             if let ContentBlock::Text(t) = b {
@@ -251,7 +257,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             return;
         }
     };
-    let (parsed_messages, raw_images) = match parse_responses_input(root, state.vision_enabled) {
+    let (parsed_messages, new_images) = match parse_responses_input(root, state.vision_enabled) {
         Ok(r) => r,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
@@ -289,6 +295,9 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     } else {
         parsed_messages
     };
+    // The earlier turns still show their pictures.
+    let mut raw_images = prev_resp.as_ref().map_or_else(Vec::new, |p| p.images.clone());
+    raw_images.extend(new_images);
     // Snapshot clean messages BEFORE template/tool injection for stateful chaining.
     let clean_input_messages = messages.clone();
 
@@ -505,11 +514,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         &parsed.reasoning,
                         &tcs,
                     ));
-                    let approx_bytes = estimate_stored_bytes(&resp, &next_clean);
+                    let approx_bytes = estimate_stored_bytes(&resp, &next_clean, &raw_images);
                     state.response_store.insert(StoredResponse {
                         id: resp_id.clone(),
                         response_json: resp.clone(),
                         clean_messages: next_clean,
+                        images: raw_images,
                         instructions: effective_instructions,
                         approx_bytes,
                     });
@@ -1018,11 +1028,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             }
         }
         next_clean.push(build_assistant_clean_msg(&content_acc, &full_reasoning, &tcs_acc));
-        let approx_bytes = estimate_stored_bytes(&final_resp, &next_clean);
+        let approx_bytes = estimate_stored_bytes(&final_resp, &next_clean, &raw_images);
         state.response_store.insert(StoredResponse {
             id: resp_id.clone(),
             response_json: final_resp.clone(),
             clean_messages: next_clean,
+            images: raw_images,
             instructions: effective_instructions,
             approx_bytes,
         });

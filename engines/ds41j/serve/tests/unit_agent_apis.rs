@@ -160,6 +160,8 @@ struct RecordingBackend {
     next_reply: Mutex<String>,
     active: Mutex<HashMap<u64, Vec<i32>>>,
     constrained_calls: Mutex<usize>,
+    /// `(span_start, span_len)` of the pictures of each request.
+    pictures: Mutex<Vec<Vec<(u32, u32)>>>,
     /// Bytes the mask let each constrained reply begin with.
     first_bytes: Mutex<Vec<Vec<u8>>>,
 }
@@ -172,6 +174,7 @@ impl RecordingBackend {
             next_reply: Mutex::new(reply.to_string()),
             active: Mutex::new(HashMap::new()),
             constrained_calls: Mutex::new(0),
+            pictures: Mutex::new(Vec::new()),
             first_bytes: Mutex::new(Vec::new()),
         })
     }
@@ -191,8 +194,9 @@ impl EngineBackend for RecordingBackend {
         &self,
         spec: &SubmitSpec,
         prompt_tokens: &[i32],
-        _images: &[JanghtImageC],
+        images: &[JanghtImageC],
     ) -> Result<u32, i32> {
+        self.pictures.lock().unwrap().push(images.iter().map(|i| (i.span_start, i.span_len)).collect());
         self.prompts.lock().unwrap().push(prompt_tokens.to_vec());
         let reply = self.next_reply.lock().unwrap().clone();
         let mut ids = self.tok.encode_literal(&reply);
@@ -401,6 +405,7 @@ fn test_response_store_lru_bounds() {
             id: format!("resp_{i}"),
             response_json: json!({"id": format!("resp_{i}")}),
             clean_messages: Vec::new(),
+            images: Vec::new(),
             instructions: None,
             approx_bytes: 1024,
         });
@@ -568,6 +573,50 @@ async fn test_tools_with_response_format_may_begin_a_call() {
             let first = backend.first_bytes.lock().unwrap().pop().unwrap();
             assert!(first.contains(&b'{') && !first.contains(&b'a'), "{path} {choice}");
             assert_eq!(first.contains(&b'<'), may_call, "{path} {choice}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_chained_responses_keep_the_pictures_of_earlier_turns() {
+    use base64::Engine as _;
+    let picture = |w: u32, h: u32| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(w, h).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        json!({"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")})
+    };
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "A cat.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), true, false, None, None);
+    for stream in [false, true] {
+        let mut prev = Value::Null;
+        backend.pictures.lock().unwrap().clear();
+        backend.prompts.lock().unwrap().clear();
+        for content in [
+            json!([{"type": "input_text", "text": "What is this?"}, picture(64, 64)]),
+            json!([{"type": "input_text", "text": "What colour?"}]),
+            json!([{"type": "input_text", "text": "And this?"}, picture(128, 32)]),
+        ] {
+            let body = json!({
+                "input": [{"role": "user", "content": content}], "previous_response_id": prev,
+                "reasoning": {"effort": "none"}, "stream": stream
+            });
+            let (code, text) = send_req(&st, "POST", "/v1/responses", Some(&body)).await;
+            assert_eq!(code, 200, "{text}");
+            let last = text.lines().rev().find(|l| l.contains("resp_ds41_")).unwrap();
+            let v: Value = serde_json::from_str(last.trim_start_matches("data: ")).unwrap();
+            prev = if stream { v["response"]["id"].clone() } else { v["id"].clone() };
+        }
+        let pictures = backend.pictures.lock().unwrap().clone();
+        assert_eq!(pictures.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2], "stream={stream}");
+        assert_eq!(pictures[0], pictures[1]);
+        assert_eq!(pictures[0][0], pictures[2][0]);
+        for (prompt, spans) in backend.prompts.lock().unwrap().iter().zip(&pictures) {
+            let places = prompt.iter().filter(|&&t| t == tok.image_token_id()).count();
+            assert_eq!(places, spans.iter().map(|s| s.1 as usize).sum::<usize>());
         }
     }
     drv.shutdown();
