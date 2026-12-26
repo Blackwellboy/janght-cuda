@@ -27,7 +27,6 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -241,6 +240,17 @@ static double extract_json_num(const std::string& body, const std::string& key, 
     char* end = nullptr;
     double v = std::strtod(body.c_str() + p, &end);
     return (end != body.c_str() + p) ? v : def;
+}
+
+// A JSON number within [lo, hi], compared before it is rounded to float. False for anything else, a number in quotes included.
+static bool read_num_in(const std::string& s, size_t i, double lo, double hi, float& out) {
+    const size_t end = std::min(s.find_first_not_of("0123456789+-.eE", i), s.size());
+    if (i >= end || (s[i] != '-' && (s[i] < '0' || s[i] > '9'))) return false;
+    char* stop = nullptr;
+    const double v = std::strtod(s.c_str() + i, &stop);
+    if (stop != s.c_str() + end || !(v >= lo && v <= hi)) return false;
+    out = static_cast<float>(v);
+    return true;
 }
 
 static void extract_json_string_list(const std::string& body, const std::string& key,
@@ -667,17 +677,17 @@ static void handle_client(int cfd, ServerState& st) {
     sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
     sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
     sp.seed        = static_cast<uint64_t>(extract_json_num(body, "seed", 42));
-    sp.repetition_penalty = static_cast<float>(extract_json_num(body, "repetition_penalty", 1.0));
-    sp.presence_penalty   = static_cast<float>(extract_json_num(body, "presence_penalty", 0.0));
-    sp.frequency_penalty  = static_cast<float>(extract_json_num(body, "frequency_penalty", 0.0));
-    const char* bad_penalty = !(sp.repetition_penalty > 0.0f && sp.repetition_penalty <= 100.0f) ? "repetition_penalty must be above 0 and at most 100"
-                            : !(std::fabs(sp.presence_penalty) <= 2.0f)  ? "presence_penalty must be between -2 and 2"
-                            : !(std::fabs(sp.frequency_penalty) <= 2.0f) ? "frequency_penalty must be between -2 and 2" : nullptr;
-    if (bad_penalty) {
-        send_http(cfd, 400, "application/json",
-                  std::string("{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"") + bad_penalty + "\"}}");
-        return;
-    }
+    // null means the default. Below 0.01 a repetition penalty can overflow the scores.
+    auto bad_penalty = [&](const char* key, double lo, double hi, float& v) {
+        size_t p = 0;
+        if (!find_json_key(body, key, p) || body.compare(p, 4, "null") == 0 || read_num_in(body, p, lo, hi, v)) return false;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"%s must be a number from %g to %g\"}}", key, lo, hi);
+        send_http(cfd, 400, "application/json", msg);
+        return true;
+    };
+    if (bad_penalty("repetition_penalty", 0.01, 100, sp.repetition_penalty) || bad_penalty("presence_penalty", -2, 2, sp.presence_penalty) ||
+        bad_penalty("frequency_penalty", -2, 2, sp.frequency_penalty)) return;
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);
 

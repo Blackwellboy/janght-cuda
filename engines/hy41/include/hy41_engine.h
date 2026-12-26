@@ -48,14 +48,14 @@ struct SamplingParams {
     int      top_k       = -1;
     uint64_t seed        = 42;
     int      max_tokens  = 256;
-    float    repetition_penalty = 1.0f; // > 0; 1 = off
-    float    presence_penalty   = 0.0f;
-    float    frequency_penalty  = 0.0f;
     bool     use_dfly2   = true;
     std::vector<int32_t> stop_tokens;
     // Optional token-level logit mask (e.g., JSON Schema FSM).
     // Called on Rank 0, once per token, with the tokens before it. DFly2.1 stays on: drafts count only where the masked target agrees.
     std::function<void(const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset)> logit_mask_fn;
+    float    repetition_penalty = 1.0f; // 0.01 to 100; 1 = off
+    float    presence_penalty   = 0.0f;
+    float    frequency_penalty  = 0.0f;
 };
 
 struct StepTiming {

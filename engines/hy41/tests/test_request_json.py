@@ -67,7 +67,8 @@ def test_penalties_reach_the_engine():
             for off in ({}, {"repetition_penalty": None, "presence_penalty": None, "frequency_penalty": None}):
                 s.post(path, {**body, **off})
                 assert seen.read_text() == "1 0 0", (path, off, seen.read_text())
-        for bad in ({"repetition_penalty": 0}, {"repetition_penalty": -1}, {"repetition_penalty": 101},
+        for bad in ({"repetition_penalty": 0}, {"repetition_penalty": -1}, {"repetition_penalty": 101}, {"repetition_penalty": 1e-40}, {"repetition_penalty": "1.3"}, {"presence_penalty": True},
+                    {"presence_penalty": 2.00000001}, {"repetition_penalty": 100.000001}, {"frequency_penalty": [1]},
                     {"presence_penalty": 2.5}, {"frequency_penalty": -3}):
             status, raw = s.request("/v1/chat/completions", chat("x", **bad))
             assert status == 400 and next(iter(bad)) in json.loads(raw)["error"]["message"], (bad, status, raw)
