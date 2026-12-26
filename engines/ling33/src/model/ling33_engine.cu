@@ -1079,8 +1079,8 @@ int Ling33Engine::run_worker_loop() {
 
 void Ling33Engine::stop_workers() {
     if (comm_.is_distributed() && cfg_.rank == 0) {
-        comm_.expect_close();
         comm_.send_step(kOpStop);
+        comm_.expect_close();
     }
 }
 
