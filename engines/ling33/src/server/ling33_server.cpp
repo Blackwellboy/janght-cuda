@@ -551,6 +551,61 @@ static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, 
     return cs;
 }
 
+// For Messages with functions, start blocks lazily. A tool-only reply
+// needs no text placeholder, even when it follows a thinking block.
+struct MessageBlocks {
+    const std::string& rid;
+    bool stream;
+    size_t index = 0, sent = 0;
+    std::string events, output;
+
+    MessageBlocks(const std::string& id, bool streaming) : rid(id), stream(streaming) {}
+
+    void event(const std::string& kind, const std::string& fields = {}) {
+        const auto type = "content_block_" + kind;
+        events += "event: " + type + "\ndata: {\"type\":\"" + type + "\",\"index\":" +
+                std::to_string(index) + fields + "}\n\n";
+        if (kind == "stop") ++index;
+    }
+    void append(const std::string& block) {
+        if (index) output += ',';
+        output += block;
+        ++index;
+    }
+    void delta(const std::string& text, bool thinking) {
+        if (text.empty()) return;
+        if (!sent) event("start", thinking ?
+            ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" :
+            ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}");
+        event("delta", std::string(thinking ? ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" :
+                                             ",\"delta\":{\"type\":\"text_delta\",\"text\":\"") +
+                       json_escape_str(text) + "\"}");
+        sent += text.size();
+    }
+    void close_text() {
+        if (sent) event("stop");
+        sent = 0;
+    }
+    void text(const std::string& value, bool thinking, bool) {
+        if (stream) {
+            delta(value.substr(sent), thinking);
+            close_text();
+        } else if (!value.empty()) {
+            append(std::string(thinking ? "{\"type\":\"thinking\",\"signature\":\"\",\"thinking\":\"" :
+                                          "{\"type\":\"text\",\"text\":\"") + json_escape_str(value) + "\"}");
+        }
+    }
+    void tool(const ParsedToolCall& call) {
+        const auto head = "{\"type\":\"tool_use\",\"id\":\"toolu_" + rid + "_" + std::to_string(index) +
+                          "\",\"name\":\"" + json_escape_str(call.name) + "\",\"input\":";
+        if (!stream) return append(head + call.arguments_json + "}");
+        event("start", ",\"content_block\":" + head + "{}}");
+        event("delta", ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" +
+                       json_escape_str(call.arguments_json) + "\"}");
+        event("stop");
+    }
+};
+
 // Responses items have the same IDs and order on the wire, in the final
 // object and in storage. A message starts only when there is visible text.
 struct ResponseItems {
@@ -788,13 +843,17 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     std::string tools_json;
     if (allow_tools) {
         const auto* choice = req.find("tool_choice");
+        if (is_anthropic && choice) {
+            const auto* single = choice->find("disable_parallel_tool_use");
+            if (single && single->is_bool() && single->bool_val) spec.parallel = false;
+        }
         const auto* selected = choice ? choice->find("function") : nullptr;
         const auto name = selected ? field(*selected, "name") : (choice ? field(*choice, "name") : "");
         const auto* allowed = choice && field(*choice, "type") == "allowed_tools" ? choice->find("tools") : nullptr;
         if (const auto* tv = req.find("tools")) for (const auto& tool : tv->arr_val) {
-            if (is_responses && !tool.find("function")) {
-                // Convert the flat Responses form to the template's chat form.
-                if (field(tool, "type") != "function") continue;
+            if (is_anthropic || (is_responses && !tool.find("function"))) {
+                // Convert flat declarations to the template's chat form.
+                if (is_anthropic ? !tool.find("input_schema") : field(tool, "type") != "function") continue;
                 const auto n = field(tool, "name");
                 if (n.empty() || (!name.empty() && name != n)) continue;
                 if (allowed && std::none_of(allowed->arr_val.begin(), allowed->arr_val.end(),
@@ -803,6 +862,12 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 auto& fields = fn.obj_val;
                 fields.erase(std::remove_if(fields.begin(), fields.end(),
                     [](const auto& kv) { return kv.first == "type"; }), fields.end());
+                if (is_anthropic) {
+                    fields.erase(std::remove_if(fields.begin(), fields.end(), [](const auto& kv) {
+                        return kv.first != "name" && kv.first != "description" && kv.first != "input_schema";
+                    }), fields.end());
+                    for (auto& kv : fields) if (kv.first == "input_schema") kv.first = "parameters";
+                }
                 if (const auto* p = fn.find("parameters")) spec.params[n] = *p;
                 if (!tools_json.empty()) tools_json += '\n';
                 tools_json += "{\"type\": \"function\", \"function\": " + argument_json(fn) + "}";
@@ -847,7 +912,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     // before filtering special tokens or streaming its arguments as text.
     std::vector<ParsedToolCall> tools;
     std::string pending_call;
-    const bool chat_tools = !tools_json.empty() && (is_responses || path == "/v1/chat/completions");
+    const bool chat_tools = !tools_json.empty() && (is_responses || is_anthropic || path == "/v1/chat/completions");
     bool thinking = enable_thinking;
     auto read_chat_call = [&](int32_t id) {
         if (!chat_tools) return false;
@@ -914,6 +979,31 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         finish(matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens);
         return flush();
     };
+
+    if (is_anthropic && chat_tools) {
+        MessageBlocks blocks(req_id, stream);
+        const auto head = "{\"id\":\"" + req_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
+            json_escape_str(cfg.model_name) + "\",\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+            ",\"output_tokens\":";
+        if (stream) blocks.events = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":" + head +
+            "0},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n";
+        if (!generate_items(blocks)) { ::close(fd); return; }
+        const bool cut = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const std::string reason = cut ? "max_tokens" : !matched_stop.empty() ? "stop_sequence" :
+                                   !tools.empty() ? "tool_use" : "end_turn";
+        const auto stop = "\"stop_reason\":\"" + reason + "\",\"stop_sequence\":" +
+            (matched_stop.empty() ? "null" : "\"" + json_escape_str(matched_stop) + "\"");
+        const auto count = std::to_string(out_ids.size());
+        if (stream) {
+            const auto end = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" + stop +
+                "},\"usage\":{\"output_tokens\":" + count + "}}\n\n"
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            send_all(fd, end.data(), end.size());
+        } else {
+            send_http(fd, 200, "OK", "application/json", head + count + "},\"content\":[" + blocks.output + "]," + stop + "}");
+        }
+        ::close(fd); return;
+    }
 
     if (is_responses && chat_tools) {
         ResponseItems items(req_id, stream);
