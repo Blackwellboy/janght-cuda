@@ -58,9 +58,38 @@ if [[ "$LOCAL_MODE" == "1" ]]; then
   LOG_DIR="${LOG_DIR:-$HOME/musespark/logs}"
   RUN_DIR="${RUN_DIR:-$HOME/musespark/run}"
   mkdir -p "$LOG_DIR" "$RUN_DIR"
+  OLD_HTTP="$(cat "$RUN_DIR/http.pid" 2>/dev/null || true)"
   if [[ -f "$RUN_DIR/http.pid" ]]; then kill "$(cat "$RUN_DIR/http.pid")" 2>/dev/null || true; rm -f "$RUN_DIR/http.pid"; fi
   pkill -x muse_server 2>/dev/null || true
-  sleep 0.3
+  # They need a moment to finish and free their ports.
+  for _ in $(seq 1 300); do
+    pgrep -x muse_server >/dev/null || { [[ -n "$OLD_HTTP" ]] && kill -0 "$OLD_HTTP" 2>/dev/null; } || break
+    sleep 0.1
+  done
+  # An unrelated listener can answer /health for a child that failed to bind.
+  "$PY_BIN" - "$HTTP_PORT" "$BACKEND_PORT" <<'PYTHON'
+import socket, sys, time
+
+with socket.socket() as front, socket.socket() as back:
+    for sock, name, host, value in ((front, "HTTP", "", sys.argv[1]),
+                                    (back, "backend", "localhost", sys.argv[2])):
+        try:
+            port = int(value)
+            if not 1 <= port <= 65535:
+                raise ValueError("expected 1 to 65535")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            for left in range(30, -1, -1):  # A server stopped just before may still hold it.
+                try:
+                    sock.bind((host, port))
+                    break
+                except OSError:
+                    if not left:
+                        raise
+                    time.sleep(0.1)
+            sock.listen()
+        except (OSError, ValueError) as e:
+            sys.exit(f"Cannot use {name} port {value}: {e}")
+PYTHON
   CHUNK_VAL="${PREFILL_CHUNK:-2048}"
   DF_FLAG=""; [[ "$NO_DFLASH2" == "1" ]] && DF_FLAG="--no-dflash2"
   LD_LIBRARY_PATH="$BIN_SRC:${LD_LIBRARY_PATH:-}" \
