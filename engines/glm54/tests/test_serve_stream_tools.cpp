@@ -89,6 +89,26 @@ int main() {
     const std::string call = "<tool_call>read<arg_key>path</arg_key><arg_value>a \"b\"\n</arg_value></tool_call>";
     const std::string ask = R"("messages":[{"role":"user","content":"hi"}]})";
     const std::string stream = R"({"stream":true,)" + ask;
+    // A tool list may still be present when the caller asks for a text-only turn.
+    const std::string list = R"("tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],)";
+    const std::string none = R"("tool_choice":"none",)";
+    for (bool s : {false, true}) {
+        for (bool think : {false, true}) {
+            reply((think ? "plan</think>" : "") + call + "END");
+            const std::string q = std::string("{") + (s ? R"("stream":true,)" : "") +
+                (think ? none + list : list + none + R"("enable_thinking":false,"stop":"END",)") + ask;
+            const auto r = post("/v1/chat/completions", q);
+            CHECK(!has(tok.decode(g_prompt), "<tools>"), "advertised a disabled tool");
+            CHECK(!has(r, "\"tool_calls\"") && joined(r, "content") == call + (think ? "END" : ""),
+                  "tool_choice none produced a call or lost text");
+            CHECK(joined(r, "reasoning_content") == (think ? "plan" : ""), "reasoning changed");
+        }
+    }
+    for (const char* choice : {"null", "\"auto\""}) {
+        reply("</think>" + call);
+        const auto r = post("/v1/chat/completions", std::string("{\"tool_choice\":") + choice + "," + list + ask);
+        CHECK(has(tok.decode(g_prompt), "<tools>") && has(r, "\"tool_calls\""), "tools did not come back");
+    }
 
     reply("plan</think>Looking." + call + call);
     std::string out = post("/v1/chat/completions", stream);
