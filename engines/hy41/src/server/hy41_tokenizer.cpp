@@ -217,11 +217,9 @@ static std::vector<std::string> pretokenize_plain(const std::string& text) {
         if (ch[i].kind == kNumber) {
             while (j < n && j - i < 3 && ch[j].kind == kNumber) ++j;
             add(i, j);
-        } else if (cjk(i)) {
-            while (j < n && cjk(j)) ++j;
-            add(i, j);
         } else {
-            while (j < n && ch[j].kind != kNumber && !cjk(j)) ++j;
+            const bool in_cjk = cjk(i);
+            while (j < n && ch[j].kind != kNumber && cjk(j) == in_cjk) ++j;
             size_t rest = i; // characters that no rule matches stay together
             for (size_t k = i; k < j;) {
                 const size_t e = match(k, j);
