@@ -6,12 +6,16 @@ root = pathlib.Path(__file__).resolve().parents[1]
 CUDA = r'''
 #pragma once
 #include "%s/tests/cpu_engine/fake_cuda.h"
-enum { cudaHostRegisterDefault = 0, cudaDevAttrIntegrated = 18 };
+enum { cudaHostRegisterDefault = 0 };
 inline cudaError_t cudaHostRegister(void*, size_t, unsigned) { return cudaSuccess; }
 inline cudaError_t cudaHostUnregister(void*) { return cudaSuccess; }
 inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
-inline cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
-cudaError_t cudaDeviceGetAttribute(int* v, int attr, int dev);
+// Names of our own, so that fake_cuda.h may have them too
+#define cudaDevAttrIntegrated 18
+#define cudaGetDevice test_get_device
+#define cudaDeviceGetAttribute test_get_attribute
+inline cudaError_t test_get_device(int* d) { *d = 0; return cudaSuccess; }
+cudaError_t test_get_attribute(int* v, int attr, int dev);
 ''' % root
 MAIN = r'''
 #define private public
