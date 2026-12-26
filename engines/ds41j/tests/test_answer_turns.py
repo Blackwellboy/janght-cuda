@@ -13,7 +13,7 @@ code = r'''
 enum class SlotState { Free, Prefill, Decode, Parked };
 struct Slot { SlotState state; };
 struct Engine { std::vector<Slot> slots_; int answers_since_read_ = 0; bool answer_next();
-                bool kv_pool_fits(int, size_t) const { return true; } };   // a full pool: test_kv_pool_full.py
+                bool kv_pool_fits(int, int) const { return true; } };   // a full pool: test_kv_pool_full.py
 ''' + s[i:s.index("\n}\n", i) + 3] + r'''
 int main() {
     Engine e;
