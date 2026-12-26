@@ -250,6 +250,8 @@ public:
     // Build GPU-resident Block-32 MXFP8 linear weights + 100% 0-ULP Certified INT8-g32 LM head + BF16 iHC shadows (~0.04s)
     bool build_runtime_shadows(bool enable_mxfp8, bool enable_cert_head, std::string* err = nullptr);
     // Wave 6C: Gather full-head Attention + full L0 Dense + full Shared Expert MXFP8 weights (~5.9 GiB in ~0.16s) for DP-Prefill!
+    // What the rest of the start (work areas, chat memory) and the growing Engram LRU need. Set before the call below.
+    size_t dp_spare_bytes = 14ULL << 30;
     bool build_dp_prefill_weights(comm::DirectComm& comm, std::string* err = nullptr);
     bool has_dp_weights() const noexcept { return d_dp_arena_ != nullptr; }
     void destroy();

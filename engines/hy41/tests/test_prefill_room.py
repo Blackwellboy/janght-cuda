@@ -56,7 +56,7 @@ bool DirectComm::allgather_small(const void* mine, void* all, size_t) {
     return !(vote && peer);
 }
 }
-static uint32_t votes(size_t free_gib, size_t available_gib, int unified) {
+static uint32_t votes(size_t free_gib, size_t available_gib, int unified, size_t spare_gib = 14) {
     static uint8_t w; std::string err;
     hy41::ModelWeights m; hy41::comm::DirectComm c;
     auto& a = m.layers[0].attn.qkvl_mx; a.w_fp8 = a.sc_raw = &w; a.N = a.K = 32;
@@ -65,7 +65,7 @@ static uint32_t votes(size_t free_gib, size_t available_gib, int unified) {
         L.is_moe = i > 0; L.attn.is_dsa = hy41::is_dsa_layer(i); L.attn.heads_loc = hy41::num_heads_for_layer(i) / 2;
         L.dense.inter_loc = hy41::kDenseInter / 2; L.moe.inter_loc = hy41::kMoeInter / 2;
     }
-    m.tp_world_ = 2; gpu_free = free_gib * GiB; available = available_gib * GiB; integrated = unified; vote = 9; allocs = live = 0;
+    m.dp_spare_bytes = spare_gib * GiB; m.tp_world_ = 2; gpu_free = free_gib * GiB; available = available_gib * GiB; integrated = unified; vote = 9; allocs = live = 0;
     const bool ok = m.build_dp_prefill_weights(c, &err);
     if (live != 0 || m.d_dp_arena_ || ok != !(vote && peer)) return 8;  // memory kept, or a no vote that stops the start
     return vote;
@@ -73,9 +73,10 @@ static uint32_t votes(size_t free_gib, size_t available_gib, int unified) {
 int main() {
     int bad = 0;
     auto check = [&](bool ok, const char* what) { std::printf("%s %s\n", ok ? "PASS" : "FAIL", what); bad += !ok; };
-    check(votes(6, 20, 1) == 1, "Spark with 6 GiB free and 14 GiB of cached files: room");
+    check(votes(6, 21, 1) == 1, "Spark with 6 GiB free and 15 GiB of cached files: room");
+    check(votes(6, 19, 1) == 0, "Spark with 6 GiB free and 13 GiB of cached files: not enough for the rest of the start and the Engram LRU");
+    check(votes(6, 30, 1, 29) == 0, "Spark with 6 GiB free and 24 GiB of cached files, but a very long context: no room");
     check(votes(6, 9, 1) == 0, "Spark with 9 GiB in all: no room");
-    check(votes(6, 14, 1) == 0, "Spark with 14 GiB in all: less than 8 GiB would remain for the chats");
     check(votes(20, 5, 1) == 1, "Spark with 20 GiB free: room");
     check(votes(6, 100, 0) == 0, "a card with its own memory: the computer's memory doesn't count");
     for (fail_at = 1; fail_at <= 3; ++fail_at)
