@@ -483,7 +483,9 @@ cmd_start() {
         printf '%s' "--profile ${RESOLVED_PROFILE}" > "${STATE_ARGS_FILE}"
     fi
     rm -f "${STATE_ARGS_FILE}.dir"
-    (umask 077; echo "$PWD" > "${STATE_ARGS_FILE}.dir")
+    (umask 077; : > "${STATE_ARGS_FILE}.dir")
+    chmod 600 "${STATE_ARGS_FILE}.dir"
+    echo "$PWD" > "${STATE_ARGS_FILE}.dir"
     echo "${port}" > "${STATE_PORT_FILE}"
     probe_host_for_bind "${bind}" > "${STATE_HOST_FILE}"
 

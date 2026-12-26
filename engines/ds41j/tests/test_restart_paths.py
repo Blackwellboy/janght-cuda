@@ -1,7 +1,9 @@
 """CPU only. A restart from another directory must load the same files."""
 import os
+import re
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -49,7 +51,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (home / "repo/scripts/discover_sparks.sh").touch()
     tools = {"nvidia-smi": "printf '0\\n1\\n'", "curl": "exit 0",
              # The worker of the other Spark: note the pack it is asked to load.
-             "ssh": """case "${!#}" in *--pack*) grep -oE -- '--pack [^ ]+' <<< "${!#}" >> "$HOME/seen" ;; esac""",
+             "ssh": """echo "${!#}" >> "$HOME/remote"
+case "${!#}" in *--pack*) grep -oE -- '--pack [^ ]+' <<< "${!#}" >> "$HOME/seen" ;; esac""",
              "cargo-target/release/janght-serve": """echo "$*" | grep -oE -- '--(pack|world-size) [^ ]+' >> "$HOME/seen"
 echo "tables ${DS41J_ENGRAM_DIR:-}" >> "$HOME/seen\""""}
     for name, body in tools.items():
@@ -66,6 +69,11 @@ echo "tables ${DS41J_ENGRAM_DIR:-}" >> "$HOME/seen\""""}
                DS41J_PACKS_ROOT=f"{tmp}/default")
     (home / "elsewhere").mkdir()
     failed = []
+    try:  # Files in this folder now get rw for the group, whatever the umask says.
+        os.setxattr(home, "system.posix_acl_default", struct.pack("<I" + "HHI" * 3, 2, *(
+            v for tag, perm in ((1, 7), (4, 7), (32, 5)) for v in (tag, perm, 0xFFFFFFFF))))
+    except OSError:
+        print("no ACLs here: checked with the umask only")
     for what, name, cwd, args in [
             ("automatic profile", "janght-rtxpro", "JANGHT1.4", ["--model", "../JANGHT3.0"]),
             ("worker files", "janght-spark", ".", ["--profile", "2x-3.0", "--peer", "fake", "--peers", "a:1,b:1",
@@ -88,4 +96,18 @@ echo "tables ${DS41J_ENGRAM_DIR:-}" >> "$HOME/seen\""""}
         if len(set(seen)) != 1:
             failed.append((what, seen))
     assert not failed, failed
+
+    # Relative paths from the environment mean the other Spark's own folder there, after a restart too.
+    (home / "remote").unlink(missing_ok=True)
+    paths = dict(DS41J_BUILD_DIR=".", DS41J_STATE_DIR=".", DS41J_PACKS_ROOT="default", DS41J_ENGRAM_DIR="models/engram")
+    remote = []
+    for command in (["start", "--foreground", "--profile", "2x-3.0", "--peer", "fake", "--peers", "a:1,b:1"], ["restart"]):
+        run = subprocess.run(["bash", scripts / "janght-spark", *command], cwd=home, env=env | paths,
+                             capture_output=True, text=True, timeout=20)
+        assert run.returncode == 0, (command, run.stdout, run.stderr)
+        sent = re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}", "ID", (home / "remote").read_text()).splitlines()
+        remote.append([line for line in sent if " start " in line])
+        (home / "remote").unlink()
+    assert remote[0] and "DS41J_ENGRAM_DIR=models/engram" in remote[0][0], remote
+    assert remote[0] == remote[1], remote
 print("restart paths passed")

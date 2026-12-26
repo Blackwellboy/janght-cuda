@@ -93,6 +93,12 @@ print_gpu_telemetry() {
     free -h | head -2
 }
 
+# A worker looks for a relative path in its own home folder, also after a restart has made it absolute for this Spark.
+ENV_DIR=""
+peer_path() {
+    [[ -n "${ENV_DIR}" ]] && echo "${1#"${ENV_DIR}/./"}" || echo "$1"
+}
+
 resolve_bin_dir() {
     if [[ -f "${BUILD_DIR}/libds41j.so" ]]; then
         echo "${BUILD_DIR}"
@@ -283,7 +289,7 @@ stop_workers() {
         rpid="$(remote_pid_file "$rank" "$run_id")"
         echo "[janght-spark] Stopping Rank-${rank} worker on ${host}..."
         if ! ssh -o BatchMode=yes -o ConnectTimeout=3 "$host" \
-            "python3 - stop $(printf '%q' "$rpid") $rank $(printf '%q' "$bdir/ds41j_worker")" < "$PID_GUARD"; then
+            "python3 - stop $(printf '%q' "$rpid") $rank $(printf '%q' "$(peer_path "$bdir")/ds41j_worker")" < "$PID_GUARD"; then
             echo "ERROR: Rank-${rank} worker stop on ${host} unconfirmed." >&2
             left+=("${lines[$n]}")
         fi
@@ -586,7 +592,9 @@ cmd_start() {
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
     fi
     rm -f "${ARGS_FILE}.dir"
-    (umask 077; echo "$PWD" > "${ARGS_FILE}.dir")
+    (umask 077; : > "${ARGS_FILE}.dir")
+    chmod 600 "${ARGS_FILE}.dir"
+    echo "$PWD" > "${ARGS_FILE}.dir"
     echo "${port}" > "${PORT_FILE}"
     probe_host_for_bind "${bind}" > "${HOST_FILE}"
 
@@ -610,9 +618,10 @@ cmd_start() {
         : > "${PEER_FILE}"
     fi
     if [[ "${world_size}" -eq 4 ]]; then
-        local worker_bin="${bdir}/ds41j_worker"
-        local w_env="LD_LIBRARY_PATH=$(printf '%q' "${bdir}"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
-        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "${engram_dir}")"
+        local worker_bin
+        worker_bin="$(peer_path "${bdir}")/ds41j_worker"
+        local w_env="LD_LIBRARY_PATH=$(printf '%q' "$(peer_path "${bdir}")"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "$(peer_path "${engram_dir}")")"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
         local kv
         while IFS= read -r kv; do
@@ -621,7 +630,8 @@ cmd_start() {
         done < <(env | grep -E '^DS41J?_[A-Z0-9_]+=' | grep -vE '^DS41J?_(SERVED_MODEL_NAME|MIN_FREE_MIB|API_KEY)=' || true)
         for r in 1 2 3; do
             local rhost="${tp4_hosts[$((r - 1))]}"
-            local rpack="${pack/rank0.ds41j/rank${r}.ds41j}"
+            local rpack
+            rpack="$(peer_path "${pack/rank0.ds41j/rank${r}.ds41j}")"
             if [[ -z "$rhost" || "$rhost" == -* || "$rhost" == *[[:space:]]* ]]; then
                 echo "ERROR: Bad host for rank ${r}: '${rhost}'" >&2
                 stop_workers "$bdir" "$run_id" || true
@@ -647,10 +657,11 @@ cmd_start() {
             return 1
         fi
         printf '%s\t%s\t%s\n' "$peer" 1 "$run_id" > "${PEER_FILE}"
-        local worker_bin="${bdir}/ds41j_worker"
+        local worker_bin
+        worker_bin="$(peer_path "${bdir}")/ds41j_worker"
         echo "[janght-spark] Launching Rank 1 worker on ${peer} (verbs=${peer_verbs:-auto}, peers=${peers_arg})..."
-        local w_env="LD_LIBRARY_PATH=$(printf '%q' "${bdir}"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
-        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "${engram_dir}")"
+        local w_env="LD_LIBRARY_PATH=$(printf '%q' "$(peer_path "${bdir}")"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "$(peer_path "${engram_dir}")")"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
         # Every other DS41J_* / DS41_* setting of this shell goes to the worker too, so both ranks run the same options.
         local kv
@@ -661,7 +672,7 @@ cmd_start() {
         local verbs_flag=() worker_cmd
         [[ -n "$peer_verbs" ]] && verbs_flag=(--verbs "$peer_verbs")
         printf -v worker_cmd '%q ' python3 - start "$(remote_pid_file 1 "$run_id")" 1 /tmp/ds41j_worker_r1.log \
-            "$worker_bin" --pack "$peer_pack" --rank 1 --world-size 2 --peers "$peers_arg" \
+            "$worker_bin" --pack "$(peer_path "$peer_pack")" --rank 1 --world-size 2 --peers "$peers_arg" \
             --kv-tokens "$kv_tokens" --max-slots "$max_slots" "${verbs_flag[@]}"
         if ! ssh -o BatchMode=yes "$peer" "env $w_env $worker_cmd" < "$PID_GUARD" >/dev/null; then
             echo "ERROR: Rank 1 worker did not start on ${peer}." >&2
@@ -793,9 +804,10 @@ cmd_restart() {
         saved="$(cat "${ARGS_FILE}")"
         eval "set -- ${saved}"
         # Relative paths from the environment belong to this folder, those in the saved options to the folder of that start.
+        ENV_DIR="${PWD}"
         local name
         for name in BUILD_DIR MODELS_ROOT PACKS_ROOT ENGRAM_DIR_DEFAULT STATE_DIR PID_FILE LOG_FILE PEER_FILE PORT_FILE HOST_FILE ARGS_FILE; do
-            [[ "${!name}" == /* ]] || printf -v "${name}" '%s/%s' "${PWD}" "${!name}"
+            [[ "${!name}" == /* ]] || printf -v "${name}" '%s/./%s' "${PWD}" "${!name}"
         done
         if [[ -f "${ARGS_FILE}.dir" ]]; then
             cd "$(cat "${ARGS_FILE}.dir")" || echo "[janght-spark] WARNING: that start's folder is gone, looking for relative paths here" >&2
