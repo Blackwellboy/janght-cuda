@@ -89,6 +89,21 @@ static MuseEngine& make_engine(int rank, int fd) {
     return e;
 }
 
+// Every place that gives the engine up clears initialized_: /health must say so, and the group gets no more commands.
+static void test_given_up() {
+    int fd[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    auto& head = make_engine(0, fd[0]);
+    char b[64];
+    CHECK(head.healthy());
+    head.clear_kv_cache();
+    CHECK(::recv(fd[1], b, sizeof(b), MSG_DONTWAIT) > 0);
+    head.initialized_ = false;
+    CHECK(!head.healthy());
+    head.clear_kv_cache();
+    CHECK(::recv(fd[1], b, sizeof(b), MSG_DONTWAIT) < 0);
+}
+
 static void test_answer_fails() {
     int fd[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
@@ -157,6 +172,7 @@ template <class F> static void test_wait_ends(const char* what, F wait, bool unr
 
 int main() {
     using Impl = comm::DirectComm::Impl;
+    test_given_up();
     test_answer_fails();
     for (bool unread : {false, true}) {
         test_wait_ends("2 Sparks", [](Impl* im) { return im->raw_post(1, 0, 13312) && im->raw_wait(1, 13312); }, unread);

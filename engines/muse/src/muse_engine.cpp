@@ -249,7 +249,7 @@ void MuseEngine::destroy() {
 void MuseEngine::clear_kv_cache() {
     cached_seq_.clear();
     dflash2_.reset_kv();
-    if (comm_.is_distributed() && opts_.rank == 0) {
+    if (comm_.is_distributed() && opts_.rank == 0 && healthy()) {
         comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
     }
 }

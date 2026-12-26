@@ -96,7 +96,7 @@ public:
     void                   set_fixed_draft_k(int k) { opts_.fixed_draft_k = k; }
     int                    rank() const { return opts_.rank; }
     int                    world_size() const { return opts_.world_size; }
-    bool                   healthy() const { return comm_.alive(); }
+    bool                   healthy() const { return initialized_ && comm_.alive(); }  // false: it answers no more requests
 
     // Rank 0 main entry point: prefill (with automatic prefix KV reuse) + adaptive DFlash2/AR decode!
     bool generate(
