@@ -4,6 +4,7 @@
 
 #define HY41_WITH_CUDA 1
 #include "hy41_weights.h"
+#include "hy41_pack_layout.h"
 #include "hy41_comm.h"
 #include "hy41_kernels.h"
 
@@ -95,6 +96,14 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         return false;
     }
 
+    auto bad_layout = [&] {
+        ::close(fd_hdr);
+        if (err) *err = "Incomplete or inconsistent Hy4.1 pack layout in " + pack_path;
+        return false;
+    };
+    if (hdr.num_tensors > kPackMaxTensors || hdr.has_dfly2 > 1 ||
+        (expected_world != 1 && expected_world != 2 && expected_world != 4) ||
+        expected_rank < 0 || expected_rank >= expected_world) return bad_layout();
     std::vector<PackTensorDesc> descs(hdr.num_tensors);
     if (!pread_full(fd_hdr, descs.data(), descs.size() * sizeof(PackTensorDesc), sizeof(PackHeader))) {
         ::close(fd_hdr);
@@ -102,28 +111,39 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         return false;
     }
 
+    // Check metadata against the same layout used to write the file before allocating an arena.
+    const bool jang = hdr.version == kPackVersionJang;
+    LayerQuantTable kinds{};
+    if (jang) {
+        const auto it = std::find_if(descs.begin(), descs.end(), [](const PackTensorDesc& d) {
+            return std::strncmp(d.name, "moe.quant_kinds", sizeof(d.name)) == 0;
+        });
+        if (it == descs.end() || it->nbytes != sizeof(kinds) ||
+            !pread_full(fd_hdr, kinds.data(), sizeof(kinds), it->offset)) return bad_layout();
+        for (int i = 0; i < kNumLayers; ++i)
+            for (auto kind : kinds[i])
+                if (i == 0 ? kind != kExpNvfp4 : !is_affine_exp_kind(kind) && !is_jangh_exp_kind(kind))
+                    return bad_layout();
+    }
+    const auto layout = build_layout(expected_rank, expected_world, hdr.has_dfly2, jang, kinds);
+    struct stat st{};
+    if (::fstat(fd_hdr, &st) || static_cast<uint64_t>(st.st_size) != layout.cur_off ||
+        hdr.total_file_bytes != layout.cur_off || hdr.payload_offset != layout.descs.front().offset ||
+        hdr.payload_bytes != layout.cur_off - hdr.payload_offset || descs.size() != layout.descs.size() ||
+        std::memcmp(descs.data(), layout.descs.data(), descs.size() * sizeof(PackTensorDesc)) != 0)
+        return bad_layout();
+
     std::unordered_map<std::string, PackTensorDesc> by_name;
     by_name.reserve(descs.size() * 2);
     for (const auto& d : descs) by_name.emplace(std::string(d.name), d);
 
-    // Read CPU-side Engram metadata first
     engram_lookup_table.resize(kVocab, 0);
-    if (auto it = by_name.find("engram.lookup_table"); it != by_name.end()) {
-        pread_full(fd_hdr, engram_lookup_table.data(), kVocab * 4, it->second.offset);
-    }
-    if (auto it = by_name.find("engram.head_primes"); it != by_name.end()) {
-        int32_t tmp[kNumEngramLayers][kEngramHeads]{};
-        pread_full(fd_hdr, tmp, sizeof(tmp), it->second.offset);
-        for (int s = 0; s < kNumEngramLayers; ++s)
-            for (int h = 0; h < kEngramHeads; ++h)
-                engram_head_primes[s][h] = tmp[s][h];
-    }
-    uint8_t qk_u8[kNumLayers][2]{};
-    if (hdr.version == kPackVersionJang) {
-        if (auto it = by_name.find("moe.quant_kinds"); it != by_name.end()) {
-            pread_full(fd_hdr, qk_u8, sizeof(qk_u8), it->second.offset);
-        }
-    }
+    int32_t tmp[kNumEngramLayers][kEngramHeads]{};
+    if (!pread_full(fd_hdr, engram_lookup_table.data(), kVocab * 4, layout.off_of("engram.lookup_table")) ||
+        !pread_full(fd_hdr, tmp, sizeof(tmp), layout.off_of("engram.head_primes"))) return bad_layout();
+    for (int s = 0; s < kNumEngramLayers; ++s)
+        for (int h = 0; h < kEngramHeads; ++h)
+            engram_head_primes[s][h] = tmp[s][h];
     ::close(fd_hdr);
 
     tp_rank_   = expected_rank;
@@ -406,8 +426,8 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
             L.moe.sh_gu_w       = p16(p + "moe.sh_gu_w");
             L.moe.sh_dn_w       = p16(p + "moe.sh_dn_w");
             L.moe.combine_norm  = p16(p + "moe.combine_norm");
-            L.moe.exp_gu_kind   = static_cast<ExpertQuantKind>(qk_u8[i][0]);
-            L.moe.exp_dn_kind   = static_cast<ExpertQuantKind>(qk_u8[i][1]);
+            L.moe.exp_gu_kind   = kinds[i][0];
+            L.moe.exp_dn_kind   = kinds[i][1];
             if (L.moe.exp_gu_kind == kExpNvfp4) {
                 L.moe.exp_gu_w      = pu8(p + "moe.exp_gu_w");
                 L.moe.exp_gu_s      = pu8(p + "moe.exp_gu_s");
