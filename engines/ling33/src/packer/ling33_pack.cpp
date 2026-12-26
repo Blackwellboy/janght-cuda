@@ -520,8 +520,8 @@ public:
         if (::pwrite(fd_, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) die("write hdr failed");
         const size_t tb = descs_.size() * sizeof(PackTensorDesc);
         if (::pwrite(fd_, descs_.data(), tb, sizeof(PackHeader)) != static_cast<ssize_t>(tb)) die("write descs failed");
-        ::fsync(fd_);
-        ::close(fd_);
+        if (::fsync(fd_) != 0) die("Cannot sync pack: " + path_);
+        if (::close(fd_) != 0) die("Cannot close pack: " + path_);
         fd_ = -1;
         std::printf("[ling33_pack] Rank %d/%d wrote %s: %u tensors, %.2f GiB\n",
                     rank_, world_, path_.c_str(), hdr.num_tensors,
@@ -1103,9 +1103,20 @@ int main(int argc, char** argv) {
         std::printf("[ling33_pack] Indexed bundled DSpark: %s\n", dspark_path.c_str());
     }
 
-    // Copy tokenizer & config files into out_dir (fail loudly on write errors!)
+    // Keep the previous ranks and tokenizer together until every input has
+    // been read and all requested ranks have finished. die() calls exit().
+    const std::string target = out_dir;
+    out_dir += "/.ling33-XXXXXX";
+    if (!::mkdtemp(out_dir.data())) die("Cannot stage pack in " + target);
+    static const fs::path staging(out_dir);
+    std::atexit([] {
+        std::error_code ec;
+        fs::remove_all(staging, ec);
+    });
+
+    const bool in_place = fs::equivalent(model_dir, target);
     for (const char* fn : {"config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"}) {
-        if (fs::exists(model_dir + "/" + fn)) {
+        if (!in_place && fs::exists(model_dir + "/" + fn)) {
             std::error_code ec;
             fs::copy_file(model_dir + "/" + fn, out_dir + "/" + fn, fs::copy_options::overwrite_existing, ec);
             if (ec) die(std::string("Failed copying ") + fn + " to " + out_dir + ": " + ec.message());
@@ -1308,6 +1319,18 @@ int main(int argc, char** argv) {
         }
 
         pw.finalize();
+    }
+
+    std::vector<fs::path> files;
+    for (const auto& entry : fs::directory_iterator(staging)) {
+        const fs::path dest = fs::path(target) / entry.path().filename();
+        if (fs::exists(dest) && !fs::is_regular_file(dest)) die("Cannot replace " + dest.string());
+        files.push_back(entry.path());
+    }
+    for (const auto& path : files) {
+        std::error_code ec;
+        fs::rename(path, fs::path(target) / path.filename(), ec);
+        if (ec) die("Cannot publish " + path.filename().string() + ": " + ec.message());
     }
     return 0;
 }
