@@ -65,7 +65,7 @@ def test_message_calls():
                 type="tool", name="add", disable_parallel_tool_use=True))))
             assert len(one) == 1 and one[0]["type"] == "tool_use"
             cut, end = unpack(s.request(ROUTE, dict(body, max_tokens=4)))
-            assert not cut and end["stop_reason"] == "max_tokens"
+            assert cut == [dict(type="text", text="<tool_call>add")] and end["stop_reason"] == "max_tokens"
             stop, end = unpack(s.request(ROUTE, dict(body, stop_sequences=["!end"], tool_choice={"type": "any"})))
             assert stop[0]["text"] == "go" and end["stop_reason"] == "stop_sequence"
             assert end["stop_sequence"] == "!end"

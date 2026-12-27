@@ -1245,6 +1245,90 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     drv.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_call_cut_off_by_the_limit_is_returned_as_text() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let encode = |text: &str| {
+        let mut ids = Vec::new();
+        for (i, part) in text.split("｜DSML｜").enumerate() {
+            if i > 0 {
+                ids.push(tok.special_token_id("｜DSML｜").unwrap());
+            }
+            ids.extend_from_slice(&tok.encode_literal(part));
+        }
+        ids
+    };
+    let open = "Two files.\n\n<｜DSML｜ calls>\n";
+    let first = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">one</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
+    let cut = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">a long unfinished file";
+    let cut_list = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"lines\" string=\"false\">[\"one\", \"tw";
+    // The stray brace makes the arguments whole JSON, but the call never ended.
+    let cut_brace = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"lines\" string=\"false\">1}";
+    let close = "\n</｜DSML｜ calls>";
+    let backend = ScriptedBackend::new(Vec::new(), false);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let schema = json!({"type": "object"});
+    let msgs = json!([{"role": "user", "content": "Write two files"}]);
+
+    // (reply, finished calls, text shown, cut off)
+    let cases = [
+        (format!("{open}{cut}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut}"), true),
+        (format!("{open}{cut_list}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut_list}"), true),
+        (format!("{open}{cut_brace}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut_brace}"), true),
+        (format!("{open}{first}\n{cut}"), 1, format!("Two files.\n\n{cut}"), true),
+        (format!("{open}{first}{close}"), 1, "Two files.".to_string(), false),
+        // Only the closing tag is missing: nothing to show
+        (format!("{open}{first}\n</｜DSML｜ ca"), 1, "Two files.".to_string(), true),
+    ];
+    for (reply, calls, text, is_cut) in &cases {
+        {
+            let mut g = backend.inner.lock().unwrap();
+            g.planned_tokens = encode(reply);
+            g.end_with_eos = !is_cut;
+        }
+        let req = json!({"messages": msgs, "thinking": {"type": "disabled"},
+            "tools": [{"type": "function", "function": {"name": "save", "parameters": schema}}]});
+        let r: Value = serde_json::from_str(&post_json(&st, "/v1/chat/completions", &req, "").await.2).unwrap();
+        let choice = &r["choices"][0];
+        assert_eq!(choice["message"]["content"], json!(text), "{r}");
+        assert_eq!(choice["message"]["tool_calls"].as_array().map_or(0, Vec::len), *calls, "{r}");
+        assert_eq!(choice["finish_reason"], if *is_cut { "length" } else { "tool_calls" });
+
+        let req = json!({"max_tokens": 4096, "messages": msgs, "thinking": {"type": "disabled"},
+            "tools": [{"name": "save", "input_schema": schema}]});
+        let r: Value = serde_json::from_str(&post_json(&st, "/v1/messages", &req, "").await.2).unwrap();
+        let blocks = r["content"].as_array().unwrap();
+        let joined: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+        assert_eq!(joined.join("\n\n"), *text, "{r}");
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "tool_use").count(), *calls, "{r}");
+        assert_eq!(r["stop_reason"], if *is_cut { "max_tokens" } else { "tool_use" });
+
+        let req = json!({"input": "Write two files", "reasoning": {"effort": "none"},
+            "tools": [{"type": "function", "name": "save", "parameters": schema}]});
+        let r: Value = serde_json::from_str(&post_json(&st, "/v1/responses", &req, "").await.2).unwrap();
+        let out = r["output"].as_array().unwrap();
+        assert_eq!(out[0]["content"][0]["text"], json!(text), "{r}");
+        assert_eq!(out.iter().filter(|i| i["type"] == "function_call").count(), *calls, "{r}");
+        assert_eq!(r["status"], if *is_cut { "incomplete" } else { "completed" });
+    }
+
+    // Streamed: the value of a list goes out as far as it came, like that of a string.
+    backend.inner.lock().unwrap().planned_tokens = encode(&cases[1].0);
+    backend.inner.lock().unwrap().end_with_eos = false;
+    let req = json!({"messages": msgs, "thinking": {"type": "disabled"}, "stream": true,
+        "tools": [{"type": "function", "function": {"name": "save", "parameters": schema}}]});
+    let sse = post_json(&st, "/v1/chat/completions", &req, "").await.2;
+    let args: String = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: ").filter(|d| *d != "[DONE]"))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str().map(String::from))
+        .collect();
+    assert_eq!(args, "{\"lines\":[\"one\", \"tw", "{sse}");
+    drv.shutdown();
+}
+
 #[tokio::test]
 async fn test_endless_headers_are_read_in_linear_time() {
     let (mut c, mut s) = UnixStream::pair().unwrap();

@@ -524,11 +524,14 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         .await
         {
             Ok(gen) => {
-                let parsed = parse_assistant_output(
+                let mut parsed = parse_assistant_output(
                     &gen.raw_text,
                     encoded.output_starts_in_thinking,
                     encoded.tools_active,
                 );
+                if gen.matched_stop.is_none() {
+                    parsed.show_unfinished_call();
+                }
                 let (stop_reason, stop_seq) = anthropic_stop_reason(
                     gen.matched_stop.as_deref(),
                     parsed.truncated_tool_call,
