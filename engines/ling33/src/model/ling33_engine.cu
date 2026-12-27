@@ -930,7 +930,7 @@ bool Ling33Engine::generate(
                     comm_.bcast_ctrl(&msg, sizeof(msg));
                 }
                 dspark_propose(anchor, token_history_, max_k,
-                               sample_mode ? params.temperature : 0.0f, params.top_p, rng,
+                               sample_mode ? params.temperature : 0.0f, params.top_p, params.top_k, rng,
                                draft, sample_mode ? &draft_probs : nullptr);
 
                 const int k_got = static_cast<int>(draft.size());
@@ -980,7 +980,9 @@ bool Ling33Engine::generate(
                                         }
                                     }
                                     sampling_probs(lg, kVocab, params.temperature, params.top_k, params.top_p, probs.data());
-                                    if (accept_draft(probs.data(), draft_probs.data() + static_cast<size_t>(i) * kVocab,
+                                    if (draft_probs.empty()) { // copied from the chat: keep it while the model draws the same word
+                                        target_tok = draw_token(probs.data(), kVocab, rng);
+                                    } else if (accept_draft(probs.data(), draft_probs.data() + static_cast<size_t>(i) * kVocab,
                                                      kVocab, draft[i], rng, target_tok)) {
                                         target_tok = draft[i];
                                     }
@@ -1157,7 +1159,7 @@ int Ling33Engine::run_worker_loop() {
         if (op == kOpDspark) {
             std::vector<int32_t> draft;
             uint64_t rng = 0;
-            dspark_propose(msg.a0, token_history_, msg.a1, msg.f0, msg.f1, rng, draft, nullptr);
+            dspark_propose(msg.a0, token_history_, msg.a1, msg.f0, msg.f1, /*top_k=*/-1, rng, draft, nullptr); // rank 0 picks the words
             continue;
         }
         if (op == kOpForward) {

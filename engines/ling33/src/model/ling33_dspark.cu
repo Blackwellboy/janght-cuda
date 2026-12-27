@@ -220,7 +220,7 @@ bool Ling33Engine::dspark_propose(
     int32_t anchor_tok,
     const std::vector<int32_t>& history,
     int draft_k,
-    float temperature, float top_p, uint64_t& rng_state,
+    float temperature, float top_p, int top_k, uint64_t& rng_state,
     std::vector<int32_t>& out_draft_toks,
     std::vector<float>* out_draft_probs)
 {
@@ -231,9 +231,9 @@ bool Ling33Engine::dspark_propose(
     const auto t0 = std::chrono::steady_clock::now();
     const int K = std::min(draft_k, kDsparkMaxDraft);
 
-    // 1. Greedy fast-path: check Skeleton SAM exact suffix match (0.00 ms GPU cost!)
+    // 1. Fast path: check Skeleton SAM exact suffix match (0.00 ms GPU cost!). A copy has no draft odds: out_draft_probs stays empty.
     //    Deterministic on both TP=2 ranks (identical token_history_ & anchor_tok -> 0 bcast needed!)
-    if (temperature <= 0.0f && out_draft_probs == nullptr) {
+    {
         std::vector<int32_t> sam_draft;
         const int sam_n = skeleton_sam_match(history, anchor_tok, K, sam_draft);
         if (sam_n >= 3) {
@@ -403,7 +403,7 @@ bool Ling33Engine::dspark_propose(
                     std::memcpy(dw->h_logits_full.data(), dw->h_logits_loc.data(), vl * sizeof(float));
                 }
                 if (cfg_.rank == 0) {
-                    sampling_probs(dw->h_logits_full.data(), kVocab, temperature, -1, top_p, dw->h_probs.data());
+                    sampling_probs(dw->h_logits_full.data(), kVocab, temperature, top_k, top_p, dw->h_probs.data());
                     tok = draw_token(dw->h_probs.data(), kVocab, rng_state);
                     if (out_draft_probs) {
                         out_draft_probs->insert(out_draft_probs->end(), dw->h_probs.begin(), dw->h_probs.end());
