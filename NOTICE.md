@@ -53,8 +53,9 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
   restoring verbatim OCR and fine spatial detail in native 1214 Vision inference.
 - **`@Blackwellboy`** *(co-authored with Claude Opus / Claude Code)* —
   [PRs #13–#32](https://github.com/jjang-ai/janght-cuda/pulls?q=is%3Apr+author%3ABlackwellboy+is%3Amerged),
-  **PRs #35–#66**, and **PRs #68–#102** (85 PRs reviewed, adapted, and verified
-  across `ds41j`, `hy41`, `glm54`, and `muse` on real DGX Spark silicon):
+  **PRs #35–#66**, **PRs #68–#102**, and **PRs #103–#230** (200+ PRs reviewed,
+  adapted, and verified across `ds41j`, `hy41`, `ling33`, `glm54`, and `muse` on
+  real DGX Spark silicon):
   - **PRs #13–#32:** short-prompt decode-path MoE (#13), 8192-token 2× Spark
     prefill chunks (#14), 1-token prompt-cache parity fix (#15), Spark UMA
     160-checkpoint pool cap (#16), TCP control spin-poll (#17), RDMA decode-step
@@ -97,6 +98,25 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
     `ds41j`/`janght-serve` (#69, #70, #72, #74, #75, #76, #77, #79, #82, #87,
     #88, #89, #90, #92, #93, #94, #98, #99, #102), `hy41` (#68, #78, #80, #81, #83,
     #96, #97, #100), `glm54` (#85, #86, #91, #101, #102), and `muse` (#84, #95).
+  - **PRs #103–#230:** 120+ reliability, determinism, parity, kernel, packer,
+    launcher, and Production Agent API PRs across `ling33` (#190–#195, #200, #203,
+    #211–#213, #217–#225, #227, #230), `hy41` (#103, #105, #107, #112, #118,
+    #172–#176, #186–#188, #202, #204, #209, #210, #215, #216), `ds41j`/`janght-serve`
+    (#104, #108, #111, #114, #115, #117, #182, #201, #207, #214, #223, #228, #229),
+    `glm54` (#103, #109, #113, #117, #189, #196, #205), and `muse` (#103, #110,
+    #116, #169–#171, #177–#180, #183–#185, #206, #223, #226).
+
+---
+
+## Model & Quantization Creators
+
+- **`dealignai`** — JANGHT / JANGT / JANGH / JANG quantized checkpoints
+  (`DeepSeek-V4.1-Flash-1214-UNCENSORED-*`, `Ergo-UNCENSORED-JANGHT3.0`,
+  `Kimi-K3.1-Pro-CYBER-JANGT`, `Muse-Glimmer-1.5-30B-UNCENSORED-*`,
+  `Hy4.1-flash-UNCENSORED-{JANGH2,JANG_4M}`, `Ling-3.3-flash-UNCENSORED-{JANGT1.5,JANGHT3.0}`).
+- **`lyber-ai`** — `lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4` (based on `tencent/Hy4.1-flash`).
+- **`inclusionAI`** — `inclusionAI/Ling-3.3-flash` and `inclusionAI/Ling-3.3-flash-dspark`.
+- **`RadixArk` & `Inferact`** — `RadixArk/GLM-5.4-NVFP4` and `Inferact/GLM-5.4-DFlash2`.
 
 ---
 

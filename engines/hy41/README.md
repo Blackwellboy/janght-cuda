@@ -1,8 +1,10 @@
 # Hy4.1-flash Native Blackwell CUDA Engine (`engines/hy41`)
 
-Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4** on **1×, 2×, and 4× NVIDIA DGX Spark (`GB10`, `sm_121a`)** and **RTX PRO 6000 Blackwell (`sm_120a`)**.
+Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4 & JANG (`JANGH2`, `JANG_4M`)** on **1×, 2×, and 4× NVIDIA DGX Spark (`GB10`, `sm_121a`)** and **RTX PRO 6000 Blackwell (`sm_120a`)**.
 
-> **Model Credit:** Based on [`lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4`](https://huggingface.co/lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4) (based on `tencent/Hy4.1-flash`).
+> **Model Credits:**
+> - NVFP4: [`lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4`](https://huggingface.co/lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4) (based on `tencent/Hy4.1-flash`)
+> - JANG Quantized: [`dealignai/Hy4.1-flash-UNCENSORED-JANGH2`](https://huggingface.co/dealignai/Hy4.1-flash-UNCENSORED-JANGH2) (`TP=1`) and [`dealignai/Hy4.1-flash-UNCENSORED-JANG_4M`](https://huggingface.co/dealignai/Hy4.1-flash-UNCENSORED-JANG_4M) (`TP=1/2`)
 
 ## Highlights
 
@@ -52,6 +54,21 @@ Measured on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB LPDDR5X UM
 | **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`8,295.4 tok/s`** (`3.81 s`) · Decode **`105.63 tok/s`** | **PASS** · Prefill **`4,570.2 tok/s`** (`6.92 s`) · Decode **`46.30 tok/s`** | **PASS** · Prefill **`2,427.4 tok/s`** (`13.02 s`) · Decode **`26.28 tok/s`** |
 | **Active-Load GPU SM Clock / Temp / Power** | `2,470–2,502 MHz` · `54–69 °C` · `32–72 W` (`96%`) | `2,444–2,502 MHz` · `59–73 °C` · `35–77 W` (`96%`) | `2,431–2,496 MHz` · `63–80 °C` · `36–82 W` (`96%`) |
 | **Live `hy41_serve` HTTP + SSE E2E** | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) | **PASS** (`/health`, streaming SSE) | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) |
+
+### JANG Quantized Models (`dealignai/Hy4.1-flash-UNCENSORED-JANGH2` & `JANG_4M`, `1× / 2×` DGX Spark)
+
+Measured on **NVIDIA DGX Spark (`GB10`, `sm_121a`)** with all 4 Engram tables (`119 GiB`, RAM-resident L1 on `1×` + `10 GiB` LRU; `[0, 1, -1, -1]` RAM-resident L1+L11 on `2×`), bank-free transposed `float4` SMEM + vectorized 16-weight/step 2-bit/3-bit JANGH decode (incl. PR `#216`), zero-memset deterministic `M ≤ 2048` JANG MoE combine, long-context DSA CUDA Graphs, **0 warnings, 0 spills, 0 odd-UR `LDGSTS`, 0 local-mem ops** across all 241 kernels, and **0-ULP exact parity (`diff=-1`)**:
+
+| Metric | **1× Spark (`TP=1`)** `JANGH2` *(post-PR #216)* | **1× Spark (`TP=1`)** `JANG_4M` | **2× Spark (`TP=2`)** `JANG_4M` |
+|---|---:|---:|---:|
+| **Resident Weights / Rank** | **`44.38 GiB`** (`7.05 s` load, `13.06 GiB` reclaimed, `27.57 GiB` free UMA) | `84.6 GiB` (reclaimed BF16 shadow) | `42.3 GiB / rank` (`+6.92 GiB/rank` reclaimed) |
+| **Pure Single-Stream AR (`M=1`)** | **`24.57 tok/s`** | **`21.42 tok/s`** | **`35.87 tok/s`** |
+| **DFly2.1 Prose / Code / Struct** *(0-ULP Exact)* | **`36.72 / 37.24 / 61.86 tok/s`** (`acc=2.23/2.42/5.33`) | **`30.02 / 31.81 / 49.36 tok/s`** | **`49.37 / 52.03 / 96.05 tok/s`** |
+| **0-ULP Greedy Parity (Prose / Code / Struct)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
+| **Cold Raw Prefill (`4K / 8K / 16K / 32K`)** | **`2,141.7 / 2,235.1 / 2,202.9 / 2,164.6 tok/s`** | **`1,711 tok/s`** (`16K`) | **`3,118 tok/s`** (`8K`) |
+| **Exact Prefix Replay TTFT (`4K / 8K / 16K / 32K`)** | **`0.081 / 0.082 / 0.083 / 0.090 s`** | — | — |
+| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** (`2,191.8 tok/s` prefill · **`47.43 tok/s`** decode) | **PASS** | **PASS** |
+| **Active-Load GPU SM Clock / Temp** | `2,411 MHz` · `67 °C` | `~2,410 MHz` | `~2,410 MHz` |
 
 ---
 
@@ -167,4 +184,4 @@ curl http://127.0.0.1:8000/v1/messages \
 
 ## Community Contributors
 
-- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#68, #78, #80, #81, #83, #96, #97, #100`: exact `temperature > 0` speculative residual redraw, >512-token SWA multi-row ring fix, `--max-seq` prompt limit guard, full JSON parser, SWA overwritten-prefix reuse guard, thinking/finish-reason/UTF-8/BPE/`--host localhost` hardening, sparse attention barrier, atomic pack headers, launcher switches, and disconnected/stalled client engine release.
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#68, #78, #80, #81, #83, #96, #97, #100, #103, #105, #107, #112, #118, #172–#176, #186–#188, #202, #204, #209, #210, #215, #216`: exact `temperature > 0` speculative residual redraw, >512-token SWA multi-row ring fix, `--max-seq` prompt limit guard, full JSON parser, SWA overwritten-prefix reuse guard, thinking/finish-reason/UTF-8/BPE/`--host localhost` hardening, sparse attention barrier, atomic pack headers, launcher switches, disconnected/stalled client engine release, multi-chunk prefill cancellation (#209), half-closed streaming disconnect probe (#210), 746 MiB `d_pair_out` reclamation on NVFP4 packs (#215), 16-weight/step vectorized 3-bit JANGH decode (#216), deterministic long-prefill MoE & DSA (#204), and exact BPE/tool-history/sampled-SAM fixes (#186–#188).
