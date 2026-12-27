@@ -2,10 +2,21 @@
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 
 repo = Path(__file__).resolve().parents[3]
+
+
+def listener(listen=True):
+    """A socket on a port of its own. Without listen it only finds a free one."""
+    s = socket.socket()
+    s.bind(("localhost", 0))
+    if listen:
+        s.listen()
+    return s, str(s.getsockname()[1])
+
 
 for launcher in ("janght-spark", "janght-rtxpro"):
     with tempfile.TemporaryDirectory() as folder:
@@ -19,13 +30,24 @@ for launcher in ("janght-spark", "janght-rtxpro"):
         server = home / "cargo-target/release/janght-serve"
         server.parent.mkdir(parents=True)
         subprocess.run(["cc", "-x", "c", "-", "-o", server], check=True, input=b"""
+#include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-int main(void) { puts("loaded"); fflush(stdout); for (;;) pause(); }
+int main(int argc, char **argv) {
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    for (int i = 1; i + 1 < argc; ++i)
+        if (!strcmp(argv[i], "--bind")) addr.sin_port = htons(atoi(strrchr(argv[i + 1], ':') + 1));
+    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    if (!addr.sin_port || bind(fd, (void *)&addr, sizeof(addr)) || listen(fd, 8)) return 1;
+    puts("loaded"); fflush(stdout);
+    for (;;) pause();
+}
 """)
         for tool, body in {
             "nvidia-smi": "echo 0",
-            "timeout": "exit 1",  # free port
             "ssh": "exit 1",
             "curl": 'grep -q loaded "$HOME/janght-serve.log"',
         }.items():
@@ -48,8 +70,18 @@ int main(void) { puts("loaded"); fflush(stdout); for (;;) pause(); }
             return match[1]
 
         try:
-            run("start", "--profile", "1x-1.4", "--model", pack.name)
+            spare, port = listener(listen=False)
+            spare.close()
+            run("start", "--profile", "1x-1.4", "--model", pack.name, "--port", port)
             old = current_pid()
+            # Another program holds the new port, so the old server must stay.
+            busy, taken = listener()
+            opts = ("--profile", "1x-1.4", "--pack", rank)
+            for more in (("--port", taken), ("--bind", f"localhost:{taken}"),
+                         ("--port", taken, "--pid-file", home / "other.pid")):
+                assert "already listens" in run("restart", *opts, *more, ok=False)
+                assert current_pid() == old, "a taken port cost us the running server"
+            busy.close()
             assert "--model" in run("restart", "--model", "missing", ok=False)
             assert current_pid() == old
             run("reload", "--help")
@@ -61,11 +93,15 @@ int main(void) { puts("loaded"); fflush(stdout); for (;;) pause(); }
             run("restart")
             assert current_pid() != old and not Path("/proc", old, "exe").exists()
             old = current_pid()
-            run("restart", "--profile", "1x-1.4", "--pack", rank, "--pid-file", home / "other.pid")
+            run("restart", "--profile", "1x-1.4", "--pack", rank, "--pid-file", home / "other.pid", "--port", port)
             assert not Path("/proc", old, "exe").exists(), "a new PID file left the old server running"
-            run("restart", "--profile", "1x-1.4", "--pack", rank, "--pid-file", home / "other.pid")
+            run("restart", *opts, "--pid-file", home / "other.pid", "--port", port)
             run("stop", "--pid-file", home / "other.pid")
-            run("start", "--profile", "1x-1.4", "--pack", rank)
+            run("start", *opts, "--port", port)
+            # Any free port is fine too.
+            spare, port = listener(listen=False)
+            spare.close()
+            run("restart", *opts, "--port", port)
             if launcher == "janght-spark":
                 # A change to one of the bundled engines still ends this server first.
                 old = current_pid()

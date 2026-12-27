@@ -359,6 +359,26 @@ refuse_taken_port() {
     fi
 }
 
+# The port that a server was started on. Several --pid-file instances can share .last_port, so read its --bind.
+server_port() {
+    local arg
+    while IFS= read -r -d '' arg; do
+        [[ "$arg" == --bind ]] || continue
+        IFS= read -r -d '' arg || return 1
+        echo "${arg##*:}"
+        return
+    done < "/proc/$1/cmdline"
+}
+
+# Before stopping the given servers: the new port must be free, or belong to one of them.
+check_new_port() {
+    local bind="$1" pid; shift
+    for pid in "$@"; do
+        if [[ "${bind##*:}" == "$(server_port "$pid" 2>/dev/null)" ]]; then return 0; fi
+    done
+    refuse_taken_port "$bind"
+}
+
 # Strip leading/trailing whitespace (janght-serve trims keys the same way).
 trim_ws() {
     local v="$1"
@@ -611,6 +631,13 @@ cmd_start() {
         fi
     fi
 
+    local old_pids=()
+    if [[ "$CMD" == restart || "$CMD" == reload ]]; then
+        old_pids+=($(PID_FILE="$old_pid_file"; BUILD_DIR="$old_build_dir"
+                     python3 "$PID_GUARD" status "$PID_FILE" 0 "$(resolve_serve_bin "$(resolve_bin_dir)")")) || true
+    fi
+    old_pids+=($(python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin")) || true
+    check_new_port "${bind}" ${old_pids[@]+"${old_pids[@]}"} || return 1
     stop_replaced || return 1
     # Gracefully stop only a verified managed instance.
     if [[ -f "$PID_FILE" ]] && python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin" >/dev/null; then

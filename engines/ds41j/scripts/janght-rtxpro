@@ -306,6 +306,26 @@ refuse_taken_port() {
     fi
 }
 
+# The port that a server was started on. Several --pid-file instances can share .last_port, so read its --bind.
+server_port() {
+    local arg
+    while IFS= read -r -d '' arg; do
+        [[ "$arg" == --bind ]] || continue
+        IFS= read -r -d '' arg || return 1
+        echo "${arg##*:}"
+        return
+    done < "/proc/$1/cmdline"
+}
+
+# Before stopping the given servers: the new port must be free, or belong to one of them.
+check_new_port() {
+    local bind="$1" pid; shift
+    for pid in "$@"; do
+        if [[ "${bind##*:}" == "$(server_port "$pid" 2>/dev/null)" ]]; then return 0; fi
+    done
+    refuse_taken_port "$bind"
+}
+
 # Strip leading/trailing whitespace (janght-serve trims keys the same way).
 trim_ws() {
     local v="$1"
@@ -462,6 +482,12 @@ cmd_start() {
             return 1
         fi
     fi
+    local old_pids=()
+    if [[ "${SUBCMD}" == restart || "${SUBCMD}" == reload ]]; then
+        old_pids+=($(PID_FILE="${old_pid_file}"; server_pid)) || true
+    fi
+    old_pids+=($(server_pid)) || true
+    check_new_port "${bind}" ${old_pids[@]+"${old_pids[@]}"} || return 1
     # The server that a restart replaces, also when the new one gets another --pid-file.
     if [[ "${SUBCMD}" == restart || "${SUBCMD}" == reload ]]; then
         (PID_FILE="${old_pid_file}"; cmd_stop) || true
