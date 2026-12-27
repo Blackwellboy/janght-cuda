@@ -39,12 +39,17 @@ inline void sampling_probs(const float* logits, int vocab, float temperature, in
     if (!cut_k && top_p >= 0.9999f) return;
     std::vector<int32_t> idx(vocab);
     std::iota(idx.begin(), idx.end(), 0);
-    const int keep = cut_k ? top_k : std::min(vocab, 256);
-    std::partial_sort(idx.begin(), idx.begin() + keep, idx.end(),
-                      [&](int32_t a, int32_t b) { return probs[a] > probs[b]; });
+    const int keep = cut_k ? top_k : vocab;
     std::vector<float> kept;
-    float cum = 0.0f;
+    double cum = 0.0;
+    int sorted = 0;
     for (int i = 0; i < keep; ++i) {
+        if (i == sorted) {
+            // Start with 256 candidates for top-p, then extend only if their mass falls short.
+            sorted = cut_k ? keep : std::min(keep, std::max(256, 2 * i));
+            std::partial_sort(idx.begin() + i, idx.begin() + sorted, idx.end(),
+                              [&](int32_t a, int32_t b) { return probs[a] > probs[b]; });
+        }
         kept.push_back(probs[idx[i]]);
         cum += kept.back();
         if (cum >= top_p) break;
