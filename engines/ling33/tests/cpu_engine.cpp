@@ -17,6 +17,7 @@ using namespace ling33;
 thread_local int t_rank = 0;
 thread_local size_t t_free = 100ULL << 30;              // what cudaMemGetInfo says
 thread_local int t_unified = 0;                         // 1 = a Spark, whose /proc/meminfo says 100 GiB in this test
+thread_local int t_reads = 0;                           // how often more than one token was read at once
 thread_local std::vector<uint64_t>* t_drafts = nullptr; // what the drafter could see at each proposal
 
 cudaError_t cudaMalloc_(void** p, size_t n) { *p = std::calloc(1, n ? n : 1); return cudaSuccess; }
@@ -125,6 +126,7 @@ bool MlaScratch::alloc(int m, int h, int) {
 void MlaScratch::destroy() {}
 // Words 0-1 of a row hold the token, words 4-7 a hash of everything read so far.
 void launch_embed_lookup(const uint16_t*, const int32_t* t, B* o, int M, int H, S) {
+    t_reads += M > 1;
     for (int m = 0; m < M; ++m) { std::memset(o + m * H, 0, H * 2); std::memcpy(o + m * H, t + m, 4); }
 }
 void launch_rmsnorm(const B* i, const uint16_t*, B* o, int M, int D, float, S) { std::memcpy(o, i, static_cast<size_t>(M) * D * 2); }
@@ -330,6 +332,50 @@ static void saved_chats() {
     }
 }
 
+// Nothing that was read before is read again: a whole prompt, or the system prompt of another chat.
+static void prompt_reuse() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    auto chat = [](int seed) {
+        auto p = words(700, 1);
+        p.push_back(kEosTokId);
+        for (int w : words(100, seed)) p.push_back(w);
+        return p;
+    };
+    Ling33Engine fresh;
+    fresh.init(config(0, 1));
+    for (int world : {1, 2}) {
+        std::thread second([world] {
+            if (world == 1) return;
+            t_rank = 1;
+            Ling33Engine e;
+            e.init(config(1, 2, 256, 3));
+            e.run_worker_loop();
+        });
+        Ling33Engine e;
+        e.init(config(0, world, 256, 3));
+        auto run = [&](int seed, int cached) {
+            std::vector<int32_t> out;
+            SamplingParams sp;
+            sp.temperature = 0.0f; sp.max_tokens = 40; sp.use_dspark = false;
+            StepTiming t;
+            e.generate(chat(seed), sp, out, &t);
+            return t.cached_tokens == cached && out == ask(fresh, chat(seed), 0.0f, false);
+        };
+        check(run(2, 0), "the first chat is read in full");
+        check(run(2, 801), "the same prompt again is not read");
+        check(run(3, 701), "a new chat skips the system prompt");
+        check(run(2, 801), "also after another chat");
+        e.stop_workers();
+        second.join();
+    }
+    Ling33Engine none; // nothing is saved, so the prompt is not split either
+    none.init(config(0, 1, 4096, 0));
+    t_reads = 0;
+    ask(none, chat(2), 0.0f, false);
+    check(t_reads == 1, "without saved chats the prompt is read in one go");
+}
+
 // Text that repeats is copied without the drafter. The newest word is not in the history yet.
 static void copy() {
     std::vector<uint64_t> drafts;
@@ -416,6 +462,7 @@ int main(int argc, char** argv) {
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
     else if (name == "copy") copy();
+    else if (name == "prompt-reuse") prompt_reuse();
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
     else check(false, "no such check");
