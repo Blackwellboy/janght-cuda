@@ -16,7 +16,7 @@ def closing(text, i):
 
 
 # 8-bit and ldmatrix code cannot run here: a function that uses it stops the test when it is called
-GPU_ONLY = re.compile(r"mma_fp8|ldmatrix|ld\.global\.cs\.v2|(?<!__nv_fp8)_e4m3|pack_e4m3")
+GPU_ONLY = re.compile(r"mma_fp8|ldmatrix|ld\.global\.cs\.v2|(?<!__nv_fp8)_e4m3|pack_e4m3|float2_to_fp8x2")
 
 
 def without_gpu_only(text):
@@ -38,7 +38,13 @@ def convert(text):
     m = re.search(r"void mma_nvfp4_m16n8k64\([^)]*\)\s*{", text)
     if m:
         text = text[:m.end()] + " cpu_mma_nvfp4_m16n8k64(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb); }" + text[closing(text, m.end() - 1) + 1:]
+    m = re.search(r"uint32_t prmt_b32\([^)]*\)\s*{", text)
+    if m:
+        text = text[:m.end()] + " return cpu_prmt_b32(a, b, sel); }" + text[closing(text, m.end() - 1) + 1:]
     text = text.replace("extern __shared__ uint8_t smem_raw[];", "")
+    text = text.replace("__shared__ alignas(16)", "alignas(16) __shared__")
+    while m := re.search(r'asm volatile\(\s*"mma\.', text):            # the 8-bit products stop the test when they are reached
+        text = text[:m.start()] + "cpu_no_asm()" + text[closing(text, text.index("(", m.start())) + 1:]
     out, at = [], 0
     for m in re.finditer(r"(\bk_\w+(?:<[^<>]*>)?)<<<(.*?)>>>\(", text, re.S):
         args, cut, depth = [], 0, 0

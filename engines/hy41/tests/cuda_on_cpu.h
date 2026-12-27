@@ -25,9 +25,12 @@ struct uint2 { unsigned x, y; };
 struct alignas(16) uint4 { unsigned x, y, z, w; };
 struct float2 { float x, y; };
 struct alignas(16) float4 { float x, y, z, w; };
+struct int4 { int x, y, z, w; };
 struct dim3 { int x, y, z; dim3(int a = 1, int b = 1, int c = 1) : x(a), y(b), z(c) {} };
 static inline uint2 make_uint2(unsigned a, unsigned b) { return {a, b}; }
 static inline uint4 make_uint4(unsigned a, unsigned b, unsigned c, unsigned d) { return {a, b, c, d}; }
+static inline int4 make_int4(int a, int b, int c, int d) { return {a, b, c, d}; }
+static inline float2 make_float2(float a, float b) { return {a, b}; }
 static inline float4 make_float4(float a, float b, float c, float d) { return {a, b, c, d}; }
 
 using cudaStream_t = void*;
@@ -47,10 +50,30 @@ static inline __nv_bfloat16 __float2bfloat16_rn(float f) {
     const uint32_t u = __float_as_uint(f);
     return {static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16)};
 }
+static inline uint16_t __bfloat16_as_ushort(__nv_bfloat16 b) { return b.v; }
+static inline int __float_as_int(float f) { return static_cast<int>(__float_as_uint(f)); }
+static inline float __int_as_float(int i) { return __uint_as_float(static_cast<uint32_t>(i)); }
+struct __half { uint16_t v; };
+static inline float __half2float(__half h) {     // no infinities or NaN
+    const int e = (h.v >> 10) & 31, m = h.v & 1023;
+    const float f = e ? std::ldexp(1024.0f + m, e - 25) : std::ldexp(float(m), -24);
+    return (h.v & 0x8000u) ? -f : f;
+}
+static inline uint32_t __funnelshift_r(uint32_t lo, uint32_t hi, uint32_t n) { return static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | lo) >> (n & 31u)); }
+static inline uint32_t cpu_prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
+    const uint64_t v = (static_cast<uint64_t>(b) << 32) | a;
+    uint32_t o = 0;
+    for (int i = 0; i < 4; ++i) o |= static_cast<uint32_t>((v >> (8 * ((sel >> (4 * i)) & 7u))) & 255u) << (8 * i);
+    return o;
+}
+static inline uint32_t __byte_perm(uint32_t a, uint32_t b, uint32_t sel) { return cpu_prmt_b32(a, b, sel); }
 static inline float2 __bfloat1622float2(__nv_bfloat162 b) { return {__bfloat162float(b.x), __bfloat162float(b.y)}; }
 static inline __nv_bfloat162 __floats2bfloat162_rn(float a, float b) { return {__float2bfloat16_rn(a), __float2bfloat16_rn(b)}; }
 static inline float __fadd_rn(float a, float b) { return a + b; }
 static inline float __fmul_rn(float a, float b) { return a * b; }
+static inline int __float2int_rn(float f) { return static_cast<int>(std::nearbyint(f)); }
+static inline uint32_t __cvta_generic_to_shared(const void*) { return 0; }
+static void cpu_no_asm() { std::printf("8-bit products cannot run on a CPU\n"); std::fflush(stdout); std::_Exit(3); }
 static inline float rsqrtf(float x) { return 1.0f / std::sqrt(x); }
 // FP4 (e2m1) and FP8 (e4m3), as far as the FP4 kernels use them
 struct __half2_raw { float x, y; };
@@ -71,6 +94,7 @@ struct __nv_fp8_e4m3 {
 };
 static inline int cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { std::memset(p, v, n); return 0; }
 template <class T> static inline T __ldg(const T* p) { return *p; }
+template <class T, class U> static inline T atomicSub(T* p, U v) { T o = *p; *p = o - static_cast<T>(v); return o; }
 template <class T, class U> static inline T atomicAdd(T* p, U v) { T o = *p; *p = o + static_cast<T>(v); return o; }
 
 namespace cpu {
@@ -98,7 +122,7 @@ inline void entry() {                           // a fiber stays, and runs its t
 }
 }  // namespace cpu
 
-inline dim3 blockIdx, threadIdx, gridDim;
+inline dim3 blockIdx, threadIdx, gridDim, blockDim;
 alignas(16) inline uint8_t smem_raw[128 * 1024];    // the dynamic shared memory
 
 static inline int __popc(unsigned v) { return __builtin_popcount(v); }
@@ -110,6 +134,21 @@ static inline unsigned __ballot_sync(unsigned, bool v) {
     for (int i = 0; i < 32; ++i) o |= cpu::lanes[(me & ~31) + i][0] << i;
     cpu::warp_meet();
     return o;
+}
+
+template <class T> static inline T __shfl_sync(unsigned, T v, int lane) {
+    static_assert(sizeof(T) == 4, "4 bytes only");
+    const int me = cpu::now;
+    std::memcpy(&cpu::lanes[me][0], &v, 4);
+    cpu::warp_meet();
+    T o; std::memcpy(&o, &cpu::lanes[(me & ~31) + (lane & 31)][0], 4);
+    cpu::warp_meet();
+    return o;
+}
+
+template <class T> static inline T __shfl_up_sync(unsigned m, T v, int d) {
+    const int lane = cpu::now & 31;
+    return __shfl_sync(m, v, lane < d ? lane : lane - d);
 }
 
 template <class T> static inline T __shfl_xor_sync(unsigned, T v, int mask) {
@@ -179,7 +218,7 @@ static inline void cpu_mma_nvfp4_m16n8k64(float& d0, float& d1, float& d2, float
 static void cpu_launch(dim3 grid, int threads, const std::function<void()>& fn) {
     using namespace cpu;
     if (fibers.empty()) fibers.resize(1024);        // started fibers must not move
-    n_threads = threads; body = &fn; gridDim = grid;
+    n_threads = threads; body = &fn; gridDim = grid; blockDim = dim3(threads);
     const int blocks = grid.x * grid.y * grid.z;
     for (int nth = 0; nth < blocks; ++nth) {
         const int b = blocks_reversed ? blocks - 1 - nth : nth, x = b % grid.x, y = b / grid.x % grid.y, z = b / grid.x / grid.y;

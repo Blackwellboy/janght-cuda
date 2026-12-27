@@ -77,8 +77,7 @@ __device__ __forceinline__ float warp_fwht32(float v) {
     return v * kInvSqrt32;
 }
 
-// Fused BF16 -> H32 -> FP32 SMEM loader (linear layout for BITS == 3, bank-free 4-quarter float4 layout for BITS == 2!)
-template <int BITS>
+// Fused BF16 -> H32 -> FP32 SMEM loader (bank-free 4-quarter float4 layout, for 2 and 3 bits)
 __device__ __forceinline__ void load_bf16_h32_to_f32_smem(
     const __nv_bfloat16* __restrict__ src,
     float*               __restrict__ dst,
@@ -88,22 +87,15 @@ __device__ __forceinline__ void load_bf16_h32_to_f32_smem(
     const int lane  = tid & 31;
     const int nwarp = nthreads >> 5;
     const int nblks = n >> 5;
-    if constexpr (BITS == 2) {
-        const int stride4 = (n >> 4) + 1;
-        const int c = (lane >> 2) & 3;
-        const int e = lane & 3;
-        const int lane_hi = lane >> 4;
-        for (int blk = warp; blk < nblks; blk += nwarp) {
-            const int idx = (blk << 5) + lane;
-            const float y = warp_fwht32(__bfloat162float(src[idx]));
-            const int wi  = (blk << 1) + lane_hi;
-            dst[((c * stride4 + wi) << 2) + e] = y;
-        }
-    } else {
-        for (int blk = warp; blk < nblks; blk += nwarp) {
-            const int idx = (blk << 5) + lane;
-            dst[idx] = warp_fwht32(__bfloat162float(src[idx]));
-        }
+    const int stride4 = (n >> 4) + 1;
+    const int c = (lane >> 2) & 3;
+    const int e = lane & 3;
+    const int lane_hi = lane >> 4;
+    for (int blk = warp; blk < nblks; blk += nwarp) {
+        const int idx = (blk << 5) + lane;
+        const float y = warp_fwht32(__bfloat162float(src[idx]));
+        const int wi  = (blk << 1) + lane_hi;
+        dst[((c * stride4 + wi) << 2) + e] = y;
     }
 }
 
@@ -152,9 +144,13 @@ __device__ __forceinline__ void load_bf16_to_f32_smem(
     }
 }
 
-__device__ __forceinline__ float jangh3_val(uint32_t c) {
-    const float u = static_cast<float>(c) - 3.5f;
+// The odd cubic of the 3-bit codebook, u = code - 3.5
+__device__ __forceinline__ float jangh3_cubic(float u) {
     return u * fmaf(0.011599999999999997f, u * u, 0.47124999999999995f);
+}
+
+__device__ __forceinline__ float jangh3_val(uint32_t c) {
+    return jangh3_cubic(static_cast<float>(c) - 3.5f);
 }
 
 __device__ __forceinline__ uint32_t swz64(uint32_t row, uint32_t c16) {
@@ -219,7 +215,6 @@ __device__ __forceinline__ uint32_t unpack4_q6_s8(uint32_t g) {
 }
 
 // Pre-rotate M (<=16) or M*16 (<=256) rows BF16 -> H32 FP32 into bank-free layout ONCE for M == 2..16!
-template <int BITS>
 __global__ __launch_bounds__(256)
 void k_jmoe_h32_bf16_to_f32(
     const __nv_bfloat16* __restrict__ src,
@@ -228,8 +223,8 @@ void k_jmoe_h32_bf16_to_f32(
 {
     const int r = blockIdx.x;
     if (r >= rows) return;
-    const int x_slot = (BITS == 2) ? (K + 16) : K;
-    load_bf16_h32_to_f32_smem<BITS>(src + static_cast<size_t>(r) * K, dst + static_cast<size_t>(r) * x_slot, K, threadIdx.x, 256);
+    const int x_slot = K + 16;
+    load_bf16_h32_to_f32_smem(src + static_cast<size_t>(r) * K, dst + static_cast<size_t>(r) * x_slot, K, threadIdx.x, 256);
 }
 
 __device__ __forceinline__ void load_f32_to_f32_smem(
@@ -600,68 +595,50 @@ __device__ __forceinline__ void warp_dot_jangh_row_nb(
 #pragma unroll
     for (int b = 0; b < NB; ++b) acc[b] = 0.0f;
 
-    if constexpr (BITS == 2) {
-        const int n_words = K >> 4;
-        const int stride4 = n_words + 1;
-        const int tok_f4  = x_stride >> 2;
-        const float4* xf4 = reinterpret_cast<const float4*>(s_x);
-        for (int wi = lane; wi < n_words; wi += 32) {
-            const uint32_t word   = __ldg(w_row + wi);
-            const uint32_t m_bits = (word ^ (word >> 1)) & 0x55555555u;
-            const uint32_t s_bits = (~word) & 0xAAAAAAAAu;
-            auto dec2 = [&](int idx) -> float {
+    // 16 weights a lane and pass: one 32-bit word at 2 bits, one and a half at 3 bits
+    const int n16     = K >> 4;
+    const int stride4 = n16 + 1;
+    const int tok_f4  = x_stride >> 2;
+    const float4* xf4 = reinterpret_cast<const float4*>(s_x);
+    for (int wi = lane; wi < n16; wi += 32) {
+        uint32_t m_bits = 0u, s_bits = 0u, lo = 0u, hi = 0u;
+        if constexpr (BITS == 2) {
+            const uint32_t word = __ldg(w_row + wi);
+            m_bits = (word ^ (word >> 1)) & 0x55555555u;
+            s_bits = (~word) & 0xAAAAAAAAu;
+        } else {
+            const uint32_t* w = w_row + (wi >> 1) * 3 + (wi & 1);
+            const uint32_t w0 = __ldg(w), w1 = __ldg(w + 1);
+            lo = (wi & 1) ? __funnelshift_r(w0, w1, 16) : w0;
+            hi = (wi & 1) ? (w1 >> 16) : w1;
+        }
+        auto dec = [&](int c, int i) -> float {
+            if constexpr (BITS == 2) {
+                const int idx = c * 4 + i;
                 float mag = (m_bits & (1u << (idx * 2))) ? 0.45283125f : 1.51044375f;
                 return (s_bits & (1u << (idx * 2 + 1))) ? -mag : mag;
-            };
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const float w0 = dec2(c * 4 + 0);
-                const float w1 = dec2(c * 4 + 1);
-                const float w2 = dec2(c * 4 + 2);
-                const float w3 = dec2(c * 4 + 3);
-                const int q_off = c * stride4 + wi;
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    if (b < nb_valid) {
-                        const float4 v = xf4[b * tok_f4 + q_off];
-                        acc[b] = fmaf(w0, v.x, acc[b]);
-                        acc[b] = fmaf(w1, v.y, acc[b]);
-                        acc[b] = fmaf(w2, v.z, acc[b]);
-                        acc[b] = fmaf(w3, v.w, acc[b]);
-                    }
-                }
+            } else {
+                const uint32_t bits = (c == 0) ? lo : (c == 1) ? (lo >> 12) : (c == 2) ? __funnelshift_r(lo, hi, 24) : (hi >> 4);
+                const uint32_t code2 = ((i == 0) ? (bits << 1) : (bits >> (3 * i - 1))) & 14u;
+                // 2^22 + code (its last bit is worth 0.5), without an integer-to-float conversion
+                return jangh3_cubic(__uint_as_float(0x4A800000u | code2) - 4194307.5f);
             }
-        }
-    } else {
-        const int n_blks    = K >> 5;
-        const int q_idx     = lane >> 3;
-        const int sub       = lane & 7;
-        const int shfl_base = lane & 24;
-        const int wi0       = (sub * 12) >> 5;
-        const int wi1       = (wi0 < 2) ? (wi0 + 1) : 2;
-        const int sh        = (sub * 12) & 31;
-        for (int b0 = 0; b0 < n_blks; b0 += 4) {
-            const int blk = b0 + q_idx;
-            const bool active = (blk < n_blks);
-            const uint32_t word = (active && sub < 3) ? __ldg(w_row + blk * 3 + sub) : 0u;
-            const uint32_t wlo  = __shfl_sync(0xFFFFFFFFu, word, shfl_base + wi0);
-            const uint32_t whi  = __shfl_sync(0xFFFFFFFFu, word, shfl_base + wi1);
-            if (active) {
-                const uint32_t bits12 = __funnelshift_r(wlo, whi, sh);
-                const float w0 = jangh3_val( bits12       & 7u);
-                const float w1 = jangh3_val((bits12 >> 3) & 7u);
-                const float w2 = jangh3_val((bits12 >> 6) & 7u);
-                const float w3 = jangh3_val((bits12 >> 9) & 7u);
-                const int k0 = (blk << 5) + (sub << 2);
+        };
 #pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    if (b < nb_valid) {
-                        const float4 v0 = *reinterpret_cast<const float4*>(s_x + b * x_stride + k0);
-                        acc[b] = fmaf(w0, v0.x, acc[b]);
-                        acc[b] = fmaf(w1, v0.y, acc[b]);
-                        acc[b] = fmaf(w2, v0.z, acc[b]);
-                        acc[b] = fmaf(w3, v0.w, acc[b]);
-                    }
+        for (int c = 0; c < 4; ++c) {
+            const float w0 = dec(c, 0);
+            const float w1 = dec(c, 1);
+            const float w2 = dec(c, 2);
+            const float w3 = dec(c, 3);
+            const int q_off = c * stride4 + wi;
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                if (b < nb_valid) {
+                    const float4 v = xf4[b * tok_f4 + q_off];
+                    acc[b] = fmaf(w0, v.x, acc[b]);
+                    acc[b] = fmaf(w1, v.y, acc[b]);
+                    acc[b] = fmaf(w2, v.z, acc[b]);
+                    acc[b] = fmaf(w3, v.w, acc[b]);
                 }
             }
         }
@@ -809,10 +786,10 @@ void k_jangh_m1_gu_swiglu(
     __nv_bfloat16*       __restrict__ mid_out,
     int inter_loc, float swiglu_limit)
 {
-    constexpr int x_slot = (BITS == 2) ? (kLatentDim + 16) : kLatentDim;
+    constexpr int x_slot = kLatentDim + 16;
     __shared__ alignas(16) float s_x[x_slot];
     const int tid = threadIdx.x;
-    load_bf16_h32_to_f32_smem<BITS>(latent_in, s_x, kLatentDim, tid, 256);
+    load_bf16_h32_to_f32_smem(latent_in, s_x, kLatentDim, tid, 256);
     __syncthreads();
 
     const int warp   = tid >> 5;
@@ -881,12 +858,12 @@ void k_jangh_m1_down_combine(
 
     const int words   = (inter_loc >> 5) * BITS;
     const int batch_k = (inter_loc <= 384) ? 16 : ((inter_loc <= 768) ? 8 : 4);
-    const int x_slot  = (BITS == 2) ? (inter_loc + 16) : inter_loc;
+    const int x_slot  = inter_loc + 16;
     float tot0 = 0.0f, tot1 = 0.0f;
 
     for (int k0 = 0; k0 < kTopK; k0 += batch_k) {
         for (int b = 0; b < batch_k; ++b) {
-            load_bf16_h32_to_f32_smem<BITS>(mid_in + static_cast<size_t>(k0 + b) * inter_loc, s_x + b * x_slot, inter_loc, tid, 256);
+            load_bf16_h32_to_f32_smem(mid_in + static_cast<size_t>(k0 + b) * inter_loc, s_x + b * x_slot, inter_loc, tid, 256);
         }
         __syncthreads();
 
@@ -1148,7 +1125,7 @@ void k_jangh_grouped_gu(
     const int j_base = blockIdx.x * 64 + warp;
 
     constexpr int words  = (kLatentDim >> 5) * BITS;
-    constexpr int x_slot = (BITS == 2) ? (kLatentDim + 16) : kLatentDim;
+    constexpr int x_slot = kLatentDim + 16;
 
     __shared__ alignas(16) float s_x[4 * x_slot];
     __shared__ int32_t s_p[4];
@@ -1250,7 +1227,7 @@ void k_jangh_grouped_down_det(
     const int d_base = blockIdx.x * 64 + warp;
 
     const int words  = (inter_loc >> 5) * BITS;
-    const int x_slot = (BITS == 2) ? (inter_loc + 16) : inter_loc;
+    const int x_slot = inter_loc + 16;
 
     __shared__ alignas(16) float s_x[4 * (kMoeInter + 16)];
     __shared__ int32_t s_p[4];
@@ -2000,10 +1977,16 @@ __device__ __forceinline__ void load_jangh_w_tile_64x64_256t(
     for (int it = 0; it < 2; ++it) {
         const int n_loc = qw + it * 32;
         const int col   = col0 + n_loc;
-        const uint32_t mw = (col < N && ql < NW) ? __ldg(w_exp + static_cast<size_t>(col) * row_words + w0_idx + ql) : 0u;
-        const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, mw, qw_base + rel_wi);
-        const uint32_t p1 = (BITS == 3) ? __shfl_sync(0xFFFFFFFFu, mw, qw_base + ((rel_wi + 1) & 7)) : 0u;
-        const uint32_t bits = (BITS == 2) ? (p0 >> sh) : ((sh == 0) ? p0 : __funnelshift_r(p0, p1, sh));
+        uint32_t bits;
+        if constexpr (BITS == 2) {
+            const uint32_t mw = (col < N && ql < NW) ? __ldg(w_exp + static_cast<size_t>(col) * row_words + w0_idx + ql) : 0u;
+            bits = __shfl_sync(0xFFFFFFFFu, mw, qw_base + rel_wi) >> sh;
+        } else {
+            // Each lane loads the word its 24 bits begin in. Where they run on, the next lane has the next word.
+            const uint32_t p0 = (col < N) ? __ldg(w_exp + static_cast<size_t>(col) * row_words + w0_idx + rel_wi) : 0u;
+            const uint32_t p1 = __shfl_sync(0xFFFFFFFFu, p0, qw_base + ((ql + 1) & 7));
+            bits = __funnelshift_r(p0, p1, sh);
+        }
         uint2 out = make_uint2(0u, 0u);
         if (col < N) out = make_uint2(decode4_fp8(bits), decode4_fp8(bits >> (4 * BITS)));
         *reinterpret_cast<uint2*>(&s_w[n_loc][swz64(n_loc, c16_ql) + sub_ql * 8]) = out;
@@ -2530,13 +2513,13 @@ void launch_jang_latent_moe(
                 nv_sc.d_active_exps, nv_sc.d_num_active, d_gu_u32, gu_s_bf16, gu_b_bf16,
                 nv_sc.d_mid, inter_loc, swiglu_limit);
         } else if (gu_kind == kExpJangh2) {
-            k_jmoe_h32_bf16_to_f32<2><<<M, 256, 0, stream>>>(d_latent_in, d_h32_f32, M, kLatentDim);
+            k_jmoe_h32_bf16_to_f32<<<M, 256, 0, stream>>>(d_latent_in, d_h32_f32, M, kLatentDim);
             k_jangh_grouped_gu<2><<<gu_grid, 256, 0, stream>>>(
                 d_h32_f32, nv_sc.d_exp_counts, nv_sc.d_exp_offsets, nv_sc.d_sorted_pairs,
                 nv_sc.d_active_exps, nv_sc.d_num_active, d_gu_u32, gu_s_f16,
                 nv_sc.d_mid, inter_loc, swiglu_limit);
         } else {
-            k_jmoe_h32_bf16_to_f32<3><<<M, 256, 0, stream>>>(d_latent_in, d_h32_f32, M, kLatentDim);
+            k_jmoe_h32_bf16_to_f32<<<M, 256, 0, stream>>>(d_latent_in, d_h32_f32, M, kLatentDim);
             k_jangh_grouped_gu<3><<<gu_grid, 256, 0, stream>>>(
                 d_h32_f32, nv_sc.d_exp_counts, nv_sc.d_exp_offsets, nv_sc.d_sorted_pairs,
                 nv_sc.d_active_exps, nv_sc.d_num_active, d_gu_u32, gu_s_f16,
@@ -2560,13 +2543,13 @@ void launch_jang_latent_moe(
                 nv_sc.d_active_exps, nv_sc.d_num_active, d_dn_u32, dn_s_bf16, dn_b_bf16,
                 nv_sc.d_pair_out, inter_loc);
         } else if (dn_kind == kExpJangh2) {
-            k_jmoe_h32_bf16_to_f32<2><<<total_pairs, 256, 0, stream>>>(nv_sc.d_mid, d_h32_f32, total_pairs, inter_loc);
+            k_jmoe_h32_bf16_to_f32<<<total_pairs, 256, 0, stream>>>(nv_sc.d_mid, d_h32_f32, total_pairs, inter_loc);
             k_jangh_grouped_down_det<2><<<dn_grid, 256, 0, stream>>>(
                 d_h32_f32, d_route_w, nv_sc.d_exp_counts, nv_sc.d_exp_offsets, nv_sc.d_sorted_pairs,
                 nv_sc.d_active_exps, nv_sc.d_num_active, d_dn_u32, dn_s_f16,
                 nv_sc.d_pair_out, inter_loc);
         } else {
-            k_jmoe_h32_bf16_to_f32<3><<<total_pairs, 256, 0, stream>>>(nv_sc.d_mid, d_h32_f32, total_pairs, inter_loc);
+            k_jmoe_h32_bf16_to_f32<<<total_pairs, 256, 0, stream>>>(nv_sc.d_mid, d_h32_f32, total_pairs, inter_loc);
             k_jangh_grouped_down_det<3><<<dn_grid, 256, 0, stream>>>(
                 d_h32_f32, d_route_w, nv_sc.d_exp_counts, nv_sc.d_exp_offsets, nv_sc.d_sorted_pairs,
                 nv_sc.d_active_exps, nv_sc.d_num_active, d_dn_u32, dn_s_f16,

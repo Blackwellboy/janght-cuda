@@ -339,6 +339,8 @@ int main() {
         all_ok &= test_case(kExpAffine6G64, kExpAffine6G64, inter);
         all_ok &= test_case(kExpJangh2,     kExpJangh2,     inter);
         all_ok &= test_case(kExpJangh2,     kExpJangh3,     inter);
+        all_ok &= test_case(kExpJangh3,     kExpJangh3,     inter);
+        all_ok &= test_case(kExpJangh3,     kExpJangh2,     inter);
     }
     std::printf(all_ok ? "ALL JANG MOE REAL-SILICON TESTS PASSED!\n" : "SOME TESTS FAILED!\n");
     return all_ok ? 0 : 1;
