@@ -1192,14 +1192,14 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
 int main(int argc, char** argv) {
     std::string model_dir, out_dir, dspark_path, replace_dspark_pack;
     int tp_world = 1;
-    int single_rank = -1;
+    const char* rank_arg = nullptr;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc)               model_dir = argv[++i];
         else if (a == "--out" && i + 1 < argc)            out_dir = argv[++i];
         else if (a == "--tp" && i + 1 < argc)             tp_world = std::atoi(argv[++i]);
-        else if (a == "--rank" && i + 1 < argc)           single_rank = std::atoi(argv[++i]);
+        else if (a == "--rank" && i + 1 < argc)           rank_arg = argv[++i];
         else if (a == "--dspark" && i + 1 < argc)         dspark_path = argv[++i];
         else if (a == "--replace-dspark" && i + 1 < argc) replace_dspark_pack = argv[++i];
         else die("Unknown arg: " + a);
@@ -1226,6 +1226,15 @@ int main(int argc, char** argv) {
                              "  ling33_pack --model <hf_dir> --out <pack_dir> --tp <1|2> [--rank <r>] [--dspark <file>]\n"
                              "  ling33_pack --replace-dspark <rank_pack.ling33> --dspark <draft_model.safetensors>\n");
         return 1;
+    }
+
+    int single_rank = -1;
+    if (rank_arg) {
+        char* end = nullptr;
+        const long rank = std::strtol(rank_arg, &end, 10);
+        if (end == rank_arg || *end || rank < 0 || rank >= tp_world)
+            die("--rank must be an integer from 0 to " + std::to_string(tp_world - 1));
+        single_rank = static_cast<int>(rank);
     }
 
     fs::create_directories(out_dir);

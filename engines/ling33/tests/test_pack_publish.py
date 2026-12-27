@@ -44,7 +44,16 @@ def test_repack():
             saved = {p.name: p.read_bytes() for p in out.iterdir()}
             for rank in range(tp):
                 assert struct.unpack_from("<II", saved[f"rank{rank}.ling33"], 12) == (rank, tp)
+                single = tmp / f"single-{tp}-{rank}"
+                subprocess.run([exe, "--model", src, "--out", single, "--rank", str(rank),
+                                "--tp", str(tp)], check=True)
+                assert {p.name: p.read_bytes() for p in single.glob("rank*.ling33")} == {
+                    f"rank{rank}.ling33": saved[f"rank{rank}.ling33"]}
             model(src, 2)
+            for bad in (str(tp), "-2", "-1", "0x", "4294967296"):
+                result = subprocess.run(cmd + ["--rank", bad], capture_output=True)
+                assert result.returncode and b"--rank" in result.stderr, (bad, result.stderr)
+                assert {p.name: p.read_bytes() for p in out.iterdir()} == saved
             shard = src / "model.safetensors"
             shard.write_bytes(shard.read_bytes()[:-1])
             result = subprocess.run(cmd, capture_output=True)
