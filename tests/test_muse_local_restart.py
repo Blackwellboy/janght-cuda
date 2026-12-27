@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory() as folder:
     record = root / "http.pid"
     (root / "scripts/start_cluster.sh").write_text('printf "%s\\n" "$@" > "$HOME/started"\n')
     remote = ["--model", "a model"]
+    (root / "a model").mkdir()
     local = ["--model", folder + "/a model", "--local", "--no-wait"]
     for flags, expected in ((remote, remote), (local, local), ([], local)):
         (root / "targets").write_text("")

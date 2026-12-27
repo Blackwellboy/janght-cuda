@@ -56,6 +56,7 @@ elif [[ -x "$ROOT_DIR/bin/dgx-spark/muse_server" ]]; then
 fi
 
 if [[ "$LOCAL_MODE" == "1" ]]; then
+  [[ -d "$MODEL_DIR" ]] || { echo "Error: No local model directory '$MODEL_DIR'." >&2; exit 1; }
   [[ -n "$BIN_SRC" ]] || { echo "Error: No muse_server binary found. Run './musespark build' first." >&2; exit 1; }
   PY_BIN="${PYTHON_BIN:-/home/eric/hf_venv/bin/python3}"
   [[ -x "$PY_BIN" ]] || PY_BIN="$(command -v python3)"
