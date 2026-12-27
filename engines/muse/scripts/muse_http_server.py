@@ -241,7 +241,6 @@ class MuseChannelParser:
         self._hdr_ids: List[int] = []
         self._tool_buf: List[str] = []
         self._dec = IncrementalTextDecoder(tokenizer)
-        self._in_inline_atem = False
         self._inline_atem_buf = ""
 
     def _emit_body_text(self, chunk: str) -> List[Tuple[str, Any]]:
@@ -256,40 +255,33 @@ class MuseChannelParser:
         if not self._allow_tools:
             return [("text", chunk)]
 
-        # Guard against rare inline `<atem:function_calls>` inside `user` channel
+        # Inline calls can start or end anywhere in a decoded token.
+        opening = "<atem:function_calls>"
+        closing = "</atem:function_calls>"
+        chunk = self._inline_atem_buf + chunk
+        self._inline_atem_buf = ""
         events: List[Tuple[str, Any]] = []
-        if self._in_inline_atem:
-            self._inline_atem_buf += chunk
-            end_tag = "</atem:function_calls>"
-            end_idx = self._inline_atem_buf.find(end_tag)
-            if end_idx != -1:
-                block = self._inline_atem_buf[: end_idx + len(end_tag)]
-                rest = self._inline_atem_buf[end_idx + len(end_tag) :]
-                self._in_inline_atem = False
-                self._inline_atem_buf = ""
-                for tc in parse_atem_calls(block, "", self._tool_schemas):
-                    events.append(
-                        (
-                            "tool_call",
-                            {
-                                "id": f"call_{uuid.uuid4().hex[:12]}",
-                                "name": tc["name"],
-                                "arguments": tc["arguments"],
-                            },
-                        )
-                    )
-                if rest:
-                    events.append(("text", rest))
-            return events
-
-        if "<atem:function_calls>" in chunk:
-            pre, post = chunk.split("<atem:function_calls>", 1)
-            if pre:
-                events.append(("text", pre))
-            self._in_inline_atem = True
-            self._inline_atem_buf = "<atem:function_calls>" + post
-            return events + self._emit_body_text("")
-        return [("text", chunk)]
+        while chunk:
+            start = chunk.find(opening)
+            if start < 0:
+                # Hold only a suffix that can still become the opening tag.
+                pos = chunk.rfind("<")
+                if pos >= 0 and opening.startswith(chunk[pos:]):
+                    self._inline_atem_buf = chunk[pos:]
+                    chunk = chunk[:pos]
+                if chunk:
+                    events.append(("text", chunk))
+                break
+            if start:
+                events.append(("text", chunk[:start]))
+            end = chunk.find(closing, start + len(opening))
+            if end < 0:
+                self._inline_atem_buf = chunk[start:]
+                break
+            end += len(closing)
+            events.extend(self._calls_and_rest(chunk[start:end], ""))
+            chunk = chunk[end:]
+        return events
 
     def _calls_and_rest(self, raw: str, recipient: str) -> List[Tuple[str, Any]]:
         """The finished calls, then a call that never ended (cut off by the token limit, say) as text."""
@@ -313,9 +305,8 @@ class MuseChannelParser:
             raw = "".join(self._tool_buf)
             self._tool_buf.clear()
             events.extend(self._calls_and_rest(raw, self._recipient))
-        if self._in_inline_atem and self._inline_atem_buf:
+        if self._inline_atem_buf:
             raw = self._inline_atem_buf
-            self._in_inline_atem = False
             self._inline_atem_buf = ""
             events.extend(self._calls_and_rest(raw, ""))
         return events

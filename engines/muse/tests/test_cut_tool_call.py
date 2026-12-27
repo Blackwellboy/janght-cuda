@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from test_agent_apis import AgentApiTestCase, SPECIAL
+from test_agent_apis import AgentApiTestCase, RecordingByteTokenizer, SPECIAL, front
 
 FULL = '<atem:invoke name="save"><atem:parameter name="text">one</atem:parameter></atem:invoke>'
 CUT = '<atem:invoke name="save"><atem:parameter name="text">a long unfinished file'
@@ -27,6 +27,28 @@ class TestCutToolCall(AgentApiTestCase):
         raw = json.dumps(value)
         return "".join(texts), any(f'"type": "{t}"' in raw for t in ("function", "function_call", "tool_use"))
 
+    def test_inline_tag_boundaries(self):
+        opening = "<atem:function_calls>"
+        tail = FULL + "</atem:function_calls>"
+        ids = self.front.muse_state.special_ids
+
+        class Pieces(RecordingByteTokenizer):
+            def decode(self, ids, **kw):
+                return "".join(pieces[i] for i in ids)
+
+        for split in range(len(opening) + 1):
+            with self.subTest(split=split):
+                pieces = ["Before " + opening[:split], opening[split:] + tail + " after"]
+                parser = front.MuseChannelParser(Pieces(), ids, {"save": {}})
+                events = []
+                for token in (ids["message"], 0, 1, ids["eot"]):
+                    events.extend(parser.feed(token))
+                self.assertEqual([kind for kind, _ in events], ["text", "tool_call", "text"])
+                self.assertEqual(events[0][1], "Before ")
+                self.assertEqual(events[1][1]["name"], "save")
+                self.assertEqual(events[1][1]["arguments"], {"text": "one"})
+                self.assertEqual(events[2][1], " after")
+
     def test_cut_call(self):
         messages = [{"role": "user", "content": "Write a file"}]
         schema = {"type": "object", "properties": {"text": {"type": "string"}}}
@@ -42,9 +64,14 @@ class TestCutToolCall(AgentApiTestCase):
             ("save", opened + FULL + CUT, True, CUT),
             ("save", '{"text": "a long unf', False, '{"text": "a long unf'),
             ("save", opened + FULL, True, ""),
+            ("user", opened + FULL + "</atem:function_calls>", True, ""),
+            ("user", opened + CUT, False, CUT),
+            ("user", "Use <atem:example> or <atem:func", False, "Use <atem:example> or <atem:func"),
         ]
         for recipient, reply, has_call, shown in cases:
             self.TOKENS = [*f" to={recipient}".encode(), SPECIAL["<|message|>"], *reply.encode()]
+            if reply.endswith("</atem:function_calls>"):
+                self.TOKENS.append(SPECIAL["<|eot|>"])
             for route, request in routes.items():
                 for stream in (False, True):
                     with self.subTest(reply=reply, to=recipient, route=route, stream=stream):
