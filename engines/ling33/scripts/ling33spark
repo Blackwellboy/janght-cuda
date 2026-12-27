@@ -48,7 +48,12 @@ stop_cluster() {
     if [[ -f "$STATE_DIR/peer_host" ]]; then
         local ph
         ph="$(cat "$STATE_DIR/peer_host")"
-        ssh -o BatchMode=yes "$ph" "pkill -f ling33_worker || true" 2>/dev/null || true
+        # Match by process name so pkill skips its own SSH shell. The worker may already be gone.
+        if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$ph" "pkill -x ling33_worker || test \$? -eq 1"; then
+            echo "[ling33spark] could not stop the worker on peer $ph. Run stop again once it can be reached." >&2
+            echo "[ling33spark] If that Spark is gone for good, delete $STATE_DIR/peer_host." >&2
+            return 1
+        fi
         rm -f "$STATE_DIR/peer_host"
     fi
     echo "[ling33spark] stopped"
