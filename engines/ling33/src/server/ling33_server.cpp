@@ -1390,8 +1390,11 @@ int main(int argc, char** argv) {
     JsonValue gen;
     std::vector<std::string> no_stops;
     if (json_fsm::parse_json(gen_text, gen) && gen.is_object()) {
+        // generation_config.json leaves out a temperature of 1 when it samples.
+        const auto* ds = gen.find("do_sample");
+        if (ds && ds->is_bool() && ds->bool_val) scfg.sampling.temperature = 1.0f;
         parse_common_sampling(gen, scfg.sampling, no_stops);
-        if (const auto* ds = gen.find("do_sample"); ds && ds->is_bool() && !ds->bool_val) scfg.sampling.temperature = 0.0f;
+        if (ds && ds->is_bool() && !ds->bool_val) scfg.sampling.temperature = 0.0f;
     }
 
     Ling33Engine engine;
