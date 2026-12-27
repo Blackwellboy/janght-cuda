@@ -12,11 +12,13 @@ CUDA = """#pragma once
 #include <cstring>
 using cudaStream_t = void*; using cudaGraph_t = void*; using cudaGraphExec_t = void*;
 enum cudaError_t { cudaSuccess, cudaErrorUnknown };
-enum { cudaMemcpyDeviceToDevice, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaStreamCaptureModeThreadLocal };
+enum { cudaMemcpyDeviceToDevice, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost, cudaStreamCaptureModeThreadLocal, cudaDevAttrIntegrated };
 cudaError_t cudaMalloc_(void** p, size_t n);
 template <typename T> cudaError_t cudaMalloc(T** p, size_t n) { return cudaMalloc_((void**)p, n); }
 cudaError_t cudaFree(void* p);
 cudaError_t cudaMemGetInfo(size_t* f, size_t* t);
+inline cudaError_t cudaGetDevice(int*) { return cudaSuccess; }
+cudaError_t cudaDeviceGetAttribute(int* v, int, int);
 inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, int, cudaStream_t) { std::memcpy(d, s, n); return cudaSuccess; }
 inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t) { std::memset(d, v, n); return cudaSuccess; }
 inline cudaError_t cudaMemset(void* d, int v, size_t n) { std::memset(d, v, n); return cudaSuccess; }
@@ -54,7 +56,10 @@ def run_check(check):
             text, n = re.subn(rf"(constexpr int\s+{name}\s*=\s*)\d+", rf"\g<1>{value}", text)
             assert n == 1, name
         cfg.write_text(text)
-        srcs = [a for s in ("src/model/ling33_engine.cu", "src/model/ling33_dspark.cu", "tests/cpu_engine.cpp") for a in ("-x", "c++", ROOT / s)]
+        (tmp / "meminfo").write_text(f"MemFree: 1 kB\nMemAvailable: {100 << 20} kB\n")
+        engine = tmp / "engine.cu"
+        engine.write_text((ROOT / "src/model/ling33_engine.cu").read_text().replace("/proc/meminfo", str(tmp / "meminfo")))
+        srcs = [a for s in (engine, "src/model/ling33_dspark.cu", "tests/cpu_engine.cpp") for a in ("-x", "c++", ROOT / s)]
         subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-w", "-pthread", "-I", tmp, *srcs, "-o", tmp / "t"], check=True)
         run = subprocess.run([tmp / "t", check], capture_output=True, text=True, timeout=60)
         print(run.stdout, run.stderr)
