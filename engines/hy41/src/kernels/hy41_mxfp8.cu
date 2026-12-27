@@ -1850,6 +1850,13 @@ void launch_mxfp8_linear(
             return;
         }
     }
+    // Full DP weights and reclaimed BF16 shadows have only the packed copy.
+    if (!d_w_bf16_fallback) {
+        dim3 grid((N + 3) / 4, (M + 7) / 8);
+        if (d_bias) k_mxfp8_gemm_small_m<8, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, d_bias, d_y, M, N, K);
+        else        k_mxfp8_gemm_small_m<8, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y, M, N, K);
+        return;
+    }
     launch_bf16_linear(d_x, d_w_bf16_fallback, d_bias, d_y, M, N, K, cublas, stream);
 }
 
@@ -1898,6 +1905,11 @@ void launch_mxfp8_linear_f32_out(
         if (run_cublaslt_mxfp8(ws, ws.d_act_fp8, ws.d_act_sc_swz, w_mx.w_fp8, w_mx.sc_swz, d_y_f32, true, m_pad16, N, K, stream)) {
             return;
         }
+    }
+    // Full DP weights and reclaimed BF16 shadows have only the packed copy.
+    if (!d_w_bf16_fallback) {
+        k_mxfp8_gemm_small_m<8, float, false><<<dim3((N + 3) / 4, (M + 7) / 8), 128, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, nullptr, d_y_f32, M, N, K);
+        return;
     }
     launch_bf16_linear_f32_out(d_x, d_w_bf16_fallback, d_y_f32, M, N, K, cublas, stream);
 }
