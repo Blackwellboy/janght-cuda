@@ -323,6 +323,31 @@ async fn send_req(
 }
 
 #[tokio::test]
+async fn test_chat_keeps_reasoning_when_reasoning_content_is_null() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "Done.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let mut req = json!({"drop_thinking": false, "messages": [
+        {"role":"user", "content":"How many are left?"},
+        {"role":"assistant", "content":"Three.", "reasoning":"Five minus two."},
+        {"role":"user", "content":"Explain."}
+    ]});
+    for field in [None, Some(Value::Null), Some(json!("Subtract two."))] {
+        if let Some(value) = field {
+            req["messages"][1]["reasoning_content"] = value;
+        }
+        let (code, body) = send_req(&st, "POST", "/v1/chat/completions", Some(&req)).await;
+        assert_eq!(code, 200, "{body}");
+    }
+    drv.shutdown();
+    let prompts = backend.prompts.lock().unwrap();
+    assert!(tok.decode(&prompts[0]).contains("<think>Five minus two.</think>Three."));
+    assert_eq!(prompts[1], prompts[0]);
+    assert!(tok.decode(&prompts[2]).contains("<think>Subtract two.</think>Three."));
+}
+
+#[tokio::test]
 async fn test_stateful_responses_chain_get_delete_store_and_404() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = RecordingBackend::new(Arc::clone(&tok), "My name is Ada.");
