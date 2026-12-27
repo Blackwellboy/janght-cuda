@@ -781,11 +781,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return stop.empty() && !client_gone(fd);
             });
         }
+        const bool cut = stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
+                         static_cast<int>(out_ids.size()) >= sp.max_tokens;
         std::string txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
         txt.resize(finished_utf8_size(txt));
         std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
                            std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
-                           "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"stop\"}],"
+                           "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
                            "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
                            ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
                            ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
@@ -907,7 +909,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     std::vector<int32_t> out_ids;
     StepTiming tm{};
     size_t span_start = 0;
-    bool ended_eos = false;
+    auto cut_by_limit = [&] {
+        // The engine records EOS in out_ids but can stop before calling the token callback.
+        return matched_stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
+               static_cast<int>(out_ids.size()) >= sp.max_tokens;
+    };
     bool aborted_disconnect = false;
 
     // The tokenizer marks the delimiters special. Capture a complete call
@@ -966,7 +972,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (client_gone(fd)) return false;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
-                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (is_stop_token(id)) return true;
                 if (id == kThinkCloseId || id == kThinkOpenId ||
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
                 const auto count = tools.size();
@@ -988,7 +994,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             });
         }
         if (aborted_disconnect) return false;
-        finish(matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens);
+        finish(cut_by_limit());
         return flush();
     };
 
@@ -1000,7 +1006,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (stream) blocks.events = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":" + head +
             "0},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n";
         if (!generate_items(blocks)) { ::close(fd); return; }
-        const bool cut = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut = cut_by_limit();
         const std::string reason = cut ? "max_tokens" : !matched_stop.empty() ? "stop_sequence" :
                                    !tools.empty() ? "tool_use" : "end_turn";
         const auto stop = "\"stop_reason\":\"" + reason + "\",\"stop_sequence\":" +
@@ -1026,7 +1032,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         items.event("created", started);
         items.event("in_progress", started);
         if (!generate_items(items)) { ::close(fd); return; }
-        const bool cut = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut = cut_by_limit();
         const std::string status = cut ? "incomplete" : "completed";
         const auto response = head + status + "\",\"incomplete_details\":" +
             (cut ? "{\"reason\":\"max_output_tokens\"}" : "null") + ",\"output\":[" + items.output +
@@ -1106,7 +1112,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 ++tok_seen;
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
-                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (is_stop_token(id)) return true;
                 if (read_chat_call(id)) {
                     if (tok_seen % 8 == 1 && !send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
                     return matched_stop.empty();
@@ -1134,7 +1140,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
 
         if (aborted_disconnect) { ::close(fd); return; }
-        const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut_by_len = cut_by_limit();
 
         if (is_anthropic) {
             std::string sr = cut_by_len ? "max_tokens" : (matched_stop.empty() ? "end_turn" : "stop_sequence");
@@ -1193,7 +1199,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (client_gone(fd)) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
-                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (is_stop_token(id)) return true;
                 if (read_chat_call(id)) return matched_stop.empty();
                 if (id == kThinkCloseId) {
                     full_raw.resize(finished_utf8_size(full_raw));
@@ -1208,7 +1214,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         if (aborted_disconnect) { ::close(fd); return; }
 
-        const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
         parse_think_and_tools(full_raw, enable_thinking, allow_tools && !chat_tools, reasoning, content, tools);
