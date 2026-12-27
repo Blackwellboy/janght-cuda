@@ -201,6 +201,15 @@ if [[ -n "$inode" ]] && ! own_listener "$inode"; then
     echo "[ling33spark] port $PORT is already in use" >&2
     exit 1
 fi
+# The worker runs in the background, so its log redirection can fail after
+# SSH reports success. Check it on the peer before replacing a running server.
+if [[ "$TP" == 2 ]]; then
+    printf -v prepare_log 'mkdir -p %q && : >> %q' "$STATE_DIR" "$STATE_DIR/rank1.log"
+    if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PEER_HOST" "$prepare_log"; then
+        echo "[ling33spark] cannot prepare rank1.log on peer $PEER_HOST" >&2
+        exit 1
+    fi
+fi
 if [[ "$cmd" == restart ]]; then stop_cluster >/dev/null; fi
 
 echo "$PORT" > "$STATE_DIR/port"
