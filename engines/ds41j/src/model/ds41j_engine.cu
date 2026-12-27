@@ -1044,8 +1044,17 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                 return JANGHT_ERR_INTERNAL;
             }
             // Reject older readers before the first sample. No additional startup message.
-            constexpr int32_t table_protocol = 0x45480000;
+            const int32_t table_protocol = 0x45480000 | (weights_.is_uma ? 0x10 : 0); // Spark vote includes head capabilities
+            // The certified head exchanges bounds once for INT8, in groups of 64 for INT4,
+            // and not at all if the optional allocation failed. Use only copies all ranks have.
+            constexpr int32_t i4 = 4, i8 = 8;
+            auto& head = weights_.head;
+            const char* cert = std::getenv("DS41J_CERTIFIED_HEAD");
             int32_t my_ok = table_protocol | (local_ok ? 1 : attempted ? 2 : 0);
+            if (weights_.is_uma && (!cert || std::atoi(cert))) {
+                if (head.row_err_l2) my_ok |= i4;
+                if (head.row_err_l2_i8) my_ok |= i8;
+            }
             int32_t all_ok[comm::kMaxWorld]{};
             if (!comm_.allgather_small(&my_ok, all_ok, sizeof(int32_t))) {
                 std::fprintf(stderr, "[ds41j] Engram allgather failed on rank %d\n", weights_.rank);
@@ -1053,7 +1062,10 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                 return JANGHT_ERR_INTERNAL;
             }
             bool every_ok = true;
+            int32_t common = i4 | i8;
             for (int r = 0; r < weights_.world_size; ++r) {
+                common &= all_ok[r];
+                all_ok[r] &= ~(i4 | i8);
                 if (all_ok[r] != table_protocol && all_ok[r] != (table_protocol | 1)) {
                     std::fprintf(stderr, "[ds41j] Rank %d could not open Engram tables or uses an incompatible build. Check files and versions.\n", r);
                     destroy();
@@ -1062,6 +1074,8 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
                 all_ok[r] &= 1;
                 if (!all_ok[r]) every_ok = false;
             }
+            if (weights_.is_uma && !(common & i4)) head.row_err_l2 = nullptr;
+            if (weights_.is_uma && !(common & i8)) head.row_err_l2_i8 = nullptr;
             if (every_ok)      engram_mode_ = 1; // Every node has local NVMe Engram
             else if (all_ok[0]) engram_mode_ = 2; // Rank 0 reads NVMe & broadcasts 6.3KB/tok raw FP8 via P2P/RoCE!
             else                engram_mode_ = 0;
