@@ -368,6 +368,25 @@ static void context_end() {
     check(e.generate(words(128, 63), sp, out) && out.size() == 1, "one that just fits is read");
 }
 
+// The drafter must see the same after a saved chat as after reading it all.
+static void drafter_memory() {
+    std::vector<uint64_t> drafts, seen[2];
+    t_drafts = &drafts;
+    const auto first = words(200, 60), other = words(150, 61);
+    auto next = first;
+    for (int w : words(30, 62)) next.push_back(w);
+    for (int slots : {0, 3}) {
+        Ling33Engine e;
+        e.init(config(0, 1, 256, slots));
+        ask(e, first, 0.0f, true);
+        ask(e, other, 0.0f, true);
+        drafts.clear();
+        ask(e, next, 0.0f, true);
+        seen[slots != 0] = drafts;
+    }
+    check(!seen[0].empty() && seen[0] == seen[1], "the drafter sees the same after a saved chat");
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
@@ -375,6 +394,7 @@ int main(int argc, char** argv) {
     else if (name == "saved-chats") saved_chats();
     else if (name == "copy") copy();
     else if (name == "context-end") context_end();
+    else if (name == "drafter-memory") drafter_memory();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

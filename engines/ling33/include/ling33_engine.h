@@ -111,6 +111,7 @@ struct HybridCheckpoint {
     uint64_t lru_stamp = 0;
     void*    d_blob    = nullptr;
     size_t   bytes     = 0;
+    int      dspark_len = 0; // tokens the drafter had seen; its ring is at the end of d_blob
     // Also stores the last token's logits/taps so 100% cache hit needs 0 prefill tokens!
     std::vector<float>   last_logits_host;
 };
@@ -165,6 +166,10 @@ public:
     bool dspark_init(std::string* err);
     void dspark_destroy();
     void dspark_reset();
+    size_t dspark_ring_bytes() const; // one layer; 0 without a drafter
+    void dspark_save(uint8_t* d_dst) const;
+    void dspark_restore(const uint8_t* d_src, int kv_len);
+    int  dspark_len() const;
     void dspark_commit_taps(const __nv_bfloat16* d_h55, const __nv_bfloat16* d_h63,
                             const __nv_bfloat16* d_h71, int n_tokens);
     bool dspark_propose(

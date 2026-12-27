@@ -139,12 +139,38 @@ void Ling33Engine::dspark_reset() {
     if (dspark_ws_) dspark_ws_->kv_len = 0;
 }
 
+size_t Ling33Engine::dspark_ring_bytes() const {
+    return dspark_ws_ ? static_cast<size_t>(DsparkWorkspace::kRingCap) * (kKvLoraRank + kQkRopeDim) * 2 : 0;
+}
+
+int Ling33Engine::dspark_len() const { return dspark_ws_ ? dspark_ws_->kv_len : 0; }
+
+void Ling33Engine::dspark_save(uint8_t* d_dst) const {
+    const size_t b = dspark_ring_bytes();
+    for (int L = 0; b && L < kDsparkLayers; ++L)
+        cudaMemcpyAsync(d_dst + L * b, dspark_ws_->d_kv_ring[L], b, cudaMemcpyDeviceToDevice, stream_);
+}
+
+void Ling33Engine::dspark_restore(const uint8_t* d_src, int kv_len) {
+    const size_t b = dspark_ring_bytes();
+    for (int L = 0; b && L < kDsparkLayers; ++L)
+        cudaMemcpyAsync(dspark_ws_->d_kv_ring[L], d_src + L * b, b, cudaMemcpyDeviceToDevice, stream_);
+    if (dspark_ws_) dspark_ws_->kv_len = kv_len;
+}
+
 void Ling33Engine::dspark_commit_taps(
     const __nv_bfloat16* d_h55, const __nv_bfloat16* d_h63,
     const __nv_bfloat16* d_h71, int n_tokens)
 {
     if (!dspark_ws_ || !weights_.dspark.loaded || n_tokens <= 0) return;
     auto* dw = dspark_ws_;
+    // A chunk longer than the ring would write each slot twice at the same time: keep only its last kRingCap tokens.
+    if (const int skip = n_tokens - DsparkWorkspace::kRingCap; skip > 0) {
+        const size_t off = static_cast<size_t>(skip) * kHidden;
+        d_h55 += off; d_h63 += off; d_h71 += off;
+        dw->kv_len += skip;
+        n_tokens -= skip;
+    }
     const auto& ds = weights_.dspark;
 
     // 1. Fuse tapped backbone states [55, 63, 71] -> target_proj -> target_norm -> d_th [n_tokens, 4096]
