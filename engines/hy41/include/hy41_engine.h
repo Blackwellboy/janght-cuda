@@ -57,6 +57,7 @@ struct SamplingParams {
     float    repetition_penalty = 1.0f; // 0.01 to 100; 1 = off
     float    presence_penalty   = 0.0f;
     float    frequency_penalty  = 0.0f;
+    std::function<bool()> cancel_prefill; // checked by rank 0 between completed chunks
 };
 
 struct StepTiming {
