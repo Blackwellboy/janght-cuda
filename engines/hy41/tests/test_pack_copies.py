@@ -5,16 +5,18 @@ Builds the packer and packs a made-up checkpoint. Files are sparse. /dev/full st
     python3 tests/test_pack_copies.py"""
 import json, os, pathlib, struct, subprocess as sp, tempfile
 
+from pack_nvfp4 import HIDDEN, nvfp4
+
 root = pathlib.Path(__file__).resolve().parents[1]
-HIDDEN = 3072
 
 with tempfile.TemporaryDirectory() as t:
     t = pathlib.Path(t)
-    sp.run(["g++", "-std=c++17", "-O1", f"-I{root}/include", str(root / "src/packer/hy41_pack.cpp"), "-o", str(t / "hy41_pack"), "-lpthread"], check=True)
     m = t / "model"
     m.mkdir()
+    experts = nvfp4(t, m)
+    sp.run(["g++", "-std=c++17", "-O1", f"-I{t}", f"-I{root}/include", str(root / "src/packer/hy41_pack.cpp"), "-o", str(t / "hy41_pack"), "-lpthread"], check=True)
     (m / "config.json").write_text(json.dumps({"engram_layer_head_vocab_sizes": {str(i): [101] * 16 for i in (2, 12, 22, 32)}}))
-    weight_map = {"model.norm.weight": "a.safetensors"}
+    weight_map = {**experts, "model.norm.weight": "a.safetensors"}
     (m / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     h = json.dumps({"model.norm.weight": {"dtype": "BF16", "shape": [HIDDEN], "data_offsets": [0, HIDDEN * 2]}}).encode()
     (m / "a.safetensors").write_bytes(struct.pack("<Q", len(h)) + h + bytes(HIDDEN * 2))

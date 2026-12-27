@@ -5,20 +5,23 @@ Builds the packer, packs a made-up checkpoint, and reads the header the loader c
     python3 tests/test_pack_unfinished.py"""
 import json, os, pathlib, signal, struct, subprocess as sp, tempfile, time
 
+from pack_nvfp4 import HIDDEN, nvfp4, VOCAB
+
 root = pathlib.Path(__file__).resolve().parents[1]
 MAGIC = 0x31345948474E414A
-VOCAB, HIDDEN = 120832, 3072
 
 with tempfile.TemporaryDirectory() as t:
     t = pathlib.Path(t)
     packer = t / "hy41_pack"
-    sp.run(["g++", "-std=c++17", "-O2", f"-I{root}/include", str(root / "src/packer/hy41_pack.cpp"), "-o", str(packer), "-lpthread"], check=True)
     m = t / "model"
     m.mkdir()
+    experts = nvfp4(t, m)
+    sp.run(["g++", "-std=c++17", "-O2", f"-I{t}", f"-I{root}/include", str(root / "src/packer/hy41_pack.cpp"), "-o", str(packer), "-lpthread"], check=True)
     json.dump({"engram_layer_head_vocab_sizes": {str(i): [101] * 16 for i in (2, 12, 22, 32)}}, open(m / "config.json", "w"))
     # First shard: a small norm. Second: the embedding, sparse. A fifo as the second shard holds the packer mid-way.
     shards = {"a.safetensors": ("model.norm.weight", [HIDDEN]), "b.safetensors": ("model.embed_tokens.weight", [VOCAB, HIDDEN])}
     weight_map = {n: f for f, (n, _) in shards.items()}
+    weight_map.update(experts)
     # Vision is not packed. The external embedding is optional only with --skip-engram.
     weight_map["vit.embeddings.patch_embedding.bias"] = "vision.safetensors"
     table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight"
@@ -43,7 +46,7 @@ with tempfile.TemporaryDirectory() as t:
     shard("a.safetensors")
     # A missing indexed tensor in a readable shard must fail on every rank.
     missing = "model.layers.1.mlp.experts.0.gate_proj.weight_packed"
-    index.write_text(json.dumps({"weight_map": {"model.norm.weight": "a.safetensors", missing: "a.safetensors"}}))
+    index.write_text(json.dumps({"weight_map": {**weight_map, missing: "a.safetensors"}}))
     r = sp.run(cmd(t / "missing", 2), capture_output=True, text=True)
     assert r.returncode != 0 and "SUCCESS" not in r.stderr, r.stderr
     assert missing in r.stderr and "a.safetensors" in r.stderr
@@ -58,7 +61,31 @@ with tempfile.TemporaryDirectory() as t:
     assert r.returncode == 0 and loadable(t / "done", 2) == [True, True], r.stderr
     raw = open(t / "done/rank1.hy41", "rb").read(64)
     assert struct.unpack("<QIIII", raw[:24]) == (MAGIC, 1, 1, 2, 0), "header fields"
-    print("ok   finished pack loads")
+    for rank in range(2):
+        with (t / f"done/rank{rank}.hy41").open("rb") as f:
+            f.seek(24)
+            count, = struct.unpack("<I", f.read(4))
+            f.seek(4096)
+            offsets = dict(struct.unpack("<96sQ32x", f.read(136)) for _ in range(count))
+            f.seek(offsets[b"L2.moe.exp_gu_w".ljust(96, b"\0")])
+            for expert in range(3):
+                for tag in (1, 4):
+                    assert f.read(128 * 64) == bytes([expert + tag]) * (128 * 64)
+    print("ok   finished pack has all gate and up rows")
+
+    # An entry absent from the index never reaches the shard reader.
+    for tp in (1, 2):
+        for field in ("gate_proj.weight_global_scale", "up_proj.weight_packed", "down_proj.weight_scale"):
+            name = "model.layers.2.mlp.experts.1." + field
+            partial = weight_map.copy()
+            del partial[name]
+            index.write_text(json.dumps({"weight_map": partial}))
+            out = t / f"incomplete-{tp}-{field}"
+            r = sp.run(cmd(out, tp), capture_output=True, text=True)
+            assert r.returncode > 0 and name in r.stderr and "SUCCESS" not in r.stderr, r.stderr
+            assert not list(out.glob("rank*.hy41"))
+    print("ok   missing NVFP4 weights and scales stop the pack before writing")
+    index.write_text(json.dumps({"weight_map": weight_map}))
 
     # An error after the tables are written (a cut-off shard here, a full disk takes the same way out)
     os.truncate(m / "b.safetensors", 200)

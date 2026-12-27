@@ -689,6 +689,23 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    } else {
+        // The shard loop only visits indexed tensors. Missing NVFP4 entries
+        // would leave zeros in an otherwise complete, loadable rank file.
+        for (int i = 1; i < kNumLayers; ++i) {
+            const std::string layer = "model.layers." + std::to_string(i) + ".mlp.experts.";
+            for (int e = 0; e < kNumRoutedExperts; ++e) {
+                const std::string expert = layer + std::to_string(e) + ".";
+                for (const char* proj : {"gate_proj.", "up_proj.", "down_proj."}) {
+                    for (const char* field : {"weight_packed", "weight_scale", "weight_global_scale"}) {
+                        const std::string key = expert + proj + field;
+                        if (weight_map.count(key)) continue;
+                        std::fprintf(stderr, "[hy41_pack] ERROR: missing NVFP4 tensor %s in weight_map\n", key.c_str());
+                        return 1;
+                    }
+                }
+            }
+        }
     }
 
     std::fprintf(stderr, "[hy41_pack] Model: %s | Format=%s | TP=%d | DFly2.1=%s | threads=%d | skip_engram=%d\n",
