@@ -94,6 +94,22 @@ static size_t finished_utf8_size(const std::string& buf) {
     return cut;
 }
 
+// Token IDs can begin, end or break inside a character. JSON needs whole ones, so a stray byte becomes U+FFFD.
+static std::string valid_utf8(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto at = [&](size_t k) { return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u; };
+        const unsigned lead = at(i), next = at(i + 1);
+        size_t n = lead < 0x80 ? 1 : lead >= 0xC2 && lead <= 0xDF ? 2 : (lead & 0xF0) == 0xE0 ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+        // Overlong forms, surrogates and values past U+10FFFF.
+        if ((lead == 0xE0 && next < 0xA0) || (lead == 0xED && next > 0x9F) || (lead == 0xF0 && next < 0x90) || (lead == 0xF4 && next > 0x8F)) n = 0;
+        for (size_t k = 1; k < n; ++k) if ((at(i + k) & 0xC0) != 0x80) n = 0;
+        if (n) out.append(s, i, n); else out += "\xEF\xBF\xBD";
+        i += n ? n : 1;
+    }
+    return out;
+}
+
 static std::string take_finished_utf8(std::string& buf) {
     const size_t cut = finished_utf8_size(buf);
     std::string out = buf.substr(0, cut);
@@ -840,8 +856,29 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     // Handle /v1/completions (raw prompt, supports echo + max_tokens:0, TP=2 safe!)
     if (path == "/v1/completions") {
-        std::string prompt = extract_msg_text(req.find("prompt"));
-        auto pids = tok.encode(prompt);
+        // The API also takes a list with one text, or the token IDs themselves.
+        const auto* pv = req.find("prompt");
+        if (pv && pv->is_array() && pv->arr_val.size() == 1 && !pv->arr_val[0].is_number()) pv = &pv->arr_val[0];
+        std::string prompt;
+        std::vector<int32_t> pids;
+        bool prompt_ok = true;
+        if (pv && pv->is_string()) {
+            prompt = pv->str_val;
+            pids = tok.encode(prompt);
+        } else if (pv && pv->is_array() && !pv->arr_val.empty()) {
+            for (const auto& id : pv->arr_val) {
+                prompt_ok = id.is_number() && id.double_val >= 0 && id.double_val < kVocab && std::trunc(id.double_val) == id.double_val;
+                if (!prompt_ok) break;
+                pids.push_back(static_cast<int32_t>(id.double_val));
+            }
+            if (prompt_ok) prompt = tok.decode(pids, false);
+        } else {
+            prompt_ok = false;
+        }
+        if (!prompt_ok) {
+            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt must be one text or one list of token IDs\"}");
+            ::close(fd); return;
+        }
         if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
             send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
             ::close(fd); return;
@@ -864,6 +901,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                          static_cast<int>(out_ids.size()) >= sp.max_tokens;
         std::string txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
         txt.resize(finished_utf8_size(txt));
+        txt = valid_utf8(txt);
         std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
                            std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
                            "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
