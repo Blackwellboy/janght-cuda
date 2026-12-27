@@ -246,7 +246,10 @@ struct LingTools {
             const auto* props = params ? params->find("properties") : nullptr;
             Types types;
             std::unordered_set<const Value*> visited;
-            if (const auto* p = props ? props->find(key) : nullptr) {
+            const auto* p = props ? props->find(key) : nullptr;
+            // Pattern rules may also cover a key outside properties.
+            if (!p && params && !params->find("patternProperties")) p = params->find("additionalProperties");
+            if (p) {
                 schema_types(*p, *params, types, visited);
                 if (types.empty() && p->find("$ref")) types.insert("string");
             }
