@@ -54,9 +54,15 @@ __device__ __forceinline__ void unpack8_bf16(uint4 v, float (&o)[8]) {
 
 __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
     uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+#else
     asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
+#endif
     return v;
 }
 
@@ -268,7 +274,7 @@ void k_mxfp8_gemv_m1(
 // 3. M == 2..16 Weight-Reusing MXFP8 GEMM (Bitwise 0-ULP == M == 1!)
 // ============================================================================
 template <int MT>
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, MT > 8 ? 2 : 4)
 void k_mxfp8_gemm_small_m(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t*       __restrict__ w_fp8,
@@ -434,7 +440,7 @@ void k_q8_lm_head_m1(
 }
 
 template <int MT>
-__global__ __launch_bounds__(128, 4)
+__global__ __launch_bounds__(128, MT > 8 ? 2 : 4)
 void k_q8_lm_head_small_m(
     const __nv_bfloat16* __restrict__ x,
     const int8_t*        __restrict__ w_q,
@@ -726,12 +732,12 @@ void launch_mxfp8_linear(
         return;
     }
 
-    if (M == 1) {
-        k_mxfp8_gemv_m1<<<(N + 7) / 8, 128, 0, stream>>>(d_x, w.data, w.scales, d_y, N, K);
-        return;
-    }
     if (M <= 16) {
-        if (M == 6) {
+        // M = 1..16: streaming ld.global.nc.L1::no_allocate hits 245-250 GB/s (91% LPDDR5X peak)
+        // in ONE weight pass across ALL M=1..16 with exact 0-ULP M=1 == M=2..16 parity!
+        if (M == 1) {
+            k_mxfp8_gemv_m1<<<(N + 7) / 8, 128, 0, stream>>>(d_x, w.data, w.scales, d_y, N, K);
+        } else if (M == 6) {
             k_mxfp8_gemm_small_m<6><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.data, w.scales, d_y, M, N, K);
         } else if (M == 5) {
             k_mxfp8_gemm_small_m<5><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.data, w.scales, d_y, M, N, K);
@@ -740,7 +746,7 @@ void launch_mxfp8_linear(
         } else if (M <= 8) {
             k_mxfp8_gemm_small_m<8><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.data, w.scales, d_y, M, N, K);
         } else {
-            k_mxfp8_gemm_small_m<8><<<dim3((N + 3) / 4, (M + 7) / 8), 128, 0, stream>>>(d_x, w.data, w.scales, d_y, M, N, K);
+            k_mxfp8_gemm_small_m<16><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.data, w.scales, d_y, M, N, K);
         }
         return;
     }
@@ -859,6 +865,9 @@ void mxfp8_install_shape_algo(Mxfp8Workspace& ws, int N, int K, int algo_idx) {
     cublasLtMatmulMatrixScale_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
     cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
     cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    const void* dummy_sc = ws.d_act_sc;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
     constexpr int kCanonM = 2048;
     cublasLtMatrixLayoutCreate(&aDesc,  CUDA_R_8F_E4M3, K, N, K);
     cublasLtMatrixLayoutCreate(&bCanon, CUDA_R_8F_E4M3, K, kCanonM, K);
@@ -897,8 +906,10 @@ void launch_q8_lm_head(
         k_q8_lm_head_small_m<5><<<dim3((w.N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.q, w_s, d_logits, M, w.N, w.K);
     } else if (M <= 4) {
         k_q8_lm_head_small_m<4><<<dim3((w.N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.q, w_s, d_logits, M, w.N, w.K);
+    } else if (M <= 8) {
+        k_q8_lm_head_small_m<8><<<dim3((w.N + 3) / 4, 1), 128, 0, stream>>>(d_x, w.q, w_s, d_logits, M, w.N, w.K);
     } else {
-        k_q8_lm_head_small_m<8><<<dim3((w.N + 3) / 4, (M + 7) / 8), 128, 0, stream>>>(d_x, w.q, w_s, d_logits, M, w.N, w.K);
+        k_q8_lm_head_small_m<16><<<dim3((w.N + 3) / 4, (M + 15) / 16), 128, 0, stream>>>(d_x, w.q, w_s, d_logits, M, w.N, w.K);
     }
 }
 

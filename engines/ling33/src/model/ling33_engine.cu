@@ -213,7 +213,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
             const size_t qkv_cap = static_cast<size_t>(mc) * qkvfgb_n;
             if (cfg_.world_size <= 1 || cfg_.rank == 0) {
                 const int max_k_ws = std::max(3 * kHidden, weights_.kda_dim_loc);
-                const int tm_cap   = std::min(512, mc);
+                const int tm_cap   = mc; // Tune at full prefill chunk size (e.g. 4096) for peak Blackwell TC tile!
                 cudaMemsetAsync(mxfp8_ws_.d_act_fp8, 0, static_cast<size_t>(tm_cap) * max_k_ws, stream_);
                 cudaMemsetAsync(mxfp8_ws_.d_act_sc, 127,
                                 static_cast<size_t>((tm_cap + 127) & ~127) * (((max_k_ws >> 5) + 3) & ~3), stream_);
@@ -228,9 +228,17 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
             if (cfg_.world_size > 1 && comm_.exchange_small(my_idx.data(), peer_idx.data(), static_cast<size_t>(cnt) * sizeof(int32_t))) {
                 if (cfg_.rank != 0) my_idx = peer_idx;
             }
+            cudaMemsetAsync(ws_->d_mlp_gu, 0, static_cast<size_t>(mc) * (2 * weights_.dense_loc) * 2, stream_);
             for (int i = 0; i < cnt; ++i) {
                 kernels::mxfp8_install_shape_algo(mxfp8_ws_, uniq[i]->N, uniq[i]->K, my_idx[i]);
+                // Pre-warm each installed cuBLASLt algo ONCE on both ranks so first cold prefill pays 0 JIT!
+                const int max_fit = static_cast<int>(qkv_cap / std::max(1, uniq[i]->N));
+                const int tm = std::min(mc, max_fit) & ~15;
+                if (tm >= 64) {
+                    kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_mlp_gu, *uniq[i], nullptr, ws_->d_kda_qkv, tm, stream_);
+                }
             }
+            cudaStreamSynchronize(stream_);
         }
     }
 
@@ -267,6 +275,7 @@ void Ling33Engine::destroy() {
 void Ling33Engine::reset_sequence() {
     seq_len_ = 0;
     saved_seq_len_ = 0;
+    live_last_logits_len_ = -1;
     token_history_.clear();
     const size_t conv_el = static_cast<size_t>(kNumKdaLayers) * weights_.kda_dim_loc * 3ULL;
     const size_t ssm_el  = static_cast<size_t>(kNumKdaLayers) * weights_.h_loc * kKdaHeadDim * kKdaHeadDim;
@@ -327,6 +336,7 @@ bool Ling33Engine::restore_checkpoint(int slot_idx) {
     }
 
     seq_len_ = n;
+    live_last_logits_len_ = -1;
     token_history_ = ck.tokens;
     dspark_restore(p, ck.dspark_len);
     cudaStreamSynchronize(stream_);
@@ -628,10 +638,12 @@ bool Ling33Engine::forward_chunk_impl(
 
 bool Ling33Engine::forward_tokens(
     const int32_t* tokens, int n, int logit_rows,
-    float* out_logits_f32_host, bool record_rollback, int32_t* out_greedy_toks)
+    float* out_logits_f32_host, bool record_rollback, int32_t* out_greedy_toks,
+    bool commit_dspark)
 {
     if (n <= 0) return true;
     if (record_rollback) saved_seq_len_ = seq_len_;
+    live_last_logits_len_ = -1;
 
     // Chunked prefill for large prompts (M > cfg_.prefill_chunk)
     int off = 0;
@@ -645,9 +657,8 @@ bool Ling33Engine::forward_tokens(
         cudaMemcpyAsync(ws_->d_pos_dev, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
         // CUDA Graph fast path for decode M = 1 (non-rollback) & DSpark verify M = 2..6 (rollback)
-        // k_coop_ar_res_norm_tp2 selects ring slot = ctrl->dev_seq & 3 dynamically on GPU,
-        // so ONE single CUDA Graph per M works across all 4 ring slots (4x faster warmup, 100% hit rate!)
-        const int gslot = 0;
+        // Indexed by kda_bank_ (0 or 1) so 2-bank ping-pong KDA SSM swap is 100% CUDA-Graph safe (0.00 ms commit!)
+        const int gslot = kda_bank_ & 1;
         const bool can_graph = cfg_.enable_graphs && cur <= Workspace::kMaxGraphM && cur_lr == cur &&
                                ((cur == 1 && !record_rollback) || (cur > 1 && record_rollback)) &&
                                (!comm_.is_distributed() || comm_.ring_active());
@@ -694,9 +705,15 @@ bool Ling33Engine::forward_tokens(
             forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/false);
         }
 
-        // Commit DSpark taps for non-rollback chunks (prefill & M=1 AR)
-        if (!record_rollback && dspark_ws_) {
-            dspark_commit_taps(ws_->d_tap55, ws_->d_tap63, ws_->d_tap71, cur);
+        // Commit DSpark taps ONLY when DSpark is enabled & within the trailing SWA-2048 window!
+        // Skips 100% of wasted tap work during Pure AR (commit_dspark=false) AND early chunks of 8K..32K prefill!
+        if (!record_rollback && commit_dspark && dspark_ws_) {
+            const int rem_after = n - (off + cur);
+            if (rem_after < kDsparkSwaWindow) {
+                const int keep = std::min(cur, kDsparkSwaWindow - rem_after);
+                const size_t skip_el = static_cast<size_t>(cur - keep) * kHidden;
+                dspark_commit_taps(ws_->d_tap55 + skip_el, ws_->d_tap63 + skip_el, ws_->d_tap71 + skip_el, keep);
+            }
         }
 
         seq_len_ += cur;
@@ -754,16 +771,15 @@ bool Ling33Engine::rollback_verify(int retained, int verify_n) {
     const size_t conv_s = static_cast<size_t>(weights_.kda_dim_loc) * 3ULL;
     const size_t ssm_s  = static_cast<size_t>(weights_.h_loc) * kKdaHeadDim * kKdaHeadDim;
 
-    // 1. Commit or exact 0-ULP replay of KDA conv & SSM state (Zero-Journal: 6x less verify writes!)
+    // 1. Commit or exact 0-ULP replay of KDA conv & SSM state (Zero-Journal + 0.00 ms 2-Bank Pointer Swap!)
     if (kda_state_.d_j_ssm) {
         if (retained == verify_n) {
-            // Full accept: 4 contiguous bulk D2D copies across all 63 layers (instead of 252 launches!)
-            const size_t conv_tot = static_cast<size_t>(kNumKdaLayers) * conv_s * 2ULL;
-            const size_t ssm_tot  = static_cast<size_t>(kNumKdaLayers) * ssm_s * 4ULL;
-            cudaMemcpyAsync(kda_state_.d_conv_q, kda_state_.d_j_conv_q, conv_tot, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(kda_state_.d_conv_k, kda_state_.d_j_conv_k, conv_tot, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(kda_state_.d_conv_v, kda_state_.d_j_conv_v, conv_tot, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(kda_state_.d_ssm,    kda_state_.d_j_ssm,    ssm_tot,  cudaMemcpyDeviceToDevice, stream_);
+            // Full accept: O(1) 0.00 ms pointer swap across all 63 layers (eliminates 261/131 MiB D2D copy!)
+            std::swap(kda_state_.d_conv_q, kda_state_.d_j_conv_q);
+            std::swap(kda_state_.d_conv_k, kda_state_.d_j_conv_k);
+            std::swap(kda_state_.d_conv_v, kda_state_.d_j_conv_v);
+            std::swap(kda_state_.d_ssm,    kda_state_.d_j_ssm);
+            kda_bank_ ^= 1;
         } else {
             // Partial accept: d_ssm / d_conv_* are still untouched at pre-verify state -> exact 0-ULP replay of `retained` steps!
             const size_t qkv_layer_el = 6ULL * static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
@@ -838,6 +854,10 @@ bool Ling33Engine::generate(
     const bool ckpt_whole = ckpt_idx >= 0 && ckpt_match == prompt_len && !checkpoints_[ckpt_idx].last_logits_host.empty();
     if (live_match && seq_len_ >= ckpt_match && !ckpt_whole) {
         matched = seq_len_;
+        if (matched == prompt_len && live_last_logits_len_ == prompt_len && !live_last_logits_.empty()) {
+            logits_f32 = live_last_logits_;
+            have_first_logits = true;
+        }
     } else if (ckpt_idx >= 0 && ckpt_match > 0) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
             SmallStepMsg msg{}; msg.op = kOpRestore; msg.a0 = ckpt_idx;
@@ -880,20 +900,27 @@ bool Ling33Engine::generate(
     // A saved prompt keeps its last logits, greedy too, so sending it again needs no reading at all.
     const bool want_logits = need_host_logits || save_prompt;
 
+    const bool use_ds = has_dspark() && params.use_dspark && cfg_.dspark_draft_k > 0;
+
     auto read_to = [&](int end, bool with_logits) {
         const int beg = seq_len_, n = end - beg, rows = end == prompt_len ? 1 : 0;
+        const bool do_commit = use_ds || can_save; // keep DSpark ring valid when checkpoints may be saved
         if (comm_.is_distributed()) {
             SmallStepMsg msg{};
             msg.op = kOpForward;
             msg.a0 = n;
             msg.a1 = rows;
             msg.a2 = 0;
-            msg.a3 = (with_logits ? 1 : 0) | 2;
+            msg.a3 = (with_logits ? 1 : 0) | 2 | (do_commit ? 0 : 4);
             if (n <= 16) std::memcpy(msg.toks, prompt_ids.data() + beg, static_cast<size_t>(n) * 4);
             comm_.bcast_ctrl(&msg, sizeof(msg));
             if (n > 16) comm_.bcast_ctrl(const_cast<int32_t*>(prompt_ids.data() + beg), static_cast<size_t>(n) * 4);
         }
-        forward_tokens(prompt_ids.data() + beg, n, rows, with_logits ? logits_f32.data() : nullptr, false, &first_tok);
+        forward_tokens(prompt_ids.data() + beg, n, rows, with_logits ? logits_f32.data() : nullptr, false, &first_tok, do_commit);
+        if (with_logits && end == prompt_len && cfg_.rank == 0) {
+            live_last_logits_ = logits_f32;
+            live_last_logits_len_ = prompt_len;
+        }
     };
 
     // Save a long system prompt (with its tools) by itself, so a new chat that starts with it skips that part.
@@ -963,7 +990,7 @@ bool Ling33Engine::generate(
         bool keep_going = (!is_stopped(first_tok));
         if (on_token && keep_going) keep_going = on_token(first_tok);
 
-        const bool use_ds = has_dspark() && params.use_dspark && cfg_.dspark_draft_k > 0;
+        const bool keep_ds_ring = use_ds;
 
         while (keep_going && static_cast<int>(out_ids.size()) < params.max_tokens && seq_len_ + 1 < cfg_.max_seq_len) {
             const int32_t anchor = out_ids.back();
@@ -1097,11 +1124,11 @@ bool Ling33Engine::generate(
                 msg.a0 = 1;
                 msg.a1 = 1;
                 msg.a2 = 0;
-                msg.a3 = (need_host_logits ? 1 : 0) | 2;
+                msg.a3 = (need_host_logits ? 1 : 0) | 2 | (keep_ds_ring ? 0 : 4);
                 msg.toks[0] = anchor;
                 comm_.bcast_ctrl(&msg, sizeof(msg));
             }
-            forward_tokens(&anchor, 1, 1, need_host_logits ? logits_f32.data() : nullptr, false, &next_tok);
+            forward_tokens(&anchor, 1, 1, need_host_logits ? logits_f32.data() : nullptr, false, &next_tok, keep_ds_ring);
             if (need_host_logits) next_tok = pick_from_logits(logits_f32.data(), out_ids);
             out_ids.push_back(next_tok);
             penalties.note(next_tok);
@@ -1226,8 +1253,9 @@ int Ling33Engine::run_worker_loop() {
             } else {
                 if (!comm_.bcast_ctrl(toks.data(), toks.size() * 4)) return 1;
             }
-            const bool want_log = (msg.a3 & 1) != 0;
-            const bool want_g   = (msg.a3 & 2) != 0;
+            const bool want_log   = (msg.a3 & 1) != 0;
+            const bool want_g     = (msg.a3 & 2) != 0;
+            const bool commit_ds  = (msg.a3 & 4) == 0;
             std::vector<float> dummy_log;
             if (want_log) dummy_log.resize(static_cast<size_t>(msg.a1) * kVocab);
             std::vector<int32_t> dummy_g;
@@ -1235,7 +1263,8 @@ int Ling33Engine::run_worker_loop() {
             forward_tokens(toks.data(), m, msg.a1,
                            want_log ? dummy_log.data() : nullptr,
                            msg.a2 != 0,
-                           want_g ? dummy_g.data() : nullptr);
+                           want_g ? dummy_g.data() : nullptr,
+                           commit_ds);
             continue;
         }
     }

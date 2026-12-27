@@ -145,8 +145,9 @@ void k_mla_q_rope_only(
     dst[pair * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
 }
 
-// Fast small-M (M <= 16) fused Q_nope @ w_kc[h, 128, 512] -> q_abs[M, h_loc, 512]
-// Grid: (512 / 128 = 4, h_loc, M), Block: 128 threads — 100% coalesced uint4/BF16 loads!
+// Fast small-M (M <= 16) weight-reusing Q_nope @ w_kc[h, 128, 512] -> q_abs[M, h_loc, 512]
+// 100% 0-ULP identical to M == 1 (exact same K-order FMA!), reuses w_kc across MT tokens!
+template <int MT>
 __global__ __launch_bounds__(128, 4)
 void k_mla_q_absorb_small(
     const __nv_bfloat16* __restrict__ q_full,
@@ -154,24 +155,42 @@ void k_mla_q_absorb_small(
     __nv_bfloat16*       __restrict__ q_abs,
     int M, int h_loc)
 {
-    __shared__ float s_qn[kQkNopeDim];
-    const int r = blockIdx.x * 128 + threadIdx.x;
-    const int h = blockIdx.y;
-    const int m = blockIdx.z;
-    if (h >= h_loc || m >= M) return;
+    __shared__ float s_qn[MT][kQkNopeDim];
+    const int r  = blockIdx.x * 128 + threadIdx.x;
+    const int h  = blockIdx.y;
+    const int m0 = blockIdx.z * MT;
+    if (h >= h_loc || m0 >= M) return;
 
-    const __nv_bfloat16* qn = q_full + (static_cast<size_t>(m) * h_loc + h) * kQkHeadDim;
-    s_qn[threadIdx.x] = __bfloat162float(__ldg(&qn[threadIdx.x]));
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m0 + m < M) {
+            const __nv_bfloat16* qn = q_full + (static_cast<size_t>(m0 + m) * h_loc + h) * kQkHeadDim;
+            s_qn[m][threadIdx.x] = __bfloat162float(__ldg(&qn[threadIdx.x]));
+        } else {
+            s_qn[m][threadIdx.x] = 0.0f;
+        }
+    }
     __syncthreads();
 
     if (r >= kKvLoraRank) return;
     const auto* w = reinterpret_cast<const __nv_bfloat16*>(w_kc) + static_cast<size_t>(h) * (kQkNopeDim * kKvLoraRank) + r;
-    float acc = 0.0f;
-#pragma unroll 8
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+#pragma unroll 4
     for (int d = 0; d < kQkNopeDim; ++d) {
-        acc = fmaf(s_qn[d], __bfloat162float(__ldg(&w[d * kKvLoraRank])), acc);
+        const float wv = __bfloat162float(__ldg(&w[d * kKvLoraRank]));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            acc[m] = fmaf(s_qn[m][d], wv, acc[m]);
+        }
     }
-    q_abs[(static_cast<size_t>(m) * h_loc + h) * kKvLoraRank + r] = __float2bfloat16_rn(acc);
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m0 + m < M) {
+            q_abs[(static_cast<size_t>(m0 + m) * h_loc + h) * kKvLoraRank + r] = __float2bfloat16_rn(acc[m]);
+        }
+    }
 }
 
 // ============================================================================
@@ -1233,7 +1252,8 @@ static void ensure_mla_smem_attrs() {
 //    100% COALESCED 128-bit uint4 warp-dot (1 warp = 1 row d -> 2 bursts of 256 BF16!)
 //    Eliminates 32x uncoalesced overfetch on 75.5 MB w_vc -> saves ~8 ms/tok on M=1!
 // ============================================================================
-__global__ __launch_bounds__(128, 6)
+template <int MT>
+__global__ __launch_bounds__(128, 4)
 void k_mla_v_absorb_gate_small(
     const __nv_bfloat16* __restrict__ o_lat,  // [M, h_loc, 512]
     const uint16_t*      __restrict__ w_vc,   // [h_loc, 128, 512]
@@ -1241,32 +1261,39 @@ void k_mla_v_absorb_gate_small(
     __nv_bfloat16*       __restrict__ o_proj, // [M, h_loc, 128]
     int M, int h_loc)
 {
-    __shared__ alignas(16) float s_lat[kKvLoraRank]; // 2 KiB
+    __shared__ alignas(16) float s_lat[MT][kKvLoraRank]; // MT * 2 KiB (<= 16 KiB for MT=8!)
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int d    = blockIdx.x * 4 + warp; // 4 rows/CTA -> grid.x = 32!
     const int h    = blockIdx.y;
-    const int m    = blockIdx.z;
-    if (h >= h_loc || m >= M) return;
+    const int m0   = blockIdx.z * MT;
+    if (h >= h_loc || m0 >= M) return;
 
-    // Coalesced 128-bit load of o_lat[m, h, 0..511] (64 uint4 across 128 threads = tid < 64!)
+    // Coalesced 128-bit load of o_lat[m0..m0+MT-1, h, 0..511]
     if (tid < 64) {
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(o_lat + (static_cast<size_t>(m) * h_loc + h) * kKvLoraRank) + tid);
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
-        *reinterpret_cast<float4*>(s_lat + (tid << 3) + 0) = make_float4(f0.x, f0.y, f1.x, f1.y);
-        *reinterpret_cast<float4*>(s_lat + (tid << 3) + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m0 + m < M) {
+                const uint4 v = __ldg(reinterpret_cast<const uint4*>(o_lat + (static_cast<size_t>(m0 + m) * h_loc + h) * kKvLoraRank) + tid);
+                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+                *reinterpret_cast<float4*>(&s_lat[m][(tid << 3) + 0]) = make_float4(f0.x, f0.y, f1.x, f1.y);
+                *reinterpret_cast<float4*>(&s_lat[m][(tid << 3) + 4]) = make_float4(f2.x, f2.y, f3.x, f3.y);
+            }
+        }
     }
     __syncthreads();
     if (d >= kVHeadDim) return;
 
-    // 100% coalesced 128-bit burst load of w_vc[h, d, 0..511] across 32 lanes (only 2 iterations!)
+    // 100% coalesced 128-bit burst load of w_vc[h, d, 0..511] REUSED across all MT tokens (0-ULP == M=1!)
     const uint4* w4 = reinterpret_cast<const uint4*>(
         reinterpret_cast<const __nv_bfloat16*>(w_vc) + (static_cast<size_t>(h) * kVHeadDim + d) * kKvLoraRank);
-    float acc = 0.0f;
+    float acc[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
         const int idx8 = it * 32 + lane;
@@ -1275,18 +1302,28 @@ void k_mla_v_absorb_gate_small(
         const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
         const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
         const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
-        const float4 x0 = *reinterpret_cast<const float4*>(s_lat + (idx8 << 3) + 0);
-        const float4 x1 = *reinterpret_cast<const float4*>(s_lat + (idx8 << 3) + 4);
-        acc = fmaf(w0.x, x0.x, acc); acc = fmaf(w0.y, x0.y, acc);
-        acc = fmaf(w1.x, x0.z, acc); acc = fmaf(w1.y, x0.w, acc);
-        acc = fmaf(w2.x, x1.x, acc); acc = fmaf(w2.y, x1.y, acc);
-        acc = fmaf(w3.x, x1.z, acc); acc = fmaf(w3.y, x1.w, acc);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m0 + m < M) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&s_lat[m][(idx8 << 3) + 0]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s_lat[m][(idx8 << 3) + 4]);
+                acc[m] = fmaf(w0.x, x0.x, acc[m]); acc[m] = fmaf(w0.y, x0.y, acc[m]);
+                acc[m] = fmaf(w1.x, x0.z, acc[m]); acc[m] = fmaf(w1.y, x0.w, acc[m]);
+                acc[m] = fmaf(w2.x, x1.x, acc[m]); acc[m] = fmaf(w2.y, x1.y, acc[m]);
+                acc[m] = fmaf(w3.x, x1.z, acc[m]); acc[m] = fmaf(w3.y, x1.w, acc[m]);
+            }
+        }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) {
-        const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h_loc;
-        const float g = sigmoid_f32(__bfloat162float(__ldg(&qkvg[static_cast<size_t>(m) * stride + kQLoraRank + kKvLoraRank + kQkRopeDim + h])));
-        o_proj[(static_cast<size_t>(m) * h_loc + h) * kVHeadDim + d] = __float2bfloat16_rn(acc * g);
+    const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h_loc;
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m0 + m < M) {
+            const float s = warp_sum(acc[m]);
+            if (lane == 0) {
+                const float g = sigmoid_f32(__bfloat162float(__ldg(&qkvg[static_cast<size_t>(m0 + m) * stride + kQLoraRank + kKvLoraRank + kQkRopeDim + h])));
+                o_proj[(static_cast<size_t>(m0 + m) * h_loc + h) * kVHeadDim + d] = __float2bfloat16_rn(s * g);
+            }
+        }
     }
 }
 
@@ -1373,8 +1410,17 @@ void launch_mla_q_rope_absorb(
         d_q_full, d_q_rope, d_pos_dev, pos0_host, M, h_loc);
 
     if (M <= 16) {
-        k_mla_q_absorb_small<<<dim3(kKvLoraRank / 128, h_loc, M), 128, 0, stream>>>(
-            d_q_full, d_w_kc, d_q_abs, M, h_loc);
+        if (M == 1) {
+            k_mla_q_absorb_small<1><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, M, h_loc);
+        } else if (M <= 4) {
+            k_mla_q_absorb_small<4><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, M, h_loc);
+        } else if (M == 5) {
+            k_mla_q_absorb_small<5><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, M, h_loc);
+        } else if (M == 6) {
+            k_mla_q_absorb_small<6><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, M, h_loc);
+        } else {
+            k_mla_q_absorb_small<8><<<dim3(kKvLoraRank / 128, h_loc, (M + 7) / 8), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, M, h_loc);
+        }
         return;
     }
 
@@ -1439,7 +1485,7 @@ void launch_csa_indexer_update_and_topk(
     // If host knows total_len < 2052, skip scoring/selection entirely!
     if (d_pos_dev == nullptr && (pos0_host + M) < (kIdxBudgetBlocks + 1) * kIdxCompressRatio) return;
 
-    if (d_pos_dev == nullptr && M > 16 && cublas != nullptr && d_idx_gemm != nullptr) {
+    if (d_pos_dev == nullptr && M >= 2 && cublas != nullptr && d_idx_gemm != nullptr) {
         const int n_blks = std::min(max_blocks, (pos0_host + M) >> 2);
         if (n_blks > 0) {
             k_csa_rope_idx_q<<<dim3((kIdxNumHeads + 7) / 8, M), 256, 0, stream>>>(d_idx_q, pos0_host, M);
@@ -1538,8 +1584,17 @@ void launch_mla_v_absorb_and_gate(
     int M, int h_loc, cudaStream_t stream)
 {
     if (M <= 16) {
-        k_mla_v_absorb_gate_small<<<dim3(kVHeadDim / 4, h_loc, M), 128, 0, stream>>>(
-            d_o_lat, d_w_vc, d_qkvg, d_o_proj, M, h_loc);
+        if (M == 1) {
+            k_mla_v_absorb_gate_small<1><<<dim3(kVHeadDim / 4, h_loc, 1), 128, 0, stream>>>(d_o_lat, d_w_vc, d_qkvg, d_o_proj, M, h_loc);
+        } else if (M <= 4) {
+            k_mla_v_absorb_gate_small<4><<<dim3(kVHeadDim / 4, h_loc, 1), 128, 0, stream>>>(d_o_lat, d_w_vc, d_qkvg, d_o_proj, M, h_loc);
+        } else if (M == 5) {
+            k_mla_v_absorb_gate_small<5><<<dim3(kVHeadDim / 4, h_loc, 1), 128, 0, stream>>>(d_o_lat, d_w_vc, d_qkvg, d_o_proj, M, h_loc);
+        } else if (M == 6) {
+            k_mla_v_absorb_gate_small<6><<<dim3(kVHeadDim / 4, h_loc, 1), 128, 0, stream>>>(d_o_lat, d_w_vc, d_qkvg, d_o_proj, M, h_loc);
+        } else {
+            k_mla_v_absorb_gate_small<8><<<dim3(kVHeadDim / 4, h_loc, (M + 7) / 8), 128, 0, stream>>>(d_o_lat, d_w_vc, d_qkvg, d_o_proj, M, h_loc);
+        }
         return;
     }
 

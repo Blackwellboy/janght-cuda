@@ -143,7 +143,8 @@ public:
         const int32_t* tokens, int n, int logit_rows,
         float* out_logits_f32_host,
         bool record_rollback = false,
-        int32_t* out_greedy_toks = nullptr);
+        int32_t* out_greedy_toks = nullptr,
+        bool commit_dspark = true);
 
     bool rollback_verify(int retained, int verify_n);
 
@@ -191,7 +192,10 @@ private:
 
     int                  seq_len_ = 0;
     int                  saved_seq_len_ = 0;
+    int                  kda_bank_ = 0;
     std::vector<int32_t> token_history_;
+    std::vector<float>   live_last_logits_;
+    int                  live_last_logits_len_ = -1;
 
     cudaStream_t     stream_ = nullptr;
     kernels::Mxfp8Workspace    mxfp8_ws_;

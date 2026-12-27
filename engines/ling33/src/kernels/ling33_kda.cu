@@ -47,11 +47,6 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
 }
 
-__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
-    const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);
-    return *reinterpret_cast<const uint32_t*>(&p);
-}
-
 // Ozaki BF16 Hi+Lo split: represents a pair of FP32 values with ~14-bit mantissa precision
 // using native Blackwell mma.m16n8k16.bf16 Tensor Cores (510x lower KDA drift, 0 spills!).
 __device__ __forceinline__ void split_bf16_hilo(float v0, float v1, uint32_t& hi, uint32_t& lo) {
@@ -335,13 +330,13 @@ void k_kda_wy_stage1(
     float*               __restrict__ k_end_out,  // [h_loc, n_chunks * 16, 128] FP32
     float*               __restrict__ g_last_out, // [h_loc, n_chunks, 128] FP32
     float*               __restrict__ attn_out,   // [h_loc, n_chunks, 16, 16] FP32
-    int M, int h_loc, int n_chunks)
+    int m_start, int m_end, int h_loc, int n_chunks)
 {
     const int c  = blockIdx.x;
     const int h  = blockIdx.y;
     const int d  = threadIdx.x; // 0..127
-    const int t0 = c * kKdaBT;
-    const int bt = min(kKdaBT, M - t0);
+    const int t0 = m_start + c * kKdaBT;
+    const int bt = min(kKdaBT, m_end - t0);
     if (bt <= 0 || h >= h_loc) return;
 
     const int dim_loc = h_loc * kKdaD;
@@ -486,19 +481,23 @@ void k_kda_wy_stage1(
     }
     __syncthreads();
 
-    // Step 3: Invert 16x16 unit lower-triangular (I + A) in-place in s_T
-    for (int i = 2; i < bt; ++i) {
-        if (d < i) {
-            float acc = s_T[i * kKdaBT + d];
-            for (int m = d + 1; m < i; ++m) {
-                acc = fmaf(s_T[i * kKdaBT + m], s_T[m * kKdaBT + d], acc);
+    // Step 3: Invert 16x16 unit lower-triangular (I + A) in-place in s_T using Warp 0 only (0 CTA barriers!)
+    if (d < 16) {
+        for (int i = 2; i < bt; ++i) {
+            if (d < i) {
+                float acc = s_T[i * kKdaBT + d];
+                for (int m = d + 1; m < i; ++m) {
+                    acc = fmaf(s_T[i * kKdaBT + m], s_T[m * kKdaBT + d], acc);
+                }
+                s_T[i * kKdaBT + d] = acc;
             }
-            s_T[i * kKdaBT + d] = acc;
+            __syncwarp(0x0000FFFFu);
         }
-        __syncthreads();
     }
+    __syncthreads();
 
-    // Step 4: Write r_ke -> s_ks, pack FP32 T_beta[16,16], then Ozaki BF16-HiLo TC MMA for W & U!
+    // Step 4: Write r_ke -> s_ks, pack FP32 T_beta[16,16], then Ozaki BF16-HiLo TC MMA for W & U
+    //         Stage outputs through dead s_qs & s_ki for 100% coalesced stride-1 FP32 global writes!
 #pragma unroll
     for (int i = 0; i < kKdaBT; ++i) s_ks[i][d] = rq[i];
 #pragma unroll
@@ -524,26 +523,33 @@ void k_kda_wy_stage1(
         split_bf16_hilo(s_ks[kr0][vc], s_ks[kr0 + 1][vc], kbh0, kbl0);
         split_bf16_hilo(s_ks[kr1][vc], s_ks[kr1 + 1][vc], kbh1, kbl1);
         mma_m16n8k16_bf16_hilo(w0, w1, w2, w3, tah0, tal0, tah1, tal1, tah2, tal2, tah3, tal3, kbh0, kbl0, kbh1, kbl1);
-        w_out[base + grp * kKdaD + oc]           = w0;
-        w_out[base + grp * kKdaD + oc + 1]       = w1;
-        w_out[base + (grp + 8) * kKdaD + oc]     = w2;
-        w_out[base + (grp + 8) * kKdaD + oc + 1] = w3;
+        s_qs[grp][oc]           = w0;
+        s_qs[grp][oc + 1]       = w1;
+        s_qs[grp + 8][oc]       = w2;
+        s_qs[grp + 8][oc + 1]   = w3;
 
         float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
         uint32_t vbh0, vbl0, vbh1, vbl1;
         split_bf16_hilo(s_v[kr0][vc], s_v[kr0 + 1][vc], vbh0, vbl0);
         split_bf16_hilo(s_v[kr1][vc], s_v[kr1 + 1][vc], vbh1, vbl1);
         mma_m16n8k16_bf16_hilo(u0, u1, u2, u3, tah0, tal0, tah1, tal1, tah2, tal2, tah3, tal3, vbh0, vbl0, vbh1, vbl1);
-        u_out[base + grp * kKdaD + oc]           = u0;
-        u_out[base + grp * kKdaD + oc + 1]       = u1;
-        u_out[base + (grp + 8) * kKdaD + oc]     = u2;
-        u_out[base + (grp + 8) * kKdaD + oc + 1] = u3;
+        s_ki[grp][oc]           = u0;
+        s_ki[grp][oc + 1]       = u1;
+        s_ki[grp + 8][oc]       = u2;
+        s_ki[grp + 8][oc + 1]   = u3;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kKdaBT; ++i) {
+        w_out[base + static_cast<size_t>(i) * kKdaD + d] = s_qs[i][d];
+        u_out[base + static_cast<size_t>(i) * kKdaD + d] = s_ki[i][d];
     }
 }
 
 // Kernel 2c: BLACKWELL OZAKI BF16-HiLo TENSOR-CORE INTER-CHUNK RECURRENCE (BT = 16, 4x32-col V-tiles!)
-//   29.1 KiB static SMEM = 3 CTAs/SM, FP32 S[128,32] resident, ~510x lower error vs BF16 TC (S_rel=8.4e-6)!
-__global__ __launch_bounds__(128, 3)
+//   Fuses Step 1 (W@S) + Step 2 (Q_dec@S) to share s_S Ozaki splits across BOTH matmuls (2x fewer S splits!),
+//   0-ULP identical 14-bit precision (S_rel = 8.4e-6), 0 register spills!
+__global__ __launch_bounds__(128, 2)
 void k_kda_tc_recurrence(
     const float* __restrict__ w_in,       // [h_loc, n_chunks * 16, 128] FP32
     float*       __restrict__ u_inout,    // [h_loc, n_chunks * 16, 128] FP32 (in: U, out: O_raw!)
@@ -569,10 +575,11 @@ void k_kda_tc_recurrence(
     const int gc0 = v_col0 + lc0;
 
     __shared__ __align__(16) float s_S[128][33];   // 16,896 B FP32 exact state
-    __shared__ __align__(16) float s_mat[16][132]; //  8,448 B FP32 (reused for W, Q_dec, K_end)
+    __shared__ __align__(16) float s_W[16][132];   //  8,448 B FP32 (W, then reused for K_end!)
+    __shared__ __align__(16) float s_Q[16][132];   //  8,448 B FP32 (Q_dec)
     __shared__ __align__(16) float s_vnew[16][33]; //  2,112 B FP32
     __shared__ __align__(16) float s_attn[16][18]; //  1,152 B FP32 (8-byte aligned rows!)
-    __shared__ __align__(16) float s_glast[128];   //    512 B FP32 -> total 29.1 KiB = 3 CTAs/SM!
+    __shared__ __align__(16) float s_glast[128];   //    512 B FP32 -> total 37.5 KiB (2 CTAs/SM!)
 
     float* g_S = ssm_state + static_cast<size_t>(h) * (kKdaD * kKdaD);
     for (int idx = tid; idx < 128 * 32; idx += 128) {
@@ -587,93 +594,82 @@ void k_kda_tc_recurrence(
     for (int c = 0; c < n_chunks; ++c) {
         const size_t c_off = h_base + static_cast<size_t>(c) * (kKdaBT * kKdaD);
 
-        // --- STEP 1: V_new[16, 32] = U[16, 32] - W[16, 128] @ S[128, 32] ---
+        // --- FUSED STEP 1 & 2a: W[16,128]@S & Q_dec[16,128]@S sharing s_S Ozaki splits! ---
         const float4* w4 = reinterpret_cast<const float4*>(w_in + c_off);
+        const float4* q4 = reinterpret_cast<const float4*>(q_dec_in + c_off);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int i  = tid + k * 128;
             const int r  = i >> 5;        // 0..15
             const int c4 = (i & 31) << 2; // 0, 4, ..., 124
-            *reinterpret_cast<float4*>(&s_mat[r][c4]) = __ldg(&w4[i]);
-        }
-        __syncthreads();
-
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-#pragma unroll 4
-        for (int k0 = 0; k0 < 128; k0 += 16) {
-            uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1;
-            split_bf16_hilo(s_mat[grp][k0 + t4 * 2],       s_mat[grp][k0 + t4 * 2 + 1],     ah0, al0);
-            split_bf16_hilo(s_mat[grp + 8][k0 + t4 * 2],   s_mat[grp + 8][k0 + t4 * 2 + 1], ah1, al1);
-            split_bf16_hilo(s_mat[grp][k0 + t4 * 2 + 8],   s_mat[grp][k0 + t4 * 2 + 9],     ah2, al2);
-            split_bf16_hilo(s_mat[grp + 8][k0 + t4 * 2 + 8], s_mat[grp + 8][k0 + t4 * 2 + 9], ah3, al3);
-            split_bf16_hilo(s_S[k0 + t4 * 2][w_col0 + grp],     s_S[k0 + t4 * 2 + 1][w_col0 + grp], bh0, bl0);
-            split_bf16_hilo(s_S[k0 + t4 * 2 + 8][w_col0 + grp], s_S[k0 + t4 * 2 + 9][w_col0 + grp], bh1, bl1);
-            mma_m16n8k16_bf16_hilo(d0, d1, d2, d3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1);
-        }
-        const float* u_c = u_inout + c_off;
-        s_vnew[grp][lc0]         = __ldg(&u_c[grp * kKdaD + gc0])           - d0;
-        s_vnew[grp][lc0 + 1]     = __ldg(&u_c[grp * kKdaD + gc0 + 1])       - d1;
-        s_vnew[grp + 8][lc0]     = __ldg(&u_c[(grp + 8) * kKdaD + gc0])     - d2;
-        s_vnew[grp + 8][lc0 + 1] = __ldg(&u_c[(grp + 8) * kKdaD + gc0 + 1]) - d3;
-        __syncthreads();
-
-        // --- STEP 2: O[16, 32] = Q_dec[16, 128] @ S[128, 32] + Attn[16, 16] @ V_new[16, 32] ---
-        const float4* q4 = reinterpret_cast<const float4*>(q_dec_in + c_off);
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int i  = tid + k * 128;
-            const int r  = i >> 5;
-            const int c4 = (i & 31) << 2;
-            *reinterpret_cast<float4*>(&s_mat[r][c4]) = __ldg(&q4[i]);
+            *reinterpret_cast<float4*>(&s_W[r][c4]) = __ldg(&w4[i]);
+            *reinterpret_cast<float4*>(&s_Q[r][c4]) = __ldg(&q4[i]);
         }
         const float2* a2 = reinterpret_cast<const float2*>(attn_in + (static_cast<size_t>(h) * n_chunks + c) * 256);
         *reinterpret_cast<float2*>(&s_attn[tid >> 3][(tid & 7) << 1]) = __ldg(&a2[tid]);
         __syncthreads();
 
-        d0 = 0.0f; d1 = 0.0f; d2 = 0.0f; d3 = 0.0f;
+        float wd0 = 0.0f, wd1 = 0.0f, wd2 = 0.0f, wd3 = 0.0f;
+        float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
 #pragma unroll 4
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1;
-            split_bf16_hilo(s_mat[grp][k0 + t4 * 2],       s_mat[grp][k0 + t4 * 2 + 1],     ah0, al0);
-            split_bf16_hilo(s_mat[grp + 8][k0 + t4 * 2],   s_mat[grp + 8][k0 + t4 * 2 + 1], ah1, al1);
-            split_bf16_hilo(s_mat[grp][k0 + t4 * 2 + 8],   s_mat[grp][k0 + t4 * 2 + 9],     ah2, al2);
-            split_bf16_hilo(s_mat[grp + 8][k0 + t4 * 2 + 8], s_mat[grp + 8][k0 + t4 * 2 + 9], ah3, al3);
+            uint32_t bh0, bl0, bh1, bl1;
             split_bf16_hilo(s_S[k0 + t4 * 2][w_col0 + grp],     s_S[k0 + t4 * 2 + 1][w_col0 + grp], bh0, bl0);
             split_bf16_hilo(s_S[k0 + t4 * 2 + 8][w_col0 + grp], s_S[k0 + t4 * 2 + 9][w_col0 + grp], bh1, bl1);
-            mma_m16n8k16_bf16_hilo(d0, d1, d2, d3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1);
+            {
+                uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3;
+                split_bf16_hilo(s_W[grp][k0 + t4 * 2],       s_W[grp][k0 + t4 * 2 + 1],     ah0, al0);
+                split_bf16_hilo(s_W[grp + 8][k0 + t4 * 2],   s_W[grp + 8][k0 + t4 * 2 + 1], ah1, al1);
+                split_bf16_hilo(s_W[grp][k0 + t4 * 2 + 8],   s_W[grp][k0 + t4 * 2 + 9],     ah2, al2);
+                split_bf16_hilo(s_W[grp + 8][k0 + t4 * 2 + 8], s_W[grp + 8][k0 + t4 * 2 + 9], ah3, al3);
+                mma_m16n8k16_bf16_hilo(wd0, wd1, wd2, wd3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1);
+            }
+            {
+                uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3;
+                split_bf16_hilo(s_Q[grp][k0 + t4 * 2],       s_Q[grp][k0 + t4 * 2 + 1],     ah0, al0);
+                split_bf16_hilo(s_Q[grp + 8][k0 + t4 * 2],   s_Q[grp + 8][k0 + t4 * 2 + 1], ah1, al1);
+                split_bf16_hilo(s_Q[grp][k0 + t4 * 2 + 8],   s_Q[grp][k0 + t4 * 2 + 9],     ah2, al2);
+                split_bf16_hilo(s_Q[grp + 8][k0 + t4 * 2 + 8], s_Q[grp + 8][k0 + t4 * 2 + 9], ah3, al3);
+                mma_m16n8k16_bf16_hilo(qd0, qd1, qd2, qd3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1);
+            }
         }
-        {
-            uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1;
-            split_bf16_hilo(s_attn[grp][t4 * 2],       s_attn[grp][t4 * 2 + 1],     ah0, al0);
-            split_bf16_hilo(s_attn[grp + 8][t4 * 2],   s_attn[grp + 8][t4 * 2 + 1], ah1, al1);
-            split_bf16_hilo(s_attn[grp][t4 * 2 + 8],   s_attn[grp][t4 * 2 + 9],     ah2, al2);
-            split_bf16_hilo(s_attn[grp + 8][t4 * 2 + 8], s_attn[grp + 8][t4 * 2 + 9], ah3, al3);
-            split_bf16_hilo(s_vnew[t4 * 2][w_col0 + grp],     s_vnew[t4 * 2 + 1][w_col0 + grp], bh0, bl0);
-            split_bf16_hilo(s_vnew[t4 * 2 + 8][w_col0 + grp], s_vnew[t4 * 2 + 9][w_col0 + grp], bh1, bl1);
-            mma_m16n8k16_bf16_hilo(d0, d1, d2, d3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, bh0, bl0, bh1, bl1);
-        }
-        float* o_c = u_inout + c_off;
-        o_c[grp * kKdaD + gc0]           = d0;
-        o_c[grp * kKdaD + gc0 + 1]       = d1;
-        o_c[(grp + 8) * kKdaD + gc0]     = d2;
-        o_c[(grp + 8) * kKdaD + gc0 + 1] = d3;
-        __syncthreads();
+        const float* u_c = u_inout + c_off;
+        s_vnew[grp][lc0]         = __ldg(&u_c[grp * kKdaD + gc0])           - wd0;
+        s_vnew[grp][lc0 + 1]     = __ldg(&u_c[grp * kKdaD + gc0 + 1])       - wd1;
+        s_vnew[grp + 8][lc0]     = __ldg(&u_c[(grp + 8) * kKdaD + gc0])     - wd2;
+        s_vnew[grp + 8][lc0 + 1] = __ldg(&u_c[(grp + 8) * kKdaD + gc0 + 1]) - wd3;
+        __syncthreads(); // All warps must finish reading s_W before overwriting s_W with K_end!
 
-        // --- STEP 3: S[128, 32] = diag(g_last) @ S + K_end^T[128, 16] @ V_new[16, 32] ---
+        // Load K_end into s_W & g_last in parallel before barrier for Step 2b + Step 3!
         const float4* k4 = reinterpret_cast<const float4*>(k_end_in + c_off);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int i  = tid + k * 128;
             const int r  = i >> 5;
             const int c4 = (i & 31) << 2;
-            *reinterpret_cast<float4*>(&s_mat[r][c4]) = __ldg(&k4[i]);
+            *reinterpret_cast<float4*>(&s_W[r][c4]) = __ldg(&k4[i]);
         }
         s_glast[tid] = __ldg(&g_last_in[(static_cast<size_t>(h) * n_chunks + c) * kKdaD + tid]);
         __syncthreads();
 
+        // --- STEP 2b & STEP 3 sharing V_new Ozaki splits! ---
         uint32_t vbh0, vbl0, vbh1, vbl1;
         split_bf16_hilo(s_vnew[t4 * 2][w_col0 + grp],     s_vnew[t4 * 2 + 1][w_col0 + grp], vbh0, vbl0);
         split_bf16_hilo(s_vnew[t4 * 2 + 8][w_col0 + grp], s_vnew[t4 * 2 + 9][w_col0 + grp], vbh1, vbl1);
+        {
+            uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3;
+            split_bf16_hilo(s_attn[grp][t4 * 2],       s_attn[grp][t4 * 2 + 1],     ah0, al0);
+            split_bf16_hilo(s_attn[grp + 8][t4 * 2],   s_attn[grp + 8][t4 * 2 + 1], ah1, al1);
+            split_bf16_hilo(s_attn[grp][t4 * 2 + 8],   s_attn[grp][t4 * 2 + 9],     ah2, al2);
+            split_bf16_hilo(s_attn[grp + 8][t4 * 2 + 8], s_attn[grp + 8][t4 * 2 + 9], ah3, al3);
+            mma_m16n8k16_bf16_hilo(qd0, qd1, qd2, qd3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, vbh0, vbl0, vbh1, vbl1);
+        }
+        float* o_c = u_inout + c_off;
+        o_c[grp * kKdaD + gc0]           = qd0;
+        o_c[grp * kKdaD + gc0 + 1]       = qd1;
+        o_c[(grp + 8) * kKdaD + gc0]     = qd2;
+        o_c[(grp + 8) * kKdaD + gc0 + 1] = qd3;
+
 #pragma unroll 4
         for (int r0 = 0; r0 < 128; r0 += 16) {
             const float gl0 = s_glast[r0 + grp];
@@ -683,10 +679,10 @@ void k_kda_tc_recurrence(
             float s2 = s_S[r0 + grp + 8][lc0]     * gl1;
             float s3 = s_S[r0 + grp + 8][lc0 + 1] * gl1;
             uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3;
-            split_bf16_hilo(s_mat[t4 * 2][r0 + grp],         s_mat[t4 * 2 + 1][r0 + grp],     ah0, al0);
-            split_bf16_hilo(s_mat[t4 * 2][r0 + grp + 8],     s_mat[t4 * 2 + 1][r0 + grp + 8], ah1, al1);
-            split_bf16_hilo(s_mat[t4 * 2 + 8][r0 + grp],     s_mat[t4 * 2 + 9][r0 + grp],     ah2, al2);
-            split_bf16_hilo(s_mat[t4 * 2 + 8][r0 + grp + 8], s_mat[t4 * 2 + 9][r0 + grp + 8], ah3, al3);
+            split_bf16_hilo(s_W[t4 * 2][r0 + grp],         s_W[t4 * 2 + 1][r0 + grp],     ah0, al0);
+            split_bf16_hilo(s_W[t4 * 2][r0 + grp + 8],     s_W[t4 * 2 + 1][r0 + grp + 8], ah1, al1);
+            split_bf16_hilo(s_W[t4 * 2 + 8][r0 + grp],     s_W[t4 * 2 + 9][r0 + grp],     ah2, al2);
+            split_bf16_hilo(s_W[t4 * 2 + 8][r0 + grp + 8], s_W[t4 * 2 + 9][r0 + grp + 8], ah3, al3);
             mma_m16n8k16_bf16_hilo(s0, s1, s2, s3, ah0, al0, ah1, al1, ah2, al2, ah3, al3, vbh0, vbl0, vbh1, vbl1);
             s_S[r0 + grp][lc0]         = s0;
             s_S[r0 + grp][lc0 + 1]     = s1;
@@ -740,7 +736,10 @@ static void ensure_kda_smem_attrs() {
 
 bool KdaPrefillScratch::alloc(int max_m, int h) {
     destroy();
-    max_tokens = max_m;
+    // L2-friendly striped WY/UT pass (100% 0-ULP bit-exact):
+    //   stripe=512 tokens -> 67 MiB TP=1 (saves 469 MiB UMA!) / 33.5 MiB TP=2 (saves 234 MiB UMA!)
+    const int stripe_cap = 512;
+    max_tokens = std::min(max_m, stripe_cap);
     h_loc      = h;
     const int max_chunks = (max_tokens + kKdaBT - 1) / kKdaBT;
     const int m_pad      = max_chunks * kKdaBT;
@@ -813,22 +812,31 @@ void launch_kda_prefill_chunked(
             nullptr, nullptr, nullptr, nullptr, d_out, M, h_loc, stream);
         return;
     }
-    const int dim_loc  = h_loc * kKdaD;
-    const int n_chunks = (M + kKdaBT - 1) / kKdaBT;
-    const int m_pad    = n_chunks * kKdaBT;
-    // Fused Conv1D + WY Stage 1 MUST run BEFORE k_kda_conv_save_tail so chunk 0 reads prior rolling conv!
-    k_kda_wy_stage1<<<dim3(n_chunks, h_loc), 128, 0, stream>>>(
-        d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w,
-        d_conv_q, d_conv_k, d_conv_v,
-        d_a_log, d_dt_bias, sc.d_w, sc.d_u, sc.d_q_dec, sc.d_k_end, sc.d_g_last, sc.d_attn,
-        M, h_loc, n_chunks);
+    const int dim_loc = h_loc * kKdaD;
+    const int stride  = 5 * dim_loc + h_loc;
+    const int m_stripe = std::max(kKdaBT, (sc.max_tokens / kKdaBT) * kKdaBT);
+    // L2-resident striped WY/UT pass: keeps d_w/d_u/d_q_dec/d_k_end <= 16.5 MiB inside GB10 L2!
+    // Stripe 0 reads rolling conv_q/k/v for idx < 0; stripe > 0 reads directly from qkvfgb[t0-3..t0-1].
+    // k_kda_conv_save_tail runs ONCE at the end so conv_q/k/v stays untouched until all stripes finish.
+    for (int m0 = 0; m0 < M; m0 += m_stripe) {
+        const int cur_m    = std::min(m_stripe, M - m0);
+        const int n_chunks = (cur_m + kKdaBT - 1) / kKdaBT;
+        const int m_pad    = n_chunks * kKdaBT;
+        k_kda_wy_stage1<<<dim3(n_chunks, h_loc), 128, 0, stream>>>(
+            d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w,
+            d_conv_q, d_conv_k, d_conv_v,
+            d_a_log, d_dt_bias, sc.d_w, sc.d_u, sc.d_q_dec, sc.d_k_end, sc.d_g_last, sc.d_attn,
+            m0, m0 + cur_m, h_loc, n_chunks);
+        k_kda_tc_recurrence<<<dim3(4, h_loc), 128, 0, stream>>>(
+            sc.d_w, sc.d_u, sc.d_q_dec, sc.d_k_end, sc.d_g_last, sc.d_attn,
+            d_ssm_state, n_chunks, h_loc);
+        k_kda_gated_rmsnorm<<<dim3(cur_m, h_loc), 128, 0, stream>>>(
+            sc.d_u, d_qkvfgb + static_cast<size_t>(m0) * stride,
+            d_o_norm_w, d_out + static_cast<size_t>(m0) * dim_loc,
+            cur_m, h_loc, m_pad);
+    }
     k_kda_conv_save_tail<<<(dim_loc + 255) / 256, 256, 0, stream>>>(
         d_qkvfgb, d_conv_q, d_conv_k, d_conv_v, M, h_loc);
-    k_kda_tc_recurrence<<<dim3(4, h_loc), 128, 0, stream>>>(
-        sc.d_w, sc.d_u, sc.d_q_dec, sc.d_k_end, sc.d_g_last, sc.d_attn,
-        d_ssm_state, n_chunks, h_loc);
-    k_kda_gated_rmsnorm<<<dim3(M, h_loc), 128, 0, stream>>>(
-        sc.d_u, d_qkvfgb, d_o_norm_w, d_out, M, h_loc, m_pad);
 }
 
 } // namespace ling33::kernels

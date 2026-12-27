@@ -53,6 +53,9 @@ bool pread_range_into_gpu(int fd, uint64_t file_off, uint8_t* d_dst, size_t nbyt
                 }
                 if (!ok) break;
                 if (cudaMemcpy(d_dst + pos, hbuf, want, cudaMemcpyHostToDevice) != cudaSuccess) { ok = false; break; }
+#if defined(__linux__)
+                ::posix_fadvise(fd, static_cast<off_t>(file_off + pos), static_cast<off_t>(want), POSIX_FADV_DONTNEED);
+#endif
                 pos += want;
             }
             cudaFreeHost(hbuf);

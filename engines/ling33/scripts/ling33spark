@@ -205,9 +205,20 @@ if [[ "$cmd" == restart ]]; then stop_cluster >/dev/null; fi
 
 echo "$PORT" > "$STATE_DIR/port"
 
+# Auto-detect newest side-by-side /usr/local/cuda-13.* (e.g. libcublasLt 13.11.0.59) while keeping stock driver untouched
+detect_cuda_lib_dir() {
+    local best="" cdir
+    while IFS= read -r cdir; do
+        [[ -n "$cdir" && -d "$cdir/targets/sbsa-linux/lib" ]] && best="$cdir/targets/sbsa-linux/lib"
+    done < <(ls -d /usr/local/cuda-13.* 2>/dev/null | sort -V || true)
+    [[ -n "$best" ]] && echo "$best" || true
+}
+CUDA_LIB_DIR="$(detect_cuda_lib_dir)"
+LOCAL_LD="${CUDA_LIB_DIR:+${CUDA_LIB_DIR}:}${LD_LIBRARY_PATH:-}"
+
 if [[ "$TP" -eq 2 ]]; then
     echo "$PEER_HOST" > "$STATE_DIR/peer_host"
-    nohup "$BIN_DIR/ling33_serve" \
+    nohup env LD_LIBRARY_PATH="$LOCAL_LD" "$BIN_DIR/ling33_serve" \
         --pack "$PACK_DIR" --tp 2 --port "$PORT" --comm-port "$COMM_PORT" \
         --ib-devs "$IB_DEVS" --max-ctx "$MAX_CTX" --draft-k "$DRAFT_K" \
         --model-name "$MODEL_NAME" "${EXTRA_SERVE[@]}" \
@@ -215,9 +226,9 @@ if [[ "$TP" -eq 2 ]]; then
     echo $! > "$STATE_DIR/server.pid"
     sleep 0.5
     ssh -o BatchMode=yes "$PEER_HOST" \
-        "nohup '$BIN_DIR/ling33_worker' --pack '$PACK_DIR' --tp 2 --rank 1 --peer '$PEER_IP' --port '$COMM_PORT' --ib-devs '$PEER_IB_DEVS' --max-ctx '$MAX_CTX' ${EXTRA_WORKER[*]:-} > '$STATE_DIR/rank1.log' 2>&1 </dev/null &"
+        "CUDA_LD=\$(ls -d /usr/local/cuda-13.*/targets/sbsa-linux/lib 2>/dev/null | sort -V | tail -n1 || true); nohup env LD_LIBRARY_PATH=\"\${CUDA_LD:+\${CUDA_LD}:}\${LD_LIBRARY_PATH:-}\" '$BIN_DIR/ling33_worker' --pack '$PACK_DIR' --tp 2 --rank 1 --peer '$PEER_IP' --port '$COMM_PORT' --ib-devs '$PEER_IB_DEVS' --max-ctx '$MAX_CTX' ${EXTRA_WORKER[*]:-} > '$STATE_DIR/rank1.log' 2>&1 </dev/null &"
 else
-    nohup "$BIN_DIR/ling33_serve" \
+    nohup env LD_LIBRARY_PATH="$LOCAL_LD" "$BIN_DIR/ling33_serve" \
         --pack "$PACK_DIR" --tp 1 --port "$PORT" \
         --max-ctx "$MAX_CTX" --draft-k "$DRAFT_K" \
         --model-name "$MODEL_NAME" "${EXTRA_SERVE[@]}" \
