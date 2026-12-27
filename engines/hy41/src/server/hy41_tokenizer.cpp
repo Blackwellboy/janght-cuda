@@ -4,7 +4,7 @@
 // ============================================================================
 
 #include "hy41_server.h"
-#include "hy41_json_fsm.h"
+#include "hy41_chat_tools.h"
 
 #include <algorithm>
 #include <climits>
@@ -535,21 +535,6 @@ std::string Hy41Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_spe
     return out;
 }
 
-// The template uses tojson(ensure_ascii=False) for non-string arguments.
-static std::string argument_json(const json_fsm::JsonValue& v) {
-    if (!v.is_object() && !v.is_array()) return v.to_json_literal();
-    std::string s = v.is_object() ? "{" : "[";
-    for (const auto& kv : v.obj_val) {
-        if (s.size() > 1) s += ", ";
-        s += "\"" + json_fsm::json_escape_str(kv.first) + "\": " + argument_json(kv.second);
-    }
-    for (const auto& item : v.arr_val) {
-        if (s.size() > 1) s += ", ";
-        s += argument_json(item);
-    }
-    return s + (v.is_object() ? "}" : "]");
-}
-
 static void render_calls(const std::string& raw, std::string& s, std::vector<std::string>& ids) {
     json_fsm::JsonValue calls;
     if (!json_fsm::parse_json(raw, calls) || calls.arr_val.empty()) return;
@@ -599,13 +584,25 @@ std::string Hy41Tokenizer::apply_chat_template(
     const bool has_sys = (!messages.empty() && messages[0].role == "system");
 
     std::string s;
+    // Hy4.1-flash chat_template.jinja, render_tools_prompt(). Tool calls use
+    // a single envelope, even when several functions are requested.
+    auto tools_prompt = [&] {
+        if (tools_json.empty()) return;
+        s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+             "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+             + tools_json + "\n</tools>\n\n"
+             "For function call returns, you should first print <tool_calls:opensource>\n"
+             "For each function call, you should return object like:\n"
+             "<tool_call:opensource>{function-name}"
+             "<arg_key:opensource>{arg-key-1}</arg_key:opensource>"
+             "<arg_value:opensource>{arg-value-1}</arg_value:opensource>"
+             "<arg_key:opensource>{arg-key-2}</arg_key:opensource>"
+             "<arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>\n"
+             "At the end of function call returns, you should print </tool_calls:opensource>";
+    };
     if (!has_sys) {
         s += hy_start + "system" + hy_mid;
-        if (!tools_json.empty()) {
-            s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-                 "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-                 + tools_json + "\n</tools>\n\n";
-        }
+        tools_prompt();
         s += r_mode + "reasoning_effort:" + effort + hy_end;
     }
 
@@ -622,11 +619,8 @@ std::string Hy41Tokenizer::apply_chat_template(
         if (m.role == "system") {
             s += hy_start + "system" + hy_mid;
             if (idx == 0) {
-                if (!tools_json.empty()) {
-                    s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-                         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-                         + tools_json + "\n</tools>\n\n";
-                }
+                tools_prompt();
+                if (!tools_json.empty() && !m.content.empty()) s += "\n\n";
                 s += m.content;
                 s += r_mode + "reasoning_effort:" + effort;
             } else {

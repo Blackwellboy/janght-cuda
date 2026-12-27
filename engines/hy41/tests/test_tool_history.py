@@ -119,11 +119,10 @@ def test_tool_history():
         responses, blocks = (turns for _, _, turns in inputs()[1:])
         responses.insert(3, responses.pop(1))  # call, call, text, results
         server.post("/v1/responses", dict(input=responses, **options))
-        calls_end = "</tool_calls:opensource>"
-        assert server.prompts()[-1] == FULL.replace("Checking", "").replace(calls_end, calls_end + turn + "Checking")
+        assert server.prompts()[-1] == FULL  # Items of one response are one assistant turn.
         blocks[1:2] = [dict(blocks[1], content=blocks[1]["content"][:2]), dict(blocks[1], content=blocks[1]["content"][2:])]
         server.post("/v1/messages", dict(messages=blocks, **options))
-        second = "<tool_call:opensource>check"
+        second, calls_end = "<tool_call:opensource>check", "</tool_calls:opensource>"
         assert server.prompts()[-1] == FULL.replace(second, calls_end + turn + "<tool_calls:opensource>" + second)
 
         # The answer needs an open turn after an assistant message at the end too.
