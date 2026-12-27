@@ -99,6 +99,8 @@ bool ModelWeights::load_pack(const std::string&, int r, int w, bool, std::string
     }
     for (auto& d : dspark.layers) { lin(d.qkvg_fp8, qkvg, kHidden); lin(d.dense_fp8, kHidden, h_loc * kVHeadDim); }
     lm_head_q8.N = vocab_loc; lm_head_q8.K = kHidden;
+    static uint16_t conf;
+    dspark.conf_proj = &conf;
     dspark.loaded = true;
     return true;
 }
@@ -209,7 +211,7 @@ void launch_dspark_markov_argmax_fused(const float* lg, const int32_t* prev, con
         std::memcpy(out_pair, &p, sizeof(p));
     }
 }
-void launch_dspark_confidence(const B*, const int32_t*, const uint16_t*, const uint16_t*, float, float*, int, S) {}
+void launch_dspark_confidence(const B*, const int32_t*, const uint16_t*, const uint16_t*, float, float* out, int, S) { *out = 0.25f; }
 } // namespace ling33::kernels
 
 // ---- the checks ----
@@ -236,6 +238,7 @@ static EngineConfig config(int rank, int world, int chunk = 256, int slots = 0) 
     EngineConfig c;
     c.rank = c.comm_cfg.rank = rank; c.world_size = c.comm_cfg.world_size = world;
     c.max_seq_len = 8192; c.prefill_chunk = chunk; c.enable_graphs = false; c.prefix_slots = slots;
+    if (rank == 0) c.dspark_conf_stop = 0; // the server's --conf-stop; a worker only has the default
     return c;
 }
 
