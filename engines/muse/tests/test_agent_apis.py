@@ -530,6 +530,44 @@ class TestDefaultReasoningEffort(AgentApiTestCase):
                 self.assertEqual(RecordingByteTokenizer.last_kwargs["reasoning_effort"], want)
 
 
+class TestStopsAcrossChannels(AgentApiTestCase):
+    def test_stop_split_by_thinking(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        messages = [{"role": "user", "content": "Give a short answer"}]
+        for tail, expected, hit in [("OP after", "Before ", "STOP"), ("AR", "Before STAR", None),
+                                    ("", "Before ST", None)]:
+            self.TOKENS = [*b" to=commentary", msg, *b"Before ST", eom, start,
+                           *b"assistant to=self", msg, *b"wait", eom, start,
+                           *b"assistant to=user", msg, *tail.encode(), eot]
+            for route, key in [("chat/completions", "stop"), ("messages", "stop_sequences")]:
+                for stream in (False, True):
+                    with self.subTest(route=route, tail=tail, stream=stream):
+                        body = {"messages": messages, key: ["DONE", "STOP"], "stream": stream}
+                        code, raw = self.request("POST", "/v1/" + route, body)
+                        self.assertEqual(code, 200, raw)
+                        if route == "messages":
+                            if stream:
+                                events = self.sse_events(raw)
+                                parts = [d["delta"] for t, d in events if t == "content_block_delta"]
+                                end = next(d["delta"] for t, d in events if t == "message_delta")
+                            else:
+                                end = json.loads(raw)
+                                parts = end["content"]
+                            self.assertEqual(end["stop_sequence"], hit)
+                            self.assertEqual(end["stop_reason"], "stop_sequence" if hit else "end_turn")
+                            text, thinking = "text", "thinking"
+                        else:
+                            parts = ([d["choices"][0]["delta"] for _, d in self.sse_events(raw)]
+                                     if stream else [json.loads(raw)["choices"][0]["message"]])
+                            text, thinking = "content", "reasoning_content"
+                        self.assertEqual("".join(p.get(text, "") for p in parts), expected)
+                        self.assertEqual("".join(p.get(thinking, "") for p in parts), "wait")
+                        if stream:
+                            before = expected if hit else "Before ST"
+                            self.assertEqual("".join(p.get(text, "") + p.get(thinking, "") for p in parts),
+                                             before + "wait" + ("" if hit else tail))
+
+
 class TestExactAnthropicStopSequence(AgentApiTestCase):
     def test_non_streaming_exact_stop_sequence(self):
         self.TOKENS = chat_tokens("Answer: 42STOP_B trailing")
