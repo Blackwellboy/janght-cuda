@@ -23,7 +23,8 @@ def test_stops():
                 body["echo"] = True
             data = srv.request("/v1/" + r, body)
             if r == "completions":
-                text = data["choices"][0]["text"]
+                assert isinstance(data, list) == stream
+                text = "".join(e["choices"][0]["text"] for e in data) if stream else data["choices"][0]["text"]
                 expected = "Hi" + expected
             elif r == "responses":
                 final = data[-1]["response"] if stream else data

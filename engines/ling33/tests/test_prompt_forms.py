@@ -30,6 +30,35 @@ def test_echo_of_broken_characters():
             assert r["choices"][0]["text"] == want, ids
 
 
+def test_streamed_prompt():
+    body = {"prompt": "Say ok"}
+    cases = [({}, "ok", "stop", 3), ({"echo": False}, "ok", "stop", 3),
+             ({"echo": None}, "ok", "stop", 3), ({"max_tokens": 0, "echo": True}, "Say ok", "length", 0)]
+    with server(*[[*b"ok", EOS]] * (3 + len(cases))) as srv:
+        for opts in ({}, {"stream": None}, {"stream": False}):
+            whole = srv.request("/v1/completions", {**body, **opts})
+            assert whole["choices"][0]["text"] == "ok"
+
+        for opts, text, reason, count in cases:
+            c = http.client.HTTPConnection("localhost", srv.port, timeout=5)
+            c.request("POST", "/v1/completions", json.dumps(dict(body, stream=True, **opts)))
+            r = c.getresponse()
+            raw = r.read()
+            c.close()
+            assert r.status == 200 and r.getheader("Content-Type") == "text/event-stream", raw
+            frames = raw.split(b"\n\n")
+            assert frames[-2:] == [b"data: [DONE]", b""]
+            assert all(f.startswith(b"data: ") for f in frames[:-2])
+            events = [json.loads(f[6:]) for f in frames[:-2]]
+            assert all(e["object"] == "text_completion" and e["id"] == events[0]["id"] for e in events)
+            choices = [e["choices"][0] for e in events]
+            assert "".join(c["text"] for c in choices) == text
+            assert all(c["finish_reason"] is None for c in choices[:-1])
+            assert choices[-1] == {"index": 0, "text": "", "finish_reason": reason}
+            assert events[-1]["usage"]["completion_tokens"] == count
+
+
 if __name__ == "__main__":
     test_prompt_forms()
     test_echo_of_broken_characters()
+    test_streamed_prompt()
