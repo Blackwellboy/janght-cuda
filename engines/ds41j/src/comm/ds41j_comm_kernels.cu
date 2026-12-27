@@ -1767,9 +1767,6 @@ void DirectComm::allgather_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_
         return;
     }
     __nv_bfloat16* mine = d_out + static_cast<size_t>(rank_) * count_per_rank;
-    if (mine != d_in) {
-        CUDA_CHECK(cudaMemcpyAsync(mine, d_in, count_per_rank * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-    }
     __nv_bfloat16* peer_out = d_out + static_cast<size_t>(rank_ ^ 1) * count_per_rank;
     const size_t max_pack = buf_bytes_ & ~size_t{255};
     const size_t cap_e    = ((max_pack * 32ULL) / 33ULL) & ~size_t{2047};
@@ -1786,6 +1783,9 @@ void DirectComm::allgather_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_
             nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
             static_cast<uint32_t>(slot), static_cast<uint32_t>(s_pack));
         const size_t unp_th = cur_e >> 4;
+        // Unpack BOTH self & peer through the exact same MXFP8 bytes -> 0-ULP identical tensors on Rank 0 & Rank 1!
+        k_unpack_mxfp8_to_bf16<<<static_cast<int>((unp_th + 255ULL) / 256ULL), 256, 0, stream>>>(
+            mine + off_e, static_cast<const uint8_t*>(d_send_[slot]), cur_e);
         k_unpack_mxfp8_to_bf16<<<static_cast<int>((unp_th + 255ULL) / 256ULL), 256, 0, stream>>>(
             peer_out + off_e, static_cast<const uint8_t*>(d_recv_[slot]), cur_e);
     }

@@ -21,21 +21,22 @@ RE_SPILL = re.compile(r"\b(?:STL|LDL)(?:\.\w+)*\b")
 
 
 def audit_binary(path: Path) -> tuple[int, int, int, list[str]]:
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         ["cuobjdump", "--dump-sass", str(path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        check=True,
     )
     arch = "unknown"
     fn = "unknown"
     kernels = 0
     ldgsts_total = 0
     odd_ur: list[str] = []
-    spills: list[str] = []
+    spill_count = 0
+    spills_sample: list[str] = []
 
-    for line in proc.stdout.splitlines():
+    assert proc.stdout is not None
+    for line in proc.stdout:
         m_arch = RE_ARCH.search(line)
         if m_arch:
             arch = m_arch.group(1)
@@ -52,9 +53,16 @@ def audit_binary(path: Path) -> tuple[int, int, int, list[str]]:
                 if ur % 2 == 1:
                     odd_ur.append(f"{arch}::{fn}: {line.strip()}")
         if RE_SPILL.search(line):
-            spills.append(f"{arch}::{fn}: {line.strip()}")
+            spill_count += 1
+            if len(spills_sample) < 10:
+                spills_sample.append(f"{arch}::{fn}: {line.strip()}")
 
-    return kernels, ldgsts_total, len(spills), odd_ur + spills[:10]
+    err = proc.stderr.read() if proc.stderr is not None else ""
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, ["cuobjdump", "--dump-sass", str(path)], stderr=err)
+
+    return kernels, ldgsts_total, spill_count, odd_ur + spills_sample
 
 
 def main(argv: list[str]) -> int:

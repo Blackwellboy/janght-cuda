@@ -713,7 +713,7 @@ static __device__ __forceinline__ u32 pack_bf16_pair(float a, float b) {
     return out;
 }
 
-__global__ void __launch_bounds__(128, 3) k_gqa16_tc_flash_prefill_d128(
+__global__ void __launch_bounds__(128, 2) k_gqa16_tc_flash_prefill_d128(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,

@@ -1482,9 +1482,9 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     return JANGHT_OK;
 }
 
-// PR #52 (credit @Blackwellboy): Refuse to start 4x Spark when step/cache/drafting/planner settings diverge across ranks.
+// PR #52 (credit @Blackwellboy) + TP=2 extension: Refuse to start multi-Spark when step/cache/drafting/quant settings diverge across ranks.
 bool Engine::reading_settings_agree() {
-    if (weights_.world_size != 4 || !comm_.is_distributed()) return true;
+    if (weights_.world_size < 2 || !comm_.is_distributed()) return true;
     auto number = [](const char* name, int64_t unset) -> int64_t {
         const char* e = std::getenv(name);
         return (e != nullptr && *e) ? static_cast<int64_t>(std::atoi(e)) : unset;
@@ -1528,6 +1528,13 @@ bool Engine::reading_settings_agree() {
         {"DS41J_ITER_REACH10 (float bits)", threshold("DS41J_ITER_REACH10", 0.22f)},
         {"DS41J_ITER_REACH15 (float bits)", threshold("DS41J_ITER_REACH15", 0.18f)},
         {"DS41J_FORK_GAP (float bits)", threshold("DS41J_FORK_GAP", 2.8f)},
+        {"DS41J_PF_RS_FP8 (active)", pf_rs_fp8(weights_.world_size) ? 1 : 0},
+        {"d_nvfp4_slab_present", weights_.d_nvfp4_slab != nullptr ? 1 : 0},
+        {"DS41J_DENSE_DECODE_INT4 (active)", weights_.layers[0].wq_a.w_i4 != nullptr ? 1 : 0},
+        {"DS41J_PF_ATTN_NVFP4 (active)", attn::pf_attn_nvfp4_active() ? 1 : 0},
+        {"DS41J_PF_JANGHT_FP4 (active)", kernels::pf_janght_fp4_active() ? 1 : 0},
+        {"DS41J_PF_MXFP4_K64 (active)", kernels::pf_mxfp4_k64_active() ? 1 : 0},
+        {"DS41J_SHORT_PF_ROWS", static_cast<int64_t>(short_prompt_most())},
     };
     constexpr int kN = static_cast<int>(std::size(mine));
     int64_t send[kN]{}, all[comm::kMaxWorld * kN]{};
@@ -1546,8 +1553,8 @@ bool Engine::reading_settings_agree() {
         }
         if (differs) {
             same = false;
-            std::fprintf(stderr, "[ds41j] Refusing to start: %s must match across all 4 ranks, got%s\n",
-                         mine[i].name, seen.c_str());
+            std::fprintf(stderr, "[ds41j] Refusing to start: %s must match across all %d ranks, got%s\n",
+                         mine[i].name, weights_.world_size, seen.c_str());
         }
     }
     return same;
@@ -2287,7 +2294,7 @@ void Engine::forward_chunk(
                 const size_t m_pad = static_cast<size_t>((M_h_loc + 127) & ~127);
                 const size_t att_cap = static_cast<size_t>(max_prefill_chunk_) * heads_local_ * kHeadDim * sizeof(__nv_bfloat16);
                 const size_t nv4_b = static_cast<size_t>(kOGroups) * M_h_loc * 2048ULL;
-                const bool fuse_nv4 = (!kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() && M_h_loc > 16 &&
+                const bool fuse_nv4 = (!kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() &&
                                        fa.wo_a.w_nvfp4 != nullptr && fa.wo_a.s_nvfp4 != nullptr &&
                                        static_cast<size_t>(M_h_loc) <= mws_.max_M && 4096ULL <= mws_.max_K &&
                                        nv4_b + kOGroups * m_pad * 256ULL <= att_cap);
@@ -2496,7 +2503,7 @@ void Engine::forward_chunk(
             uint8_t* const ffn_pack_base = reinterpret_cast<uint8_t*>(moe_ws_.d_down_slot);
 
             const int m_pad128_h = (M_h + 127) & ~127;
-            const bool fuse_att_nv4_h = (!kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() && M_h > 16 &&
+            const bool fuse_att_nv4_h = (!kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() &&
                                          (heads_local_ == 16 || heads_local_ == 32 || heads_local_ == 64) &&
                                          lw.wo_a.w_nvfp4 != nullptr && lw.wo_a.s_nvfp4 != nullptr &&
                                          static_cast<size_t>(M_h) <= mws_.max_M && 4096ULL <= mws_.max_K &&

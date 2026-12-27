@@ -894,11 +894,11 @@ static __device__ __forceinline__ void sandwich_from_smem_to_fp8(
     }
 }
 
-// 100% 128B-Coalesced SMEM-Buffered TP=2 MXFP8 Unpack + Reduce + Sandwich -> Direct Row-FP8!
+// 100% 128B-Coalesced SMEM-Buffered Symmetric TP=2 MXFP8 Unpack + Reduce + Sandwich -> Direct Row-FP8!
+// Both ranks read their own already-staged MXFP8 bytes (o_self = d_send_[slot]) and peer's MXFP8 bytes
+// (o_peer = d_recv_[slot]), guaranteeing bit-for-bit identical residual streams d_x across Rank 0 & Rank 1!
 __global__ void __launch_bounds__(256, 3) k_reduce_tp2_mxfp8_sandwich_to_fp8(
-    const __nv_bfloat16* __restrict__ o_local,
-    const float*         __restrict__ c_sx,
-    const float*         __restrict__ c_sw,
+    const uint8_t*       __restrict__ o_self,
     const uint8_t*       __restrict__ o_peer,
     __nv_bfloat16*       __restrict__ x,
     const __nv_bfloat16* __restrict__ post_w,
@@ -915,7 +915,7 @@ __global__ void __launch_bounds__(256, 3) k_reduce_tp2_mxfp8_sandwich_to_fp8(
     __shared__ __align__(16) uint8_t s_peer[8448];
     const size_t rb  = mxfp8_row_bytes(D);
     const size_t rb4 = rb >> 4;
-    const __nv_bfloat16* ol = o_local + static_cast<size_t>(row) * D;
+    const uint8_t* os = o_self + static_cast<size_t>(row) * rb;
     const uint4* op4 = reinterpret_cast<const uint4*>(o_peer + static_cast<size_t>(row) * rb);
     uint4* sp4 = reinterpret_cast<uint4*>(s_peer);
     for (size_t i = threadIdx.x; i < rb4; i += 256) sp4[i] = ld_cv_u4(op4 + i);
@@ -925,7 +925,6 @@ __global__ void __launch_bounds__(256, 3) k_reduce_tp2_mxfp8_sandwich_to_fp8(
     const int lane  = threadIdx.x & 31;
     const int n_blk = D >> 5;
     const uint32_t sh16 = (lane & 2) * 8;
-    const float row_sx  = c_sx ? c_sx[row] : 1.0f;
     float sq_o = 0.0f;
 
     for (int b = wid; b < n_blk; b += 8) {
@@ -934,8 +933,10 @@ __global__ void __launch_bounds__(256, 3) k_reduce_tp2_mxfp8_sandwich_to_fp8(
         const uint32_t wp = *reinterpret_cast<const uint32_t*>(s_peer + (b << 5) + (lane & ~3));
         const float2 fp = unpack2_fp8_e4m3((wp >> sh16) & 0xFFFFu);
         const float pv  = ((lane & 1) ? fp.y : fp.x) * sc_p;
-        float lv = __bfloat162float(ol[d]);
-        if (c_sw) lv *= row_sx * __ldg(&c_sw[d]);
+        const float sc_s = ue8m0_to_float(os[D + b]);
+        const uint32_t ws = *reinterpret_cast<const uint32_t*>(os + (b << 5) + (lane & ~3));
+        const float2 fs = unpack2_fp8_e4m3((ws >> sh16) & 0xFFFFu);
+        const float lv  = ((lane & 1) ? fs.y : fs.x) * sc_s;
         const float a = (rank == 0) ? lv : pv;
         const float c = (rank == 0) ? pv : lv;
         const __nv_bfloat16 bf = __float2bfloat16(a + c);
@@ -1411,8 +1412,7 @@ bool DirectComm::allreduce_sandwich_norm_to_fp8(
         };
         auto launch_reduce_tp2 = [&](int c) {
             k_reduce_tp2_mxfp8_sandwich_to_fp8<<<lens[c], 256, 0, stream>>>(
-                d_o_local + static_cast<size_t>(offs[c]) * hidden,
-                d_c0_sx ? (d_c0_sx + offs[c]) : nullptr, d_c0_sw,
+                static_cast<const uint8_t*>(d_send_[slots[c]]),
                 static_cast<const uint8_t*>(d_recv_[slots[c]]),
                 d_x + static_cast<size_t>(offs[c]) * hidden,
                 d_post_norm_w, d_next_norm_w,

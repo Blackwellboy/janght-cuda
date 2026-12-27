@@ -962,10 +962,12 @@ bool Hy41Engine::execute_dp_prefill_impl(
     const int last_rk    = (n - 1) / M_loc;
     const int last_in_rk = (n - 1) - last_rk * M_loc;
 
+    const char* ex_env       = std::getenv("HY41_EXACT_BF16");
+    const bool  ex_bf16      = (ex_env != nullptr && std::atoi(ex_env) != 0);
     const char* fp8_env      = std::getenv("HY41_MLA_FP8");
-    const bool use_mla_fp8   = (fp8_env == nullptr || std::atoi(fp8_env) != 0);
+    const bool use_mla_fp8   = !ex_bf16 && (fp8_env == nullptr || std::atoi(fp8_env) != 0);
     const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
-    const bool use_swa_unab  = (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+    const bool use_swa_unab  = !ex_bf16 && (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
 
     const bool do_prof = cfg_.profile_layers && (rank == 0);
     const bool use_overlap = !do_prof;
