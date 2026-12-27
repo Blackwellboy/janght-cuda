@@ -12,7 +12,6 @@ HEAD = r'''
 #define __syncwarp() cpu::warp_meet()
 namespace cpu { inline int tiles[512]; }
 static inline float __fdividef(float a, float b) { return a / b; }
-static inline float2 make_float2(float a, float b) { return {a, b}; }
 static inline __nv_bfloat16 __float2bfloat16(float f) { return __float2bfloat16_rn(f); }
 struct __nv_fp8x2_e4m3 { uint16_t __x = 0; __nv_fp8x2_e4m3(float2) {} };
 static inline int __any_sync(unsigned, int v) {
