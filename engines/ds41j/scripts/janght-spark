@@ -165,6 +165,11 @@ detect_best_cuda_root() {
 
 detect_best_cuda_lib_dir() {
     local croot
+    # A saved restart has changed to the original start directory. Resolve
+    # the environment override where restart was invoked, as for BUILD_DIR.
+    if [[ -n "$ENV_DIR" && -n "${DS41J_CUDA_ROOT:-}" && "$DS41J_CUDA_ROOT" != /* ]]; then
+        local DS41J_CUDA_ROOT="$ENV_DIR/./$DS41J_CUDA_ROOT"
+    fi
     croot="$(detect_best_cuda_root)"
     if [[ -n "$croot" && -d "${croot}/targets/sbsa-linux/lib" ]]; then
         echo "${croot}/targets/sbsa-linux/lib"
@@ -652,6 +657,7 @@ cmd_start() {
 
     local run_id=""
     if [[ "${world_size}" -ge 2 ]]; then
+        cuda_lib_dir="$(peer_path "$cuda_lib_dir")"
         read -r run_id < /proc/sys/kernel/random/uuid
         [[ "$run_id" =~ ^[0-9a-f-]{36}$ ]] || return 1
         : > "${PEER_FILE}"
