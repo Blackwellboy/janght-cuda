@@ -184,7 +184,11 @@ struct ChatTools {
             const auto* props = params ? params->find("properties") : nullptr;
             Types types;
             std::unordered_set<const Value*> visited;
-            if (const auto* p = props ? props->find(key) : nullptr) {
+            const auto* p = props ? props->find(key) : nullptr;
+            // A map can declare one type for all keys outside properties.
+            // With patterns we cannot tell which keys are additional.
+            if (!p && params && !params->find("patternProperties")) p = params->find("additionalProperties");
+            if (p) {
                 schema_types(*p, *params, types, visited);
                 if (types.empty() && p->find("$ref")) types.insert("string");
             }

@@ -161,6 +161,23 @@ def test_hidden_and_cut():
             check(request(s, dict(ask, stop=END), stream), [shown])
 
 
+def test_string_labels():
+    # Only the record number has a fixed key. All label values are strings.
+    params = {"type": "object", "properties": {"record": {"type": "integer"}},
+              "additionalProperties": {"type": "string"}}
+    tool = {"type": "function", "name": "set_labels", "parameters": params}
+    ask = dict(ASK, input="Set the labels on record 7.", tools=[tool])
+    args = {"record": 7, "code": "123", "ready": "false", "note": "null", "bins": "[1,2]"}
+    text = BEGIN + call("set_labels", args) + END
+    for stream in (False, True):
+        with Server([*text.encode(), EOS], [*b"Done.", EOS]) as s:
+            first = request(s, ask, stream)
+            check(first, [("set_labels", args)])
+            result = {"type": "function_call_output", "call_id": first["output"][0]["call_id"], "output": "OK"}
+            check(request(s, dict(ask, input=[result], previous_response_id=first["id"]), stream), ["Done."])
+            assert text in s.prompts()[-1]  # The string "[1,2]" would be reformatted as an array.
+
+
 def test_follow_up():
     for stream in (False, True):
         with Server([*("Checking." + BOTH).encode(), EOS], [*b"OK", EOS]) as s:
