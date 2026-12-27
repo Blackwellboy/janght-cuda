@@ -109,6 +109,19 @@ def test_server_tools():
                 assert "<tools>" not in s.prompts()[-1]
 
 
+def test_thinking_without_tools():
+    ask = dict(messages=[USER], max_tokens=100)
+    with Server([*b"plan", THINK_END, *b"answer", EOS]) as s:
+        for stream in (True, False):
+            first = request(s, ask, stream)
+            check(first, [("thinking", "plan"), ("text", "answer")], "end_turn")
+            # Like the model's chat template: without tools, a new question drops old thinking.
+            turns = [USER, {"role": "assistant", "content": first["content"]},
+                     {"role": "user", "content": "Explain"}]
+            s.post(PATH, dict(ask, messages=turns))
+            assert "<think:opensource></think:opensource>answer" in s.prompts()[-1]
+
+
 def test_thinking_then_tool():
     with Server([*PING.encode(), THINK_END, *PING.encode(), EOS]) as s:
         for stream in (False, True):
