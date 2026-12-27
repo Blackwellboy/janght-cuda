@@ -1027,25 +1027,38 @@ fn tool_results_in_call_order<'a>(items: &'a [Value], earlier: &[&'a str]) -> Co
 
     let mut out = Cow::Borrowed(items);
     let mut calls: Vec<&str> = earlier.to_vec();
+    // Calls of one turn can have reasoning items between them, so only a call that comes after
+    // results or a message to the model starts a new list.
+    let mut new_turn = true;
     let mut i = 0;
     while i < items.len() {
         let item = &items[i];
         if is_result(item) {
-            let end = i + items[i..].iter().take_while(|v| is_result(v)).count();
-            let ids: Vec<Option<&str>> = items[i..end].iter().map(result_id).collect();
+            // Reasoning items can separate the results too. They keep their place.
+            let end = i + items[i..]
+                .iter()
+                .take_while(|v| is_result(v) || str_of(v, "type") == "reasoning")
+                .count();
+            let at: Vec<usize> = (i..end).filter(|&k| is_result(&items[k])).collect();
+            let ids: Vec<Option<&str>> = at.iter().map(|&k| result_id(&items[k])).collect();
             if let Some(order) = call_order(&ids, &calls) {
                 for (k, from) in order.into_iter().enumerate() {
-                    out.to_mut()[i + k] = items[i + from].clone();
+                    out.to_mut()[at[k]] = items[at[from]].clone();
                 }
             }
-            // A reasoning item can separate calls in the same turn. Keep their
-            // ids together until we have put the results in order.
-            calls.clear();
+            new_turn = true;
             i = end;
             continue;
         }
+        if !matches!(str_of(item, "type"), "function_call" | "reasoning") && str_of(item, "role") != "assistant" {
+            new_turn = true;
+        }
         let content = item.get("content").and_then(|v| v.as_array());
         if str_of(item, "type") == "function_call" {
+            if new_turn {
+                calls.clear();
+                new_turn = false;
+            }
             calls.push(str_of(item, "call_id"));
         } else if str_of(item, "role") == "assistant" {
             let openai = item.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten();
