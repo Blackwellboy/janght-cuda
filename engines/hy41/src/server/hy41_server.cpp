@@ -767,7 +767,7 @@ struct ServerState {
     std::atomic<uint64_t> req_counter{1};
     std::atomic<int> active_prefills{0};
     std::atomic<int> active_conns{0};
-    int sse_pace_ms = 4;
+    int sse_pace_ms = 0; // HY41_SSE_PACE_MS: least time between two streamed words while another request waits. The model waits too.
 
     ResponseStore response_store;
 
@@ -1171,7 +1171,7 @@ static void handle_client(int cfd, ServerState& st) {
         };
     }
 
-    // Track active/queued prefill for the 4 ms zero-overhead Smooth SSE Token Pacer
+    // Track active/queued prefill for the Smooth SSE Token Pacer (HY41_SSE_PACE_MS)
     PrefillGuard pf_guard(st.active_prefills);
     std::lock_guard<std::mutex> lk(st.eng_mu);
     if (g_stop.load() || (!stream && client_gone(cfd))) return; // left while waiting for its turn
