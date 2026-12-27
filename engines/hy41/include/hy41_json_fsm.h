@@ -1741,7 +1741,7 @@ public:
                 return;
             }
             const std::string& bs = vocab_.token_bytes[token_id];
-            if (!bs.empty()) {
+            if (!bs.empty() && !vocab_.think_end_tags.empty()) {
                 think_tail_ += bs;
                 // Check if any configured think-end tag closed
                 size_t best_pos = std::string::npos;
