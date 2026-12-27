@@ -5,6 +5,22 @@ from test_agent_apis import AgentApiTestCase, RecordingByteTokenizer, SPECIAL
 
 
 class TestToolChoice(AgentApiTestCase):
+    def test_json_tool_choice_reaches_token_server(self):
+        fmt = {"type": "json_object"}
+        fn = {"name": "lookup", "parameters": {"type": "object"}}
+        chat = dict(messages=[{"role": "user", "content": "Look it up"}], response_format=fmt,
+                    tools=[{"type": "function", "function": fn}])
+        responses = dict(input="Look it up", text={"format": fmt}, tools=[{"type": "function", **fn}])
+        self.TOKENS = [SPECIAL["<|message|>"], *b'{"v":1}', SPECIAL["<|eot|>"]]
+        for route, request in [("chat/completions", chat), ("responses", responses)]:
+            for stream in (False, True):
+                for mode in ("none", "auto"):
+                    with self.subTest(route=route, stream=stream, mode=mode):
+                        status, raw = self.request("POST", "/v1/" + route,
+                                                   dict(request, tool_choice=mode, stream=stream))
+                        self.assertEqual(status, 200, raw)
+                        self.assertEqual(self.payload.get("allow_tool_calls", False), mode == "auto")
+
     def test_none_and_auto(self):
         messages = [{"role": "user", "content": "Explain how lookup works."}]
         schema = {"type": "object", "properties": {"x": {"type": "string"}}}

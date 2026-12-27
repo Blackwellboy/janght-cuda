@@ -485,6 +485,31 @@ static void test_muse_channel_and_tokenizer_json() {
     sess.next_mask(gen, mask);
     CHECK(sess.fsm().is_accepting());
     CHECK(bit_is_set(mask, sids.eot));
+    CHECK(bit_is_set(mask, sids.eos));
+    // EOM separates messages. If generation continues, a second message
+    // would append unchecked text to the completed JSON value.
+    CHECK(!bit_is_set(mask, sids.eom));
+
+    MuseConstrainedSession stop_at_eom(vocab, sp, &cache, prompt, {sids.eot, sids.eos, sids.eom});
+    stop_at_eom.next_mask(gen, mask);
+    CHECK(bit_is_set(mask, sids.eom));
+    sess.next_mask(gen, mask);
+    CHECK(!bit_is_set(mask, sids.eom));
+
+    // Offer a tool. Its own body is free, but a second visible message
+    // cannot append prose or start another JSON value.
+    MuseConstrainedSession tools(vocab, sp, &cache, prompt, {sids.eot, sids.eos}, true);
+    tools.next_mask(gen, mask);
+    CHECK(bit_is_set(mask, sids.eom));
+    gen.insert(gen.end(), {sids.eom, sids.start, 136, ' ', 't', 'o', '=', 'f', sids.message});
+    tools.next_mask(gen, mask);
+    CHECK(tools.phase() == MuseConstrainedSession::ChannelPhase::SkipChannel);
+    CHECK(mask.empty());
+    gen.insert(gen.end(), {'{', '}', sids.eom, sids.start, 136, 135, sids.message});
+    tools.next_mask(gen, mask);
+    CHECK(bit_is_set(mask, sids.eot));
+    CHECK(!bit_is_set(mask, 'x'));
+    CHECK(!bit_is_set(mask, '{'));
 
     // 2. Direct prompt (no <|start|>) -> JsonActive immediately!
     MuseConstrainedSession direct_sess(vocab, sp, &cache, {'h', 'i'}, {sids.eot, sids.eos});
