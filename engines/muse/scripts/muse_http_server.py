@@ -102,8 +102,7 @@ def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any
             return val
     if expected_type == "number":
         try:
-            f = float(stripped)
-            return int(f) if f.is_integer() and "." not in stripped and "e" not in stripped.lower() else f
+            return int(stripped) if ("." not in stripped and "e" not in stripped.lower()) else float(stripped)
         except ValueError:
             return val
     if expected_type in ("object", "array"):
