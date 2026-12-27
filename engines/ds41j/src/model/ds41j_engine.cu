@@ -88,6 +88,12 @@ static int uma_batch_rows(int world_size) {
     }();
     return env_cap > 0 ? env_cap : (world_size >= 4 ? 128 : (world_size >= 2 ? 160 : 64));
 }
+// DS41J_PF_RS_FP8: send 8-bit (1) or 16-bit (0) values between the Sparks while reading long pieces.
+// Two Sparks default to 16-bit: shorter pieces always use it, so a chat read in other pieces keeps its reply.
+static bool pf_rs_fp8(int world_size) {
+    static const char* const e = std::getenv("DS41J_PF_RS_FP8");
+    return (e && *e) ? std::atoi(e) != 0 : world_size != 2;
+}
 static int prefill_align() {
     static const int v = [] {
         const char* e = std::getenv("DS41J_PF_ALIGN");
@@ -2148,11 +2154,7 @@ void Engine::forward_chunk(
             const bool is_kv_or_idx = is_kv_src_layer(l) || is_idx_src_layer(l);
             const bool own_heads  = !full_attn_.empty();
             const bool own_shared = own_heads && own_shared_;
-            static const bool pf_rs_fp8_en = []() {
-                const char* e = std::getenv("DS41J_PF_RS_FP8");
-                if (e && *e) return std::atoi(e) != 0;
-                return true;
-            }();
+            const bool pf_rs_fp8_en = pf_rs_fp8(W);
             const bool use_rs_fp8 = pf_rs_fp8_en && weights_.is_uma &&
                                     (comm_.is_roce_tp4() || (W == 2 && comm_.ring_active())) &&
                                     ((static_cast<size_t>(M_h_loc) * kHiddenSize) & 2047ULL) == 0ULL;
@@ -3619,7 +3621,7 @@ void Engine::forward_chunk(
             const bool dec_use_rs_fp8 = weights_.is_uma &&
                                         (comm_.is_roce_tp4() || (W == 2 && comm_.ring_active())) &&
                                         ((static_cast<size_t>(M_cur_loc) * kHiddenSize) & 2047ULL) == 0ULL &&
-                                        (std::getenv("DS41J_PF_RS_FP8") == nullptr || std::atoi(std::getenv("DS41J_PF_RS_FP8")) != 0);
+                                        pf_rs_fp8(W);
             t_start();
             sb_pack_u4(d_branch_, d_x_norm_, n_sb, static_cast<int>((kHiddenSize * sizeof(__nv_bfloat16)) >> 4));
             if (dec_use_rs_fp8) {
@@ -3820,7 +3822,7 @@ void Engine::forward_chunk(
             const bool dec_use_rs_fp8 = weights_.is_uma &&
                                         (comm_.is_roce_tp4() || (W == 2 && comm_.ring_active())) &&
                                         ((static_cast<size_t>(M_cur_loc) * kHiddenSize) & 2047ULL) == 0ULL &&
-                                        (std::getenv("DS41J_PF_RS_FP8") == nullptr || std::atoi(std::getenv("DS41J_PF_RS_FP8")) != 0);
+                                        pf_rs_fp8(W);
             t_start();
             if (dec_use_rs_fp8) {
                 comm_.reduce_scatter_bf16_fp8(d_branch_, d_x_norm_, static_cast<size_t>(M_cur_loc) * kHiddenSize, stream_);
