@@ -1245,6 +1245,44 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     drv.shutdown();
 }
 
+#[tokio::test]
+async fn test_streamed_messages_around_a_tool_call_have_distinct_ids() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let tokens = tok.encode_with_specials(concat!(
+        "Check stock.</think>Looking it up.",
+        "<｜DSML｜ calls><｜DSML｜ invoke name=\"stock\">",
+        "<｜DSML｜ parameter name=\"item\" string=\"true\">lamp</｜DSML｜ parameter>",
+        "</｜DSML｜ invoke></｜DSML｜ calls>One moment."
+    ));
+    let drv = EngineDriver::spawn_with_tuning(ScriptedBackend::new(tokens, true), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let req = json!({
+        "input": "Any lamps left?", "stream": true,
+        "tools": [{"type": "function", "name": "stock", "parameters": {"type": "object"}}]
+    });
+    let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+    assert_eq!(code, 200, "{body}");
+    let events: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap()).collect();
+    let response = &events.last().unwrap()["response"];
+    let output = &response["output"];
+    assert_eq!(output[1]["content"][0]["text"], "Looking it up.");
+    assert_eq!(output[2]["type"], "function_call");
+    assert_eq!(output[3]["content"][0]["text"], "One moment.");
+    assert_ne!(output[1]["id"], output[3]["id"]);
+    for i in [1, 3] {
+        for event in events.iter().filter(|e| e["output_index"] == i) {
+            let id = event.get("item_id").unwrap_or(&event["item"]["id"]);
+            assert_eq!(id, &output[i]["id"], "{event}");
+        }
+    }
+    let path = format!("/v1/responses/{}", response["id"].as_str().unwrap());
+    let (code, _, stored) = get_path(&st, &path, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(&serde_json::from_str::<Value>(&stored).unwrap()["output"], output);
+    drv.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_a_call_cut_off_by_the_limit_is_returned_as_text() {
     let tok = ModelTokenizer::builtin_fallback();
