@@ -311,11 +311,27 @@ static void saved_chats() {
     }
 }
 
+// Text that repeats is copied without the drafter. The newest word is not in the history yet.
+static void copy() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    Ling33Engine e;
+    e.init(config(0, 1));
+    std::vector<int32_t> seen{6, 7, 8, 9, 10, 11, 12, 13, 20, 21, 22, 6, 7, 8, 9, 10, 11, 12}, out;
+    uint64_t seed = 42;
+    e.dspark_propose(13, seen, 3, 0.0f, 1.0f, seed, out, nullptr);
+    check(out == std::vector<int32_t>({20, 21, 22}) && drafts.empty(), "a repeated text is copied");
+    seen[11] = 14;
+    e.dspark_propose(13, seen, 3, 0.0f, 1.0f, seed, out, nullptr);
+    check(!drafts.empty(), "a shorter repeat is left to the drafter");
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
+    else if (name == "copy") copy();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

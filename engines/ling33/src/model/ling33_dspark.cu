@@ -171,15 +171,16 @@ static int skeleton_sam_match(const std::vector<int32_t>& history, int32_t ancho
     const int n = static_cast<int>(history.size());
     if (n < 6 || max_k <= 0) return 0;
     const int scan_beg = std::max(0, n - 4096);
-    int best_len = 0, best_pos = -1;
+    int best_pos = -1;
     for (int i = n - 2; i >= scan_beg + 2; --i) {
         if (history[i] != anchor) continue;
         int m = 1;
-        while (m < 8 && (i - m) >= 0 && (n - 1 - m) >= 0 && history[i - m] == history[n - 1 - m]) ++m;
-        if (m >= 4 && m > best_len && i + 1 < n) {
-            best_len = m;
+        // The anchor has been emitted but is not yet in committed history.
+        while (m < 8 && i >= m && history[i - m] == history[n - m]) ++m;
+        // Shorter repeats are common in new code and mostly go on differently; the drafter does better there.
+        if (m == 8) {
             best_pos = i + 1;
-            if (best_len >= 6) break;
+            break;
         }
     }
     if (best_pos < 0) return 0;
