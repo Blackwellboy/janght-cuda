@@ -1684,3 +1684,53 @@ async fn test_queued_disconnect_skips_submit() {
     drv.shutdown();
     assert_eq!(backend.submits.load(Relaxed), 3, "submitted a disconnected prompt");
 }
+
+#[tokio::test]
+async fn test_assistant_prefill_keeps_the_start_of_the_continuation() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(Vec::new(), true);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    for (prefix, reply) in [("There are", " four left."), ("def double(x):", "\n    return x * 2")] {
+        backend.inner.lock().unwrap().planned_tokens = tok.encode_literal(reply);
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let chat = path == "/v1/chat/completions";
+            let mut req = json!({"max_tokens": 64, "messages": [
+                {"role":"user", "content":"Finish this."},
+                {"role":"assistant", "content":prefix}
+            ]});
+            if chat {
+                req["messages"][1]["prefix"] = json!(true);
+            }
+            let (code, _, body) = post_json(&st, path, &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let whole: Value = serde_json::from_str(&body).unwrap();
+            let text = if chat { &whole["choices"][0]["message"]["content"] } else { &whole["content"][0]["text"] };
+
+            req["stream"] = json!(true);
+            let (code, _, body) = post_json(&st, path, &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let mut streamed = String::new();
+            for data in body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+                let event: Value = serde_json::from_str(data).unwrap();
+                let delta = if chat { &event["choices"][0]["delta"]["content"] } else { &event["delta"]["text"] };
+                streamed.push_str(delta.as_str().unwrap_or(""));
+            }
+            assert_eq!((text.as_str().unwrap(), streamed.as_str()), (reply, reply), "{path} after {prefix}");
+        }
+    }
+
+    // Continuing a thought keeps its newline, but the answer still starts fresh.
+    backend.inner.lock().unwrap().planned_tokens = tok.encode_with_specials("\nStep 2</think>\nDone.");
+    let req = json!({"continue_final_message":true, "messages":[
+        {"role":"user", "content":"Finish this."},
+        {"role":"assistant", "reasoning_content":"Step 1", "content":""}
+    ]});
+    let (code, _, body) = post_json(&st, "/v1/chat/completions", &req, "").await;
+    assert_eq!(code, 200, "{body}");
+    let whole: Value = serde_json::from_str(&body).unwrap();
+    let msg = &whole["choices"][0]["message"];
+    assert_eq!(msg["reasoning_content"], "\nStep 2");
+    assert_eq!(msg["content"], "Done.");
+    drv.shutdown();
+}
