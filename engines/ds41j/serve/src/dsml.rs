@@ -303,7 +303,8 @@ pub struct StreamingDsmlParser {
     prose_started: bool,
     pending_prose_ws: String,
     next_tool_index: usize,
-    completed_tool_calls: usize,
+    /// Indices of the calls whose invoke was closed.
+    closed_calls: Vec<usize>,
     truncated_tool_call: bool,
     /// Bytes pushed so far, and where in them the calls that have not ended yet begin.
     pushed: usize,
@@ -326,7 +327,7 @@ impl StreamingDsmlParser {
             prose_started: false,
             pending_prose_ws: String::new(),
             next_tool_index: 0,
-            completed_tool_calls: 0,
+            closed_calls: Vec::new(),
             truncated_tool_call: false,
             pushed: 0,
             unfinished_from: None,
@@ -335,7 +336,7 @@ impl StreamingDsmlParser {
     }
 
     pub fn completed_tool_calls(&self) -> usize {
-        self.completed_tool_calls
+        self.closed_calls.len()
     }
 
     /// Is what comes next ordinary answer text, not part of a thought or of a block of calls?
@@ -595,7 +596,7 @@ impl StreamingDsmlParser {
                             json_delta: "}".to_string(),
                         });
                         out.push(StreamEvent::ToolEnd { index });
-                        self.completed_tool_calls += 1;
+                        self.closed_calls.push(index);
                         self.unfinished_from = Some(self.pushed - self.buf.len());
                         self.mode = if std::mem::take(&mut self.suspect_value) {
                             ParserMode::DiscardAfterCall
@@ -883,10 +884,11 @@ pub fn parse_assistant_output(
             StreamEvent::ToolArgsDelta { json_delta, .. } => {
                 cur_tool_args.push_str(&json_delta);
             }
-            StreamEvent::ToolEnd { .. } => {
+            StreamEvent::ToolEnd { index } => {
                 if let Some(name) = cur_tool_name.take() {
                     // Only include complete tool calls whose JSON object closed cleanly.
-                    if cur_tool_args.starts_with('{')
+                    if parser.closed_calls.contains(&index)
+                        && cur_tool_args.starts_with('{')
                         && cur_tool_args.ends_with('}')
                         && serde_json::from_str::<serde_json::Value>(&cur_tool_args).is_ok()
                     {

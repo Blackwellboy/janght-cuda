@@ -1262,6 +1262,8 @@ async fn test_a_call_cut_off_by_the_limit_is_returned_as_text() {
     let first = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">one</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
     let cut = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">a long unfinished file";
     let cut_list = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"lines\" string=\"false\">[\"one\", \"tw";
+    // The stray brace makes the arguments whole JSON, but the call never ended.
+    let cut_brace = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"lines\" string=\"false\">1}";
     let close = "\n</｜DSML｜ calls>";
     let backend = ScriptedBackend::new(Vec::new(), false);
     let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
@@ -1273,6 +1275,7 @@ async fn test_a_call_cut_off_by_the_limit_is_returned_as_text() {
     let cases = [
         (format!("{open}{cut}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut}"), true),
         (format!("{open}{cut_list}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut_list}"), true),
+        (format!("{open}{cut_brace}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut_brace}"), true),
         (format!("{open}{first}\n{cut}"), 1, format!("Two files.\n\n{cut}"), true),
         (format!("{open}{first}{close}"), 1, "Two files.".to_string(), false),
         // Only the closing tag is missing: nothing to show
