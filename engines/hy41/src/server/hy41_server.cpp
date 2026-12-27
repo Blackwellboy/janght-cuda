@@ -997,6 +997,8 @@ static void handle_client(int cfd, ServerState& st) {
         sp.max_tokens = static_cast<int>(extract_json_num(body, "max_completion_tokens",
                                                           extract_json_num(body, "max_tokens", 512)));
     }
+    if (is_chat && sp.max_tokens == 0) return refuse("max_tokens or max_completion_tokens must not be 0");
+    if ((is_chat || is_comp) && sp.max_tokens < 0) sp.max_tokens = st.engine.max_seq_len(); // -1 = no limit, as in ling33
     sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
     sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
     sp.top_k       = static_cast<int>(extract_json_num(body, "top_k", -1));
@@ -1156,6 +1158,24 @@ static void handle_client(int cfd, ServerState& st) {
     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
     std::vector<int32_t> out_ids;
     StepTiming tm{};
+
+    // A zero-token text completion needs the prompt count but no generation.
+    if (is_comp && sp.max_tokens == 0) {
+        const auto count = std::to_string(prompt_ids.size());
+        const auto text = extract_json_bool(body, "echo", false) ? json_escape(prompt_str) : "";
+        const std::string reply = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
+            json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" + text +
+            "\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":" + count +
+            ",\"completion_tokens\":0,\"total_tokens\":" + count + "}}";
+        if (stream) {
+            send_sse_headers(cfd);
+            const auto frames = "data: " + reply + "\n\ndata: [DONE]\n\n";
+            send_all(cfd, frames.data(), frames.size());
+        } else {
+            send_http(cfd, 200, "application/json", reply);
+        }
+        return;
+    }
 
     const bool thinking = !is_comp && reasoning_effort != "no_think"; // prompt ends in <think:opensource>
 
