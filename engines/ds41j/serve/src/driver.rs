@@ -238,6 +238,7 @@ impl EngineBackend for DynamicEngine {
 }
 
 struct SubmitCommand {
+    peer_closed: Option<crate::http::QueuedPeerCheck>,
     spec: crate::ffi::SubmitSpec,
     prompt_tokens: Vec<i32>,
     images: Vec<PreparedImage>,
@@ -429,10 +430,21 @@ impl EngineDriver {
 
     pub fn submit_with_masker(
         &self,
+        spec: crate::ffi::SubmitSpec,
+        prompt_tokens: Vec<i32>,
+        images: Vec<PreparedImage>,
+        masker: Option<Box<ConstrainedMasker>>,
+    ) -> Result<SubmitAck, i32> {
+        self.submit_checked(spec, prompt_tokens, images, masker, None)
+    }
+
+    pub(crate) fn submit_checked(
+        &self,
         mut spec: crate::ffi::SubmitSpec,
         prompt_tokens: Vec<i32>,
         images: Vec<PreparedImage>,
         masker: Option<Box<ConstrainedMasker>>,
+        peer_closed: Option<crate::http::QueuedPeerCheck>,
     ) -> Result<SubmitAck, i32> {
         check_memory_floor()?;
         if self.shutting_down.load(Ordering::Acquire) {
@@ -453,6 +465,7 @@ impl EngineDriver {
                 return Err(JANGHT_ERR_INTERNAL);
             }
             q.submits.push(SubmitCommand {
+                peer_closed,
                 spec,
                 prompt_tokens,
                 images,
@@ -702,6 +715,11 @@ fn driver_loop<B: EngineBackend>(
             if stop_now || faulted.load(Ordering::Acquire) {
                 let rc = fault_rc.lock().map(|g| *g).unwrap_or(JANGHT_ERR_INTERNAL);
                 let _ = sub.reply.send(Err(rc));
+                continue;
+            }
+            // The HTTP task cannot poll its socket until submit returns.
+            if sub.peer_closed.take().is_some_and(|closed| closed()) {
+                let _ = sub.reply.send(Err(JANGHT_ERR_INTERNAL));
                 continue;
             }
             let c_imgs: Vec<JanghtImageC> = sub
