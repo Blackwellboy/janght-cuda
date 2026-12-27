@@ -143,7 +143,8 @@ PYTHON
       fi
     done
     echo ""
-    echo "Warning: Still starting. Check $LOG_DIR/rank0.log and $LOG_DIR/http.log" >&2
+    echo "Timed out waiting for local Muse. It may still be starting. Check $LOG_DIR/rank0.log and $LOG_DIR/http.log" >&2
+    exit 1
   fi
   exit 0
 fi
