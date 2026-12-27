@@ -349,8 +349,9 @@ void launch_dspark_markov_add(
     const uint16_t*      d_markov_w2,  // [vocab_loc, 256]
     int M, int vocab_loc, cudaStream_t stream);
 
-// Zero-Sync Fused VanillaMarkov + Argmax step (TP=1): reads d_base_logits[vocab] + markov_w1[d_prev_tok[0]] @ markov_w2
-// and writes argmax token directly into d_next_tok[0] on GPU without D2D copy or host sync!
+// Zero-Sync Fused VanillaMarkov + Argmax step (TP=1 & TP=2!):
+// If d_out_pair != nullptr: writes 8-byte {float val, int32_t id} for GPU-direct TP=2 ring reduction!
+// Otherwise writes winning int32_t token directly into d_next_tok[0].
 void launch_dspark_markov_argmax_fused(
     const float*         d_base_logits, // [vocab_loc]
     const int32_t*       d_prev_tok,    // [1] device ptr
@@ -358,8 +359,9 @@ void launch_dspark_markov_argmax_fused(
     const uint16_t*      d_markov_w2,   // [vocab_loc, 256]
     float*               d_part_val,    // [192]
     int32_t*             d_part_id,     // [192]
-    int32_t*             d_next_tok,    // [1] device ptr
-    int vocab_loc, int vocab_start, cudaStream_t stream);
+    int32_t*             d_next_tok,    // [1] device ptr (used if d_out_pair == nullptr)
+    int vocab_loc, int vocab_start, cudaStream_t stream,
+    void*                d_out_pair = nullptr);
 
 // DSparkConfidenceHead: sigmoid(dot(pre_norm_h, conf_proj[:4096]) + dot(markov_emb, conf_proj[4096:]) + conf_bias)
 void launch_dspark_confidence(

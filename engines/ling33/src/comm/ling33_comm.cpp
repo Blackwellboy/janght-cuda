@@ -610,9 +610,21 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     }
     LING33_CUDA_CHECK(cudaHostAlloc(&h_ring_ctrl_, sizeof(CommRingCtrl), cudaHostAllocMapped));
     std::memset(h_ring_ctrl_, 0, sizeof(CommRingCtrl));
+    {
+        auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
+        for (int s = 0; s < kRoceSlots; ++s) {
+            ctrl->d_send_ptrs[s] = d_send_[s];
+            ctrl->d_recv_ptrs[s] = d_recv_[s];
+        }
+    }
     LING33_CUDA_CHECK(cudaHostGetDevicePointer(&d_ring_ctrl_, h_ring_ctrl_, 0));
     LING33_CUDA_CHECK(cudaMalloc(&d_ring_bar_, 2 * sizeof(uint32_t)));
     LING33_CUDA_CHECK(cudaMemset(d_ring_bar_, 0, 2 * sizeof(uint32_t)));
+    LING33_CUDA_CHECK(cudaStreamCreateWithFlags(&comm_stream_, cudaStreamNonBlocking));
+    for (int s = 0; s < kRoceSlots; ++s) {
+        LING33_CUDA_CHECK(cudaEventCreateWithFlags(&ev_send_ready_[s], cudaEventDisableTiming));
+        LING33_CUDA_CHECK(cudaEventCreateWithFlags(&ev_recv_done_[s],  cudaEventDisableTiming));
+    }
 
     impl_->tcp_fd = tcp_bootstrap_connect(rank_, cfg.peer_ip, cfg.tcp_port, err);
     if (impl_->tcp_fd < 0) return false;
@@ -717,6 +729,11 @@ void DirectComm::destroy() {
     }
     if (h_ring_ctrl_) { cudaFreeHost(h_ring_ctrl_); h_ring_ctrl_ = d_ring_ctrl_ = nullptr; }
     if (d_ring_bar_)  { cudaFree(d_ring_bar_); d_ring_bar_ = nullptr; }
+    for (int s = 0; s < kRoceSlots; ++s) {
+        if (ev_send_ready_[s]) { cudaEventDestroy(ev_send_ready_[s]); ev_send_ready_[s] = nullptr; }
+        if (ev_recv_done_[s])  { cudaEventDestroy(ev_recv_done_[s]);  ev_recv_done_[s]  = nullptr; }
+    }
+    if (comm_stream_) { cudaStreamDestroy(comm_stream_); comm_stream_ = nullptr; }
 }
 
 bool DirectComm::ring_wait_idle() {
@@ -734,6 +751,8 @@ bool DirectComm::mbox_on() const { return ctrl_rdma_ && num_rails_ > 0 && world_
 bool DirectComm::mbox_send(const void* buf, size_t nbytes) {
 #ifdef LING33_HAS_IBVERBS
     if (!mbox_on() || nbytes > kMboxPayload) return false;
+    // Ensure background ring_thread is idle before main thread posts on lockless TD QP rails[0]
+    if (ring_active_ && !ring_wait_idle()) return false;
     const size_t idx = static_cast<size_t>((mbox_seq_ - 1ULL) % kMboxEntries);
     const size_t off = kMboxOff + idx * kMboxEntry;
     uint8_t* dst = static_cast<uint8_t*>(h_small_send_[0]) + off;
@@ -808,6 +827,41 @@ bool DirectComm::bcast_step(void* buf, size_t nbytes) { return bcast_ctrl(buf, n
 
 bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nbytes) {
     if (world_size_ <= 1 || nbytes == 0) return true;
+#ifdef LING33_HAS_IBVERBS
+    constexpr size_t kExchSlots   = 16ULL;
+    constexpr size_t kExchEntry   = 4096ULL; // 16 * 4096 = 65536 == kRoceSmallBytes (slot 1!)
+    constexpr size_t kExchPayload = kExchEntry - sizeof(MboxHead);
+    if (mbox_on() && nbytes <= kExchPayload) {
+        if (ring_active_ && !ring_wait_idle()) return false;
+        const uint64_t want = exch_seq_++;
+        const size_t idx = static_cast<size_t>((want - 1ULL) % kExchSlots);
+        const size_t off = idx * kExchEntry;
+        uint8_t* dst = static_cast<uint8_t*>(h_small_send_[1]) + off;
+        MboxHead sh{want, 0ULL, static_cast<uint32_t>(nbytes), 0u};
+        std::memcpy(dst + sizeof(MboxHead), send_buf, nbytes);
+        sh.sum = mbox_sum(sh, dst + sizeof(MboxHead));
+        std::memcpy(dst, &sh, sizeof(MboxHead));
+        dma_fence();
+        if (!impl_->rails[0].post_write_small_at(1, off, sizeof(MboxHead) + nbytes)) return false;
+
+        volatile uint8_t* src = static_cast<volatile uint8_t*>(h_small_recv_[1]) + off;
+        uint8_t tmp[kExchPayload];
+        while (true) {
+            MboxHead rh{};
+            std::memcpy(&rh, const_cast<const uint8_t*>(src), sizeof(MboxHead));
+            if (rh.seq == want && rh.len == static_cast<uint32_t>(nbytes)) {
+                dma_fence();
+                std::memcpy(tmp, const_cast<const uint8_t*>(src) + sizeof(MboxHead), nbytes);
+                if (mbox_sum(rh, tmp) == rh.sum) {
+                    std::memcpy(recv_buf, tmp, nbytes);
+                    return true;
+                }
+            }
+            if (impl_->closing.load(std::memory_order_acquire)) return false;
+            cpu_relax();
+        }
+    }
+#endif
     if (rank_ == 0) {
         return send_exact(impl_->tcp_fd, send_buf, nbytes) && recv_exact(impl_->tcp_fd, recv_buf, nbytes);
     } else {

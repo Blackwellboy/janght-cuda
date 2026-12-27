@@ -251,73 +251,10 @@ void k_kda_step_smem(
 }
 
 // ============================================================================
-// 2. M > 16 LOSSLESS CHUNKWISE PARALLEL WY/UT PREFILL (BT = 32!)
-//    Algebraically identical to step-by-step recurrence; keeps S[128, 64]
-//    100% resident in 48.25 KiB SMEM (2 CTAs/SM!) across ALL chunks!
+// 2. M > 16 LOSSLESS CHUNKWISE PARALLEL WY/UT PREFILL (BT = 16, FUSED CONV1D!)
+//    Algebraically identical to step-by-step recurrence; keeps S[128, 32]
+//    100% resident in 23 KiB SMEM (4 CTAs/SM!) across ALL chunks!
 // ============================================================================
-
-// Kernel 2a: M-tiled parallel depthwise conv1d (k=4, SiLU) across 128-token chunks!
-//            100% bitwise identical to serial conv1d, 10x faster (1024 CTAs at M=4096)!
-__global__ __launch_bounds__(256, 4)
-void k_kda_prefill_conv(
-    const __nv_bfloat16* __restrict__ qkvfgb,
-    const uint16_t*      __restrict__ q_conv_w,
-    const uint16_t*      __restrict__ k_conv_w,
-    const uint16_t*      __restrict__ v_conv_w,
-    const __nv_bfloat16* __restrict__ conv_q,
-    const __nv_bfloat16* __restrict__ conv_k,
-    const __nv_bfloat16* __restrict__ conv_v,
-    __nv_bfloat16*       __restrict__ q_conv_out,
-    __nv_bfloat16*       __restrict__ k_conv_out,
-    __nv_bfloat16*       __restrict__ v_conv_out,
-    int M, int h_loc)
-{
-    const int dim_loc = h_loc * kKdaD;
-    const int ch = blockIdx.x * 256 + threadIdx.x;
-    if (ch >= dim_loc) return;
-
-    const int m_beg = blockIdx.y * 128;
-    const int m_end = min(M, m_beg + 128);
-    if (m_beg >= M) return;
-
-    const int stride = 5 * dim_loc + h_loc;
-    const auto* qw = reinterpret_cast<const __nv_bfloat16*>(q_conv_w) + static_cast<size_t>(ch) * 4;
-    const auto* kw = reinterpret_cast<const __nv_bfloat16*>(k_conv_w) + static_cast<size_t>(ch) * 4;
-    const auto* vw = reinterpret_cast<const __nv_bfloat16*>(v_conv_w) + static_cast<size_t>(ch) * 4;
-    const float qw0 = __bfloat162float(__ldg(&qw[0])), qw1 = __bfloat162float(__ldg(&qw[1])), qw2 = __bfloat162float(__ldg(&qw[2])), qw3 = __bfloat162float(__ldg(&qw[3]));
-    const float kw0 = __bfloat162float(__ldg(&kw[0])), kw1 = __bfloat162float(__ldg(&kw[1])), kw2 = __bfloat162float(__ldg(&kw[2])), kw3 = __bfloat162float(__ldg(&kw[3]));
-    const float vw0 = __bfloat162float(__ldg(&vw[0])), vw1 = __bfloat162float(__ldg(&vw[1])), vw2 = __bfloat162float(__ldg(&vw[2])), vw3 = __bfloat162float(__ldg(&vw[3]));
-
-    auto load_hist = [&](int idx, int off_plane, const __nv_bfloat16* prev_buf) -> float {
-        if (idx < 0) return __bfloat162float(__ldg(&prev_buf[ch * 3 + (idx + 3)]));
-        return __bfloat162float(__ldg(&qkvfgb[static_cast<size_t>(idx) * stride + off_plane + ch]));
-    };
-
-    float cq0 = load_hist(m_beg - 3, 0 * dim_loc, conv_q);
-    float cq1 = load_hist(m_beg - 2, 0 * dim_loc, conv_q);
-    float cq2 = load_hist(m_beg - 1, 0 * dim_loc, conv_q);
-    float ck0 = load_hist(m_beg - 3, 1 * dim_loc, conv_k);
-    float ck1 = load_hist(m_beg - 2, 1 * dim_loc, conv_k);
-    float ck2 = load_hist(m_beg - 1, 1 * dim_loc, conv_k);
-    float cv0 = load_hist(m_beg - 3, 2 * dim_loc, conv_v);
-    float cv1 = load_hist(m_beg - 2, 2 * dim_loc, conv_v);
-    float cv2 = load_hist(m_beg - 1, 2 * dim_loc, conv_v);
-
-    for (int m = m_beg; m < m_end; ++m) {
-        const __nv_bfloat16* row = qkvfgb + static_cast<size_t>(m) * stride;
-        const float qr = __bfloat162float(__ldg(&row[0 * dim_loc + ch]));
-        const float kr = __bfloat162float(__ldg(&row[1 * dim_loc + ch]));
-        const float vr = __bfloat162float(__ldg(&row[2 * dim_loc + ch]));
-
-        const size_t dst = static_cast<size_t>(m) * dim_loc + ch;
-        q_conv_out[dst] = __float2bfloat16_rn(silu_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, qr * qw3)))));
-        k_conv_out[dst] = __float2bfloat16_rn(silu_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, kr * kw3)))));
-        v_conv_out[dst] = __float2bfloat16_rn(silu_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, vr * vw3)))));
-        cq0 = cq1; cq1 = cq2; cq2 = qr;
-        ck0 = ck1; ck1 = ck2; ck2 = kr;
-        cv0 = cv1; cv1 = cv2; cv2 = vr;
-    }
-}
 
 // Kernel 2a-tail: Race-free rolling conv state update from last 3 tokens of chunk (M > 16)
 __global__ __launch_bounds__(256, 4)
@@ -341,17 +278,34 @@ void k_kda_conv_save_tail(
     }
 }
 
-// Kernel 2b: 100% BLACKWELL BF16 TENSOR-CORE WY/UT STAGE 1 (BT = 16, g_mid SHIFTED!)
-//   - |g[i,d] - 0.5*g_last[d]| <= 40.0 ALWAYS -> exp(+-40)=2.35e17, ZERO overflow/underflow!
-//   - Step 2 (Attn & -A): 8x mma.m16n8k16.f32.bf16 across 4 warps (ZERO inner expf!)
-//   - Step 4 (W & U):     8x mma.m16n8k16.f32.bf16 across 4 warps (ZERO scalar matmul!)
-//   - 40 KiB static SMEM -> 2 CTAs/SM (96 concurrent CTAs!), 0 spills!
-__global__ __launch_bounds__(128, 2)
+// Kernel 2b: FUSED CONV1D(k=4, SiLU) + BLACKWELL BF16 TENSOR-CORE WY/UT STAGE 1 (BT = 16!)
+//   - Eliminates separate k_kda_prefill_conv kernel & 200 MB/layer q/k/v_conv DRAM roundtrip!
+//   - Thread-private registers rq[16], rk[16], rg[16] drop SMEM from 39.4 KiB -> 19.1 KiB (4 CTAs/SM!)
+//   - Packed block_sum2_128 halves Step-1 sync barriers (64 -> 32) & reuses e_mid*ep (3x fewer expf!)
+__device__ __forceinline__ void block_sum2_128(float v0, float v1, float& out0, float& out1) {
+    __shared__ float sm0[4], sm1[4];
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    v0 = warp_sum(v0);
+    v1 = warp_sum(v1);
+    if (lane == 0) { sm0[wid] = v0; sm1[wid] = v1; }
+    __syncthreads();
+    float t0 = (lane < 4) ? sm0[lane] : 0.0f;
+    float t1 = (lane < 4) ? sm1[lane] : 0.0f;
+    out0 = warp_sum(t0);
+    out1 = warp_sum(t1);
+    __syncthreads();
+}
+
+__global__ __launch_bounds__(128, 4)
 void k_kda_wy_stage1(
     const __nv_bfloat16* __restrict__ qkvfgb,
-    const __nv_bfloat16* __restrict__ q_conv,
-    const __nv_bfloat16* __restrict__ k_conv,
-    const __nv_bfloat16* __restrict__ v_conv,
+    const uint16_t*      __restrict__ q_conv_w,
+    const uint16_t*      __restrict__ k_conv_w,
+    const uint16_t*      __restrict__ v_conv_w,
+    const __nv_bfloat16* __restrict__ conv_q,
+    const __nv_bfloat16* __restrict__ conv_k,
+    const __nv_bfloat16* __restrict__ conv_v,
     const float*         __restrict__ a_log,
     const float*         __restrict__ dt_bias,
     __nv_bfloat16*       __restrict__ w_out,      // [h_loc, n_chunks * 16, 128] BF16
@@ -379,60 +333,109 @@ void k_kda_wy_stage1(
     const float rate  = expf(__ldg(&a_log[h]));
     const float dtb   = __ldg(&dt_bias[ch]);
 
-    __shared__ float    s_q[kKdaBT * kKdaD];  //  8,192 B
-    __shared__ float    s_k[kKdaBT * kKdaD];  //  8,192 B
-    __shared__ float    s_g[kKdaBT * kKdaD];  //  8,192 B
-    __shared__ uint16_t s_qs[16][136];        //  4,352 B (Step 2: q*exp(g-gmid), Step 4: v_conv)
-    __shared__ uint16_t s_ks[16][136];        //  4,352 B (Step 2: k*exp(g-gmid), Step 4: k*exp(g))
-    __shared__ uint16_t s_ki[16][136];        //  4,352 B (Step 2: k*exp(gmid-g))
+    const auto* qw = reinterpret_cast<const __nv_bfloat16*>(q_conv_w) + static_cast<size_t>(ch) * 4;
+    const auto* kw = reinterpret_cast<const __nv_bfloat16*>(k_conv_w) + static_cast<size_t>(ch) * 4;
+    const auto* vw = reinterpret_cast<const __nv_bfloat16*>(v_conv_w) + static_cast<size_t>(ch) * 4;
+    const float qw0 = __bfloat162float(__ldg(&qw[0])), qw1 = __bfloat162float(__ldg(&qw[1])), qw2 = __bfloat162float(__ldg(&qw[2])), qw3 = __bfloat162float(__ldg(&qw[3]));
+    const float kw0 = __bfloat162float(__ldg(&kw[0])), kw1 = __bfloat162float(__ldg(&kw[1])), kw2 = __bfloat162float(__ldg(&kw[2])), kw3 = __bfloat162float(__ldg(&kw[3]));
+    const float vw0 = __bfloat162float(__ldg(&vw[0])), vw1 = __bfloat162float(__ldg(&vw[1])), vw2 = __bfloat162float(__ldg(&vw[2])), vw3 = __bfloat162float(__ldg(&vw[3]));
+
+    auto load_hist = [&](int idx, int off_plane, const __nv_bfloat16* prev_buf) -> float {
+        if (idx < 0) return __bfloat162float(__ldg(&prev_buf[ch * 3 + (idx + 3)]));
+        return __bfloat162float(__ldg(&qkvfgb[static_cast<size_t>(idx) * stride + off_plane + ch]));
+    };
+    float cq0 = load_hist(t0 - 3, 0 * dim_loc, conv_q);
+    float cq1 = load_hist(t0 - 2, 0 * dim_loc, conv_q);
+    float cq2 = load_hist(t0 - 1, 0 * dim_loc, conv_q);
+    float ck0 = load_hist(t0 - 3, 1 * dim_loc, conv_k);
+    float ck1 = load_hist(t0 - 2, 1 * dim_loc, conv_k);
+    float ck2 = load_hist(t0 - 1, 1 * dim_loc, conv_k);
+    float cv0 = load_hist(t0 - 3, 2 * dim_loc, conv_v);
+    float cv1 = load_hist(t0 - 2, 2 * dim_loc, conv_v);
+    float cv2 = load_hist(t0 - 1, 2 * dim_loc, conv_v);
+
+    __shared__ uint16_t s_qs[16][136];        //  4,352 B (Step 2: Q_s)
+    __shared__ uint16_t s_ks[16][136];        //  4,352 B (Step 2: K_s, Step 4: K_e)
+    __shared__ uint16_t s_ki[16][136];        //  4,352 B (Step 2: K_inv)
+    __shared__ uint16_t s_v [16][136];        //  4,352 B (Fused conv V -> Step 4 U!)
     __shared__ float    s_T[kKdaBT * kKdaBT]; //  1,024 B
-    __shared__ uint16_t s_Tb[16][20];         //    640 B (Step 4: BF16 T*beta)
-    __shared__ float    s_beta[kKdaBT];       //     64 B -> total 39,360 B <= 48 KiB (2 CTAs/SM!)
+    __shared__ uint16_t s_Tb[16][20];         //    640 B
+    __shared__ float    s_beta[kKdaBT];       //     64 B -> total 19,136 B (4 CTAs/SM!)
 
-    // Step 1: L2-norm q & k + cumsum g_cum within 16-token chunk
+    // Fully unrolled compile-time-indexed register arrays (ZERO local memory STL/LDL, ZERO spills!)
+    float rq[kKdaBT], rk[kKdaBT], rg[kKdaBT];
     float gc = 0.0f;
-    for (int i = 0; i < bt; ++i) {
-        const int t = t0 + i;
-        const size_t idx = static_cast<size_t>(t) * dim_loc + ch;
-        const float qv = __bfloat162float(__ldg(&q_conv[idx]));
-        const float kv = __bfloat162float(__ldg(&k_conv[idx]));
-        const float qn = rsqrtf(block_sum_128(qv * qv) + 1e-6f);
-        const float kn = rsqrtf(block_sum_128(kv * kv) + 1e-6f);
-        s_q[i * kKdaD + d] = (qv * qn) * kInvSqrt128;
-        s_k[i * kKdaD + d] = kv * kn;
 
-        const __nv_bfloat16* row = qkvfgb + static_cast<size_t>(t) * stride;
-        const float fv = __bfloat162float(__ldg(&row[3 * dim_loc + ch]));
-        gc += kKdaLowerBound * sigmoid_f32(rate * (fv + dtb));
-        s_g[i * kKdaD + d] = gc;
-        if (d == 0) s_beta[i] = sigmoid_f32(__bfloat162float(__ldg(&row[5 * dim_loc + h])));
+    // Step 1: Fused Conv1D(k=4, SiLU) + Packed L2-norm q & k + cumsum g_cum
+#pragma unroll
+    for (int i = 0; i < kKdaBT; ++i) {
+        float qv = 0.0f, kv = 0.0f;
+        if (i < bt) {
+            const __nv_bfloat16* row = qkvfgb + static_cast<size_t>(t0 + i) * stride;
+            const float qr = __bfloat162float(__ldg(&row[0 * dim_loc + ch]));
+            const float kr = __bfloat162float(__ldg(&row[1 * dim_loc + ch]));
+            const float vr = __bfloat162float(__ldg(&row[2 * dim_loc + ch]));
+            const float fv = __bfloat162float(__ldg(&row[3 * dim_loc + ch]));
+
+            qv = silu_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, qr * qw3))));
+            kv = silu_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, kr * kw3))));
+            const float vv = silu_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, vr * vw3))));
+            cq0 = cq1; cq1 = cq2; cq2 = qr;
+            ck0 = ck1; ck1 = ck2; ck2 = kr;
+            cv0 = cv1; cv1 = cv2; cv2 = vr;
+
+            const __nv_bfloat16 bvc = __float2bfloat16_rn(vv);
+            s_v[i][d] = *reinterpret_cast<const uint16_t*>(&bvc);
+
+            gc += kKdaLowerBound * sigmoid_f32(rate * (fv + dtb));
+            if (d == 0) s_beta[i] = sigmoid_f32(__bfloat162float(__ldg(&row[5 * dim_loc + h])));
+        }
+        float q_sq = 0.0f, k_sq = 0.0f;
+        block_sum2_128(qv * qv, kv * kv, q_sq, k_sq);
+        rq[i] = (qv * rsqrtf(q_sq + 1e-6f)) * kInvSqrt128;
+        rk[i] = kv * rsqrtf(k_sq + 1e-6f);
+        rg[i] = gc;
     }
     const float g_last = gc;
     const float g_mid  = 0.5f * g_last;
-    g_last_out[(static_cast<size_t>(h) * n_chunks + c) * kKdaD + d] = __expf(g_last);
+    const float e_mid  = __expf(g_mid);
+    g_last_out[(static_cast<size_t>(h) * n_chunks + c) * kKdaD + d] = e_mid * e_mid;
 
-    // Precompute g_mid-shifted BF16 matrices ONCE per token (ONLY 16 expf/thread instead of 136!)
+    // Precompute g_mid-shifted BF16 matrices + write q_dec & k_end in ONE pass (3x fewer expf!)
+    const size_t base = (static_cast<size_t>(h) * n_chunks + c) * (kKdaBT * kKdaD);
+    uint16_t r_ke[kKdaBT];
+#pragma unroll
     for (int i = 0; i < kKdaBT; ++i) {
+        const size_t dst = base + static_cast<size_t>(i) * kKdaD + d;
         if (i < bt) {
-            const float dg = s_g[i * kKdaD + d] - g_mid; // strictly in [-40, +40]!
+            const float dg = rg[i] - g_mid; // strictly in [-40, +40]!
             const float ep = __expf(dg);
             const float em = 1.0f / ep;
-            const __nv_bfloat16 bqs = __float2bfloat16_rn(s_q[i * kKdaD + d] * ep);
-            const __nv_bfloat16 bks = __float2bfloat16_rn(s_k[i * kKdaD + d] * ep);
-            const __nv_bfloat16 bki = __float2bfloat16_rn(s_k[i * kKdaD + d] * em);
+            const __nv_bfloat16 bqs = __float2bfloat16_rn(rq[i] * ep);
+            const __nv_bfloat16 bks = __float2bfloat16_rn(rk[i] * ep);
+            const __nv_bfloat16 bki = __float2bfloat16_rn(rk[i] * em);
             s_qs[i][d] = *reinterpret_cast<const uint16_t*>(&bqs);
             s_ks[i][d] = *reinterpret_cast<const uint16_t*>(&bks);
             s_ki[i][d] = *reinterpret_cast<const uint16_t*>(&bki);
+
+            const float eg = ep * e_mid;
+            q_dec_out[dst] = __float2bfloat16_rn(rq[i] * eg);
+            k_end_out[dst] = __float2bfloat16_rn(rk[i] * (em * e_mid));
+            const __nv_bfloat16 bke = __float2bfloat16_rn(rk[i] * eg);
+            r_ke[i] = *reinterpret_cast<const uint16_t*>(&bke);
         } else {
             s_qs[i][d] = 0u;
             s_ks[i][d] = 0u;
             s_ki[i][d] = 0u;
+            s_v [i][d] = 0u;
+            q_dec_out[dst] = __float2bfloat16_rn(0.0f);
+            k_end_out[dst] = __float2bfloat16_rn(0.0f);
+            r_ke[i] = 0u;
         }
     }
     __syncthreads();
 
-    // Step 2: 100% BF16 Tensor Core Attn[16,16] = tril(Q_s @ K_inv^T) AND -A[16,16] = strict_tril(-beta * K_s @ K_inv^T)!
-    //   Warps 0,1 compute Attn (n_off = 0, 8); Warps 2,3 compute T = I - A (n_off = 0, 8)!
+    // Step 2: 100% BF16 Tensor Core Attn[16,16] AND T = I - A
     {
         const bool is_t   = (warp >= 2);
         const int  n_off  = (warp & 1) * 8;
@@ -481,27 +484,9 @@ void k_kda_wy_stage1(
         __syncthreads();
     }
 
-    // Step 4: Write q_dec & k_end, pack BF16 T_beta[16,16], K_e[16,128], V[16,128], then TC MMA for W & U!
-    const size_t base = (static_cast<size_t>(h) * n_chunks + c) * (kKdaBT * kKdaD);
-    for (int i = 0; i < kKdaBT; ++i) {
-        const size_t dst = base + static_cast<size_t>(i) * kKdaD + d;
-        if (i < bt) {
-            const float gi = s_g[i * kKdaD + d];
-            const float eg = __expf(gi);
-            q_dec_out[dst] = __float2bfloat16_rn(s_q[i * kKdaD + d] * eg);
-            k_end_out[dst] = __float2bfloat16_rn(s_k[i * kKdaD + d] * __expf(g_last - gi));
-            const __nv_bfloat16 bke = __float2bfloat16_rn(s_k[i * kKdaD + d] * eg);
-            const __nv_bfloat16 bvc = __ldg(&v_conv[static_cast<size_t>(t0 + i) * dim_loc + ch]);
-            s_ks[i][d] = *reinterpret_cast<const uint16_t*>(&bke);
-            s_qs[i][d] = *reinterpret_cast<const uint16_t*>(&bvc);
-        } else {
-            q_dec_out[dst] = __float2bfloat16_rn(0.0f);
-            k_end_out[dst] = __float2bfloat16_rn(0.0f);
-            s_ks[i][d] = 0u;
-            s_qs[i][d] = 0u;
-        }
-    }
-    // Pack s_Tb[16][16] = (j <= i && i < bt) ? s_T[i, j] * s_beta[j] : 0 (2 elems/thread)
+    // Step 4: Write r_ke -> s_ks, pack BF16 T_beta[16,16], then TC MMA for W & U (zero extra expf/DRAM!)
+#pragma unroll
+    for (int i = 0; i < kKdaBT; ++i) s_ks[i][d] = r_ke[i];
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int idx = d + k * 128;
@@ -530,17 +515,17 @@ void k_kda_wy_stage1(
         *reinterpret_cast<uint32_t*>(w_out + base + (grp + 8) * kKdaD + oc) = pack_bf16x2(w2, w3);
 
         float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-        const uint32_t vb0 = static_cast<uint32_t>(s_qs[kr0][vc]) | (static_cast<uint32_t>(s_qs[kr0 + 1][vc]) << 16);
-        const uint32_t vb1 = static_cast<uint32_t>(s_qs[kr1][vc]) | (static_cast<uint32_t>(s_qs[kr1 + 1][vc]) << 16);
+        const uint32_t vb0 = static_cast<uint32_t>(s_v[kr0][vc]) | (static_cast<uint32_t>(s_v[kr0 + 1][vc]) << 16);
+        const uint32_t vb1 = static_cast<uint32_t>(s_v[kr1][vc]) | (static_cast<uint32_t>(s_v[kr1 + 1][vc]) << 16);
         mma_m16n8k16_bf16(u0, u1, u2, u3, ta0, ta1, ta2, ta3, vb0, vb1, 0.0f, 0.0f, 0.0f, 0.0f);
         *reinterpret_cast<uint32_t*>(u_out + base + grp * kKdaD + oc)       = pack_bf16x2(u0, u1);
         *reinterpret_cast<uint32_t*>(u_out + base + (grp + 8) * kKdaD + oc) = pack_bf16x2(u2, u3);
     }
 }
 
-// Kernel 2c: BLACKWELL BF16 TENSOR-CORE INTER-CHUNK RECURRENCE (BT = 16, mma.m16n8k16.f32.bf16!)
-//   41 KiB static SMEM = 2 CTAs/SM, FP32 S[128,64] resident across ALL chunks!
-__global__ __launch_bounds__(256, 2)
+// Kernel 2c: BLACKWELL BF16 TENSOR-CORE INTER-CHUNK RECURRENCE (BT = 16, 4x32-col V-tiles!)
+//   23 KiB static SMEM = 4 CTAs/SM, 128 CTAs on TP=2 (zero wave-tail idle!), FP32 S[128,32] resident!
+__global__ __launch_bounds__(128, 4)
 void k_kda_tc_recurrence(
     const __nv_bfloat16* __restrict__ w_in,       // [h_loc, n_chunks * 16, 128] BF16
     __nv_bfloat16*       __restrict__ u_inout,    // [h_loc, n_chunks * 16, 128] BF16 (in: U, out: O_raw!)
@@ -551,28 +536,28 @@ void k_kda_tc_recurrence(
     float*               __restrict__ ssm_state,  // [h_loc, 128, 128] FP32
     int n_chunks, int h_loc)
 {
-    const int vt = blockIdx.x; // 0..1 -> V cols [vt*64 .. vt*64+63]
+    const int vt = blockIdx.x; // 0..3 -> V cols [vt*32 .. vt*32+31]
     const int h  = blockIdx.y;
     if (h >= h_loc) return;
 
     const int tid  = threadIdx.x;
-    const int warp = tid >> 5;   // 0..7 -> local V cols [warp*8 .. warp*8+7]
+    const int warp = tid >> 5;   // 0..3 -> local V cols [warp*8 .. warp*8+7]
     const int lane = tid & 31;
     const int grp  = lane >> 2;  // 0..7
     const int t4   = lane & 3;   // 0..3
-    const int v_col0 = vt * 64;
+    const int v_col0 = vt * 32;
     const int w_col0 = warp * 8;
 
-    __shared__ float    s_S[128][65];     // 33,280 B FP32 exact state
+    __shared__ float    s_S[128][33];     // 16,896 B FP32 exact state
     __shared__ uint16_t s_mat[16][136];   //  4,352 B BF16 (reused for W, Q_dec, K_end)
-    __shared__ uint16_t s_vnew[16][68];   //  2,176 B BF16
+    __shared__ uint16_t s_vnew[16][36];   //  1,152 B BF16
     __shared__ uint16_t s_attn[16][20];   //    640 B BF16
-    __shared__ float    s_glast[128];     //    512 B FP32 -> total 41 KiB = 2 CTAs/SM!
+    __shared__ float    s_glast[128];     //    512 B FP32 -> total 23.0 KiB = 4 CTAs/SM!
 
     float* g_S = ssm_state + static_cast<size_t>(h) * (kKdaD * kKdaD);
-    for (int idx = tid; idx < 128 * 64; idx += 256) {
-        const int r = idx >> 6;
-        const int c = idx & 63;
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+        const int r = idx >> 5;
+        const int c = idx & 31;
         s_S[r][c] = g_S[r * kKdaD + v_col0 + c];
     }
     __syncthreads();
@@ -582,12 +567,14 @@ void k_kda_tc_recurrence(
     for (int c = 0; c < n_chunks; ++c) {
         const size_t c_off = h_base + static_cast<size_t>(c) * (kKdaBT * kKdaD);
 
-        // --- STEP 1: V_new[16, 64] = U[16, 64] - W[16, 128] @ S[128, 64] ---
+        // --- STEP 1: V_new[16, 32] = U[16, 32] - W[16, 128] @ S[128, 32] ---
         const uint4* w8 = reinterpret_cast<const uint4*>(w_in + c_off);
-        {
-            const int r  = tid >> 4;        // 0..15
-            const int c8 = (tid & 15) << 3; // 0, 8, ..., 120
-            *reinterpret_cast<uint4*>(&s_mat[r][c8]) = __ldg(&w8[tid]);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i  = tid + k * 128;
+            const int r  = i >> 4;        // 0..15
+            const int c8 = (i & 15) << 3; // 0, 8, ..., 120
+            *reinterpret_cast<uint4*>(&s_mat[r][c8]) = __ldg(&w8[i]);
         }
         __syncthreads();
 
@@ -613,15 +600,17 @@ void k_kda_tc_recurrence(
         *reinterpret_cast<uint32_t*>(&s_vnew[grp + 8][lc0]) = pack_bf16x2(v2, v3);
         __syncthreads();
 
-        // --- STEP 2: O[16, 64] = Q_dec[16, 128] @ S[128, 64] + Attn[16, 16] @ V_new[16, 64] ---
+        // --- STEP 2: O[16, 32] = Q_dec[16, 128] @ S[128, 32] + Attn[16, 16] @ V_new[16, 32] ---
         const uint4* q8 = reinterpret_cast<const uint4*>(q_dec_in + c_off);
-        {
-            const int r  = tid >> 4;
-            const int c8 = (tid & 15) << 3;
-            *reinterpret_cast<uint4*>(&s_mat[r][c8]) = __ldg(&q8[tid]);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i  = tid + k * 128;
+            const int r  = i >> 4;
+            const int c8 = (i & 15) << 3;
+            *reinterpret_cast<uint4*>(&s_mat[r][c8]) = __ldg(&q8[i]);
         }
-        const uint16_t* a_src = reinterpret_cast<const uint16_t*>(attn_in + (static_cast<size_t>(h) * n_chunks + c) * 256);
-        s_attn[tid >> 4][tid & 15] = __ldg(&a_src[tid]);
+        const uint32_t* a2 = reinterpret_cast<const uint32_t*>(attn_in + (static_cast<size_t>(h) * n_chunks + c) * 256);
+        *reinterpret_cast<uint32_t*>(&s_attn[tid >> 3][(tid & 7) << 1]) = __ldg(&a2[tid]);
         __syncthreads();
 
         d0 = 0.0f; d1 = 0.0f; d2 = 0.0f; d3 = 0.0f;
@@ -649,14 +638,16 @@ void k_kda_tc_recurrence(
         *reinterpret_cast<uint32_t*>(o_c + (grp + 8) * kKdaD + gc0) = pack_bf16x2(d2, d3);
         __syncthreads();
 
-        // --- STEP 3: S[128, 64] = diag(g_last) @ S + K_end^T[128, 16] @ V_new[16, 64] ---
+        // --- STEP 3: S[128, 32] = diag(g_last) @ S + K_end^T[128, 16] @ V_new[16, 32] ---
         const uint4* k8 = reinterpret_cast<const uint4*>(k_end_in + c_off);
-        {
-            const int r  = tid >> 4;
-            const int c8 = (tid & 15) << 3;
-            *reinterpret_cast<uint4*>(&s_mat[r][c8]) = __ldg(&k8[tid]);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i  = tid + k * 128;
+            const int r  = i >> 4;
+            const int c8 = (i & 15) << 3;
+            *reinterpret_cast<uint4*>(&s_mat[r][c8]) = __ldg(&k8[i]);
         }
-        if (tid < 128) s_glast[tid] = __ldg(&g_last_in[(static_cast<size_t>(h) * n_chunks + c) * kKdaD + tid]);
+        s_glast[tid] = __ldg(&g_last_in[(static_cast<size_t>(h) * n_chunks + c) * kKdaD + tid]);
         __syncthreads();
 
         const uint32_t vb0 = static_cast<uint32_t>(s_vnew[t4 * 2][w_col0 + grp])     | (static_cast<uint32_t>(s_vnew[t4 * 2 + 1][w_col0 + grp]) << 16);
@@ -682,9 +673,9 @@ void k_kda_tc_recurrence(
         __syncthreads();
     }
 
-    for (int idx = tid; idx < 128 * 64; idx += 256) {
-        const int r = idx >> 6;
-        const int c = idx & 63;
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+        const int r = idx >> 5;
+        const int c = idx & 31;
         g_S[r * kKdaD + v_col0 + c] = s_S[r][c];
     }
 }
@@ -807,16 +798,15 @@ void launch_kda_prefill_chunked(
     const int dim_loc  = h_loc * kKdaD;
     const int n_chunks = (M + kKdaBT - 1) / kKdaBT;
     const int m_pad    = n_chunks * kKdaBT;
-    k_kda_prefill_conv<<<dim3((dim_loc + 255) / 256, (M + 127) / 128), 256, 0, stream>>>(
-        d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w,
-        d_conv_q, d_conv_k, d_conv_v, sc.d_q_conv, sc.d_k_conv, sc.d_v_conv, M, h_loc);
-    k_kda_conv_save_tail<<<(dim_loc + 255) / 256, 256, 0, stream>>>(
-        d_qkvfgb, d_conv_q, d_conv_k, d_conv_v, M, h_loc);
+    // Fused Conv1D + WY Stage 1 MUST run BEFORE k_kda_conv_save_tail so chunk 0 reads prior rolling conv!
     k_kda_wy_stage1<<<dim3(n_chunks, h_loc), 128, 0, stream>>>(
-        d_qkvfgb, sc.d_q_conv, sc.d_k_conv, sc.d_v_conv,
+        d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w,
+        d_conv_q, d_conv_k, d_conv_v,
         d_a_log, d_dt_bias, sc.d_w, sc.d_u, sc.d_q_dec, sc.d_k_end, sc.d_g_last, sc.d_attn,
         M, h_loc, n_chunks);
-    k_kda_tc_recurrence<<<dim3(2, h_loc), 256, 0, stream>>>(
+    k_kda_conv_save_tail<<<(dim_loc + 255) / 256, 256, 0, stream>>>(
+        d_qkvfgb, d_conv_q, d_conv_k, d_conv_v, M, h_loc);
+    k_kda_tc_recurrence<<<dim3(4, h_loc), 128, 0, stream>>>(
         sc.d_w, sc.d_u, sc.d_q_dec, sc.d_k_end, sc.d_g_last, sc.d_attn,
         d_ssm_state, n_chunks, h_loc);
     k_kda_gated_rmsnorm<<<dim3(M, h_loc), 128, 0, stream>>>(

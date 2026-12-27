@@ -30,6 +30,16 @@ enum WorkerOp : uint32_t {
     kOpSaveCkpt = 6u,
     kOpStop     = 99u,
 };
+
+// Single-shot packed RDMA mailbox packet (96B <= 232B kMboxPayload):
+// Packs op + metadata + up to 16 inline tokens into ONE RDMA write!
+struct alignas(8) SmallStepMsg {
+    uint32_t op;
+    int32_t  a0, a1, a2, a3;
+    float    f0, f1;
+    int32_t  toks[16];
+};
+static_assert(sizeof(SmallStepMsg) <= 128, "SmallStepMsg must fit in single RDMA mailbox slot");
 } // namespace
 
 struct Ling33Engine::Workspace {
@@ -57,12 +67,14 @@ struct Ling33Engine::Workspace {
     float*   d_max_val         = nullptr; // [16]
     int32_t* d_max_id          = nullptr; // [16]
 
-    // CUDA Graphs for M = 1 (AR) & M = 2..6 (DSpark verify)
+    // CUDA Graphs for M = 1 (AR) & M = 2..6 (DSpark verify), indexed by [M][ring_slot]
+    // so TP=2 achieves 100% CUDA Graph hit rate even after DSpark's 6 ring ops (6 % 4 == 2)!
     static constexpr int kMaxGraphM = 6;
-    cudaGraphExec_t graphs[kMaxGraphM + 1]{};
-    uint64_t        graph_ring_ops[kMaxGraphM + 1]{};
-    bool            graph_warm[kMaxGraphM + 1]{};
-    bool            graph_ready[kMaxGraphM + 1]{};
+    static constexpr int kGraphSlots = 4;
+    cudaGraphExec_t graphs[kMaxGraphM + 1][kGraphSlots]{};
+    uint64_t        graph_ring_ops[kMaxGraphM + 1][kGraphSlots]{};
+    bool            graph_warm[kMaxGraphM + 1][kGraphSlots]{};
+    bool            graph_ready[kMaxGraphM + 1][kGraphSlots]{};
 
     // Host staging buffers
     std::vector<float> h_logits_loc;
@@ -70,10 +82,12 @@ struct Ling33Engine::Workspace {
 
     void destroy_graphs() {
         for (int m = 0; m <= kMaxGraphM; ++m) {
-            if (graphs[m]) { cudaGraphExecDestroy(graphs[m]); graphs[m] = nullptr; }
-            graph_warm[m] = false;
-            graph_ready[m] = false;
-            graph_ring_ops[m] = 0;
+            for (int s = 0; s < kGraphSlots; ++s) {
+                if (graphs[m][s]) { cudaGraphExecDestroy(graphs[m][s]); graphs[m][s] = nullptr; }
+                graph_warm[m][s] = false;
+                graph_ready[m][s] = false;
+                graph_ring_ops[m][s] = 0;
+            }
         }
     }
 
@@ -554,16 +568,18 @@ bool Ling33Engine::forward_tokens(
         cudaMemcpyAsync(ws_->d_pos_dev, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
         // CUDA Graph fast path for decode M = 1 (non-rollback) & DSpark verify M = 2..6 (rollback)
+        // k_coop_ar_res_norm_tp2 selects ring slot = ctrl->dev_seq & 3 dynamically on GPU,
+        // so ONE single CUDA Graph per M works across all 4 ring slots (4x faster warmup, 100% hit rate!)
+        const int gslot = 0;
         const bool can_graph = cfg_.enable_graphs && cur <= Workspace::kMaxGraphM && cur_lr == cur &&
-                               ((cur == 1 && !record_rollback) || (cur > 1 && record_rollback)) &&
-                               (!comm_.is_distributed() || comm_.next_slot() == 0);
+                               ((cur == 1 && !record_rollback) || (cur > 1 && record_rollback));
         if (can_graph) {
-            if (!ws_->graph_warm[cur]) {
+            if (!ws_->graph_warm[cur][gslot]) {
                 forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
                 cudaStreamSynchronize(stream_);
                 if (comm_.is_distributed()) comm_.ring_wait_idle();
-                ws_->graph_warm[cur] = true;
-            } else if (!ws_->graph_ready[cur]) {
+                ws_->graph_warm[cur][gslot] = true;
+            } else if (!ws_->graph_ready[cur][gslot]) {
                 cudaStreamSynchronize(stream_);
                 if (comm_.is_distributed()) {
                     comm_.ring_wait_idle();
@@ -573,27 +589,27 @@ bool Ling33Engine::forward_tokens(
                 if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                     forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
                     if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr) {
-                        if (cudaGraphInstantiate(&ws_->graphs[cur], g, nullptr, nullptr, 0) == cudaSuccess) {
-                            ws_->graph_ring_ops[cur] = comm_.take_capture_ring_ops();
-                            ws_->graph_ready[cur] = true;
+                        if (cudaGraphInstantiate(&ws_->graphs[cur][gslot], g, nullptr, nullptr, 0) == cudaSuccess) {
+                            ws_->graph_ring_ops[cur][gslot] = comm_.take_capture_ring_ops();
+                            ws_->graph_ready[cur][gslot] = true;
                         }
                         cudaGraphDestroy(g);
                     }
                 }
-                if (ws_->graph_ready[cur]) {
-                    cudaGraphLaunch(ws_->graphs[cur], stream_);
+                if (ws_->graph_ready[cur][gslot]) {
+                    cudaGraphLaunch(ws_->graphs[cur][gslot], stream_);
                     if (comm_.is_distributed()) {
-                        comm_.advance_slot(ws_->graph_ring_ops[cur]);
-                        comm_.ring_note_submitted(ws_->graph_ring_ops[cur]);
+                        comm_.advance_slot(ws_->graph_ring_ops[cur][gslot]);
+                        comm_.ring_note_submitted(ws_->graph_ring_ops[cur][gslot]);
                     }
                 } else {
                     forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
                 }
             } else {
-                cudaGraphLaunch(ws_->graphs[cur], stream_);
+                cudaGraphLaunch(ws_->graphs[cur][gslot], stream_);
                 if (comm_.is_distributed()) {
-                    comm_.advance_slot(ws_->graph_ring_ops[cur]);
-                    comm_.ring_note_submitted(ws_->graph_ring_ops[cur]);
+                    comm_.advance_slot(ws_->graph_ring_ops[cur][gslot]);
+                    comm_.ring_note_submitted(ws_->graph_ring_ops[cur][gslot]);
                 }
             }
         } else {
@@ -632,19 +648,18 @@ bool Ling33Engine::forward_tokens(
             }
         }
         if (out_greedy_toks != nullptr) {
-            float h_mv[16]{}; int32_t h_mi[16]{};
-            cudaMemcpyAsync(h_mv, ws_->d_max_val, static_cast<size_t>(logit_rows) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
-            cudaMemcpyAsync(h_mi, ws_->d_max_id,  static_cast<size_t>(logit_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+            struct GreedyPack { float mv[16]; int32_t mi[16]; };
+            GreedyPack loc{}, peer{};
+            cudaMemcpyAsync(loc.mv, ws_->d_max_val, static_cast<size_t>(logit_rows) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(loc.mi, ws_->d_max_id,  static_cast<size_t>(logit_rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
             cudaStreamSynchronize(stream_);
             if (comm_.is_distributed()) {
-                float p_mv[16]{}; int32_t p_mi[16]{};
-                comm_.exchange_small(h_mv, p_mv, static_cast<size_t>(logit_rows) * sizeof(float));
-                comm_.exchange_small(h_mi, p_mi, static_cast<size_t>(logit_rows) * sizeof(int32_t));
+                comm_.exchange_small(&loc, &peer, sizeof(GreedyPack));
                 for (int r = 0; r < logit_rows; ++r) {
-                    out_greedy_toks[r] = (p_mv[r] > h_mv[r] || (p_mv[r] == h_mv[r] && p_mi[r] < h_mi[r])) ? p_mi[r] : h_mi[r];
+                    out_greedy_toks[r] = (peer.mv[r] > loc.mv[r] || (peer.mv[r] == loc.mv[r] && peer.mi[r] < loc.mi[r])) ? peer.mi[r] : loc.mi[r];
                 }
             } else {
-                for (int r = 0; r < logit_rows; ++r) out_greedy_toks[r] = h_mi[r];
+                for (int r = 0; r < logit_rows; ++r) out_greedy_toks[r] = loc.mi[r];
             }
         }
     } else {
@@ -741,8 +756,8 @@ bool Ling33Engine::generate(
         matched = seq_len_;
     } else if (ckpt_idx >= 0 && ckpt_match > 0) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
-            uint32_t op = kOpRestore; comm_.send_step(op);
-            comm_.bcast_ctrl(&ckpt_idx, sizeof(ckpt_idx));
+            SmallStepMsg msg{}; msg.op = kOpRestore; msg.a0 = ckpt_idx;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
         }
         restore_checkpoint(ckpt_idx);
         matched = ckpt_match;
@@ -751,14 +766,20 @@ bool Ling33Engine::generate(
             have_first_logits = true;
         }
     } else {
-        if (comm_.is_distributed() && cfg_.rank == 0) { uint32_t op = kOpReset; comm_.send_step(op); }
+        if (comm_.is_distributed() && cfg_.rank == 0) {
+            SmallStepMsg msg{}; msg.op = kOpReset;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
         reset_sequence();
         matched = 0;
     }
 
     // If full prompt matched live state without cached logits, re-evaluate last token or replay from checkpoint
     if (matched == prompt_len && !have_first_logits) {
-        if (comm_.is_distributed() && cfg_.rank == 0) { uint32_t op = kOpReset; comm_.send_step(op); }
+        if (comm_.is_distributed() && cfg_.rank == 0) {
+            SmallStepMsg msg{}; msg.op = kOpReset;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
         reset_sequence();
         matched = 0;
     }
@@ -772,10 +793,19 @@ bool Ling33Engine::generate(
 
     if (to_prefill > 0) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
-            uint32_t op = kOpForward; comm_.send_step(op);
-            int32_t meta[4] = {to_prefill, 1, 0, need_host_logits ? 1 : 0};
-            comm_.bcast_ctrl(meta, sizeof(meta));
-            comm_.bcast_ctrl(const_cast<int32_t*>(prompt_ids.data() + matched), static_cast<size_t>(to_prefill) * 4);
+            SmallStepMsg msg{};
+            msg.op = kOpForward;
+            msg.a0 = to_prefill;
+            msg.a1 = 1;
+            msg.a2 = 0;
+            msg.a3 = (need_host_logits ? 1 : 0) | 2;
+            if (to_prefill <= 16) {
+                std::memcpy(msg.toks, prompt_ids.data() + matched, static_cast<size_t>(to_prefill) * 4);
+                comm_.bcast_ctrl(&msg, sizeof(msg));
+            } else {
+                comm_.bcast_ctrl(&msg, sizeof(msg));
+                comm_.bcast_ctrl(const_cast<int32_t*>(prompt_ids.data() + matched), static_cast<size_t>(to_prefill) * 4);
+            }
         }
         forward_tokens(prompt_ids.data() + matched, to_prefill, 1,
                        need_host_logits ? logits_f32.data() : nullptr,
@@ -787,7 +817,10 @@ bool Ling33Engine::generate(
 
     // Save prompt checkpoint for instant multi-turn replay!
     if (to_prefill >= 64) {
-        if (comm_.is_distributed() && cfg_.rank == 0) { uint32_t op = kOpSaveCkpt; comm_.send_step(op); }
+        if (comm_.is_distributed() && cfg_.rank == 0) {
+            SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
         save_checkpoint_current(need_host_logits ? logits_f32.data() : nullptr);
     }
 
@@ -845,11 +878,14 @@ bool Ling33Engine::generate(
                 const bool sample_mode = (params.temperature > 0.0f);
 
                 if (comm_.is_distributed() && cfg_.rank == 0) {
-                    uint32_t op = kOpDspark; comm_.send_step(op);
-                    int32_t dmeta[4] = {anchor, max_k, sample_mode ? 1 : 0, 0};
-                    float df[2] = {params.temperature, params.top_p};
-                    comm_.bcast_ctrl(dmeta, sizeof(dmeta));
-                    comm_.bcast_ctrl(df, sizeof(df));
+                    SmallStepMsg msg{};
+                    msg.op = kOpDspark;
+                    msg.a0 = anchor;
+                    msg.a1 = max_k;
+                    msg.a2 = sample_mode ? 1 : 0;
+                    msg.f0 = params.temperature;
+                    msg.f1 = params.top_p;
+                    comm_.bcast_ctrl(&msg, sizeof(msg));
                 }
                 dspark_propose(anchor, token_history_, max_k,
                                sample_mode ? params.temperature : 0.0f, params.top_p, rng,
@@ -869,10 +905,14 @@ bool Ling33Engine::generate(
                     std::vector<int32_t> v_greedy(V, 0);
 
                     if (comm_.is_distributed() && cfg_.rank == 0) {
-                        uint32_t op = kOpForward; comm_.send_step(op);
-                        int32_t meta[4] = {V, V, 1, need_host_logits ? 1 : 0};
-                        comm_.bcast_ctrl(meta, sizeof(meta));
-                        comm_.bcast_ctrl(verify_in.data(), static_cast<size_t>(V) * 4);
+                        SmallStepMsg msg{};
+                        msg.op = kOpForward;
+                        msg.a0 = V;
+                        msg.a1 = V;
+                        msg.a2 = 1;
+                        msg.a3 = (need_host_logits ? 1 : 0) | 2;
+                        std::memcpy(msg.toks, verify_in.data(), static_cast<size_t>(V) * 4);
+                        comm_.bcast_ctrl(&msg, sizeof(msg));
                     }
                     forward_tokens(verify_in.data(), V, V,
                                    need_host_logits ? v_logits.data() : nullptr,
@@ -938,9 +978,11 @@ bool Ling33Engine::generate(
                     const int retained = std::min(V, 1 + accepted);
                     ds_accepted += accepted;
                     if (comm_.is_distributed()) {
-                        uint32_t op = kOpRollback; comm_.send_step(op);
-                        int32_t rb[2] = {retained, V};
-                        comm_.bcast_ctrl(rb, sizeof(rb));
+                        SmallStepMsg msg{};
+                        msg.op = kOpRollback;
+                        msg.a0 = retained;
+                        msg.a1 = V;
+                        comm_.bcast_ctrl(&msg, sizeof(msg));
                     }
                     rollback_verify(retained, V);
                     continue;
@@ -950,10 +992,14 @@ bool Ling33Engine::generate(
             // Standard M == 1 AR step
             int32_t next_tok = 0;
             if (comm_.is_distributed() && cfg_.rank == 0) {
-                uint32_t op = kOpForward; comm_.send_step(op);
-                int32_t meta[4] = {1, 1, 0, need_host_logits ? 1 : 0};
-                comm_.bcast_ctrl(meta, sizeof(meta));
-                comm_.bcast_ctrl(const_cast<int32_t*>(&anchor), 4);
+                SmallStepMsg msg{};
+                msg.op = kOpForward;
+                msg.a0 = 1;
+                msg.a1 = 1;
+                msg.a2 = 0;
+                msg.a3 = (need_host_logits ? 1 : 0) | 2;
+                msg.toks[0] = anchor;
+                comm_.bcast_ctrl(&msg, sizeof(msg));
             }
             forward_tokens(&anchor, 1, 1, need_host_logits ? logits_f32.data() : nullptr, false, &next_tok);
             if (need_host_logits) next_tok = pick_from_logits(logits_f32.data(), out_ids);
@@ -984,15 +1030,27 @@ bool Ling33Engine::generate(
 bool Ling33Engine::compute_prompt_nll(const std::vector<int32_t>& tokens, double& out_nll, bool step_by_step_m1) {
     if (tokens.size() < 2) { out_nll = 0.0; return true; }
     auto bcast_reset = [&]() {
-        if (comm_.is_distributed() && cfg_.rank == 0) { uint32_t op = kOpReset; comm_.send_step(op); }
+        if (comm_.is_distributed() && cfg_.rank == 0) {
+            SmallStepMsg msg{}; msg.op = kOpReset;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
         reset_sequence();
     };
     auto bcast_fwd = [&](const int32_t* ptr, int m, int n_log, float* out_log) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
-            uint32_t op = kOpForward; comm_.send_step(op);
-            int32_t meta[4] = {m, n_log, 0, 1};
-            comm_.bcast_ctrl(meta, sizeof(meta));
-            comm_.bcast_ctrl(const_cast<int32_t*>(ptr), static_cast<size_t>(m) * 4);
+            SmallStepMsg msg{};
+            msg.op = kOpForward;
+            msg.a0 = m;
+            msg.a1 = n_log;
+            msg.a2 = 0;
+            msg.a3 = 1; // bit0=host_logits, bit1=0 (no greedy exchange)
+            if (m <= 16) {
+                std::memcpy(msg.toks, ptr, static_cast<size_t>(m) * 4);
+                comm_.bcast_ctrl(&msg, sizeof(msg));
+            } else {
+                comm_.bcast_ctrl(&msg, sizeof(msg));
+                comm_.bcast_ctrl(const_cast<int32_t*>(ptr), static_cast<size_t>(m) * 4);
+            }
         }
         forward_tokens(ptr, m, n_log, out_log, false, nullptr);
     };
@@ -1036,42 +1094,44 @@ bool Ling33Engine::compute_prompt_nll(const std::vector<int32_t>& tokens, double
 
 int Ling33Engine::run_worker_loop() {
     while (true) {
-        uint32_t op = 0;
-        if (!comm_.recv_op(&op)) return 1;
+        SmallStepMsg msg{};
+        if (!comm_.bcast_ctrl(&msg, sizeof(msg))) return 1;
+        const uint32_t op = msg.op;
         if (op == kOpStop) { comm_.expect_close(); return 0; }
         if (op == kOpReset) { reset_sequence(); continue; }
         if (op == kOpSaveCkpt) { save_checkpoint_current(nullptr); continue; }
         if (op == kOpRestore) {
-            int32_t idx = 0;
-            if (!comm_.bcast_ctrl(&idx, sizeof(idx))) return 1;
-            restore_checkpoint(idx);
+            restore_checkpoint(msg.a0);
             continue;
         }
         if (op == kOpRollback) {
-            int32_t rb[2]{};
-            if (!comm_.bcast_ctrl(rb, sizeof(rb))) return 1;
-            rollback_verify(rb[0], rb[1]);
+            rollback_verify(msg.a0, msg.a1);
             continue;
         }
         if (op == kOpDspark) {
-            int32_t dmeta[4]{}; float df[2]{};
-            if (!comm_.bcast_ctrl(dmeta, sizeof(dmeta)) || !comm_.bcast_ctrl(df, sizeof(df))) return 1;
             std::vector<int32_t> draft;
             uint64_t rng = 0;
-            dspark_propose(dmeta[0], token_history_, dmeta[1], df[0], df[1], rng, draft, nullptr);
+            dspark_propose(msg.a0, token_history_, msg.a1, msg.f0, msg.f1, rng, draft, nullptr);
             continue;
         }
         if (op == kOpForward) {
-            int32_t meta[4]{};
-            if (!comm_.bcast_ctrl(meta, sizeof(meta))) return 1;
-            std::vector<int32_t> toks(static_cast<size_t>(meta[0]));
-            if (!comm_.bcast_ctrl(toks.data(), toks.size() * 4)) return 1;
+            const int m = msg.a0;
+            std::vector<int32_t> toks(static_cast<size_t>(m));
+            if (m <= 16) {
+                std::memcpy(toks.data(), msg.toks, static_cast<size_t>(m) * 4);
+            } else {
+                if (!comm_.bcast_ctrl(toks.data(), toks.size() * 4)) return 1;
+            }
+            const bool want_log = (msg.a3 & 1) != 0;
+            const bool want_g   = (msg.a3 & 2) != 0;
             std::vector<float> dummy_log;
-            if (meta[3]) dummy_log.resize(static_cast<size_t>(meta[1]) * kVocab);
-            std::vector<int32_t> dummy_g(static_cast<size_t>(meta[1]));
-            forward_tokens(toks.data(), meta[0], meta[1],
-                           meta[3] ? dummy_log.data() : nullptr,
-                           meta[2] != 0, dummy_g.data());
+            if (want_log) dummy_log.resize(static_cast<size_t>(msg.a1) * kVocab);
+            std::vector<int32_t> dummy_g;
+            if (want_g) dummy_g.resize(static_cast<size_t>(msg.a1));
+            forward_tokens(toks.data(), m, msg.a1,
+                           want_log ? dummy_log.data() : nullptr,
+                           msg.a2 != 0,
+                           want_g ? dummy_g.data() : nullptr);
             continue;
         }
     }
@@ -1080,7 +1140,8 @@ int Ling33Engine::run_worker_loop() {
 void Ling33Engine::stop_workers() {
     if (comm_.is_distributed() && cfg_.rank == 0) {
         comm_.expect_close();
-        comm_.send_step(kOpStop);
+        SmallStepMsg msg{}; msg.op = kOpStop;
+        comm_.bcast_ctrl(&msg, sizeof(msg));
     }
 }
 

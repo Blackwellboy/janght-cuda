@@ -268,23 +268,26 @@ void k_reduce_bf16_ordered(
 }
 
 // 1-Launch Fused [d_local + optional d_extra] -> RoCEv2 AR -> d_residual += sum -> RMSNorm -> d_norm_out
+// Dynamically selects ring slot = ctrl->dev_seq & 3 on GPU so ONE CUDA Graph works across ALL 4 slots!
 // Supports D = 4096 (d8 = 512 uint4s = 8 KiB SMEM!) for M = 1..16!
 __global__ __launch_bounds__(256, 3)
 void k_coop_ar_res_norm_tp2(
-    void*                __restrict__ d_send_dst,
     const __nv_bfloat16* __restrict__ d_local,
     const __nv_bfloat16* __restrict__ d_extra,
-    const void*          __restrict__ d_recv_peer,
     __nv_bfloat16*       __restrict__ d_residual,
     const __nv_bfloat16* __restrict__ d_norm_w,
     __nv_bfloat16*       __restrict__ d_norm_out,
     int M, int D, float eps, int rank,
     CommRingCtrl*        __restrict__ ctrl,
-    uint32_t*            __restrict__ d_bar,
-    uint32_t slot)
+    uint32_t*            __restrict__ d_bar)
 {
     const int row = blockIdx.x;
     if (row >= M) return;
+    // Read dynamic ring slot BEFORE coop_barrier_and_ring (which increments dev_seq only on the last arriving CTA!)
+    const uint32_t slot = static_cast<uint32_t>(ctrl->dev_seq & 3ULL);
+    void*       d_send_dst  = ctrl->d_send_ptrs[slot];
+    const void* d_recv_peer = ctrl->d_recv_ptrs[slot];
+
     const int d8 = D >> 3;
     const size_t roff = static_cast<size_t>(row) * d8;
     __shared__ __align__(16) uint4 s_loc[512]; // 8 KiB for D = 4096
@@ -527,14 +530,13 @@ void DirectComm::allreduce_residual_norm_bf16(
     cudaStreamIsCapturing(stream, &cap);
     const bool capturing = (cap != cudaStreamCaptureStatusNone);
 
-    // Fast 1-launch cooperative path for decode/verify M = 1..16 (zero extra launches!)
+    // Fast 1-launch cooperative path for decode/verify M = 1..16 (zero extra launches, slot-agnostic CUDA Graph!)
     if (ring_active_ && M <= 16 && hidden <= 4096 && total_bytes <= buf_bytes_) {
-        const uint32_t slot = static_cast<uint32_t>(next_slot_ & 3);
         next_slot_ = (next_slot_ + 1) & 3;
         k_coop_ar_res_norm_tp2<<<M, 256, 0, stream>>>(
-            d_send_[slot], d_local, d_extra_local, d_recv_[slot],
+            d_local, d_extra_local,
             d_residual, d_norm_w, d_norm_out, M, hidden, eps, rank_,
-            static_cast<CommRingCtrl*>(d_ring_ctrl_), d_ring_bar_, slot);
+            static_cast<CommRingCtrl*>(d_ring_ctrl_), d_ring_bar_);
         if (capturing) ++capture_ring_ops_;
         else ++ring_expected_seq_;
         ++stats_.allreduce_calls;
@@ -542,8 +544,59 @@ void DirectComm::allreduce_residual_norm_bf16(
         return;
     }
 
-    // 4-slot pipelined prefill AllReduce + Residual + RMSNorm (M > 16)
+    // Overlapped 2-stream pipelined prefill AllReduce + Residual + RMSNorm (M > 16)
+    // Hides GPU copy/reduce_norm behind dual-rail 400GbE wire transfers with 4-slot race-free ring!
     const int max_rows = std::max(1, static_cast<int>(buf_bytes_ / (static_cast<size_t>(hidden) * 2)));
+    if (ring_active_ && !capturing && comm_stream_ != nullptr && M > 256) {
+        const int chunk_m  = std::min(max_rows, std::max(256, (M + 7) / 8));
+        const int n_chunks = (M + chunk_m - 1) / chunk_m;
+        struct ChunkDesc { int m0, cur_m; uint32_t slot; };
+        auto prep_and_xchg = [&](int c, ChunkDesc& cd) {
+            cd.m0    = c * chunk_m;
+            cd.cur_m = std::min(chunk_m, M - cd.m0);
+            cd.slot  = static_cast<uint32_t>(next_slot_ & 3);
+            next_slot_ = (next_slot_ + 1) & 3;
+            const size_t off_e = static_cast<size_t>(cd.m0) * hidden;
+            const size_t nb    = static_cast<size_t>(cd.cur_m) * hidden * 2;
+            if (d_extra_local) {
+                const size_t n_u4 = (static_cast<size_t>(cd.cur_m) * hidden) >> 3;
+                k_add_copy_u4<<<static_cast<unsigned>((n_u4 + 255) / 256), 256, 0, stream>>>(
+                    d_send_[cd.slot], d_local + off_e, d_extra_local + off_e, n_u4);
+            } else {
+                launch_copy_wt(d_send_[cd.slot], d_local + off_e, nb, stream);
+            }
+            cudaEventRecord(ev_send_ready_[cd.slot], stream);
+            cudaStreamWaitEvent(comm_stream_, ev_send_ready_[cd.slot], 0);
+            k_comm_ring_xchg<<<1, 32, 0, comm_stream_>>>(
+                static_cast<CommRingCtrl*>(d_ring_ctrl_), cd.slot, static_cast<uint32_t>(nb));
+            cudaEventRecord(ev_recv_done_[cd.slot], comm_stream_);
+            ++ring_expected_seq_;
+        };
+        auto finish_chunk = [&](const ChunkDesc& cd) {
+            const size_t off_e = static_cast<size_t>(cd.m0) * hidden;
+            cudaStreamWaitEvent(stream, ev_recv_done_[cd.slot], 0);
+            const __nv_bfloat16* loc_ptr = d_extra_local
+                ? static_cast<const __nv_bfloat16*>(d_send_[cd.slot])
+                : (d_local + off_e);
+            k_prefill_ar_res_norm_tp2<<<cd.cur_m, 256, 0, stream>>>(
+                loc_ptr, nullptr,
+                d_recv_[cd.slot], d_residual + off_e, d_norm_w,
+                d_norm_out ? (d_norm_out + off_e) : nullptr, cd.cur_m, hidden, eps, rank_);
+        };
+        ChunkDesc prev{};
+        prep_and_xchg(0, prev);
+        for (int c = 1; c < n_chunks; ++c) {
+            ChunkDesc cur{};
+            prep_and_xchg(c, cur);
+            finish_chunk(prev);
+            prev = cur;
+        }
+        finish_chunk(prev);
+        ++stats_.allreduce_calls;
+        stats_.allreduce_bytes += total_bytes;
+        return;
+    }
+
     const int chunk_m  = std::min(max_rows, std::max(256, (M + 3) / 4));
     for (int m0 = 0; m0 < M; m0 += chunk_m) {
         const int cur_m = std::min(chunk_m, M - m0);
@@ -569,8 +622,11 @@ void DirectComm::allreduce_residual_norm_bf16(
             exchange_small(h_send_[slot], h_recv_[slot], nb);
         }
 
+        const __nv_bfloat16* loc_ptr = d_extra_local
+            ? static_cast<const __nv_bfloat16*>(d_send_[slot])
+            : (d_local + off_e);
         k_prefill_ar_res_norm_tp2<<<cur_m, 256, 0, stream>>>(
-            d_local + off_e, d_extra_local ? (d_extra_local + off_e) : nullptr,
+            loc_ptr, nullptr,
             d_recv_[slot], d_residual + off_e, d_norm_w,
             d_norm_out ? (d_norm_out + off_e) : nullptr, cur_m, hidden, eps, rank_);
     }
@@ -602,6 +658,63 @@ void DirectComm::ring_allgather_raw(const void* d_local, void* d_out_all, size_t
         exchange_small(h_send_[slot], h_recv_[slot], nbytes);
     }
     launch_copy_cv(out + static_cast<size_t>(1 - rank_) * nbytes, d_recv_[slot], nbytes, stream);
+}
+
+namespace {
+struct alignas(8) ArgmaxPair { float v; int32_t i; };
+
+__global__ __launch_bounds__(32)
+void k_ring_argmax_pair_tp2(
+    void*             __restrict__ d_send_dst,
+    const void*       __restrict__ d_recv_peer,
+    const ArgmaxPair* __restrict__ d_local_pair,
+    int32_t*          __restrict__ d_out_tok,
+    CommRingCtrl*     __restrict__ ctrl,
+    uint32_t slot)
+{
+    if (threadIdx.x == 0) {
+        const uint64_t loc_bits = *reinterpret_cast<const uint64_t*>(d_local_pair);
+        asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(d_send_dst), "l"(loc_bits) : "memory");
+        __threadfence_system();
+        ring_signal_and_wait(ctrl, slot, 8u);
+        uint64_t peer_bits = 0ULL;
+        asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(peer_bits) : "l"(d_recv_peer) : "memory");
+        ArgmaxPair loc{}, peer{};
+        *reinterpret_cast<uint64_t*>(&loc)  = loc_bits;
+        *reinterpret_cast<uint64_t*>(&peer) = peer_bits;
+        d_out_tok[0] = (peer.v > loc.v || (peer.v == loc.v && peer.i < loc.i)) ? peer.i : loc.i;
+    }
+}
+} // namespace
+
+void DirectComm::ring_argmax_reduce_pair_gpu(const void* d_local_pair, int32_t* d_out_tok, cudaStream_t stream) {
+    if (world_size_ <= 1) {
+        LING33_CUDA_CHECK(cudaMemcpyAsync(
+            d_out_tok, static_cast<const char*>(d_local_pair) + sizeof(float), sizeof(int32_t),
+            cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    const uint32_t slot = static_cast<uint32_t>(next_slot_ & 3);
+    next_slot_ = (next_slot_ + 1) & 3;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap);
+    const bool capturing = (cap != cudaStreamCaptureStatusNone);
+
+    if (ring_active_) {
+        k_ring_argmax_pair_tp2<<<1, 32, 0, stream>>>(
+            d_send_[slot], d_recv_[slot], static_cast<const ArgmaxPair*>(d_local_pair),
+            d_out_tok, static_cast<CommRingCtrl*>(d_ring_ctrl_), slot);
+        if (capturing) ++capture_ring_ops_;
+        else ++ring_expected_seq_;
+        return;
+    }
+    // Non-RoCE fallback
+    ArgmaxPair loc{}, peer{};
+    LING33_CUDA_CHECK(cudaMemcpyAsync(&loc, d_local_pair, sizeof(loc), cudaMemcpyDeviceToHost, stream));
+    LING33_CUDA_CHECK(cudaStreamSynchronize(stream));
+    exchange_small(&loc, &peer, sizeof(loc));
+    const int32_t win = (peer.v > loc.v || (peer.v == loc.v && peer.i < loc.i)) ? peer.i : loc.i;
+    LING33_CUDA_CHECK(cudaMemcpyAsync(d_out_tok, &win, sizeof(win), cudaMemcpyHostToDevice, stream));
 }
 
 } // namespace ling33::comm

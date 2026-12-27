@@ -31,7 +31,9 @@ struct alignas(128) CommRingCtrl {
     volatile uint32_t gpu_nbytes;
     volatile uint32_t gpu_op;
     volatile uint32_t gpu_arg;
-    uint8_t           pad0[96];
+    void*             d_send_ptrs[kRoceSlots];
+    void*             d_recv_ptrs[kRoceSlots];
+    uint8_t           pad0[32];
     volatile uint64_t cpu_done_seq;
     volatile uint32_t fault;
     uint8_t           pad1[116];
@@ -111,6 +113,9 @@ public:
 
     // CUDA-Graph-safe raw AllGather across both ranks -> d_out_all [2, nbytes]
     void ring_allgather_raw(const void* d_local, void* d_out_all, size_t nbytes, cudaStream_t stream);
+
+    // Zero-sync GPU-direct 8-byte {float val, int32_t id} argmax reduction across TP=2 ranks!
+    void ring_argmax_reduce_pair_gpu(const void* d_local_pair, int32_t* d_out_tok, cudaStream_t stream);
 #endif
 
 private:
@@ -126,6 +131,7 @@ private:
     bool mbox_send(const void* buf, size_t nbytes);
     bool mbox_take(void* buf, size_t nbytes);
     uint64_t mbox_seq_  = 1;
+    uint64_t exch_seq_  = 1;
     uint64_t ctrl_tcp_  = 0;
     bool     ctrl_rdma_ = false;
     bool     wm_pending_= false;
@@ -144,6 +150,11 @@ private:
     bool   ring_active_ = false;
     uint64_t ring_expected_seq_ = 0;
     uint64_t capture_ring_ops_  = 0;
+#if defined(__CUDACC__) || defined(LING33_WITH_CUDA)
+    cudaStream_t comm_stream_ = nullptr;
+    cudaEvent_t  ev_send_ready_[kRoceSlots]{};
+    cudaEvent_t  ev_recv_done_[kRoceSlots]{};
+#endif
     CommStats stats_{};
 };
 

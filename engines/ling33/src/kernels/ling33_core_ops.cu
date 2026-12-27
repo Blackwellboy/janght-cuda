@@ -162,56 +162,86 @@ void k_add_inplace(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restr
 //   Step 1b (M > 16):  cuBLAS BF16 Tensor Core GEMM (CUBLAS_COMPUTE_32F -> FP32!)
 //   Step 2: Exact FP32 sigmoid + bias + 8G/4G/top-8 (or 128E/1G/top-4) selection!
 // ============================================================================
-__global__ __launch_bounds__(256, 3)
+__device__ __forceinline__ uint4 ld_cs_u4_core(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+// Ultra-Bandwidth Multi-CTA Router Logits (M <= 16):
+//   - 128 threads (4 warps x 2 experts/warp = 8 experts/CTA -> 64 CTAs, 6 CTAs/SM!)
+//   - Weight-reusing across M <= 16 tokens in registers (2x..6x less router DRAM on DSpark verify!)
+//   - ld.global.cs streaming weight loads + EXACT same K-order as M == 1 -> 0-ULP parity!
+template <int MT>
+__global__ __launch_bounds__(128, 6)
 void k_moe_router_logits_mcta(
     const __nv_bfloat16* __restrict__ x_in,
     const uint16_t*      __restrict__ w_in,
     float*               __restrict__ logits_out,
     int M, int E)
 {
-    const int e_base = blockIdx.x * 8;
-    const int m      = blockIdx.y;
-    if (m >= M || e_base >= E) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int e0   = blockIdx.x * 8 + warp * 2;
+    const int m0   = blockIdx.y * MT;
+    if (e0 >= E || m0 >= M) return;
+    const bool has_e1 = (e0 + 1 < E);
 
-    __shared__ alignas(16) float s_x[kHidden]; // 16 KiB
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    const uint4* xr = reinterpret_cast<const uint4*>(x_in + static_cast<size_t>(m) * kHidden);
-    for (int i = tid; i < (kHidden >> 3); i += 256) {
-        const uint4 xv = __ldg(&xr[i]);
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-        float4* dst = reinterpret_cast<float4*>(s_x + (i << 3));
-        dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
-        dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
-    }
-    __syncthreads();
-
-    const int e = e_base + warp;
-    if (e >= E) return;
     const __nv_bfloat16* w_bf = reinterpret_cast<const __nv_bfloat16*>(w_in);
-    const uint4* wr = reinterpret_cast<const uint4*>(w_bf + static_cast<size_t>(e) * kHidden);
-    float acc = 0.0f;
-    for (int i = lane; i < (kHidden >> 3); i += 32) {
-        const uint4 wv = __ldg(&wr[i]);
-        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
-        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
-        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
-        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
-        const int d0 = i << 3;
-        const float4 x0 = *reinterpret_cast<const float4*>(s_x + d0);
-        const float4 x1 = *reinterpret_cast<const float4*>(s_x + d0 + 4);
-        acc = fmaf(f0.x, x0.x, acc); acc = fmaf(f0.y, x0.y, acc);
-        acc = fmaf(f1.x, x0.z, acc); acc = fmaf(f1.y, x0.w, acc);
-        acc = fmaf(f2.x, x1.x, acc); acc = fmaf(f2.y, x1.y, acc);
-        acc = fmaf(f3.x, x1.z, acc); acc = fmaf(f3.y, x1.w, acc);
+    const uint4* wr0 = reinterpret_cast<const uint4*>(w_bf + static_cast<size_t>(e0) * kHidden);
+    const uint4* wr1 = has_e1 ? (wr0 + (kHidden >> 3)) : wr0;
+    const uint4* xr  = reinterpret_cast<const uint4*>(x_in);
+
+    float acc0[MT], acc1[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    constexpr int kU4 = kHidden >> 3; // 512
+    for (int i = lane; i < kU4; i += 32) {
+        const uint4 wv0 = ld_cs_u4_core(&wr0[i]);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv0.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv0.y));
+        const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv0.z));
+        const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv0.w));
+        uint4 wv1 = has_e1 ? ld_cs_u4_core(&wr1[i]) : make_uint4(0u, 0u, 0u, 0u);
+        const float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv1.x));
+        const float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv1.y));
+        const float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv1.z));
+        const float2 b3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv1.w));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            if (m0 + m < M) {
+                const uint4 xv = __ldg(&xr[static_cast<size_t>(m0 + m) * kU4 + i]);
+                const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                acc0[m] = fmaf(a0.x, x0.x, acc0[m]); acc0[m] = fmaf(a0.y, x0.y, acc0[m]);
+                acc0[m] = fmaf(a1.x, x1.x, acc0[m]); acc0[m] = fmaf(a1.y, x1.y, acc0[m]);
+                acc0[m] = fmaf(a2.x, x2.x, acc0[m]); acc0[m] = fmaf(a2.y, x2.y, acc0[m]);
+                acc0[m] = fmaf(a3.x, x3.x, acc0[m]); acc0[m] = fmaf(a3.y, x3.y, acc0[m]);
+                if (has_e1) {
+                    acc1[m] = fmaf(b0.x, x0.x, acc1[m]); acc1[m] = fmaf(b0.y, x0.y, acc1[m]);
+                    acc1[m] = fmaf(b1.x, x1.x, acc1[m]); acc1[m] = fmaf(b1.y, x1.y, acc1[m]);
+                    acc1[m] = fmaf(b2.x, x2.x, acc1[m]); acc1[m] = fmaf(b2.y, x2.y, acc1[m]);
+                    acc1[m] = fmaf(b3.x, x3.x, acc1[m]); acc1[m] = fmaf(b3.y, x3.y, acc1[m]);
+                }
+            }
+        }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) logits_out[static_cast<size_t>(m) * E + e] = acc;
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m0 + m < M) {
+            const float s0 = warp_sum(acc0[m]);
+            const float s1 = has_e1 ? warp_sum(acc1[m]) : 0.0f;
+            if (lane == 0) {
+                logits_out[static_cast<size_t>(m0 + m) * E + e0] = s0;
+                if (has_e1) logits_out[static_cast<size_t>(m0 + m) * E + e0 + 1] = s1;
+            }
+        }
+    }
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -543,6 +573,7 @@ void k_dspark_markov_argmax_reduce(
     const float*   __restrict__ part_val,
     const int32_t* __restrict__ part_id,
     int32_t*       __restrict__ out_tok,
+    void*          __restrict__ out_pair,
     int n_parts)
 {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -567,7 +598,14 @@ void k_dspark_markov_argmax_reduce(
             const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) out_tok[0] = bi;
+        if (lane == 0) {
+            if (out_pair) {
+                struct alignas(8) Pair { float v; int32_t i; };
+                *reinterpret_cast<Pair*>(out_pair) = Pair{bv, bi};
+            } else {
+                out_tok[0] = bi;
+            }
+        }
     }
 }
 
@@ -619,8 +657,12 @@ void launch_moe_router(
     float routed_scale, cudaStream_t stream)
 {
     if (M <= 16 || cublas == nullptr) {
-        k_moe_router_logits_mcta<<<dim3((E + 7) / 8, M), 256, 0, stream>>>(
-            d_x, d_w, d_router_logits, M, E);
+        const int gx = (E + 7) / 8;
+        if (M == 1)      k_moe_router_logits_mcta<1><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else if (M == 5) k_moe_router_logits_mcta<5><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else if (M == 6) k_moe_router_logits_mcta<6><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else if (M <= 4) k_moe_router_logits_mcta<4><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else             k_moe_router_logits_mcta<8><<<dim3(gx, (M + 7) / 8), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
     } else {
         cublasSetStream(cublas, stream);
         const float alpha = 1.0f, beta = 0.0f;
@@ -671,14 +713,15 @@ void launch_dspark_markov_argmax_fused(
     const float* d_base_logits, const int32_t* d_prev_tok,
     const uint16_t* d_markov_w1, const uint16_t* d_markov_w2,
     float* d_part_val, int32_t* d_part_id, int32_t* d_next_tok,
-    int vocab_loc, int vocab_start, cudaStream_t stream)
+    int vocab_loc, int vocab_start, cudaStream_t stream,
+    void* d_out_pair)
 {
     constexpr int kParts = 192;
     k_dspark_markov_argmax_part<<<kParts, 256, 0, stream>>>(
         d_base_logits, d_prev_tok, d_markov_w1, d_markov_w2,
         d_part_val, d_part_id, vocab_loc, vocab_start);
     k_dspark_markov_argmax_reduce<<<1, 256, 0, stream>>>(
-        d_part_val, d_part_id, d_next_tok, kParts);
+        d_part_val, d_part_id, d_next_tok, d_out_pair, kParts);
 }
 
 void launch_dspark_confidence(
