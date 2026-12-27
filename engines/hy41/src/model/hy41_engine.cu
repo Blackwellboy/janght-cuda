@@ -525,8 +525,6 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
     alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
     alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
-    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(max_m) * kTopK * kLatentDim);
-    ws_->moe_sc.pair_out_cap = max_m;
 
     ws_->has_jang_moe = false;
     for (int l = 1; l < kNumLayers; ++l) {
@@ -535,6 +533,9 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
             break;
         }
     }
+    // The NVFP4 kernels use it for up to 256 rows, the JANG ones for a whole chunk
+    ws_->moe_sc.pair_out_cap = ws_->has_jang_moe ? max_m : std::min(max_m, 256);
+    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(ws_->moe_sc.pair_out_cap) * kTopK * kLatentDim);
     if (ws_->has_jang_moe) {
         const size_t max_pairs = static_cast<size_t>(max_m) * kTopK;
         alloc(ws_->jang_sc.d_xq, max_pairs * max_act_k);
