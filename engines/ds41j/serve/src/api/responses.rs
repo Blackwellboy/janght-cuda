@@ -405,9 +405,10 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     });
     let ack = match state
         .driver
-        .submit_with_masker(spec, prompt_ids, prepared_images, masker)
+        .submit_checked(spec, prompt_ids, prepared_images, masker, stream.queued_peer_check())
     {
         Ok(a) => a,
+        Err(_) if stream.is_peer_closed() => return,
         Err(rc) => {
             let (st, msg) = map_openai_submit_error(rc);
             let _ = write_simple_error(stream, st, &msg).await;
@@ -435,11 +436,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         .await
         {
             Ok(gen) => {
-                let parsed = parse_assistant_output(
+                let mut parsed = parse_assistant_output(
                     &gen.raw_text,
                     encoded.output_starts_in_thinking,
                     encoded.tools_active,
                 );
+                let cut_in_text = gen.matched_stop.is_none() && parsed.show_unfinished_call();
                 let status = response_status(
                     gen.matched_stop.is_some(),
                     parsed.truncated_tool_call,
@@ -459,7 +461,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     output.push(json!({
                         "id": format!("msg_ds41_{req_id}"),
                         "type": "message",
-                        "status": if parsed.truncated_tool_call { "completed" } else { status },
+                        "status": if parsed.truncated_tool_call && !cut_in_text { "completed" } else { status },
                         "role": "assistant",
                         "content": [{
                             "type": "output_text",

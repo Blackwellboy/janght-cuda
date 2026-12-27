@@ -33,6 +33,30 @@ pub struct ParsedAssistantOutput {
     pub tool_calls: Vec<ParsedToolCall>,
     pub segments: Vec<OrderedSegment>,
     pub truncated_tool_call: bool,
+    /// The reply's own text from the call that never ended, "" if every call did.
+    pub unfinished_call: String,
+}
+
+impl ParsedAssistantOutput {
+    /// Adds the unfinished call to the answer as plain text, so that a reply cut off inside a call
+    /// doesn't lose it. It never becomes a tool call. False if there is none.
+    pub fn show_unfinished_call(&mut self) -> bool {
+        if self.unfinished_call.is_empty() {
+            return false;
+        }
+        let call = std::mem::take(&mut self.unfinished_call);
+        if !self.content.is_empty() {
+            self.content.push_str("\n\n");
+        }
+        self.content.push_str(&call);
+        if let Some(OrderedSegment::Text(last)) = self.segments.last_mut() {
+            last.push_str("\n\n");
+            last.push_str(&call);
+        } else {
+            self.segments.push(OrderedSegment::Text(call));
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,8 +303,12 @@ pub struct StreamingDsmlParser {
     prose_started: bool,
     pending_prose_ws: String,
     next_tool_index: usize,
-    completed_tool_calls: usize,
+    /// Indices of the calls whose invoke was closed.
+    closed_calls: Vec<usize>,
     truncated_tool_call: bool,
+    /// Bytes pushed so far, and where in them the calls that have not ended yet begin.
+    pushed: usize,
+    unfinished_from: Option<usize>,
     /// Set when a value in the current invoke closed with an unmatched DSML opener inside it.
     suspect_value: bool,
 }
@@ -299,14 +327,16 @@ impl StreamingDsmlParser {
             prose_started: false,
             pending_prose_ws: String::new(),
             next_tool_index: 0,
-            completed_tool_calls: 0,
+            closed_calls: Vec::new(),
             truncated_tool_call: false,
+            pushed: 0,
+            unfinished_from: None,
             suspect_value: false,
         }
     }
 
     pub fn completed_tool_calls(&self) -> usize {
-        self.completed_tool_calls
+        self.closed_calls.len()
     }
 
     /// Is what comes next ordinary answer text, not part of a thought or of a block of calls?
@@ -321,6 +351,7 @@ impl StreamingDsmlParser {
     pub fn push(&mut self, delta: &str, out: &mut Vec<StreamEvent>) {
         if !delta.is_empty() {
             self.buf.push_str(delta);
+            self.pushed += delta.len();
         }
         self.advance(false, out);
     }
@@ -433,6 +464,7 @@ impl StreamingDsmlParser {
                         self.buf.drain(..pos + DSML_CALLS_OPEN.len());
                         self.emit_prose(&before, out);
                         self.mode = if self.parse_tools {
+                            self.unfinished_from = Some(self.pushed - self.buf.len() - DSML_CALLS_OPEN.len());
                             ParserMode::InCalls
                         } else {
                             ParserMode::SuppressCalls
@@ -492,6 +524,7 @@ impl StreamingDsmlParser {
                     }
                     if self.buf.starts_with(DSML_CALLS_CLOSE) {
                         self.buf.drain(..DSML_CALLS_CLOSE.len());
+                        self.unfinished_from = None;
                         self.mode = ParserMode::Prose;
                         continue;
                     }
@@ -563,7 +596,8 @@ impl StreamingDsmlParser {
                             json_delta: "}".to_string(),
                         });
                         out.push(StreamEvent::ToolEnd { index });
-                        self.completed_tool_calls += 1;
+                        self.closed_calls.push(index);
+                        self.unfinished_from = Some(self.pushed - self.buf.len());
                         self.mode = if std::mem::take(&mut self.suspect_value) {
                             ParserMode::DiscardAfterCall
                         } else {
@@ -733,8 +767,15 @@ impl StreamingDsmlParser {
                     }
 
                     if eof {
+                        // As with a string: send what there is of the value, unfinished as it is.
+                        raw_buf.push_str(&std::mem::take(&mut self.buf));
+                        if !raw_buf.is_empty() {
+                            out.push(StreamEvent::ToolArgsDelta {
+                                index,
+                                json_delta: raw_buf,
+                            });
+                        }
                         self.truncated_tool_call = true;
-                        self.buf.clear();
                         out.push(StreamEvent::ToolEnd { index });
                         self.mode = ParserMode::InCalls;
                         break;
@@ -843,10 +884,11 @@ pub fn parse_assistant_output(
             StreamEvent::ToolArgsDelta { json_delta, .. } => {
                 cur_tool_args.push_str(&json_delta);
             }
-            StreamEvent::ToolEnd { .. } => {
+            StreamEvent::ToolEnd { index } => {
                 if let Some(name) = cur_tool_name.take() {
                     // Only include complete tool calls whose JSON object closed cleanly.
-                    if cur_tool_args.starts_with('{')
+                    if parser.closed_calls.contains(&index)
+                        && cur_tool_args.starts_with('{')
                         && cur_tool_args.ends_with('}')
                         && serde_json::from_str::<serde_json::Value>(&cur_tool_args).is_ok()
                     {
@@ -863,12 +905,22 @@ pub fn parse_assistant_output(
         }
     }
 
+    // A cut inside the opening or closing tag of the block itself leaves nothing worth showing.
+    let unfinished_call = parser
+        .unfinished_from
+        .filter(|_| parser.truncated_tool_call())
+        .map(|at| raw[at..].trim())
+        .filter(|rest| rest.contains(DSML_INVOKE_PREFIX))
+        .unwrap_or("")
+        .to_string();
+
     ParsedAssistantOutput {
         reasoning,
         content,
         tool_calls,
         segments,
         truncated_tool_call: parser.truncated_tool_call(),
+        unfinished_call,
     }
 }
 

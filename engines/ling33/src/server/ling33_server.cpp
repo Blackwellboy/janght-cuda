@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,6 +30,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -44,6 +47,7 @@ using namespace ling33::json_fsm;
 namespace {
 
 constexpr size_t kMaxBodyBytes = 32ULL * 1024ULL * 1024ULL;
+constexpr int kClientTimeoutSec = 30; // no bytes read or accepted by the client for this long
 
 struct StoredResponse {
     std::string id;
@@ -88,6 +92,22 @@ static size_t finished_utf8_size(const std::string& buf) {
         if (need > 1 && (n - (i - 1)) < need) cut = i - 1;
     }
     return cut;
+}
+
+// Token IDs can begin, end or break inside a character. JSON needs whole ones, so a stray byte becomes U+FFFD.
+static std::string valid_utf8(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto at = [&](size_t k) { return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u; };
+        const unsigned lead = at(i), next = at(i + 1);
+        size_t n = lead < 0x80 ? 1 : lead >= 0xC2 && lead <= 0xDF ? 2 : (lead & 0xF0) == 0xE0 ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+        // Overlong forms, surrogates and values past U+10FFFF.
+        if ((lead == 0xE0 && next < 0xA0) || (lead == 0xED && next > 0x9F) || (lead == 0xF0 && next < 0x90) || (lead == 0xF4 && next > 0x8F)) n = 0;
+        for (size_t k = 1; k < n; ++k) if ((at(i + k) & 0xC0) != 0x80) n = 0;
+        if (n) out.append(s, i, n); else out += "\xEF\xBF\xBD";
+        i += n ? n : 1;
+    }
+    return out;
 }
 
 static std::string take_finished_utf8(std::string& buf) {
@@ -347,7 +367,7 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
         ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
-        if (r <= 0) return false;
+        if (r <= 0) { if (!raw.empty()) err_code = 400; return false; }
         raw.append(buf, static_cast<size_t>(r));
         if (raw.size() > 256 * 1024) { err_code = 413; return false; }
         hdr_end = raw.find("\r\n\r\n");
@@ -363,18 +383,91 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
     if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
 
     size_t content_len = 0;
-    std::string lower = hdrs;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (size_t cl = lower.find("content-length:"); cl != std::string::npos) {
-        content_len = std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10);
-        if (content_len > kMaxBodyBytes) { err_code = 413; return false; }
+    bool has_length = false, chunked = false;
+    err_code = 400;
+    std::transform(hdrs.begin(), hdrs.end(), hdrs.begin(), [](unsigned char c) { return std::tolower(c); });
+    std::istringstream headers(hdrs);
+    std::string line;
+    std::getline(headers, line);
+    while (std::getline(headers, line)) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const auto key = line.substr(0, colon);
+        const size_t start = line.find_first_not_of(" \t", colon + 1);
+        const auto value = start == std::string::npos ? "" : line.substr(start, line.find_last_not_of(" \t\r") - start + 1);
+        if (key == "content-length") {
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) return false;
+            const auto len = std::strtoull(value.c_str(), nullptr, 10);
+            if (len > kMaxBodyBytes) { err_code = 413; return false; }
+            if (has_length && len != content_len) return false;
+            content_len = len;
+            has_length = true;
+        } else if (key == "transfer-encoding") {
+            if (chunked || value != "chunked") return false;
+            chunked = true;
+        }
     }
-    while (body.size() < content_len) {
-        ssize_t r = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
-        if (r <= 0) return false;
-        body.append(buf, static_cast<size_t>(r));
+    if (!chunked) {
+        if (!has_length) return true; // GET or an already buffered legacy request
+        if (body.size() > content_len) body.resize(content_len); // some clients send a line break after it
+        while (body.size() < content_len) {
+            ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), content_len - body.size()), 0);
+            if (n <= 0) return false;
+            body.append(buf, static_cast<size_t>(n));
+        }
+        return true;
     }
-    return true;
+    if (has_length) return false;
+
+    // Keep only unread wire data. The limit applies to the decoded body across all chunks.
+    std::string wire;
+    wire.swap(body);
+    size_t pos = 0;
+    auto more = [&]() {
+        wire.erase(0, pos);
+        pos = 0;
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+        wire.append(buf, static_cast<size_t>(n));
+        return true;
+    };
+    auto read_line = [&]() {
+        size_t end;
+        while ((end = wire.find("\r\n", pos)) == std::string::npos)
+            if (wire.size() - pos > 8192 || !more()) return false;
+        if (end - pos > 8192) return false;
+        line.assign(wire, pos, end - pos);
+        pos = end + 2;
+        return true;
+    };
+    while (read_line()) {
+        auto hex = line.substr(0, line.find(';'));
+        hex.resize(hex.find_last_not_of(" \t") + 1);
+        if (hex.empty() || hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        const auto n = std::strtoull(hex.c_str(), nullptr, 16);
+        if (n > kMaxBodyBytes - body.size()) { err_code = 413; return false; }
+        if (!n) {
+            size_t trailers = 0;
+            while (read_line()) {
+                if (line.empty()) return true;
+                trailers += line.size() + 2;
+                if (trailers > 256 * 1024 || line.find(':') == std::string::npos) return false;
+            }
+            return false;
+        }
+        size_t left = static_cast<size_t>(n);
+        while (left) {
+            if (wire.size() == pos && !more()) return false;
+            const size_t take = std::min(left, wire.size() - pos);
+            body.append(wire, pos, take);
+            pos += take;
+            left -= take;
+        }
+        while (wire.size() - pos < 2) if (!more()) return false;
+        if (wire.compare(pos, 2, "\r\n") != 0) return false;
+        pos += 2;
+    }
+    return false;
 }
 
 static std::string extract_msg_text(const JsonValue* cv) {
@@ -745,7 +838,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         ::close(fd); return;
     }
 
-    SamplingParams sp;
+    SamplingParams sp = cfg.sampling;
+    sp.max_tokens = -1; // left out: up to the context limit
     std::vector<std::string> stop_strs;
     parse_common_sampling(req, sp, stop_strs);
     const bool stream = (req.find("stream") && req.find("stream")->is_bool() && req.find("stream")->bool_val);
@@ -762,12 +856,34 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     // Handle /v1/completions (raw prompt, supports echo + max_tokens:0, TP=2 safe!)
     if (path == "/v1/completions") {
-        std::string prompt = extract_msg_text(req.find("prompt"));
-        auto pids = tok.encode(prompt);
+        // The API also takes a list with one text, or the token IDs themselves.
+        const auto* pv = req.find("prompt");
+        if (pv && pv->is_array() && pv->arr_val.size() == 1 && !pv->arr_val[0].is_number()) pv = &pv->arr_val[0];
+        std::string prompt;
+        std::vector<int32_t> pids;
+        bool prompt_ok = true;
+        if (pv && pv->is_string()) {
+            prompt = pv->str_val;
+            pids = tok.encode(prompt);
+        } else if (pv && pv->is_array() && !pv->arr_val.empty()) {
+            for (const auto& id : pv->arr_val) {
+                prompt_ok = id.is_number() && id.double_val >= 0 && id.double_val < kVocab && std::trunc(id.double_val) == id.double_val;
+                if (!prompt_ok) break;
+                pids.push_back(static_cast<int32_t>(id.double_val));
+            }
+            if (prompt_ok) prompt = tok.decode(pids, false);
+        } else {
+            prompt_ok = false;
+        }
+        if (!prompt_ok) {
+            send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt must be one text or one list of token IDs\"}");
+            ::close(fd); return;
+        }
         if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
             send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
             ::close(fd); return;
         }
+        if (sp.max_tokens < 0) sp.max_tokens = std::max(1, engine.max_seq_len() - static_cast<int>(pids.size()) - 6);
         const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
         std::vector<int32_t> out_ids;
         std::string generated, stop;
@@ -781,11 +897,14 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return stop.empty() && !client_gone(fd);
             });
         }
+        const bool cut = stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
+                         static_cast<int>(out_ids.size()) >= sp.max_tokens;
         std::string txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
         txt.resize(finished_utf8_size(txt));
+        txt = valid_utf8(txt);
         std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
                            std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
-                           "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"stop\"}],"
+                           "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
                            "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
                            ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
                            ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
@@ -891,6 +1010,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;
     }
+    if (sp.max_tokens < 0) sp.max_tokens = std::max(1, engine.max_seq_len() - static_cast<int>(pids.size()) - 6);
 
     // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
     std::unique_ptr<JsonSchemaConstrainedSession> fsm;
@@ -907,7 +1027,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     std::vector<int32_t> out_ids;
     StepTiming tm{};
     size_t span_start = 0;
-    bool ended_eos = false;
+    auto cut_by_limit = [&] {
+        // The engine records EOS in out_ids but can stop before calling the token callback.
+        return matched_stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
+               static_cast<int>(out_ids.size()) >= sp.max_tokens;
+    };
     bool aborted_disconnect = false;
 
     // The tokenizer marks the delimiters special. Capture a complete call
@@ -966,7 +1090,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (client_gone(fd)) return false;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
-                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (is_stop_token(id)) return true;
                 if (id == kThinkCloseId || id == kThinkOpenId ||
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
                 const auto count = tools.size();
@@ -987,8 +1111,9 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return !aborted_disconnect && matched_stop.empty();
             });
         }
+        if (!pending_call.empty()) span = std::move(pending_call); // the reply ended inside a call: show it as text
         if (aborted_disconnect) return false;
-        finish(matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens);
+        finish(cut_by_limit());
         return flush();
     };
 
@@ -1000,7 +1125,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (stream) blocks.events = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":" + head +
             "0},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n";
         if (!generate_items(blocks)) { ::close(fd); return; }
-        const bool cut = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut = cut_by_limit();
         const std::string reason = cut ? "max_tokens" : !matched_stop.empty() ? "stop_sequence" :
                                    !tools.empty() ? "tool_use" : "end_turn";
         const auto stop = "\"stop_reason\":\"" + reason + "\",\"stop_sequence\":" +
@@ -1026,7 +1151,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         items.event("created", started);
         items.event("in_progress", started);
         if (!generate_items(items)) { ::close(fd); return; }
-        const bool cut = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut = cut_by_limit();
         const std::string status = cut ? "incomplete" : "completed";
         const auto response = head + status + "\",\"incomplete_details\":" +
             (cut ? "{\"reason\":\"max_output_tokens\"}" : "null") + ",\"output\":[" + items.output +
@@ -1106,7 +1231,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 ++tok_seen;
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
-                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (is_stop_token(id)) return true;
                 if (read_chat_call(id)) {
                     if (tok_seen % 8 == 1 && !send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
                     return matched_stop.empty();
@@ -1128,13 +1253,14 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released, true);
                 return release_to(safe) && matched_stop.empty();
             });
+            full_raw += pending_call; // the reply ended inside a call: show it as text
             if (!aborted_disconnect && released < full_raw.size()) release_to(full_raw.size());
             // The pending bytes are an unfinished code point at the token limit.
             full_raw.resize(finished_utf8_size(full_raw));
         }
 
         if (aborted_disconnect) { ::close(fd); return; }
-        const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut_by_len = cut_by_limit();
 
         if (is_anthropic) {
             std::string sr = cut_by_len ? "max_tokens" : (matched_stop.empty() ? "end_turn" : "stop_sequence");
@@ -1193,7 +1319,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (client_gone(fd)) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
-                if (is_stop_token(id)) { ended_eos = true; return true; }
+                if (is_stop_token(id)) return true;
                 if (read_chat_call(id)) return matched_stop.empty();
                 if (id == kThinkCloseId) {
                     full_raw.resize(finished_utf8_size(full_raw));
@@ -1206,9 +1332,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return matched_stop.empty();
             });
         }
+        full_raw += pending_call; // the reply ended inside a call: show it as text
         if (aborted_disconnect) { ::close(fd); return; }
 
-        const bool cut_by_len = matched_stop.empty() && !ended_eos && static_cast<int>(out_ids.size()) >= sp.max_tokens;
+        const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
         parse_think_and_tools(full_raw, enable_thinking, allow_tools && !chat_tools, reasoning, content, tools);
@@ -1326,8 +1453,19 @@ int run_http_server(Ling33Engine& engine, const Tokenizer& tok, const ServerConf
 
     while (true) {
         int cfd = ::accept(lfd, nullptr, nullptr);
-        if (cfd < 0) { if (errno == EINTR) continue; break; }
+        if (cfd < 0) {
+            // Out of file descriptors, or a client that left before accept(): neither may end the server.
+            if (errno != EINTR && errno != ECONNABORTED) {
+                std::perror("accept");
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            continue;
+        }
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        // A client that stops reading its stream would otherwise keep the engine from everyone else.
+        const struct timeval io_timeout{kClientTimeoutSec, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         std::thread(handle_client, cfd, std::ref(engine), std::cref(tok), std::cref(vidx), std::ref(bitmask_lru), std::cref(cfg)).detach();
     }
     ::close(lfd);
@@ -1379,6 +1517,18 @@ int main(int argc, char** argv) {
     std::string err;
     const std::string tdir = scfg.tokenizer_dir.empty() ? ecfg.pack_dir : scfg.tokenizer_dir;
     if (!tok.load(tdir, &err)) { std::fprintf(stderr, "[ling33_serve] tokenizer: %s\n", err.c_str()); return 1; }
+
+    std::ifstream gen_file(ecfg.pack_dir + "/generation_config.json");
+    const std::string gen_text((std::istreambuf_iterator<char>(gen_file)), std::istreambuf_iterator<char>());
+    JsonValue gen;
+    std::vector<std::string> no_stops;
+    if (json_fsm::parse_json(gen_text, gen) && gen.is_object()) {
+        // generation_config.json leaves out a temperature of 1 when it samples.
+        const auto* ds = gen.find("do_sample");
+        if (ds && ds->is_bool() && ds->bool_val) scfg.sampling.temperature = 1.0f;
+        parse_common_sampling(gen, scfg.sampling, no_stops);
+        if (ds && ds->is_bool() && !ds->bool_val) scfg.sampling.temperature = 0.0f;
+    }
 
     Ling33Engine engine;
     if (!engine.init(ecfg, &err)) { std::fprintf(stderr, "[ling33_serve] engine: %s\n", err.c_str()); return 1; }

@@ -182,6 +182,7 @@ private:
     KdaState         kda_state_{};
     MlaState         mla_state_{};
     LayerProfile     prof_{};
+    bool             save_refused_ = false; // said once that there is no room for saved chats
 
     int                  seq_len_ = 0;
     int                  saved_seq_len_ = 0;

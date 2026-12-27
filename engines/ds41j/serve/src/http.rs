@@ -628,9 +628,21 @@ pub async fn answer_read_error<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S
     .await;
 }
 
+pub type QueuedPeerCheck = Box<dyn FnOnce() -> bool + Send>;
+
 /// Non-blocking EOF / RST check so long prefills cancel promptly when the peer disconnects.
 pub trait PeerDisconnectCheck {
     fn is_peer_closed(&self) -> bool;
+    fn queued_peer_check(&self) -> Option<QueuedPeerCheck> { None }
+}
+
+// The driver runs on another thread. Own the descriptor until dequeue so a
+// reused descriptor number can never refer to a different request.
+#[cfg(unix)]
+fn queued_check(socket: &impl std::os::fd::AsFd) -> Option<QueuedPeerCheck> {
+    use std::os::fd::AsRawFd;
+    let fd = socket.as_fd().try_clone_to_owned().ok()?;
+    Some(Box::new(move || raw_fd_peer_closed(fd.as_raw_fd())))
 }
 
 #[cfg(unix)]
@@ -656,6 +668,9 @@ fn raw_fd_peer_closed(fd: std::os::fd::RawFd) -> bool {
 }
 
 impl PeerDisconnectCheck for TcpStream {
+    #[cfg(unix)]
+    fn queued_peer_check(&self) -> Option<QueuedPeerCheck> { queued_check(self) }
+
     fn is_peer_closed(&self) -> bool {
         #[cfg(unix)]
         {
@@ -671,6 +686,9 @@ impl PeerDisconnectCheck for TcpStream {
 
 #[cfg(unix)]
 impl PeerDisconnectCheck for tokio::net::UnixStream {
+    #[cfg(unix)]
+    fn queued_peer_check(&self) -> Option<QueuedPeerCheck> { queued_check(self) }
+
     fn is_peer_closed(&self) -> bool {
         use std::os::fd::AsRawFd;
         raw_fd_peer_closed(self.as_raw_fd())

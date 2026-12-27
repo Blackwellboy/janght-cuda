@@ -291,6 +291,23 @@ bool Ling33Engine::restore_checkpoint(int slot_idx) {
     return true;
 }
 
+// On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand. After loading a pack
+// that can be most of what is left, and no chat would ever be saved.
+static size_t free_memory() {
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return 0;
+    int dev = 0, unified = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess || !unified) return free_b;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+        std::fclose(f);
+        free_b = std::max<size_t>(free_b, kb * 1024ULL);
+    }
+    return free_b;
+}
+
 void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
     if (cfg_.prefix_slots <= 0 || seq_len_ <= 0) return;
     // Skip if identical checkpoint already exists
@@ -314,20 +331,35 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
     const size_t total  = 3 * conv_b + ssm_b + static_cast<size_t>(kNumMlaLayers) * (kv_b + idx_b + 2 * buf_b);
 
     // Check free UMA headroom (keep at least 6 GiB free on Spark!)
-    size_t free_b = 0, tot_b = 0;
-    cudaMemGetInfo(&free_b, &tot_b);
+    // Both ranks must evict alike, or a slot index sent with kOpRestore names different chats: use the smaller free size.
+    auto shared_free = [&]() {
+        uint64_t mine = free_memory(), peer = mine;
+        comm_.exchange_small(&mine, &peer, sizeof(mine));
+        return static_cast<size_t>(std::min(mine, peer));
+    };
+    size_t free_b = shared_free();
     while (!checkpoints_.empty() &&
            (static_cast<int>(checkpoints_.size()) >= cfg_.prefix_slots || free_b < total + (6ULL << 30))) {
         auto victim = std::min_element(checkpoints_.begin(), checkpoints_.end(),
                                        [](const auto& a, const auto& b) { return a.lru_stamp < b.lru_stamp; });
         if (victim->d_blob) cudaFree(victim->d_blob);
         checkpoints_.erase(victim);
-        cudaMemGetInfo(&free_b, &tot_b);
+        free_b = shared_free();
     }
-    if (free_b < total + (4ULL << 30)) return;
+    if (free_b < total + (4ULL << 30)) {
+        if (!save_refused_) std::fprintf(stderr, "[ling33] Too little free memory to save chats (%.1f GiB), so each prompt is read in full\n",
+                                         static_cast<double>(free_b) / (1ULL << 30));
+        save_refused_ = true;
+        return;
+    }
 
     void* blob = nullptr;
-    if (cudaMalloc(&blob, total) != cudaSuccess) return;
+    int32_t mine = cudaMalloc(&blob, total) == cudaSuccess, peer = mine;
+    comm_.exchange_small(&mine, &peer, sizeof(mine));
+    if (!mine || !peer) {
+        if (mine) cudaFree(blob);
+        return;
+    }
     uint8_t* p = static_cast<uint8_t*>(blob);
     cudaMemcpyAsync(p, kda_state_.d_conv_q, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
     cudaMemcpyAsync(p, kda_state_.d_conv_k, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
@@ -1139,9 +1171,9 @@ int Ling33Engine::run_worker_loop() {
 
 void Ling33Engine::stop_workers() {
     if (comm_.is_distributed() && cfg_.rank == 0) {
-        comm_.expect_close();
         SmallStepMsg msg{}; msg.op = kOpStop;
         comm_.bcast_ctrl(&msg, sizeof(msg));
+        comm_.expect_close();
     }
 }
 

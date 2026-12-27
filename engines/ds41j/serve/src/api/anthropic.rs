@@ -473,8 +473,9 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         cache_breakpoint,
     };
 
-    let ack = match state.driver.submit(spec, prompt_ids, prepared_images) {
+    let ack = match state.driver.submit_checked(spec, prompt_ids, prepared_images, None, stream.queued_peer_check()) {
         Ok(a) => a,
+        Err(_) if stream.is_peer_closed() => return,
         Err(JANGHT_ERR_BAD_ARG) => {
             let _ = write_json_response(
                 stream,
@@ -523,11 +524,14 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         .await
         {
             Ok(gen) => {
-                let parsed = parse_assistant_output(
+                let mut parsed = parse_assistant_output(
                     &gen.raw_text,
                     encoded.output_starts_in_thinking,
                     encoded.tools_active,
                 );
+                if gen.matched_stop.is_none() {
+                    parsed.show_unfinished_call();
+                }
                 let (stop_reason, stop_seq) = anthropic_stop_reason(
                     gen.matched_stop.as_deref(),
                     parsed.truncated_tool_call,

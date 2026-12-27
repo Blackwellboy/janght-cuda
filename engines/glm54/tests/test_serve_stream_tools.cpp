@@ -155,7 +155,7 @@ int main() {
     }
 
     reply("abcdef", false);
-    for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[]})"}) {
+    for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[{"role":"user","content":"a"}]})"}) {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);
         CHECK(has(out, "\"finish_reason\":\"length\"") && !has(out, "\"finish_reason\":\"stop\""), "cut reply is not marked as length");
     }

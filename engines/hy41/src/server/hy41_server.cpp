@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -125,6 +126,15 @@ static bool client_gone(int fd) {
     char c;
     const ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
     return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+// A stream whose client only closed its writing side can still be read. A client that is really gone
+// answers the SSE comment with a reset.
+static bool stream_client_gone(int fd) {
+    if (!client_gone(fd)) return false;
+    if (!send_all(fd, ":\n\n", 3)) return true;
+    pollfd p{fd, 0, 0};
+    return ::poll(&p, 1, 100) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0;
 }
 
 static const char* http_status_text(int status) noexcept {
@@ -1007,12 +1017,17 @@ static void handle_client(int cfd, ServerState& st) {
     // Track active/queued prefill for the 4 ms zero-overhead Smooth SSE Token Pacer
     PrefillGuard pf_guard(st.active_prefills);
     std::lock_guard<std::mutex> lk(st.eng_mu);
-    if (g_stop.load() || client_gone(cfd)) return; // left while waiting for its turn
+    if (g_stop.load() || (!stream && client_gone(cfd))) return; // left while waiting for its turn
     struct FdGuard {
         std::atomic<int>& f;
         ~FdGuard() { f.store(-1); }
     } fg{st.eng_fd};
     st.eng_fd.store(cfd);
+    bool cancelled = false;
+    sp.cancel_prefill = [&] {
+        cancelled = g_stop.load() || (stream ? stream_client_gone(cfd) : client_gone(cfd));
+        return cancelled;
+    };
 
     const std::string think_end_tag = "</think:opensource>";
     static const std::string kEngineError =
@@ -1021,6 +1036,7 @@ static void handle_client(int cfd, ServerState& st) {
 
     if (stream) {
         send_sse_headers(cfd);
+        if (stream_client_gone(cfd)) return; // the same for a stream, which can be asked now
         SsePacer pacer(st.active_prefills, st.sse_pace_ms);
         bool stream_lost = false;
         auto raw_send = [&](const std::string& chunk) -> bool {
@@ -1144,7 +1160,7 @@ static void handle_client(int cfd, ServerState& st) {
             return true;
         });
         pf_guard.mark_done();
-        if (stream_lost) return; // Do not save a partial answer for the next turn.
+        if (stream_lost || cancelled) return; // Do not save a partial answer for the next turn.
 
         if (!stop_filter.triggered) {
             std::string tail;
@@ -1235,6 +1251,7 @@ static void handle_client(int cfd, ServerState& st) {
             });
         }
         pf_guard.mark_done();
+        if (cancelled) return;
         if (!engine_ok) {
             send_http(cfd, 500, "application/json", kEngineError);
             return;

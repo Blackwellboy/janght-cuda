@@ -44,5 +44,35 @@ def test_reader_still_waiting():
             c.close()
 
 
+def send_stream(port, path):
+    body = {"input": "q"} if path.endswith("responses") else {"messages": [{"role": "user", "content": "q"}], "max_tokens": 50}
+    raw = json.dumps(dict(body, stream=True)).encode()
+    c = socket.create_connection(("127.0.0.1", port), 10)
+    c.sendall(b"POST %s HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), len(raw), raw))
+    return c
+
+
+def test_done_sending_right_after_the_request():
+    for path, end in (("/v1/chat/completions", b"[DONE]"), ("/v1/messages", b"message_stop"), ("/v1/responses", b"response.completed")):
+        with Server([THINK_END, *b"answer", EOS]) as s, send_stream(s.port, path) as c:
+            c.shutdown(socket.SHUT_WR)
+            got = b""
+            while part := c.recv(4096):
+                got += part
+            assert end in got, (path, got)
+
+
+def test_streams_that_left_the_queue_are_not_read():
+    path = "/v1/chat/completions"
+    with Server([*b"x" * 100, EOS], [THINK_END, *b"next", EOS], delay_ms=10) as s:
+        with send_stream(s.port, path) as first:
+            assert first.recv(4096)
+            for _ in range(5):
+                send_stream(s.port, path).close()
+            code, _ = s.request(path, {"messages": [{"role": "user", "content": "last"}]}, timeout=5)
+            assert code == 200
+        assert len(s.prompts()) == 2, s.prompts()
+
+
 if __name__ == "__main__":
     run(globals())

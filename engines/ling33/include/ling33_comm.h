@@ -129,6 +129,7 @@ private:
 
     bool mbox_on() const;
     bool mbox_send(const void* buf, size_t nbytes);
+    bool exch_rdma(const void* send_buf, void* recv_buf, size_t nbytes);
     bool mbox_take(void* buf, size_t nbytes);
     uint64_t mbox_seq_  = 1;
     uint64_t exch_seq_  = 1;

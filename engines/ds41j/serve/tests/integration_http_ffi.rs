@@ -1245,6 +1245,90 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     drv.shutdown();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_call_cut_off_by_the_limit_is_returned_as_text() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let encode = |text: &str| {
+        let mut ids = Vec::new();
+        for (i, part) in text.split("｜DSML｜").enumerate() {
+            if i > 0 {
+                ids.push(tok.special_token_id("｜DSML｜").unwrap());
+            }
+            ids.extend_from_slice(&tok.encode_literal(part));
+        }
+        ids
+    };
+    let open = "Two files.\n\n<｜DSML｜ calls>\n";
+    let first = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">one</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
+    let cut = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">a long unfinished file";
+    let cut_list = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"lines\" string=\"false\">[\"one\", \"tw";
+    // The stray brace makes the arguments whole JSON, but the call never ended.
+    let cut_brace = "<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"lines\" string=\"false\">1}";
+    let close = "\n</｜DSML｜ calls>";
+    let backend = ScriptedBackend::new(Vec::new(), false);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let schema = json!({"type": "object"});
+    let msgs = json!([{"role": "user", "content": "Write two files"}]);
+
+    // (reply, finished calls, text shown, cut off)
+    let cases = [
+        (format!("{open}{cut}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut}"), true),
+        (format!("{open}{cut_list}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut_list}"), true),
+        (format!("{open}{cut_brace}"), 0, format!("Two files.\n\n<｜DSML｜ calls>\n{cut_brace}"), true),
+        (format!("{open}{first}\n{cut}"), 1, format!("Two files.\n\n{cut}"), true),
+        (format!("{open}{first}{close}"), 1, "Two files.".to_string(), false),
+        // Only the closing tag is missing: nothing to show
+        (format!("{open}{first}\n</｜DSML｜ ca"), 1, "Two files.".to_string(), true),
+    ];
+    for (reply, calls, text, is_cut) in &cases {
+        {
+            let mut g = backend.inner.lock().unwrap();
+            g.planned_tokens = encode(reply);
+            g.end_with_eos = !is_cut;
+        }
+        let req = json!({"messages": msgs, "thinking": {"type": "disabled"},
+            "tools": [{"type": "function", "function": {"name": "save", "parameters": schema}}]});
+        let r: Value = serde_json::from_str(&post_json(&st, "/v1/chat/completions", &req, "").await.2).unwrap();
+        let choice = &r["choices"][0];
+        assert_eq!(choice["message"]["content"], json!(text), "{r}");
+        assert_eq!(choice["message"]["tool_calls"].as_array().map_or(0, Vec::len), *calls, "{r}");
+        assert_eq!(choice["finish_reason"], if *is_cut { "length" } else { "tool_calls" });
+
+        let req = json!({"max_tokens": 4096, "messages": msgs, "thinking": {"type": "disabled"},
+            "tools": [{"name": "save", "input_schema": schema}]});
+        let r: Value = serde_json::from_str(&post_json(&st, "/v1/messages", &req, "").await.2).unwrap();
+        let blocks = r["content"].as_array().unwrap();
+        let joined: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+        assert_eq!(joined.join("\n\n"), *text, "{r}");
+        assert_eq!(blocks.iter().filter(|b| b["type"] == "tool_use").count(), *calls, "{r}");
+        assert_eq!(r["stop_reason"], if *is_cut { "max_tokens" } else { "tool_use" });
+
+        let req = json!({"input": "Write two files", "reasoning": {"effort": "none"},
+            "tools": [{"type": "function", "name": "save", "parameters": schema}]});
+        let r: Value = serde_json::from_str(&post_json(&st, "/v1/responses", &req, "").await.2).unwrap();
+        let out = r["output"].as_array().unwrap();
+        assert_eq!(out[0]["content"][0]["text"], json!(text), "{r}");
+        assert_eq!(out.iter().filter(|i| i["type"] == "function_call").count(), *calls, "{r}");
+        assert_eq!(r["status"], if *is_cut { "incomplete" } else { "completed" });
+    }
+
+    // Streamed: the value of a list goes out as far as it came, like that of a string.
+    backend.inner.lock().unwrap().planned_tokens = encode(&cases[1].0);
+    backend.inner.lock().unwrap().end_with_eos = false;
+    let req = json!({"messages": msgs, "thinking": {"type": "disabled"}, "stream": true,
+        "tools": [{"type": "function", "function": {"name": "save", "parameters": schema}}]});
+    let sse = post_json(&st, "/v1/chat/completions", &req, "").await.2;
+    let args: String = sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: ").filter(|d| *d != "[DONE]"))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str().map(String::from))
+        .collect();
+    assert_eq!(args, "{\"lines\":[\"one\", \"tw", "{sse}");
+    drv.shutdown();
+}
+
 #[tokio::test]
 async fn test_endless_headers_are_read_in_linear_time() {
     let (mut c, mut s) = UnixStream::pair().unwrap();
@@ -1314,6 +1398,7 @@ async fn test_driver_goes_idle_after_cancel_without_a_final_event() {
 
 /// An engine whose submit does not return until the test lets it.
 struct StuckBackend {
+    submits: std::sync::atomic::AtomicUsize,
     inner: Arc<ScriptedBackend>,
     gate: (Mutex<bool>, std::sync::Condvar),
 }
@@ -1323,6 +1408,7 @@ impl EngineBackend for StuckBackend {
         self.inner.caps
     }
     fn submit(&self, spec: &SubmitSpec, prompt: &[i32], imgs: &[JanghtImageC]) -> Result<u32, i32> {
+        self.submits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut open = self.gate.0.lock().unwrap();
         while !*open {
             open = self.gate.1.wait(open).unwrap();
@@ -1350,6 +1436,7 @@ impl EngineBackend for StuckBackend {
 async fn test_requests_waiting_for_the_engine_do_not_hold_up_other_connections() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = Arc::new(StuckBackend {
+        submits: Default::default(),
         inner: ScriptedBackend::new(tok.encode_literal("ok"), true),
         gate: (Mutex::new(false), std::sync::Condvar::new()),
     });
@@ -1526,4 +1613,74 @@ async fn test_head_of_a_single_model_matches_get() {
         assert_eq!(head.2, "");
     }
     drv.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_queued_disconnect_skips_submit() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = Arc::new(StuckBackend {
+        submits: Default::default(),
+        inner: ScriptedBackend::new(tok.encode_literal("ok"), true),
+        gate: (Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    // Always release the engine, even if an assertion fails.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::clone(&backend);
+    let opener = std::thread::spawn(move || {
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+        *gate.gate.0.lock().unwrap() = true;
+        gate.gate.1.notify_all();
+    });
+    let live = || {
+        let st = Arc::clone(&st);
+        tokio::spawn(async move {
+            post_json(&st, "/v1/completions", &json!({"prompt":"keep"}), "").await.0
+        })
+    };
+    let first = live();
+    let wait = || tokio::time::sleep(Duration::from_millis(5));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while backend.submits.load(Relaxed) == 0 { wait().await; }
+    }).await.unwrap();
+
+    let mut clients = Vec::new();
+    let mut handlers = Vec::new();
+    for stream in [false, true] {
+        let messages = json!([{"role":"user","content":"read this ".repeat(400)}]);
+        for (route, mut body) in [
+            ("completions", json!({"prompt":"read this ".repeat(400)})),
+            ("chat/completions", json!({"messages":messages})),
+            ("messages", json!({"messages":messages, "max_tokens":16})),
+            ("responses", json!({"input":"read this ".repeat(400)})),
+        ] {
+            body["stream"] = json!(stream);
+            let body = body.to_string();
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let st = Arc::clone(&st);
+            handlers.push(tokio::spawn(async move {
+                let req = read_http_request(&mut server, MAX_REQ_BYTES, READ_TIMEOUT).await.unwrap();
+                handle_http_request(&st, &req, &mut server).await;
+            }));
+            let raw = format!("POST /v1/{route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            client.write_all(raw.as_bytes()).await.unwrap();
+            clients.push(client);
+        }
+    }
+    let survivor = live();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while drv.snapshot_telemetry().queue_depth != 9 { wait().await; }
+    }).await.unwrap();
+    drop(clients);
+    tx.send(()).unwrap();
+    opener.join().unwrap();
+    for handler in handlers { handler.await.unwrap(); }
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(survivor.await.unwrap(), 200);
+    assert_eq!(live().await.unwrap(), 200);
+    assert_eq!(drv.snapshot_telemetry().queue_depth, 0);
+    drv.shutdown();
+    assert_eq!(backend.submits.load(Relaxed), 3, "submitted a disconnected prompt");
 }

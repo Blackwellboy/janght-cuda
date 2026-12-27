@@ -291,6 +291,17 @@ class MuseChannelParser:
             return events + self._emit_body_text("")
         return [("text", chunk)]
 
+    def _calls_and_rest(self, raw: str, recipient: str) -> List[Tuple[str, Any]]:
+        """The finished calls, then a call that never ended (cut off by the token limit, say) as text."""
+        events: List[Tuple[str, Any]] = []
+        for tc in parse_atem_calls(raw, recipient, self._tool_schemas):
+            call = {"id": f"call_{uuid.uuid4().hex[:12]}", "name": tc["name"], "arguments": tc["arguments"]}
+            events.append(("tool_call", call))
+        rest = _RE_INVOKE.split(raw)[-1] if events else raw
+        if rest.strip() and (not events or "<atem:invoke" in rest):
+            events.append(("text", rest))
+        return events
+
     def _finalize_segment(self) -> List[Tuple[str, Any]]:
         events: List[Tuple[str, Any]] = []
         tail = self._dec.flush()
@@ -301,36 +312,12 @@ class MuseChannelParser:
         if self._channel == "tool" and self._tool_buf:
             raw = "".join(self._tool_buf)
             self._tool_buf.clear()
-            for tc in parse_atem_calls(raw, self._recipient, self._tool_schemas):
-                events.append(
-                    (
-                        "tool_call",
-                        {
-                            "id": f"call_{uuid.uuid4().hex[:12]}",
-                            "name": tc["name"],
-                            "arguments": tc["arguments"],
-                        },
-                    )
-                )
+            events.extend(self._calls_and_rest(raw, self._recipient))
         if self._in_inline_atem and self._inline_atem_buf:
             raw = self._inline_atem_buf
             self._in_inline_atem = False
             self._inline_atem_buf = ""
-            parsed = parse_atem_calls(raw, "", self._tool_schemas)
-            if parsed:
-                for tc in parsed:
-                    events.append(
-                        (
-                            "tool_call",
-                            {
-                                "id": f"call_{uuid.uuid4().hex[:12]}",
-                                "name": tc["name"],
-                                "arguments": tc["arguments"],
-                            },
-                        )
-                    )
-            else:
-                events.append(("text", raw))
+            events.extend(self._calls_and_rest(raw, ""))
         return events
 
     def feed(self, token_id: int) -> List[Tuple[str, Any]]:

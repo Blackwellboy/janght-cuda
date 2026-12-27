@@ -54,7 +54,8 @@ def test_response_calls():
             if stream:
                 assert cut[-1]["type"] == "response.incomplete"
                 cut = cut[-1]["response"]
-            assert cut["status"] == "incomplete" and not cut["output"]
+            assert cut["status"] == "incomplete" and [i["type"] for i in cut["output"]] == ["message"]
+            assert cut["output"][0]["content"][0]["text"].startswith("<tool_call>")
             s.request(ROUTE, dict(body, tool_choice="none", enable_thinking=False))
             assert "<tools>" not in s.prompts()[-1]
 

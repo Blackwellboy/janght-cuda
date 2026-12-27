@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,9 @@ def test_occupied_port():
         binary = directory / "ling33_serve"
         binary.write_text("#!/usr/bin/env python3\n" + Path(__file__).read_text())
         binary.chmod(0o755)
+        (directory / "tokenizer.json").write_text("{}")
+        header = struct.pack("<Q6I3Q", 0x3333474E494C4A47, 1, 0, 1, 0, 1, 0, 4096, 0, 4096)
+        (directory / "rank0.ling33").write_bytes(header.ljust(4096, b"\0"))
         env = dict(os.environ, LING33_BIN_DIR=tmp, LING33_STATE_DIR=tmp)
         threading.Thread(target=other.serve_forever, daemon=True).start()
 

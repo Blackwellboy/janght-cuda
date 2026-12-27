@@ -54,6 +54,9 @@ inline constexpr int    kJoinSeconds      = 300;
 
 struct MboxHead { uint64_t seq, tcp; uint32_t len, sum; };
 inline constexpr size_t kMboxPayload = kMboxEntry - sizeof(MboxHead);
+inline constexpr size_t kExchSlots   = 16ULL;
+inline constexpr size_t kExchEntry   = 4096ULL; // 16 * 4096 = 65536 == kRoceSmallBytes (slot 1)
+inline constexpr size_t kExchPayload = kExchEntry - sizeof(MboxHead);
 
 static uint32_t mbox_sum(const MboxHead& m, const uint8_t* p) {
     uint64_t v = 1469598103934665603ULL ^ m.seq; v *= 1099511628211ULL;
@@ -228,6 +231,13 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
 }
 
 #ifdef LING33_HAS_IBVERBS
+// Poll only on the slow path. Never consume a later TCP payload or time
+// out a healthy peer just because it is idle or still loading.
+static bool peer_closed(int fd) {
+    pollfd p{fd, POLLRDHUP, 0};
+    return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL));
+}
+
 struct QpWireInfo {
     uint32_t qpn, psn;
     uint16_t lid, mtu_code;
@@ -525,8 +535,11 @@ struct Rail {
         return true;
     }
 
-    bool wait_recv(bool drain_sends = true) {
-        while (avail_recv_cqe <= 0 || (drain_sends && pending_send_cqe > 0)) { if (!poll_once()) return false; }
+    bool wait_recv(int fd) {
+        unsigned spins = 0;
+        while (avail_recv_cqe <= 0) {
+            if (!poll_once() || ((++spins & 65535u) == 0 && peer_closed(fd))) return false;
+        }
         --avail_recv_cqe;
         if (posted_recvs <= 16 && !post_imm_recv_batch(16)) return false;
         return true;
@@ -575,7 +588,14 @@ std::vector<std::string> detect_local_roce_devs() {
 DirectComm::~DirectComm() { destroy(); }
 
 void DirectComm::expect_close() {
-    if (impl_) impl_->closing.store(true, std::memory_order_release);
+    if (!impl_) return;
+    // A posted mailbox write may still be in flight. The worker reaches
+    // this point only after reading Stop. Keep both endpoints up until then.
+    if (mbox_on() && (!join_timeout_us(impl_->tcp_fd, 5000000) || !tcp_barrier())) {
+        std::fprintf(stderr, "[ling33_comm] rank %d could not confirm shutdown\n", rank_);
+        std::_Exit(EXIT_FAILURE);
+    }
+    impl_->closing.store(true, std::memory_order_release);
 }
 
 bool DirectComm::init(const CommConfig& cfg, std::string* err) {
@@ -683,18 +703,17 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                     const size_t rem  = nbytes - half;
                     ok = impl_->rails[0].post_write_imm(slot, 0, half, static_cast<uint32_t>(ready), false) &&
                          impl_->rails[1].post_write_imm(slot, half, rem, static_cast<uint32_t>(ready), false) &&
-                         impl_->rails[0].wait_recv(false) &&
-                         impl_->rails[1].wait_recv(false);
+                         impl_->rails[0].wait_recv(impl_->tcp_fd) &&
+                         impl_->rails[1].wait_recv(impl_->tcp_fd);
                 } else {
                     ok = impl_->rails[0].post_write_imm(slot, 0, nbytes, static_cast<uint32_t>(ready), false) &&
-                         impl_->rails[0].wait_recv(false);
+                         impl_->rails[0].wait_recv(impl_->tcp_fd);
                 }
                 dma_fence();
                 if (!ok) {
-                    if (!impl_->closing.load(std::memory_order_acquire))
-                        std::fprintf(stderr, "[ling33_comm] RoCE ring exchange fault!\n");
-                    __atomic_store_n(&ctrl->fault, 1u, __ATOMIC_RELEASE);
-                    break;
+                    // Releasing the GPU wait here would consume an incomplete receive buffer.
+                    std::fprintf(stderr, "[ling33_comm] rank %d lost a ring exchange, stopping\n", rank_);
+                    std::_Exit(EXIT_FAILURE);
                 }
                 done = ready;
                 __atomic_store_n(&ctrl->cpu_done_seq, done, __ATOMIC_RELEASE);
@@ -768,6 +787,44 @@ bool DirectComm::mbox_send(const void* buf, size_t nbytes) {
 #endif
 }
 
+bool DirectComm::exch_rdma(const void* send_buf, void* recv_buf, size_t nbytes) {
+#ifdef LING33_HAS_IBVERBS
+    if (!mbox_on() || nbytes > kExchPayload) return false;
+    if (ring_active_ && !ring_wait_idle()) return false;
+    const uint64_t want = exch_seq_++;
+    const size_t idx = static_cast<size_t>((want - 1ULL) % kExchSlots);
+    const size_t off = idx * kExchEntry;
+    uint8_t* dst = static_cast<uint8_t*>(h_small_send_[1]) + off;
+    MboxHead sh{want, 0ULL, static_cast<uint32_t>(nbytes), 0u};
+    std::memcpy(dst + sizeof(MboxHead), send_buf, nbytes);
+    sh.sum = mbox_sum(sh, dst + sizeof(MboxHead));
+    std::memcpy(dst, &sh, sizeof(MboxHead));
+    dma_fence();
+    if (!impl_->rails[0].post_write_small_at(1, off, sizeof(MboxHead) + nbytes)) return false;
+
+    volatile uint8_t* src = static_cast<volatile uint8_t*>(h_small_recv_[1]) + off;
+    uint8_t tmp[kExchPayload];
+    unsigned spins = 0;
+    while (true) {
+        MboxHead rh{};
+        std::memcpy(&rh, const_cast<const uint8_t*>(src), sizeof(MboxHead));
+        if (rh.seq == want && rh.len == static_cast<uint32_t>(nbytes)) {
+            dma_fence();
+            std::memcpy(tmp, const_cast<const uint8_t*>(src) + sizeof(MboxHead), nbytes);
+            if (mbox_sum(rh, tmp) == rh.sum) {
+                std::memcpy(recv_buf, tmp, nbytes);
+                return true;
+            }
+        }
+        if (impl_->closing.load(std::memory_order_acquire) ||
+            ((++spins & 65535u) == 0 && peer_closed(impl_->tcp_fd))) return false;
+        cpu_relax();
+    }
+#else
+    (void)send_buf; (void)recv_buf; (void)nbytes; return false;
+#endif
+}
+
 bool DirectComm::mbox_take(void* buf, size_t nbytes) {
 #ifdef LING33_HAS_IBVERBS
     if (!mbox_on() || nbytes > kMboxPayload) return false;
@@ -775,6 +832,7 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
     const size_t off = kMboxOff + idx * kMboxEntry;
     volatile uint8_t* src = static_cast<volatile uint8_t*>(h_small_recv_[0]) + off;
     const uint64_t want = mbox_seq_;
+    unsigned spins = 0;
     while (true) {
         MboxHead h{};
         std::memcpy(&h, const_cast<const uint8_t*>(src), sizeof(MboxHead));
@@ -788,7 +846,8 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
                 return true;
             }
         }
-        if (impl_->closing.load(std::memory_order_acquire)) return false;
+        if (impl_->closing.load(std::memory_order_acquire) ||
+            ((++spins & 65535u) == 0 && peer_closed(impl_->tcp_fd))) return false;
         cpu_relax();
     }
 #else
@@ -808,11 +867,18 @@ bool DirectComm::tcp_barrier() {
 
 bool DirectComm::bcast_ctrl(void* buf, size_t nbytes) {
     if (world_size_ <= 1 || nbytes == 0) return true;
+    bool ok;
     if (mbox_on() && nbytes <= kMboxPayload) {
-        return (rank_ == 0) ? mbox_send(buf, nbytes) : mbox_take(buf, nbytes);
+        ok = (rank_ == 0) ? mbox_send(buf, nbytes) : mbox_take(buf, nbytes);
+    } else {
+        ++ctrl_tcp_;
+        ok = (rank_ == 0) ? send_exact(impl_->tcp_fd, buf, nbytes) : recv_exact(impl_->tcp_fd, buf, nbytes);
     }
-    ++ctrl_tcp_;
-    return (rank_ == 0) ? send_exact(impl_->tcp_fd, buf, nbytes) : recv_exact(impl_->tcp_fd, buf, nbytes);
+    if (!ok) {
+        std::fprintf(stderr, "[ling33_comm] rank %d lost a control message, stopping\n", rank_);
+        std::_Exit(EXIT_FAILURE);
+    }
+    return true;
 }
 
 bool DirectComm::bcast_from(int root, void* buf, size_t nbytes) {
@@ -827,46 +893,22 @@ bool DirectComm::bcast_step(void* buf, size_t nbytes) { return bcast_ctrl(buf, n
 
 bool DirectComm::exchange_small(const void* send_buf, void* recv_buf, size_t nbytes) {
     if (world_size_ <= 1 || nbytes == 0) return true;
+    bool ok = false;
 #ifdef LING33_HAS_IBVERBS
-    constexpr size_t kExchSlots   = 16ULL;
-    constexpr size_t kExchEntry   = 4096ULL; // 16 * 4096 = 65536 == kRoceSmallBytes (slot 1!)
-    constexpr size_t kExchPayload = kExchEntry - sizeof(MboxHead);
     if (mbox_on() && nbytes <= kExchPayload) {
-        if (ring_active_ && !ring_wait_idle()) return false;
-        const uint64_t want = exch_seq_++;
-        const size_t idx = static_cast<size_t>((want - 1ULL) % kExchSlots);
-        const size_t off = idx * kExchEntry;
-        uint8_t* dst = static_cast<uint8_t*>(h_small_send_[1]) + off;
-        MboxHead sh{want, 0ULL, static_cast<uint32_t>(nbytes), 0u};
-        std::memcpy(dst + sizeof(MboxHead), send_buf, nbytes);
-        sh.sum = mbox_sum(sh, dst + sizeof(MboxHead));
-        std::memcpy(dst, &sh, sizeof(MboxHead));
-        dma_fence();
-        if (!impl_->rails[0].post_write_small_at(1, off, sizeof(MboxHead) + nbytes)) return false;
-
-        volatile uint8_t* src = static_cast<volatile uint8_t*>(h_small_recv_[1]) + off;
-        uint8_t tmp[kExchPayload];
-        while (true) {
-            MboxHead rh{};
-            std::memcpy(&rh, const_cast<const uint8_t*>(src), sizeof(MboxHead));
-            if (rh.seq == want && rh.len == static_cast<uint32_t>(nbytes)) {
-                dma_fence();
-                std::memcpy(tmp, const_cast<const uint8_t*>(src) + sizeof(MboxHead), nbytes);
-                if (mbox_sum(rh, tmp) == rh.sum) {
-                    std::memcpy(recv_buf, tmp, nbytes);
-                    return true;
-                }
-            }
-            if (impl_->closing.load(std::memory_order_acquire)) return false;
-            cpu_relax();
-        }
-    }
+        ok = exch_rdma(send_buf, recv_buf, nbytes);
+    } else
 #endif
-    if (rank_ == 0) {
-        return send_exact(impl_->tcp_fd, send_buf, nbytes) && recv_exact(impl_->tcp_fd, recv_buf, nbytes);
-    } else {
-        return recv_exact(impl_->tcp_fd, recv_buf, nbytes) && send_exact(impl_->tcp_fd, send_buf, nbytes);
+    {
+        ok = rank_ == 0
+            ? send_exact(impl_->tcp_fd, send_buf, nbytes) && recv_exact(impl_->tcp_fd, recv_buf, nbytes)
+            : recv_exact(impl_->tcp_fd, recv_buf, nbytes) && send_exact(impl_->tcp_fd, send_buf, nbytes);
     }
+    if (!ok) {
+        std::fprintf(stderr, "[ling33_comm] rank %d lost a peer exchange, stopping\n", rank_);
+        std::_Exit(EXIT_FAILURE);
+    }
+    return true;
 }
 
 } // namespace ling33::comm

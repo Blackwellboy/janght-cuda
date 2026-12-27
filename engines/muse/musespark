@@ -56,14 +56,24 @@ EOF
 
 # A later local restart may run from a different directory.
 if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
+  if [[ ( $CMD == restart || $CMD == reload ) && $# == 0 && -f "$ROOT_DIR/.last_start_args" ]]; then
+    eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
+  fi
   args=("$@")
   for arg in "$@"; do
     [[ "$arg" == --local ]] || continue
+    # Check before saving arguments or stopping a running server.
+    local_tp=1
     for ((i=1; i<${#args[@]}; i++)); do
+      if [[ ${args[i-1]} == --tp || ${args[i-1]} == --world-size ]]; then local_tp=${args[i]}; fi
       if [[ ${args[i-1]} == --model || ${args[i-1]} == --model-dir ]]; then
         [[ -z ${args[i]} || ${args[i]} == /* ]] || args[i]="$PWD/${args[i]}"
       fi
     done
+    if [[ "$local_tp" != 1 ]]; then
+      echo "Error: --local supports only --tp 1. Use a fleet for multiple ranks." >&2
+      exit 1
+    fi
     set -- "${args[@]}"
     break
   done
@@ -85,8 +95,6 @@ case "$CMD" in
   restart|reload)
     if [[ $# -gt 0 ]]; then
       printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
-    elif [[ -f "$ROOT_DIR/.last_start_args" ]]; then
-      eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
     fi
     # Stop the cluster that will be started, not the default one
     stop_args=() prev="" is_local=0
