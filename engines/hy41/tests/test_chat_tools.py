@@ -29,6 +29,7 @@ def call(name, args):
 
 
 PING = call("ping", {})
+NOT_A_CALL = BEGIN + "not a call" + END
 BOTH = BEGIN + call("lookup", ARGS) + PING + END
 REPLY = [*("think " + BEGIN + PING + END).encode(), THINK_END, *BOTH.encode(), EOS]
 
@@ -134,6 +135,15 @@ def test_text_and_truncation():
             assert "".join(e["delta"].get("content", "") for e in chunks) == shown
 
 
+def test_text_after_a_call():
+    # The call waits for the end, so the text after it does too: at a limit both come back in their order.
+    text = "Start." + BEGIN + PING + END + "\nMore."
+    with Server([*text.encode(), *b"STOP", EOS]) as s:
+        body = dict(BODY, reasoning_effort="no_think")
+        for stream in (False, True):
+            check_reply(s, dict(body, stop="STOP"), stream, text, [])
+
+
 def replies():
     # The same examples must work in a single reply and in one-byte deltas.
     ping = BEGIN + PING + END
@@ -159,6 +169,8 @@ def replies():
     yield "bare", lead + call("lookup", ARGS) + "Done.", {}, lead + "Done.", [("lookup", ARGS)], []
     yield "unreadable", BEGIN + broken + END, {}, BEGIN + broken + END, [], []
     yield "unfinished", broken, {}, broken, [], []
+    yield "text after unreadable", "A" + NOT_A_CALL + " B", {}, "A" + NOT_A_CALL + " B", [], []
+    yield "call and unreadable", "A" + ping + "\n" + NOT_A_CALL + "B" + ping + "C", {}, "A\n" + NOT_A_CALL + "BC", [("ping", {})] * 2, []
     # What the model writes in ordinary letters
     group = "<tool_calls>\n{}\n</tool_calls>"
     few = {"code": "003", "n": 3}

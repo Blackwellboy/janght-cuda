@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from cpu_server import EOS, THINK_END, Server, run
-from test_chat_tools import ARGS, BEGIN, BOTH, END, FN, PING, call
+from test_chat_tools import ARGS, BEGIN, BOTH, END, FN, NOT_A_CALL, PING, call
 
 PATH = "/v1/messages"
 USER = {"role": "user", "content": "Check"}
@@ -88,6 +88,8 @@ def test_blocks_and_choices():
             (BOTH, {"type": "auto", "disable_parallel_tool_use": True}, [lookup]),
             (PING, {"type": "none"}, [("text", PING)]),
             ("plain", named, [("text", "plain")]),
+            ("A" + NOT_A_CALL + "B", {"type": "auto"}, [("text", "A" + NOT_A_CALL + "B")]),
+            ("A" + NOT_A_CALL + "B" + PING, {"type": "auto"}, [("text", "A" + NOT_A_CALL + "B"), ping]),
             ("plain", {"type": "any"}, [("text", "plain")])]:
         with Server([*reply.encode(), EOS]) as s:
             for stream in (False, True):
@@ -124,6 +126,17 @@ def test_cutoffs():
             for n in [len(text.encode()) - len(END) - 4, len(text.encode()) - 4]:
                 check(request(s, dict(ASK, max_tokens=n), stream), [("text", text.encode()[:n].decode())], "max_tokens")
             check(request(s, dict(ASK, stop_sequences=["STOP"]), stream), [("text", "Start." + BOTH)], "stop_sequence", "STOP")
+    text = "Start." + BOTH + "\nMore."
+    with Server([*text.encode(), *b"STOP", EOS]) as s:
+        for stream in (False, True):
+            check(request(s, dict(ASK, stop_sequences=["STOP"]), stream), [("text", text)], "stop_sequence", "STOP")
+
+
+def test_broken_character():
+    reply = call("lookup", {"code": "a?b"}).encode().replace(b"?", b"\xff")
+    with Server([*reply, EOS]) as s:
+        for stream in (False, True):
+            check(request(s, ASK, stream), [("lookup", {"code": "a\ufffdb"})])
 
 
 def test_plain_letters():

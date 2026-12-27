@@ -7,7 +7,7 @@ from pathlib import Path
 
 from cpu_server import EOS, THINK_END, Server, run
 from test_chat_tools import TOOLS as CHAT_TOOLS
-from test_chat_tools import ARGS, BEGIN, BOTH, END, FN, PING, call
+from test_chat_tools import ARGS, BEGIN, BOTH, END, FN, NOT_A_CALL, PING, call
 
 PATH = "/v1/responses"
 LOOKUP = dict(type="function", **FN)
@@ -98,6 +98,8 @@ def test_items_and_choice():
             (PING, {"tool_choice": NAMED, "tools": BUILTINS + TOOLS}, [ping]),
             ("plain", {"tool_choice": "required"}, ["plain"]),
             ("plain", {"tool_choice": NAMED}, ["plain"]),
+            ("A" + NOT_A_CALL + "B", {}, ["A" + NOT_A_CALL + "B"]),
+            ("A" + NOT_A_CALL + "B" + PING, {}, ["A" + NOT_A_CALL + "B", ping]),
             (PING, {"tools": [PING_FN, *BUILTINS]}, [ping]),
             (BEGIN + PING, {}, [ping]),
             (PING, {"tool_choice": "none"}, [PING]),

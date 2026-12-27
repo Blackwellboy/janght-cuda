@@ -231,8 +231,8 @@ struct ChatTools {
     }
 
     // Both grouped and bare calls may occur between pieces of ordinary
-    // text. Hold the markup, but resume streaming as soon as it closes.
-    // Responses interleaves message and call items at these visible byte offsets.
+    // text. Hold the markup until it closes. Without a readable call it is text and goes on in its place.
+    // Calls keep their visible byte offset, so Responses can interleave message and call items.
     struct Block { std::string raw; size_t offset; };
     std::vector<Block> blocks;
     size_t visible = 0;
@@ -246,18 +246,23 @@ struct ChatTools {
             if (held.empty() && !after_block && c != '<') { text += c; continue; }
             held += c;
             if (!closing.empty()) {
-                if ((closing == plain_close || closing == plain_last) && !plain_call(held)) {
+                if ((closing == plain_close || closing == plain_last) && !plain_call(std::string_view(held).substr(gap))) {
                     closing = {};
+                    gap = 0;
                     text.append(held, 0, held.size() - (c == '<'));
                     held = c == '<' ? "<" : "";
                     continue;
                 }
                 if (c == '>' && held.size() >= closing.size() &&
                     held.compare(held.size() - closing.size(), closing.size(), closing) == 0) {
-                    blocks.push_back({{}, visible + text.size()});
-                    blocks.back().raw.swap(held);
+                    std::vector<Call> found;
+                    parse_block(held, found);
+                    after_block = !found.empty();
+                    if (after_block) blocks.push_back({std::move(held), visible + text.size()});
+                    else text += held;
+                    held.clear();
                     closing = {};
-                    after_block = true;
+                    gap = 0;
                 }
                 continue;
             }
@@ -271,7 +276,7 @@ struct ChatTools {
             const auto starts = [&](std::string_view whole) { return tag == whole.substr(0, tag.size()); };
             if (tag == open || tag == first || tag == plain_open || tag == plain_first) {
                 closing = tag == open ? close : tag == first ? last : tag == plain_open ? plain_close : plain_last;
-                held.erase(0, gap);
+                continue; // the gap goes with the tag, in case this turns out to be text
             } else if (starts(open) || starts(first) || starts(plain_open) || starts(plain_first)) {
                 continue;
             } else {
@@ -287,6 +292,7 @@ struct ChatTools {
     // Commit each complete inner call independently. A missing outer
     // close or a broken later call does not invalidate the earlier ones.
     void parse_block(std::string_view rest, std::vector<Call>& calls) const {
+        trim(rest);
         auto eat = [&](std::string_view tag) {
             trim(rest);
             if (rest.substr(0, tag.size()) != tag) return false;
@@ -406,23 +412,20 @@ struct ChatTools {
         return true;
     }
 
-    // A length limit or a stop word makes no calls, even if it lands on a closing tag: the client gets their text.
-    // Only recover incomplete groups at normal EOS.
-    std::string finish(bool interrupted, std::vector<Call>& calls) {
-        if (held.size() > gap) blocks.push_back({std::move(held), visible});
-        std::string raw;
-        if (interrupted) {
-            for (const auto& block : blocks) raw += block.raw;
-            return raw;
-        }
+    // text is everything take_text() returned. A length limit or a stop word makes no calls, even if it lands on a
+    // closing tag: the client gets their text, in its place. Only recover incomplete groups at normal EOS.
+    void finish(bool interrupted, std::string& text, std::vector<Call>& calls) {
+        if (interrupted || held.size() > gap) blocks.push_back({std::move(held), visible});
+        size_t added = 0;
         for (const auto& block : blocks) {
             const auto before = calls.size();
-            parse_block(block.raw, calls);
-            if (calls.size() == before) raw += block.raw;
-            for (size_t i = before; i < calls.size(); ++i) calls[i].offset = block.offset;
+            if (!interrupted) parse_block(block.raw, calls);
+            for (size_t i = before; i < calls.size(); ++i) calls[i].offset = block.offset + added;
+            if (calls.size() > before) continue;
+            text.insert(block.offset + added, block.raw);
+            added += block.raw.size();
         }
         if (!parallel && calls.size() > 1) calls.resize(1);
-        return raw;
     }
 };
 

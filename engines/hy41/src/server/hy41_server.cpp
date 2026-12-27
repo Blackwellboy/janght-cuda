@@ -107,6 +107,18 @@ static std::string json_escape(const std::string& s) {
     return out;
 }
 
+// JSON that goes into a reply as it is: the same U+FFFD for bytes that are not UTF-8.
+static std::string valid_utf8(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const int len = utf8_len(s, i);
+        if (len <= 0) { out += "\xEF\xBF\xBD"; continue; }
+        out.append(s, i, static_cast<size_t>(len));
+        i += static_cast<size_t>(len) - 1;
+    }
+    return out;
+}
+
 static bool send_all(int fd, const void* buf, size_t n) {
     const char* p = static_cast<const char*>(buf);
     while (n > 0) {
@@ -1174,10 +1186,14 @@ static void handle_client(int cfd, ServerState& st) {
     };
 
     std::vector<ChatTools::Call> calls;
+    auto finish_tools = [&](std::string& text, bool interrupted) {
+        tools.finish(interrupted, text, calls);
+        for (auto& call : calls) call.arguments = valid_utf8(call.arguments);
+    };
     const bool message_tools = is_anth && tools.active();
     MessageBlocks blocks(rid, stream);
     auto finish_blocks = [&](std::string& text, bool cut, bool stopped) {
-        text += tools.finish(cut || stopped, calls);
+        finish_tools(text, cut || stopped);
         size_t pos = 0;
         for (const auto& call : calls) {
             blocks.text(text.substr(pos, call.offset - pos));
@@ -1196,7 +1212,7 @@ static void handle_client(int cfd, ServerState& st) {
                   ",\"parallel_tool_calls\":" + (tools.parallel ? "true" : "false");
     }
     auto tool_response = [&](std::string& text, bool cut, bool stopped) {
-        text += tools.finish(cut || stopped, calls);
+        finish_tools(text, cut || stopped);
         ChatMessage assistant{"assistant", text, "", "", ""};
         size_t pos = 0;
         for (const auto& call : calls) {
@@ -1242,6 +1258,7 @@ static void handle_client(int cfd, ServerState& st) {
         bool in_think = thinking;
         std::string pending;
         std::string resp_acc_text; // text split into items once tool calls are safe to dispatch
+        size_t chat_sent = 0;      // how much of it a Chat client has
 
         // Anthropic: thinking goes in its own block, followed by the text block.
         int block = 0;
@@ -1292,7 +1309,10 @@ static void handle_client(int cfd, ServerState& st) {
                 // Never leak a partial call or execute one from reasoning.
                 if (tools.active() && !is_think_piece) {
                     const auto text = tools.take_text(piece);
-                    if (text.empty()) return out_ids.size() % 8 != 1 || !client_gone(cfd) || raw_send(":\n\n");
+                    resp_acc_text += text;
+                    // Text after a call waits for the end: a stop or length limit puts that call's text before it.
+                    if (text.empty() || !tools.blocks.empty()) return out_ids.size() % 8 != 1 || !client_gone(cfd) || raw_send(":\n\n");
+                    chat_sent = resp_acc_text.size();
                     return chat_delta("\"content\":\"" + json_escape(text) + "\"");
                 }
                 return chat_delta(std::string(is_think_piece ? "\"reasoning_content\":\"" : "\"content\":\"") +
@@ -1422,8 +1442,9 @@ static void handle_client(int cfd, ServerState& st) {
         const bool cut = !stopped_by_seq && !out_ids.empty() && out_ids.back() != kEosTokId;
 
         if (is_chat && tools.active()) {
-            const auto held = tools.finish(cut || stopped_by_seq, calls);
-            if (!held.empty() && !chat_delta("\"content\":\"" + json_escape(held) + "\"")) return;
+            finish_tools(resp_acc_text, cut || stopped_by_seq);
+            const auto rest = resp_acc_text.substr(chat_sent);
+            if (!rest.empty() && !chat_delta("\"content\":\"" + json_escape(rest) + "\"")) return;
             for (size_t i = 0; i < calls.size(); ++i)
                 if (!chat_delta("\"tool_calls\":[" + call_json(i) + "]")) return;
         }
@@ -1576,7 +1597,7 @@ static void handle_client(int cfd, ServerState& st) {
         } else {
             if (tools.active()) {
                 parsed.content = tools.take_text(parsed.content);
-                parsed.content += tools.finish(cut || stopped_by_seq, calls);
+                finish_tools(parsed.content, cut || stopped_by_seq);
             }
             std::string fields = !calls.empty() && parsed.content.empty()
                 ? "\"content\":null" : "\"content\":\"" + json_escape(parsed.content) + "\"";
