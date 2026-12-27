@@ -286,7 +286,7 @@ bool Ling33Engine::restore_checkpoint(int slot_idx) {
 
     seq_len_ = n;
     token_history_ = ck.tokens;
-    dspark_reset();
+    dspark_restore(p, ck.dspark_len);
     cudaStreamSynchronize(stream_);
     return true;
 }
@@ -328,7 +328,8 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
     const size_t blks   = static_cast<size_t>(n >> 2);
     const size_t idx_b  = blks * kIdxHeadDim * 2ULL;
     const size_t buf_b  = 4ULL * kIdxHeadDim * 2ULL;
-    const size_t total  = 3 * conv_b + ssm_b + static_cast<size_t>(kNumMlaLayers) * (kv_b + idx_b + 2 * buf_b);
+    const size_t total  = 3 * conv_b + ssm_b + static_cast<size_t>(kNumMlaLayers) * (kv_b + idx_b + 2 * buf_b)
+                        + kDsparkLayers * dspark_ring_bytes();
 
     // Check free UMA headroom (keep at least 6 GiB free on Spark!)
     // Both ranks must evict alike, or a slot index sent with kOpRestore names different chats: use the smaller free size.
@@ -371,9 +372,11 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
         cudaMemcpyAsync(p, mla_state_.d_k_buf[i],  buf_b, cudaMemcpyDeviceToDevice, stream_); p += buf_b;
         cudaMemcpyAsync(p, mla_state_.d_kg_buf[i], buf_b, cudaMemcpyDeviceToDevice, stream_); p += buf_b;
     }
+    dspark_save(p);
     cudaStreamSynchronize(stream_);
 
     HybridCheckpoint ck;
+    ck.dspark_len = dspark_len();
     ck.tokens    = token_history_;
     ck.lru_stamp = ++lru_clock_;
     ck.d_blob    = blob;

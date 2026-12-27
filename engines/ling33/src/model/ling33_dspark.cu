@@ -139,6 +139,25 @@ void Ling33Engine::dspark_reset() {
     if (dspark_ws_) dspark_ws_->kv_len = 0;
 }
 
+size_t Ling33Engine::dspark_ring_bytes() const {
+    return dspark_ws_ ? static_cast<size_t>(DsparkWorkspace::kRingCap) * (kKvLoraRank + kQkRopeDim) * 2 : 0;
+}
+
+int Ling33Engine::dspark_len() const { return dspark_ws_ ? dspark_ws_->kv_len : 0; }
+
+void Ling33Engine::dspark_save(uint8_t* d_dst) const {
+    const size_t b = dspark_ring_bytes();
+    for (int L = 0; b && L < kDsparkLayers; ++L)
+        cudaMemcpyAsync(d_dst + L * b, dspark_ws_->d_kv_ring[L], b, cudaMemcpyDeviceToDevice, stream_);
+}
+
+void Ling33Engine::dspark_restore(const uint8_t* d_src, int kv_len) {
+    const size_t b = dspark_ring_bytes();
+    for (int L = 0; b && L < kDsparkLayers; ++L)
+        cudaMemcpyAsync(dspark_ws_->d_kv_ring[L], d_src + L * b, b, cudaMemcpyDeviceToDevice, stream_);
+    if (dspark_ws_) dspark_ws_->kv_len = kv_len;
+}
+
 void Ling33Engine::dspark_commit_taps(
     const __nv_bfloat16* d_h55, const __nv_bfloat16* d_h63,
     const __nv_bfloat16* d_h71, int n_tokens)
