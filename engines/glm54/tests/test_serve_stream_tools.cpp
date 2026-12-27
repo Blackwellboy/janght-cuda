@@ -170,6 +170,24 @@ int main() {
         }
         return all;
     };
+    // Responses may carry the usual tool list even on a text-only turn.
+    const std::string functions = R"("tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],)";
+    const std::string example = "Example: " + call + " done.";
+    for (bool s : {false, true}) {
+        const std::string start = s ? R"({"stream":true,)" : "{";
+        for (bool think : {false, true}) {
+            reply((think ? "plan</think>" : "") + example + (think ? "END hidden" : ""));
+            const auto fields = think ? none + functions + R"("reasoning":{"effort":"high"},"stop":"END",)" : functions + none;
+            out = post("/v1/responses", start + fields + R"("input":"show an example"})");
+            CHECK(!has(tok.decode(g_prompt), "<tools>"), "responses offered a disabled tool");
+            CHECK(!has(out, "function_call") && joined(out, "output_text") == example, "responses changed a literal example");
+            if (s) CHECK(deltas("response.output_text.delta") == example, "responses stripped the example from deltas");
+            if (think) CHECK(has(out, R"("type":"summary_text","text":"plan")") && !has(out, "hidden"), "reasoning or stop changed");
+        }
+        reply(call);
+        out = post("/v1/responses", start + functions + R"("tool_choice":"auto","input":"read"})");
+        CHECK(has(tok.decode(g_prompt), "<tools>") && has(out, R"("type":"function_call")"), "auto no longer calls tools");
+    }
     for (const char* extra : {"", ",\"stop\":\"ZZ\""}) {
         const std::string rs = std::string(R"({"stream":true,"input":"hi")") + extra + "}";
         reply("Looking." + call + call);
