@@ -3253,6 +3253,10 @@ void launch_ling33_moe(
             d_route_ids, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots,
             sc.d_num_grps, sc.d_grp_ctr, E, total_pairs);
 
+        auto* xg_h2 = reinterpret_cast<__half2*>(sc.d_xg_h2);
+        auto* xu_h2 = reinterpret_cast<__half2*>(sc.d_xu_h2);
+        auto* xd_h2 = reinterpret_cast<__half2*>(sc.d_xd_h2);
+
         // 1a. Gate + Up + Bailing Clamped SwiGLU
         if (w_gate.meta.kind == kMoeJangt && w_up.meta.kind == kMoeJangt) {
             const bool g_pp = (w_gate.cs != nullptr || w_gate.meta.ocol_w > 0);
@@ -3268,8 +3272,8 @@ void launch_ling33_moe(
                 gc.inv_sd0, gc.inv_sd1, gc.neg_mu_inv0, gc.neg_mu_inv1,
                 w_up.su, w_up.cs, w_up.ocol, w_up.meta.ocol_w,
                 uc.inv_sd0, uc.inv_sd1, uc.neg_mu_inv0, uc.neg_mu_inv1,
-                sc.d_xg_h2, sc.d_xg_sc, sc.d_xg_bias,
-                sc.d_xu_h2, sc.d_xu_sc, sc.d_xu_bias,
+                xg_h2, sc.d_xg_sc, sc.d_xg_bias,
+                xu_h2, sc.d_xu_sc, sc.d_xu_bias,
                 E, M, top_k, total_pairs, g_pp, u_pp);
 
             const int bx2 = w_gate.meta.bits_x2;
@@ -3278,27 +3282,27 @@ void launch_ling33_moe(
             if (has_out) {
                 dispatch_jangt_gu_grouped<true>(
                     bx2, gu_grid, stream,
-                    sc.d_xg_h2, sc.d_xg_sc, sc.d_xg_bias,
-                    sc.d_xu_h2, sc.d_xu_sc, sc.d_xu_bias, d_x,
+                    xg_h2, sc.d_xg_sc, sc.d_xg_bias,
+                    xu_h2, sc.d_xu_sc, sc.d_xu_bias, d_x,
                     sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0,
                     w_gate, w_up, sc.d_mid, top_k, swiglu_limit, g_pp, u_pp);
             } else {
                 dispatch_jangt_gu_grouped<false>(
                     bx2, gu_grid, stream,
-                    sc.d_xg_h2, sc.d_xg_sc, sc.d_xg_bias,
-                    sc.d_xu_h2, sc.d_xu_sc, sc.d_xu_bias, d_x,
+                    xg_h2, sc.d_xg_sc, sc.d_xg_bias,
+                    xu_h2, sc.d_xu_sc, sc.d_xu_bias, d_x,
                     sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0,
                     w_gate, w_up, sc.d_mid, top_k, swiglu_limit, g_pp, u_pp);
             }
         } else {
-            k_lmoe_prep_jangh_h2<16><<<M, 256, 0, stream>>>(d_x, sc.d_xg_h2, sc.d_xg_sc, kHidden, M);
+            k_lmoe_prep_jangh_h2<16><<<M, 256, 0, stream>>>(d_x, xg_h2, sc.d_xg_sc, kHidden, M);
             const int gb = w_gate.meta.bits_x2 / 2;
             const int gu_grid = sms * 8;
             const auto* gs = reinterpret_cast<const __half*>(w_gate.scale_f16);
             const auto* us = reinterpret_cast<const __half*>(w_up.scale_f16);
-            if (gb == 2)      k_lmoe_jangh_gu_grouped<2><<<gu_grid, 64, 0, stream>>>(sc.d_xg_h2, sc.d_xg_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0, w_gate.packed, gs, w_up.packed, us, sc.d_mid, inter_loc, kHidden, top_k, swiglu_limit);
-            else if (gb == 3) k_lmoe_jangh_gu_grouped<3><<<gu_grid, 64, 0, stream>>>(sc.d_xg_h2, sc.d_xg_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0, w_gate.packed, gs, w_up.packed, us, sc.d_mid, inter_loc, kHidden, top_k, swiglu_limit);
-            else              k_lmoe_jangh_gu_grouped<4><<<gu_grid, 64, 0, stream>>>(sc.d_xg_h2, sc.d_xg_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0, w_gate.packed, gs, w_up.packed, us, sc.d_mid, inter_loc, kHidden, top_k, swiglu_limit);
+            if (gb == 2)      k_lmoe_jangh_gu_grouped<2><<<gu_grid, 64, 0, stream>>>(xg_h2, sc.d_xg_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0, w_gate.packed, gs, w_up.packed, us, sc.d_mid, inter_loc, kHidden, top_k, swiglu_limit);
+            else if (gb == 3) k_lmoe_jangh_gu_grouped<3><<<gu_grid, 64, 0, stream>>>(xg_h2, sc.d_xg_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0, w_gate.packed, gs, w_up.packed, us, sc.d_mid, inter_loc, kHidden, top_k, swiglu_limit);
+            else              k_lmoe_jangh_gu_grouped<4><<<gu_grid, 64, 0, stream>>>(xg_h2, sc.d_xg_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 0, w_gate.packed, gs, w_up.packed, us, sc.d_mid, inter_loc, kHidden, top_k, swiglu_limit);
         }
 
         // 1b. Down Projection
@@ -3308,7 +3312,7 @@ void launch_ling33_moe(
                 sc.d_mid, d_route_ids,
                 w_down.su, w_down.cs, w_down.ocol, w_down.meta.ocol_w,
                 dc.inv_sd0, dc.inv_sd1, dc.neg_mu_inv0, dc.neg_mu_inv1,
-                sc.d_xd_h2, sc.d_xd_sc, sc.d_xd_bias, E, inter_loc, total_pairs);
+                xd_h2, sc.d_xd_sc, sc.d_xd_bias, E, inter_loc, total_pairs);
             const bool dn_out = (w_down.meta.ocol_w > 0 && w_down.ocol != nullptr);
             const int bx2 = w_down.meta.bits_x2;
             const int dn_mult = (bx2 <= 3) ? (dn_out ? 10 : 12) : ((bx2 <= 4) ? 8 : 6);
@@ -3316,24 +3320,24 @@ void launch_ling33_moe(
             if (dn_out) {
                 dispatch_jangt_dn_grouped<true>(
                     bx2, dn_grid, stream,
-                    sc.d_xd_h2, sc.d_xd_sc, sc.d_xd_bias, sc.d_mid,
+                    xd_h2, sc.d_xd_sc, sc.d_xd_bias, sc.d_mid,
                     sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1,
                     w_down, sc.d_slot_bf16);
             } else {
                 dispatch_jangt_dn_grouped<false>(
                     bx2, dn_grid, stream,
-                    sc.d_xd_h2, sc.d_xd_sc, sc.d_xd_bias, sc.d_mid,
+                    xd_h2, sc.d_xd_sc, sc.d_xd_bias, sc.d_mid,
                     sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1,
                     w_down, sc.d_slot_bf16);
             }
         } else {
-            k_lmoe_prep_jangh_h2<5><<<total_pairs, 256, 0, stream>>>(sc.d_mid, sc.d_xd_h2, sc.d_xd_sc, inter_loc, total_pairs);
+            k_lmoe_prep_jangh_h2<5><<<total_pairs, 256, 0, stream>>>(sc.d_mid, xd_h2, sc.d_xd_sc, inter_loc, total_pairs);
             const int db = w_down.meta.bits_x2 / 2;
             const int dn_grid = sms * ((db == 2) ? 10 : 8);
             const auto* ds = reinterpret_cast<const __half*>(w_down.scale_f16);
-            if (db == 2)      k_lmoe_jangh_dn_grouped<2><<<dn_grid, 64, 0, stream>>>(sc.d_xd_h2, sc.d_xd_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1, w_down.packed, ds, sc.d_slot_bf16, kHidden, inter_loc);
-            else if (db == 3) k_lmoe_jangh_dn_grouped<3><<<dn_grid, 64, 0, stream>>>(sc.d_xd_h2, sc.d_xd_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1, w_down.packed, ds, sc.d_slot_bf16, kHidden, inter_loc);
-            else              k_lmoe_jangh_dn_grouped<4><<<dn_grid, 64, 0, stream>>>(sc.d_xd_h2, sc.d_xd_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1, w_down.packed, ds, sc.d_slot_bf16, kHidden, inter_loc);
+            if (db == 2)      k_lmoe_jangh_dn_grouped<2><<<dn_grid, 64, 0, stream>>>(xd_h2, sc.d_xd_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1, w_down.packed, ds, sc.d_slot_bf16, kHidden, inter_loc);
+            else if (db == 3) k_lmoe_jangh_dn_grouped<3><<<dn_grid, 64, 0, stream>>>(xd_h2, sc.d_xd_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1, w_down.packed, ds, sc.d_slot_bf16, kHidden, inter_loc);
+            else              k_lmoe_jangh_dn_grouped<4><<<dn_grid, 64, 0, stream>>>(xd_h2, sc.d_xd_sc, sc.d_grp_exp, sc.d_grp_cnt, sc.d_grp_slots, sc.d_num_grps, sc.d_grp_ctr + 1, w_down.packed, ds, sc.d_slot_bf16, kHidden, inter_loc);
         }
 
         // 1c. Deterministic ascending-k BF16 combine

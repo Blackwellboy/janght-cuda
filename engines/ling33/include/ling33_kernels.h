@@ -7,7 +7,6 @@
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -50,13 +49,13 @@ struct MoeScratch {
     int32_t* d_tile_ctr       = nullptr; // [4]: [0..2]=bucket counters
 
     // Decode/Verify pre-rotated FP16x2 activations & factored bias (M <= 16, ~3.4 MiB L2-resident!)
-    __half2*       d_xg_h2    = nullptr; // [128, 2048]
+    uint32_t*      d_xg_h2    = nullptr; // [128, 2048] packed __half2
     float*         d_xg_sc    = nullptr; // [128]
     float*         d_xg_bias  = nullptr; // [128]
-    __half2*       d_xu_h2    = nullptr; // [128, 2048]
+    uint32_t*      d_xu_h2    = nullptr; // [128, 2048] packed __half2
     float*         d_xu_sc    = nullptr; // [128]
     float*         d_xu_bias  = nullptr; // [128]
-    __half2*       d_xd_h2    = nullptr; // [128, moe_loc/2]
+    uint32_t*      d_xd_h2    = nullptr; // [128, moe_loc/2] packed __half2
     float*         d_xd_sc    = nullptr; // [128]
     float*         d_xd_bias  = nullptr; // [128]
     __nv_bfloat16* d_slot_bf16= nullptr; // [128, 4096] decode/verify Down slot output
