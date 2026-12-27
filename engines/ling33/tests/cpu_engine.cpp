@@ -73,6 +73,16 @@ void DirectComm::allreduce_residual_norm_bf16(const __nv_bfloat16* loc, const __
     if (mine != peer) { std::puts("FAIL the ranks hold different states"); std::fflush(stdout); std::_Exit(4); }
     if (norm) std::memcpy(norm, res, static_cast<size_t>(M) * H * 2);
 }
+void DirectComm::ring_argmax_reduce_pair_gpu(const void* d_local_pair, int32_t* d_out_tok, cudaStream_t) {
+    struct Pair { float v; int32_t i; } loc{}, peer{};
+    std::memcpy(&loc, d_local_pair, sizeof(loc));
+    if (world_size_ > 1) {
+        exchange_small(&loc, &peer, sizeof(loc));
+        *d_out_tok = (peer.v > loc.v || (peer.v == loc.v && peer.i < loc.i)) ? peer.i : loc.i;
+    } else {
+        *d_out_tok = loc.i;
+    }
+}
 } // namespace ling33::comm
 
 bool ModelWeights::load_pack(const std::string&, int r, int w, bool, std::string*) {
@@ -188,10 +198,16 @@ void launch_dspark_target_fuse_norm(Mxfp8Workspace&, const B* a, const B*, const
     std::memcpy(o, a, static_cast<size_t>(M) * kHidden * 2);
 }
 void launch_dspark_markov_add(float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, int, int n, S) { bump(lg, n, easy_next(*prev), 30.0f); }
-void launch_dspark_markov_argmax_fused(const float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, float*, int32_t*, int32_t* next, int n, int start, S) {
+void launch_dspark_markov_argmax_fused(const float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, float*, int32_t*, int32_t* next, int n, int start, S, void* out_pair) {
     std::vector<float> row(lg, lg + n);
     bump(row.data(), n, easy_next(*prev), 30.0f);
-    *next = static_cast<int32_t>(std::max_element(row.begin(), row.end()) - row.begin()) + start;
+    const auto it = std::max_element(row.begin(), row.end());
+    const int32_t best_id = static_cast<int32_t>(it - row.begin()) + start;
+    if (next) *next = best_id;
+    if (out_pair) {
+        struct Pair { float v; int32_t i; } p{*it, best_id};
+        std::memcpy(out_pair, &p, sizeof(p));
+    }
 }
 void launch_dspark_confidence(const B*, const int32_t*, const uint16_t*, const uint16_t*, float, float*, int, S) {}
 } // namespace ling33::kernels
@@ -326,12 +342,36 @@ static void copy() {
     check(!drafts.empty(), "a shorter repeat is left to the drafter");
 }
 
+// The last places in the context are used, one word at a time where a full draft no longer fits.
+static void context_end() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    Ling33Engine e;
+    auto cfg = config(0, 1);
+    cfg.max_seq_len = 128;
+    e.init(cfg);
+    SamplingParams sp;
+    sp.max_tokens = 20;
+    std::vector<int32_t> out;
+    for (bool draft : {false, true}) {
+        sp.use_dspark = draft;
+        e.generate(words(122, 63), sp, out);
+        check(out.size() == 6, "a reply fills the context");
+    }
+    // Refused before anything is written past the end.
+    double score = 0;
+    check(!e.generate(words(129, 63), sp, out) && out.empty() && !e.compute_prompt_nll(words(130, 63), score, false), "a longer text is refused");
+    sp.max_tokens = 1;
+    check(e.generate(words(128, 63), sp, out) && out.size() == 1, "one that just fits is read");
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
     else if (name == "copy") copy();
+    else if (name == "context-end") context_end();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

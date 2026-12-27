@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
         std::string txt = "The NVIDIA Blackwell architecture introduces native FP4 and FP8 Tensor Cores with microscaling UE8M0 block exponents, enabling lossless high-throughput inference for massive Mixture-of-Experts language models.";
         auto ids = tok.encode(txt);
         double nll_pf = 0.0, nll_m1 = 0.0;
-        engine.compute_prompt_nll(ids, nll_pf, false);
-        engine.compute_prompt_nll(ids, nll_m1, true);
+        if (!engine.compute_prompt_nll(ids, nll_pf, false)) { engine.stop_workers(); return 1; }
+        if (!engine.compute_prompt_nll(ids, nll_m1, true)) { engine.stop_workers(); return 1; }
         std::printf("[NLL] tokens=%zu | chunked=%.6f | m1_step=%.6f | delta=%.6f\n",
                     ids.size(), nll_pf, nll_m1, std::abs(nll_pf - nll_m1));
     }
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
 
         engine.reset_sequence();
         sp.use_dspark = false;
-        engine.generate(ids, sp, ar_out, &t_ar);
+        if (!engine.generate(ids, sp, ar_out, &t_ar)) return false;
         std::printf("[%s AR]     prompt=%d gen=%d | pf=%.1f tok/s (%.1f ms) | dec=%.2f tok/s (%.1f ms)\n",
                     label, t_ar.prompt_tokens, t_ar.generated_tokens, t_ar.prefill_tps, t_ar.prefill_ms,
                     t_ar.decode_tps, t_ar.decode_ms);
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
         if (engine.has_dspark()) {
             engine.reset_sequence();
             sp.use_dspark = true;
-            engine.generate(ids, sp, ds_out, &t_ds);
+            if (!engine.generate(ids, sp, ds_out, &t_ds)) return false;
             int mismatch = 0;
             if (check_parity) {
                 const size_t n = std::min(ar_out.size(), ds_out.size());
@@ -152,10 +152,14 @@ int main(int argc, char** argv) {
         std::string preview = tok.decode(engine.has_dspark() ? ds_out : ar_out, true);
         if (preview.size() > 200) preview.resize(200);
         std::printf("[%s sample] %s\n", label, preview.c_str());
+        return true;
     };
 
-    run_bench_case("PROSE", prose_p, run_parity);
-    if (prompt_override.empty()) run_bench_case("CODE", code_p, run_parity);
+    if (!run_bench_case("PROSE", prose_p, run_parity) ||
+        (prompt_override.empty() && !run_bench_case("CODE", code_p, run_parity))) {
+        engine.stop_workers();
+        return 1;
+    }
 
     // 3. Cold Prefill + Warm Prefix Cache Replay Benchmark
     if (prefill_len > 0) {
@@ -173,7 +177,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> out1, out2;
         StepTiming t1{}, t2{};
         engine.reset_sequence();
-        engine.generate(long_ids, sp, out1, &t1);
+        if (!engine.generate(long_ids, sp, out1, &t1)) { engine.stop_workers(); return 1; }
         std::printf("[PREFILL COLD %d] pf=%.1f tok/s (ttft=%.1f ms) | dec=%.2f tok/s\n",
                     prefill_len, t1.prefill_tps, t1.ttft_ms, t1.decode_tps);
 
@@ -181,7 +185,7 @@ int main(int argc, char** argv) {
         auto follow = long_ids;
         auto q = tok.encode(" Summarize the main topic in one sentence.");
         follow.insert(follow.end(), q.begin(), q.end());
-        engine.generate(follow, sp, out2, &t2);
+        if (!engine.generate(follow, sp, out2, &t2)) { engine.stop_workers(); return 1; }
         std::printf("[PREFIX WARM  %d] cached=%d/%d | replay_ttft=%.2f ms | dec=%.2f tok/s\n",
                     prefill_len, t2.cached_tokens, t2.prompt_tokens, t2.ttft_ms, t2.decode_tps);
     }
@@ -203,7 +207,7 @@ int main(int argc, char** argv) {
             SamplingParams sp; sp.max_tokens = 96; sp.temperature = 0.0f; sp.use_dspark = engine.has_dspark();
             std::vector<int32_t> out;
             StepTiming tm{};
-            engine.generate(ids, sp, out, &tm);
+            if (!engine.generate(ids, sp, out, &tm)) { engine.stop_workers(); return 1; }
             std::string ans = tok.decode(out, true);
             hist.push_back({"assistant", ans, "", ""});
             std::printf("[MULTITURN T%d] prompt=%d cached=%d | ttft=%.1f ms | gen=%d | dec=%.2f tok/s (acc=%.2f)\n",
@@ -229,7 +233,7 @@ int main(int argc, char** argv) {
         SamplingParams sp; sp.max_tokens = 24; sp.temperature = 0.0f; sp.use_dspark = engine.has_dspark();
         std::vector<int32_t> out;
         StepTiming tm{};
-        engine.generate(prompt, sp, out, &tm);
+        if (!engine.generate(prompt, sp, out, &tm)) { engine.stop_workers(); return 1; }
         std::string ans = tok.decode(out, true);
         const bool pass = (ans.find("RUBY-FALCON-94217") != std::string::npos);
         std::printf("[NIAH %d] %s | pf=%.1f tok/s (%.1f ms) | ans=\"%s\"\n",

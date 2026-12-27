@@ -883,7 +883,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
             ::close(fd); return;
         }
-        if (sp.max_tokens < 0) sp.max_tokens = std::max(1, engine.max_seq_len() - static_cast<int>(pids.size()) - 6);
+        const int rem_ctx = engine.max_seq_len() - static_cast<int>(pids.size());
+        sp.max_tokens = (sp.max_tokens < 0) ? rem_ctx : std::min(sp.max_tokens, rem_ctx);
         const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
         std::vector<int32_t> out_ids;
         std::string generated, stop;
@@ -1010,7 +1011,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;
     }
-    if (sp.max_tokens < 0) sp.max_tokens = std::max(1, engine.max_seq_len() - static_cast<int>(pids.size()) - 6);
+    const int rem_ctx = engine.max_seq_len() - static_cast<int>(pids.size());
+    sp.max_tokens = (sp.max_tokens < 0) ? rem_ctx : std::min(sp.max_tokens, rem_ctx);
 
     // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
     std::unique_ptr<JsonSchemaConstrainedSession> fsm;
