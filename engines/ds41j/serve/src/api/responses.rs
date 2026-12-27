@@ -578,7 +578,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let mut assembled_output: Vec<Value> = Vec::new();
 
     let mut rs_open: Option<(usize, String)> = None;
-    let mut msg_open: Option<(usize, String)> = None;
+    let mut msg_open: Option<(usize, String, String)> = None; // (out_idx, id, text)
     let mut fc_open: Option<(usize, usize, String, String)> = None; // (out_idx, tool_idx, name, args)
     let mut full_reasoning = String::new();
 
@@ -639,8 +639,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
 
     macro_rules! close_message {
         ($status:expr) => {{
-            if let Some((out_idx, text)) = msg_open.take() {
-                let msg_id = format!("msg_ds41_{req_id}");
+            if let Some((out_idx, msg_id, text)) = msg_open.take() {
                 send_ev!(
                     "response.output_text.done",
                     json!({
@@ -768,7 +767,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         if msg_open.is_none() {
                             let out_idx = next_output_idx;
                             next_output_idx += 1;
-                            let msg_id = format!("msg_ds41_{req_id}");
+                            let msg_id = format!("msg_ds41_{req_id}_{out_idx}");
                             send_ev!(
                                 "response.output_item.added",
                                 json!({
@@ -793,15 +792,15 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                                     "part": {"type": "output_text", "text": "", "annotations": []},
                                 })
                             );
-                            msg_open = Some((out_idx, String::new()));
+                            msg_open = Some((out_idx, msg_id, String::new()));
                         }
-                        if let Some((out_idx, ref mut acc)) = msg_open {
+                        if let Some((out_idx, ref msg_id, ref mut acc)) = msg_open {
                             acc.push_str(&d);
                             send_ev!(
                                 "response.output_text.delta",
                                 json!({
                                     "type": "response.output_text.delta",
-                                    "item_id": format!("msg_ds41_{req_id}"),
+                                    "item_id": msg_id,
                                     "output_index": out_idx,
                                     "content_index": 0,
                                     "delta": d,
