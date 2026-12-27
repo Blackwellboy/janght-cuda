@@ -54,12 +54,22 @@ Usage:
 EOF
 }
 
-# A later local restart may run from a different directory.
+# A later restart may run from a different directory.
 if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
   if [[ ( $CMD == restart || $CMD == reload ) && $# == 0 && -f "$ROOT_DIR/.last_start_args" ]]; then
     eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
   fi
   args=("$@")
+  for ((i=0; i+1<${#args[@]}; i++)); do
+    case ${args[i]} in
+      --no-wait|--no-dflash2|--local) continue ;;
+      --fleet)
+        [[ -z ${args[i+1]} || ${args[i+1]} == /* ]] || args[i+1]="$PWD/${args[i+1]}"
+        ;;
+    esac
+    ((i+=1))  # Skip the option's value.
+  done
+  set -- ${args[@]+"${args[@]}"}
   for arg in "$@"; do
     [[ "$arg" == --local ]] || continue
     # Check before saving arguments or stopping a running server.

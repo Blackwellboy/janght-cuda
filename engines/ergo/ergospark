@@ -35,6 +35,21 @@ Usage:
 EOF
 }
 
+# A later restart may run from a different directory.
+if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
+  args=("$@")
+  for ((i=0; i+1<${#args[@]}; i++)); do
+    case ${args[i]} in
+      --no-wait|--no-dspark) continue ;;
+      --fleet)
+        [[ -z ${args[i+1]} || ${args[i+1]} == /* ]] || args[i+1]="$PWD/${args[i+1]}"
+        ;;
+    esac
+    ((i+=1))  # Skip the option's value.
+  done
+  set -- ${args[@]+"${args[@]}"}
+fi
+
 case "$CMD" in
   discover|doctor)
     exec bash "$ROOT_DIR/scripts/discover_sparks.sh" "$@"
