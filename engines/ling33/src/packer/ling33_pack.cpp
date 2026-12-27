@@ -1235,6 +1235,9 @@ int main(int argc, char** argv) {
     if (!src_has_tok && fs::exists(out_dir + "/tokenizer.json")) {
         die("Model dir lacks tokenizer.json, refusing to leave stale tokenizer.json in " + out_dir);
     }
+    if (!fs::exists(model_dir + "/generation_config.json") && fs::exists(out_dir + "/generation_config.json")) {
+        die("Model dir lacks generation_config.json, refusing to leave stale generation_config.json in " + out_dir);
+    }
     if (!src_has_tok) {
         std::fprintf(stderr, "[ling33_pack] WARNING: %s/tokenizer.json is missing\n", model_dir.c_str());
     }
