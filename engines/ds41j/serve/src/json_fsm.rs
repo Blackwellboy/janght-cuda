@@ -1532,10 +1532,12 @@ pub struct ConstrainedMasker {
     tokenizer: Arc<ModelTokenizer>,
     cache: Arc<BitmaskLruCache>,
     fsm: JsonFsm,
+    starts_in_thinking: bool,
     in_thinking: bool,
     think_end_id: Option<i32>,
     think_tail: String,
     consumed_tokens: usize,
+    consumed_ids: Vec<i32>,
     tools_active: bool,
     reply: ReplyKind,
 }
@@ -1570,10 +1572,12 @@ impl ConstrainedMasker {
             tokenizer,
             cache,
             fsm: JsonFsm::new(schema),
+            starts_in_thinking,
             in_thinking: starts_in_thinking,
             think_end_id,
             think_tail: String::new(),
             consumed_tokens: 0,
+            consumed_ids: Vec::new(),
             tools_active: false,
             reply: ReplyKind::Json,
         }
@@ -1638,16 +1642,21 @@ impl ConstrainedMasker {
     /// Synchronize FSM state with newly generated tokens and write allowed vocab bitset into `out_bits`.
     /// Returns `true` if logits should be masked (`false` while still inside `<think>` reasoning).
     pub fn fill_allowed_bitset(&mut self, generated: &[i32], vocab_size: usize, out_bits: &mut [u64]) -> bool {
-        if generated.len() < self.consumed_tokens {
-            // Rollback / reset safety
+        if generated.len() < self.consumed_tokens
+            || self.consumed_ids.as_slice() != &generated[..self.consumed_tokens]
+        {
+            // Exact rollback / speculative divergence reset safety
             self.fsm = JsonFsm::new(Arc::clone(self.fsm.schema()));
             self.reply = self.new_reply();
+            self.in_thinking = self.starts_in_thinking;
             self.consumed_tokens = 0;
+            self.consumed_ids.clear();
             self.think_tail.clear();
         }
         while self.consumed_tokens < generated.len() {
             let tid = generated[self.consumed_tokens];
             self.consumed_tokens += 1;
+            self.consumed_ids.push(tid);
             if self.in_thinking {
                 if self.think_end_id == Some(tid) {
                     self.in_thinking = false;

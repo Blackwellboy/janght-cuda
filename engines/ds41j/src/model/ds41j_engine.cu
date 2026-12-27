@@ -1181,7 +1181,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             int32_t tier = weights_.is_uma
                 ? ((vfree >= (4500ULL << 20))
                     ? ((weights_.world_size >= 2 && vfree_after_kv >= (24ULL << 30)) ? 32768
-                       : ((weights_.world_size >= 2 && vfree_after_kv >= ((weights_.world_size == 4 ? 16ULL : 20ULL) << 30)) ? 16384
+                       : ((weights_.world_size >= 2 && vfree_after_kv >= ((weights_.world_size == 4 ? (16ULL << 30) : (14848ULL << 20)))) ? 16384
                           : ((weights_.world_size == 1 && vfree_after_kv >= (8500ULL << 20)) ? 12288
                              : (vfree_after_kv >= ((weights_.world_size >= 2) ? (10ULL << 30) : (6500ULL << 20)) ? 8192
                                 : (vfree_after_kv >= (4500ULL << 20) ? 4096 : 2048)))))
@@ -2593,20 +2593,27 @@ void Engine::forward_chunk(
                 return (e == nullptr || !*e) ? true : (std::atoi(e) != 0);
             }();
             const bool ce_ffn_jt_fp4_ag = (ce_jt_fp4_en && !ce_ffn_fp4_ag && !kernels::exact_batch_mode() &&
-                                           lw.exp_gate.scheme == ExpertScheme::Jangt && kernels::pf_janght_fp4_active() &&
+                                           lw.exp_gate.scheme == ExpertScheme::Jangt && kernels::pf_janght_mode() == 1 &&
                                            lw.exp_gate.jt_cs == nullptr && lw.exp_gate.n_out == 0 && own_shared &&
                                            ((kHiddenSize & 127) == 0) &&
                                            static_cast<size_t>(M_h) <= mws_.max_M && kHiddenSize <= mws_.max_K);
-            const bool ce_ffn_fp8_ag = (!ce_ffn_fp4_ag && !ce_ffn_jt_fp4_ag && !kernels::exact_batch_mode() &&
+            const bool ce_ffn_jt_mxfp8_ag = (ce_jt_fp4_en && !ce_ffn_fp4_ag && !ce_ffn_jt_fp4_ag && !kernels::exact_batch_mode() &&
+                                             lw.exp_gate.scheme == ExpertScheme::Jangt && kernels::pf_janght_mode() == 2 &&
+                                             lw.exp_gate.jt_cs == nullptr && lw.exp_gate.n_out == 0 && own_shared &&
+                                             ((kHiddenSize & 127) == 0) &&
+                                             static_cast<size_t>(M_h) <= mws_.max_M && kHiddenSize <= mws_.max_K);
+            const bool ce_ffn_fp8_ag = (!ce_ffn_fp4_ag && !ce_ffn_jt_fp4_ag && !ce_ffn_jt_mxfp8_ag && !kernels::exact_batch_mode() &&
                                         lw.exp_gate.scheme == ExpertScheme::Mxfp4 && !kernels::pf_mxfp4_k64_active() &&
                                         (own_shared || (lw.shared_w1.w_nvfp4 == nullptr && lw.shared_w1.scales_swz != nullptr)) &&
                                         static_cast<size_t>(M_h) <= mws_.max_M && kHiddenSize <= mws_.max_K);
             constexpr size_t kPackFfnRowB = (kHiddenSize >> 1) + (kHiddenSize >> 5) + 2ULL * kTopK * 4ULL; // 2768 B
+            // d_pf_x_fp8 is aliased at offset 0 of d_down_slot; place packed FFN AG slab cleanly past [0 .. M_h * kHiddenSize)!
+            const size_t ffn_pack_off = (static_cast<size_t>(M_h) * kHiddenSize + 255ULL) & ~255ULL;
             const bool pack_ffn_ag = ((ce_ffn_fp4_ag || ce_ffn_jt_fp4_ag) &&
                                       (comm_.is_roce_tp4() || (W == 2 && comm_.ring_bulk_ok())) &&
-                                      static_cast<size_t>(M) * kPackFfnRowB <=
+                                      ffn_pack_off + static_cast<size_t>(M_h) * kPackFfnRowB <=
                                           static_cast<size_t>(M) * kTopK * kHiddenSize);
-            uint8_t* const ffn_pack_base = reinterpret_cast<uint8_t*>(moe_ws_.d_down_slot);
+            uint8_t* const ffn_pack_base = reinterpret_cast<uint8_t*>(moe_ws_.d_down_slot) + ffn_pack_off;
 
             const int m_pad128_h = (M_h + 127) & ~127;
             const bool fuse_att_nv4_h = (!kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() &&
@@ -2699,6 +2706,12 @@ void Engine::forward_chunk(
                             ids_loc0, wts_loc0,
                             ffn_pack_base + static_cast<size_t>(g0) * kPackFfnRowB, M_h_loc);
                     }
+                } else if (ce_ffn_jt_mxfp8_ag) {
+                    kernels::jangt_pf_prep_x_mxfp8(
+                        d_emb_, lw.exp_gate.jt_su,
+                        moe_ws_.d_pf_x_fp8   + static_cast<size_t>(g0) * kHiddenSize,
+                        moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(g0) * kHBlk,
+                        M_h_loc, kHiddenSize, stream_aux_);
                 } else if (ce_ffn_fp8_ag) {
                     kernels::mxfp8_quant_linear_raw(
                         d_emb_,
@@ -2729,7 +2742,7 @@ void Engine::forward_chunk(
                             moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(g0) * kHBlk,
                             moe_ws_.d_mxfp4_x_sc,
                             static_cast<size_t>(M_h_loc) * kHBlk, stream_comm_, /*force_dma=*/true);
-                    } else if (ce_ffn_fp8_ag) {
+                    } else if (ce_ffn_fp8_ag || ce_ffn_jt_mxfp8_ag) {
                         comm_.allgather_bytes_gpu(
                             moe_ws_.d_pf_x_fp8 + static_cast<size_t>(g0) * kHiddenSize,
                             moe_ws_.d_pf_x_fp8,
@@ -2859,6 +2872,12 @@ void Engine::forward_chunk(
                             ids_loc1, wts_loc1,
                             ffn_pack_base + static_cast<size_t>(g1) * kPackFfnRowB, M_h_loc);
                     }
+                } else if (ce_ffn_jt_mxfp8_ag) {
+                    kernels::jangt_pf_prep_x_mxfp8(
+                        d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize, lw.exp_gate.jt_su,
+                        moe_ws_.d_pf_x_fp8   + static_cast<size_t>(g1) * kHiddenSize,
+                        moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(g1) * kHBlk,
+                        M_h_loc, kHiddenSize, stream_);
                 } else if (ce_ffn_fp8_ag) {
                     kernels::mxfp8_quant_linear_raw(
                         d_emb_ + static_cast<size_t>(M_h_loc) * kHiddenSize,
@@ -2894,7 +2913,7 @@ void Engine::forward_chunk(
                             moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(g1) * kHBlk,
                             moe_ws_.d_mxfp4_x_sc + static_cast<size_t>(M_h) * kHBlk,
                             static_cast<size_t>(M_h_loc) * kHBlk, stream_comm_, /*force_dma=*/true);
-                    } else if (ce_ffn_fp8_ag) {
+                    } else if (ce_ffn_fp8_ag || ce_ffn_jt_mxfp8_ag) {
                         comm_.allgather_bytes_gpu(
                             moe_ws_.d_pf_x_fp8 + static_cast<size_t>(g1) * kHiddenSize,
                             moe_ws_.d_pf_x_fp8 + static_cast<size_t>(M_h) * kHiddenSize,
@@ -3041,7 +3060,7 @@ void Engine::forward_chunk(
                 lw.exp_gate, lw.exp_up, lw.exp_down,
                 d_branch_, M, kTopK, kSwiGluLimit, /*add_to_y=*/!own_shared, stream_,
                 /*wait_before_combine=*/ce_early_eng_sc ? ev_engram_sc_ : nullptr, /*half0_done_ev=*/ev_moe_comb_[0],
-                /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/(ce_ffn_fp4_ag || ce_ffn_fp8_ag || ce_ffn_jt_fp4_ag),
+                /*row_cap=*/nullptr, /*x_mxfp4_prequant=*/(ce_ffn_fp4_ag || ce_ffn_fp8_ag || ce_ffn_jt_fp4_ag || ce_ffn_jt_mxfp8_ag),
                 rs_dir_ok ? &rs_dir[0] : nullptr, rs_dir_ok ? &rs_dir[1] : nullptr);
             CUDA_CHECK(cudaEventRecord(ev_moe_comb_[1], stream_));
             cd_t1(cd_moe);
@@ -3343,9 +3362,14 @@ void Engine::forward_chunk(
             const int  dec_m_loc    = M_cur / W;
             if (use_ce_overlap) {
                 if (prof_ce) cudaEventRecord(ev_ce_s, stream_);
-                // Wave 4A / 4G: When all [off20..M) decoder tail rows live on Rank W-1 (always true @ 32K on 2x & 4x!),
-                // scatter ONLY each rank's 1/W super-block rows from Rank W-1 (4x less RoCE than bcast, 25x less than full AG!)
+                // Wave 4A / 4G: When all [off20..M) decoder tail rows live on Rank W-1 (always true @ 16K on 2x!),
+                // scatter ONLY each rank's 1/W super-block rows from Rank W-1. When [off20..M) spans ONLY Rank W-2
+                // and Rank W-1 (e.g. M=8192 TP=2 or M=16384 TP=4 where off20=M-2560), broadcast ONLY those two
+                // exact tail slices instead of full Half-1 AllGather (up to 3.2x less RoCE traffic!).
                 const bool tail_single_rank = (off20 >= M_h + (W - 1) * M_h_loc) &&
+                                              (comm_.is_roce_tp4() || (W == 2 && comm_.ring_bulk_ok()));
+                const bool tail_two_ranks   = (!tail_single_rank) && (W >= 2) &&
+                                              (off20 >= M_h + (W - 2) * M_h_loc) && (M_cur <= M_h) &&
                                               (comm_.is_roce_tp4() || (W == 2 && comm_.ring_bulk_ok()));
                 if (tail_single_rank) {
                     const int loc_off = off20 - (M_h + (W - 1) * M_h_loc);
@@ -3402,6 +3426,62 @@ void Engine::forward_chunk(
                         comm_.bcast_bytes_from_rank(W - 1, d_post_,  static_cast<size_t>(M_cur) * kHcMult * sizeof(float), stream_);
                         comm_.bcast_bytes_from_rank(W - 1, d_comb_,  static_cast<size_t>(M_cur) * kHcMult * kHcMult * sizeof(float), stream_);
                     }
+                } else if (tail_two_ranks) {
+                    // Exact 2-rank tail assembly: m_prev rows from Rank W-2 + M_h_loc rows from Rank W-1 into d_h4_b_[0..M_cur)!
+                    const int r_prev  = W - 2;
+                    const int r_last  = W - 1;
+                    const int loc_off = off20 - (M_h + r_prev * M_h_loc);
+                    const int m_prev  = M_h_loc - loc_off;
+                    const int m_last  = M_h_loc;
+                    constexpr size_t kH4RowB = static_cast<size_t>(kHcMult) * kHiddenSize * sizeof(__nv_bfloat16);
+                    if (rank == r_prev) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_h4_b_,
+                                                   d_h4_a_ + static_cast<size_t>(M_h_loc + loc_off) * kHcMult * kHiddenSize,
+                                                   static_cast<size_t>(m_prev) * kH4RowB,
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    comm_.bcast_bytes_from_rank(r_prev, d_h4_b_, static_cast<size_t>(m_prev) * kH4RowB, stream_);
+                    if (rank == r_last) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_h4_b_ + static_cast<size_t>(m_prev) * kHcMult * kHiddenSize,
+                                                   d_h4_a_ + static_cast<size_t>(M_h_loc) * kHcMult * kHiddenSize,
+                                                   static_cast<size_t>(m_last) * kH4RowB,
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    comm_.bcast_bytes_from_rank(r_last, d_h4_b_ + static_cast<size_t>(m_prev) * kHcMult * kHiddenSize,
+                                                static_cast<size_t>(m_last) * kH4RowB, stream_);
+                    if (enter_dec_rs) {
+                        sb_extract_u4(d_h4_b_, d_h4_a_, dec_n_sb, static_cast<int>(kH4RowB >> 4));
+                    } else {
+                        CUDA_CHECK(cudaMemcpyAsync(d_h4_a_, d_h4_b_, static_cast<size_t>(M_cur) * kH4RowB,
+                                                   cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    join_mhc_aux();
+                    // Pack [pre_b (4f), post (4f), comb (16f)] = 24 floats (96 B/row) into d_branch_ -> 2 tiny bcasts instead of 6!
+                    auto bcast_2r_scalar = [&](float* src_buf, float* tmp_buf, int elems_per_row) {
+                        const size_t row_b = static_cast<size_t>(elems_per_row) * sizeof(float);
+                        if (rank == r_prev) {
+                            CUDA_CHECK(cudaMemcpyAsync(tmp_buf, src_buf + static_cast<size_t>(M_h_loc + loc_off) * elems_per_row,
+                                                       static_cast<size_t>(m_prev) * row_b, cudaMemcpyDeviceToDevice, stream_));
+                        }
+                        comm_.bcast_bytes_from_rank(r_prev, tmp_buf, static_cast<size_t>(m_prev) * row_b, stream_);
+                        if (rank == r_last) {
+                            CUDA_CHECK(cudaMemcpyAsync(tmp_buf + static_cast<size_t>(m_prev) * elems_per_row,
+                                                       src_buf + static_cast<size_t>(M_h_loc) * elems_per_row,
+                                                       static_cast<size_t>(m_last) * row_b, cudaMemcpyDeviceToDevice, stream_));
+                        }
+                        comm_.bcast_bytes_from_rank(r_last, tmp_buf + static_cast<size_t>(m_prev) * elems_per_row,
+                                                    static_cast<size_t>(m_last) * row_b, stream_);
+                        if (enter_dec_rs) {
+                            sb_extract_u4(tmp_buf, src_buf, dec_n_sb, elems_per_row >> 2);
+                        } else {
+                            CUDA_CHECK(cudaMemcpyAsync(src_buf, tmp_buf, static_cast<size_t>(M_cur) * row_b,
+                                                       cudaMemcpyDeviceToDevice, stream_));
+                        }
+                    };
+                    bcast_2r_scalar(d_pre_b_, reinterpret_cast<float*>(d_branch_), kHcMult);
+                    bcast_2r_scalar(d_post_,  reinterpret_cast<float*>(d_branch_), kHcMult);
+                    bcast_2r_scalar(d_comb_,  reinterpret_cast<float*>(d_branch_), kHcMult * kHcMult);
+                    if (enter_dec_rs) dec_rs_active = true;
                 } else {
                     // Reassemble ONLY the halves overlapping [off20..M) (skips Half 0 completely on 8K/16K -> 2x faster!)
                     const int h_lo = (off20 >= M_h) ? 1 : 0;
@@ -5123,9 +5203,9 @@ void Engine::sample_rows_batch(
         }
     }
 
-    // Fast path (0 overhead when greedy or unfiltered T>0!)
+    // Fast path (0 overhead when greedy or unfiltered T>0 — pinned zero-copy RDMA on both TP=2 AND TP=4!)
     if (!any_filter) {
-        if (comm_.world_size() == 2 && !comm_.is_pcie_p2p() &&
+        if (comm_.world_size() >= 2 && !comm_.is_pcie_p2p() &&
             static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand) <= comm_.slot_capacity()) {
             auto* d_send_c = reinterpret_cast<kernels::ShardSampleCand*>(comm_.d_send_bf16(0));
             kernels::sample_local_shard(d_logits_, n_rows, v_local_, vocab_offset_,
@@ -5139,16 +5219,19 @@ void Engine::sample_rows_batch(
                     engram_.read_failed(), first->token_id,
                     [&] { return comm_.rdma_exchange_pinned(0, cbytes); },
                     [&](int r) { return static_cast<const kernels::ShardSampleCand*>(comm_.peer_recv_buf(0, r))->token_id; })) return;
-            const auto* loc_c  = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
-            const auto* peer_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.recv_buf(0));
+            const auto* loc_c = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.send_buf(0));
             for (int i = 0; i < n_rows; ++i) {
-                if (!std::isfinite(loc_c[i].score) || !std::isfinite(peer_c[i].score)) {
-                    h_out_tokens[i] = kNumericalFaultToken;
-                    continue;
+                bool bad_num = !std::isfinite(loc_c[i].score);
+                kernels::ShardSampleCand best = loc_c[i];
+                for (int r = 0; r < comm_.world_size(); ++r) {
+                    if (r == weights_.rank) continue;
+                    const auto* pc = reinterpret_cast<const kernels::ShardSampleCand*>(comm_.peer_recv_buf(0, r));
+                    if (!std::isfinite(pc[i].score)) { bad_num = true; break; }
+                    if (pc[i].score > best.score || (pc[i].score == best.score && pc[i].token_id < best.token_id)) {
+                        best = pc[i];
+                    }
                 }
-                const bool pw = (peer_c[i].score > loc_c[i].score) ||
-                                (peer_c[i].score == loc_c[i].score && peer_c[i].token_id < loc_c[i].token_id);
-                h_out_tokens[i] = pw ? peer_c[i].token_id : loc_c[i].token_id;
+                h_out_tokens[i] = bad_num ? kNumericalFaultToken : best.token_id;
             }
             return;
         }
@@ -6386,6 +6469,8 @@ janght_rc_t Engine::submit_impl(
             if (cached == plen_i && !ck.final_norm_h_host.empty()) {
                 sl.exact_replay_h = ck.final_norm_h_host;
                 sl.exact_replay_greedy_tok = ck.greedy_first_tok;
+            }
+            if (!ck.dspark_win_host.empty() && ck.dspark_win_valid > 0) {
                 dspark_.restore_slot_host(dst, ck.dspark_win_host, ck.dspark_win_last_pos, ck.dspark_win_valid, stream_);
             } else {
                 dspark_.reset_slot(dst);
@@ -7150,7 +7235,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     if (b == 0) ctrl_plan.sam_max_k = sam_cap;
                     const int neural_max_k = std::min(max_k_allowed, (uma_b == 1) ? std::min(draft_cap, 23) : 23);
                     bool use_sam_ch = false;
-                    const bool judged = copy_learn() && uma_b == 1 && weights_.world_size >= 2 && force_k_env < 0 && dspark_.available();
+                    const bool judged = copy_learn() && uma_b == 1 && weights_.world_size >= 1 && force_k_env < 0 && dspark_.available();
                     const int copy_k = (judged && sam_k >= 2 && copy_learn() != 2) ? sl.adapt.copies.choose(std::min(sam_k, max_k_allowed), sam_mlen, sam_dv, plan_rate()) : 0;
                     int ck = copy_k;
                     if (copy_k > 0) use_sam_ch = true;
@@ -7223,7 +7308,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         for (int b = 0; b < uma_b; ++b) {
             const int sid = b_slots[b];
             auto& sl = slots_[sid];
-            const int raw_plan = sl.has_logit_mask ? 0 : h_desired_k[b];
+            const int raw_plan = h_desired_k[b];
             if (!disable_spec_ && raw_plan < 0 && h_sam_k[b] >= 2 && (sl.params.temperature <= 1e-6f || spec_temp(uma_b))) {
                 b_k[b] = std::min(h_sam_k[b], -raw_plan);
                 b_used_sam[b] = true;
@@ -7250,7 +7335,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             if (uma_b == 1 && n_neural == 1) {
                 const auto& sl0 = slots_[b_slots[0]];
                 dspark_.set_draw(0, sl0.params.temperature, sl0.params.seed);
-                const bool allow_ytree = (sl0.params.temperature <= 1e-6f || spec_temp(1)) &&
+                const bool allow_ytree = !sl0.has_logit_mask && (sl0.params.temperature <= 1e-6f || spec_temp(1)) &&
                     (sl0.samp_ext.repetition_penalty == 1.0f &&
                      sl0.samp_ext.presence_penalty == 0.0f &&
                      sl0.samp_ext.frequency_penalty == 0.0f);
@@ -7324,7 +7409,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                         b_draft_conf[b][j]   = nb_out_conf[i][j];
                         b_draft_is_sam[b][j] = 0u;
                     }
-                    const bool allow_yt_b = want_batch_ytree &&
+                    const bool allow_yt_b = want_batch_ytree && !sl.has_logit_mask &&
                         (sl.params.temperature <= 1e-6f || spec_temp(uma_b)) &&
                         (sl.samp_ext.repetition_penalty == 1.0f &&
                          sl.samp_ext.presence_penalty == 0.0f &&
@@ -7385,13 +7470,14 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         for (int b = 0; b < uma_b; ++b) orig_neural_k[b] = b_neural_k[b];
 
         if (uma_b > 1 && n_neural > 0 && conf_plan_on && force_k_env < 0) {
+            // Compact 64-byte BatchPlanMsg (fits inside 232-byte RDMA mailbox -> kills silent TCP fallback on every B>=2 step!)
             struct BatchPlanMsg {
-                int32_t km[kMaxBatchSlots]{};
-                int32_t fl[kMaxBatchSlots]{};
+                uint8_t km[kMaxBatchSlots]{};
+                uint8_t fl[kMaxBatchSlots]{};
             } bplan{};
             for (int b = 0; b < uma_b; ++b) {
-                bplan.km[b] = b_k[b];
-                bplan.fl[b] = (slot_ytree[b].num_forks > 0) ? slot_ytree[b].forks[0].fork_len : 0;
+                bplan.km[b] = static_cast<uint8_t>(std::min(255, std::max(0, b_k[b])));
+                bplan.fl[b] = static_cast<uint8_t>(std::min(255, std::max(0, (slot_ytree[b].num_forks > 0) ? slot_ytree[b].forks[0].fork_len : 0)));
             }
             if (weights_.rank == 0) {
                 double p_slot[kMaxBatchSlots][kMaxDraftPerSlot]{};
@@ -7496,7 +7582,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 double best_bkt_rate = -1.0;
                 int32_t best_bkt_km[kMaxBatchSlots]{};
                 int32_t best_bkt_fl[kMaxBatchSlots]{};
-                for (int b = 0; b < uma_b; ++b) { bplan.km[b] = cur_km[b]; bplan.fl[b] = 0; }
+                for (int b = 0; b < uma_b; ++b) {
+                    bplan.km[b] = static_cast<uint8_t>(cur_km[b]);
+                    bplan.fl[b] = 0u;
+                }
                 if (use_bucket && (M_cur % bucket_step) == 0) {
                     best_bkt_rate = best_rate;
                     for (int b = 0; b < uma_b; ++b) { best_bkt_km[b] = cur_km[b]; best_bkt_fl[b] = 0; }
@@ -7554,7 +7643,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     const double rate = E_cur / (t_draft_paid + pass_ms_f(eff_M));
                     if (rate > best_rate) {
                         best_rate = rate;
-                        for (int b = 0; b < uma_b; ++b) { bplan.km[b] = cur_km[b]; bplan.fl[b] = cur_fl[b]; }
+                        for (int b = 0; b < uma_b; ++b) {
+                            bplan.km[b] = static_cast<uint8_t>(cur_km[b]);
+                            bplan.fl[b] = static_cast<uint8_t>(cur_fl[b]);
+                        }
                     }
                     if (use_bucket && (M_cur % bucket_step) == 0 && rate > best_bkt_rate) {
                         best_bkt_rate = rate;
@@ -7564,7 +7656,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 // Snap B>=4 to clean multiple-of-8 (B>=5) / multiple-of-4 (B==4) CUDA Graph buckets (0-ULP exact!)
                 if (use_bucket && best_bkt_rate >= 0.90 * best_rate) {
                     best_rate = best_bkt_rate;
-                    for (int b = 0; b < uma_b; ++b) { bplan.km[b] = best_bkt_km[b]; bplan.fl[b] = best_bkt_fl[b]; }
+                    for (int b = 0; b < uma_b; ++b) {
+                        bplan.km[b] = static_cast<uint8_t>(best_bkt_km[b]);
+                        bplan.fl[b] = static_cast<uint8_t>(best_bkt_fl[b]);
+                    }
                 }
                 if (use_2x_lin) {
                     g_multi_gain = 0.9 * g_multi_gain + 0.1 * best_rate * pass_ms_f(static_cast<double>(uma_b)) / uma_b;
@@ -7576,11 +7671,11 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
             for (int b = 0; b < uma_b; ++b) {
                 if (!b_used_sam[b] && b_neural_k[b] > 0) {
-                    b_k[b] = bplan.km[b];
-                    b_neural_k[b] = std::min(b_neural_k[b], bplan.km[b]);
+                    b_k[b] = static_cast<int>(bplan.km[b]);
+                    b_neural_k[b] = std::min(b_neural_k[b], b_k[b]);
                     if (slot_ytree[b].num_forks > 0) {
                         auto& fb = slot_ytree[b].forks[0];
-                        fb.fork_len = (bplan.km[b] > fb.fork_depth) ? bplan.fl[b] : 0;
+                        fb.fork_len = (b_k[b] > fb.fork_depth) ? static_cast<int>(bplan.fl[b]) : 0;
                     }
                 } else {
                     slot_ytree[b].num_forks = 0;
@@ -7671,9 +7766,9 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 auto row_ms = [&](double m) {
                     if (m <= 2.0) return step_tm_.verify_ms(static_cast<int>(m));
                     double ms = step_tm_.verify_ms(2);
-                    const double r3 = (weights_.world_size >= 4) ? 2.65 : 4.943;
-                    const double r4 = (weights_.world_size >= 4) ? 2.40 : 4.411;
-                    const double r5 = (weights_.world_size >= 4) ? 2.20 : 3.664;
+                    const double r3 = (weights_.world_size >= 4) ? 2.65 : ((weights_.world_size >= 2) ? 4.15 : 5.10);
+                    const double r4 = (weights_.world_size >= 4) ? 2.40 : ((weights_.world_size >= 2) ? 3.70 : 4.55);
+                    const double r5 = (weights_.world_size >= 4) ? 2.20 : ((weights_.world_size >= 2) ? 3.15 : 3.90);
                     ms += r3 * std::min(1.0, m - 2.0);
                     if (m > 3.0) ms += r4 * std::min(1.0, m - 3.0);
                     if (m > 4.0) ms += r5 * std::min(1.0, m - 4.0);
@@ -7760,6 +7855,84 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             b_neural_k[0] = std::min(b_neural_k[0], plan_f[0]);
             for (int f = 0; f < ytree_fork.num_forks && f < kMaxF; ++f) {
                 ytree_fork.forks[f].fork_len = (plan_f[0] > ytree_fork.forks[f].fork_depth) ? plan_f[1 + f] : 0;
+            }
+        }
+
+        // Exact FSM-validated speculation for response_format: json_schema slots:
+        //   - Inside <think>...</think> or ToolCalls: mask_cb returns 0 -> full DSpark + SAM + Certified INT4 Head!
+        //   - Inside active JSON emission: validates drafted tokens against FSM bitset, truncates at first illegal
+        //     draft before verify, and applies exact per-row bitmasks after target forward (0-ULP identical to K=0 AR!).
+        constexpr size_t kFsmMaskWords = (static_cast<size_t>(kVocabSize) + 63ULL) / 64ULL;
+        std::vector<int32_t>  fsm_mask_slots;
+        std::vector<int32_t>  fsm_mask_js;
+        std::vector<uint64_t> fsm_mask_bits;
+        bool any_active_fsm_mask = false;
+        {
+            bool any_masked_slot = false;
+            for (int b = 0; b < uma_b; ++b) {
+                if (slots_[b_slots[b]].has_logit_mask) { any_masked_slot = true; break; }
+            }
+            if (any_masked_slot) {
+                struct FsmTrimMsg {
+                    uint8_t  tk[kMaxBatchSlots]{};
+                    uint32_t n_active = 0u;
+                } fmsg{};
+                for (int b = 0; b < uma_b; ++b) fmsg.tk[b] = static_cast<uint8_t>(std::min(255, std::max(0, b_k[b])));
+                if (weights_.rank == 0) {
+                    std::vector<int32_t>  tmp_gen;
+                    std::vector<uint64_t> bits(kFsmMaskWords, 0ULL);
+                    for (int b = 0; b < uma_b; ++b) {
+                        const auto& sl = slots_[b_slots[b]];
+                        if (!sl.has_logit_mask || !sl.mask_cb) continue;
+                        const size_t base_gen = (sl.tokens.size() > static_cast<size_t>(sl.prompt_len))
+                                                    ? (sl.tokens.size() - static_cast<size_t>(sl.prompt_len)) : 0;
+                        tmp_gen.resize(base_gen);
+                        if (base_gen > 0) std::memcpy(tmp_gen.data(), sl.tokens.data() + sl.prompt_len, base_gen * sizeof(int32_t));
+                        int keep_k = b_k[b];
+                        for (int j = 0; j <= keep_k; ++j) {
+                            std::fill(bits.begin(), bits.end(), 0ULL);
+                            const int rc = sl.mask_cb(sl.request_id, tmp_gen.empty() ? nullptr : tmp_gen.data(),
+                                                      tmp_gen.size(), bits.data(), static_cast<size_t>(kVocabSize), sl.mask_ctx);
+                            if (rc != 0) {
+                                fsm_mask_slots.push_back(b);
+                                fsm_mask_js.push_back(j);
+                                fsm_mask_bits.insert(fsm_mask_bits.end(), bits.begin(), bits.end());
+                                if (j < keep_k) {
+                                    const int32_t dt = b_draft_toks[b][j];
+                                    const bool allowed = (dt >= 0 && dt < kVocabSize) &&
+                                                         (((bits[static_cast<size_t>(dt) >> 6] >> (dt & 63)) & 1ULL) != 0ULL);
+                                    if (!allowed) {
+                                        keep_k = j;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (j < keep_k) tmp_gen.push_back(b_draft_toks[b][j]);
+                        }
+                        fmsg.tk[b] = static_cast<uint8_t>(keep_k);
+                    }
+                    fmsg.n_active = static_cast<uint32_t>(fsm_mask_slots.size());
+                }
+                if (comm_.is_distributed()) sync_step(&fmsg, sizeof(fmsg)); // 36 bytes -> 3 us RDMA mailbox!
+                for (int b = 0; b < uma_b; ++b) {
+                    if (slots_[b_slots[b]].has_logit_mask) {
+                        b_k[b] = static_cast<int>(fmsg.tk[b]);
+                        b_neural_k[b] = std::min(b_neural_k[b], b_k[b]);
+                        slot_ytree[b].num_forks = 0;
+                    }
+                }
+                any_active_fsm_mask = (fmsg.n_active > 0u);
+                if (any_active_fsm_mask && comm_.is_distributed()) {
+                    const size_t na = static_cast<size_t>(fmsg.n_active);
+                    if (weights_.rank != 0) {
+                        fsm_mask_slots.resize(na);
+                        fsm_mask_js.resize(na);
+                        fsm_mask_bits.resize(na * kFsmMaskWords);
+                    }
+                    sync_step(fsm_mask_slots.data(), na * sizeof(int32_t));
+                    sync_step(fsm_mask_js.data(),    na * sizeof(int32_t));
+                    sync_step(fsm_mask_bits.data(),  na * kFsmMaskWords * sizeof(uint64_t));
+                }
             }
         }
 
@@ -7925,11 +8098,10 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             kv_pool_.snapshot_verify_rows(fork_sids[fi], b_pos[pb], fork_snap_offs[fi], f_tot, stream_);
         }
 
-        bool all_greedy_exact = true;
-        for (int b = 0; b < uma_b; ++b) {
+        bool all_greedy_exact = !any_active_fsm_mask;
+        for (int b = 0; b < uma_b && all_greedy_exact; ++b) {
             const auto& sl = slots_[segs_u[b].slot_idx];
-            if (sl.has_logit_mask ||
-                sl.params.temperature > 1e-6f ||
+            if (sl.params.temperature > 1e-6f ||
                 sl.samp_ext.repetition_penalty != 1.0f ||
                 sl.samp_ext.presence_penalty != 0.0f ||
                 sl.samp_ext.frequency_penalty != 0.0f) {
@@ -7984,9 +8156,17 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             }
         }
 
-        for (int b = 0; b < uma_b; ++b) {
-            if (slots_[segs_u[b].slot_idx].has_logit_mask) {
-                apply_logit_mask_for_slot(segs_u[b].row_off, segs_u[b].slot_idx);
+        if (any_active_fsm_mask) {
+            if (!d_logit_mask_) {
+                CUDA_CHECK(cudaMalloc(&d_logit_mask_, kFsmMaskWords * sizeof(uint64_t)));
+            }
+            for (size_t mi = 0; mi < fsm_mask_slots.size(); ++mi) {
+                const int b = fsm_mask_slots[mi];
+                const int j = fsm_mask_js[mi];
+                const int row_idx = segs_u[b].row_off + j;
+                CUDA_CHECK(cudaMemcpyAsync(d_logit_mask_, fsm_mask_bits.data() + mi * kFsmMaskWords,
+                                           kFsmMaskWords * sizeof(uint64_t), cudaMemcpyHostToDevice, stream_));
+                kernels::apply_logit_mask_shard(d_logits_, row_idx, v_local_, vocab_offset_, d_logit_mask_, stream_);
             }
         }
 

@@ -132,6 +132,21 @@ fn test_json_schema_fsm_full_feature_matrix_and_lru_cache() {
     assert!(masker2.fill_allowed_bitset(&[], vocab_size, &mut bits2));
     assert_eq!(bits, bits2);
     assert_eq!(cache.stats(), (1, 1));
+
+    // Speculative divergence & rollback across </think> boundary:
+    // masker1 previously advanced past </think> into JSON; rolling back to a shorter or diverged
+    // sequence still inside <think> MUST restore `in_thinking = true` (unrestricted = false)!
+    let mut spec_bits = vec![0u64; words];
+    let think_prefix = tok.encode_literal("think");
+    assert!(!masker1.fill_allowed_bitset(&think_prefix, vocab_size, &mut spec_bits));
+    // Advancing past </think> + '{' then diverging at the same length to another token inside JSON rolls back cleanly!
+    let mut gen_json = gen.clone();
+    gen_json.push(brace_id as i32);
+    assert!(masker1.fill_allowed_bitset(&gen_json, vocab_size, &mut spec_bits));
+    let mut diverged = tok.encode_literal("thinking");
+    diverged.push((b'!' as i32) + 10);
+    diverged.push((b'!' as i32) + 10); // same length as gen_json, but never closed </think>!
+    assert!(!masker1.fill_allowed_bitset(&diverged, vocab_size, &mut spec_bits));
 }
 
 #[test]

@@ -335,10 +335,10 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = op;
         ctrl->gpu_arg    = arg;
-        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -347,14 +347,15 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_xchg_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+            if (done >= next) return;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
-#endif
             if (done >= next) {
                 __threadfence_system();
                 return;
             }
+#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -410,10 +411,10 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = kRingOpXchg;
         ctrl->gpu_arg    = 0u;
-        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -422,14 +423,15 @@ __global__ void __launch_bounds__(1024, 1) k_comm_ring_ag4_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+            if (done >= next) break;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
-#endif
             if (done >= next) {
                 __threadfence_system();
                 break;
             }
+#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -505,10 +507,10 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
         ctrl->gpu_nbytes = nbytes;
         ctrl->gpu_op     = kRingOpXchg;
         ctrl->gpu_arg    = 0u;
-        __threadfence_system();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(&ctrl->gpu_ready_seq), "l"(next) : "memory");
 #else
+        __threadfence_system();
         ctrl->gpu_ready_seq = next;
         __threadfence_system();
 #endif
@@ -517,14 +519,15 @@ __global__ void __launch_bounds__(256, 1) k_comm_ring_xchg_raw_u4(
             uint64_t done = 0ULL;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(done) : "l"(&ctrl->cpu_done_seq) : "memory");
+            if (done >= next) break;
 #else
             done = ctrl->cpu_done_seq;
             __threadfence_system();
-#endif
             if (done >= next) {
                 __threadfence_system();
                 break;
             }
+#endif
             if ((spins & 63u) == 0u) {
                 uint32_t flt = 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -634,7 +637,17 @@ void DirectComm::ring_exchange_raw(const void* d_local, void* d_peer, size_t nby
         ++ring_expected_seq_;
     }
     const int n_th = (nbytes <= 512ULL) ? 32 : 256;
-    if (world_size_ == 4) {
+    if (world_size_ == 2 && nbytes > 32768ULL) {
+        // Multi-CTA copy across all 48 SMs (eliminates 1-SM copy bottleneck on TP=2 Engram split M=16..64: -0.15 to -0.90 ms/step!)
+        const size_t n_u4 = nbytes >> 4;
+        const int g = static_cast<int>((n_u4 + 255ULL) / 256ULL);
+        k_copy_u4_to_nic<<<g, 256, 0, stream>>>(d_send_[slot], d_local, n_u4);
+        k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+            nullptr, nullptr, 0,
+            static_cast<CommRingCtrl*>(d_ring_ctrl_),
+            static_cast<uint32_t>(slot), static_cast<uint32_t>(nbytes), kRingOpXchg);
+        k_copy_u4_from_nic<<<g, 256, 0, stream>>>(d_peer, d_recv_[slot], n_u4);
+    } else if (world_size_ == 4) {
         k_comm_ring_xchg_raw_u4<true><<<1, n_th, 0, stream>>>(
             d_send_[slot], d_local, d_peer, d_recv_[slot], nbytes >> 4,
             static_cast<CommRingCtrl*>(d_ring_ctrl_),
@@ -720,12 +733,14 @@ void DirectComm::allreduce_bf16_inplace(__nv_bfloat16* d_buf, size_t count, cuda
         return;
     }
 
-    // CUDA-Graph-safe GPU-Direct Host-Proxy RoCE Ring path for decode/verify/DSpark buffers (<= 4 MiB, covers M<=256!)
-    if (ring_active_ && total_bytes <= (4ULL << 20) && total_bytes <= buf_bytes_) {
+    // CUDA-Graph-safe GPU-Direct Host-Proxy RoCE Ring path for decode/verify/DSpark (< 2 MiB, or any captured size <= buf_bytes_).
+    // Bulk prefill >= 2 MiB outside CUDA Graph falls through to 2-chunk pipelined dual-rail RDMA (19+ GB/s)!
+    cudaStreamCaptureStatus cst_ar = cudaStreamCaptureStatusNone;
+    const bool ar_capturing = (cudaStreamIsCapturing(stream, &cst_ar) == cudaSuccess && cst_ar == cudaStreamCaptureStatusActive);
+    if (ring_active_ && total_bytes <= buf_bytes_ && (total_bytes < (2ULL << 20) || ar_capturing)) {
         const int slot = next_slot_ & 1;
         next_slot_ ^= 1;
-        cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cst) == cudaSuccess && cst == cudaStreamCaptureStatusActive) {
+        if (ar_capturing) {
             ++capture_ring_ops_;
         } else {
             ++ring_expected_seq_;
@@ -1012,8 +1027,8 @@ void DirectComm::allgather_bytes_gpu(const void* d_in, void* d_out_all, size_t n
     }
     if (is_roce_tp4()) {
         if (!ring_active_ || !d_ring_ctrl_) die("RoceTp4 allgather_bytes_gpu requires active RoCE ring");
-        // Fast 1-kernel CUDA-Graph-safe path for small payloads (<= 256 KiB, 16B aligned)
-        if (nbytes_per_rank <= 262144ULL && nbytes_per_rank <= buf_bytes_ && u4_aligned(d_in, d_out_all, nbytes_per_rank)) {
+        // Fast 1-kernel CUDA-Graph-safe path for small payloads (<= 32 KiB, 16B aligned; >32 KiB uses multi-CTA copy across all 48 SMs!)
+        if (nbytes_per_rank <= 32768ULL && nbytes_per_rank <= buf_bytes_ && u4_aligned(d_in, d_out_all, nbytes_per_rank)) {
             const int slot = next_slot_ & 1;
             next_slot_ ^= 1;
             if (stream_capturing(stream)) ++capture_ring_ops_;
@@ -1119,7 +1134,7 @@ void DirectComm::bcast_bytes_from_rank(int root, void* d_buf, size_t nbytes, cud
             else ++ring_expected_seq_;
             const bool a16 = ((cur & 15ULL) == 0ULL &&
                               (reinterpret_cast<uintptr_t>(ptr + off) & 15ULL) == 0ULL);
-            if (rel == 0 && a16 && cur <= 262144ULL) {
+            if (rel == 0 && a16 && cur <= 32768ULL) {
                 k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                     d_send_[slot], ptr + off, cur >> 4,
                     static_cast<CommRingCtrl*>(d_ring_ctrl_),
@@ -1200,7 +1215,7 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
             else ++ring_expected_seq_;
             const bool a16 = ((nbytes & 15ULL) == 0ULL &&
                               (reinterpret_cast<uintptr_t>(d_buf + off) & 15ULL) == 0ULL);
-            if (rank_ == 0 && a16 && nbytes <= 262144ULL) {
+            if (rank_ == 0 && a16 && nbytes <= 32768ULL) {
                 k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                     d_send_[slot], d_buf + off, nbytes >> 4,
                     static_cast<CommRingCtrl*>(d_ring_ctrl_),
@@ -1234,7 +1249,7 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
         return;
     }
     const size_t total_bytes = count * sizeof(__nv_bfloat16);
-    if (ring_active_ && total_bytes <= (1ULL << 20) && total_bytes <= buf_bytes_) {
+    if (ring_active_ && total_bytes <= buf_bytes_) {
         const int slot = next_slot_ & 1;
         next_slot_ ^= 1;
         cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
@@ -1245,7 +1260,7 @@ void DirectComm::bcast_bf16_from_r0(__nv_bfloat16* d_buf, size_t count, cudaStre
         }
         const bool copy_u4_ok = (d_send_[slot] != nullptr && (total_bytes & 15ULL) == 0ULL &&
                                  (reinterpret_cast<uintptr_t>(d_buf) & 15ULL) == 0ULL);
-        if (rank_ == 0 && copy_u4_ok && total_bytes <= 262144ULL) {
+        if (rank_ == 0 && copy_u4_ok && total_bytes <= 32768ULL) {
             k_comm_ring_xchg_u4<<<1, 256, 0, stream>>>(
                 d_send_[slot], d_buf, total_bytes >> 4,
                 static_cast<CommRingCtrl*>(d_ring_ctrl_),

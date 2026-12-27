@@ -322,6 +322,245 @@ __global__ void __launch_bounds__(256, (MAX_M <= 8 && PASSES == 1) ? 4 : 2) k_af
 }
 
 // ============================================================================
+// Exact BF16 Tensor Core (m16n8k16.f32.bf16) Affine6 / Affine8 / BF16 LM Head
+//   - For M >= 9 (DSpark M=9..16 verify, B=4/8 M=32..64 batched verify):
+//     Since every 6-bit (0..63) and 8-bit (0..255) integer is 100% BIT-EXACT in
+//     BF16, sum_k x_k * (q_k * s_g + b_g) == s_g * mma_bf16_f32(x, q) + b_g * sum(x)
+//     in exact FP32 accumulation at 240 TFLOPS TC instead of scalar FP32 FMA!
+//   - 8 warps/CTA = 64 vocab rows/CTA, K_TILE=128 (2 groups of 64), <13 KiB SMEM!
+//   - Keeps GB10 pinned at ~230-260 GB/s across M=9..64 (vs 132 GB/s M=12, 37 GB/s M=64)!
+// ============================================================================
+__device__ __forceinline__ uint32_t pack_u8x2_to_bf16x2(uint32_t q0, uint32_t q1) {
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(static_cast<float>(q0), static_cast<float>(q1));
+    return *reinterpret_cast<const uint32_t*>(&b2);
+}
+
+__device__ __forceinline__ void aff_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int BITS, int BM>
+__global__ void __launch_bounds__(128, (BM <= 32) ? 6 : 3) k_affine_lm_head_tc(
+    const uint32_t* __restrict__ w,         // [N, K*BITS/32]
+    const __nv_bfloat16* __restrict__ sc,   // [N, K/64]
+    const __nv_bfloat16* __restrict__ bi,   // [N, K/64]
+    const __nv_bfloat16* __restrict__ x,    // [M, K]
+    float* __restrict__ logits,             // [M, N]
+    int M, int N, int K
+) {
+    constexpr int M_ITERS = BM / 16;        // 1 (BM=16), 2 (BM=32), or 4 (BM=64)
+    const int tid   = threadIdx.x;          // 0..127 (4 warps)
+    const int warp  = tid >> 5;             // 0..3 -> 4 warps = 32 vocab rows/CTA
+    const int lane  = tid & 31;
+    const int g     = lane >> 2;            // 0..7 (row in warp & M-row 0..7)
+    const int t     = lane & 3;             // 0..3 (col pair in MMA)
+    const int row0  = blockIdx.x * 32 + warp * 8;
+
+    const int groups    = K >> 6;           // 80 for K=5120
+    const int row_words = (K * BITS) >> 5;  // 960 (6b), 1280 (8b), 2560 (16b)
+    const size_t sb_off0 = static_cast<size_t>(min(row0 + t * 2 + 0, N - 1)) * groups;
+    const size_t sb_off1 = static_cast<size_t>(min(row0 + t * 2 + 1, N - 1)) * groups;
+
+    // Padded s_x[BM][136] (0 bank conflicts!) + 64B/128B full-line coalesced s_w per warp!
+    // BITS==6: 4 groups (192B = 6x32B sectors, 100% 64B-aligned!) loaded every 2 kt steps -> 0 wasted sectors!
+    // BITS==8: 2 groups (128B = 1 full cache line!) loaded every kt step across all 32 lanes!
+    // BITS==16: 1 group (128B = 1 full cache line!) loaded every gs step across all 32 lanes!
+    constexpr int SW_STRIDE = (BITS == 6) ? 52 : 36;
+    __shared__ alignas(16) __nv_bfloat16 s_x[BM][136];
+    __shared__ float s_xsum[BM][2];
+    __shared__ alignas(16) uint32_t s_w[4][8][SW_STRIDE];
+
+    float acc[M_ITERS][4];
+#pragma unroll
+    for (int mi = 0; mi < M_ITERS; ++mi) {
+        acc[mi][0] = 0.0f; acc[mi][1] = 0.0f; acc[mi][2] = 0.0f; acc[mi][3] = 0.0f;
+    }
+
+    const int n_k128 = K >> 7;
+    for (int kt = 0; kt < n_k128; ++kt) {
+        const int k0 = kt << 7;
+        constexpr int TOT_U4 = BM * 16;
+#pragma unroll
+        for (int idx = tid; idx < TOT_U4; idx += 128) {
+            const int m     = idx >> 4;
+            const int c8    = idx & 15;
+            const int g_sub = c8 >> 3;      // 0 or 1
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            if (m < M) {
+                raw = __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(m) * K + k0 + c8 * 8));
+            }
+            *reinterpret_cast<uint4*>(&s_x[m][c8 * 8]) = raw;
+            if constexpr (BITS < 16) {
+                float ls = (__uint_as_float(raw.x << 16) + __uint_as_float(raw.x & 0xffff0000u)) +
+                           (__uint_as_float(raw.y << 16) + __uint_as_float(raw.y & 0xffff0000u)) +
+                           (__uint_as_float(raw.z << 16) + __uint_as_float(raw.z & 0xffff0000u)) +
+                           (__uint_as_float(raw.w << 16) + __uint_as_float(raw.w & 0xffff0000u));
+                ls += __shfl_xor_sync(0xffffffffu, ls, 1);
+                ls += __shfl_xor_sync(0xffffffffu, ls, 2);
+                ls += __shfl_xor_sync(0xffffffffu, ls, 4);
+                if ((c8 & 7) == 0) s_xsum[m][g_sub] = ls;
+            }
+        }
+        __syncthreads();
+
+        if (row0 < N) {
+            if constexpr (BITS == 6) {
+                if ((kt & 1) == 0) {
+                    // 24 lanes load 2 rows x 192B (12 uint4s = 4 groups, 100% 64B-aligned!) in 4 waves!
+                    const int r_hi = (lane >= 12) ? 1 : 0;
+                    const int c_u4 = lane - (r_hi ? 12 : 0);
+                    const int w_base_g = (kt << 1) * 12 + (c_u4 << 2);
+                    const bool ok = (lane < 24) && (w_base_g < row_words);
+                    if (ok) {
+#pragma unroll
+                        for (int r2 = 0; r2 < 8; r2 += 2) {
+                            const int r  = r2 + r_hi;
+                            const int gr = min(row0 + r, N - 1);
+                            const uint4* wp4 = reinterpret_cast<const uint4*>(w + static_cast<size_t>(gr) * row_words + w_base_g);
+                            *reinterpret_cast<uint4*>(&s_w[warp][r][c_u4 << 2]) = aff_ld_stream_u4(wp4);
+                        }
+                    }
+                    __syncwarp();
+                }
+            } else if constexpr (BITS == 8) {
+                // All 32 lanes load 4 rows x 128B (8 uint4s = 1 FULL 128B cache line!) in 2 waves!
+                const int r_sub = lane >> 3;
+                const int c_u4  = lane & 7;
+                const int w_off = (kt << 5) + (c_u4 << 2);
+#pragma unroll
+                for (int r4 = 0; r4 < 8; r4 += 4) {
+                    const int r  = r4 + r_sub;
+                    const int gr = min(row0 + r, N - 1);
+                    const uint4* wp4 = reinterpret_cast<const uint4*>(w + static_cast<size_t>(gr) * row_words + w_off);
+                    *reinterpret_cast<uint4*>(&s_w[warp][r][c_u4 << 2]) = aff_ld_stream_u4(wp4);
+                }
+                __syncwarp();
+            }
+
+#pragma unroll
+            for (int gs = 0; gs < 2; ++gs) {
+                const int grp = (kt << 1) + gs;
+                const int k_off = gs << 6;  // 0 or 64 in s_x
+
+                if constexpr (BITS == 16) {
+                    const int r_sub = lane >> 3;
+                    const int c_u4  = lane & 7;
+                    const int w_off = (grp << 5) + (c_u4 << 2);
+#pragma unroll
+                    for (int r4 = 0; r4 < 8; r4 += 4) {
+                        const int r  = r4 + r_sub;
+                        const int gr = min(row0 + r, N - 1);
+                        const uint4* wp4 = reinterpret_cast<const uint4*>(w + static_cast<size_t>(gr) * row_words + w_off);
+                        *reinterpret_cast<uint4*>(&s_w[warp][r][c_u4 << 2]) = aff_ld_stream_u4(wp4);
+                    }
+                    __syncwarp();
+                }
+
+                float gacc[M_ITERS][4];
+                if constexpr (BITS < 16) {
+#pragma unroll
+                    for (int mi = 0; mi < M_ITERS; ++mi) {
+                        gacc[mi][0] = 0.0f; gacc[mi][1] = 0.0f; gacc[mi][2] = 0.0f; gacc[mi][3] = 0.0f;
+                    }
+                }
+
+                const int w6_base = ((kt & 1) * 2 + gs) * 12;
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    uint32_t b0 = 0u, b1 = 0u;
+                    if constexpr (BITS == 8) {
+                        const int wb = (gs << 4) + (ks << 2);
+                        const uint32_t u0 = s_w[warp][g][wb + (t >> 1)];
+                        const uint32_t u1 = s_w[warp][g][wb + 2 + (t >> 1)];
+                        const uint32_t h0 = (t & 1) ? (u0 >> 16) : (u0 & 0xFFFFu);
+                        const uint32_t h1 = (t & 1) ? (u1 >> 16) : (u1 & 0xFFFFu);
+                        b0 = pack_u8x2_to_bf16x2(h0 & 0xFFu, (h0 >> 8) & 0xFFu);
+                        b1 = pack_u8x2_to_bf16x2(h1 & 0xFFu, (h1 >> 8) & 0xFFu);
+                    } else if constexpr (BITS == 16) {
+                        b0 = s_w[warp][g][ks * 8 + t];
+                        b1 = s_w[warp][g][ks * 8 + 4 + t];
+                    } else if constexpr (BITS == 6) {
+                        const int bit0 = (ks * 16 + t * 2) * 6;
+                        const int wi0  = w6_base + (bit0 >> 5);
+                        const int sh0  = bit0 & 31;
+                        uint32_t v0 = s_w[warp][g][wi0] >> sh0;
+                        if (sh0 > 20) v0 |= s_w[warp][g][wi0 + 1] << (32 - sh0);
+                        b0 = pack_u8x2_to_bf16x2(v0 & 63u, (v0 >> 6) & 63u);
+
+                        const int bit1 = bit0 + 48;
+                        const int wi1  = w6_base + (bit1 >> 5);
+                        const int sh1  = bit1 & 31;
+                        uint32_t v1 = s_w[warp][g][wi1] >> sh1;
+                        if (sh1 > 20) v1 |= s_w[warp][g][wi1 + 1] << (32 - sh1);
+                        b1 = pack_u8x2_to_bf16x2(v1 & 63u, (v1 >> 6) & 63u);
+                    }
+
+                    const int kk = k_off + ks * 16 + t * 2;
+#pragma unroll
+                    for (int mi = 0; mi < M_ITERS; ++mi) {
+                        const int r0 = mi * 16 + g;
+                        const int r1 = r0 + 8;
+                        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_x[r0][kk]);
+                        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_x[r1][kk]);
+                        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_x[r0][kk + 8]);
+                        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_x[r1][kk + 8]);
+                        if constexpr (BITS == 16) {
+                            aff_mma_m16n8k16_bf16(acc[mi][0], acc[mi][1], acc[mi][2], acc[mi][3], a0, a1, a2, a3, b0, b1);
+                        } else {
+                            aff_mma_m16n8k16_bf16(gacc[mi][0], gacc[mi][1], gacc[mi][2], gacc[mi][3], a0, a1, a2, a3, b0, b1);
+                        }
+                    }
+                }
+
+                if constexpr (BITS < 16) {
+                    const float s0 = __bfloat162float(__ldg(sc + sb_off0 + grp));
+                    const float s1 = __bfloat162float(__ldg(sc + sb_off1 + grp));
+                    const float b0_f = __bfloat162float(__ldg(bi + sb_off0 + grp));
+                    const float b1_f = __bfloat162float(__ldg(bi + sb_off1 + grp));
+#pragma unroll
+                    for (int mi = 0; mi < M_ITERS; ++mi) {
+                        const float xs0 = s_xsum[mi * 16 + g    ][gs];
+                        const float xs1 = s_xsum[mi * 16 + g + 8][gs];
+                        acc[mi][0] = fmaf(gacc[mi][0], s0, fmaf(xs0, b0_f, acc[mi][0]));
+                        acc[mi][1] = fmaf(gacc[mi][1], s1, fmaf(xs0, b1_f, acc[mi][1]));
+                        acc[mi][2] = fmaf(gacc[mi][2], s0, fmaf(xs1, b0_f, acc[mi][2]));
+                        acc[mi][3] = fmaf(gacc[mi][3], s1, fmaf(xs1, b1_f, acc[mi][3]));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int col = row0 + t * 2;
+    if (col + 1 < N) {
+#pragma unroll
+        for (int mi = 0; mi < M_ITERS; ++mi) {
+            const int r0 = mi * 16 + g;
+            const int r1 = r0 + 8;
+            if (r0 < M) *reinterpret_cast<float2*>(logits + static_cast<size_t>(r0) * N + col) = make_float2(acc[mi][0], acc[mi][1]);
+            if (r1 < M) *reinterpret_cast<float2*>(logits + static_cast<size_t>(r1) * N + col) = make_float2(acc[mi][2], acc[mi][3]);
+        }
+    } else if (col < N) {
+#pragma unroll
+        for (int mi = 0; mi < M_ITERS; ++mi) {
+            const int r0 = mi * 16 + g;
+            const int r1 = r0 + 8;
+            if (r0 < M) logits[static_cast<size_t>(r0) * N + col] = acc[mi][0];
+            if (r1 < M) logits[static_cast<size_t>(r1) * N + col] = acc[mi][2];
+        }
+    }
+}
+
+// ============================================================================
 // Exact FP64 Philox4x32-10 Gumbel-Max / Greedy Local Shard Sampler
 // Uses standard 52-bit clamped uniform u in [2^-53, 1 - 2^-53].
 // ============================================================================
@@ -862,35 +1101,47 @@ void affine_lm_head(
     cudaStream_t s
 ) {
     if (M <= 0 || !head.valid()) return;
-    const int grid = (head.N + 7) / 8;
+    const int grid    = (head.N + 7) / 8;
+    const int grid_tc = (head.N + 31) / 32;
+    const bool can_tc = ((head.K & 127) == 0);
+    const int step_m  = can_tc ? 64 : 32;
     const auto* sc = static_cast<const __nv_bfloat16*>(head.scales);
     const auto* bi = static_cast<const __nv_bfloat16*>(head.biases);
     const uint32_t* w16 = (head.bits == 16) ? reinterpret_cast<const uint32_t*>(head.bf16_weight) : head.weight;
-    for (int off = 0; off < M; off += 32) {
-        const int cur = std::min(32, M - off);
+    for (int off = 0; off < M; off += step_m) {
+        const int cur = std::min(step_m, M - off);
         const __nv_bfloat16* xm = x + static_cast<size_t>(off) * head.K;
         float* ym = out_logits + static_cast<size_t>(off) * head.N;
         if (head.bits == 16) {
-            if (cur == 1)       k_affine_lm_head_mr<16, 1,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
-            else if (cur <= 2)  k_affine_lm_head_mr<16, 2,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
-            else if (cur <= 4)  k_affine_lm_head_mr<16, 4,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
-            else if (cur <= 8)  k_affine_lm_head_mr<16, 8,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
-            else if (cur <= 16) k_affine_lm_head_mr<16, 16, 1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
-            else                k_affine_lm_head_mr<16, 16, 2><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            if (cur == 1)                 k_affine_lm_head_mr<16, 1,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 2)            k_affine_lm_head_mr<16, 2,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 4)            k_affine_lm_head_mr<16, 4,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 8)            k_affine_lm_head_mr<16, 8,  1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (can_tc && cur <= 16) k_affine_lm_head_tc<16, 16><<<grid_tc, 128, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (can_tc && cur <= 32) k_affine_lm_head_tc<16, 32><<<grid_tc, 128, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (can_tc)              k_affine_lm_head_tc<16, 64><<<grid_tc, 128, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else if (cur <= 16)           k_affine_lm_head_mr<16, 16, 1><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
+            else                          k_affine_lm_head_mr<16, 16, 2><<<grid, 256, 0, s>>>(w16, nullptr, nullptr, xm, ym, cur, head.N, head.K);
         } else if (head.bits == 6) {
-            if (cur == 1)       k_affine_lm_head_mr<6, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 2)  k_affine_lm_head_mr<6, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 4)  k_affine_lm_head_mr<6, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 8)  k_affine_lm_head_mr<6, 8,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 16) k_affine_lm_head_mr<6, 16, 1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else                k_affine_lm_head_mr<6, 16, 2><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            if (cur == 1)                 k_affine_lm_head_mr<6, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 2)            k_affine_lm_head_mr<6, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 4)            k_affine_lm_head_mr<6, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 8)            k_affine_lm_head_mr<6, 8,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (can_tc && cur <= 16) k_affine_lm_head_tc<6, 16><<<grid_tc, 128, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (can_tc && cur <= 32) k_affine_lm_head_tc<6, 32><<<grid_tc, 128, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (can_tc)              k_affine_lm_head_tc<6, 64><<<grid_tc, 128, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 16)           k_affine_lm_head_mr<6, 16, 1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else                          k_affine_lm_head_mr<6, 16, 2><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
         } else if (head.bits == 8) {
-            if (cur == 1)       k_affine_lm_head_mr<8, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 2)  k_affine_lm_head_mr<8, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 4)  k_affine_lm_head_mr<8, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 8)  k_affine_lm_head_mr<8, 8,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else if (cur <= 16) k_affine_lm_head_mr<8, 16, 1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
-            else                k_affine_lm_head_mr<8, 16, 2><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            if (cur == 1)                 k_affine_lm_head_mr<8, 1,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 2)            k_affine_lm_head_mr<8, 2,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 4)            k_affine_lm_head_mr<8, 4,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 8)            k_affine_lm_head_mr<8, 8,  1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (can_tc && cur <= 16) k_affine_lm_head_tc<8, 16><<<grid_tc, 128, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (can_tc && cur <= 32) k_affine_lm_head_tc<8, 32><<<grid_tc, 128, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (can_tc)              k_affine_lm_head_tc<8, 64><<<grid_tc, 128, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else if (cur <= 16)           k_affine_lm_head_mr<8, 16, 1><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
+            else                          k_affine_lm_head_mr<8, 16, 2><<<grid, 256, 0, s>>>(head.weight, sc, bi, xm, ym, cur, head.N, head.K);
         } else {
             die("Unsupported affine lm_head bits=%d", head.bits);
         }

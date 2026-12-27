@@ -152,13 +152,40 @@ fi
 free -h | awk 'NR==2 {printf "Unified RAM   : %s total, %s available\n", $2, $7}'
 echo "--- Local Active RoCEv2 HCAs ---"
 if [[ -n "$LOCAL_ROCE" ]]; then
-    printf "  %-16s %-14s %-16s %s\n" "HCA" "NetDev" "IPv4" "Rate"
+    printf "  %-16s %-14s %-16s %-10s %-10s %s\n" "HCA" "NetDev" "IPv4" "Rate" "ActiveMTU" "PktSeqErr"
+    LOW_MTU=0
     while read -r hca iface ip sub rate; do
-        printf "  %-16s %-14s %-16s %s\n" "$hca" "$iface" "$ip" "$rate"
+        mtu="?"
+        if [[ -r "/sys/class/infiniband/${hca}/ports/1/lid" && -n "$iface" && "$iface" != "none" ]]; then
+            dev_mtu="$(cat "/sys/class/net/${iface}/mtu" 2>/dev/null || echo "")"
+            if [[ -n "$dev_mtu" ]]; then
+                if [[ "$dev_mtu" -ge 4200 ]]; then mtu="4096(mtu${dev_mtu})"
+                elif [[ "$dev_mtu" -ge 2100 ]]; then mtu="2048(mtu${dev_mtu})"; LOW_MTU=1
+                else mtu="1024(mtu${dev_mtu})"; LOW_MTU=1
+                fi
+            fi
+        fi
+        seq_err="$(cat "/sys/class/infiniband/${hca}/ports/1/hw_counters/packet_seq_err" 2>/dev/null || echo "n/a")"
+        printf "  %-16s %-14s %-16s %-10s %-10s %s\n" "$hca" "$iface" "$ip" "$rate" "$mtu" "$seq_err"
     done <<< "$LOCAL_ROCE"
+    if [[ "$LOW_MTU" -eq 1 ]]; then
+        echo "  [TIP] One or more CX7 links are below MTU 9000 (active_mtu=4096). Raising MTU to 9000 on both peers boosts RoCEv2 throughput."
+    fi
 else
     echo "  (none detected — single-node 1x DGX Spark mode)"
 fi
+echo "--- CUDA / cuBLASLt Side-by-Side ---"
+CUDA_FOUND=0
+for cdir in /usr/local/cuda-13.* /usr/local/cuda; do
+    [[ -d "$cdir" ]] || continue
+    [[ "$cdir" == "/usr/local/cuda" && "$CUDA_FOUND" -eq 1 ]] && continue
+    cver=""
+    [[ -x "${cdir}/bin/nvcc" ]] && cver="$("${cdir}/bin/nvcc" --version 2>/dev/null | awk '/release/{print $6}' | tr -d ',')"
+    ltlib="$(ls -1 "${cdir}/targets/sbsa-linux/lib/libcublasLt.so.13."* 2>/dev/null | head -n1 || true)"
+    [[ -n "$ltlib" ]] && ltlib="$(basename "$ltlib")"
+    printf "  %-24s nvcc=%-10s cublasLt=%s\n" "$cdir" "${cver:-n/a}" "${ltlib:-n/a}"
+    CUDA_FOUND=1
+done
 echo "--- Peer Pairing ---"
 if [[ "$MATCHED_RAILS" -gt 0 ]]; then
     echo "  Peer SSH Host : ${PEER_HOST}"

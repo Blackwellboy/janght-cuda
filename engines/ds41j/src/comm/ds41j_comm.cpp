@@ -932,6 +932,17 @@ struct Rail {
         return true;
     }
 
+    static inline int mtu_code_to_bytes(uint16_t code) noexcept {
+        switch (static_cast<enum ibv_mtu>(code)) {
+            case IBV_MTU_256:  return 256;
+            case IBV_MTU_512:  return 512;
+            case IBV_MTU_1024: return 1024;
+            case IBV_MTU_2048: return 2048;
+            case IBV_MTU_4096: return 4096;
+            default:           return 0;
+        }
+    }
+
     bool connect_remote(const QpWireInfo& rem, int traffic_class) {
         remote_info = rem;
         // Pre-post recv WRs while QP is in INIT (before RTR!) so the RQ is never empty upon RTR transition.
@@ -939,7 +950,15 @@ struct Rail {
 
         struct ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_RTR;
-        attr.path_mtu = static_cast<enum ibv_mtu>(std::min<uint16_t>(local_info.mtu_code, rem.mtu_code));
+        const uint16_t neg_mtu = std::min<uint16_t>(local_info.mtu_code, rem.mtu_code);
+        attr.path_mtu = static_cast<enum ibv_mtu>(neg_mtu);
+        const int mtu_bytes = mtu_code_to_bytes(neg_mtu);
+        if (mtu_bytes > 0 && mtu_bytes < 4096) {
+            std::fprintf(stderr,
+                         "[ds41j_comm] Advisory: RoCEv2 rail %s active_mtu=%d B (< 4096 B). "
+                         "Raising CX7 links to MTU 9000 (active_mtu=4096) improves batched decode & prefill RoCE bandwidth.\n",
+                         dev_name.c_str(), mtu_bytes);
+        }
         attr.dest_qp_num = rem.qpn;
         attr.rq_psn = rem.psn;
         attr.max_dest_rd_atomic = 1;
@@ -1069,7 +1088,7 @@ struct Rail {
         wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
         ++send_cnt;
         wr.send_flags = IBV_SEND_SIGNALED;
-        if (len <= 256) wr.send_flags |= IBV_SEND_INLINE;
+        if (len <= max_inline) wr.send_flags |= IBV_SEND_INLINE;
         wr.imm_data = htonl(imm);
         wr.wr.rdma.remote_addr = remote_info.raddr_small_recv[slot];
         wr.wr.rdma.rkey        = remote_info.rkey_small_recv[slot];
@@ -1357,7 +1376,14 @@ struct Tp4Rail {
 
         struct ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_RTR;
-        attr.path_mtu = static_cast<enum ibv_mtu>(std::min<uint16_t>(local_info.mtu_code, rem.mtu_code));
+        const uint16_t neg_mtu = std::min<uint16_t>(local_info.mtu_code, rem.mtu_code);
+        attr.path_mtu = static_cast<enum ibv_mtu>(neg_mtu);
+        if (neg_mtu < static_cast<uint16_t>(IBV_MTU_4096)) {
+            std::fprintf(stderr,
+                         "[ds41j_comm] Advisory: TP=4 RoCEv2 rail %s active_mtu_code=%u (< 4096 B). "
+                         "Raising CX7 links to MTU 9000 (active_mtu=4096) improves 4-node RoCE throughput.\n",
+                         dev_name.c_str(), static_cast<unsigned>(neg_mtu));
+        }
         attr.dest_qp_num = rem.qpn;
         attr.rq_psn = rem.psn;
         attr.max_dest_rd_atomic = 1;
@@ -1618,8 +1644,8 @@ struct DirectComm::Impl {
     std::thread       proxy_th;
 
     static inline int tp4_rail_count_for(int dir_nr, size_t len, bool is_small) noexcept {
-        // Keep M=1..6 decode (10..60 KiB) on low-latency single rail; stripe >=64 KiB across BOTH dual rails!
-        constexpr size_t kTp4DualRailMin = 65536ULL;
+        // Keep tiny M=1..2 decode (10..20 KiB) on low-latency single rail; stripe >=32 KiB across BOTH rails (incl. M=6..12 Hop 2!)
+        constexpr size_t kTp4DualRailMin = 32768ULL;
         return (!is_small && dir_nr == 2 && len >= kTp4DualRailMin) ? 2 : 1;
     }
 
@@ -1709,7 +1735,7 @@ struct DirectComm::Impl {
         const Tp4BufKind bk_rccw = is_small ? Tp4BufKind::SmallRecvCcw : Tp4BufKind::RecvCcw;
         const bool sig_xchg = (nbytes > 4194304ULL);
 
-        if (!is_small && nbytes >= 262144ULL && s1 >= 131072ULL) {
+        if (!is_small && nbytes >= 131072ULL && s1 >= 65536ULL) {
             const int P = (nbytes >= 1048576ULL) ? 4 : 2;
             size_t off0[4], len0[4], off1[4], len1[4];
             const size_t c0 = (s0 / static_cast<size_t>(P)) & ~63ULL;
@@ -1843,11 +1869,12 @@ struct DirectComm::Impl {
     bool tp4_rs4(int slot, size_t S) {
         const size_t s0 = (S >= 128ULL) ? ((S / 2ULL) & ~63ULL) : S;
         const size_t s1 = S - s0;
-        if (S >= 1048576ULL && s1 >= 524288ULL) {
-            constexpr int P = 4;
-            size_t off0[P], len0[P], off1[P], len1[P];
-            const size_t c0 = (s0 / P) & ~63ULL;
-            const size_t c1 = (s1 / P) & ~63ULL;
+        const bool sig_rs = (S > 4194304ULL);
+        if (S >= 262144ULL && s1 >= 131072ULL) {
+            const int P = (S >= 1048576ULL) ? 4 : 2;
+            size_t off0[4], len0[4], off1[4], len1[4];
+            const size_t c0 = (s0 / static_cast<size_t>(P)) & ~63ULL;
+            const size_t c1 = (s1 / static_cast<size_t>(P)) & ~63ULL;
             for (int p = 0; p < P; ++p) {
                 off0[p] = static_cast<size_t>(p) * c0;
                 len0[p] = (p + 1 < P) ? c0 : (s0 - off0[p]);
@@ -1855,13 +1882,13 @@ struct DirectComm::Impl {
                 len1[p] = (p + 1 < P) ? c1 : (s1 - off1[p]);
             }
             for (int p = 0; p < P; ++p) {
-                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, S + off0[p], slot, kPeerCcw, S + off0[p], len0[p], 0u, false) ||
-                    !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, S + off1[p], slot, kPeerCw,  S + off1[p], len1[p], 0u, false)) {
+                if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, S + off0[p], slot, kPeerCcw, S + off0[p], len0[p], 0u, false, sig_rs) ||
+                    !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, S + off1[p], slot, kPeerCw,  S + off1[p], len1[p], 0u, false, sig_rs)) {
                     return false;
                 }
             }
-            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, S, 2u, false) ||
-                !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, S, 2u, false)) {
+            if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, S, 2u, false, sig_rs) ||
+                !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, S, 2u, false, sig_rs)) {
                 return false;
             }
             int rel_cw = 0, rel_ccw = 0;
@@ -1875,7 +1902,7 @@ struct DirectComm::Impl {
 #if defined(__aarch64__)
                         asm volatile("dsb sy" ::: "memory");
 #endif
-                        if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S + off0[rel_cw], slot, kPeerOpp, off0[rel_cw], len0[rel_cw], 1u, false)) {
+                        if (!tp4_post_dir(cw_rails, tp4_cw_n, Tp4BufKind::RecvCcw, slot, S + off0[rel_cw], slot, kPeerOpp, off0[rel_cw], len0[rel_cw], 1u, false, sig_rs)) {
                             return false;
                         }
                         ++rel_cw;
@@ -1888,7 +1915,7 @@ struct DirectComm::Impl {
 #if defined(__aarch64__)
                         asm volatile("dsb sy" ::: "memory");
 #endif
-                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S + off1[rel_ccw], slot, kPeerOpp, s0 + off1[rel_ccw], len1[rel_ccw], 1u, false)) {
+                        if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::RecvCw, slot, S + off1[rel_ccw], slot, kPeerOpp, s0 + off1[rel_ccw], len1[rel_ccw], 1u, false, sig_rs)) {
                             return false;
                         }
                         ++rel_ccw;
@@ -1914,13 +1941,13 @@ struct DirectComm::Impl {
                     return false;
                 }
             }
-            return tp4_drain_all_sends();
+            return sig_rs ? tp4_drain_all_sends() : true;
         }
 
         const size_t cw_h1  = S + s0;
         const size_t ccw_h1 = S + s1;
-        if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, cw_h1,  0u, false) ||
-            !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, ccw_h1, 0u, false)) {
+        if (!tp4_post_dir(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw,  slot, 0, slot, kPeerCcw, 0, cw_h1,  0u, false, sig_rs) ||
+            !tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCcw, slot, 0, slot, kPeerCw,  0, ccw_h1, 0u, false, sig_rs)) {
             return false;
         }
         bool got_ccw_h1 = false, got_cw_h1 = false;
@@ -2179,7 +2206,8 @@ struct DirectComm::Impl {
             if (!tp2_drain_deferred(num_rails)) return false;
         }
         const uint32_t s = seq++;
-        const bool sig = (nbytes > 65536ULL);
+        // Match TP=4 selective 1-in-8 signaling up to 1 MiB (cuts PCIe send-CQE writes 87.5% across M=1..64 decode/verify while keeping >=2 MiB bulk paced!)
+        const bool sig = (nbytes > 1048576ULL);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             const size_t half = (nbytes / 2) & ~63ULL;
             const size_t rem = nbytes - half;
@@ -2191,8 +2219,8 @@ struct DirectComm::Impl {
     }
 
     bool raw_wait(int num_rails, size_t nbytes, int slot = -1, bool allow_defer = false) {
-        const bool cur_sig  = (nbytes > 65536ULL);
-        const bool defer_ok = allow_defer && cur_sig && (nbytes <= 1048576ULL) && (slot >= 0);
+        const bool cur_sig  = (nbytes > 1048576ULL);
+        const bool defer_ok = allow_defer && cur_sig && (nbytes <= 2097152ULL) && (slot >= 0);
         const bool drain    = cur_sig || (last_defer_slot >= 0);
         const int  max_pend = defer_ok ? 1 : 0;
         const bool dual     = (num_rails == 2 && nbytes >= kDualRailMinBytes);

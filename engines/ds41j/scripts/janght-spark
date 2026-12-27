@@ -54,8 +54,9 @@ Usage:
   ./janght-spark discover [--peer <ssh_host>]
       Probe GB10 GPU, UMA RAM, ConnectX-7 200GbE/400GbE RoCEv2 peers, and local packs.
 
-  ./janght-spark install [--cuda-arch 121a] [--build-dir DIR] [--no-rust]
+  ./janght-spark install [--cuda-arch 121a] [--cuda-root DIR] [--build-dir DIR] [--no-rust]
       Build CUDA sm_121a runtime (libds41j.so, ds41j_worker, ds41j_pack, ds41j_bench) and janght-serve.
+      Automatically prefers the newest side-by-side /usr/local/cuda-13.* toolkit if installed.
 
   ./janght-spark pack --model <hf_dir> --out <pack_dir> --tp <1|2|4>
   ./janght-spark pack --profile <1x-1.4|2x-3.0|4x-native>
@@ -143,25 +144,60 @@ cmd_discover() {
     [[ -x "${REPO_ROOT}/engines/kimi/k3spark" ]]   && echo "  [OK]   4x-kimi (${REPO_ROOT}/engines/kimi/k3spark)" || true
 }
 
+detect_best_cuda_root() {
+    if [[ -n "${DS41J_CUDA_ROOT:-}" && -d "${DS41J_CUDA_ROOT}" ]]; then
+        echo "${DS41J_CUDA_ROOT}"
+        return 0
+    fi
+    local best="" cdir
+    while IFS= read -r cdir; do
+        [[ -n "$cdir" && -d "$cdir" ]] || continue
+        if [[ -x "${cdir}/bin/nvcc" || -d "${cdir}/targets/sbsa-linux/lib" ]]; then
+            best="$cdir"
+        fi
+    done < <(ls -d /usr/local/cuda-13.* 2>/dev/null | sort -V || true)
+    if [[ -n "$best" ]]; then
+        echo "$best"
+    elif [[ -d /usr/local/cuda ]]; then
+        echo "/usr/local/cuda"
+    fi
+}
+
+detect_best_cuda_lib_dir() {
+    local croot
+    croot="$(detect_best_cuda_root)"
+    if [[ -n "$croot" && -d "${croot}/targets/sbsa-linux/lib" ]]; then
+        echo "${croot}/targets/sbsa-linux/lib"
+    elif [[ -n "$croot" && -d "${croot}/lib64" ]]; then
+        echo "${croot}/lib64"
+    fi
+}
+
 cmd_build() {
     local cuda_arch="121a"
+    local cuda_root=""
     local build_rust=1
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --cuda-arch) cuda_arch="$2"; shift 2 ;;
+            --cuda-root) cuda_root="$2"; shift 2 ;;
             --build-dir) BUILD_DIR="$2"; shift 2 ;;
             --no-rust)   build_rust=0; shift ;;
             -h|--help)   usage; exit 0 ;;
             *) echo "Unknown build option: $1" >&2; exit 2 ;;
         esac
     done
-    [[ -x /usr/local/cuda/bin/nvcc ]] && export PATH="/usr/local/cuda/bin:${PATH}"
-    echo "[janght-spark] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR}..."
+    [[ -z "${cuda_root}" ]] && cuda_root="$(detect_best_cuda_root)"
+    [[ -n "${cuda_root}" && -x "${cuda_root}/bin/nvcc" ]] && export PATH="${cuda_root}/bin:${PATH}"
+    local cmake_extra=()
+    [[ -n "${cuda_root}" && -d "${cuda_root}" ]] && cmake_extra+=(-DCUDAToolkit_ROOT="${cuda_root}")
+    echo "[janght-spark] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR} (toolkit=${cuda_root:-PATH})..."
     cmake -S "${DS41J_DIR}" -B "${BUILD_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" \
         -DCMAKE_CUDA_ARCHITECTURES="${cuda_arch}" \
-        -DDS41J_CUDA_ARCH="${cuda_arch}"
+        -DDS41J_CUDA_ARCH="${cuda_arch}" \
+        "${cmake_extra[@]}"
     cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 16)" --target ds41j ds41j_worker ds41j_pack ds41j_bench
 
     if [[ "${build_rust}" -eq 1 && -f "${DS41J_DIR}/serve/Cargo.toml" ]]; then
@@ -598,8 +634,11 @@ cmd_start() {
     echo "${port}" > "${PORT_FILE}"
     probe_host_for_bind "${bind}" > "${HOST_FILE}"
 
+    local cuda_lib_dir
+    cuda_lib_dir="$(detect_best_cuda_lib_dir)"
+    local local_ld="${bdir}${cuda_lib_dir:+:${cuda_lib_dir}}:${LD_LIBRARY_PATH:-}"
     local env_prefix=(
-        "LD_LIBRARY_PATH=${bdir}:${LD_LIBRARY_PATH:-}"
+        "LD_LIBRARY_PATH=${local_ld}"
         "DS41J_PROFILE=0"
         "DS41_MAX_MODEL_LEN=1048576"
         "DS41_KV_TOKENS=${kv_tokens}"
@@ -620,7 +659,7 @@ cmd_start() {
     if [[ "${world_size}" -eq 4 ]]; then
         local worker_bin
         worker_bin="$(peer_path "${bdir}")/ds41j_worker"
-        local w_env="LD_LIBRARY_PATH=$(printf '%q' "$(peer_path "${bdir}")"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        local w_env="LD_LIBRARY_PATH=$(printf '%q' "$(peer_path "${bdir}")")${cuda_lib_dir:+:$(printf '%q' "${cuda_lib_dir}")}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
         [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "$(peer_path "${engram_dir}")")"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
         local kv
@@ -660,7 +699,7 @@ cmd_start() {
         local worker_bin
         worker_bin="$(peer_path "${bdir}")/ds41j_worker"
         echo "[janght-spark] Launching Rank 1 worker on ${peer} (verbs=${peer_verbs:-auto}, peers=${peers_arg})..."
-        local w_env="LD_LIBRARY_PATH=$(printf '%q' "$(peer_path "${bdir}")"):\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
+        local w_env="LD_LIBRARY_PATH=$(printf '%q' "$(peer_path "${bdir}")")${cuda_lib_dir:+:$(printf '%q' "${cuda_lib_dir}")}:\$LD_LIBRARY_PATH DS41J_PROFILE=0 DS41_MAX_MODEL_LEN=1048576 DS41_KV_TOKENS=${kv_tokens} DS41J_KV_POOL_TOKENS=${kv_tokens} DS41J_RAM_PREFIX_GIB=${ram_prefix_gib} DS41_MAX_SLOTS=${max_slots}"
         [[ -d "${engram_dir}" ]] && w_env="${w_env} DS41J_ENGRAM_DIR=$(printf '%q' "$(peer_path "${engram_dir}")")"
         [[ "${no_dspark}" -eq 1 ]] && w_env="${w_env} DS41J_DISABLE_SPEC=1"
         # Every other DS41J_* / DS41_* setting of this shell goes to the worker too, so both ranks run the same options.

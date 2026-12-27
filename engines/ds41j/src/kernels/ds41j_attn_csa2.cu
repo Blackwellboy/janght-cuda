@@ -7711,9 +7711,12 @@ void KvPool::sync_page_table(int s, cudaStream_t stream) {
     int32_t* d_base = d_page_tables_ + static_cast<size_t>(s) * 4ULL * stride;
     for (int src = 0; src < 4; ++src) {
         const auto& pv = slots_[s].pages[src];
-        if (!pv.empty()) std::memcpy(h_base + src * stride, pv.data(), pv.size() * sizeof(int32_t));
+        if (!pv.empty()) {
+            const size_t bytes = pv.size() * sizeof(int32_t);
+            std::memcpy(h_base + src * stride, pv.data(), bytes);
+            CUDA_CHECK(cudaMemcpyAsync(d_base + src * stride, h_base + src * stride, bytes, cudaMemcpyHostToDevice, stream));
+        }
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_base, h_base, 4ULL * stride * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 }
 
 bool KvPool::ensure_capacity(int s, int target_seq_len, cudaStream_t stream, comm::DirectComm* comm) {
