@@ -731,3 +731,63 @@ async fn test_chained_tool_results_follow_the_order_of_the_stored_calls() {
     assert!(at("sun") < at("snow"), "{prompt}");
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_replayed_calls_keep_their_order_across_reasoning_items() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "checked</think>Done.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    // A client replays both calls. The second lookup finished first.
+    let body = json!({
+        "tools": [{"type":"function", "name":"stock", "parameters":{
+            "type":"object", "properties":{"item":{"type":"string"}}, "required":["item"]
+        }}],
+        "input": [
+            {"role":"user", "content":"How many lamps and desks are left?"},
+            {"type":"function_call", "call_id":"a", "name":"stock", "arguments":"{\"item\":\"lamp\"}"},
+            {"type":"reasoning", "summary":[]},
+            {"type":"function_call", "call_id":"b", "name":"stock", "arguments":"{\"item\":\"desk\"}"},
+            {"type":"function_call_output", "call_id":"b", "output":"sold out"},
+            {"type":"function_call_output", "call_id":"a", "output":"four left"}
+        ]
+    });
+    let (code, body) = send_req(&st, "POST", "/v1/responses", Some(&body)).await;
+    assert_eq!(code, 200, "{body}");
+    let prompt = tok.decode(&backend.prompts.lock().unwrap()[0]);
+    drv.shutdown();
+    assert!(prompt.find(">lamp<").unwrap() < prompt.find(">desk<").unwrap());
+    assert!(prompt.contains("<tool_result>four left</tool_result>\n\n<tool_result>sold out</tool_result>"), "{prompt}");
+}
+
+#[tokio::test]
+async fn test_replayed_results_keep_the_order_of_their_calls_when_split() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "checked</think>Done.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let call = |id: &str| json!({"type":"function_call", "call_id":id, "name":"look", "arguments":"{}"});
+    let result = |id: &str, text: &str| json!({"type":"function_call_output", "call_id":id, "output":text});
+    let hidden = json!({"type":"reasoning", "summary":[]});
+    let shown = json!({"type":"reasoning", "summary":[{"type":"summary_text", "text":"Hm."}]});
+    let note = json!({"role":"user", "content":"Go on."});
+    let (a, b, c) = (result("a", "R1"), result("b", "R2"), result("c", "R3"));
+    for replies in [
+        vec![&a, &hidden, &c, &b],
+        vec![&c, &hidden, &b, &a],
+        vec![&c, &shown, &a, &hidden, &b],
+        vec![&a, &note, &c, &b],
+    ] {
+        let mut input = vec![json!({"role":"user", "content":"Look three times, then twice."})];
+        input.extend([call("a"), hidden.clone(), call("b"), call("c")]);
+        input.extend(replies.iter().map(|v| (*v).clone()));
+        // One call stays without a result. The next turn uses the same ids again, the other way round.
+        input.extend([hidden.clone(), call("a"), note.clone(), call("b"), call("a"), result("a", "R5"), result("b", "R4")]);
+        let (code, body) = send_req(&st, "POST", "/v1/responses", Some(&json!({"input":input}))).await;
+        assert_eq!(code, 200, "{body}");
+        let prompt = tok.decode(backend.prompts.lock().unwrap().last().unwrap());
+        let at = ["R1", "R2", "R3", "R4", "R5"].map(|r| prompt.find(&format!("<tool_result>{r}<")).unwrap());
+        assert!(at.is_sorted(), "{replies:?}: {prompt}");
+    }
+    drv.shutdown();
+}
