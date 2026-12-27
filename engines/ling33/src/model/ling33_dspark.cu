@@ -164,6 +164,13 @@ void Ling33Engine::dspark_commit_taps(
 {
     if (!dspark_ws_ || !weights_.dspark.loaded || n_tokens <= 0) return;
     auto* dw = dspark_ws_;
+    // A chunk longer than the ring would write each slot twice at the same time: keep only its last kRingCap tokens.
+    if (const int skip = n_tokens - DsparkWorkspace::kRingCap; skip > 0) {
+        const size_t off = static_cast<size_t>(skip) * kHidden;
+        d_h55 += off; d_h63 += off; d_h71 += off;
+        dw->kv_len += skip;
+        n_tokens -= skip;
+    }
     const auto& ds = weights_.dspark;
 
     // 1. Fuse tapped backbone states [55, 63, 71] -> target_proj -> target_norm -> d_th [n_tokens, 4096]
