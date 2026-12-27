@@ -447,6 +447,41 @@ class TestStatefulResponsesApi(AgentApiTestCase):
             self.assertEqual(seen, set(places.items()))
 
 
+class TestLastToken(AgentApiTestCase):
+    def test_end_token_at_limit(self):
+        messages = [{"role": "user", "content": "Say hello"}]
+        reply = [*b" to=self", SPECIAL["<|message|>"], *b"think", SPECIAL["<|eom|>"],
+                 SPECIAL["<|start|>"], *b"assistant to=user", SPECIAL["<|message|>"], *b"hello"]
+        routes = (
+            ("chat/completions", {"messages": messages}, "max_completion_tokens", "stop", "length"),
+            ("responses", {"input": "Say hello"}, "max_output_tokens", "completed", "incomplete"),
+            ("messages", {"messages": messages}, "max_tokens", "end_turn", "max_tokens"),
+        )
+        for route, body, limit, normal, cut in routes:
+            for end, ignore in (("<|eot|>", False), ("<|end_of_text|>", False), (None, False), ("<|eot|>", True)):
+                self.TOKENS = reply + ([SPECIAL[end]] if end else [])
+                for stream in (False, True):
+                    with self.subTest(route=route, end=end, stream=stream, ignore=ignore):
+                        request = {**body, limit: len(self.TOKENS), "stream": stream}
+                        if ignore:
+                            request["ignore_eos"] = True
+                        status, raw = self.request("POST", "/v1/" + route, request)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(self.payload["max_tokens"], len(self.TOKENS))
+                        events = self.sse_events(raw) if stream else []
+                        obj = events[-1][1] if stream else json.loads(raw)
+                        if route == "chat/completions":
+                            reason = obj["choices"][0]["finish_reason"]
+                        elif route == "responses":
+                            reason = (obj["response"] if stream else obj)["status"]
+                            if stream:
+                                self.assertEqual(obj["type"], "response." + reason)
+                        else:
+                            delta = next(d["delta"] for t, d in events if t == "message_delta") if stream else obj
+                            reason = delta["stop_reason"]
+                        self.assertEqual(reason, normal if end and not ignore else cut)
+
+
 class TestDefaultReasoningEffort(AgentApiTestCase):
     def test_server_default_applies_to_every_api(self):
         self.TOKENS = chat_tokens("ok")

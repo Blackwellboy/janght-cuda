@@ -235,6 +235,7 @@ class MuseChannelParser:
         self._tool_schemas = tool_schemas or {}
 
         # Generation starts right after `<|start|>assistant`
+        self.ended_turn = False
         self._state = "HEADER"
         self._channel = "text"  # "thinking" | "text" | "tool"
         self._recipient = "user"
@@ -321,7 +322,8 @@ class MuseChannelParser:
         return events
 
     def feed(self, token_id: int) -> List[Tuple[str, Any]]:
-        if token_id in (self._id_eot, self._id_eos):
+        self.ended_turn = token_id in (self._id_eot, self._id_eos)
+        if self.ended_turn:
             events = self._finalize_segment()
             self._state = "DONE"
             return events
@@ -1188,6 +1190,13 @@ class MuseFrontendState:
             return self.tokenizer.encode(prompt, add_special_tokens=True)
 
 
+def _hit_token_limit(parser: MuseChannelParser, payload: Dict[str, Any], stats: Dict[str, Any], count: int) -> bool:
+    # The backend counts the end token, even when it takes the last available slot.
+    if parser.ended_turn and not payload["ignore_eos"]:
+        return False
+    return count >= payload["max_tokens"] or bool(stats.get("context_full"))
+
+
 def _trim_stop_sequence(text: str, stops: List[str]) -> Tuple[str, Optional[str]]:
     if not stops:
         return text, None
@@ -1548,7 +1557,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         model_id = body.get("model") or self.state.model_name
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
 
         payload = self._build_backend_payload(prompt_ids, body, default_max=4096, response_format=resp_fmt)
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
@@ -1614,7 +1622,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     }
                     for tc in tool_calls
                 ]
-            finish_reason = "tool_calls" if tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
+            limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
+            finish_reason = "tool_calls" if tool_calls else ("length" if limited else "stop")
 
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
@@ -1758,7 +1767,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 emit_held()
         pacer.flush()
 
-        finish_reason = "tool_calls" if has_tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
+        limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
+        finish_reason = "tool_calls" if has_tool_calls else ("length" if limited else "stop")
         final_chunk: Dict[str, Any] = {
             "id": req_id,
             "object": "chat.completion.chunk",
@@ -2130,7 +2140,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
             full_text = "".join(text_parts)
             full_reason = "".join(reason_parts)
-            is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
+            is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
             status = "incomplete" if is_incomplete else "completed"
             resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count)
             if store_flag:
@@ -2312,7 +2322,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             ):
                 self._write_sse({"type": event, **fields}, event=event)
 
-        is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
+        is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
         status = "incomplete" if is_incomplete else "completed"
         resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_output_index)
         if store_flag:
@@ -2341,7 +2351,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         model_id = body.get("model") or self.state.model_name
         msg_id = f"msg_{uuid.uuid4().hex[:20]}"
-        max_tokens = int(body.get("max_tokens") or 4096)
 
         payload = self._build_backend_payload(prompt_ids, body, default_max=4096)
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
@@ -2406,7 +2415,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             for tc in tool_calls:
                 blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
 
-            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
+            limited = _hit_token_limit(parser, payload, stats, tok_count)
+            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
             comp_n = int(stats.get("completion_tokens", tok_count))
@@ -2555,7 +2565,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         pacer.flush()
         close_block()
 
-        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
+        limited = _hit_token_limit(parser, payload, stats, tok_count)
+        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))
         prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
         cached_n = int(stats.get("cached_tokens", 0))
         comp_n = int(stats.get("completion_tokens", tok_count))
