@@ -1037,9 +1037,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     size_t call_text = 0; // start of the text after the last special token
     const bool chat_tools = !tools_json.empty() && (is_responses || is_anthropic || path == "/v1/chat/completions");
     bool thinking = enable_thinking;
+    // Once thinking is over or off, a closing token is text: the model quotes the tag.
+    auto ends_thinking = [&](int32_t id) {
+        return id == kThinkCloseId && (chat_tools ? thinking : content_start == std::string::npos);
+    };
     auto read_chat_call = [&](int32_t id) {
         if (!chat_tools) return false;
-        if (id == kThinkOpenId || id == kThinkCloseId) {
+        if (id == kThinkOpenId || ends_thinking(id)) {
             thinking = id == kThinkOpenId;
             pending_call.clear();
             return false;
@@ -1087,12 +1091,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
-                if (id == kThinkCloseId || id == kThinkOpenId ||
+                if (ends_thinking(id) || id == kThinkOpenId ||
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
                 const auto count = tools.size();
+                const bool quoted = id == kThinkCloseId && !ends_thinking(id);
                 if (read_chat_call(id)) {
                     if (tools.size() != count) items.tool(tools.back());
-                } else if (!tok.is_special(id)) {
+                } else if (quoted || !tok.is_special(id)) {
                     const auto safe = append_piece(span, tok.decode_token(id), stop_strs, matched_stop, released, stream);
                     if (stream) {
                         utf8.append(span, released, safe - released);
@@ -1227,12 +1232,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 ++tok_seen;
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
+                const bool ended = ends_thinking(id);
                 if (read_chat_call(id)) {
                     if (tok_seen % 8 == 1 && !send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
                     return matched_stop.empty();
                 }
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
-                if (id == kThinkCloseId) {
+                if (ended) {
                     if (released != full_raw.size() && !release_to(full_raw.size())) return false;
                     close_thinking();
                     utf8_buf.clear();
@@ -1313,13 +1319,14 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
+                const bool ended = ends_thinking(id);
                 if (read_chat_call(id)) return matched_stop.empty();
-                if (id == kThinkCloseId) {
+                if (ended) {
                     close_thinking();
                     span_start = full_raw.size();
                     return true;
                 }
-                if (tok.is_special(id)) return true;
+                if (tok.is_special(id) && id != kThinkCloseId) return true;
                 append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, span_start);
                 return matched_stop.empty();
             });
