@@ -788,8 +788,9 @@ struct ServerState {
                 [&](int32_t id) { return tok.decode_token(id); },
                 [&](int32_t id) { return tok.is_special_token(id); },
                 tok.eos_id(),
+                // When there is a closing token, its spelling in ordinary tokens is just text.
                 think_end_id,
-                {"</think:opensource>"}); // this model's only one: a plain </think> is text it thinks about
+                think_end_id < 0 ? std::vector<std::string>{"</think:opensource>"} : std::vector<std::string>{});
         });
         return vocab_index;
     }
@@ -1501,37 +1502,25 @@ static void handle_client(int cfd, ServerState& st) {
             pacer.emit_terminal(done, raw_send);
         }
     } else {
-        std::string acc_reasoning;
-        std::string acc_content;
+        // Use the same token boundary as streaming. Searching the decoded
+        // reply for a tag would split quoted text, even with thinking off.
+        ParsedOutput parsed;
         bool in_think = thinking;
-
-        if (stop_filter.active() || tools.active()) {
-            engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
-                pf_guard.mark_done();
-                if (g_stop.load() || client_gone(cfd)) return false;
-                if (tid == kEosTokId) return true;
-                std::string piece = st.tok.decode_token(tid);
-                if (in_think && piece == think_end_tag) {
-                    in_think = false;
-                    return true;
-                }
-                if (in_think) {
-                    ++reasoning_tokens;
-                    acc_reasoning += piece;
-                    return true;
-                }
-                std::string safe;
-                const bool keep_going = stop_filter.feed(piece, safe);
-                acc_content += safe;
-                return keep_going;
-            });
-            stop_filter.flush(acc_content);
-        } else {
-            engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t) -> bool {
-                pf_guard.mark_done();
-                return !g_stop.load() && !client_gone(cfd);
-            });
-        }
+        engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
+            pf_guard.mark_done();
+            if (g_stop.load() || client_gone(cfd)) return false;
+            if (tid == kEosTokId) return true;
+            const auto piece = st.tok.decode_token(tid);
+            if (!in_think) return stop_filter.feed(piece, parsed.content);
+            if (piece == think_end_tag) {
+                in_think = false;
+            } else {
+                ++reasoning_tokens;
+                parsed.reasoning += piece;
+            }
+            return true;
+        });
+        stop_filter.flush(parsed.content);
         pf_guard.mark_done();
         if (cancelled) return;
         if (!engine_ok) {
@@ -1543,22 +1532,10 @@ static void handle_client(int cfd, ServerState& st) {
         const bool cut = !stopped_by_seq && !out_ids.empty() && out_ids.back() != kEosTokId;
         std::string finish = cut ? "length" : "stop";
 
-        std::string raw_text;
-        ParsedOutput parsed;
-        if (stop_filter.active() || tools.active()) {
-            parsed.reasoning = std::move(acc_reasoning);
-            parsed.content = std::move(acc_content);
-            raw_text = parsed.content;
-        } else {
-            if (!out_ids.empty() && !cut && out_ids.back() == kEosTokId) out_ids.pop_back();
-            raw_text = st.tok.decode(out_ids, false);
-            parsed = Hy41Tokenizer::parse_assistant_output(raw_text, thinking);
-        }
-
         if (is_comp) {
             std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
                                json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
-                               json_escape(raw_text) + "\",\"finish_reason\":\"" + finish + "\"}],"
+                               json_escape(parsed.content) + "\",\"finish_reason\":\"" + finish + "\"}],"
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
                                ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
