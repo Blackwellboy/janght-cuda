@@ -2062,7 +2062,8 @@ static std::string arg_json(const std::vector<std::string>& tools, const std::st
 static void split_reasoning_and_tools(
     const std::string& raw, bool started_in_think, const std::vector<std::string>& tools,
     std::string& reasoning, std::string& content,
-    std::vector<std::pair<std::string, std::string>>& tool_calls)
+    std::vector<std::pair<std::string, std::string>>& tool_calls,
+    std::vector<size_t>* call_offsets = nullptr)
 {
     std::string body = raw;
     if (started_in_think) {
@@ -2107,6 +2108,7 @@ static void split_reasoning_and_tools(
             kp = inner.find("<arg_key>", ve + 12);
         }
         args += "}";
+        if (call_offsets) call_offsets->push_back(content.size());
         tool_calls.push_back({fname, args});
         pos = end_tc + 12;
     }
@@ -2205,6 +2207,7 @@ struct NonStreamResult {
     std::string reasoning;
     std::string content;
     std::vector<std::pair<std::string, std::string>> tool_calls;
+    std::vector<size_t> call_offsets; // byte position of each tool call in content
     std::string matched_stop;
     bool hit_stop = false;
     bool ended_with_eos = false;
@@ -2247,7 +2250,7 @@ static NonStreamResult run_non_streaming(
         std::string raw = tok.decode(sctx.out_ids, true);
         std::string text = take_utf8(raw, true);
         if (tools) {
-            split_reasoning_and_tools(text, started_in_think, *tools, res.reasoning, res.content, res.tool_calls);
+            split_reasoning_and_tools(text, started_in_think, *tools, res.reasoning, res.content, res.tool_calls, &res.call_offsets);
         } else {
             res.content = std::move(text);
         }
@@ -2316,7 +2319,7 @@ static NonStreamResult run_non_streaming(
     res.reasoning = std::move(sctx.reasoning);
     if (tools) {
         std::string dummy_r;
-        split_reasoning_and_tools(sctx.content_raw, false, *tools, dummy_r, res.content, res.tool_calls);
+        split_reasoning_and_tools(sctx.content_raw, false, *tools, dummy_r, res.content, res.tool_calls, &res.call_offsets);
     } else {
         res.content = std::move(sctx.content_raw);
     }
@@ -2929,38 +2932,27 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                 bool did_stop = false;
                 if (!ctx->in_think) {
-                    std::string filtered = ctx->stop_matcher.push(c_part, fin != 0);
+                    ctx->held += ctx->stop_matcher.push(c_part, fin != 0);
                     did_stop = ctx->stop_matcher.hit();
-                    const bool flush_all = (fin != 0) || did_stop;
+                }
 
-                    ctx->held += filtered;
-                    std::string plain_c;
-                    std::vector<std::pair<std::string, std::string>> ready_tcs;
-                    while (!ctx->held.empty()) {
-                        static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
-                        size_t at = ctx->held.find(kOpen);
-                        if (at == std::string::npos) {
-                            at = ctx->held.size();
-                            for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !flush_all; --n) {
-                                if (ctx->held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
-                            }
-                            plain_c += ctx->held.substr(0, at);
-                            ctx->held.erase(0, at);
-                            break;
+                // Emit each stretch of text before the call that follows it.
+                // The stop matcher can release a whole call and more text together.
+                while (!ctx->held.empty()) {
+                    const bool flush_all = fin || did_stop;
+                    static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
+                    size_t at = ctx->held.find(kOpen);
+                    const size_t end = ctx->held.find(kClose, at);
+                    if (at == std::string::npos) {
+                        at = ctx->held.size();
+                        for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !flush_all; --n) {
+                            if (ctx->held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
                         }
-                        plain_c += ctx->held.substr(0, at);
-                        ctx->held.erase(0, at);
-                        const size_t end = ctx->held.find(kClose);
-                        if (end == std::string::npos) {
-                            if (flush_all) { plain_c += ctx->held; ctx->held.clear(); }
-                            break;
-                        }
-                        std::string dummy_r, dummy_c;
-                        split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->tools, dummy_r, dummy_c, ready_tcs);
-                        ctx->held.erase(0, end + kClose.size());
+                    } else if (end == std::string::npos && flush_all) {
+                        at = ctx->held.size(); // unfinished call stays text
                     }
 
-                    if (!plain_c.empty()) {
+                    if (at) {
                         if (!ctx->text_block_open) {
                             std::string open_ev =
                                 "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" +
@@ -2971,10 +2963,15 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         std::string delta_ev =
                             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" +
                             std::to_string(ctx->block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
-                            json_escape(plain_c) + "\"}}\n\n";
+                            json_escape(ctx->held.substr(0, at)) + "\"}}\n\n";
                         if (!ctx->pacer->send_event(delta_ev, false)) { ctx->client_gone = true; return 1; }
                     }
 
+                    if (end == std::string::npos) { ctx->held.erase(0, at); break; }
+                    std::string dummy_r, dummy_c;
+                    std::vector<std::pair<std::string, std::string>> ready_tcs;
+                    split_reasoning_and_tools(ctx->held.substr(at, end + kClose.size() - at), false, *ctx->tools, dummy_r, dummy_c, ready_tcs);
+                    ctx->held.erase(0, end + kClose.size());
                     for (const auto& tc : ready_tcs) {
                         if (ctx->text_block_open) {
                             std::string close_ev =
@@ -3068,12 +3065,17 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 oss << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(res.reasoning) << "\"}";
                 first_blk = false;
             }
-            if (!res.content.empty() || (res.tool_calls.empty() && first_blk)) {
-                if (!first_blk) oss << ",";
-                oss << "{\"type\":\"text\",\"text\":\"" << json_escape(res.content) << "\"}";
-                first_blk = false;
-            }
-            for (size_t k = 0; k < res.tool_calls.size(); ++k) {
+            size_t pos = 0;
+            for (size_t k = 0; k <= res.tool_calls.size(); ++k) {
+                const bool last = k == res.tool_calls.size();
+                const size_t end = last ? res.content.size() : res.call_offsets[k];
+                if (end > pos || (last && first_blk)) {
+                    if (!first_blk) oss << ",";
+                    oss << "{\"type\":\"text\",\"text\":\"" << json_escape(res.content.substr(pos, end - pos)) << "\"}";
+                    first_blk = false;
+                }
+                if (last) break;
+                pos = end;
                 if (!first_blk) oss << ",";
                 oss << "{\"type\":\"tool_use\",\"id\":\"toolu_" << mid << "_" << k
                     << "\",\"name\":\"" << json_escape(res.tool_calls[k].first)
