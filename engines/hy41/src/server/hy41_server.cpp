@@ -1564,11 +1564,11 @@ static void handle_client(int cfd, ServerState& st) {
                                ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
             send_http(cfd, 200, "application/json", resp);
         } else if (is_anth) {
+            if (thinking) blocks.text(parsed.reasoning, true);
             if (message_tools) {
-                blocks.text(parsed.reasoning, true);
                 auto text = tools.take_text(parsed.content);
                 finish_blocks(text, cut, stopped_by_seq);
-            } else {
+            } else if (!parsed.content.empty() || blocks.index == 0) {
                 blocks.append("{\"type\":\"text\",\"text\":\"" + json_escape(parsed.content) + "\"}");
             }
             const std::string stop_reason = !calls.empty() ? "tool_use" :

@@ -10,7 +10,8 @@ def test_answer_cut_off_while_thinking():
         cut = dict(ASK, max_tokens=2)
         m = s.post("/v1/chat/completions", cut)["choices"][0]["message"]
         assert (m["reasoning_content"], m["content"]) == ("hm", ""), m
-        assert s.post("/v1/messages", cut)["content"][0]["text"] == ""
+        blocks = s.post("/v1/messages", cut)["content"]
+        assert blocks == [{"type": "thinking", "thinking": "hm", "signature": ""}]
         m = s.post("/v1/chat/completions", ASK)["choices"][0]["message"]
         assert (m["reasoning_content"], m["content"]) == ("hmm", "answer"), m
 

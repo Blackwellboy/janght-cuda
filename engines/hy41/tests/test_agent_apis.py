@@ -353,7 +353,8 @@ def test_anthropic_stop_sequence_and_openai_stop():
 
         # 5. Thinking mode: stop_sequence ignored inside thinking, matched in answer
         r5 = s.post("/v1/messages", {"messages": [{"role": "user", "content": "q"}], "stop_sequences": ["STOP"], "max_tokens": 100})
-        assert r5["content"][0]["text"] == "real answer ", r5
+        assert r5["content"][0]["thinking"] == "maybe STOP later", r5
+        assert r5["content"][1]["text"] == "real answer ", r5
         assert r5["stop_reason"] == "stop_sequence" and r5["stop_sequence"] == "STOP", r5
 
         # 6. UTF-8 multi-byte stop sequence across byte boundaries (streaming)
