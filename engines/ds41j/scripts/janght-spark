@@ -149,16 +149,16 @@ detect_best_cuda_root() {
         echo "${DS41J_CUDA_ROOT}"
         return 0
     fi
-    local best="" cdir
+    local best="" cdir purpose="${1:-runtime}"
     while IFS= read -r cdir; do
         [[ -n "$cdir" && -d "$cdir" ]] || continue
-        if [[ -x "${cdir}/bin/nvcc" || -d "${cdir}/targets/sbsa-linux/lib" ]]; then
+        if [[ -x "${cdir}/bin/nvcc" || ( "$purpose" == runtime && -d "${cdir}/targets/sbsa-linux/lib" ) ]]; then
             best="$cdir"
         fi
     done < <(ls -d /usr/local/cuda-13.* 2>/dev/null | sort -V || true)
     if [[ -n "$best" ]]; then
         echo "$best"
-    elif [[ -d /usr/local/cuda ]]; then
+    elif [[ -d /usr/local/cuda && ( "$purpose" == runtime || -x /usr/local/cuda/bin/nvcc ) ]]; then
         echo "/usr/local/cuda"
     fi
 }
@@ -175,7 +175,7 @@ detect_best_cuda_lib_dir() {
 
 cmd_build() {
     local cuda_arch="121a"
-    local cuda_root=""
+    local cuda_root="${DS41J_CUDA_ROOT:-}"
     local build_rust=1
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -187,10 +187,17 @@ cmd_build() {
             *) echo "Unknown build option: $1" >&2; exit 2 ;;
         esac
     done
-    [[ -z "${cuda_root}" ]] && cuda_root="$(detect_best_cuda_root)"
-    [[ -n "${cuda_root}" && -x "${cuda_root}/bin/nvcc" ]] && export PATH="${cuda_root}/bin:${PATH}"
+    [[ -z "${cuda_root}" ]] && cuda_root="$(detect_best_cuda_root build)"
     local cmake_extra=()
-    [[ -n "${cuda_root}" && -d "${cuda_root}" ]] && cmake_extra+=(-DCUDAToolkit_ROOT="${cuda_root}")
+    if [[ -n "${cuda_root}" ]]; then
+        if [[ ! -x "${cuda_root}/bin/nvcc" ]]; then
+            echo "ERROR: no executable nvcc in ${cuda_root}/bin" >&2
+            exit 2
+        fi
+        cuda_root="$(cd -- "${cuda_root}" && pwd)"
+        export PATH="${cuda_root}/bin:${PATH}"
+        cmake_extra+=(-DCUDAToolkit_ROOT="${cuda_root}")
+    fi
     echo "[janght-spark] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR} (toolkit=${cuda_root:-PATH})..."
     cmake -S "${DS41J_DIR}" -B "${BUILD_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \
