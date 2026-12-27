@@ -269,27 +269,13 @@ struct LingTools {
 // Parse Ling-3.3 XML <tool_call>{name}\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
 // AND fallback JSON <tool_call>{"name":...,"arguments":...}</tool_call>
 static void parse_think_and_tools(
-    const std::string& raw, bool started_in_think, bool allow_tools,
+    const std::string& raw, size_t content_start, bool allow_tools,
     std::string& out_reasoning, std::string& out_content,
     std::vector<ParsedToolCall>& out_tools, const LingTools* spec = nullptr)
 {
-    std::string rest = raw;
-    if (started_in_think) {
-        size_t ec = rest.find("</think>");
-        if (ec != std::string::npos) {
-            out_reasoning = rest.substr(0, ec);
-            rest = rest.substr(ec + 8);
-        } else {
-            out_reasoning = rest;
-            rest.clear();
-        }
-    } else if (size_t op = rest.find("<think>"); op != std::string::npos) {
-        size_t ec = rest.find("</think>", op + 7);
-        if (ec != std::string::npos) {
-            out_reasoning = rest.substr(op + 7, ec - (op + 7));
-            rest = rest.substr(0, op) + rest.substr(ec + 8);
-        }
-    }
+    // A literal </think> can be ordinary text. Only the token callback knows the boundary.
+    out_reasoning = raw.substr(0, content_start);
+    const std::string rest = raw.substr(out_reasoning.size());
 
     if (!allow_tools) {
         out_content = rest;
@@ -1025,6 +1011,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     const std::string req_id = gen_id(is_anthropic ? "msg" : (is_responses ? "resp" : "chatcmpl"));
     std::string full_raw;
+    size_t content_start = enable_thinking ? std::string::npos : 0;
+    auto close_thinking = [&] {
+        full_raw.resize(finished_utf8_size(full_raw));
+        if (content_start == std::string::npos) content_start = full_raw.size();
+    };
     std::string matched_stop;
     std::vector<int32_t> out_ids;
     StepTiming tm{};
@@ -1061,7 +1052,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (id == kToolCallCloseId) {
             std::string reasoning, content;
             if (spec.parallel || tools.empty())
-                parse_think_and_tools(pending_call, false, true, reasoning, content, tools, &spec);
+                parse_think_and_tools(pending_call, 0, true, reasoning, content, tools, &spec);
             pending_call.clear();
         }
         return true;
@@ -1189,7 +1180,6 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         auto last_send = std::chrono::steady_clock::now();
         std::string utf8_buf;
-        bool in_think = enable_thinking;
 
         auto flush_delta = [&](const std::string& txt, bool is_reason) -> bool {
             if (txt.empty()) return true;
@@ -1223,7 +1213,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         auto release_to = [&](size_t end) {
             utf8_buf.append(full_raw, released, end - released);
             released = end;
-            return flush_delta(take_finished_utf8(utf8_buf), in_think);
+            return flush_delta(take_finished_utf8(utf8_buf), content_start == std::string::npos);
         };
 
         {
@@ -1241,15 +1231,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (id == kThinkCloseId) {
                     if (released != full_raw.size() && !release_to(full_raw.size())) return false;
-                    full_raw.resize(finished_utf8_size(full_raw));
+                    close_thinking();
                     utf8_buf.clear();
-                    in_think = false;
-                    full_raw += "</think>";
                     released = full_raw.size();
                     return true;
                 }
                 // Probe dropped client every 8 tokens during silent /v1/responses thinking (PR #174)
-                if ((is_responses || is_anthropic) && in_think && (tok_seen % 8 == 1)) {
+                if ((is_responses || is_anthropic) && content_start == std::string::npos && (tok_seen % 8 == 1)) {
                     if (!send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
                 }
                 size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released, true);
@@ -1274,7 +1262,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             send_all(fd, end_ev.data(), end_ev.size());
         } else if (is_responses) {
             std::string rc, ct; std::vector<ParsedToolCall> tcs;
-            parse_think_and_tools(full_raw, enable_thinking, allow_tools, rc, ct, tcs);
+            parse_think_and_tools(full_raw, content_start, allow_tools, rc, ct, tcs);
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
             const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
             if (store_resp) {
@@ -1324,8 +1312,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (is_stop_token(id)) return true;
                 if (read_chat_call(id)) return matched_stop.empty();
                 if (id == kThinkCloseId) {
-                    full_raw.resize(finished_utf8_size(full_raw));
-                    full_raw += "</think>";
+                    close_thinking();
                     span_start = full_raw.size();
                     return true;
                 }
@@ -1340,7 +1327,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
-        parse_think_and_tools(full_raw, enable_thinking, allow_tools && !chat_tools, reasoning, content, tools);
+        parse_think_and_tools(full_raw, content_start, allow_tools && !chat_tools, reasoning, content, tools);
 
         if (is_responses) {
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
