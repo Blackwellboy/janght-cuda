@@ -332,11 +332,21 @@ static void convert_to_bf16(const std::string& dtype, const uint8_t* raw, size_t
     }
 }
 
+// Four-bit weights in groups of 64 have the same shapes as 8-bit weights in groups
+// of 32, at twice the width. So each writer checks that a dequantized source is long enough.
+static thread_local size_t dequant_bytes = 0;
+static bool source_fits(const void* src, size_t bytes) {
+    const size_t have = dequant_bytes;
+    dequant_bytes = 0;
+    return src && (!have || have >= bytes);
+}
+
 // Write a tensor replicated across all TP ranks
 static bool write_all_ranks(
     const std::vector<int>& fds, const std::vector<PackLayout>& layouts,
     const std::string& dst_name, uint64_t sub_off, const void* data, size_t nbytes)
 {
+    if (!source_fits(data, nbytes)) return false;
     for (size_t r = 0; r < fds.size(); ++r) {
         if (!pwrite_exact(fds[r], data, nbytes, layouts[r].off_of(dst_name) + sub_off)) return false;
     }
@@ -349,6 +359,7 @@ static bool write_row_sharded(
     const std::string& dst_name, uint64_t sub_off,
     const uint8_t* src, uint64_t total_rows, uint64_t row_bytes)
 {
+    if (!source_fits(src, total_rows * row_bytes)) return false;
     const size_t W = fds.size();
     const uint64_t rows_loc = total_rows / W;
     const size_t chunk = static_cast<size_t>(rows_loc * row_bytes);
@@ -365,6 +376,7 @@ static bool write_col_sharded(
     const std::string& dst_name, uint64_t sub_off,
     const uint8_t* src, uint64_t rows, uint64_t total_col_bytes)
 {
+    if (!source_fits(src, rows * total_col_bytes)) return false;
     const size_t W = fds.size();
     const uint64_t loc_col_bytes = total_col_bytes / W;
     std::vector<uint8_t> tmp(static_cast<size_t>(rows * loc_col_bytes));
@@ -387,6 +399,7 @@ static bool write_kv_b_split(
     const std::string& uk_name, const std::string& uv_name,
     const uint16_t* src, int total_heads)
 {
+    if (!source_fits(src, size_t(total_heads) * (kQkNopeDim + kVHeadDim) * kKvLoraRank * 2)) return false;
     const int W = static_cast<int>(fds.size());
     const int h_loc = total_heads / W;
     std::vector<uint16_t> w_uk(static_cast<size_t>(h_loc) * kKvLoraRank * kQkNopeDim);
@@ -508,15 +521,15 @@ static bool stream_pack_3d_down_col_sharded(
     return true;
 }
 
-// Dequantize MLX/JANG 8-bit affine g64 (U32 weight [N, K/4], BF16/F16 scales & biases [N, K/64]) -> exact BF16 [N, K]
-static void dequant_affine8_g64_to_bf16(
+// Dequantize MLX/JANG 8-bit affine (U32 weight [N, K/4], BF16/F16 scales & biases [N, groups]) -> exact BF16 [N, K]
+static void dequant_affine8_to_bf16(
     const uint32_t* w_u32,
     const uint16_t* scales, const std::string& s_dtype,
     const uint16_t* biases, const std::string& b_dtype,
-    size_t rows, size_t K, uint16_t* dst_bf16)
+    size_t rows, size_t K, size_t grps_per_row, uint16_t* dst_bf16)
 {
     const size_t words_per_row = K / 4;
-    const size_t grps_per_row  = K / 64;
+    const size_t words_per_group = words_per_row / grps_per_row;
     const bool s_f16 = (s_dtype == "F16");
     const bool b_f16 = (b_dtype == "F16");
     for (size_t r = 0; r < rows; ++r) {
@@ -527,9 +540,9 @@ static void dequant_affine8_g64_to_bf16(
         for (size_t g = 0; g < grps_per_row; ++g) {
             const float sc = s_f16 ? f16_to_f32(sr[g]) : bf16_to_f32(sr[g]);
             const float bi = b_f16 ? f16_to_f32(br[g]) : bf16_to_f32(br[g]);
-            const size_t w0 = g * 16;
-            const size_t k0 = g * 64;
-            for (size_t wi = 0; wi < 16; ++wi) {
+            const size_t w0 = g * words_per_group;
+            const size_t k0 = w0 * 4;
+            for (size_t wi = 0; wi < words_per_group; ++wi) {
                 const uint32_t word = wr[w0 + wi];
                 dr[k0 + wi * 4 + 0] = f32_to_bf16_rn(static_cast<float>( word        & 0xFFu) * sc + bi);
                 dr[k0 + wi * 4 + 1] = f32_to_bf16_rn(static_cast<float>((word >>  8) & 0xFFu) * sc + bi);
@@ -777,30 +790,28 @@ int main(int argc, char** argv) {
     auto read_companion_tensor = [&](const std::string& tname,
                                      const std::string& cur_sh, int cur_fd,
                                      const std::unordered_map<std::string, SafetensorInfo>& cur_hdr,
-                                     std::vector<uint8_t>& out_buf, std::string& out_dtype) -> bool {
+                                     std::vector<uint8_t>& out_buf, SafetensorInfo& info) -> bool {
         auto wit = weight_map.find(tname);
         if (wit == weight_map.end()) return false;
         if (wit->second == cur_sh) {
             auto tit = cur_hdr.find(tname);
             if (tit == cur_hdr.end()) return false;
-            out_dtype = tit->second.dtype;
+            info = tit->second;
             out_buf.resize(static_cast<size_t>(tit->second.nbytes));
             return pread_exact(cur_fd, out_buf.data(), out_buf.size(), tit->second.data_off);
         }
-        SafetensorInfo ti_copy;
         {
             std::lock_guard<std::mutex> lk(hdr_cache_mu);
             auto& sh_map = shard_hdr_cache[wit->second];
             if (sh_map.empty() && !parse_safetensors_header(model_dir + "/" + wit->second, sh_map)) return false;
             auto tit = sh_map.find(tname);
             if (tit == sh_map.end()) return false;
-            ti_copy = tit->second;
+            info = tit->second;
         }
         int sfd = ::open((model_dir + "/" + wit->second).c_str(), O_RDONLY);
         if (sfd < 0) return false;
-        out_dtype = ti_copy.dtype;
-        out_buf.resize(static_cast<size_t>(ti_copy.nbytes));
-        bool ok = pread_exact(sfd, out_buf.data(), out_buf.size(), ti_copy.data_off);
+        out_buf.resize(static_cast<size_t>(info.nbytes));
+        bool ok = pread_exact(sfd, out_buf.data(), out_buf.size(), info.data_off);
         ::close(sfd);
         return ok;
     };
@@ -930,22 +941,30 @@ int main(int argc, char** argv) {
                     if (ti.dtype == "U32" && is_jang && name.size() > 7 &&
                         name.compare(name.size() - 7, 7, ".weight") == 0) {
                         const std::string base = name.substr(0, name.size() - 7);
-                        std::string s_dt, b_dt;
-                        if (!read_companion_tensor(base + ".scales", sh, fd, hdr, sc_buf, s_dt) ||
-                            !read_companion_tensor(base + ".biases", sh, fd, hdr, bi_buf, b_dt)) {
+                        SafetensorInfo sc, bi;
+                        const size_t rows = ti.shape.size() == 2 ? ti.shape[0] : 0;
+                        const size_t K = rows ? ti.shape[1] * 4 : 0;
+                        auto valid = [&](const SafetensorInfo& t) {
+                            return (t.dtype == "BF16" || t.dtype == "F16") && t.shape.size() == 2 &&
+                                   t.shape[0] == rows && t.nbytes == rows * t.shape[1] * 2;
+                        };
+                        if (!K || ti.nbytes != rows * K ||
+                            !read_companion_tensor(base + ".scales", sh, fd, hdr, sc_buf, sc) ||
+                            !read_companion_tensor(base + ".biases", sh, fd, hdr, bi_buf, bi) ||
+                            !valid(sc) || !valid(bi) || sc.shape != bi.shape ||
+                            (sc.shape[1] * 32 != K && sc.shape[1] * 64 != K && sc.shape[1] * 128 != K)) {
                             std::lock_guard<std::mutex> lk(err_mu);
-                            std::fprintf(stderr, "[hy41_pack] ERROR: missing affine scales/biases for %s\n", name.c_str());
+                            std::fprintf(stderr, "[hy41_pack] ERROR: missing or inconsistent affine scales/biases for %s\n", name.c_str());
                             failed.store(true);
                             return nullptr;
                         }
-                        const size_t rows = static_cast<size_t>(ti.shape[0]);
-                        const size_t K    = static_cast<size_t>(ti.shape[1]) * 4ULL;
                         bf16_buf.resize(rows * K);
-                        dequant_affine8_g64_to_bf16(
+                        dequant_affine8_to_bf16(
                             reinterpret_cast<const uint32_t*>(raw_buf.data()),
-                            reinterpret_cast<const uint16_t*>(sc_buf.data()), s_dt,
-                            reinterpret_cast<const uint16_t*>(bi_buf.data()), b_dt,
-                            rows, K, bf16_buf.data());
+                            reinterpret_cast<const uint16_t*>(sc_buf.data()), sc.dtype,
+                            reinterpret_cast<const uint16_t*>(bi_buf.data()), bi.dtype,
+                            rows, K, sc.shape[1], bf16_buf.data());
+                        dequant_bytes = rows * K * 2;
                         return bf16_buf.data();
                     }
                     size_t elems = (ti.dtype == "BF16" || ti.dtype == "F16") ? (ti.nbytes / 2) : (ti.nbytes / 4);
