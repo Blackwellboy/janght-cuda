@@ -412,6 +412,37 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         self.assertEqual(st_c, 200)
         self.assertEqual(self.payload["response_format"], {"type": "json_object"})
 
+    def test_tool_numbers_survive_the_call_and_next_turn(self):
+        values = {"time_ns": "1700000000123456789", "count": "3", "step": "0.25", "scale": "1e-3"}
+        expected = {key: json.loads(value) for key, value in values.items()}
+        params = {"type": "object", "properties": {key: {"type": "number"} for key in values}}
+        tool = {"type": "function", "name": "lookup", "parameters": params}
+        fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
+        call = f'<atem:function_calls><atem:invoke name="lookup">{fields}</atem:invoke></atem:function_calls>'
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.TOKENS = [*b" to=lookup", SPECIAL["<|message|>"], *call.encode(), SPECIAL["<|eot|>"]]
+                status, raw = self.request("POST", "/v1/responses", {"input": "Find the sample", "tools": [tool], "stream": stream})
+                self.assertEqual(status, 200)
+                if stream:
+                    events = self.sse_events(raw)
+                    args = "".join(d["delta"] for t, d in events if t == "response.function_call_arguments.delta")
+                    self.assertEqual(json.loads(args), expected)
+                    response = events[-1][1]["response"]
+                else:
+                    response = json.loads(raw)
+                item = response["output"][0]
+                self.assertEqual(json.loads(item["arguments"]), expected)
+
+                self.TOKENS = chat_tokens("Found it")
+                result = {"type": "function_call_output", "call_id": item["call_id"], "output": "found"}
+                status, _ = self.request("POST", "/v1/responses", {
+                    "previous_response_id": response["id"], "input": [result], "tools": [tool]})
+                self.assertEqual(status, 200)
+                saved = RecordingByteTokenizer.last_messages[-2]["tool_calls"][0]
+                self.assertEqual(saved["function"]["arguments"], expected)
+
     def test_streaming_responses_sends_tool_calls_as_items(self):
         def segment(to, body):
             return [*f" to={to}".encode(), SPECIAL["<|message|>"], *body.encode(), SPECIAL["<|eom|>"], SPECIAL["<|start|>"], *b"assistant"]
