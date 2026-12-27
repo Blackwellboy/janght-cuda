@@ -384,8 +384,14 @@ pack_world_size() {
     [[ -f "$1" ]] && od -An -tu4 -j16 -N4 "$1" 2>/dev/null | tr -d ' '
 }
 
+# For a restart: the server to replace, whatever --pid-file or --build-dir the new one gets.
+stop_replaced() {
+    [[ "$CMD" == restart || "$CMD" == reload ]] || return 0
+    (PID_FILE="$old_pid_file"; BUILD_DIR="$old_build_dir"; cmd_stop)
+}
+
 cmd_start() {
-    local orig_args=("$@")
+    local orig_args=("$@") old_pid_file="$PID_FILE" old_build_dir="$BUILD_DIR"
     local profile="auto" peer="" rank_hosts="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
@@ -449,6 +455,8 @@ cmd_start() {
             esac
         done
         [[ -n "${own_listen}${own_port}" ]] && pass+=(--listen "${own_listen:-0.0.0.0}:${own_port:-8000}")
+        # These engines don't stop this one, and both don't fit in memory.
+        stop_replaced || return 1
         if [[ "${profile}" == "4x-ergo" ]]; then
             [[ -n "${api_key}" ]] && export ERGO_API_KEY="${ERGO_API_KEY:-${api_key}}"
             exec "${REPO_ROOT}/engines/ergo/ergospark" up ${pass[@]+"${pass[@]}"}
@@ -603,7 +611,7 @@ cmd_start() {
         fi
     fi
 
-    # Gracefully stop any existing managed instance before starting
+    stop_replaced || return 1
     # Gracefully stop only a verified managed instance.
     if [[ -f "$PID_FILE" ]] && python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin" >/dev/null; then
         cmd_stop --pid-file "${PID_FILE}" || return 1
@@ -835,7 +843,7 @@ cmd_logs() {
 }
 
 cmd_restart() {
-    cmd_stop || true
+    # cmd_start checks the replacement before stopping the current server.
     if [[ $# -gt 0 ]]; then
         cmd_start "$@"
     elif [[ -f "${ARGS_FILE}" ]]; then

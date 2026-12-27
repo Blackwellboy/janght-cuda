@@ -343,7 +343,7 @@ pack_world_size() {
 }
 
 cmd_start() {
-    local orig_args=("$@")
+    local orig_args=("$@") old_pid_file="$PID_FILE"
     local profile="auto"
     local pack="" model_arg="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
     local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" ram_prefix_gib="" model_name="" api_key=""
@@ -461,6 +461,10 @@ cmd_start() {
             echo "ERROR: --engram-dir needs readable shards 47 and 48 in '${engram}' or its engram subdirectory." >&2
             return 1
         fi
+    fi
+    # The server that a restart replaces, also when the new one gets another --pid-file.
+    if [[ "${SUBCMD}" == restart || "${SUBCMD}" == reload ]]; then
+        (PID_FILE="${old_pid_file}"; cmd_stop) || true
     fi
     # Stop any existing managed instance gracefully before starting to avoid bind conflicts
     if server_pid >/dev/null; then
@@ -605,7 +609,7 @@ cmd_stop() {
 }
 
 cmd_restart() {
-    cmd_stop || true
+    # cmd_start checks the replacement before stopping the current server.
     if [[ $# -gt 0 ]]; then
         cmd_start "$@"
     elif [[ -f "${STATE_ARGS_FILE}" ]]; then
