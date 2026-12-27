@@ -30,6 +30,7 @@ import argparse
 import copy
 import html
 import http.client
+import itertools
 import json
 import os
 import re
@@ -2130,6 +2131,19 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tool_calls: List[Dict[str, Any]] = []
             stats: Dict[str, Any] = {}
             tok_count = 0
+            reason_index = 0
+
+            def collect(events: List[Tuple[str, Any]]) -> None:
+                nonlocal reason_index
+                for kind, value in events:
+                    if kind == "thinking":
+                        if not reason_parts:
+                            reason_index = int(bool(text_parts))
+                        reason_parts.append(value)
+                    elif kind == "text":
+                        text_parts.append(value)
+                    elif kind == "tool_call":
+                        tool_calls.append(value)
 
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
@@ -2140,27 +2154,14 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     stats = val
                     continue
                 tok_count += 1
-                for ev_type, ev_val in parser.feed(val):
-                    if ev_type == "thinking":
-                        reason_parts.append(ev_val)
-                    elif ev_type == "text":
-                        text_parts.append(ev_val)
-                    elif ev_type == "tool_call":
-                        tool_calls.append(ev_val)
+                collect(parser.feed(val))
 
-            for ev_type, ev_val in parser.finish():
-                if ev_type == "thinking":
-                    reason_parts.append(ev_val)
-                elif ev_type == "text":
-                    text_parts.append(ev_val)
-                elif ev_type == "tool_call":
-                    tool_calls.append(ev_val)
-
+            collect(parser.finish())
             full_text = "".join(text_parts)
             full_reason = "".join(reason_parts)
             is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
             status = "incomplete" if is_incomplete else "completed"
-            resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count)
+            resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_index)
             if store_flag:
                 self.state.response_store.put(
                     resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
@@ -2377,13 +2378,21 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                                    allow_tools=not _tools_disabled(body))
 
         if not stream:
-            think_parts: List[str] = []
-            text_parts: List[str] = []
-            tool_calls: List[Dict[str, Any]] = []
+            parts: List[Tuple[str, Any]] = []
             stats: Dict[str, Any] = {}
             tok_count = 0
-            stopped_by_seq = False
-            matched_stop: Optional[str] = None
+            stop_filter = StopStringFilter(stops)
+            visible_chars = 0
+
+            def collect(events: List[Tuple[str, Any]]) -> None:
+                nonlocal visible_chars
+                for kind, value in events:
+                    parts.append((kind, value))
+                    if kind == "text":
+                        text, hit = stop_filter.push(value)
+                        visible_chars += len(text)
+                        if hit is not None:
+                            break
 
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
@@ -2394,46 +2403,40 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     stats = val
                     continue
                 tok_count += 1
-                for ev_type, ev_val in parser.feed(val):
-                    if ev_type == "thinking":
-                        think_parts.append(ev_val)
-                    elif ev_type == "text":
-                        text_parts.append(ev_val)
-                        if stops:
-                            joined = "".join(text_parts)
-                            trimmed, hit_stop = _trim_stop_sequence(joined, stops)
-                            if hit_stop is not None:
-                                text_parts = [trimmed]
-                                stopped_by_seq = True
-                                matched_stop = hit_stop
-                                break
-                    elif ev_type == "tool_call":
-                        tool_calls.append(ev_val)
-                if stopped_by_seq:
+                collect(parser.feed(val))
+                if stop_filter.matched_stop is not None:
                     gen.close()
                     break
 
-            for ev_type, ev_val in parser.finish():
-                if ev_type == "thinking":
-                    think_parts.append(ev_val)
-                elif ev_type == "text" and not stopped_by_seq:
-                    text_parts.append(ev_val)
-                elif ev_type == "tool_call":
-                    tool_calls.append(ev_val)
+            if stop_filter.matched_stop is None:
+                collect(parser.finish())
+            visible_chars += len(stop_filter.flush())
+            matched_stop = stop_filter.matched_stop
+            stopped_by_seq = matched_stop is not None
+
+            # Trim before grouping. A stop can remove all the text
+            # between two thinking segments, leaving one continuous block.
+            def visible_parts() -> Iterable[Tuple[str, Any]]:
+                remaining = visible_chars
+                for kind, value in parts:
+                    if kind == "text":
+                        value = value[:remaining]
+                        remaining -= len(value)
+                        if not value:
+                            continue
+                    yield kind, value
 
             blocks: List[Dict[str, Any]] = []
-            if think_parts:
-                blocks.append({"type": "thinking", "thinking": "".join(think_parts)})
-            txt = "".join(text_parts)
-            if stops and matched_stop is None:
-                txt, hit_stop = _trim_stop_sequence(txt, stops)
-                if hit_stop is not None:
-                    stopped_by_seq = True
-                    matched_stop = hit_stop
-            if txt or (not blocks and not tool_calls):
-                blocks.append({"type": "text", "text": txt})
-            for tc in tool_calls:
-                blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
+            tool_calls: List[Dict[str, Any]] = []
+            for kind, group in itertools.groupby(visible_parts(), key=lambda part: part[0]):
+                if kind == "tool_call":
+                    for _, tc in group:
+                        tool_calls.append(tc)
+                        blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
+                else:
+                    blocks.append({"type": kind, kind: "".join(value for _, value in group)})
+            if not blocks:
+                blocks.append({"type": "text", "text": ""})
 
             limited = _hit_token_limit(parser, payload, stats, tok_count)
             stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))

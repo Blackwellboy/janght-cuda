@@ -642,6 +642,60 @@ class TestExactAnthropicStopSequence(AgentApiTestCase):
         self.assertIsNone(md2["delta"]["stop_sequence"])
 
 
+class TestReplyOrder(AgentApiTestCase):
+    def test_whole_replies_keep_stream_order(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        before = [*b" to=commentary", msg, *b"Checking. ", eom, start, *b"assistant"]
+        think = [*b" to=self", msg, *b"count", eom, start, *b"assistant"]
+        answer = [*b" to=user", msg, *b"Two.", eot]
+        for prefix in (before, []):
+            self.TOKENS = prefix + think + answer
+            for stream in (False, True):
+                with self.subTest(route="responses", prefix=bool(prefix), stream=stream):
+                    code, raw = self.request("POST", "/v1/responses", dict(input="How many?", stream=stream))
+                    self.assertEqual(code, 200, raw)
+                    result = self.sse_events(raw)[-1][1]["response"] if stream else json.loads(raw)
+                    expected = ["message", "reasoning"] if prefix else ["reasoning", "message"]
+                    self.assertEqual([item["type"] for item in result["output"]], expected)
+                    self.assertEqual(result["output_text"], "Checking. Two." if prefix else "Two.")
+                    code, stored = self.request("GET", "/v1/responses/" + result["id"])
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(stored)["output"], result["output"])
+
+                with self.subTest(route="messages", prefix=bool(prefix), stream=stream):
+                    body = dict(messages=[{"role": "user", "content": "How many?"}], stream=stream)
+                    code, raw = self.request("POST", "/v1/messages", body)
+                    self.assertEqual(code, 200, raw)
+                    if stream:
+                        blocks = []
+                        for event, data in self.sse_events(raw):
+                            if event == "content_block_start":
+                                blocks.append(data["content_block"])
+                            elif event == "content_block_delta":
+                                block = blocks[data["index"]]
+                                block[block["type"]] += data["delta"][block["type"]]
+                    else:
+                        blocks = json.loads(raw)["content"]
+                    expected = [("text", "Checking. ")] if prefix else []
+                    expected += [("thinking", "count"), ("text", "Two.")]
+                    self.assertEqual([(b["type"], b[b["type"]]) for b in blocks], expected)
+
+    def test_stop_leaves_one_thinking_block(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        self.TOKENS = [*b" to=commentary", msg, *b"Before ST", eom, start,
+                       *b"assistant to=self", msg, *b"one", eom, start,
+                       *b"assistant to=user", msg, *b"O", eom, start,
+                       *b"assistant to=self", msg, *b" two", eom, start,
+                       *b"assistant to=user", msg, *b"P after", eot]
+        body = dict(messages=[{"role": "user", "content": "Answer briefly"}], stop_sequences=["STOP"])
+        code, raw = self.request("POST", "/v1/messages", body)
+        self.assertEqual(code, 200, raw)
+        reply = json.loads(raw)
+        self.assertEqual(reply["stop_sequence"], "STOP")
+        self.assertEqual(reply["content"], [{"type": "text", "text": "Before "},
+                                            {"type": "thinking", "thinking": "one two"}])
+
+
 class TestSmoothSsePacer(AgentApiTestCase):
     def test_deterministic_pacer_logic(self):
         now_ns = [1_000_000_000]
