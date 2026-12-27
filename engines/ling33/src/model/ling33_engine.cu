@@ -789,7 +789,8 @@ bool Ling33Engine::generate(
     std::vector<float> logits_f32(kVocab);
     bool have_first_logits = false;
 
-    if (live_match && seq_len_ >= ckpt_match) {
+    const bool ckpt_whole = ckpt_idx >= 0 && ckpt_match == prompt_len && !checkpoints_[ckpt_idx].last_logits_host.empty();
+    if (live_match && seq_len_ >= ckpt_match && !ckpt_whole) {
         matched = seq_len_;
     } else if (ckpt_idx >= 0 && ckpt_match > 0) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
@@ -824,41 +825,53 @@ bool Ling33Engine::generate(
     // 2. Prefill uncached suffix
     const int to_prefill = prompt_len - matched;
     int32_t first_tok = 0;
+    const bool save_prompt = to_prefill >= 64;
     const bool need_host_logits = (params.temperature > 0.0f || params.logit_mask_fn != nullptr ||
                                    (params.repetition_penalty > 0.0f && params.repetition_penalty != 1.0f) ||
                                    params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f);
 
-    if (to_prefill > 0) {
-        if (comm_.is_distributed() && cfg_.rank == 0) {
+    // A saved prompt keeps its last logits, greedy too, so sending it again needs no reading at all.
+    const bool want_logits = need_host_logits || save_prompt;
+
+    auto read_to = [&](int end, bool with_logits) {
+        const int beg = seq_len_, n = end - beg, rows = end == prompt_len ? 1 : 0;
+        if (comm_.is_distributed()) {
             SmallStepMsg msg{};
             msg.op = kOpForward;
-            msg.a0 = to_prefill;
-            msg.a1 = 1;
+            msg.a0 = n;
+            msg.a1 = rows;
             msg.a2 = 0;
-            msg.a3 = (need_host_logits ? 1 : 0) | 2;
-            if (to_prefill <= 16) {
-                std::memcpy(msg.toks, prompt_ids.data() + matched, static_cast<size_t>(to_prefill) * 4);
-                comm_.bcast_ctrl(&msg, sizeof(msg));
-            } else {
-                comm_.bcast_ctrl(&msg, sizeof(msg));
-                comm_.bcast_ctrl(const_cast<int32_t*>(prompt_ids.data() + matched), static_cast<size_t>(to_prefill) * 4);
-            }
+            msg.a3 = (with_logits ? 1 : 0) | 2;
+            if (n <= 16) std::memcpy(msg.toks, prompt_ids.data() + beg, static_cast<size_t>(n) * 4);
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+            if (n > 16) comm_.bcast_ctrl(const_cast<int32_t*>(prompt_ids.data() + beg), static_cast<size_t>(n) * 4);
         }
-        forward_tokens(prompt_ids.data() + matched, to_prefill, 1,
-                       need_host_logits ? logits_f32.data() : nullptr,
-                       false, &first_tok);
+        forward_tokens(prompt_ids.data() + beg, n, rows, with_logits ? logits_f32.data() : nullptr, false, &first_tok);
+    };
+
+    // Save a long system prompt (with its tools) by itself, so a new chat that starts with it skips that part.
+    const auto sys_it = std::find(prompt_ids.begin(), prompt_ids.end(), kEosTokId);
+    const int sys_end = sys_it == prompt_ids.end() ? 0 : static_cast<int>(sys_it - prompt_ids.begin()) + 1;
+    if (sys_end - matched >= 512 && prompt_len - sys_end >= 1) {
+        read_to(sys_end, false);
+        if (comm_.is_distributed()) {
+            SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
+        save_checkpoint_current(nullptr);
     }
+    if (to_prefill > 0) read_to(prompt_len, want_logits);
 
     const auto t_pf_end = std::chrono::steady_clock::now();
     const double pf_ms = std::chrono::duration<double, std::milli>(t_pf_end - t_start).count();
 
     // Save prompt checkpoint for instant multi-turn replay!
-    if (to_prefill >= 64) {
+    if (save_prompt) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
             SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
             comm_.bcast_ctrl(&msg, sizeof(msg));
         }
-        save_checkpoint_current(need_host_logits ? logits_f32.data() : nullptr);
+        save_checkpoint_current(logits_f32.data());
     }
 
     // 3. Sampling setup + first token selection

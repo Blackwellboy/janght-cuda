@@ -327,6 +327,45 @@ static void saved_chats() {
     }
 }
 
+// Nothing that was read before is read again: a whole prompt, or the system prompt of another chat.
+static void prompt_reuse() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    auto chat = [](int seed) {
+        auto p = words(700, 1);
+        p.push_back(kEosTokId);
+        for (int w : words(100, seed)) p.push_back(w);
+        return p;
+    };
+    Ling33Engine fresh;
+    fresh.init(config(0, 1));
+    for (int world : {1, 2}) {
+        std::thread second([world] {
+            if (world == 1) return;
+            t_rank = 1;
+            Ling33Engine e;
+            e.init(config(1, 2, 256, 3));
+            e.run_worker_loop();
+        });
+        Ling33Engine e;
+        e.init(config(0, world, 256, 3));
+        auto run = [&](int seed, int cached) {
+            std::vector<int32_t> out;
+            SamplingParams sp;
+            sp.temperature = 0.0f; sp.max_tokens = 40; sp.use_dspark = false;
+            StepTiming t;
+            e.generate(chat(seed), sp, out, &t);
+            return t.cached_tokens == cached && out == ask(fresh, chat(seed), 0.0f, false);
+        };
+        check(run(2, 0), "the first chat is read in full");
+        check(run(2, 801), "the same prompt again is not read");
+        check(run(3, 701), "a new chat skips the system prompt");
+        check(run(2, 801), "also after another chat");
+        e.stop_workers();
+        second.join();
+    }
+}
+
 // Text that repeats is copied without the drafter. The newest word is not in the history yet.
 static void copy() {
     std::vector<uint64_t> drafts;
@@ -371,6 +410,7 @@ int main(int argc, char** argv) {
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
     else if (name == "copy") copy();
+    else if (name == "prompt-reuse") prompt_reuse();
     else if (name == "context-end") context_end();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
