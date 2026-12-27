@@ -42,7 +42,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
@@ -1213,6 +1213,7 @@ class StopStringFilter:
         self._stops = [s for s in stops if s]
         self._trie = SpecialTokenTrie(self._stops) if self._stops else None
         self._held = ""
+        self._pending = deque()
         self.matched_stop: Optional[str] = None
 
     def push(self, delta: str) -> Tuple[str, Optional[str]]:
@@ -1234,6 +1235,37 @@ class StopStringFilter:
     def flush(self) -> str:
         held, self._held = self._held, ""
         return held
+
+    def filter_events(self, events: List[Tuple[str, Any]], final: bool = False) -> Iterable[Tuple[str, Any]]:
+        """Match across visible text only. Keep intervening events in order on a near miss."""
+        if self._trie is None:
+            yield from events
+            return
+
+        safe = 0
+        for kind, value in events:
+            self._pending.append((kind, value))
+            if kind == "text":
+                text, hit = self.push(value)
+                safe += len(text)
+                if hit is not None:
+                    break
+        if final:
+            safe += len(self.flush())
+
+        # Hold a possible stop and everything after it. On a match, discard
+        # the stop text but still deliver thinking or calls that preceded it.
+        while self._pending:
+            kind, value = self._pending.popleft()
+            if kind != "text":
+                yield kind, value
+                continue
+            if safe:
+                yield kind, value[:safe]
+            if safe < len(value) and self.matched_stop is None:
+                self._pending.appendleft((kind, value[safe:]))
+                break
+            safe = max(0, safe - len(value))
 
 
 class MuseHTTPHandler(BaseHTTPRequestHandler):
@@ -1677,14 +1709,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 }
             )
 
-        def emit_held() -> bool:
-            return emit_text(stop_filter.flush())
-
-        def emit_events(events: List[Tuple[str, Any]]) -> bool:
+        def emit_events(events: List[Tuple[str, Any]], final: bool = False) -> bool:
             nonlocal tc_index, has_tool_calls, stopped_by_seq
-            for ev_type, ev_val in events:
-                if ev_type != "text" and not emit_held():
-                    return False
+            for ev_type, ev_val in stop_filter.filter_events(events, final):
                 if ev_type == "thinking":
                     pacer.pace_before_emit()
                     chunk = {
@@ -1697,12 +1724,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     if not self._write_sse(chunk):
                         return False
                 elif ev_type == "text":
-                    to_send, hit_stop = stop_filter.push(ev_val)
-                    if hit_stop is not None:
-                        stopped_by_seq = True
-                    if not emit_text(to_send):
-                        return False
-                    if stopped_by_seq:
+                    if not emit_text(ev_val):
                         return False
                 elif ev_type == "tool_call":
                     has_tool_calls = True
@@ -1734,7 +1756,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     tc_index += 1
                     if not self._write_sse(chunk):
                         return False
-            return True
+            stopped_by_seq = stop_filter.matched_stop is not None
+            return not stopped_by_seq
 
         gen = self.state.backend.stream_tokens(payload)
         client_ok = True
@@ -1754,8 +1777,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            if emit_events(parser.finish()):
-                emit_held()
+            emit_events(parser.finish(), final=True)
         pacer.flush()
 
         finish_reason = "tool_calls" if has_tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
@@ -2489,14 +2511,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 event="content_block_delta",
             )
 
-        def emit_held() -> bool:
-            return emit_text(stop_filter.flush())
-
-        def emit_events(events: List[Tuple[str, Any]]) -> bool:
+        def emit_events(events: List[Tuple[str, Any]], final: bool = False) -> bool:
             nonlocal has_tools, stopped_by_seq, matched_stop
-            for ev_type, ev_val in events:
-                if ev_type != "text" and not emit_held():
-                    return False
+            for ev_type, ev_val in stop_filter.filter_events(events, final):
                 if ev_type == "thinking":
                     if cur_blk_type != "thinking":
                         if not open_block("thinking", {"type": "thinking", "thinking": ""}):
@@ -2508,13 +2525,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     ):
                         return False
                 elif ev_type == "text":
-                    to_send, hit_stop = stop_filter.push(ev_val)
-                    if hit_stop is not None:
-                        stopped_by_seq = True
-                        matched_stop = hit_stop
-                    if not emit_text(to_send):
-                        return False
-                    if stopped_by_seq:
+                    if not emit_text(ev_val):
                         return False
                 elif ev_type == "tool_call":
                     has_tools = True
@@ -2531,7 +2542,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         return False
                     if not close_block():
                         return False
-            return True
+            matched_stop = stop_filter.matched_stop
+            stopped_by_seq = matched_stop is not None
+            return not stopped_by_seq
 
         gen = self.state.backend.stream_tokens(payload)
         client_ok = True
@@ -2550,8 +2563,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            if emit_events(parser.finish()):
-                emit_held()
+            emit_events(parser.finish(), final=True)
         pacer.flush()
         close_block()
 
