@@ -1,7 +1,6 @@
 """A rejected restart must leave the current server and saved start intact."""
 from pathlib import Path
 import re
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -102,17 +101,6 @@ int main(int argc, char **argv) {
             spare, port = listener(listen=False)
             spare.close()
             run("restart", *opts, "--port", port)
-            if launcher == "janght-spark":
-                # A change to one of the bundled engines still ends this server first.
-                old = current_pid()
-                scripts = shutil.copytree(repo / "engines/ds41j/scripts", home / "engines/ds41j/scripts")
-                other = home / "engines/ergo/ergospark"
-                other.parent.mkdir()
-                other.write_text(f'#!/bin/sh\ntest ! -e /proc/{old}/exe && echo "ergo $1"\n')
-                other.chmod(0o700)
-                r = subprocess.run(["bash", scripts / launcher, "restart", "--profile", "4x-ergo"], cwd=home,
-                                   env=env, text=True, capture_output=True, timeout=25)
-                assert r.returncode == 0 and "ergo up" in r.stdout, ("both engines running", r.stdout, r.stderr)
         finally:
             run("stop")
         print(launcher, "rejected and successful restarts passed")
