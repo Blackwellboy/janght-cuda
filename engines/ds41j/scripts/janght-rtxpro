@@ -421,7 +421,10 @@ cmd_start() {
     tp="${tp:-${PROF_TP}}"
     gpus="${gpus:-${PROF_GPUS}}"
     pack="${pack:-${PROF_PACK}}"
-    tokenizer="${tokenizer:-${PROF_MODEL}/tokenizer.json}"
+    if [[ -z "${tokenizer}" ]]; then
+        tokenizer="$(dirname -- "${pack}")/tokenizer.json"
+        [[ -f "${tokenizer}" ]] || tokenizer="${PROF_MODEL}/tokenizer.json"
+    fi
     max_slots="${max_slots:-${PROF_SLOTS}}"
     kv_tokens="${kv_tokens:-${PROF_KV}}"
     ram_prefix_gib="${ram_prefix_gib:-${DS41J_RAM_PREFIX_GIB:-${PROF_RAM_PREFIX_GIB}}}"
