@@ -232,6 +232,20 @@ def check_reply(s, body, stream, text, expected):
     assert [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == expected
 
 
+def test_referenced_parameters():
+    params = {"$ref": "#/$defs/Lookup", "$defs": {
+        "Lookup": {"type": "object", "properties": {
+            "code": {"type": "string"}, "n": {"$ref": "#/$defs/Count"}}},
+        "Count": {"type": "integer"}}}
+    body = dict(BODY, tools=[{"type": "function", "function": dict(FN, parameters=params)}])
+    args = {"code": "123", "n": 3}
+    for text in (BEGIN + call("lookup", args) + END,
+                 "<tool_call>lookup<code>123</code><n>3</n></tool_call>"):
+        with Server([THINK_END, *text.encode(), EOS]) as s:
+            for stream in (False, True):
+                check_reply(s, body, stream, "", [("lookup", args)])
+
+
 def test_text_about_tags_streams_on():
     text = "<tool_call> is a tag"
     with Server([*text.encode(), *b" and this follows it", EOS]) as s:
