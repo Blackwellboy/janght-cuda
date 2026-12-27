@@ -825,7 +825,8 @@ bool Ling33Engine::generate(
     // 2. Prefill uncached suffix
     const int to_prefill = prompt_len - matched;
     int32_t first_tok = 0;
-    const bool save_prompt = to_prefill >= 64;
+    const bool can_save = cfg_.prefix_slots > 0;
+    const bool save_prompt = can_save && to_prefill >= 64;
     const bool need_host_logits = (params.temperature > 0.0f || params.logit_mask_fn != nullptr ||
                                    (params.repetition_penalty > 0.0f && params.repetition_penalty != 1.0f) ||
                                    params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f);
@@ -852,7 +853,7 @@ bool Ling33Engine::generate(
     // Save a long system prompt (with its tools) by itself, so a new chat that starts with it skips that part.
     const auto sys_it = std::find(prompt_ids.begin(), prompt_ids.end(), kEosTokId);
     const int sys_end = sys_it == prompt_ids.end() ? 0 : static_cast<int>(sys_it - prompt_ids.begin()) + 1;
-    if (sys_end - matched >= 512 && prompt_len - sys_end >= 1) {
+    if (can_save && sys_end - matched >= 512 && prompt_len - sys_end >= 1) {
         read_to(sys_end, false);
         if (comm_.is_distributed()) {
             SmallStepMsg msg{}; msg.op = kOpSaveCkpt;

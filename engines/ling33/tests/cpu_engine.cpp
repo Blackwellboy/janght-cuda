@@ -17,6 +17,7 @@ using namespace ling33;
 thread_local int t_rank = 0;
 thread_local size_t t_free = 100ULL << 30;              // what cudaMemGetInfo says
 thread_local int t_unified = 0;                         // 1 = a Spark, whose /proc/meminfo says 100 GiB in this test
+thread_local int t_reads = 0;                           // how often more than one token was read at once
 thread_local std::vector<uint64_t>* t_drafts = nullptr; // what the drafter could see at each proposal
 
 cudaError_t cudaMalloc_(void** p, size_t n) { *p = std::calloc(1, n ? n : 1); return cudaSuccess; }
@@ -123,6 +124,7 @@ bool MlaScratch::alloc(int m, int h, int) {
 void MlaScratch::destroy() {}
 // Words 0-1 of a row hold the token, words 4-7 a hash of everything read so far.
 void launch_embed_lookup(const uint16_t*, const int32_t* t, B* o, int M, int H, S) {
+    t_reads += M > 1;
     for (int m = 0; m < M; ++m) { std::memset(o + m * H, 0, H * 2); std::memcpy(o + m * H, t + m, 4); }
 }
 void launch_rmsnorm(const B* i, const uint16_t*, B* o, int M, int D, float, S) { std::memcpy(o, i, static_cast<size_t>(M) * D * 2); }
@@ -364,6 +366,11 @@ static void prompt_reuse() {
         e.stop_workers();
         second.join();
     }
+    Ling33Engine none; // nothing is saved, so the prompt is not split either
+    none.init(config(0, 1, 4096, 0));
+    t_reads = 0;
+    ask(none, chat(2), 0.0f, false);
+    check(t_reads == 1, "without saved chats the prompt is read in one go");
 }
 
 // Text that repeats is copied without the drafter. The newest word is not in the history yet.
