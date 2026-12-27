@@ -20,5 +20,16 @@ def test_prompt_forms():
             c.close()
 
 
+def test_echo_of_broken_characters():
+    # IDs cut out of a longer text can begin or end inside a character.
+    rows = [([169], "\ufffdb"), ([*"né".encode()[:2]], "n\ufffdb"), ([0xA9, *"né😀".encode(), 0xF0, 0x9F, 65], "\ufffdné😀\ufffd\ufffdAb"),
+            ([0xED, 0xA0, 0x80], "\ufffd" * 3 + "b"), ([0xC0, 0x80, 0xF4, 0x90], "\ufffd" * 4 + "b")]
+    with server(*[[98, EOS]] * len(rows)) as srv:
+        for ids, want in rows:
+            r = srv.request("/v1/completions", {"prompt": ids, "max_tokens": 4, "echo": True})
+            assert r["choices"][0]["text"] == want, ids
+
+
 if __name__ == "__main__":
     test_prompt_forms()
+    test_echo_of_broken_characters()
