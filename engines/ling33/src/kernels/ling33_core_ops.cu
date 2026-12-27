@@ -164,9 +164,15 @@ void k_add_inplace(__nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restr
 // ============================================================================
 __device__ __forceinline__ uint4 ld_cs_u4_core(const uint4* p) {
     uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+#else
     asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
+#endif
     return v;
 }
 
@@ -240,6 +246,136 @@ void k_moe_router_logits_mcta(
                 logits_out[static_cast<size_t>(m0 + m) * E + e0] = s0;
                 if (has_e1) logits_out[static_cast<size_t>(m0 + m) * E + e0 + 1] = s1;
             }
+        }
+    }
+}
+
+// Zero-SMEM Register-Resident 8-Group Top-K Router (n_groups == 8, E in {128, 512})
+// Warp g owns group g's per_g <= 64 experts in 2 scalar regs/lane -> 0 s_scores/s_sel SMEM,
+// 1 group barrier + top_k single-barrier rounds (eliminates 10 barriers & all serial tid==0 scans!)
+__global__ __launch_bounds__(256, 6)
+void k_moe_router_topk_8g(
+    const float* __restrict__ logits_in,
+    const float* __restrict__ bias,
+    int32_t*     __restrict__ out_ids,
+    float*       __restrict__ out_w,
+    int M, int E, int top_k, int topk_groups, float routed_scale)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;  // 0..7 == group index!
+    const int lane  = tid & 31;
+    const int per_g = E >> 3;    // 64 for 512E, 16 for 128E
+    const int base  = warp * per_g;
+    const float* row = logits_in + static_cast<size_t>(m) * E;
+
+    const int e0 = base + lane;
+    const int e1 = base + lane + 32;
+    float sc0 = 0.0f, sel0 = -1e30f;
+    float sc1 = 0.0f, sel1 = -1e30f;
+    if (lane < per_g) {
+        sc0  = 1.0f / (1.0f + __expf(-__ldg(&row[e0])));
+        sel0 = sc0 + (bias ? __ldg(&bias[e0]) : 0.0f);
+    }
+    if (lane + 32 < per_g) {
+        sc1  = 1.0f / (1.0f + __expf(-__ldg(&row[e1])));
+        sel1 = sc1 + (bias ? __ldg(&bias[e1]) : 0.0f);
+    }
+
+    // Group score = sum of top-2 selection scores in this warp's group (0 CTA barriers!)
+    float m1 = sel0, m2 = -1e30f;
+    int   i1 = lane;
+    if (sel1 > m1) { m2 = m1; m1 = sel1; i1 = lane + 32; }
+    else if (sel1 > m2) { m2 = sel1; }
+
+    float wm1 = m1; int wi1 = i1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, wm1, off);
+        const int   oi = __shfl_xor_sync(0xFFFFFFFFu, wi1, off);
+        if (ov > wm1 || (ov == wm1 && oi < wi1)) { wm1 = ov; wi1 = oi; }
+    }
+    float cand2 = (i1 == wi1) ? m2 : m1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        cand2 = fmaxf(cand2, __shfl_xor_sync(0xFFFFFFFFu, cand2, off));
+    }
+
+    __shared__ float   s_g_score[8];
+    __shared__ float   s_wv[2][8];
+    __shared__ int32_t s_wi[2][8];
+    __shared__ float   s_wsc[2][8];
+    __shared__ int32_t s_chosen[16];
+    __shared__ float   s_chosen_sc[16];
+
+    if (lane == 0) s_g_score[warp] = wm1 + cand2;
+    __syncthreads();
+
+    // Every warp independently computes winning group mask in registers (zero 2nd barrier!)
+    uint32_t gm = 0u;
+    for (int t = 0; t < topk_groups; ++t) {
+        int best_g = -1; float best_v = -1e30f;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if ((gm & (1u << g)) == 0u && s_g_score[g] > best_v) {
+                best_v = s_g_score[g]; best_g = g;
+            }
+        }
+        if (best_g >= 0) gm |= (1u << best_g);
+    }
+    if ((gm & (1u << warp)) == 0u) {
+        sel0 = -1e30f;
+        sel1 = -1e30f;
+    }
+
+    // Double-buffered 1-barrier-per-k parallel top-k across all 8 warps!
+    for (int k = 0; k < top_k; ++k) {
+        const int buf = k & 1;
+        float   bv  = sel0;
+        int32_t bi  = e0;
+        float   bsc = sc0;
+        if (sel1 > bv || (sel1 == bv && e1 < bi)) { bv = sel1; bi = e1; bsc = sc1; }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov  = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi  = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const float   osc = __shfl_xor_sync(0xFFFFFFFFu, bsc, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bsc = osc; }
+        }
+        if (lane == 0) {
+            s_wv[buf][warp]  = bv;
+            s_wi[buf][warp]  = bi;
+            s_wsc[buf][warp] = bsc;
+        }
+        __syncthreads();
+
+        float   gb  = s_wv[buf][0];
+        int32_t gi  = s_wi[buf][0];
+        float   gsc = s_wsc[buf][0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float   wv  = s_wv[buf][w];
+            const int32_t wi  = s_wi[buf][w];
+            const float   wsc = s_wsc[buf][w];
+            if (wv > gb || (wv == gb && wi < gi)) { gb = wv; gi = wi; gsc = wsc; }
+        }
+        if (e0 == gi) sel0 = -1e30f;
+        if (e1 == gi) sel1 = -1e30f;
+        if (tid == 0) {
+            s_chosen[k]    = gi;
+            s_chosen_sc[k] = gsc;
+        }
+    }
+
+    if (tid == 0) {
+        float denom = 0.0f;
+        for (int k = 0; k < top_k; ++k) denom += s_chosen_sc[k];
+        const float inv_d = routed_scale / (denom + 1e-20f);
+        for (int k = 0; k < top_k; ++k) {
+            out_ids[m * top_k + k] = s_chosen[k];
+            out_w  [m * top_k + k] = s_chosen_sc[k] * inv_d;
         }
     }
 }
@@ -675,9 +811,15 @@ void launch_moe_router(
             d_router_logits, CUDA_R_32F, E,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
-    k_moe_router_topk_only<<<M, 256, 0, stream>>>(
-        d_router_logits, d_bias, d_route_ids, d_route_w,
-        M, E, top_k, n_groups, topk_groups, routed_scale);
+    if (n_groups == 8 && (E == 512 || E == 128) && top_k <= 16) {
+        k_moe_router_topk_8g<<<M, 256, 0, stream>>>(
+            d_router_logits, d_bias, d_route_ids, d_route_w,
+            M, E, top_k, topk_groups, routed_scale);
+    } else {
+        k_moe_router_topk_only<<<M, 256, 0, stream>>>(
+            d_router_logits, d_bias, d_route_ids, d_route_w,
+            M, E, top_k, n_groups, topk_groups, routed_scale);
+    }
 }
 
 void launch_argmax_f32_local(

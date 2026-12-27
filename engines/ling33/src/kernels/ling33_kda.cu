@@ -294,23 +294,14 @@ void k_kda_conv_save_tail(
     }
 }
 
-// Kernel 2b: FUSED CONV1D(k=4, SiLU) + BLACKWELL BF16 TENSOR-CORE WY/UT STAGE 1 (BT = 16!)
-//   - Eliminates separate k_kda_prefill_conv kernel & 200 MB/layer q/k/v_conv DRAM roundtrip!
-//   - Thread-private registers rq[16], rk[16], rg[16] drop SMEM from 39.4 KiB -> 19.1 KiB (4 CTAs/SM!)
-//   - Packed block_sum2_128 halves Step-1 sync barriers (64 -> 32) & reuses e_mid*ep (3x fewer expf!)
-__device__ __forceinline__ void block_sum2_128(float v0, float v1, float& out0, float& out1) {
-    __shared__ float sm0[4], sm1[4];
-    const int lane = threadIdx.x & 31;
-    const int wid  = threadIdx.x >> 5;
-    v0 = warp_sum(v0);
-    v1 = warp_sum(v1);
-    if (lane == 0) { sm0[wid] = v0; sm1[wid] = v1; }
-    __syncthreads();
-    float t0 = (lane < 4) ? sm0[lane] : 0.0f;
-    float t1 = (lane < 4) ? sm1[lane] : 0.0f;
-    out0 = warp_sum(t0);
-    out1 = warp_sum(t1);
-    __syncthreads();
+__device__ __forceinline__ float sigmoid_fast_f32(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + __expf(-x));
+    const float e = __expf(x);
+    return e / (1.0f + e);
+}
+
+__device__ __forceinline__ float silu_fast_f32(float x) {
+    return x * sigmoid_fast_f32(x);
 }
 
 __global__ __launch_bounds__(128, 2)
@@ -376,13 +367,15 @@ void k_kda_wy_stage1(
     __shared__ __align__(16) float s_v [16][132];        //  8,448 B (Fused conv V -> Step 4 U!)
     __shared__ __align__(16) float s_T[kKdaBT * kKdaBT]; //  1,024 B
     __shared__ __align__(16) float s_Tb[16][18];         //  1,152 B
-    __shared__ float               s_beta[kKdaBT];       //     64 B -> total 36,032 B (2 CTAs/SM!)
+    __shared__ float               s_wsum[2][kKdaBT][4]; //    512 B (batched 1-barrier L2 norm!)
+    __shared__ float               s_beta[kKdaBT];       //     64 B -> total 36,544 B (2 CTAs/SM!)
 
     // Fully unrolled compile-time-indexed register arrays (ZERO local memory STL/LDL, ZERO spills!)
     float rq[kKdaBT], rk[kKdaBT], rg[kKdaBT];
     float gc = 0.0f;
 
-    // Step 1: Fused Conv1D(k=4, SiLU) + Packed L2-norm q & k + cumsum g_cum
+    // Step 1: Fused Conv1D(k=4, SiLU) + Batched 1-Barrier L2-norm q & k + cumsum g_cum!
+    // Cuts 32 CTA barriers -> 1 CTA barrier and 64 slow libm expf() -> hardware MUFU __expf()!
 #pragma unroll
     for (int i = 0; i < kKdaBT; ++i) {
         float qv = 0.0f, kv = 0.0f;
@@ -393,23 +386,35 @@ void k_kda_wy_stage1(
             const float vr = __bfloat162float(__ldg(&row[2 * dim_loc + ch]));
             const float fv = __bfloat162float(__ldg(&row[3 * dim_loc + ch]));
 
-            qv = silu_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, qr * qw3))));
-            kv = silu_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, kr * kw3))));
-            const float vv = silu_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, vr * vw3))));
+            qv = silu_fast_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, qr * qw3))));
+            kv = silu_fast_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, kr * kw3))));
+            const float vv = silu_fast_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, vr * vw3))));
             cq0 = cq1; cq1 = cq2; cq2 = qr;
             ck0 = ck1; ck1 = ck2; ck2 = kr;
             cv0 = cv1; cv1 = cv2; cv2 = vr;
 
             s_v[i][d] = vv;
 
-            gc += kKdaLowerBound * sigmoid_f32(rate * (fv + dtb));
-            if (d == 0) s_beta[i] = sigmoid_f32(__bfloat162float(__ldg(&row[5 * dim_loc + h])));
+            gc += kKdaLowerBound * sigmoid_fast_f32(rate * (fv + dtb));
+            if (d == 0) s_beta[i] = sigmoid_fast_f32(__bfloat162float(__ldg(&row[5 * dim_loc + h])));
         }
-        float q_sq = 0.0f, k_sq = 0.0f;
-        block_sum2_128(qv * qv, kv * kv, q_sq, k_sq);
-        rq[i] = (qv * rsqrtf(q_sq + 1e-6f)) * kInvSqrt128;
-        rk[i] = kv * rsqrtf(k_sq + 1e-6f);
+        rq[i] = qv;
+        rk[i] = kv;
         rg[i] = gc;
+        const float q_w = warp_sum(qv * qv);
+        const float k_w = warp_sum(kv * kv);
+        if (lane == 0) {
+            s_wsum[0][i][warp] = q_w;
+            s_wsum[1][i][warp] = k_w;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kKdaBT; ++i) {
+        const float q_sq = (s_wsum[0][i][0] + s_wsum[0][i][1]) + (s_wsum[0][i][2] + s_wsum[0][i][3]);
+        const float k_sq = (s_wsum[1][i][0] + s_wsum[1][i][1]) + (s_wsum[1][i][2] + s_wsum[1][i][3]);
+        rq[i] = (rq[i] * rsqrtf(q_sq + 1e-6f)) * kInvSqrt128;
+        rk[i] =  rk[i] * rsqrtf(k_sq + 1e-6f);
     }
     const float g_last = gc;
     const float g_mid  = 0.5f * g_last;
@@ -721,7 +726,7 @@ void k_kda_gated_rmsnorm(
     const float inv_rms = rsqrtf(block_sum_128(y * y) * (1.0f / static_cast<float>(kKdaD)) + kRmsNormEps);
     const float onw     = __bfloat162float(__ldg(&reinterpret_cast<const __nv_bfloat16*>(o_norm_w)[d]));
     const float g_gate  = __bfloat162float(__ldg(&qkvfgb[static_cast<size_t>(t) * stride + 4 * dim_loc + ch]));
-    out_bf16[static_cast<size_t>(t) * dim_loc + ch] = __float2bfloat16_rn((y * inv_rms) * onw * sigmoid_f32(g_gate));
+    out_bf16[static_cast<size_t>(t) * dim_loc + ch] = __float2bfloat16_rn((y * inv_rms) * onw * sigmoid_fast_f32(g_gate));
 }
 
 static void ensure_kda_smem_attrs() {

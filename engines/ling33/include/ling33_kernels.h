@@ -27,32 +27,44 @@ struct MoeScratch {
     int max_tiles  = 0;
 
     // Routing + Grouping
-    float*   d_router_logits = nullptr; // [max_tokens, 512] FP32 router logits
-    int32_t* d_route_ids    = nullptr; // [M, top_k]
-    float*   d_route_w      = nullptr; // [M, top_k]
-    int32_t* d_exp_counts   = nullptr; // [512]
-    int32_t* d_exp_offsets  = nullptr; // [513]
-    int32_t* d_sorted_pairs = nullptr; // [max_pairs]
-    int32_t* d_active_exps  = nullptr; // [512]
-    int32_t* d_num_active   = nullptr; // [1]
+    float*   d_router_logits  = nullptr; // [max_tokens, 512] FP32 router logits
+    int32_t* d_route_ids      = nullptr; // [M, top_k]
+    float*   d_route_w        = nullptr; // [M, top_k]
+    int32_t* d_exp_counts     = nullptr; // [512]
+    int32_t* d_exp_offsets    = nullptr; // [513]
+    int32_t* d_sorted_pairs   = nullptr; // [max_pairs]
+    int32_t* d_inv_sorted_pos = nullptr; // [max_pairs] route -> sorted_pos (deterministic combine!)
+    int32_t* d_active_exps    = nullptr; // [512]
+    int32_t* d_num_active     = nullptr; // [1]
 
-    // Work-stealing tiles for M > 16 prefill
-    int32_t* d_tile_meta    = nullptr; // [max_tiles * 4]
-    int32_t* d_tile_cnt     = nullptr; // [1]
-    int32_t* d_tile_ctr     = nullptr; // [1]
+    // Decode/Verify expert grouping (M <= 16, routes <= 128, GRP_MAX = 16)
+    int32_t* d_grp_exp        = nullptr; // [256]
+    int32_t* d_grp_cnt        = nullptr; // [256]
+    int32_t* d_grp_slots      = nullptr; // [256 * 16]
+    int32_t* d_num_grps       = nullptr; // [4]
+    int32_t* d_grp_ctr        = nullptr; // [4]
 
-    // Intermediate activations & transforms
-    __nv_bfloat16* d_mid     = nullptr; // [max_pairs, moe_loc]
-    __nv_bfloat16* d_rot_in  = nullptr; // unused legacy
-    __nv_bfloat16* d_rot_mid = nullptr; // unused legacy
-    float*         d_x_rot_g = nullptr; // [16 * 8, 4096] pre-rotated FP32 gate input (M<=16)
-    float*         d_x_rot_u = nullptr; // [16 * 8, 4096] pre-rotated FP32 up input (M<=16)
-    float*         d_x_rot_d = nullptr; // [16 * 8, moe_loc] pre-rotated FP32 down input (M<=16)
-    uint8_t*       d_x_fp8   = nullptr; // [max(max_tokens*4096, max_pairs*moe_loc)]
-    float*         d_x_sc    = nullptr; // [max(max_tokens, max_pairs)]
-    float*         d_pair_out= nullptr; // [min(256, max_tokens) * 8, 4096] deterministic sum
-    float*         d_out_f32 = nullptr; // [max_tokens, 4096] atomic sum for M > 256
-    uint16_t*      d_jangt_lut = nullptr; // [5, 4096] bit-exact precomputed E4M3x2 LUT (40 KiB!)
+    // Work-stealing 3-bucket tiles for M > 16 prefill
+    int32_t* d_tile_meta      = nullptr; // [max_tiles * 4]
+    int32_t* d_num_tiles      = nullptr; // [8]: [0..2]=counts, [3..5]=base offsets
+    int32_t* d_tile_ctr       = nullptr; // [4]: [0..2]=bucket counters
+
+    // Decode/Verify pre-rotated FP16x2 activations & factored bias (M <= 16, ~3.4 MiB L2-resident!)
+    __half2*       d_xg_h2    = nullptr; // [128, 2048]
+    float*         d_xg_sc    = nullptr; // [128]
+    float*         d_xg_bias  = nullptr; // [128]
+    __half2*       d_xu_h2    = nullptr; // [128, 2048]
+    float*         d_xu_sc    = nullptr; // [128]
+    float*         d_xu_bias  = nullptr; // [128]
+    __half2*       d_xd_h2    = nullptr; // [128, moe_loc/2]
+    float*         d_xd_sc    = nullptr; // [128]
+    float*         d_xd_bias  = nullptr; // [128]
+    __nv_bfloat16* d_slot_bf16= nullptr; // [128, 4096] decode/verify Down slot output
+
+    // Prefill intermediate activations & MXFP8 scratch (reused cleanly across Gate+Up & Down!)
+    __nv_bfloat16* d_mid        = nullptr; // [max_pairs, moe_loc]
+    uint8_t*       d_x_fp8      = nullptr; // Gate+Up: [2, max_pairs, 4096]; Down: x_fp8 + slot_out
+    uint8_t*       d_x_mxfp8_sc = nullptr; // [2, max_pairs, 4096/32] UE8M0 scales
 
     bool alloc(int max_m, int moe_loc);
     void destroy();
