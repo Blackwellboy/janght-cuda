@@ -96,19 +96,14 @@ case "$CMD" in
     if [[ $# -gt 0 ]]; then
       printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
     fi
-    # Stop the cluster that will be started, not the default one
-    stop_args=() prev="" is_local=0
+    # A remote restart must check the fleet before stopping any of it.
+    export MUSE_RESTART=1
     for arg in "$@"; do
-      if [[ "$prev" == --fleet ]]; then stop_args=(--fleet "$arg"); fi
-      if [[ "$arg" == --local ]]; then is_local=1; fi
-      prev="$arg"
+      if [[ "$arg" == --local ]]; then
+        FLEET_CONF=/dev/null bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
+        break
+      fi
     done
-    if [[ "$is_local" == 1 ]]; then
-      # Without a fleet file it stops only the processes of this Spark, and the fleet keeps running
-      FLEET_CONF=/dev/null bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
-    else
-      bash "$ROOT_DIR/scripts/stop_cluster.sh" ${stop_args[@]+"${stop_args[@]}"} || true
-    fi
     exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     ;;
   stop|down)
