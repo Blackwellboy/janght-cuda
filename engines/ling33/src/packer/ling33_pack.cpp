@@ -64,7 +64,9 @@ inline uint16_t f32_to_f16(float f) noexcept {
         return static_cast<uint16_t>(s | half);
     }
     if (e >= 31) return static_cast<uint16_t>(s | 0x7BFFu);
-    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10) | ((m + 0x1000u) >> 13));
+    // Rounding up can carry into the exponent, so add the two instead of joining the bits.
+    const uint32_t h = (static_cast<uint32_t>(e) << 10) + ((m + 0x1000u) >> 13);
+    return static_cast<uint16_t>(s | (h < 0x7C00u ? h : 0x7BFFu));
 }
 
 inline uint8_t f32_to_e4m3_cpu(float v) noexcept {
