@@ -731,3 +731,31 @@ async fn test_chained_tool_results_follow_the_order_of_the_stored_calls() {
     assert!(at("sun") < at("snow"), "{prompt}");
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_replayed_calls_keep_their_order_across_reasoning_items() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "checked</think>Done.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    // A client replays both calls. The second lookup finished first.
+    let body = json!({
+        "tools": [{"type":"function", "name":"stock", "parameters":{
+            "type":"object", "properties":{"item":{"type":"string"}}, "required":["item"]
+        }}],
+        "input": [
+            {"role":"user", "content":"How many lamps and desks are left?"},
+            {"type":"function_call", "call_id":"a", "name":"stock", "arguments":"{\"item\":\"lamp\"}"},
+            {"type":"reasoning", "summary":[]},
+            {"type":"function_call", "call_id":"b", "name":"stock", "arguments":"{\"item\":\"desk\"}"},
+            {"type":"function_call_output", "call_id":"b", "output":"sold out"},
+            {"type":"function_call_output", "call_id":"a", "output":"four left"}
+        ]
+    });
+    let (code, body) = send_req(&st, "POST", "/v1/responses", Some(&body)).await;
+    assert_eq!(code, 200, "{body}");
+    let prompt = tok.decode(&backend.prompts.lock().unwrap()[0]);
+    drv.shutdown();
+    assert!(prompt.find(">lamp<").unwrap() < prompt.find(">desk<").unwrap());
+    assert!(prompt.contains("<tool_result>four left</tool_result>\n\n<tool_result>sold out</tool_result>"), "{prompt}");
+}

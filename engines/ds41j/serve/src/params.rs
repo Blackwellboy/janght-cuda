@@ -1038,14 +1038,14 @@ fn tool_results_in_call_order<'a>(items: &'a [Value], earlier: &[&'a str]) -> Co
                     out.to_mut()[i + k] = items[i + from].clone();
                 }
             }
+            // A reasoning item can separate calls in the same turn. Keep their
+            // ids together until we have put the results in order.
+            calls.clear();
             i = end;
             continue;
         }
         let content = item.get("content").and_then(|v| v.as_array());
         if str_of(item, "type") == "function_call" {
-            if i == 0 || str_of(&items[i - 1], "type") != "function_call" {
-                calls.clear();
-            }
             calls.push(str_of(item, "call_id"));
         } else if str_of(item, "role") == "assistant" {
             let openai = item.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten();
