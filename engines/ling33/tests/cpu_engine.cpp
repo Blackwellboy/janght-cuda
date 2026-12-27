@@ -333,13 +333,36 @@ static void copy() {
     t_drafts = &drafts;
     Ling33Engine e;
     e.init(config(0, 1));
-    std::vector<int32_t> seen{6, 7, 8, 9, 10, 11, 12, 13, 20, 21, 22, 6, 7, 8, 9, 10, 11, 12}, out;
-    uint64_t seed = 42;
-    e.dspark_propose(13, seen, 3, 0.0f, 1.0f, seed, out, nullptr);
-    check(out == std::vector<int32_t>({20, 21, 22}) && drafts.empty(), "a repeated text is copied");
-    seen[11] = 14;
-    e.dspark_propose(13, seen, 3, 0.0f, 1.0f, seed, out, nullptr);
-    check(!drafts.empty(), "a shorter repeat is left to the drafter");
+    for (float temperature : {0.0f, 1.0f}) {
+        std::vector<int32_t> seen{6, 7, 8, 9, 10, 11, 12, 13, 20, 21, 22, 6, 7, 8, 9, 10, 11, 12}, out;
+        std::vector<float> odds;
+        uint64_t seed = 42;
+        auto propose = [&] {
+            drafts.clear();
+            e.dspark_propose(13, seen, 3, temperature, 1.0f, 20, seed, out, temperature > 0 ? &odds : nullptr);
+        };
+        propose();
+        check(out == std::vector<int32_t>({20, 21, 22}) && drafts.empty() && odds.empty(), "a repeated text is copied");
+        seen[11] = 14;
+        propose();
+        check(!drafts.empty(), "a shorter repeat is left to the drafter");
+    }
+    // Neither copies nor drafts may change how often a word is written.
+    std::vector<int32_t> loop{1000};
+    while (loop.size() < 100) loop.push_back(easy_next(loop.back()));
+    constexpr int N = 700;
+    std::vector<int> n[2] = {std::vector<int>(kVocab), std::vector<int>(kVocab)};
+    for (int k = 0; k < 2; ++k)
+        for (int i = 0; i < N; ++i) {
+            std::vector<int32_t> out;
+            SamplingParams sp;
+            sp.temperature = 1.0f; sp.top_p = 0.95f; sp.top_k = 20; sp.max_tokens = 4; sp.use_dspark = k; sp.seed = 1000 + i;
+            e.generate(loop, sp, out);
+            ++n[k][out[2]];
+        }
+    int worst = 0;
+    for (int v = 0; v < kVocab; ++v) worst = std::max(worst, std::abs(n[0][v] - n[1][v]));
+    check(worst < 0.095 * N, "a word comes as often with drafts as without"); // 3.5 standard errors at a share of one half
 }
 
 // The last places in the context are used, one word at a time where a full draft no longer fits.

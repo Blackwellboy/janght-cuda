@@ -171,7 +171,7 @@ public:
         int32_t anchor_tok,
         const std::vector<int32_t>& history,
         int draft_k,
-        float temperature, float top_p, uint64_t& rng_state,
+        float temperature, float top_p, int top_k, uint64_t& rng_state,
         std::vector<int32_t>& out_draft_toks,
         std::vector<float>* out_draft_probs = nullptr);
 
