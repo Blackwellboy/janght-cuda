@@ -5,7 +5,7 @@
 use crate::api::{collect_generation, GenError, ServerState, SsePacer};
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
-    parse_assistant_output, OrderedSegment, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
+    parse_with_parser, OrderedSegment, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
 };
 use crate::ffi::{
     SubmitSpec, JANGHT_ERR_BAD_ARG, JANGHT_ERR_BUSY, JANGHT_ERR_MEMORY_FLOOR,
@@ -510,6 +510,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     let msg_id = format!("msg_ds41_{req_id}");
     let model = state.anthropic_model_name();
 
+    let mut parser = StreamingDsmlParser::for_prompt(&encoded);
     if !want_stream {
         match collect_generation(
             state,
@@ -524,11 +525,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         .await
         {
             Ok(gen) => {
-                let mut parsed = parse_assistant_output(
-                    &gen.raw_text,
-                    encoded.output_starts_in_thinking,
-                    encoded.tools_active,
-                );
+                let mut parsed = parse_with_parser(&gen.raw_text, parser);
                 if gen.matched_stop.is_none() {
                     parsed.show_unfinished_call();
                 }
@@ -667,7 +664,6 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     let has_stops = stops.iter().any(|s| !s.is_empty());
     let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
     let mut decoder = StreamingUtf8Decoder::new();
-    let mut parser = StreamingDsmlParser::new(encoded.output_starts_in_thinking, encoded.tools_active);
 
     let mut next_block_idx: usize = 0;
     let mut open_block = OpenBlock::None;

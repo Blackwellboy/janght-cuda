@@ -9,7 +9,7 @@ use crate::api::{
 };
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
-    parse_assistant_output, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
+    parse_with_parser, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
 };
 use crate::ffi::{
     SubmitSpec, JANGHT_ERR_BUSY, JANGHT_ERR_MEMORY_FLOOR, JANGHT_ERR_MISSING,
@@ -275,6 +275,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let model = state.openai_model_name();
     let cmpl_id = format!("chatcmpl-ds41-{req_id}");
 
+    let mut parser = StreamingDsmlParser::for_prompt(&encoded);
     if !want_stream {
         match collect_generation(
             state,
@@ -289,11 +290,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         .await
         {
             Ok(gen) => {
-                let mut parsed = parse_assistant_output(
-                    &gen.raw_text,
-                    encoded.output_starts_in_thinking,
-                    encoded.tools_active,
-                );
+                let mut parsed = parse_with_parser(&gen.raw_text, parser);
                 if gen.matched_stop.is_none() {
                     parsed.show_unfinished_call();
                 }
@@ -366,7 +363,6 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let has_stops = stops.iter().any(|s| !s.is_empty());
     let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
     let mut decoder = StreamingUtf8Decoder::new();
-    let mut parser = StreamingDsmlParser::new(encoded.output_starts_in_thinking, encoded.tools_active);
 
     let mut role_sent = false;
     let mut completion_tokens = 0usize;

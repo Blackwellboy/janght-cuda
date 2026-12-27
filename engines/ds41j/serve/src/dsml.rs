@@ -335,6 +335,16 @@ impl StreamingDsmlParser {
         }
     }
 
+    pub(crate) fn for_prompt(encoded: &crate::template::EncodeOutcome) -> Self {
+        let mut parser = Self::new(encoded.output_starts_in_thinking, encoded.tools_active);
+        // Whitespace after an assistant prefix belongs inside the same sentence or code block.
+        if encoded.continuing_assistant {
+            parser.reasoning_started = encoded.output_starts_in_thinking;
+            parser.prose_started = !encoded.output_starts_in_thinking;
+        }
+        parser
+    }
+
     pub fn completed_tool_calls(&self) -> usize {
         self.closed_calls.len()
     }
@@ -853,7 +863,10 @@ pub fn parse_assistant_output(
     thinking_prefilled: bool,
     parse_tools: bool,
 ) -> ParsedAssistantOutput {
-    let mut parser = StreamingDsmlParser::new(thinking_prefilled, parse_tools);
+    parse_with_parser(raw, StreamingDsmlParser::new(thinking_prefilled, parse_tools))
+}
+
+pub(crate) fn parse_with_parser(raw: &str, mut parser: StreamingDsmlParser) -> ParsedAssistantOutput {
     let mut events = Vec::new();
     parser.push(raw, &mut events);
     parser.finish(&mut events);
