@@ -32,6 +32,22 @@ def test_text_in_parts():
         assert s.prompts()[-1] == "once upon", s.prompts()[-1]
 
 
+def test_unknown_role():
+    for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+        key = "input" if path == "/v1/responses" else "messages"
+        user = {"role": "user", "content": "go"}
+        other = {"role": "other", "content": "keep this"}
+        with Server(HI) as s:
+            for stream in (False, True):
+                for messages in ([other], [user, other, user]):
+                    status, raw = s.request(path, {key: messages, "stream": stream})
+                    assert status == 400 and "role" in json.loads(raw)["error"]["message"], raw
+            assert s.prompts() == []
+            for role in ({}, {"role": None}, {"role": "user"}, {"role": "developer"}):
+                s.post(path, {key: [{"content": "start", **role}, user]})
+                assert ">go<" in s.prompts()[-1]
+
+
 def test_only_top_level_settings_count():
     with Server([*b"0123456789", EOS]) as s:
         tools = [{"type": "function", "function": {"name": "weather", "parameters": {

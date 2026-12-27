@@ -320,6 +320,13 @@ static void append_call(ChatMessage& m, const std::string& body, size_t pos) {
     calls += ']';
 }
 
+// The reader maps developer to system before the template sees the messages.
+static bool has_unknown_role(const std::vector<ChatMessage>& msgs) {
+    for (const auto& m : msgs)
+        if (m.role != "system" && m.role != "user" && m.role != "assistant" && m.role != "tool") return true;
+    return false;
+}
+
 static std::vector<ChatMessage> extract_messages(const std::string& body) {
     std::vector<ChatMessage> msgs;
     size_t p = 0;
@@ -1123,6 +1130,7 @@ static void handle_client(int cfd, ServerState& st) {
         }
 
         auto input_msgs = extract_responses_input(body);
+        if (has_unknown_role(input_msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
         if (input_msgs.empty()) return refuse("input has no message, or the request is not valid JSON");
         for (auto& m : input_msgs) resp_clean_msgs.push_back(std::move(m));
 
@@ -1134,6 +1142,7 @@ static void handle_client(int cfd, ServerState& st) {
         prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true);
     } else {
         auto msgs = extract_messages(body);
+        if (has_unknown_role(msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
         if (msgs.empty()) return refuse("messages has no message, or the request is not valid JSON");
         std::string sys_top;
         if (is_anth && extract_json_text(body, "system", sys_top, 0, "\n") && !sys_top.empty()) {

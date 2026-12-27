@@ -1362,6 +1362,16 @@ struct ParsedReq {
     ResponseFormatSpec response_format{};
     glm54_sample_params_t sp{};
     std::string bad_setting; // why the request is refused; empty = fine
+
+    void check_roles() {
+        for (const auto& m : messages) {
+            if (!m.role.empty() && m.role != "system" && m.role != "developer" &&
+                m.role != "user" && m.role != "assistant" && m.role != "tool") {
+                bad_setting = "Unsupported message role. Use system, developer, user, assistant or tool";
+                return;
+            }
+        }
+    }
 };
 
 static glm54_sample_params_t default_sample_params() {
@@ -2530,6 +2540,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     // ------------------------------------------------------------------------
     if (method == "POST" && path == "/v1/responses") {
         ParsedResponsesReq rr = parse_responses_req(body);
+        rr.base.check_roles();
         if (rr.base.require_tool && rr.base.tools_json.empty())
             rr.base.bad_setting = "tool_choice required needs at least one tool";
         if (const std::string& bad = rr.base.bad_setting; !bad.empty()) {
@@ -2814,6 +2825,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     // ------------------------------------------------------------------------
     if (method == "POST" && path == "/v1/messages") {
         ParsedReq pr = parse_anthropic_req(body);
+        pr.check_roles();
         if (const std::string& bad = pr.bad_setting; !bad.empty()) {
             send_json(cfd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
             ::close(cfd);
@@ -3100,6 +3112,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         if (is_chat && pr.messages.empty()) pr.bad_setting = "messages must be a non-empty array";
         else if (is_chat && pr.require_tool && pr.tools_json.empty())
             pr.bad_setting = "tool_choice required needs at least one tool";
+        if (is_chat) pr.check_roles();
         if (const std::string& bad = pr.bad_setting; !bad.empty()) {
             send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
             ::close(cfd);
