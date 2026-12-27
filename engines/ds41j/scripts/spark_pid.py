@@ -126,8 +126,13 @@ def check(action, path, rank, binary):
         poll = select.poll()
         poll.register(fd, select.POLLIN)
         # A worker ends by itself when rank 0 stops, so it may be on its way out.
-        if action == "stop" and not legacy and ending(pid, saved):
-            print(f"[janght-spark] Rank {rank} (PID {pid}) is already stopping...")
+        if not legacy and ending(pid, saved):
+            if action == "stop":
+                print(f"[janght-spark] Rank {rank} (PID {pid}) is already stopping...")
+            elif not poll.poll(0):
+                # Not gone yet, so its record stays and a start still stops it first.
+                print(pid)
+                return True
         else:
             current = identity(pid, rank, binary, st.st_mtime if legacy else None)
             if not unchanged() or (not legacy and saved != current) or poll.poll(0):
