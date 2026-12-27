@@ -7176,9 +7176,10 @@ void mhc_pre_and_norm(
         const char* e = std::getenv("DS41J_PF_FUSED_MHC");
         return (e == nullptr || !*e) ? true : (std::atoi(e) != 0);
     }();
+    // Use the same reduction for a cached suffix as for a full read. The fused kernel cannot emit INT8.
     if (pf_fused_mhc && !kernels::exact_batch_mode() && out_x != nullptr &&
         hc.fn_bf16 != nullptr && hc.scale != nullptr && hc.base != nullptr &&
-        M >= 16) {
+        out_x_i8 == nullptr && out_x_i8_sc == nullptr && out_x_i8_sum8 == nullptr) {
         k_mhc_post_combine_fn_sinkhorn_pf_tc<false><<<(M + 15) / 16, 256, 0, s>>>(
             h4, nullptr, nullptr, nullptr, nullptr, nullptr, prev_pre,
             static_cast<const __nv_bfloat16*>(hc.fn_bf16), hc.scale, hc.base, norm_w,
@@ -9245,19 +9246,16 @@ void csa2_sparse_flash_attn(
     }
 
     const bool emit_fp8 = (post_inv_freq != nullptr && out_fp8 != nullptr && out_sc_lin != nullptr);
-    const bool fuse_swa_in_attn = (fuse_commit_swa && post_inv_freq != nullptr && M == 1 && heads_local <= 16);
-    static const bool use_pf_attn_nvf4 = []() {
-        const char* e = std::getenv("DS41J_PF_ATTN_NVFP4");
-        if (e && *e) return std::atoi(e) != 0;
-        return (current_device_sm_count() <= 64);
-    }();
     const int swa_pos0_chk = std::max(0, start_pos - (kSwaWindow - 1));
     const int n_swa_chk = (start_pos + M) - swa_pos0_chk;
     const size_t swa_bytes_chk = static_cast<size_t>(std::max(0, n_swa_chk)) * kSwaNvf4Stride;
     const size_t idx_q_cap_chk = static_cast<size_t>(aws.max_M) * kIndexHeads * kIndexHeadDim * sizeof(__nv_bfloat16);
-    if (use_pf_attn_nvf4 && !fuse_swa_in_attn && !kernels::exact_batch_mode() && M > 16 &&
-        aws.d_idx_q != nullptr && n_swa_chk > 0 && swa_bytes_chk <= idx_q_cap_chk &&
-        (heads_local == 64 || heads_local == 32 || heads_local == 16)) {
+    // A prompt is read with the same kernel whatever is left of it, so a short cached suffix matches a fresh read.
+    const bool use_nvf4 = pf_attn_nvfp4_active() && !kernels::exact_batch_mode() &&
+                          aws.d_idx_q != nullptr && n_swa_chk > 0 && swa_bytes_chk <= idx_q_cap_chk &&
+                          (heads_local == 64 || heads_local == 32 || heads_local == 16);
+    const bool fuse_swa_in_attn = (!use_nvf4 && fuse_commit_swa && post_inv_freq != nullptr && M == 1 && heads_local <= 16);
+    if (use_nvf4) {
         static std::once_flag nv_smem_once[16];
         int dev = 0;
         cudaGetDevice(&dev);
