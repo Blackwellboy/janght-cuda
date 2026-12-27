@@ -35,6 +35,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$LOCAL_MODE" == 1 && "${TP_OVERRIDE:-1}" != 1 ]]; then
+  echo "Error: --local supports only --tp 1. Use a fleet for multiple ranks." >&2
+  exit 1
+fi
 if [[ -z "$MODEL_DIR" ]]; then
   echo "Error: Pass --model <path-to-Muse-Glimmer-model-dir>" >&2
   exit 1
