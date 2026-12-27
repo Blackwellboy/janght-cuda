@@ -3537,10 +3537,10 @@ void Engine::forward_chunk(
 
         t_start();
         // Fused FlashAttention + Inverse RoPE + Block-32 FP8 QDQ + direct MXFP8 output:
-        //   - Decode/Verify (M<=16): direct linear MXFP8 into mws_.d_x_fp8/d_x_sc_lin + fused SWA commit
-        //   - Prefill (M>16):        direct G x [M_cur,4096] FP8 + G x [m_pad,128] 128x4 scales aliased in d_attn_out_!
+        //   - Exact batch mode (M<=16): direct linear MXFP8 into mws_.d_x_fp8/d_x_sc_lin + fused SWA commit
+        //   - Prefill (any M):          direct G x [M_cur,4096] FP8 + G x [m_pad,128] 128x4 scales aliased in d_attn_out_!
         const int m_pad128 = (M_cur + 127) & ~127;
-        const bool fuse_att_nv4 = (!fuse_q && !kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() && M_cur > 16 &&
+        const bool fuse_att_nv4 = (!fuse_q && !kernels::exact_batch_mode() && attn::pf_attn_nvfp4_active() &&
                                    (heads_local_ == 16 || heads_local_ == 32 || heads_local_ == 64) &&
                                    lw.wo_a.w_nvfp4 != nullptr && lw.wo_a.s_nvfp4 != nullptr &&
                                    static_cast<size_t>(M_cur) <= mws_.max_M && 4096ULL <= mws_.max_K &&
