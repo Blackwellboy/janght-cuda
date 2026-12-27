@@ -1017,7 +1017,7 @@ static void handle_client(int cfd, ServerState& st) {
     // Track active/queued prefill for the 4 ms zero-overhead Smooth SSE Token Pacer
     PrefillGuard pf_guard(st.active_prefills);
     std::lock_guard<std::mutex> lk(st.eng_mu);
-    if (g_stop.load() || client_gone(cfd)) return; // left while waiting for its turn
+    if (g_stop.load() || (!stream && client_gone(cfd))) return; // left while waiting for its turn
     struct FdGuard {
         std::atomic<int>& f;
         ~FdGuard() { f.store(-1); }
@@ -1036,6 +1036,7 @@ static void handle_client(int cfd, ServerState& st) {
 
     if (stream) {
         send_sse_headers(cfd);
+        if (stream_client_gone(cfd)) return; // the same for a stream, which can be asked now
         SsePacer pacer(st.active_prefills, st.sse_pace_ms);
         bool stream_lost = false;
         auto raw_send = [&](const std::string& chunk) -> bool {
