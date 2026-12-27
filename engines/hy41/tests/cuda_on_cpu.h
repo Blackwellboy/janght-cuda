@@ -136,13 +136,15 @@ static inline unsigned __ballot_sync(unsigned, bool v) {
     return o;
 }
 
-template <class T> static inline T __shfl_sync(unsigned, T v, int lane) {
+template <class T> static inline T __shfl_sync(unsigned mask, T v, int lane) {
     static_assert(sizeof(T) == 4, "4 bytes only");
     const int me = cpu::now;
+    const int id = (mask == 0xffffu ? 33 : 1) + me / 32;
+    const int cnt = (mask == 0xffffffffu) ? 32 : __builtin_popcount(mask);
     std::memcpy(&cpu::lanes[me][0], &v, 4);
-    cpu::warp_meet();
+    cpu::meet(id, cnt);
     T o; std::memcpy(&o, &cpu::lanes[(me & ~31) + (lane & 31)][0], 4);
-    cpu::warp_meet();
+    cpu::meet(id, cnt);
     return o;
 }
 

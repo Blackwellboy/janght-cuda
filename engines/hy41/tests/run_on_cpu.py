@@ -66,7 +66,7 @@ def main():
         for n in os.listdir(SRC):
             with open(f"{SRC}/{n}") as f, open(f"{tmp}/kernels/{n}", "w") as g: g.write(convert(f.read()))
         exe = f"{tmp}/test"
-        cmd = ["g++", "-std=c++17", "-O2", "-w", "-U_FORTIFY_SOURCE", f"-I{tmp}", f"-I{HERE}", f"-I{HERE}/../include", sys.argv[1], "-o", exe]
+        cmd = ["g++", "-std=c++17", "-O2", "-ffp-contract=off", "-w", "-U_FORTIFY_SOURCE", f"-I{tmp}", f"-I{HERE}", f"-I{HERE}/../include", sys.argv[1], "-o", exe]
         if subprocess.run(cmd).returncode: sys.exit(2)
         sys.exit(subprocess.run([exe]).returncode)
 

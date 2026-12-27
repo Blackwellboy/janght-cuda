@@ -153,8 +153,8 @@ private:
     uint64_t capture_ring_ops_  = 0;
 #if defined(__CUDACC__) || defined(LING33_WITH_CUDA)
     cudaStream_t comm_stream_ = nullptr;
-    cudaEvent_t  ev_send_ready_[kRoceSlots]{};
-    cudaEvent_t  ev_recv_done_[kRoceSlots]{};
+    void*        ev_send_ready_[kRoceSlots]{};
+    void*        ev_recv_done_[kRoceSlots]{};
 #endif
     CommStats stats_{};
 };

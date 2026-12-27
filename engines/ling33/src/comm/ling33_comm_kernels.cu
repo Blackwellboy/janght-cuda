@@ -565,16 +565,16 @@ void DirectComm::allreduce_residual_norm_bf16(
             } else {
                 launch_copy_wt(d_send_[cd.slot], d_local + off_e, nb, stream);
             }
-            cudaEventRecord(ev_send_ready_[cd.slot], stream);
-            cudaStreamWaitEvent(comm_stream_, ev_send_ready_[cd.slot], 0);
+            cudaEventRecord(static_cast<cudaEvent_t>(ev_send_ready_[cd.slot]), stream);
+            cudaStreamWaitEvent(comm_stream_, static_cast<cudaEvent_t>(ev_send_ready_[cd.slot]), 0);
             k_comm_ring_xchg<<<1, 32, 0, comm_stream_>>>(
                 static_cast<CommRingCtrl*>(d_ring_ctrl_), cd.slot, static_cast<uint32_t>(nb));
-            cudaEventRecord(ev_recv_done_[cd.slot], comm_stream_);
+            cudaEventRecord(static_cast<cudaEvent_t>(ev_recv_done_[cd.slot]), comm_stream_);
             ++ring_expected_seq_;
         };
         auto finish_chunk = [&](const ChunkDesc& cd) {
             const size_t off_e = static_cast<size_t>(cd.m0) * hidden;
-            cudaStreamWaitEvent(stream, ev_recv_done_[cd.slot], 0);
+            cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(ev_recv_done_[cd.slot]), 0);
             const __nv_bfloat16* loc_ptr = d_extra_local
                 ? static_cast<const __nv_bfloat16*>(d_send_[cd.slot])
                 : (d_local + off_e);

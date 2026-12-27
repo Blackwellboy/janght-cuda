@@ -11,23 +11,9 @@ using BF = __nv_bfloat16;
 constexpr int D = kHiddenSize, H = D * kHcMult;
 #define __float2bfloat16 __float2bfloat16_rn
 #define mma_m16n8k16_bf16 cpu_mma_bf16_m16n8k16
-static dim3 blockDim;
 static void launch(dim3 grid, int threads, const std::function<void()>& fn) {
     blockDim = threads;
     cpu_launch(grid, threads, fn);
-}
-
-template<class T> static T __shfl_sync(unsigned mask, T v, int src) {
-    // The upper half may already be waiting at the next full-width shuffle.
-    const int i = cpu::now, id = (mask == 0xffffu ? 33 : 1) + i / 32;
-    assert((mask & (1u << (i & 31))) && (mask & (1u << src)));
-    static_assert(sizeof(T) == 4);
-    memcpy(cpu::lanes[i], &v, 4);
-    cpu::meet(id, __builtin_popcount(mask));
-    T out;
-    memcpy(&out, cpu::lanes[(i & ~31) + src], 4);
-    cpu::meet(id, __builtin_popcount(mask));
-    return out;
 }
 static void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, const void* p) {
     const int i = cpu::now, src = (i & ~31) + (i & 31) / 4;
@@ -54,7 +40,6 @@ static uint8_t f32_to_fp8_e4m3(float x) {
     return (std::signbit(x) ? 128 : 0) | ((e + 9) * 8 + n);
 }
 static void emit_warp32_nvfp4_swz(...) { abort(); }
-static int __float2int_rn(float v) { return std::nearbyint(v); }
 #include "kernels.inc"
 
 static bool exact, standalone;

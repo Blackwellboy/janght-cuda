@@ -642,8 +642,11 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     LING33_CUDA_CHECK(cudaMemset(d_ring_bar_, 0, 2 * sizeof(uint32_t)));
     LING33_CUDA_CHECK(cudaStreamCreateWithFlags(&comm_stream_, cudaStreamNonBlocking));
     for (int s = 0; s < kRoceSlots; ++s) {
-        LING33_CUDA_CHECK(cudaEventCreateWithFlags(&ev_send_ready_[s], cudaEventDisableTiming));
-        LING33_CUDA_CHECK(cudaEventCreateWithFlags(&ev_recv_done_[s],  cudaEventDisableTiming));
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        LING33_CUDA_CHECK(cudaEventCreateWithFlags(&e0, cudaEventDisableTiming));
+        LING33_CUDA_CHECK(cudaEventCreateWithFlags(&e1, cudaEventDisableTiming));
+        ev_send_ready_[s] = e0;
+        ev_recv_done_[s]  = e1;
     }
 
     impl_->tcp_fd = tcp_bootstrap_connect(rank_, cfg.peer_ip, cfg.tcp_port, err);
@@ -749,8 +752,8 @@ void DirectComm::destroy() {
     if (h_ring_ctrl_) { cudaFreeHost(h_ring_ctrl_); h_ring_ctrl_ = d_ring_ctrl_ = nullptr; }
     if (d_ring_bar_)  { cudaFree(d_ring_bar_); d_ring_bar_ = nullptr; }
     for (int s = 0; s < kRoceSlots; ++s) {
-        if (ev_send_ready_[s]) { cudaEventDestroy(ev_send_ready_[s]); ev_send_ready_[s] = nullptr; }
-        if (ev_recv_done_[s])  { cudaEventDestroy(ev_recv_done_[s]);  ev_recv_done_[s]  = nullptr; }
+        if (ev_send_ready_[s]) { cudaEventDestroy(static_cast<cudaEvent_t>(ev_send_ready_[s])); ev_send_ready_[s] = nullptr; }
+        if (ev_recv_done_[s])  { cudaEventDestroy(static_cast<cudaEvent_t>(ev_recv_done_[s]));  ev_recv_done_[s]  = nullptr; }
     }
     if (comm_stream_) { cudaStreamDestroy(comm_stream_); comm_stream_ = nullptr; }
 }
