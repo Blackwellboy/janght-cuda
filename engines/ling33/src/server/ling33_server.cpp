@@ -29,6 +29,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -818,7 +820,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         ::close(fd); return;
     }
 
-    SamplingParams sp;
+    SamplingParams sp = cfg.sampling;
+    sp.max_tokens = -1; // left out: up to the context limit
     std::vector<std::string> stop_strs;
     parse_common_sampling(req, sp, stop_strs);
     const bool stream = (req.find("stream") && req.find("stream")->is_bool() && req.find("stream")->bool_val);
@@ -841,6 +844,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
             ::close(fd); return;
         }
+        if (sp.max_tokens < 0) sp.max_tokens = std::max(1, engine.max_seq_len() - static_cast<int>(pids.size()) - 6);
         const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
         std::vector<int32_t> out_ids;
         std::string generated, stop;
@@ -966,6 +970,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;
     }
+    if (sp.max_tokens < 0) sp.max_tokens = std::max(1, engine.max_seq_len() - static_cast<int>(pids.size()) - 6);
 
     // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
     std::unique_ptr<JsonSchemaConstrainedSession> fsm;
@@ -1458,6 +1463,18 @@ int main(int argc, char** argv) {
     std::string err;
     const std::string tdir = scfg.tokenizer_dir.empty() ? ecfg.pack_dir : scfg.tokenizer_dir;
     if (!tok.load(tdir, &err)) { std::fprintf(stderr, "[ling33_serve] tokenizer: %s\n", err.c_str()); return 1; }
+
+    std::ifstream gen_file(ecfg.pack_dir + "/generation_config.json");
+    const std::string gen_text((std::istreambuf_iterator<char>(gen_file)), std::istreambuf_iterator<char>());
+    JsonValue gen;
+    std::vector<std::string> no_stops;
+    if (json_fsm::parse_json(gen_text, gen) && gen.is_object()) {
+        // generation_config.json leaves out a temperature of 1 when it samples.
+        const auto* ds = gen.find("do_sample");
+        if (ds && ds->is_bool() && ds->bool_val) scfg.sampling.temperature = 1.0f;
+        parse_common_sampling(gen, scfg.sampling, no_stops);
+        if (ds && ds->is_bool() && !ds->bool_val) scfg.sampling.temperature = 0.0f;
+    }
 
     Ling33Engine engine;
     if (!engine.init(ecfg, &err)) { std::fprintf(stderr, "[ling33_serve] engine: %s\n", err.c_str()); return 1; }
