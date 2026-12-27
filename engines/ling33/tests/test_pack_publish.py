@@ -57,6 +57,22 @@ def test_repack():
             for name, contents in saved.items():
                 assert (out / name).read_bytes() != contents, name
 
+            # The server reads sampling defaults from the pack on every start.
+            settings = src / "generation_config.json"
+            settings.write_text('{"temperature": 0.75}')
+            subprocess.run(cmd, check=True)
+            saved = {p.name: p.read_bytes() for p in out.iterdir()}
+            assert saved[settings.name] == settings.read_bytes()
+            model(src, 3)
+            settings.unlink()
+            result = subprocess.run(cmd, capture_output=True)
+            assert result.returncode and b"generation_config.json" in result.stderr
+            assert {p.name: p.read_bytes() for p in out.iterdir()} == saved
+            settings.write_text('{"temperature": 0.25}')
+            subprocess.run(cmd, check=True)
+            assert (out / settings.name).read_bytes() == settings.read_bytes()
+            settings.unlink()
+
 
 if __name__ == "__main__":
     test_repack()
