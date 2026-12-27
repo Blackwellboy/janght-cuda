@@ -260,10 +260,34 @@ static void two_sparks() {
     worker.join();
 }
 
+// The last places in the context are used, one word at a time where a full draft no longer fits.
+static void context_end() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    Ling33Engine e;
+    auto cfg = config(0, 1);
+    cfg.max_seq_len = 128;
+    e.init(cfg);
+    SamplingParams sp;
+    sp.max_tokens = 20;
+    std::vector<int32_t> out;
+    for (bool draft : {false, true}) {
+        sp.use_dspark = draft;
+        e.generate(words(122, 63), sp, out);
+        check(out.size() == 6, "a reply fills the context");
+    }
+    // Refused before anything is written past the end.
+    double score = 0;
+    check(!e.generate(words(129, 63), sp, out) && out.empty() && !e.compute_prompt_nll(words(130, 63), score, false), "a longer text is refused");
+    sp.max_tokens = 1;
+    check(e.generate(words(128, 63), sp, out) && out.size() == 1, "one that just fits is read");
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
     else if (name == "long-read") long_read();
+    else if (name == "context-end") context_end();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

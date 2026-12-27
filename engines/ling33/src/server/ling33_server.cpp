@@ -768,6 +768,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
             ::close(fd); return;
         }
+        sp.max_tokens = std::min(sp.max_tokens, engine.max_seq_len() - static_cast<int>(pids.size()));
         const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
         std::vector<int32_t> out_ids;
         std::string generated, stop;
@@ -891,6 +892,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;
     }
+    sp.max_tokens = std::min(sp.max_tokens, engine.max_seq_len() - static_cast<int>(pids.size()));
 
     // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
     std::unique_ptr<JsonSchemaConstrainedSession> fsm;

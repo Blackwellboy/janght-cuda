@@ -721,6 +721,11 @@ bool Ling33Engine::generate(
     // Rank 0 only: a worker sits in run_worker_loop() and must be sent nothing but an op and that op's payload.
     out_ids.clear();
     if (prompt_ids.empty()) return true;
+    // Native callers can append a follow-up to a prompt filling the entire cache.
+    if (prompt_ids.size() > static_cast<size_t>(cfg_.max_seq_len)) {
+        std::fprintf(stderr, "[ling33] prompt exceeds the context limit\n");
+        return false;
+    }
 
     const auto t_start = std::chrono::steady_clock::now();
     const int prompt_len = static_cast<int>(prompt_ids.size());
@@ -835,10 +840,11 @@ bool Ling33Engine::generate(
 
         const bool use_ds = has_dspark() && params.use_dspark && cfg_.dspark_draft_k > 0;
 
-        while (keep_going && static_cast<int>(out_ids.size()) < params.max_tokens && seq_len_ + 6 < cfg_.max_seq_len) {
+        while (keep_going && static_cast<int>(out_ids.size()) < params.max_tokens && seq_len_ + 1 < cfg_.max_seq_len) {
             const int32_t anchor = out_ids.back();
 
-            if (use_ds && (params.max_tokens - static_cast<int>(out_ids.size())) >= 2) {
+            // At the end of the context there is still room for single tokens.
+            if (use_ds && seq_len_ + 6 < cfg_.max_seq_len && (params.max_tokens - static_cast<int>(out_ids.size())) >= 2) {
                 const int max_k = std::min(cfg_.dspark_draft_k, params.max_tokens - static_cast<int>(out_ids.size()));
                 std::vector<int32_t> draft;
                 std::vector<float> draft_probs;
@@ -983,6 +989,10 @@ bool Ling33Engine::generate(
 
 bool Ling33Engine::compute_prompt_nll(const std::vector<int32_t>& tokens, double& out_nll, bool step_by_step_m1) {
     if (tokens.size() < 2) { out_nll = 0.0; return true; }
+    if (tokens.size() - 1 > static_cast<size_t>(cfg_.max_seq_len)) {
+        std::fprintf(stderr, "[ling33] scoring input exceeds the context limit\n");
+        return false;
+    }
     auto bcast_reset = [&]() {
         if (comm_.is_distributed() && cfg_.rank == 0) { uint32_t op = kOpReset; comm_.send_step(op); }
         reset_sequence();
