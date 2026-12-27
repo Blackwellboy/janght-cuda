@@ -340,13 +340,15 @@ bool Ling33Engine::dspark_propose(
             kernels::launch_dspark_markov_add(dw->d_slot_log, dw->d_prev_tok, ds.markov_w1, ds.markov_w2, 1, vl, stream_);
 
             float conf = 1.0f;
-            if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && ds.conf_proj) {
+            if (cfg_.rank == 0 && s >= 1 && cfg_.dspark_conf_stop > 0.0f && ds.conf_proj) {
                 kernels::launch_dspark_confidence(
                     dw->d_x + static_cast<size_t>(row_idx) * kHidden,
                     dw->d_prev_tok, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf, 1, stream_);
                 cudaMemcpyAsync(&conf, dw->d_conf, sizeof(float), cudaMemcpyDeviceToHost, stream_);
             }
 
+            // Only the lead rank knows --conf-stop, so it sends its stop as token -1.
+            const auto stop_here = [&] { return s >= 1 && cfg_.dspark_conf_stop > 0.0f && conf < cfg_.dspark_conf_stop; };
             int32_t tok = 0;
             if (temperature <= 0.0f && out_draft_probs == nullptr) {
                 kernels::launch_argmax_f32_local(dw->d_slot_log, dw->d_max_val, dw->d_max_id, 1, vl, weights_.vocab_start, stream_);
@@ -381,10 +383,14 @@ bool Ling33Engine::dspark_propose(
                         out_draft_probs->insert(out_draft_probs->end(), dw->h_probs.begin(), dw->h_probs.end());
                     }
                 }
-                if (comm_.is_distributed()) comm_.bcast_ctrl(&tok, sizeof(tok));
+                if (comm_.is_distributed()) {
+                    if (cfg_.rank == 0 && stop_here()) tok = -1;
+                    comm_.bcast_ctrl(&tok, sizeof(tok));
+                    if (tok < 0) break;
+                }
             }
 
-            if (s >= 1 && cfg_.dspark_conf_stop > 0.0f && conf < cfg_.dspark_conf_stop) break;
+            if (stop_here()) break;
             out_draft_toks.push_back(tok);
             prev_tok = tok;
             if (is_stop_token(tok)) break;
