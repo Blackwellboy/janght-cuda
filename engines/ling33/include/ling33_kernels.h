@@ -63,16 +63,14 @@ struct KdaPrefillScratch {
     int max_tokens = 0;
     int h_loc      = 0;
 
-    // BF16 Tensor-Core Chunkwise Parallel WY/UT buffers (BT = 16, head-contiguous, 2x less DRAM!)
-    __nv_bfloat16* d_q_conv  = nullptr; // [M, dim_loc]
-    __nv_bfloat16* d_k_conv  = nullptr; // [M, dim_loc]
-    __nv_bfloat16* d_v_conv  = nullptr; // [M, dim_loc]
-    __nv_bfloat16* d_w       = nullptr; // [h_loc, M_pad, 128]
-    __nv_bfloat16* d_u       = nullptr; // [h_loc, M_pad, 128] (reused in-place for O_raw)
-    __nv_bfloat16* d_q_dec   = nullptr; // [h_loc, M_pad, 128]
-    __nv_bfloat16* d_k_end   = nullptr; // [h_loc, M_pad, 128]
-    float*         d_g_last  = nullptr; // [h_loc, max_chunks, 128]
-    __nv_bfloat16* d_attn    = nullptr; // [h_loc, max_chunks, 16, 16]
+    // FP32 Ozaki BF16-HiLo Tensor-Core Chunkwise Parallel WY/UT buffers (BT = 16):
+    // Eliminates the 63-layer BF16 state-truncation cliff (~510x lower error vs BF16 TC, 0 spills!)
+    float* d_w       = nullptr; // [h_loc, M_pad, 128] FP32
+    float* d_u       = nullptr; // [h_loc, M_pad, 128] FP32 (reused in-place for O_raw)
+    float* d_q_dec   = nullptr; // [h_loc, M_pad, 128] FP32
+    float* d_k_end   = nullptr; // [h_loc, M_pad, 128] FP32
+    float* d_g_last  = nullptr; // [h_loc, max_chunks, 128] FP32
+    float* d_attn    = nullptr; // [h_loc, max_chunks, 16, 16] FP32
 
     bool alloc(int max_m, int h_loc);
     void destroy();
@@ -178,6 +176,11 @@ void launch_mxfp8_linear(
     const uint16_t*      d_w_bf16_opt,
     __nv_bfloat16*       d_y,
     int M, cudaStream_t stream);
+
+int  mxfp8_autotune_shape_idx(
+    Mxfp8Workspace& ws, const Mxfp8Linear& w,
+    __nv_bfloat16* c_scratch, int tune_m, cudaStream_t stream);
+void mxfp8_install_shape_algo(Mxfp8Workspace& ws, int N, int K, int algo_idx);
 
 // Certified INT8-g32 LM Head: logits [M, vocab_loc] FP32
 void launch_q8_lm_head(

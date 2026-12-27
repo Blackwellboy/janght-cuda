@@ -146,10 +146,34 @@ static __device__ __forceinline__ uint4 fp8_ld_stream_u4(const void* p) {
 }
 
 template <u32 BITS>
+__global__ void __launch_bounds__(256, 4) k_affine_row_amax(
+    const __nv_bfloat16* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ biases,
+    float*               __restrict__ out_amax,
+    int N, int sb_stride)
+{
+    const int wid  = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (wid >= N) return;
+    const __nv_bfloat16* sr = scales + static_cast<i64>(wid) * sb_stride;
+    const __nv_bfloat16* br = biases + static_cast<i64>(wid) * sb_stride;
+    constexpr float kMaxQ = static_cast<float>((1u << BITS) - 1u);
+    float amax = 0.0f;
+    for (int g = lane; g < sb_stride; g += 32) {
+        const float sc = __bfloat162float(__ldg(&sr[g]));
+        const float bi = __bfloat162float(__ldg(&br[g]));
+        amax = fmaxf(amax, fmaxf(fabsf(bi), fabsf(fmaf(kMaxQ, sc, bi))));
+    }
+    const float row_amax = warp_max_f(amax);
+    if (lane == 0) out_amax[wid] = row_amax;
+}
+
+template <u32 BITS>
 __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
     const u32*           __restrict__ w,
     const __nv_bfloat16* __restrict__ scales,
     const __nv_bfloat16* __restrict__ biases,
+    const float*         __restrict__ precomp_sw,
     __nv_fp8_e4m3*       __restrict__ w_fp8,
     float*               __restrict__ s_w,
     int N, int K, int row_words, int sb_stride, int group_size)
@@ -163,16 +187,22 @@ __global__ void __launch_bounds__(256, 4) k_dequant_affine_to_row_fp8(
     const __nv_bfloat16* br = biases + static_cast<i64>(wid) * sb_stride;
     uint8_t* dst = reinterpret_cast<uint8_t*>(w_fp8) + static_cast<i64>(wid) * K;
 
-    constexpr float kMaxQ = static_cast<float>((1u << BITS) - 1u);
-    float amax = 0.0f;
-    for (int g = lane; g < sb_stride; g += 32) {
-        const float sc = __bfloat162float(__ldg(&sr[g]));
-        const float bi = __bfloat162float(__ldg(&br[g]));
-        amax = fmaxf(amax, fmaxf(fabsf(bi), fabsf(fmaf(kMaxQ, sc, bi))));
+    float sw = 1.0f, inv_sw = 0.0f;
+    if (precomp_sw != nullptr) {
+        sw = __ldg(&precomp_sw[wid]);
+        inv_sw = (sw > 1e-12f) ? (1.0f / sw) : 0.0f;
+    } else {
+        constexpr float kMaxQ = static_cast<float>((1u << BITS) - 1u);
+        float amax = 0.0f;
+        for (int g = lane; g < sb_stride; g += 32) {
+            const float sc = __bfloat162float(__ldg(&sr[g]));
+            const float bi = __bfloat162float(__ldg(&br[g]));
+            amax = fmaxf(amax, fmaxf(fabsf(bi), fabsf(fmaf(kMaxQ, sc, bi))));
+        }
+        const float row_amax = warp_max_f(amax);
+        sw     = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
+        inv_sw = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
     }
-    const float row_amax = warp_max_f(amax);
-    const float sw     = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
-    const float inv_sw = (row_amax > 1e-12f) ? (448.0f / row_amax) : 0.0f;
     if (lane == 0) s_w[wid] = sw;
 
     const u32 k_chunks = static_cast<u32>(K) >> 4;
@@ -408,7 +438,7 @@ static __device__ __forceinline__ float block_sum_256_f(float v) {
 //       into SMEM (20 KiB), eliminating BOTH second cg/cu DRAM read AND second expf()!
 //     - N > 10240 (TP=1 N=19968): falls back cleanly to 2-pass vectorized path.
 // ============================================================================
-__global__ void __launch_bounds__(256, 3) k_fp8_fused_swiglu_to_row_fp8(
+__global__ void __launch_bounds__(256, 2) k_fp8_fused_swiglu_to_row_fp8(
     const __nv_bfloat16* __restrict__ cg,
     const __nv_bfloat16* __restrict__ cu,
     const float*         __restrict__ s_x_in,
@@ -431,11 +461,13 @@ __global__ void __launch_bounds__(256, 3) k_fp8_fused_swiglu_to_row_fp8(
         return;
     }
 
-    __shared__ __align__(16) __nv_bfloat16 s_act[10240]; // 20 KiB -> fits TP=2 (9984) & TP=4 (4992)!
+    // Dynamic SMEM covers TP=1 (N=19968 -> 39.9 KiB), TP=2 (N=9984 -> 20 KiB), and TP=4 (N=4992 -> 10 KiB)
+    // in a SINGLE pass with bit-identical BF16-rounded SwiGLU across all TP degrees!
+    extern __shared__ __align__(16) __nv_bfloat16 s_act[];
     const __nv_bfloat16* cgr = cg + static_cast<i64>(row) * N;
     const __nv_bfloat16* cur = cu + static_cast<i64>(row) * N;
     const float sx = s_x_in[row];
-    const bool use_smem = (N <= 10240);
+    const bool use_smem = (N <= 24576);
 
     if (!apply_h32) {
         const int n8 = N >> 3;
@@ -504,10 +536,13 @@ __global__ void __launch_bounds__(256, 3) k_fp8_fused_swiglu_to_row_fp8(
             for (int j = 0; j < 4; ++j) {
                 float gv0 = __bfloat162float(g2[j].x) * sx * sg[2 * j];
                 float uv0 = __bfloat162float(u2[j].x) * sx * su[2 * j];
-                av[2 * j]     = (gv0 / (1.0f + expf(-gv0))) * uv0 * inv_s;
                 float gv1 = __bfloat162float(g2[j].y) * sx * sg[2 * j + 1];
                 float uv1 = __bfloat162float(u2[j].y) * sx * su[2 * j + 1];
-                av[2 * j + 1] = (gv1 / (1.0f + expf(-gv1))) * uv1 * inv_s;
+                __nv_bfloat162 bf2 = __floats2bfloat162_rn(
+                    (gv0 / (1.0f + expf(-gv0))) * uv0,
+                    (gv1 / (1.0f + expf(-gv1))) * uv1);
+                av[2 * j]     = __bfloat162float(bf2.x) * inv_s;
+                av[2 * j + 1] = __bfloat162float(bf2.y) * inv_s;
             }
             uint2 out8;
             out8.x = pack4_fp8(av[0], av[1], av[2], av[3]);
@@ -801,11 +836,18 @@ struct Fp8PrefillState {
     int pref_w_slot  = -1;
     int pref_sw_slot = -1;
 
+    // Canonical (N, K) REDUCTION_SCHEME_NONE algo cache (identical K-reduction across ALL M & ALL ranks!)
+    std::unordered_map<uint64_t, cublasLtMatmulAlgo_t> shape_algos;
     std::unordered_map<uint64_t, LtPlan> plans;
+    bool swiglu_smem_configured = false;
 
     void init_once() {
         if (lt) return;
         cublasLtCreate(&lt);
+        if (!swiglu_smem_configured) {
+            cudaFuncSetAttribute(k_fp8_fused_swiglu_to_row_fp8, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+            swiglu_smem_configured = true;
+        }
         MUSE_CUDA_CHECK(cudaStreamCreateWithFlags(&deq_stream, cudaStreamNonBlocking));
         for (int i = 0; i < 2; ++i) {
             MUSE_CUDA_CHECK(cudaEventCreateWithFlags(&ev_deq_done[i], cudaEventDisableTiming));
@@ -877,6 +919,33 @@ struct Fp8PrefillState {
         }
     }
 
+    bool query_canonical_heurs(int N, int K, cublasLtMatmulHeuristicResult_t* heurs, int max_h, int& ret) {
+        init_once();
+        ret = 0;
+        cublasLtMatmulDesc_t op = nullptr;
+        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+        cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        cublasOperation_t tA = CUBLAS_OP_T, tB = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA));
+        cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB));
+        constexpr int kCanonM = 2048;
+        cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, N, K);
+        cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, kCanonM, K);
+        cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF,    N, kCanonM, N);
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulPreferenceCreate(&pref);
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+        uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
+        auto st = cublasLtMatmulAlgoGetHeuristic(lt, op, lA, lB, lC, lC, pref, max_h, heurs, &ret);
+        cublasLtMatmulPreferenceDestroy(pref);
+        cublasLtMatrixLayoutDestroy(lC);
+        cublasLtMatrixLayoutDestroy(lB);
+        cublasLtMatrixLayoutDestroy(lA);
+        cublasLtMatmulDescDestroy(op);
+        return (st == CUBLAS_STATUS_SUCCESS && ret > 0);
+    }
+
     const LtPlan* get_plan(int M_pad, int N, int K) {
         const uint64_t key = (static_cast<uint64_t>(M_pad) << 40) ^ (static_cast<uint64_t>(N) << 20) ^ static_cast<uint64_t>(K);
         auto it = plans.find(key);
@@ -891,16 +960,19 @@ struct Fp8PrefillState {
         cublasLtMatrixLayoutCreate(&p.lB, CUDA_R_8F_E4M3, K, M_pad, K);
         cublasLtMatrixLayoutCreate(&p.lC, CUDA_R_16BF,    N, M_pad, N);
 
-        cublasLtMatmulPreference_t pref = nullptr;
-        cublasLtMatmulPreferenceCreate(&pref);
-        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-        cublasLtMatmulHeuristicResult_t hr{};
-        int ret = 0;
-        auto st = cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.lA, p.lB, p.lC, p.lC, pref, 1, &hr, &ret);
-        cublasLtMatmulPreferenceDestroy(pref);
-        if (st == CUBLAS_STATUS_SUCCESS && ret > 0) {
-            p.algo = hr.algo;
+        const uint64_t skey = (static_cast<uint64_t>(N) << 20) ^ static_cast<uint64_t>(K);
+        auto sit = shape_algos.find(skey);
+        if (sit != shape_algos.end()) {
+            p.algo = sit->second;
             p.valid = true;
+        } else {
+            cublasLtMatmulHeuristicResult_t hr[16]{};
+            int ret = 0;
+            if (query_canonical_heurs(N, K, hr, 16, ret)) {
+                p.algo = hr[0].algo;
+                p.valid = true;
+                shape_algos.emplace(skey, p.algo);
+            }
         }
         auto ins = plans.emplace(key, p);
         return ins.first->second.valid ? &ins.first->second : nullptr;
@@ -912,13 +984,14 @@ struct Fp8PrefillState {
             const u32* wp = static_cast<const u32*>(w.d_weight);
             const __nv_bfloat16* sp = static_cast<const __nv_bfloat16*>(w.d_scales);
             const __nv_bfloat16* bp = static_cast<const __nv_bfloat16*>(w.d_biases);
+            const float* psw = w.d_fp8_row_sw;
             switch (w.bits) {
-                case 2: k_dequant_affine_to_row_fp8<2><<<grid, 256, 0, s>>>(wp, sp, bp, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
-                case 3: k_dequant_affine_to_row_fp8<3><<<grid, 256, 0, s>>>(wp, sp, bp, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
-                case 4: k_dequant_affine_to_row_fp8<4><<<grid, 256, 0, s>>>(wp, sp, bp, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
-                case 5: k_dequant_affine_to_row_fp8<5><<<grid, 256, 0, s>>>(wp, sp, bp, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
-                case 6: k_dequant_affine_to_row_fp8<6><<<grid, 256, 0, s>>>(wp, sp, bp, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
-                case 8: k_dequant_affine_to_row_fp8<8><<<grid, 256, 0, s>>>(wp, sp, bp, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
+                case 2: k_dequant_affine_to_row_fp8<2><<<grid, 256, 0, s>>>(wp, sp, bp, psw, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
+                case 3: k_dequant_affine_to_row_fp8<3><<<grid, 256, 0, s>>>(wp, sp, bp, psw, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
+                case 4: k_dequant_affine_to_row_fp8<4><<<grid, 256, 0, s>>>(wp, sp, bp, psw, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
+                case 5: k_dequant_affine_to_row_fp8<5><<<grid, 256, 0, s>>>(wp, sp, bp, psw, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
+                case 6: k_dequant_affine_to_row_fp8<6><<<grid, 256, 0, s>>>(wp, sp, bp, psw, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
+                case 8: k_dequant_affine_to_row_fp8<8><<<grid, 256, 0, s>>>(wp, sp, bp, psw, d_w_fp8[w_slot], d_sw[sw_slot], w.N, w.K, w.row_words, w.sb_stride, w.group_size); break;
                 default: break;
             }
         } else if (w.kind == QuantKind::Jangh && w.bits == 2) {
@@ -1007,6 +1080,90 @@ void fp8_prefill_mark_x_ready(const __nv_bfloat16* tag_ptr, int M, int K, bool i
     st.last_x_M   = M;
     st.last_x_K   = K;
     st.last_x_h32 = is_h32;
+}
+
+void fp8_prefill_compute_affine_row_amax(const LinearWeight& w, float* d_out_amax, cudaStream_t stream) {
+    if (w.kind != QuantKind::Affine || !d_out_amax || w.N <= 0 || w.sb_stride <= 0) return;
+    const int grid = (w.N + 7) / 8;
+    const __nv_bfloat16* sp = static_cast<const __nv_bfloat16*>(w.d_scales);
+    const __nv_bfloat16* bp = static_cast<const __nv_bfloat16*>(w.d_biases);
+    switch (w.bits) {
+        case 2: k_affine_row_amax<2><<<grid, 256, 0, stream>>>(sp, bp, d_out_amax, w.N, w.sb_stride); break;
+        case 3: k_affine_row_amax<3><<<grid, 256, 0, stream>>>(sp, bp, d_out_amax, w.N, w.sb_stride); break;
+        case 4: k_affine_row_amax<4><<<grid, 256, 0, stream>>>(sp, bp, d_out_amax, w.N, w.sb_stride); break;
+        case 5: k_affine_row_amax<5><<<grid, 256, 0, stream>>>(sp, bp, d_out_amax, w.N, w.sb_stride); break;
+        case 6: k_affine_row_amax<6><<<grid, 256, 0, stream>>>(sp, bp, d_out_amax, w.N, w.sb_stride); break;
+        case 8: k_affine_row_amax<8><<<grid, 256, 0, stream>>>(sp, bp, d_out_amax, w.N, w.sb_stride); break;
+        default: break;
+    }
+}
+
+int fp8_prefill_autotune_shape_idx(int N, int K, int tune_m, cudaStream_t stream) {
+    if (!fp8_prefill_enabled() || (N & 15) != 0 || (K & 15) != 0 || tune_m < 64) return 0;
+    const int M_pad = (tune_m + 15) & ~15;
+    auto& st = fp8_state();
+    st.ensure(M_pad, N, K, false);
+    cublasLtMatmulHeuristicResult_t hr[16]{};
+    int ret = 0;
+    if (!st.query_canonical_heurs(N, K, hr, 16, ret) || ret <= 1) return 0;
+
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+    cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasOperation_t tA = CUBLAS_OP_T, tB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA));
+    cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB));
+    cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, N, K);
+    cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, M_pad, K);
+    cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF,    N, M_pad, N);
+
+    MUSE_CUDA_CHECK(cudaMemsetAsync(st.d_w_fp8[0], 0x38, static_cast<size_t>(N) * K, stream));
+    MUSE_CUDA_CHECK(cudaMemsetAsync(st.d_x_fp8,    0x38, static_cast<size_t>(M_pad) * K, stream));
+    const float alpha = 1.0f, beta = 0.0f;
+    float best_ms = 1e30f;
+    int best_idx = 0;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+        for (int i = 0; i < ret; ++i) {
+            if (cublasLtMatmul(st.lt, op, &alpha, st.d_w_fp8[0], lA, st.d_x_fp8, lB, &beta,
+                               st.d_c0, lC, st.d_c0, lC, &hr[i].algo, st.d_ws, st.ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) continue;
+            if (cudaStreamSynchronize(stream) != cudaSuccess) continue;
+            cudaEventRecord(e0, stream);
+            auto s1 = cublasLtMatmul(st.lt, op, &alpha, st.d_w_fp8[0], lA, st.d_x_fp8, lB, &beta,
+                                     st.d_c0, lC, st.d_c0, lC, &hr[i].algo, st.d_ws, st.ws_bytes, stream);
+            auto s2 = cublasLtMatmul(st.lt, op, &alpha, st.d_w_fp8[0], lA, st.d_x_fp8, lB, &beta,
+                                     st.d_c0, lC, st.d_c0, lC, &hr[i].algo, st.d_ws, st.ws_bytes, stream);
+            cudaEventRecord(e1, stream);
+            if (s1 != CUBLAS_STATUS_SUCCESS || s2 != CUBLAS_STATUS_SUCCESS) continue;
+            if (cudaEventSynchronize(e1) != cudaSuccess) continue;
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
+                best_ms = ms;
+                best_idx = i;
+            }
+        }
+    }
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    cublasLtMatrixLayoutDestroy(lC);
+    cublasLtMatrixLayoutDestroy(lB);
+    cublasLtMatrixLayoutDestroy(lA);
+    cublasLtMatmulDescDestroy(op);
+    st.last_x_ptr = nullptr;
+    st.pref_w_ptr = nullptr;
+    return best_idx;
+}
+
+void fp8_prefill_install_shape_algo(int N, int K, int algo_idx) {
+    if (!fp8_prefill_enabled() || (N & 15) != 0 || (K & 15) != 0) return;
+    auto& st = fp8_state();
+    cublasLtMatmulHeuristicResult_t hr[16]{};
+    int ret = 0;
+    if (st.query_canonical_heurs(N, K, hr, 16, ret)) {
+        const int idx = (algo_idx >= 0 && algo_idx < ret) ? algo_idx : 0;
+        const uint64_t skey = (static_cast<uint64_t>(N) << 20) ^ static_cast<uint64_t>(K);
+        st.shape_algos[skey] = hr[idx].algo;
+    }
 }
 
 bool fp8_prefill_linear_raw(
@@ -1351,7 +1508,9 @@ bool fp8_prefill_fused_gate_up_swiglu(
     MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[u_slot], stream));
 
     // 4. Vectorized Fused SwiGLU + RowRescale -> Direct Row-FP8 (+ H32 if down_proj is JANGH2!)
-    k_fp8_fused_swiglu_to_row_fp8<<<M_pad, 256, 0, stream>>>(
+    //    Dynamic SMEM covers TP=1 (N=19968, 40 KiB), TP=2 (N=9984, 20 KiB), and TP=4 (N=4992, 10 KiB) in 1 pass!
+    const size_t swiglu_smem = (wg.N <= 24576) ? (static_cast<size_t>(wg.N) * sizeof(__nv_bfloat16)) : 0ULL;
+    k_fp8_fused_swiglu_to_row_fp8<<<M_pad, 256, swiglu_smem, stream>>>(
         st.d_c0, st.d_c1, st.d_sx, st.d_sw[g_sw], st.d_sw[u_sw],
         st.d_x_fp8, st.d_sx_alt, M, M_pad, wg.N, next_down_is_jangh);
     std::swap(st.d_sx, st.d_sx_alt);

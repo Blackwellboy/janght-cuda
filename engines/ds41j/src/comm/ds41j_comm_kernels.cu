@@ -1875,25 +1875,31 @@ void DirectComm::reduce_scatter_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat1
     stats_.allreduce_bytes += elems_per_rank + (elems_per_rank >> 5);
 }
 
-bool DirectComm::prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out) {
+bool DirectComm::prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out, bool bf16_direct) {
     out = RsFp8DirectSlot{};
-    if (elems_per_rank == 0 || (elems_per_rank & 2047ULL) != 0ULL || stream_capturing(stream)) return false;
-    const size_t s_pack = elems_per_rank + (elems_per_rank >> 5);
+    if (elems_per_rank == 0 || stream_capturing(stream)) return false;
+    if (bf16_direct) {
+        if ((elems_per_rank & 31ULL) != 0ULL) return false;
+    } else {
+        if ((elems_per_rank & 2047ULL) != 0ULL) return false;
+    }
+    const size_t s_pack = bf16_direct ? (elems_per_rank * sizeof(__nv_bfloat16)) : (elems_per_rank + (elems_per_rank >> 5));
     if (world_size_ == 2 && ring_bulk_ok()) {
         const size_t max_pack = buf_bytes_ & ~size_t{255};
         if (s_pack > max_pack) return false;
         const int slot = next_slot_ & 1;
         next_slot_ ^= 1;
         ++ring_expected_seq_;
-        out.active   = true;
-        out.world    = 2;
-        out.rank     = rank_;
-        out.slot     = slot;
-        out.send_cw  = static_cast<uint8_t*>(d_send_[slot]);
-        out.send_ccw = nullptr;
-        out.cur_e    = elems_per_rank;
-        out.s_pack   = s_pack;
-        out.s0_bytes = 0;
+        out.active      = true;
+        out.bf16_direct = bf16_direct;
+        out.world       = 2;
+        out.rank        = rank_;
+        out.slot        = slot;
+        out.send_cw     = static_cast<uint8_t*>(d_send_[slot]);
+        out.send_ccw    = nullptr;
+        out.cur_e       = elems_per_rank;
+        out.s_pack      = s_pack;
+        out.s0_bytes    = 0;
         return true;
     }
     if (world_size_ == 4 && is_roce_tp4() && ring_active_ && d_ring_ctrl_) {
@@ -1902,15 +1908,16 @@ bool DirectComm::prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t 
         const int slot = next_slot_ & 1;
         next_slot_ ^= 1;
         ++ring_expected_seq_;
-        out.active   = true;
-        out.world    = 4;
-        out.rank     = rank_;
-        out.slot     = slot;
-        out.send_cw  = static_cast<uint8_t*>(d_send_[slot]);
-        out.send_ccw = static_cast<uint8_t*>(d_tp4_send_ccw_[slot]);
-        out.cur_e    = elems_per_rank;
-        out.s_pack   = s_pack;
-        out.s0_bytes = (s_pack / 2ULL) & ~size_t{63};
+        out.active      = true;
+        out.bf16_direct = bf16_direct;
+        out.world       = 4;
+        out.rank        = rank_;
+        out.slot        = slot;
+        out.send_cw     = static_cast<uint8_t*>(d_send_[slot]);
+        out.send_ccw    = static_cast<uint8_t*>(d_tp4_send_ccw_[slot]);
+        out.cur_e       = elems_per_rank;
+        out.s_pack      = s_pack;
+        out.s0_bytes    = (s_pack / 2ULL) & ~size_t{63};
         return true;
     }
     return false;
@@ -1919,6 +1926,33 @@ bool DirectComm::prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t 
 void DirectComm::finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,
                                            const __nv_bfloat16* d_add_opt) {
     if (!info.active || info.cur_e == 0) return;
+    if (info.bf16_direct) {
+        const int red_grid = static_cast<int>(((info.cur_e + 3ULL) / 4ULL + 255ULL) / 256ULL);
+        if (info.world == 2) {
+            k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                static_cast<uint32_t>(info.slot), static_cast<uint32_t>(info.s_pack));
+            k_reduce_bf16_pair_ordered<<<red_grid, 256, 0, stream>>>(
+                d_out_shard, static_cast<const __nv_bfloat16*>(d_recv_[info.slot]), info.cur_e, rank_);
+        } else if (info.world == 4) {
+            k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(
+                nullptr, nullptr, 0, static_cast<CommRingCtrl*>(d_ring_ctrl_),
+                static_cast<uint32_t>(info.slot), static_cast<uint32_t>(info.s_pack), kRingOpRS4);
+            k_reduce_bf16_quad_ordered<<<red_grid, 256, 0, stream>>>(
+                d_out_shard,
+                static_cast<const __nv_bfloat16*>(d_tp4_recv_[info.slot][0]),
+                static_cast<const __nv_bfloat16*>(d_tp4_recv_[info.slot][1]),
+                static_cast<const __nv_bfloat16*>(d_tp4_recv_[info.slot][2]),
+                info.cur_e, rank_);
+        }
+        if (d_add_opt != nullptr) {
+            const size_t n_pairs = info.cur_e >> 1;
+            k_add_bf16_opt<<<static_cast<int>((n_pairs + 255ULL) / 256ULL), 256, 0, stream>>>(d_out_shard, d_add_opt, info.cur_e);
+        }
+        stats_.allreduce_calls++;
+        stats_.allreduce_bytes += info.s_pack;
+        return;
+    }
     const size_t red_th = info.cur_e >> 4;
     if (info.world == 2) {
         k_comm_ring_xchg_u4<<<1, 32, 0, stream>>>(

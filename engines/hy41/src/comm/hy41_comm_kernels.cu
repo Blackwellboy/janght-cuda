@@ -812,12 +812,12 @@ static inline bool use_prefill_ar_mxfp8() {
     return en;
 }
 
-static inline bool use_dp_rs_bf16() {
-    static const bool en = []() {
-        const char* e = std::getenv("HY41_DP_RS_BF16");
-        return (e && std::atoi(e) != 0);
-    }();
-    return en;
+static inline bool use_dp_rs_bf16(int world_size) {
+    const char* e = std::getenv("HY41_DP_RS_BF16");
+    if (e && *e) return std::atoi(e) != 0;
+    // Default exact 16-bit BF16 DP ReduceScatter on TP=2 (overlapped behind sh_dn_full_mx on comm_stream_!
+    // Eliminates TP=2 MXFP8 RS quantization drift at negligible wall-time cost; HY41_DP_RS_BF16=0 opts in).
+    return world_size == 2;
 }
 
 // DP-Prefill TP=4 MXFP8 ReduceScatter: scatter rank-destined MXFP8 slices into SendCw & SendCcw for kRingOpRS4!
@@ -1124,7 +1124,7 @@ void DirectComm::ring_reduce_scatter_bf16(
         return;
     }
     const bool capturing = stream_capturing(stream);
-    const bool use_bf16  = use_dp_rs_bf16() || (D > 1920) || ((D & 31) != 0);
+    const bool use_bf16  = use_dp_rs_bf16(world_size_) || (D > 1920) || ((D & 31) != 0);
     const size_t rb_mx   = mxfp8_row_bytes(D);
 
     if (is_roce_tp4()) {

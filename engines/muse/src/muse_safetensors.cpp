@@ -230,10 +230,11 @@ float f16_bits_to_f32(uint16_t b) {
 }
 
 void free_linear(LinearWeight& w) {
-    if (w.d_weight) cudaFree(w.d_weight);
-    if (w.d_scales) cudaFree(w.d_scales);
-    if (w.d_biases) cudaFree(w.d_biases);
-    if (w.d_zbias)  cudaFree(w.d_zbias);
+    if (w.d_weight)     cudaFree(w.d_weight);
+    if (w.d_scales)     cudaFree(w.d_scales);
+    if (w.d_biases)     cudaFree(w.d_biases);
+    if (w.d_zbias)      cudaFree(w.d_zbias);
+    if (w.d_fp8_row_sw) cudaFree(w.d_fp8_row_sw);
     w = LinearWeight{};
 }
 

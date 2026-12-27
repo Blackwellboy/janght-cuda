@@ -210,17 +210,18 @@ struct CommStats {
     bool     pcie_p2p_active = false;
 };
 
-// Wave 2K: Pre-reserved NIC staging slot for zero-copy fused MoE Combine -> MXFP8 RS2/RS4!
+// Wave 2K: Pre-reserved NIC staging slot for zero-copy fused MoE Combine -> MXFP8 / exact BF16 RS2/RS4!
 struct RsFp8DirectSlot {
-    bool     active   = false;
-    int      world    = 0;
-    int      rank     = 0;
-    int      slot     = 0;
-    uint8_t* send_cw  = nullptr;
-    uint8_t* send_ccw = nullptr;
-    size_t   cur_e    = 0;
-    size_t   s_pack   = 0;
-    size_t   s0_bytes = 0;
+    bool     active      = false;
+    bool     bf16_direct = false;
+    int      world       = 0;
+    int      rank        = 0;
+    int      slot        = 0;
+    uint8_t* send_cw     = nullptr;
+    uint8_t* send_ccw    = nullptr;
+    size_t   cur_e       = 0;
+    size_t   s_pack      = 0;
+    size_t   s0_bytes    = 0;
 };
 
 class DirectComm {
@@ -334,8 +335,8 @@ public:
     // 2x-smaller block-32 MXFP8 wire-compressed Reduce-Scatter for 2x & 4x Spark RoCEv2 prefill (optional fused + d_add_opt!)
     void reduce_scatter_bf16_fp8(const __nv_bfloat16* d_in, __nv_bfloat16* d_out_shard, size_t elems_per_rank, cudaStream_t stream,
                                  const __nv_bfloat16* d_add_opt = nullptr);
-    // Wave 2K: Direct-staged MXFP8 Reduce-Scatter (caller already wrote MXFP8 peer shards into send_cw/send_ccw!)
-    bool prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out);
+    // Wave 2K: Direct-staged MXFP8 / exact 16-bit BF16 Reduce-Scatter (caller wrote peer shards straight into send_cw/send_ccw!)
+    bool prepare_rs_bf16_fp8_direct(size_t elems_per_rank, cudaStream_t stream, RsFp8DirectSlot& out, bool bf16_direct = false);
     void finish_rs_bf16_fp8_direct(const RsFp8DirectSlot& info, __nv_bfloat16* d_out_shard, cudaStream_t stream,
                                    const __nv_bfloat16* d_add_opt = nullptr);
 

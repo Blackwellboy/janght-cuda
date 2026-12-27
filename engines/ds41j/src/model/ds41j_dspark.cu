@@ -86,9 +86,21 @@ void SkeletonSam::release() {
 
 void SkeletonSam::feed(const int32_t* tokens, int count) {
     if (!tokens || count <= 0) return;
-    hist_.reserve(hist_.size() + static_cast<size_t>(count));
+    const size_t new_n = hist_.size() + static_cast<size_t>(count);
+    hist_.reserve(new_n);
+    // Pre-reserve hash buckets once to avoid repeated rehash storms on 32K-1M prompts!
+    if (index4_.bucket_count() < new_n) index4_.reserve(new_n);
+    if (index3_.bucket_count() < new_n) index3_.reserve(new_n);
+    const size_t vocab_est = std::min<size_t>(new_n, 32768ULL);
+    if (tok_freq_.bucket_count() < vocab_est) tok_freq_.reserve(vocab_est);
     // Only populate Gap-Skeleton & Baker indices on trailing 4096 prompt tokens (0 bloat on 1M prompts!)
     const int gap_start = std::max(0, count - 4096);
+    const size_t gap_n = static_cast<size_t>(count - gap_start);
+    if (gap_n >= 4) {
+        if (index_lit2_.bucket_count() < gap_n)      index_lit2_.reserve(gap_n);
+        if (index_gap_.bucket_count()  < gap_n * 8)  index_gap_.reserve(gap_n * 8);
+        if (index_gap2_.bucket_count() < gap_n * 8)  index_gap2_.reserve(gap_n * 8);
+    }
     for (int i = 0; i < count; ++i) feed_one(tokens[i], i >= gap_start);
 }
 

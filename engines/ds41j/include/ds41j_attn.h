@@ -90,6 +90,7 @@ struct KvCheckpoint {
     std::vector<float>    carry_ckv_host;   // 3 * 512 F32 = 6 KiB
     std::vector<float>    carry_cscore_host;// 3 * 512 F32 = 6 KiB
     std::vector<uint16_t> final_norm_h_host;// optional [5120] BF16 (10 KiB) for 0-ULP exact 100% prompt replay!
+    int32_t               greedy_first_tok = -1; // optional 0-ULP cached greedy argmax for 0.00ms exact replay!
     std::vector<uint16_t> dspark_win_host;  // optional [3 * 128 * 512] BF16 (384 KiB) DSpark SWA snapshot on prompt end
     int                   dspark_win_last_pos = -1;
     int                   dspark_win_valid = 0;

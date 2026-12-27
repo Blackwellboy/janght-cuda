@@ -50,14 +50,17 @@ bool writes_slots(const ExpertProjWeights& gate, const ExpertProjWeights& down) 
 int stream_comm_, ev_moe_comb_[2], ev_ffn_rs_[2], direct, normal, bad;
 #define CUDA_CHECK(x)
 struct Comm {
-    bool prepare_rs_bf16_fp8_direct(size_t, int, comm::RsFp8DirectSlot& s) { s = {}; return s.active = true; }
+    bool is_roce_tp4() const { return true; }
+    bool ring_bulk_ok() const { return true; }
+    bool prepare_rs_bf16_fp8_direct(size_t, int, comm::RsFp8DirectSlot& s, bool = false) { s = {}; return s.active = true; }
     void finish_rs_bf16_fp8_direct(const comm::RsFp8DirectSlot& s, float*, int, void*) { ++direct; bad += !s.filled; }
     void reduce_scatter_bf16_fp8(float*, float*, size_t, int, void*) { ++normal; }
     void reduce_scatter_bf16(float*, float*, size_t, int) { ++normal; }
 } comm_;
 int main() {
-    float* d_branch_ = nullptr;
-    const bool own_shared = true, use_rs_fp8 = true;
+    float* d_branch_ = reinterpret_cast<float*>(static_cast<uintptr_t>(0x100000));
+    const bool own_shared = true;
+    for (bool use_rs_fp8 : {true, false})
     for (auto scheme : {ExpertScheme::Jangt, ExpertScheme::Jangh, ExpertScheme::Mxfp4})
         for (int W : {2, 4}) for (int M : {512, 4096, 16384}) for (int rank = 0; rank < W; ++rank) {
             const int M_h = M / 2, M_h_loc = M_h / W;

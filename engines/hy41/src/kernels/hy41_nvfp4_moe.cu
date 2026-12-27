@@ -1796,7 +1796,7 @@ void k_pack_moe_ag_nvfp4(
     float rmax = 0.0f;
     for (int k = lane; k < kLatentDim; k += 32) rmax = fmaxf(rmax, fabsf(__bfloat162float(xr[k])));
     rmax = warp_max(rmax);
-    float gs = (rmax > 1e-8f) ? (rmax / (6.0f * 448.0f)) : 1.0f;
+    float gs = (rmax > 1e-12f) ? (rmax / (6.0f * 448.0f)) : 1.0f;
     if (lane == 0) *dst_s2 = gs;
 
     constexpr int n_grp = kLatentDim >> 4; // 96 groups of 16

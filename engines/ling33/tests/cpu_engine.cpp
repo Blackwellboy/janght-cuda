@@ -138,6 +138,8 @@ void launch_ling33_moe(const B*, const int32_t*, const float*, const MoeProjWeig
 void launch_mxfp8_linear(Mxfp8Workspace&, const B* x, const Mxfp8Linear& w, const uint16_t*, B* y, int M, S) {
     if (w.N && w.K) for (int m = 0; m < M; ++m) std::memcpy(y + static_cast<size_t>(m) * w.N, x + static_cast<size_t>(m) * w.K, 16);
 }
+int mxfp8_autotune_shape_idx(Mxfp8Workspace&, const Mxfp8Linear&, B*, int, S) { return 0; }
+void mxfp8_install_shape_algo(Mxfp8Workspace&, int, int, int) {}
 // While drafts are checked the state stays as it was; the state after all of them goes to js, the inputs to save.
 static void kda(const B* in, float* st, float* js, B* save, B* out, int M, int h) {
     const int stride = 5 * h * kKdaHeadDim + h, dim = h * kKdaHeadDim;

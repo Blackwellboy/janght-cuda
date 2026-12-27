@@ -195,7 +195,7 @@ __device__ __forceinline__ void emit_warp32_nvfp4_swz(
     am16 = fmaxf(am16, __shfl_xor_sync(0xffffffffu, am16, 4));
     am16 = fmaxf(am16, __shfl_xor_sync(0xffffffffu, am16, 2));
     am16 = fmaxf(am16, __shfl_xor_sync(0xffffffffu, am16, 1));
-    constexpr float kActGs = 0.0625f;
+    constexpr float kActGs = ds41j::kernels::kNvfp4ActGScale;
     const float bs_f = fminf(448.0f, fmaxf(1e-6f, am16 * (1.0f / (6.0f * kActGs))));
     const uint8_t bs8 = f32_to_fp8_e4m3(bs_f);
     const float bs_q = fp8_e4m3_f32(bs8);
@@ -6501,42 +6501,41 @@ k_csa2_sparse_flash_attn_nvf4(
             const uint4 v0 = *reinterpret_cast<const uint4*>(&s_ep[h][lane * 16 + 0]);
             const uint4 v1 = *reinterpret_cast<const uint4*>(&s_ep[h][lane * 16 + 8]);
             const float am16_raw = fmaxf(bf16x8_maxabs(v0), bf16x8_maxabs(v1));
+            const int h_abs      = h_ep_base + h;
+            if (out_fp8 && out_sc && out_swz_fmt == 2) {
+                // Quantize exact BF16 FlashAttention output directly to NVFP4 (zero BF16->MXFP8->BF16 double-quant!)
+                constexpr float kActGs = ds41j::kernels::kNvfp4ActGScale;
+                const float bs_f   = fminf(448.0f, fmaxf(1e-6f, am16_raw * (1.0f / (6.0f * kActGs))));
+                const uint8_t bs8  = f32_to_fp8_e4m3(bs_f);
+                const float bs_q   = fp8_e4m3_f32(bs8);
+                const float inv4   = (bs_q > 0.0f) ? (1.0f / (bs_q * kActGs)) : 0.0f;
+                const uint2 pk     = make_uint2(bf16x8_to_e2m1x8(v0, inv4), bf16x8_to_e2m1x8(v1, inv4));
+                const int grp      = h_abs >> 3;
+                const int hl       = h_abs & 7;
+                st_cs_u2(out_fp8 + (static_cast<size_t>(grp) * M + m_ep) * 2048ULL + hl * 256ULL + lane * 8, pk);
+                const uint32_t b0  = static_cast<uint32_t>(bs8);
+                const uint32_t b1  = __shfl_down_sync(0xffffffffu, b0, 1);
+                const uint32_t b2  = __shfl_down_sync(0xffffffffu, b0, 2);
+                const uint32_t b3  = __shfl_down_sync(0xffffffffu, b0, 3);
+                if ((lane & 3) == 0) {
+                    st_cs_u32(out_sc + static_cast<size_t>(grp) * m_pad * 256ULL +
+                              swz128x4_offset_attn(m_ep, hl * 32 + lane, 256),
+                              b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                }
+                if (out) {
+                    const size_t hb = ((BM_HEADS == 64) ? (static_cast<size_t>(m_ep) << 6) : (static_cast<size_t>(m_ep) * heads_local)) + h_abs;
+                    st_cs_u4(out + hb * kHeadDim + lane * 16 + 0, v0);
+                    st_cs_u4(out + hb * kHeadDim + lane * 16 + 8, v1);
+                }
+                continue;
+            }
             const float am32     = fmaxf(am16_raw, __shfl_xor_sync(0xffffffffu, am16_raw, 1));
             const uint8_t sc_u8  = ceil_pow2_u8(fmaxf(am32, 1e-4f) * (1.0f / 448.0f));
             const float inv_sc   = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
             const uint2 q_lo     = q_bf16x8_to_fp8x8(v0, inv_sc);
             const uint2 q_hi     = q_bf16x8_to_fp8x8(v1, inv_sc);
-            const int h_abs      = h_ep_base + h;
             if (out_fp8 && out_sc) {
-                if (out_swz_fmt == 2) {
-                    const float sc_f   = ue8m0_f32(sc_u8);
-                    const uint4 bf0    = dq_fp8x8_to_bf16x8(q_lo, sc_f);
-                    const uint4 bf1    = dq_fp8x8_to_bf16x8(q_hi, sc_f);
-                    const float am16   = fmaxf(bf16x8_maxabs(bf0), bf16x8_maxabs(bf1));
-                    constexpr float kActGs = 0.0625f;
-                    const float bs_f   = fminf(448.0f, fmaxf(1e-6f, am16 * (1.0f / (6.0f * kActGs))));
-                    const uint8_t bs8  = f32_to_fp8_e4m3(bs_f);
-                    const float bs_q   = fp8_e4m3_f32(bs8);
-                    const float inv4   = (bs_q > 0.0f) ? (1.0f / (bs_q * kActGs)) : 0.0f;
-                    const uint2 pk     = make_uint2(bf16x8_to_e2m1x8(bf0, inv4), bf16x8_to_e2m1x8(bf1, inv4));
-                    const int grp      = h_abs >> 3;
-                    const int hl       = h_abs & 7;
-                    st_cs_u2(out_fp8 + (static_cast<size_t>(grp) * M + m_ep) * 2048ULL + hl * 256ULL + lane * 8, pk);
-                    const uint32_t b0  = static_cast<uint32_t>(bs8);
-                    const uint32_t b1  = __shfl_down_sync(0xffffffffu, b0, 1);
-                    const uint32_t b2  = __shfl_down_sync(0xffffffffu, b0, 2);
-                    const uint32_t b3  = __shfl_down_sync(0xffffffffu, b0, 3);
-                    if ((lane & 3) == 0) {
-                        st_cs_u32(out_sc + static_cast<size_t>(grp) * m_pad * 256ULL +
-                                  swz128x4_offset_attn(m_ep, hl * 32 + lane, 256),
-                                  b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-                    }
-                    if (out) {
-                        const size_t hb = ((BM_HEADS == 64) ? (static_cast<size_t>(m_ep) << 6) : (static_cast<size_t>(m_ep) * heads_local)) + h_abs;
-                        st_cs_u4(out + hb * kHeadDim + lane * 16 + 0, bf0);
-                        st_cs_u4(out + hb * kHeadDim + lane * 16 + 8, bf1);
-                    }
-                } else {
+                {
                     const uint4 fp8_u4 = make_uint4(q_lo.x, q_lo.y, q_hi.x, q_hi.y);
                     if (out_swz_fmt == 1) {
                         const int grp = h_abs >> 3;

@@ -96,7 +96,11 @@ struct MxFp8Linear {
     const uint8_t*  w_nvfp4 = nullptr;      // [N, K/2] packed E2M1 nibbles (lo=even k, hi=odd k)
     const uint8_t*  s_nvfp4 = nullptr;      // [N_pad, K/16_pad] 128x4 swizzled E4M3 scales
     float           nvfp4_gscale = 0.0f;    // Global FP32 scale factor for cuBLASLt NVFP4
-    bool valid() const noexcept { return weight != nullptr && scales_raw != nullptr && N > 0 && K > 0; }
+    bool valid() const noexcept {
+        return N > 0 && K > 0 &&
+               ((weight != nullptr && scales_raw != nullptr) ||
+                (w_nvfp4 != nullptr && s_nvfp4 != nullptr));
+    }
 };
 
 struct AffineLinear {

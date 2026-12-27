@@ -61,6 +61,9 @@ struct LinearWeight {
     // Pre-computed zero-centered bias b_tilde = bias + (1 << (bits-1)) * scale (FP16/BF16 or F32)
     // Folded once at load time so INT8 Tensor Core & DP4A inner loops never add z*scale!
     void*       d_zbias    = nullptr; // bf16* [N, sb_stride] (Affine only)
+    // Optional pre-synced full-row FP8 E4M3 scale (max_ranks(row_amax) / 448.0f) for row-parallel
+    // weights (o_proj / down_proj) -> eliminates Pass 1 in dequant AND ensures TP=1 == TP=2 == TP=4!
+    float*      d_fp8_row_sw = nullptr;
 
     size_t      gpu_bytes  = 0;
 };

@@ -189,6 +189,9 @@ void fp8_prefill_invalidate_x_cache();
 void fp8_prefill_prefetch_weight(const LinearWeight& w, cudaStream_t main_stream);
 void fp8_prefill_get_x_buf(int M, int K, void** out_x_fp8, float** out_sx, int* out_M_pad);
 void fp8_prefill_mark_x_ready(const __nv_bfloat16* tag_ptr, int M, int K, bool is_h32);
+void fp8_prefill_compute_affine_row_amax(const LinearWeight& w, float* d_out_amax, cudaStream_t stream);
+int  fp8_prefill_autotune_shape_idx(int N, int K, int tune_m, cudaStream_t stream);
+void fp8_prefill_install_shape_algo(int N, int K, int algo_idx);
 
 // Raw unscaled FP8 cuBLASLt output descriptor for zero-d_o fused distributed AllReduce!
 struct Fp8PrefillRaw {

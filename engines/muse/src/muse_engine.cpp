@@ -202,6 +202,89 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
         return false;
     }
 
+    // 7. Sync full-row FP8 scales for row-parallel o_proj/down_proj (eliminates TP1-vs-TP2 weight scale
+    //    drift & skips Pass-1 amax scan in dequant!) + Rank-0 deterministic cuBLASLt autotune consensus!
+    if (kernels::fp8_prefill_enabled() && !weights_.layers.empty()) {
+        std::vector<LinearWeight*> rp_weights;
+        rp_weights.reserve(weights_.layers.size() * 2);
+        for (auto& l : weights_.layers) {
+            if (l.o_proj.kind == QuantKind::Affine)    rp_weights.push_back(&l.o_proj);
+            if (l.down_proj.kind == QuantKind::Affine) rp_weights.push_back(&l.down_proj);
+        }
+        if (!rp_weights.empty()) {
+            const size_t n_w = rp_weights.size();
+            const size_t tot_floats = n_w * static_cast<size_t>(h);
+            float* d_tmp_am = nullptr;
+            MUSE_CUDA_CHECK(cudaMalloc(&d_tmp_am, tot_floats * sizeof(float)));
+            for (size_t i = 0; i < n_w; ++i) {
+                kernels::fp8_prefill_compute_affine_row_amax(*rp_weights[i], d_tmp_am + i * h, stream_);
+            }
+            std::vector<float> h_loc(tot_floats);
+            MUSE_CUDA_CHECK(cudaMemcpyAsync(h_loc.data(), d_tmp_am, tot_floats * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            MUSE_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            cudaFree(d_tmp_am);
+
+            std::vector<float> h_sw(tot_floats);
+            if (comm_.is_distributed()) {
+                const int ws = opts_.world_size;
+                std::vector<float> h_all_one(static_cast<size_t>(ws) * h);
+                for (size_t i = 0; i < n_w; ++i) {
+                    const float* src_i = h_loc.data() + i * h;
+                    float* dst_i       = h_sw.data()  + i * h;
+                    if (comm_.allgather_small(src_i, h_all_one.data(), static_cast<size_t>(h) * sizeof(float))) {
+                        for (int j = 0; j < h; ++j) {
+                            float mx = h_all_one[j];
+                            for (int r = 1; r < ws; ++r) mx = std::max(mx, h_all_one[static_cast<size_t>(r) * h + j]);
+                            dst_i[j] = (mx > 1e-12f) ? (mx * (1.0f / 448.0f)) : 1.0f;
+                        }
+                    } else {
+                        for (int j = 0; j < h; ++j) dst_i[j] = (src_i[j] > 1e-12f) ? (src_i[j] * (1.0f / 448.0f)) : 1.0f;
+                    }
+                }
+            } else {
+                for (size_t j = 0; j < tot_floats; ++j) h_sw[j] = (h_loc[j] > 1e-12f) ? (h_loc[j] * (1.0f / 448.0f)) : 1.0f;
+            }
+            for (size_t i = 0; i < n_w; ++i) {
+                MUSE_CUDA_CHECK(cudaMalloc(&rp_weights[i]->d_fp8_row_sw, static_cast<size_t>(h) * sizeof(float)));
+                MUSE_CUDA_CHECK(cudaMemcpyAsync(rp_weights[i]->d_fp8_row_sw, h_sw.data() + i * h,
+                                                static_cast<size_t>(h) * sizeof(float), cudaMemcpyHostToDevice, stream_));
+            }
+            MUSE_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+
+        // Autotune unique (N, K) FP8 shapes once on Rank 0 and broadcast winning algo indices!
+        const auto& l0 = weights_.layers[0];
+        std::vector<std::pair<int, int>> shapes;
+        auto add_sh = [&](const LinearWeight& w) {
+            if (w.N <= 0 || w.K <= 0 || (w.N & 15) != 0 || (w.K & 15) != 0) return;
+            for (const auto& s : shapes) if (s.first == w.N && s.second == w.K) return;
+            shapes.emplace_back(w.N, w.K);
+        };
+        add_sh(l0.q_proj); add_sh(l0.agate_proj); add_sh(l0.k_proj); add_sh(l0.v_proj);
+        add_sh(l0.o_proj); add_sh(l0.gate_proj);  add_sh(l0.down_proj);
+        if (!shapes.empty()) {
+            const int cnt = static_cast<int>(shapes.size());
+            const int tune_m = std::min(2048, max_chunk_);
+            std::vector<int32_t> my_idx(cnt, 0), chosen(cnt, 0);
+            if (!comm_.is_distributed() || opts_.rank == 0) {
+                for (int i = 0; i < cnt; ++i) {
+                    my_idx[i] = kernels::fp8_prefill_autotune_shape_idx(shapes[i].first, shapes[i].second, tune_m, stream_);
+                }
+            }
+            if (comm_.is_distributed()) {
+                std::vector<int32_t> all_idx(static_cast<size_t>(opts_.world_size) * cnt, 0);
+                if (comm_.allgather_small(my_idx.data(), all_idx.data(), static_cast<size_t>(cnt) * sizeof(int32_t))) {
+                    std::copy(all_idx.begin(), all_idx.begin() + cnt, chosen.begin());
+                }
+            } else {
+                chosen = my_idx;
+            }
+            for (int i = 0; i < cnt; ++i) {
+                kernels::fp8_prefill_install_shape_algo(shapes[i].first, shapes[i].second, chosen[i]);
+            }
+        }
+    }
+
     initialized_ = true;
     size_t free_b = 0, tot_b = 0;
     cudaMemGetInfo(&free_b, &tot_b);

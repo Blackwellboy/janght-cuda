@@ -154,9 +154,11 @@ private:
         // Exact 0-ULP Prefix Cache checkpoints (SWA ring + odd carry)
         std::vector<attn::KvCheckpoint> checkpoints;
         std::vector<uint16_t> exact_replay_h; // non-empty => 100% prompt replay (run lm_head only -> ~2ms TTFT!)
+        int32_t exact_replay_greedy_tok = -1; // >=0 => 0-ULP cached greedy argmax (skip lm_head + RoCE sync!)
 
         // Speculative decoding state
         dspark::SkeletonSam sam;
+        bool sam_seeded = false;              // lazy-seeded on first Decode step (saves ~18ms CPU on 32K TTFT!)
         dspark::AdaptiveDepthController adapt;
         ThinkLoopGuard think_loop;
         bool think_off = false;      // the prompt ends with thinking closed (the chat template's way to switch it off)

@@ -606,10 +606,26 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_eng_mask_pin, 16 * sizeof(uint8_t), cudaHostAllocDefault));
 
     // 7. Pre-warm Blackwell cuBLASLt MXFP8 + cuBLAS StridedBatched algos (eliminates ~170ms first-prefill stall!)
+    //    On distributed TP=2/TP=4, Rank 0 tunes and broadcasts winning algo indices so every rank executes
+    //    identical REDUCTION_SCHEME_NONE kernels (zero cross-rank autotune drift!).
     if (want_mxfp8) {
-        kernels::prewarm_cublaslt_mxfp8(
-            ws_->mx_ws, weights_, ws_->d_eng_keys,
-            static_cast<size_t>(max_m) * 4 * kHidden * sizeof(__nv_bfloat16), stream_);
+        constexpr int kMaxPrewarm = 48;
+        int32_t my_idx[kMaxPrewarm]{};
+        int cnt = 0;
+        const size_t tmp_b = static_cast<size_t>(max_m) * 4 * kHidden * sizeof(__nv_bfloat16);
+        if (cfg_.world_size <= 1 || cfg_.rank == 0) {
+            kernels::prewarm_cublaslt_mxfp8(
+                ws_->mx_ws, weights_, ws_->d_eng_keys, tmp_b, stream_,
+                my_idx, kMaxPrewarm, &cnt, /*tune_here=*/true);
+        }
+        if (cfg_.world_size > 1) {
+            int32_t all_idx[comm::kMaxWorld * kMaxPrewarm]{};
+            if (comm_.allgather_small(my_idx, all_idx, sizeof(my_idx)) && cfg_.rank != 0) {
+                kernels::prewarm_cublaslt_mxfp8(
+                    ws_->mx_ws, weights_, ws_->d_eng_keys, tmp_b, stream_,
+                    all_idx, kMaxPrewarm, &cnt, /*tune_here=*/false);
+            }
+        }
     }
     {
         float alpha = 1.0f, beta = 0.0f;

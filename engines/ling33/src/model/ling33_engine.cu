@@ -192,6 +192,48 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
 
     if (!dspark_init(err)) return false;
 
+    // Startup deterministic cuBLASLt MXFP8 autotuning: Rank 0 benchmarks the unique dense shapes
+    // once and shares winning algo indices over exchange_small so TP=2 ranks always match!
+    {
+        std::vector<const Mxfp8Linear*> uniq;
+        auto add_w = [&](const Mxfp8Linear& w) {
+            if (!w.data || !w.scales || (w.N & 15) != 0 || (w.K & 31) != 0) return;
+            for (const auto* u : uniq) if (u->N == w.N && u->K == w.K) return;
+            uniq.push_back(&w);
+        };
+        for (int i = 0; i < kNumLayers; ++i) {
+            const auto& lw = weights_.layers[i];
+            if (!lw.is_mla) { add_w(lw.kda.qkvfgb_fp8); add_w(lw.kda.o_proj_fp8); }
+            else { add_w(lw.mla.qkvg_fp8); add_w(lw.mla.idx_wq_b_fp8); add_w(lw.mla.q_b_fp8); add_w(lw.mla.dense_fp8); }
+            add_w(lw.mlp_gu_fp8); add_w(lw.mlp_dn_fp8);
+        }
+        const int cnt = static_cast<int>(uniq.size());
+        if (cnt > 0 && mc >= 64) {
+            std::vector<int32_t> my_idx(cnt, 0), peer_idx(cnt, 0);
+            const size_t qkv_cap = static_cast<size_t>(mc) * qkvfgb_n;
+            if (cfg_.world_size <= 1 || cfg_.rank == 0) {
+                const int max_k_ws = std::max(3 * kHidden, weights_.kda_dim_loc);
+                const int tm_cap   = std::min(512, mc);
+                cudaMemsetAsync(mxfp8_ws_.d_act_fp8, 0, static_cast<size_t>(tm_cap) * max_k_ws, stream_);
+                cudaMemsetAsync(mxfp8_ws_.d_act_sc, 127,
+                                static_cast<size_t>((tm_cap + 127) & ~127) * (((max_k_ws >> 5) + 3) & ~3), stream_);
+                for (int i = 0; i < cnt; ++i) {
+                    const int max_fit = static_cast<int>(qkv_cap / std::max(1, uniq[i]->N));
+                    const int tm = std::min(tm_cap, max_fit) & ~15;
+                    if (tm >= 64) {
+                        my_idx[i] = kernels::mxfp8_autotune_shape_idx(mxfp8_ws_, *uniq[i], ws_->d_kda_qkv, tm, stream_);
+                    }
+                }
+            }
+            if (cfg_.world_size > 1 && comm_.exchange_small(my_idx.data(), peer_idx.data(), static_cast<size_t>(cnt) * sizeof(int32_t))) {
+                if (cfg_.rank != 0) my_idx = peer_idx;
+            }
+            for (int i = 0; i < cnt; ++i) {
+                kernels::mxfp8_install_shape_algo(mxfp8_ws_, uniq[i]->N, uniq[i]->K, my_idx[i]);
+            }
+        }
+    }
+
     reset_sequence();
     return true;
 }

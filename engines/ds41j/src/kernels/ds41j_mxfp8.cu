@@ -2018,11 +2018,11 @@ static bool run_cublaslt_mxfp8(
 // ============================================================================
 // 2B. Blackwell sm_121a 345-TFLOPS NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3)
 //     Dense Prefill Shadow Builder, Hardware PTX E2M1 Quantizers & Autotuned cuBLASLt
-//     - Fixed M-independent activation scale (gX = 1/16) + REDUCTION_SCHEME_NONE ->
-//       100% 0-ULP Prefix Cache M-invariance across ALL M > 0!
+//     - Fixed M-independent activation scale (gX = 1/4, ceiling 672.0) + canonical
+//       power-of-2 weight scale (1/64, ceiling 42.0) + REDUCTION_SCHEME_NONE ->
+//       100% 0-ULP Prefix Cache M-invariance & bit-identical TP1==TP2==TP4==full_attn!
 //     - Zero register spills on BOTH sm_120a and sm_121a!
 // ============================================================================
-constexpr float kNvfp4ActGScale = 0.0625f; // 1/16 -> E4M3 block scales cover [0.00073 .. 168.0]
 
 __device__ __forceinline__ uint32_t cvt_f32x2_e2m1x2(float v_lo, float v_hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -2480,9 +2480,11 @@ static bool run_cublaslt_nvfp4(
                 if (ev1) cudaEventDestroy(ev1);
             }
         }
-        // Always cache so every M (prefix & suffix) runs the EXACT same REDUCTION_SCHEME_NONE algo (0-ULP Prefix Cache!)
-        std::lock_guard<std::mutex> lk(g_lt_cache_mu);
-        if (g_nvfp4_algo_cache.size() < 4096) g_nvfp4_algo_cache[key] = entry;
+        // Only cache the autotuned result when M >= 256 so a short warmup never locks in slow heurs[0]!
+        if (!entry.valid || M >= 256) {
+            std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+            if (g_nvfp4_algo_cache.size() < 4096) g_nvfp4_algo_cache[key] = entry;
+        }
     }
 
     bool ok = false;
@@ -2626,19 +2628,26 @@ size_t mxfp8_nvfp4_s_bytes(int N, int K) {
 
 float mxfp8_build_nvfp4_shadow_gpu(const uint8_t* w_fp8, const uint8_t* sc_raw,
                                    uint8_t* d_w_nvfp4, uint8_t* d_s_nvfp4, int N, int K, cudaStream_t s) {
-    unsigned int* d_amax = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_amax, sizeof(unsigned int)));
-    CUDA_CHECK(cudaMemsetAsync(d_amax, 0, sizeof(unsigned int), s));
-    const size_t n_blk32 = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
-    const int g_am = static_cast<int>(std::min<size_t>(512ULL, (n_blk32 + 255ULL) / 256ULL));
-    k_mxfp8_weight_amax<<<std::max(1, g_am), 256, 0, s>>>(w_fp8, sc_raw, N, K, d_amax);
-    unsigned int h_amax_u = 0u;
-    CUDA_CHECK(cudaMemcpyAsync(&h_amax_u, d_amax, sizeof(unsigned int), cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaStreamSynchronize(s));
-    cudaFree(d_amax);
-    float amax = 0.0f;
-    std::memcpy(&amax, &h_amax_u, sizeof(float));
-    const float gscale = (amax > 1e-8f) ? (amax / (6.0f * 256.0f)) : (1.0f / (6.0f * 256.0f));
+    static const bool dyn_wscale = []() {
+        const char* e = std::getenv("DS41J_NVFP4_DYN_WSCALE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    float gscale = kNvfp4WeightGScale;
+    if (dyn_wscale) {
+        unsigned int* d_amax = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_amax, sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(d_amax, 0, sizeof(unsigned int), s));
+        const size_t n_blk32 = static_cast<size_t>(N) * static_cast<size_t>(K >> 5);
+        const int g_am = static_cast<int>(std::min<size_t>(512ULL, (n_blk32 + 255ULL) / 256ULL));
+        k_mxfp8_weight_amax<<<std::max(1, g_am), 256, 0, s>>>(w_fp8, sc_raw, N, K, d_amax);
+        unsigned int h_amax_u = 0u;
+        CUDA_CHECK(cudaMemcpyAsync(&h_amax_u, d_amax, sizeof(unsigned int), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        cudaFree(d_amax);
+        float amax = 0.0f;
+        std::memcpy(&amax, &h_amax_u, sizeof(float));
+        gscale = (amax > 1e-8f) ? (amax / (6.0f * 256.0f)) : (1.0f / (6.0f * 256.0f));
+    }
 
     const int n_pad = (N + 127) & ~127;
     const int kb16 = K >> 4;
@@ -2647,6 +2656,122 @@ float mxfp8_build_nvfp4_shadow_gpu(const uint8_t* w_fp8, const uint8_t* sc_raw,
     k_build_nvfp4_from_mxfp8<<<static_cast<int>((tot_th + 255ULL) / 256ULL), 256, 0, s>>>(
         w_fp8, sc_raw, d_w_nvfp4, d_s_nvfp4, N, K, n_pad, kb16, kb16_pad, gscale);
     return gscale;
+}
+
+static bool query_lt_heuristics(
+    cublasLtHandle_t lt, size_t ws_bytes, const LtTuneShape& sh,
+    cublasLtMatmulDesc_t& opDesc, cublasLtMatrixLayout_t& aDesc,
+    cublasLtMatmulHeuristicResult_t* heurs, int max_h, int& returned
+) {
+    returned = 0;
+    if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    cublasLtMatmulMatrixScale_t sm = sh.is_nvfp4 ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+                                                 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
+    cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
+    const cudaDataType_t dtype = sh.is_nvfp4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+    const int canon_m = sh.is_nvfp4 ? 8192 : 2048;
+    cublasLtMatrixLayout_t bCanon = nullptr, cCanon = nullptr;
+    cublasLtMatrixLayoutCreate(&aDesc,  dtype,       sh.K, sh.N,   sh.K);
+    cublasLtMatrixLayoutCreate(&bCanon, dtype,       sh.K, canon_m, sh.lda);
+    cublasLtMatrixLayoutCreate(&cCanon, CUDA_R_16BF, sh.N, canon_m, sh.ldc);
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+    uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
+    cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bCanon, cCanon, cCanon, pref, max_h, heurs, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
+    cublasLtMatrixLayoutDestroy(cCanon);
+    cublasLtMatrixLayoutDestroy(bCanon);
+    return (hst == CUBLAS_STATUS_SUCCESS && returned > 0);
+}
+
+int mxfp8_autotune_shape_idx(MxFp8Workspace& ws, const LtTuneShape& sh,
+                             const uint8_t* w_data, const uint8_t* w_sc,
+                             __nv_bfloat16* c_scratch, int tune_m, cudaStream_t s) {
+    if (!ws.lt_handle || !w_data || !w_sc || !c_scratch || tune_m < 64) return 0;
+    const uint8_t* x_data = sh.is_nvfp4 ? ws.d_x_nvfp4 : ws.d_x_fp8;
+    const uint8_t* x_sc   = sh.is_nvfp4 ? ws.d_x_nvfp4_sc : ws.d_x_sc_swz;
+    if (!x_data || !x_sc) return 0;
+
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr;
+    const int max_h = sh.is_nvfp4 ? 8 : 16;
+    cublasLtMatmulHeuristicResult_t heurs[16]{};
+    int returned = 0;
+    if (!query_lt_heuristics(ws.lt_handle, ws.cublas_ws_bytes, sh, opDesc, aDesc, heurs, max_h, returned)) {
+        if (aDesc) cublasLtMatrixLayoutDestroy(aDesc);
+        if (opDesc) cublasLtMatmulDescDestroy(opDesc);
+        return 0;
+    }
+    int best_idx = 0;
+    if (returned > 1) {
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_sc, sizeof(w_sc));
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_sc, sizeof(x_sc));
+        const cudaDataType_t dtype = sh.is_nvfp4 ? CUDA_R_4F_E2M1 : CUDA_R_8F_E4M3;
+        cublasLtMatrixLayout_t bDesc = nullptr, cDesc = nullptr;
+        cublasLtMatrixLayoutCreate(&bDesc, dtype,       sh.K, tune_m, sh.lda);
+        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF, sh.N, tune_m, sh.ldc);
+        const float alpha = sh.is_nvfp4 ? (kNvfp4ActGScale * kNvfp4WeightGScale) : 1.0f;
+        const float beta  = 0.0f;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+            float best_ms = 1e30f;
+            for (int ai = 0; ai < returned; ++ai) {
+                if (cublasLtMatmul(ws.lt_handle, opDesc, &alpha, w_data, aDesc, x_data, bDesc, &beta,
+                                   c_scratch, cDesc, c_scratch, cDesc, &heurs[ai].algo,
+                                   ws.d_cublas_ws, ws.cublas_ws_bytes, s) != CUBLAS_STATUS_SUCCESS) continue;
+                if (cudaStreamSynchronize(s) != cudaSuccess) continue;
+                cudaEventRecord(ev0, s);
+                cublasStatus_t s1 = cublasLtMatmul(ws.lt_handle, opDesc, &alpha, w_data, aDesc, x_data, bDesc, &beta,
+                                                   c_scratch, cDesc, c_scratch, cDesc, &heurs[ai].algo,
+                                                   ws.d_cublas_ws, ws.cublas_ws_bytes, s);
+                cublasStatus_t s2 = cublasLtMatmul(ws.lt_handle, opDesc, &alpha, w_data, aDesc, x_data, bDesc, &beta,
+                                                   c_scratch, cDesc, c_scratch, cDesc, &heurs[ai].algo,
+                                                   ws.d_cublas_ws, ws.cublas_ws_bytes, s);
+                cudaEventRecord(ev1, s);
+                if (s1 != CUBLAS_STATUS_SUCCESS || s2 != CUBLAS_STATUS_SUCCESS) continue;
+                if (cudaEventSynchronize(ev1) != cudaSuccess) continue;
+                float ms = 0.0f;
+                if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.0f && ms < best_ms) {
+                    best_ms = ms;
+                    best_idx = ai;
+                }
+            }
+        }
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        cublasLtMatrixLayoutDestroy(cDesc);
+        cublasLtMatrixLayoutDestroy(bDesc);
+    }
+    cublasLtMatrixLayoutDestroy(aDesc);
+    cublasLtMatmulDescDestroy(opDesc);
+    return best_idx;
+}
+
+void mxfp8_install_shape_algo(MxFp8Workspace& ws, const LtTuneShape& sh, int algo_idx) {
+    if (!ws.lt_handle) return;
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr;
+    const int max_h = sh.is_nvfp4 ? 8 : 16;
+    cublasLtMatmulHeuristicResult_t heurs[16]{};
+    int returned = 0;
+    if (query_lt_heuristics(ws.lt_handle, ws.cublas_ws_bytes, sh, opDesc, aDesc, heurs, max_h, returned)) {
+        const int idx = (algo_idx >= 0 && algo_idx < returned) ? algo_idx : 0;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        LtAlgoKey key{dev, sh.N, sh.K, sh.lda, sh.ldc};
+        LtAlgoEntry entry{true, heurs[idx].algo};
+        std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+        auto& cache = sh.is_nvfp4 ? g_nvfp4_algo_cache : g_lt_algo_cache;
+        if (cache.size() < 4096) cache[key] = entry;
+    }
+    if (aDesc) cublasLtMatrixLayoutDestroy(aDesc);
+    if (opDesc) cublasLtMatmulDescDestroy(opDesc);
 }
 
 void mxfp4_to_nvfp4_128x4_gpu(const uint8_t* in_fp4, const uint8_t* in_sc_ue8m0,
@@ -2727,7 +2852,7 @@ static bool mxfp8_linear_keeps_x(
     }
 
     // Blackwell cuBLASLt native VEC32_UE8M0 Tensor Core GEMM (~490+ TFLOPS!)
-    if (w.scales_swz != nullptr && static_cast<size_t>(M) <= ws.max_M && static_cast<size_t>(w.K) <= ws.max_K) {
+    if (w.weight != nullptr && w.scales_swz != nullptr && static_cast<size_t>(M) <= ws.max_M && static_cast<size_t>(w.K) <= ws.max_K) {
         if (!x_already_quantized) {
             mxfp8_quantize_act(x, ws.d_x_fp8, ws.d_x_sc_swz, M, w.K, s);
         }
@@ -2736,6 +2861,10 @@ static bool mxfp8_linear_keeps_x(
                                y, M, w.N, w.K, w.K, w.N, s)) {
             return true;
         }
+    }
+
+    if (w.weight == nullptr || w.scales_raw == nullptr) {
+        die("mxfp8_linear fell past NVFP4 on NVFP4-only weight (M=%d N=%d K=%d)", M, w.N, w.K);
     }
 
     for (int off = 0; off < M; off += 16) {

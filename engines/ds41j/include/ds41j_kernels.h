@@ -89,6 +89,25 @@ size_t mxfp8_swizzled_scale_bytes(int N, int K);
 void   mxfp8_swizzle_scales_gpu(const uint8_t* d_raw, uint8_t* d_swz, int N, int K, cudaStream_t s);
 
 // Optional DGX Spark UMA Blackwell 345-TFLOPS NVFP4 (VEC16_UE4M3) dense prefill shadow API (0 B on RTX PRO)
+// Fixed M-independent activation scale (1/4 -> E4M3 covers [0.0029..672.0]) and canonical power-of-2 weight
+// scale (1/64 -> E4M3 covers [0.00018..42.0]) guarantee 0-ULP Prefix Cache M-invariance AND bit-identical
+// NVFP4 weights across TP=1, TP=2, TP=4, and DP-Heads full_attn_!
+inline constexpr float kNvfp4ActGScale    = 0.25f;
+inline constexpr float kNvfp4WeightGScale = 0.015625f;
+
+struct LtTuneShape {
+    int  N;
+    int  K;
+    int  lda;
+    int  ldc;
+    bool is_nvfp4;
+};
+
+int    mxfp8_autotune_shape_idx(MxFp8Workspace& ws, const LtTuneShape& sh,
+                                const uint8_t* w_data, const uint8_t* w_sc,
+                                __nv_bfloat16* c_scratch, int tune_m, cudaStream_t s);
+void   mxfp8_install_shape_algo(MxFp8Workspace& ws, const LtTuneShape& sh, int algo_idx);
+
 size_t mxfp8_nvfp4_w_bytes(int N, int K);
 size_t mxfp8_nvfp4_s_bytes(int N, int K);
 float  mxfp8_build_nvfp4_shadow_gpu(const uint8_t* w_fp8, const uint8_t* sc_raw,

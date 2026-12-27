@@ -363,7 +363,11 @@ void prewarm_cublaslt_mxfp8(
     const ModelWeights& weights,
     __nv_bfloat16* d_tmp_out,
     size_t tmp_out_bytes,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t* io_algo_indices = nullptr,
+    int max_algo_indices = 0,
+    int* out_count = nullptr,
+    bool tune_here = true);
 
 void build_f32_to_bf16_gpu(
     const float* d_src, __nv_bfloat16* d_dst, size_t n, cudaStream_t stream);

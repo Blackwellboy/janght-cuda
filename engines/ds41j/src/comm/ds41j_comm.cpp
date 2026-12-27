@@ -1103,10 +1103,10 @@ struct Rail {
         return true;
     }
 
-    bool wait_recv(bool drain_sends = true) {
+    bool wait_recv(bool drain_sends = true, int max_pending_sends = 0) {
         uint64_t spins = 0;
         auto t0 = std::chrono::steady_clock::time_point{};
-        while (avail_recv_cqe <= 0 || (drain_sends && pending_send_cqe > 0)) {
+        while (avail_recv_cqe <= 0 || (drain_sends && pending_send_cqe > max_pending_sends)) {
             if (!poll_once()) return false;
             if ((++spins & 65535ULL) == 0ULL) {
                 auto now = std::chrono::steady_clock::now();
@@ -1120,6 +1120,23 @@ struct Rail {
         --avail_recv_cqe;
         if (posted_recvs <= 16) {
             if (!post_imm_recv_batch(16)) return false;
+        }
+        return true;
+    }
+
+    bool drain_sends_only(int max_pending = 0) {
+        uint64_t spins = 0;
+        auto t0 = std::chrono::steady_clock::time_point{};
+        while (pending_send_cqe > max_pending) {
+            if (!poll_once()) return false;
+            if ((++spins & 65535ULL) == 0ULL) {
+                auto now = std::chrono::steady_clock::now();
+                if (t0.time_since_epoch().count() == 0) t0 = now;
+                else if (std::chrono::duration_cast<std::chrono::seconds>(now - t0).count() >= 60) {
+                    std::fprintf(stderr, "[ds41j_comm] TIMEOUT in drain_sends_only on %s\n", dev_name.c_str());
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -2140,7 +2157,27 @@ struct DirectComm::Impl {
         }
     }
 
-    bool raw_post(int num_rails, int slot, size_t nbytes) {
+    // TP=2 deferred send-CQE tracking: ping-pong ring ops alternate slot 0/1, so overlapping
+    // <= 1 MiB sends (B=4/8/16 decode AllReduce) hides 80 send-CQE RTTs/step while guaranteeing
+    // the alternate slot is 100% drained before the GPU can reuse it.
+    int last_defer_slot  = -1;
+    int last_defer_rails = 0;
+
+    bool tp2_drain_deferred(int nr) {
+        if (last_defer_slot < 0) return true;
+        const int lim = std::min(nr, last_defer_rails);
+        for (int r = 0; r < lim; ++r) {
+            if (!rails[r].drain_sends_only(0)) return false;
+        }
+        last_defer_slot  = -1;
+        last_defer_rails = 0;
+        return true;
+    }
+
+    bool raw_post(int num_rails, int slot, size_t nbytes, bool allow_defer = false) {
+        if (last_defer_slot >= 0 && (!allow_defer || last_defer_slot == slot)) {
+            if (!tp2_drain_deferred(num_rails)) return false;
+        }
         const uint32_t s = seq++;
         const bool sig = (nbytes > 65536ULL);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
@@ -2153,15 +2190,20 @@ struct DirectComm::Impl {
         }
     }
 
-    bool raw_wait(int num_rails, size_t nbytes) {
-        const bool drain = (nbytes > 65536ULL);
-        if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
+    bool raw_wait(int num_rails, size_t nbytes, int slot = -1, bool allow_defer = false) {
+        const bool cur_sig  = (nbytes > 65536ULL);
+        const bool defer_ok = allow_defer && cur_sig && (nbytes <= 1048576ULL) && (slot >= 0);
+        const bool drain    = cur_sig || (last_defer_slot >= 0);
+        const int  max_pend = defer_ok ? 1 : 0;
+        const bool dual     = (num_rails == 2 && nbytes >= kDualRailMinBytes);
+        bool ok = false;
+        if (dual) {
             uint64_t spins = 0;
             auto t0 = std::chrono::steady_clock::time_point{};
             while (rails[0].avail_recv_cqe <= 0 || rails[1].avail_recv_cqe <= 0 ||
-                   (drain && (rails[0].pending_send_cqe > 0 || rails[1].pending_send_cqe > 0))) {
-                if ((rails[0].avail_recv_cqe <= 0 || (drain && rails[0].pending_send_cqe > 0)) && !rails[0].poll_once()) return false;
-                if ((rails[1].avail_recv_cqe <= 0 || (drain && rails[1].pending_send_cqe > 0)) && !rails[1].poll_once()) return false;
+                   (drain && (rails[0].pending_send_cqe > max_pend || rails[1].pending_send_cqe > max_pend))) {
+                if ((rails[0].avail_recv_cqe <= 0 || (drain && rails[0].pending_send_cqe > max_pend)) && !rails[0].poll_once()) return false;
+                if ((rails[1].avail_recv_cqe <= 0 || (drain && rails[1].pending_send_cqe > max_pend)) && !rails[1].poll_once()) return false;
                 if ((++spins & 65535ULL) == 0ULL) {
                     auto now = std::chrono::steady_clock::now();
                     if (t0.time_since_epoch().count() == 0) t0 = now;
@@ -2175,10 +2217,23 @@ struct DirectComm::Impl {
             --rails[1].avail_recv_cqe;
             if (rails[0].posted_recvs <= 16 && !rails[0].post_imm_recv_batch(16)) return false;
             if (rails[1].posted_recvs <= 16 && !rails[1].post_imm_recv_batch(16)) return false;
-            return true;
+            ok = true;
         } else {
-            return rails[0].wait_recv(drain);
+            ok = rails[0].wait_recv(drain, max_pend);
+            if (ok && last_defer_slot >= 0 && last_defer_rails > 1 && num_rails > 1) {
+                ok = rails[1].drain_sends_only(0);
+            }
         }
+        if (ok) {
+            if (defer_ok) {
+                last_defer_slot  = slot;
+                last_defer_rails = dual ? 2 : 1;
+            } else {
+                last_defer_slot  = -1;
+                last_defer_rails = 0;
+            }
+        }
+        return ok;
     }
 #endif
     uint32_t seq = 1;
@@ -2748,8 +2803,8 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                 if (ready > cur_seq) {
                     const uint32_t slot   = ctrl->gpu_slot;
                     const uint32_t nbytes = ctrl->gpu_nbytes;
-                    bool ok = impl_->raw_post(nr, static_cast<int>(slot), static_cast<size_t>(nbytes)) &&
-                              impl_->raw_wait(nr, static_cast<size_t>(nbytes));
+                    bool ok = impl_->raw_post(nr, static_cast<int>(slot), static_cast<size_t>(nbytes), /*allow_defer=*/true) &&
+                              impl_->raw_wait(nr, static_cast<size_t>(nbytes), static_cast<int>(slot), /*allow_defer=*/true);
 #if defined(__aarch64__)
                     asm volatile("dsb sy" ::: "memory");
 #endif
@@ -3257,6 +3312,11 @@ bool DirectComm::ring_wait_idle() {
         cpu_relax();
     }
     if (guard && last != target) guard->ring_drained();
+#ifdef DS41J_HAS_IBVERBS
+    if (!is_roce_tp4() && impl_ && num_rails_ > 0 && impl_->last_defer_slot >= 0) {
+        if (!impl_->tp2_drain_deferred(num_rails_)) return false;
+    }
+#endif
     return __atomic_load_n(&ctrl->fault, __ATOMIC_ACQUIRE) == 0u;
 }
 

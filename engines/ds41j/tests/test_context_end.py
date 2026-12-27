@@ -34,7 +34,7 @@ struct Slot {
     bool bypass_cache = false;
     std::vector<int32_t> tokens; int generated = 0, pending_tok = 0; bool ignore_eos = false; uint64_t request_id = 1;
     struct { int max_tokens; } params; struct { float repetition_penalty = 1, presence_penalty = 0, frequency_penalty = 0; } samp_ext;
-    std::map<int32_t, int> all_tok_cnt, gen_tok_cnt; struct { void feed_one(int32_t) {} } sam;
+    std::map<int32_t, int> all_tok_cnt, gen_tok_cnt; struct { void feed_one(int32_t) {} } sam; bool sam_seeded = true;
 };
 using Reply = std::pair<std::vector<int32_t>, unsigned>;      // the words, and why it ended (1: the model stopped, 2: cut)
 Reply run(bool spark, int prompt, int max_tokens, int eos_at, int draft, unsigned seed) {
