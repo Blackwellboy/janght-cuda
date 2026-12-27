@@ -607,7 +607,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> all_stops = stop_ids;
                 for (int e : eng.config().eos_token_ids) all_stops.push_back(static_cast<int32_t>(e));
                 auto fsm_sess = std::make_shared<muse::json_fsm::MuseConstrainedSession>(
-                    compiled_vocab, cached_schema, &bitmask_lru, ptoks, all_stops);
+                    compiled_vocab, cached_schema, &bitmask_lru, ptoks, all_stops, field_bool("allow_tool_calls", false));
                 sp.logit_mask_fn = [fsm_sess](const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset) {
                     fsm_sess->next_mask(generated, allowed_bitset);
                 };

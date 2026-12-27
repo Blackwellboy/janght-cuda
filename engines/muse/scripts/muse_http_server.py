@@ -1490,6 +1490,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         body: Dict[str, Any],
         default_max: int,
         response_format: Optional[Dict[str, Any]] = None,
+        allow_tool_calls: bool = False,
     ) -> Dict[str, Any]:
         max_tokens = body.get("max_output_tokens") or body.get("max_completion_tokens") or body.get("max_tokens") or default_max
         temp = body.get("temperature")
@@ -1518,6 +1519,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         norm_rf = _normalize_response_format(response_format if response_format is not None else body.get("response_format"))
         if norm_rf is not None:
             payload["response_format"] = norm_rf
+            payload["allow_tool_calls"] = allow_tool_calls
         return payload
 
     # ------------------------------------------------------------------------
@@ -1548,7 +1550,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=4096, response_format=resp_fmt)
+        payload = self._build_backend_payload(
+            prompt_ids, body, default_max=4096, response_format=resp_fmt, allow_tool_calls=bool(tool_schemas)
+        )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body))
 
@@ -2007,7 +2011,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": f"Chat template error: {exc}", "type": "invalid_request_error"}})
             return
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf)
+        payload = self._build_backend_payload(
+            prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
+        )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body))
 
@@ -2342,7 +2348,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         model_id = body.get("model") or self.state.model_name
         msg_id = f"msg_{uuid.uuid4().hex[:20]}"
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=4096)
+        payload = self._build_backend_payload(
+            prompt_ids, body, default_max=4096, allow_tool_calls=bool(tool_schemas)
+        )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body))
 
