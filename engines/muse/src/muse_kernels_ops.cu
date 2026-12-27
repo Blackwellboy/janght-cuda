@@ -726,7 +726,7 @@ __global__ void __launch_bounds__(128, 3) k_gqa16_tc_flash_prefill_d128(
     __shared__ __align__(16) __nv_bfloat16 s_k[BKV][128];
     __shared__ __align__(16) __nv_bfloat16 s_v[BKV][128];
 
-    const int row0 = blockIdx.x * 4;
+    const int row0 = static_cast<int>(blockIdx.x) * 4 - (window > 0 ? start_pos & 3 : 0);
     const int kh   = blockIdx.y;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -737,7 +737,7 @@ __global__ void __launch_bounds__(128, 3) k_gqa16_tc_flash_prefill_d128(
     const int lmat = lane >> 3;
 
     const int row = row0 + warp;
-    const bool valid_row = (row < M);
+    const bool valid_row = (row >= 0 && row < M);
     const int q_pos = start_pos + row;
     const int k_hi_row = q_pos + 1;
     const int k_lo_row = (window > 0) ? max(0, k_hi_row - window) : 0;
@@ -941,7 +941,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_tc_splitkv_part_d128(
 
     const int sp   = blockIdx.x;
     const int kh   = blockIdx.y;
-    const int base_tiles = (M + 3) >> 2;
+    const int base_tiles = (M + 6) >> 2;
     const bool exact_tree = (tree_mask != nullptr && pos_arr != nullptr);
     const bool is_fork_cta = exact_tree && (static_cast<int>(blockIdx.z) >= base_tiles);
     const int tid  = threadIdx.x;
@@ -967,14 +967,16 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_tc_splitkv_part_d128(
         valid_row = (warp == 0);
         fork_q_pos    = q_pos;
         fork_phys_pos = sp_val + r_fork;
-        cta_k_lo = (window > 0) ? max(0, q_pos + 1 - window) : 0;
+        cta_k_lo = (window > 0) ? max(0, (q_pos & ~3) + 1 - window) : 0;
         cta_k_hi = q_pos + 1;
-        k_lo_row = cta_k_lo;
+        k_lo_row = (window > 0) ? max(0, q_pos + 1 - window) : 0;
         k_hi_row = cta_k_hi;
     } else {
-        const int row0 = blockIdx.z * 4;
+        // Anchor the tile to absolute positions, including when a graph is replayed.
+        const int row0 = static_cast<int>(blockIdx.z) * 4 - (sp_val & 3);
+        if (row0 >= M) return;
         row = row0 + warp;
-        valid_row = (row < M) && (!exact_tree || pos_arr[row] == sp_val + row);
+        valid_row = (row >= 0 && row < M) && (!exact_tree || pos_arr[row] == sp_val + row);
         const int q_pos = sp_val + row;
         k_hi_row = use_tmask_bits ? (sp_val + M) : (q_pos + 1);
         k_lo_row = (window > 0) ? max(0, q_pos + 1 - window) : 0;
@@ -984,7 +986,8 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_tc_splitkv_part_d128(
 
     // CTA-wide key range partitioned across `num_splits` using deterministic power-of-2
     // split strides so M=1 AR, M=16 main chain, and Tree Fork CTAs hit 0-ULP identical splits!
-    const int span      = max(0, cta_k_hi - cta_k_lo);
+    // Keep the same split boundaries for a partial tile. Clamp the loads below.
+    const int span      = ((cta_k_hi + 3) & ~3) - cta_k_lo;
     const int min_chunk = ((span + num_splits - 1) / num_splits + 31) & ~31;
     int chunk = min_chunk;
     if (cta_k_lo == 0) {
@@ -1180,7 +1183,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa8_tc_flash_prefill_d128(
     __shared__ __align__(16) __nv_bfloat16 s_k[BKV][128];
     __shared__ __align__(16) __nv_bfloat16 s_v[BKV][128];
 
-    const int row0 = blockIdx.x * 8; // 4 warps x 2 tokens/warp = 8 tokens/CTA!
+    const int row0 = static_cast<int>(blockIdx.x) * 8 - (window > 0 ? start_pos & 7 : 0); // 4 warps x 2 tokens/warp = 8 tokens/CTA!
     const int kh   = blockIdx.y;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -1192,8 +1195,8 @@ __global__ void __launch_bounds__(128, 2) k_gqa8_tc_flash_prefill_d128(
 
     const int r0 = row0 + warp * 2;
     const int r1 = r0 + 1;
-    const bool vr0 = (r0 < M);
-    const bool vr1 = (r1 < M);
+    const bool vr0 = (r0 >= 0 && r0 < M);
+    const bool vr1 = (r1 >= 0 && r1 < M);
     const int k_hi0 = start_pos + r0 + 1;
     const int k_hi1 = start_pos + r1 + 1;
     const int k_lo0 = (window > 0) ? max(0, k_hi0 - window) : 0;
@@ -1359,7 +1362,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa8_tc_splitkv_part_d128(
 
     const int sp   = blockIdx.x;
     const int kh   = blockIdx.y;
-    const int base_tiles = (M + 7) >> 3;
+    const int base_tiles = (M + 14) >> 3;
     const bool exact_tree = (tree_mask != nullptr && pos_arr != nullptr);
     const bool is_fork_cta = exact_tree && (static_cast<int>(blockIdx.z) >= base_tiles);
     const int tid  = threadIdx.x;
@@ -1387,16 +1390,18 @@ __global__ void __launch_bounds__(128, 2) k_gqa8_tc_splitkv_part_d128(
         vr1 = false;
         fork_q_pos    = q_pos;
         fork_phys_pos = sp_val + r_fork;
-        cta_k_lo = (window > 0) ? max(0, q_pos + 1 - window) : 0;
+        cta_k_lo = (window > 0) ? max(0, (q_pos & ~7) + 1 - window) : 0;
         cta_k_hi = q_pos + 1;
-        k_lo0 = cta_k_lo; k_hi0 = cta_k_hi;
+        k_lo0 = (window > 0) ? max(0, q_pos + 1 - window) : 0; k_hi0 = cta_k_hi;
         k_lo1 = 0;        k_hi1 = 0;
     } else {
-        const int row0 = blockIdx.z * 8;
+        // Anchor the tile to absolute positions, including when a graph is replayed.
+        const int row0 = static_cast<int>(blockIdx.z) * 8 - (sp_val & 7);
+        if (row0 >= M) return;
         r0 = row0 + warp * 2;
         r1 = r0 + 1;
-        vr0 = (r0 < M) && (!exact_tree || pos_arr[r0] == sp_val + r0);
-        vr1 = (r1 < M) && (!exact_tree || pos_arr[r1] == sp_val + r1);
+        vr0 = (r0 >= 0 && r0 < M) && (!exact_tree || pos_arr[r0] == sp_val + r0);
+        vr1 = (r1 >= 0 && r1 < M) && (!exact_tree || pos_arr[r1] == sp_val + r1);
         k_hi0 = use_tmask_bits ? (sp_val + M) : (sp_val + r0 + 1);
         k_hi1 = use_tmask_bits ? (sp_val + M) : (sp_val + r1 + 1);
         k_lo0 = (window > 0) ? max(0, sp_val + r0 + 1 - window) : 0;
@@ -1405,7 +1410,8 @@ __global__ void __launch_bounds__(128, 2) k_gqa8_tc_splitkv_part_d128(
         cta_k_hi = use_tmask_bits ? (sp_val + M) : (sp_val + min(M - 1, row0 + 7) + 1);
     }
 
-    const int span      = max(0, cta_k_hi - cta_k_lo);
+    // Keep the same split boundaries for a partial tile. Clamp the loads below.
+    const int span      = ((cta_k_hi + 7) & ~7) - cta_k_lo;
     const int min_chunk = ((span + num_splits - 1) / num_splits + 31) & ~31;
     int chunk = min_chunk;
     if (cta_k_lo == 0) {
@@ -2341,16 +2347,17 @@ void gated_gqa_attention(
     if (M <= 0) return;
 
     const int gqa = q_heads / kv_heads;
+    // In a sliding window the first query sets the origin of every 32-key tile.
     if (M > 32 && is_causal && !d_tree_mask && block_ctx_len < 0 && !d_start_pos) {
         if (gqa == 16) {
-            dim3 grid((M + 3) / 4, kv_heads, 1);
+            dim3 grid((M + (window > 0 ? start_pos & 3 : 0) + 3) / 4, kv_heads, 1);
             k_gqa16_tc_flash_prefill_d128<<<grid, 128, 0, stream>>>(
                 d_q, d_k_cache, d_v_cache, d_agate, d_out,
                 M, q_heads, kv_heads, kv_cap, start_pos, window, is_sliding, scale);
             return;
         }
         if (gqa == 8) {
-            dim3 grid((M + 7) / 8, kv_heads, 1);
+            dim3 grid((M + (window > 0 ? start_pos & 7 : 0) + 7) / 8, kv_heads, 1);
             k_gqa8_tc_flash_prefill_d128<<<grid, 128, 0, stream>>>(
                 d_q, d_k_cache, d_v_cache, d_agate, d_out,
                 M, q_heads, kv_heads, kv_cap, start_pos, window, is_sliding, scale);
@@ -2367,7 +2374,8 @@ void gated_gqa_attention(
     // Blackwell BF16 Tensor Core GQA-16 / GQA-8 Shared-KV Split-KV Attention for M = 1..32!
     if ((gqa == 16 || gqa == 8) && is_causal && block_ctx_len == -1) {
         const int eff_kv = (window > 0) ? std::min(start_pos + M, window) : (start_pos + M);
-        const int base_tiles = (gqa == 16) ? ((M + 3) / 4) : ((M + 7) / 8);
+        // Reserve room for the leading partial tile at any replay position.
+        const int base_tiles = (gqa == 16) ? ((M + 6) / 4) : ((M + 14) / 8);
         const int q_tiles    = (d_tree_mask && d_pos) ? (base_tiles + 2) : base_tiles;
         const int base_ctas  = kv_heads * q_tiles;
         int num_splits = force_num_splits;
