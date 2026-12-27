@@ -42,25 +42,13 @@ case "$CMD" in
   pack)
     exec bash "$ROOT_DIR/scripts/pack_weights.sh" "$@"
     ;;
-  start|up)
+  start|up|restart|reload)
     if [[ $# -gt 0 ]]; then
       printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
-    fi
-    exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
-    ;;
-  restart|reload)
-    if [[ $# -gt 0 ]]; then
-      printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
-    elif [[ -f "$ROOT_DIR/.last_start_args" ]]; then
+    elif [[ ( $CMD == restart || $CMD == reload ) && -f "$ROOT_DIR/.last_start_args" ]]; then
       eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
     fi
-    # Stop the cluster that will be started, not the default one
-    stop_args=() prev=""
-    for arg in "$@"; do
-      if [[ "$prev" == --fleet ]]; then stop_args=(--fleet "$arg"); fi
-      prev="$arg"
-    done
-    bash "$ROOT_DIR/scripts/stop_cluster.sh" ${stop_args[@]+"${stop_args[@]}"} || true
+    # start_cluster.sh stops the old ranks after checking the whole fleet.
     exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     ;;
   stop|down)
