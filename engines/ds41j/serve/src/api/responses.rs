@@ -261,6 +261,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         .iter()
         .filter_map(|p| p.response_json["output"].as_array())
         .flatten()
+        .filter(|item| item["status"] == "completed")
         .filter_map(|item| item["call_id"].as_str())
         .collect();
     let (parsed_messages, new_images) = match parse_responses_input_after(
@@ -590,6 +591,10 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let mut events_buf: Vec<StreamEvent> = Vec::new();
     let mut token_delta = String::new();
 
+    // If a call is cut short, the next turn needs the original text, not a
+    // reconstructed call made from the partial JSON sent to the stream.
+    let mut raw = String::new();
+
     let mut sse_pacer = SsePacer::from_env();
     macro_rules! send_ev {
         ($name:expr, $payload:expr) => {{
@@ -700,8 +705,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "arguments": args,
                     })
                 );
-                // A call that was cut off has no closing brace: a client must not run it.
-                let whole = serde_json::from_str::<Value>(&args).is_ok();
+                // A partial raw parameter can itself end with a brace.
+                let whole = parser.call_closed(tidx) && serde_json::from_str::<Value>(&args).is_ok();
                 let item = json!({
                     "id": fc_id,
                     "type": "function_call",
@@ -906,6 +911,9 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                             &mut token_delta,
                         );
                         if !token_delta.is_empty() {
+                            if want_store && encoded.tools_active {
+                                raw.push_str(&token_delta);
+                            }
                             if has_stops {
                                 let piece = stop_filter.push(&token_delta);
                                 if !piece.is_empty() {
@@ -944,6 +952,9 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
 
     token_delta.clear();
     decoder.finish(&mut token_delta);
+    if want_store && encoded.tools_active {
+        raw.push_str(&token_delta);
+    }
     if has_stops {
         if stop_filter.matched_stop().is_none() {
             if !token_delta.is_empty() {
@@ -1024,12 +1035,21 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         }
                     }
                 }
-                Some("function_call") => {
+                Some("function_call") if item["status"] == "completed" => {
                     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
                     tcs_acc.push((name.to_string(), args.to_string()));
                 }
                 _ => {}
+            }
+        }
+        if encoded.tools_active && stop_filter.matched_stop().is_none() {
+            let cut = parser.unfinished_call(&raw);
+            if !cut.is_empty() {
+                if !content_acc.is_empty() {
+                    content_acc.push_str("\n\n");
+                }
+                content_acc.push_str(cut);
             }
         }
         next_clean.push(build_assistant_clean_msg(&content_acc, &full_reasoning, &tcs_acc));

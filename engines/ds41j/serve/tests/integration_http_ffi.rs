@@ -1176,6 +1176,54 @@ fn test_request_ids_are_not_reused_after_a_restart() {
 }
 
 #[tokio::test]
+async fn test_streamed_responses_only_replay_closed_calls() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(Vec::new(), false);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let first = r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="item" string="true">one</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+    // A normal cut inside a string, then a cut that happens to leave valid JSON arguments.
+    for cut in [
+        r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="item" string="true">part of two"#,
+        r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="item" string="false">3}"#,
+    ] {
+        let reply = format!("Checking.</think>Saving.\n\n<｜DSML｜ calls>\n{first}\n{cut}");
+        let ids = tok.encode_with_specials(&reply);
+        let mut req = json!({"input":"Save both.", "max_output_tokens":ids.len(),
+            "tools":[{"type":"function", "name":"save", "parameters":{"type":"object"}}]});
+        backend.inner.lock().unwrap().planned_tokens = ids;
+        for stream in [false, true] {
+            req["stream"] = json!(stream);
+            let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let response: Value = if stream {
+                let last = body.lines().rev().find_map(|l| l.strip_prefix("data: ")).unwrap();
+                let event: Value = serde_json::from_str(last).unwrap();
+                assert_eq!(event["type"], "response.incomplete");
+                assert_eq!(event["response"]["output"][3]["status"], "incomplete");
+                event["response"].clone()
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            let follow = json!({"previous_response_id":response["id"], "input":[
+                {"type":"function_call_output", "call_id":response["output"][2]["call_id"], "output":"Saved one."},
+                {"role":"user", "content":"What was saved?"}
+            ]});
+            let (code, _, body) = post_json(&st, "/v1/responses", &follow, "").await;
+            assert_eq!(code, 200, "{body}");
+            let next: Value = serde_json::from_str(&body).unwrap();
+            let stored = st.response_store.get(next["id"].as_str().unwrap()).unwrap();
+            let prior = &stored.clean_messages[1];
+            assert_eq!(prior.tool_calls.len(), 1, "stream={stream}: {prior:?}");
+            assert_eq!(prior.tool_calls[0].arguments, json!({"item":"one"}));
+            assert!(matches!(&prior.blocks[0], janght_serve::template::ContentBlock::Text(t)
+                if t == &format!("Saving.\n\n{cut}")), "{prior:?}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     let tok = ModelTokenizer::builtin_fallback();
     let encode = |text: &str| {

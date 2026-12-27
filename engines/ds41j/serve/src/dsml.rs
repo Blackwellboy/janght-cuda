@@ -339,6 +339,19 @@ impl StreamingDsmlParser {
         self.closed_calls.len()
     }
 
+    pub(crate) fn call_closed(&self, index: usize) -> bool {
+        self.closed_calls.binary_search(&index).is_ok()
+    }
+
+    pub(crate) fn unfinished_call<'a>(&self, raw: &'a str) -> &'a str {
+        // A cut inside the opening or closing tag of the block itself leaves nothing worth showing.
+        self.unfinished_from
+            .filter(|_| self.truncated_tool_call())
+            .map(|at| raw[at..].trim())
+            .filter(|rest| rest.contains(DSML_INVOKE_PREFIX))
+            .unwrap_or("")
+    }
+
     /// Is what comes next ordinary answer text, not part of a thought or of a block of calls?
     pub fn in_prose(&self) -> bool {
         matches!(self.mode, ParserMode::Prose)
@@ -887,7 +900,7 @@ pub fn parse_assistant_output(
             StreamEvent::ToolEnd { index } => {
                 if let Some(name) = cur_tool_name.take() {
                     // Only include complete tool calls whose JSON object closed cleanly.
-                    if parser.closed_calls.contains(&index)
+                    if parser.call_closed(index)
                         && cur_tool_args.starts_with('{')
                         && cur_tool_args.ends_with('}')
                         && serde_json::from_str::<serde_json::Value>(&cur_tool_args).is_ok()
@@ -905,22 +918,13 @@ pub fn parse_assistant_output(
         }
     }
 
-    // A cut inside the opening or closing tag of the block itself leaves nothing worth showing.
-    let unfinished_call = parser
-        .unfinished_from
-        .filter(|_| parser.truncated_tool_call())
-        .map(|at| raw[at..].trim())
-        .filter(|rest| rest.contains(DSML_INVOKE_PREFIX))
-        .unwrap_or("")
-        .to_string();
-
     ParsedAssistantOutput {
         reasoning,
         content,
         tool_calls,
         segments,
         truncated_tool_call: parser.truncated_tool_call(),
-        unfinished_call,
+        unfinished_call: parser.unfinished_call(raw).to_string(),
     }
 }
 
