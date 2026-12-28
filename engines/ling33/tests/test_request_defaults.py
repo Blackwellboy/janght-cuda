@@ -21,5 +21,25 @@ def test_defaults():
         assert (srv.path / "sampling").read_text().split()[0] == "0.75"
 
 
+def test_stream_usage():
+    path = "/v1/chat/completions"
+    body = {"messages": [{"role": "user", "content": "Hi"}], "enable_thinking": False}
+    cases = [({}, True), ({"stream_options": None}, True), ({"stream_options": {}}, True),
+             ({"stream_options": {"include_usage": None}}, True),
+             ({"stream_options": {"include_usage": True}}, True),
+             ({"stream_options": {"include_usage": False}}, False)]
+    with server(*[[*b"hi", EOS]] * (2 * len(cases))) as s:
+        for opts, include in cases:
+            ask = {**body, **opts}
+            whole = s.request(path, ask)
+            events = s.request(path, dict(ask, stream=True))
+            assert "".join(e["choices"][0]["delta"].get("content", "") for e in events) == "hi"
+            assert events[-1]["choices"][0]["finish_reason"] == "stop"
+            counts = [e["usage"] for e in events if "usage" in e]
+            assert whole["usage"]["completion_tokens"] == 3
+            assert counts == ([whole["usage"]] if include else []), opts
+
+
 if __name__ == "__main__":
     test_defaults()
+    test_stream_usage()

@@ -1520,11 +1520,14 @@ static void handle_client(int cfd, ServerState& st) {
             std::string done = "data: {\"id\":\"" + rid + "\",";
             if (tools.active()) done += "\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(st.cfg.served_name) + "\",";
             done += std::string("\"choices\":[{\"index\":0,") + (is_comp ? "\"text\":\"\"" : "\"delta\":{}") +
-                               ",\"finish_reason\":\"" + (calls.empty() ? finish : "tool_calls") + "\"}],"
-                               "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
-                               ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
-                               ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}\n\n"
-                               "data: [DONE]\n\n";
+                               ",\"finish_reason\":\"" + (calls.empty() ? finish : "tool_calls") + "\"}]";
+            std::string options;
+            if (is_comp || !extract_json_raw(body, "stream_options", options) || extract_json_bool(options, "include_usage", true)) {
+                done += ",\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
+                        ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
+                        ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}";
+            }
+            done += "}\n\ndata: [DONE]\n\n";
             pacer.emit_terminal(done, raw_send);
         }
     } else {

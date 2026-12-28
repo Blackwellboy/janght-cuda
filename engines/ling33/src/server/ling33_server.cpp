@@ -1323,9 +1323,15 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             const char* fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
             std::string end_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                  std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
-                                 "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}],\"usage\":{\"prompt_tokens\":" +
-                                 std::to_string(pids.size()) + ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
-                                 ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}\n\ndata: [DONE]\n\n";
+                                 "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]";
+            const auto* options = req.find("stream_options");
+            const auto* usage = options ? options->find("include_usage") : nullptr;
+            if (!usage || !usage->is_bool() || usage->bool_val) {
+                end_ev += ",\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
+                          ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
+                          ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}";
+            }
+            end_ev += "}\n\ndata: [DONE]\n\n";
             send_all(fd, end_ev.data(), end_ev.size());
         }
     } else {

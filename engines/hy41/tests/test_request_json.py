@@ -74,5 +74,24 @@ def test_penalties_reach_the_engine():
             assert status == 400 and next(iter(bad)) in json.loads(raw)["error"]["message"], (bad, status, raw)
 
 
+def test_stream_usage():
+    path = "/v1/chat/completions"
+    body = chat("Hi", reasoning_effort="none")
+    cases = [({}, True), ({"stream_options": None}, True), ({"stream_options": {}}, True),
+             ({"stream_options": {"include_usage": None}}, True),
+             ({"stream_options": {"include_usage": True}}, True),
+             ({"stream_options": {"include_usage": False}}, False)]
+    with Server(HI) as s:
+        for opts, include in cases:
+            ask = {**body, **opts}
+            whole = s.post(path, ask)
+            events = s.stream(path, ask)
+            assert "".join(e["choices"][0]["delta"].get("content", "") for e in events) == "hi"
+            assert events[-1]["choices"][0]["finish_reason"] == "stop"
+            counts = [e["usage"] for e in events if "usage" in e]
+            assert whole["usage"]["completion_tokens"] == 3
+            assert counts == ([whole["usage"]] if include else []), opts
+
+
 if __name__ == "__main__":
     run(globals())
