@@ -95,7 +95,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ## Community Contributors
 
-- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#85, #86, #91, #101, #102`: malformed-request infinite-loop fix, HTTP error on refused engine requests, streamed tool calls, prefix reuse, request fields, atomic packs, disconnected/stalled client engine release + `SIGTERM` wakeup, skip-tile `__syncthreads()` barriers across all 4 sparse MLA prefill kernels, and `bench_batch` buffer fix.
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#85, #86, #91, #101, #102, #103–#299, #300, #301, #310–#313`: malformed-request infinite-loop fix, HTTP error on refused engine requests, streamed tool calls, prefix reuse, request fields, atomic packs, disconnected/stalled client engine release + `SIGTERM` wakeup, skip-tile `__syncthreads()` barriers across all 4 sparse MLA prefill kernels, `bench_batch` buffer fix, exact BPE/templates & launcher path checks, named `tool_choice` enforcement + malformed-argument tool-call fallback (#300), `chat_template_kwargs.{clear_thinking,reasoning_effort}` (#301), `n=1` request validation (#310), Anthropic Messages user-text/tool-result ordering (#311), CLI missing-option-value reporting (#312), and half-closed (`shutdown(SHUT_WR)`) HTTP client support (#313).
 
 ---
 

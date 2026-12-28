@@ -140,4 +140,4 @@ curl -N http://erics-dgx-spark.local:8000/v1/messages \
 
 ## Community Contributors
 
-- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#84, #95`: clean KV context-limit stop guard, lost-backend error reporting, null/optional tool arguments, stop strings, and streaming usage reporting.
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#84, #95, #103–#299, #308, #310, #314`: clean KV context-limit stop guard, lost-backend error reporting, null/optional tool arguments, stop strings, streaming usage reporting, `/v1/responses` tool calls, `tool_choice: "none"`, exact draft-vs-AR split-KV parity, local port/wait hardening, row-FP8 fallback kernel when cuBLASLt declines a prompt multiply (#308), `n=1` request validation (#310), and CPU startup barrier test stub (#314).
