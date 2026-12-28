@@ -444,7 +444,8 @@ enum Frame {
         node_id: u32,
         seen_mask: u64,
         cand_mask: u64,
-        pos: u16, // byte offset inside `quoted_key_bytes` (starts at 1 after `"`)
+        pos: usize, // offset in the decoded UTF-8 name
+        escape: u8, // bytes matched in a short escape or UTF-16 escape pair
     },
     /// Matching an open property key (`additionalProperties != false`, opening `"` already consumed).
     ObjectFreeKey {
@@ -452,7 +453,7 @@ enum Frame {
         seen_mask: u64,
         escaped: bool,
         unicode_rem: u8,
-        /// Captured raw key bytes (including leading `"`, up to 128B) to match known `properties`.
+        limit: usize, // longest possible JSON spelling of a declared name
         buf: Vec<u8>,
     },
     /// Waiting for `:` after an object property key, then pushing `Value(val_node)`.
@@ -506,6 +507,44 @@ fn complete_value(stack: &mut Vec<Frame>) {
     if stack.is_empty() {
         stack.push(Frame::Done);
     }
+}
+
+// A closed object must reject an impossible prefix even when a token ends
+// partway through an escape. Match the next character without enumerating
+// combinations of raw bytes, short escapes and UTF-16 escapes.
+fn key_step(name: &str, pos: usize, escape: u8, b: u8) -> Option<(usize, u8)> {
+    let raw = *name.as_bytes().get(pos)?;
+    if escape == 0 {
+        if b == b'\\' && name.is_char_boundary(pos) {
+            return Some((pos, 1));
+        }
+        return (b == raw && b >= 0x20 && b != b'"' && b != b'\\').then_some((pos + 1, 0));
+    }
+    if escape == 1 && b != b'u' {
+        let decoded = match b {
+            b'"' | b'\\' | b'/' => b,
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            _ => return None,
+        };
+        return (decoded == raw).then_some((pos + 1, 0));
+    }
+    let ch = name.get(pos..)?.chars().next()?;
+    let mut units = [0; 2];
+    let unit = *ch.encode_utf16(&mut units).get(escape as usize / 6)?;
+    let matches = match escape % 6 {
+        0 => b == b'\\',
+        1 => b == b'u',
+        n => (b as char).to_digit(16)? as u16 == (unit >> (4 * (5 - n))) & 15,
+    };
+    matches.then_some(if escape as usize + 1 == 6 * ch.len_utf16() {
+        (pos + ch.len_utf8(), 0)
+    } else {
+        (pos, escape + 1)
+    })
 }
 
 fn push_unique(out: &mut Vec<Branch>, b: Branch) {
@@ -756,7 +795,8 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                                 node_id: *node_id,
                                 seen_mask: *seen_mask,
                                 cand_mask,
-                                pos: 1,
+                                pos: 0,
+                                escape: 0,
                             };
                             push_unique(out, next);
                         }
@@ -768,6 +808,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                             seen_mask: *seen_mask,
                             escaped: false,
                             unicode_rem: 0,
+                            limit: props.iter().map(|p| 6 * p.0.len() + 2).max().unwrap_or(0),
                             buf: vec![b'"'],
                         };
                         push_unique(out, next);
@@ -775,120 +816,80 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 }
             }
         }
-        Frame::ObjectFixedKey {
-            node_id,
-            seen_mask,
-            cand_mask,
-            pos,
-        } => {
+        Frame::ObjectFixedKey { node_id, seen_mask, cand_mask, pos, escape } => {
             let SchemaNode::Object { props, .. } = &schema.nodes[*node_id as usize] else {
                 return;
             };
-            let p = *pos as usize;
-            let mut next_cands: u64 = 0;
-            let mut exact_match: Option<usize> = None;
-            for (idx, (_, _, q)) in props.iter().enumerate() {
-                if idx >= 64 || (*cand_mask & (1u64 << idx)) == 0 {
+            let mut candidates = 0;
+            let mut progress = None;
+            for (idx, (name, vn, _)) in props.iter().take(64).enumerate() {
+                if *cand_mask & (1u64 << idx) == 0 {
                     continue;
                 }
-                if p < q.len() && q[p] == b {
-                    if p + 1 == q.len() {
-                        exact_match = Some(idx);
-                    } else {
-                        next_cands |= 1u64 << idx;
-                    }
+                if *escape == 0 && b == b'"' && *pos == name.len() {
+                    let mut next = br.clone();
+                    *next.stack.last_mut().unwrap() = Frame::ObjectColon {
+                        node_id: *node_id,
+                        seen_mask: *seen_mask | (1u64 << idx),
+                        val_node: *vn,
+                    };
+                    push_unique(out, next);
+                    return;
+                }
+                if let Some(step) = key_step(name, *pos, *escape, b) {
+                    candidates |= 1u64 << idx;
+                    progress = Some(step);
                 }
             }
-            if next_cands != 0 {
+            if let Some((pos, escape)) = progress {
                 let mut next = br.clone();
                 *next.stack.last_mut().unwrap() = Frame::ObjectFixedKey {
                     node_id: *node_id,
                     seen_mask: *seen_mask,
-                    cand_mask: next_cands,
-                    pos: pos + 1,
-                };
-                push_unique(out, next);
-            }
-            if let Some(idx) = exact_match {
-                let mut next = br.clone();
-                let new_seen = *seen_mask | (1u64 << idx);
-                let val_node = props[idx].1;
-                *next.stack.last_mut().unwrap() = Frame::ObjectColon {
-                    node_id: *node_id,
-                    seen_mask: new_seen,
-                    val_node,
+                    cand_mask: candidates,
+                    pos,
+                    escape,
                 };
                 push_unique(out, next);
             }
         }
-        Frame::ObjectFreeKey {
-            node_id,
-            seen_mask,
-            escaped,
-            unicode_rem,
-            buf,
-        } => {
+        Frame::ObjectFreeKey { node_id, seen_mask, .. } => {
             let mut next = br.clone();
-            let mut new_buf = buf.clone();
-            if new_buf.len() < 128 {
-                new_buf.push(b);
+            let Frame::ObjectFreeKey { escaped, unicode_rem, limit, buf, .. } =
+                next.stack.last_mut().unwrap() else { unreachable!() };
+            if buf.len() < *limit {
+                buf.push(b);
             }
             if *unicode_rem > 0 {
                 if !is_hex(b) {
                     return;
                 }
-                *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                    node_id: *node_id,
-                    seen_mask: *seen_mask,
-                    escaped: false,
-                    unicode_rem: unicode_rem - 1,
-                    buf: new_buf,
-                };
-                push_unique(out, next);
+                *unicode_rem -= 1;
             } else if *escaped {
+                *escaped = false;
                 match b {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                        *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                            node_id: *node_id,
-                            seen_mask: *seen_mask,
-                            escaped: false,
-                            unicode_rem: 0,
-                            buf: new_buf,
-                        };
-                        push_unique(out, next);
-                    }
-                    b'u' => {
-                        *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                            node_id: *node_id,
-                            seen_mask: *seen_mask,
-                            escaped: false,
-                            unicode_rem: 4,
-                            buf: new_buf,
-                        };
-                        push_unique(out, next);
-                    }
-                    _ => {}
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => *unicode_rem = 4,
+                    _ => return,
                 }
             } else if b == b'"' {
                 let (mut new_seen, mut val_node) = (*seen_mask, 0u32);
-                if let SchemaNode::Object {
-                    props, additional, ..
-                } = &schema.nodes[*node_id as usize]
-                {
-                    let mut matched = false;
-                    for (idx, (_, vn, q)) in props.iter().enumerate() {
-                        if *q == new_buf {
+                if let SchemaNode::Object { props, additional, .. } = &schema.nodes[*node_id as usize] {
+                    if let AdditionalProps::Schema(sn) = additional {
+                        val_node = *sn;
+                    }
+                    let decoded = if buf.contains(&b'\\') {
+                        serde_json::from_slice::<String>(buf).ok()
+                    } else {
+                        None
+                    };
+                    for (idx, (name, vn, quoted)) in props.iter().enumerate() {
+                        if quoted == buf || decoded.as_ref() == Some(name) {
                             if idx < 64 {
                                 new_seen |= 1u64 << idx;
                             }
                             val_node = *vn;
-                            matched = true;
                             break;
-                        }
-                    }
-                    if !matched {
-                        if let AdditionalProps::Schema(sn) = additional {
-                            val_node = *sn;
                         }
                     }
                 }
@@ -897,26 +898,12 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                     seen_mask: new_seen,
                     val_node,
                 };
-                push_unique(out, next);
             } else if b == b'\\' {
-                *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                    node_id: *node_id,
-                    seen_mask: *seen_mask,
-                    escaped: true,
-                    unicode_rem: 0,
-                    buf: new_buf,
-                };
-                push_unique(out, next);
-            } else if b >= 0x20 {
-                *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                    node_id: *node_id,
-                    seen_mask: *seen_mask,
-                    escaped: false,
-                    unicode_rem: 0,
-                    buf: new_buf,
-                };
-                push_unique(out, next);
+                *escaped = true;
+            } else if b < 0x20 {
+                return;
             }
+            push_unique(out, next);
         }
         Frame::ObjectColon {
             node_id,
@@ -1319,9 +1306,11 @@ impl JsonFsm {
                         seen_mask,
                         cand_mask,
                         pos,
+                        escape,
                     } => {
                         fnv1a_u64(&mut h, 6);
-                        fnv1a_u64(&mut h, ((*node_id as u64) << 16) | (*pos as u64));
+                        fnv1a_u64(&mut h, ((*node_id as u64) << 8) | (*escape as u64));
+                        fnv1a_u64(&mut h, *pos as u64);
                         fnv1a_u64(&mut h, *seen_mask);
                         fnv1a_u64(&mut h, *cand_mask);
                     }
@@ -1331,6 +1320,7 @@ impl JsonFsm {
                         escaped,
                         unicode_rem,
                         buf,
+                        ..
                     } => {
                         fnv1a_u64(&mut h, 7);
                         fnv1a_u64(&mut h, *node_id as u64);

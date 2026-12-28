@@ -579,7 +579,7 @@ struct ByteTrie {
     }
 
     // Build flat sorted trie from (byte_string, id) pairs.
-    static ByteTrie build(const std::vector<std::pair<std::string, int16_t>>& entries) {
+    static ByteTrie build(const std::vector<std::pair<std::string, int16_t>>& entries, bool keys = false) {
         struct BuildNode {
             std::map<uint8_t, int32_t> kids;
             int16_t  terminal_id    = -1;
@@ -592,17 +592,50 @@ struct ByteTrie {
             const uint64_t bit = (id >= 0 && id < 64) ? (1ULL << static_cast<unsigned>(id)) : 0ULL;
             int32_t cur = 0;
             bn[0].reachable_mask |= bit;
-            for (unsigned char uc : s) {
-                auto it = bn[static_cast<size_t>(cur)].kids.find(uc);
-                if (it == bn[static_cast<size_t>(cur)].kids.end()) {
-                    int32_t nxt = static_cast<int32_t>(bn.size());
-                    bn[static_cast<size_t>(cur)].kids.emplace(uc, nxt);
-                    bn.emplace_back();
-                    cur = nxt;
-                } else {
-                    cur = it->second;
+            auto step = [&](int32_t from, uint8_t b, int32_t join = 0) {
+                auto result = bn[from].kids.emplace(b, join ? join : static_cast<int32_t>(bn.size()));
+                const int32_t nxt = result.first->second;
+                if (result.second && !join) bn.emplace_back();
+                bn[nxt].reachable_mask |= bit;
+                return nxt;
+            };
+            if (!keys) {
+                for (unsigned char b : s) cur = step(cur, b);
+            } else {
+                // Rejoin all spellings after each character so mixed raw and
+                // escaped names need only linear space, even across token splits.
+                const auto& name = s;
+                for (size_t i = 0; i < name.size();) {
+                    const size_t start = i;
+                    uint32_t cp = static_cast<uint8_t>(name[i++]);
+                    if (cp >= 0xc0) {
+                        const int more = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+                        cp &= 0x7f >> (more + 1);
+                        for (int j = 0; j < more && i < name.size(); ++j)
+                            cp = (cp << 6) | (name[i++] & 63);
+                    }
+                    const auto from = cur;
+                    for (unsigned char b : json_escape_inner(name.substr(start, i - start)))
+                        cur = step(cur, b);
+
+                    auto u = step(from, '\\');
+                    if (cp == '/') step(u, '/', cur);
+                    auto unit = [&](uint32_t value, bool last) {
+                        u = step(u, 'u');
+                        for (int shift = 12; shift >= 0; shift -= 4) {
+                            const auto digit = (value >> shift) & 15;
+                            const auto prev = u;
+                            u = step(prev, "0123456789abcdef"[digit], last && !shift ? cur : 0);
+                            if (digit >= 10) step(prev, 'A' + digit - 10, u);
+                        }
+                    };
+                    if (cp >= 0x10000) {
+                        unit(0xd800 + ((cp - 0x10000) >> 10), false);
+                        u = step(u, '\\');
+                        cp = 0xdc00 + (cp & 1023);
+                    }
+                    unit(cp, true);
                 }
-                bn[static_cast<size_t>(cur)].reachable_mask |= bit;
             }
             if (bn[static_cast<size_t>(cur)].terminal_id < 0) {
                 bn[static_cast<size_t>(cur)].terminal_id = id;
@@ -910,7 +943,7 @@ private:
             trie_entries.reserve(prop_names.size());
             for (size_t i = 0; i < prop_names.size(); ++i) {
                 all_mask |= (1ULL << static_cast<unsigned>(i));
-                trie_entries.emplace_back(json_escape_inner(prop_names[i]), static_cast<int16_t>(i));
+                trie_entries.emplace_back(prop_names[i], static_cast<int16_t>(i));
             }
 
             SchemaNode& node = out->nodes[static_cast<size_t>(id)];
@@ -919,7 +952,7 @@ private:
             node.all_props_mask    = all_mask;
             node.allow_additional  = allow_add;
             node.additional_schema = add_schema;
-            node.key_trie          = ByteTrie::build(trie_entries);
+            node.key_trie          = ByteTrie::build(trie_entries, true);
             return id;
         }
 
@@ -1078,6 +1111,17 @@ struct Frame {
     uint8_t    sub_kind  = 0; // Num: 0=integer, 1=number; Lit: 0=node lit_trie, 1="true", 2="false", 3="null"
     int16_t    aux       = 0; // trie node, prop_idx, literal pos, or array item count
     uint64_t   seen_mask = 0ULL;
+
+    // Escape paths can take the key trie beyond 16 bits. While matching
+    // keys the literal kind is unused, so keep the high bits there.
+    int32_t key_pos() const noexcept {
+        if (sub_kind == 255 && aux == -1) return -1;
+        return (static_cast<int32_t>(sub_kind) << 16) | static_cast<uint16_t>(aux);
+    }
+    void set_key_pos(int32_t pos) noexcept {
+        sub_kind = static_cast<uint8_t>(static_cast<uint32_t>(pos) >> 16);
+        aux = static_cast<int16_t>(pos);
+    }
 
     bool operator==(const Frame& o) const noexcept {
         return node_id == o.node_id && phase == o.phase && sub_kind == o.sub_kind &&
@@ -1433,7 +1477,7 @@ private:
                     if (!allow_add && (all_mask & ~f.seen_mask) == 0ULL) return;
                     Branch nb = br;
                     nb.frames[top].phase = allow_add ? FramePhase::ObjKeyFree : FramePhase::ObjKeyStrict;
-                    nb.frames[top].aux   = (!is_any && !node.key_trie.empty()) ? 0 : -1;
+                    nb.frames[top].set_key_pos(!is_any && !node.key_trie.empty() ? 0 : -1);
                     push_branch(out, nb);
                 }
                 return;
@@ -1448,22 +1492,22 @@ private:
                     if (!allow_add && (all_mask & ~f.seen_mask) == 0ULL) return;
                     Branch nb = br;
                     nb.frames[top].phase = allow_add ? FramePhase::ObjKeyFree : FramePhase::ObjKeyStrict;
-                    nb.frames[top].aux   = (!is_any && !node.key_trie.empty()) ? 0 : -1;
+                    nb.frames[top].set_key_pos(!is_any && !node.key_trie.empty() ? 0 : -1);
                     push_branch(out, nb);
                 }
                 return;
             }
 
             case FramePhase::ObjKeyStrict: {
-                if (f.aux < 0 || static_cast<size_t>(f.aux) >= node.key_trie.nodes.size()) return;
+                if (static_cast<size_t>(f.key_pos()) >= node.key_trie.nodes.size()) return;
                 // The trie stores escaped names, so a quote can be part of the key.
-                const int32_t nxt = node.key_trie.step(f.aux, ch);
+                const int32_t nxt = node.key_trie.step(f.key_pos(), ch);
                 if (ch == '"' && nxt < 0) {
-                    const int16_t pid = node.key_trie.nodes[static_cast<size_t>(f.aux)].terminal_id;
+                    const int16_t pid = node.key_trie.nodes[static_cast<size_t>(f.key_pos())].terminal_id;
                     if (pid >= 0 && ((f.seen_mask >> static_cast<unsigned>(pid)) & 1ULL) == 0ULL) {
                         Branch nb = br;
                         nb.frames[top].phase = FramePhase::ObjAfterKey;
-                        nb.frames[top].aux   = pid;
+                        nb.frames[top].set_key_pos(pid);
                         nb.frames[top].seen_mask |= (1ULL << static_cast<unsigned>(pid));
                         push_branch(out, nb);
                     }
@@ -1473,7 +1517,7 @@ private:
                     const uint64_t reach = node.key_trie.nodes[static_cast<size_t>(nxt)].reachable_mask;
                     if ((reach & ~f.seen_mask) != 0ULL) {
                         Branch nb = br;
-                        nb.frames[top].aux = static_cast<int16_t>(nxt);
+                        nb.frames[top].set_key_pos(nxt);
                         push_branch(out, nb);
                     }
                 }
@@ -1484,12 +1528,13 @@ private:
                 if (ch < 0x20u) return;
                 if (ch == '"') {
                     int16_t matched_pid = -1;
-                    if (node.kind == NodeKind::Object && f.aux >= 0 &&
-                        static_cast<size_t>(f.aux) < node.key_trie.nodes.size()) {
-                        matched_pid = node.key_trie.nodes[static_cast<size_t>(f.aux)].terminal_id;
+                    if (node.kind == NodeKind::Object &&
+                        static_cast<size_t>(f.key_pos()) < node.key_trie.nodes.size()) {
+                        matched_pid = node.key_trie.nodes[static_cast<size_t>(f.key_pos())].terminal_id;
                     }
                     Branch nb = br;
                     nb.frames[top].phase = FramePhase::ObjAfterKey;
+                    nb.frames[top].sub_kind = 0;
                     nb.frames[top].aux   = matched_pid;
                     if (matched_pid >= 0 && matched_pid < 64) {
                         nb.frames[top].seen_mask |= (1ULL << static_cast<unsigned>(matched_pid));
@@ -1497,21 +1542,9 @@ private:
                     push_branch(out, nb);
                     return;
                 }
-                if (ch == '\\') {
-                    Branch nb = br;
-                    nb.frames[top].phase = FramePhase::ObjKeyFreeEsc;
-                    if (node.kind == NodeKind::Object && f.aux >= 0) {
-                        nb.frames[top].aux = static_cast<int16_t>(node.key_trie.step(f.aux, ch));
-                    } else {
-                        nb.frames[top].aux = -1;
-                    }
-                    push_branch(out, nb);
-                    return;
-                }
                 Branch nb = br;
-                if (node.kind == NodeKind::Object && f.aux >= 0) {
-                    nb.frames[top].aux = static_cast<int16_t>(node.key_trie.step(f.aux, ch));
-                }
+                if (ch == '\\') nb.frames[top].phase = FramePhase::ObjKeyFreeEsc;
+                nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                 push_branch(out, nb);
                 return;
             }
@@ -1521,14 +1554,12 @@ private:
                     ch == 'f' || ch == 'n' || ch == 'r' || ch == 't') {
                     Branch nb = br;
                     nb.frames[top].phase = FramePhase::ObjKeyFree;
-                    if (node.kind == NodeKind::Object && f.aux >= 0) {
-                        nb.frames[top].aux = static_cast<int16_t>(node.key_trie.step(f.aux, ch));
-                    }
+                    nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                     push_branch(out, nb);
                 } else if (ch == 'u') {
                     Branch nb = br;
                     nb.frames[top].phase = FramePhase::ObjKeyFreeU1;
-                    nb.frames[top].aux = -1;
+                    nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                     push_branch(out, nb);
                 }
                 return;
@@ -1539,6 +1570,7 @@ private:
             case FramePhase::ObjKeyFreeU4: {
                 if (!is_hex(ch)) return;
                 Branch nb = br;
+                nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                 if (f.phase == FramePhase::ObjKeyFreeU1) nb.frames[top].phase = FramePhase::ObjKeyFreeU2;
                 else if (f.phase == FramePhase::ObjKeyFreeU2) nb.frames[top].phase = FramePhase::ObjKeyFreeU3;
                 else if (f.phase == FramePhase::ObjKeyFreeU3) nb.frames[top].phase = FramePhase::ObjKeyFreeU4;

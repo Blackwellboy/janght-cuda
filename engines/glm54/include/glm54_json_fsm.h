@@ -612,6 +612,13 @@ private:
             }
         }
 
+        // Both key modes narrow by decoded UTF-8 bytes. Keep the existing
+        // required/seen bit assignments when quoting changes the sort order.
+        if (!n.allow_additional) {
+            std::sort(n.props.begin(), n.props.end(),
+                      [](const auto& a, const auto& b) { return a.name < b.name; });
+        }
+
         uint32_t id = static_cast<uint32_t>(nodes_.size());
         nodes_.push_back(std::move(n));
         return id;
@@ -1275,6 +1282,30 @@ private:
         }
     }
 
+    // A token can end inside a UTF-16 escape. In a closed object we must
+    // already rule out prefixes that cannot complete an unseen property.
+    static bool key_prefix_possible(const Frame& f, const SchemaNode::PropEntry& p) {
+        if (p.bit_index < 64 && (f.seen_mask & (1ULL << p.bit_index))) return false;
+        if (f.aux0 == Frame::kStrBody && f.cur_prop < 0) return true;
+        if (p.name.size() <= f.pos) return false;
+        size_t i = f.pos;
+        uint32_t cp = static_cast<uint8_t>(p.name[i++]);
+        if (cp >= 0xc0) {
+            const int more = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+            cp &= 0x7f >> (more + 1);
+            for (int j = 0; j < more && i < p.name.size(); ++j)
+                cp = (cp << 6) | (p.name[i++] & 63);
+        }
+        if (f.cur_prop >= 0) {
+            if (cp < 0x10000 || ((cp - 0x10000) >> 10) != static_cast<uint32_t>(f.cur_prop)) return false;
+            cp = 0xdc00 + (cp & 1023);
+        } else if (cp >= 0x10000) {
+            cp = 0xd800 + ((cp - 0x10000) >> 10);
+        }
+        if (f.aux0 < Frame::kStrHex0) return true;
+        return (cp >> (4 * (Frame::kStrHex3 + 1 - f.aux0))) == f.count;
+    }
+
     static void dispatch_value_start(
         const CompiledSchema& schema,
         const BranchState& br,
@@ -1565,101 +1596,50 @@ private:
                 const SchemaNode& on = schema.node(f.schema_id);
                 switch (f.sub) {
                     case Frame::kObjFirstOrClose:
+                    case Frame::kObjAfterComma:
                         if (detail::is_json_ws(c)) { out.push_back(std::move(br)); return; }
-                        if (c == '}') {
+                        if (c == '}' && f.sub == Frame::kObjFirstOrClose) {
                             if ((f.seen_mask & on.required_mask) == on.required_mask) {
                                 finish_top_value(schema, br, false, c, out);
                             }
                             return;
                         }
                         if (c == '"') {
-                            if (!on.allow_additional) {
-                                // Must have at least one unseen declared property
-                                bool has_unseen = false;
-                                for (const auto& p : on.props) {
-                                    if (p.bit_index >= 64 || ((f.seen_mask >> p.bit_index) & 1ULL) == 0) {
-                                        has_unseen = true;
-                                        break;
-                                    }
-                                }
-                                if (!has_unseen) return;
-                                f.sub = Frame::kObjKeyClosed;
-                                f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
-                                f.pos = 1; // '"' matched escaped_key[0]
-                            } else {
-                                f.sub = Frame::kObjKeyOpen;
-                                f.aux0 = Frame::kStrBody; // string substate
-                                f.aux1 = 0;               // utf8_rem
-                                f.count = 0;              // hex_acc
-                                f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
-                                f.pos = 0;                // decoded key byte offset
-                            }
+                            f.sub = on.allow_additional ? Frame::kObjKeyOpen : Frame::kObjKeyClosed;
+                            f.aux0 = Frame::kStrBody;
+                            f.aux1 = 0;
+                            f.count = 0;
+                            f.lo = 0;
+                            f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
+                            f.pos = 0;
                             f.cur_prop = -1;
+                            if (!on.allow_additional && std::none_of(on.props.begin(), on.props.end(),
+                                [&](const auto& p) { return key_prefix_possible(f, p); })) return;
                             out.push_back(std::move(br));
                         }
                         return;
-                    case Frame::kObjAfterComma:
-                        if (detail::is_json_ws(c)) { out.push_back(std::move(br)); return; }
-                        if (c == '"') {
-                            if (!on.allow_additional) {
-                                f.sub = Frame::kObjKeyClosed;
-                                f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
-                                f.pos = 1;
-                            } else {
-                                f.sub = Frame::kObjKeyOpen;
-                                f.aux0 = Frame::kStrBody;
-                                f.aux1 = 0;
-                                f.count = 0;
-                                f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
-                                f.pos = 0;
-                            }
-                            f.cur_prop = -1;
-                            out.push_back(std::move(br));
-                        }
-                        return;
-                    case Frame::kObjKeyClosed: {
-                        // Narrow sorted escaped_key range [lo, hi) at byte `pos`, keeping only unseen props
-                        uint16_t nlo = f.lo, nhi = f.hi;
-                        while (nlo < nhi &&
-                               (on.props[nlo].escaped_key.size() <= f.pos ||
-                                static_cast<uint8_t>(on.props[nlo].escaped_key[f.pos]) < c)) {
-                            ++nlo;
-                        }
-                        uint16_t nend = nlo;
-                        bool any_unseen = false;
-                        while (nend < nhi &&
-                               on.props[nend].escaped_key.size() > f.pos &&
-                               static_cast<uint8_t>(on.props[nend].escaped_key[f.pos]) == c) {
-                            const auto& p = on.props[nend];
-                            if (p.bit_index >= 64 || ((f.seen_mask >> p.bit_index) & 1ULL) == 0) {
-                                any_unseen = true;
-                            }
-                            ++nend;
-                        }
-                        if (!any_unseen || nlo >= nend) return;
-                        f.lo = nlo;
-                        f.hi = nend;
-                        ++f.pos;
-                        if (on.props[nlo].escaped_key.size() == f.pos) {
-                            // Exact complete key matched (closing '"' consumed)!
-                            const auto& p = on.props[nlo];
-                            if (p.bit_index < 64 && ((f.seen_mask >> p.bit_index) & 1ULL) != 0) return;
-                            if (p.bit_index < 64) f.seen_mask |= (1ULL << p.bit_index);
-                            f.cur_prop = static_cast<int16_t>(nlo);
-                            f.sub = Frame::kObjAfterKey;
-                            f.lo = 0; f.hi = 0; f.pos = 0;
-                        }
-                        out.push_back(std::move(br));
-                        return;
-                    }
+                    case Frame::kObjKeyClosed:
                     case Frame::kObjKeyOpen: {
                         std::string dec;
+                        const auto prev = f.aux0;
                         int r = step_json_string_byte(f.aux0, f.aux1, f.count, c, &dec);
                         if (r == 0) return;
+                        // Until the closing quote, cur_prop holds the high
+                        // surrogate's ten payload bits, or -1 if none is pending.
+                        if (f.cur_prop >= 0) {
+                            if ((prev == Frame::kStrBody && c != '\\') ||
+                                (prev == Frame::kStrEscape && c != 'u')) {
+                                f.lo = f.hi;
+                            } else if (prev == Frame::kStrHex3) {
+                                if (f.count < 0xdc00 || f.count > 0xdfff) f.lo = f.hi;
+                                dec.clear();
+                                detail::append_utf8_cp(dec, 0x10000 + (f.cur_prop << 10) + (f.count & 1023));
+                                f.cur_prop = -1;
+                            }
+                        } else if (prev == Frame::kStrHex3 && f.count >= 0xd800 && f.count <= 0xdbff) {
+                            f.cur_prop = static_cast<int16_t>(f.count - 0xd800);
+                            dec.clear();
+                        }
                         for (unsigned char dc : dec) {
                             if (f.lo < f.hi) {
                                 uint16_t nlo = f.lo, nhi = f.hi;
@@ -1680,15 +1660,20 @@ private:
                             if (f.pos < 65535) ++f.pos;
                         }
                         if (r == 2) {
-                            // Closing '"' of open key
                             f.cur_prop = -1;
                             if (f.lo < f.hi && on.props[f.lo].name.size() == f.pos) {
                                 f.cur_prop = static_cast<int16_t>(f.lo);
                                 uint8_t bi = on.props[f.lo].bit_index;
+                                if (!on.allow_additional && bi < 64 && (f.seen_mask & (1ULL << bi))) return;
                                 if (bi < 64) f.seen_mask |= (1ULL << bi);
+                            } else if (!on.allow_additional) {
+                                return;
                             }
                             f.sub = Frame::kObjAfterKey;
                             f.aux0 = 0; f.aux1 = 0; f.count = 0; f.lo = 0; f.hi = 0; f.pos = 0;
+                        } else if (!on.allow_additional && std::none_of(on.props.begin() + f.lo, on.props.begin() + f.hi,
+                                   [&](const auto& p) { return key_prefix_possible(f, p); })) {
+                            return;
                         }
                         out.push_back(std::move(br));
                         return;

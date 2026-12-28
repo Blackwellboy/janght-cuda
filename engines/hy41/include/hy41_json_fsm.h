@@ -583,21 +583,55 @@ private:
             uint32_t cur = 0;
             bn[cur].mask |= bit;
             bn[cur].over64 = bn[cur].over64 || o64;
-            for (unsigned char ch : props[p].escaped_key) {
-                uint8_t b = static_cast<uint8_t>(ch);
+            auto step = [&](uint32_t from, uint8_t b, uint32_t join = 0) {
                 uint32_t nxt = 0;
-                bool found = false;
-                for (const auto& e : bn[cur].edges) {
-                    if (e.byte == b) { nxt = e.next; found = true; break; }
+                for (const auto& e : bn[from].edges) {
+                    if (e.byte == b) { nxt = e.next; break; }
                 }
-                if (!found) {
-                    nxt = static_cast<uint32_t>(bn.size());
-                    bn[cur].edges.push_back(CompactEdge{b, nxt});
-                    bn.emplace_back();
+                if (!nxt) {
+                    nxt = join ? join : static_cast<uint32_t>(bn.size());
+                    bn[from].edges.push_back(CompactEdge{b, nxt});
+                    if (!join) bn.emplace_back();
                 }
-                cur = nxt;
-                bn[cur].mask |= bit;
-                bn[cur].over64 = bn[cur].over64 || o64;
+                bn[nxt].mask |= bit;
+                bn[nxt].over64 = bn[nxt].over64 || o64;
+                return nxt;
+            };
+            // Rejoin all spellings after each character so mixed raw and
+            // escaped names need only linear space, even across token splits.
+            const auto& name = props[p].name;
+            for (size_t i = 0, encoded = 0; i < name.size();) {
+                const size_t start = i;
+                uint32_t cp = static_cast<uint8_t>(name[i++]);
+                if (cp >= 0xc0) {
+                    const int more = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+                    cp &= 0x7f >> (more + 1);
+                    for (int j = 0; j < more && i < name.size(); ++j)
+                        cp = (cp << 6) | (name[i++] & 63);
+                }
+                const auto from = cur;
+                const auto& key = props[p].escaped_key;
+                const size_t width = key[encoded] == '\\' ? (key[encoded + 1] == 'u' ? 6 : 2) : i - start;
+                for (size_t k = 0; k < width; ++k)
+                    cur = step(cur, static_cast<uint8_t>(key[encoded++]));
+
+                auto u = step(from, '\\');
+                if (cp == '/') step(u, '/', cur);
+                auto unit = [&](uint32_t value, bool last) {
+                    u = step(u, 'u');
+                    for (int shift = 12; shift >= 0; shift -= 4) {
+                        const auto digit = (value >> shift) & 15;
+                        const auto prev = u;
+                        u = step(prev, "0123456789abcdef"[digit], last && !shift ? cur : 0);
+                        if (digit >= 10) step(prev, 'A' + digit - 10, u);
+                    }
+                };
+                if (cp >= 0x10000) {
+                    unit(0xd800 + ((cp - 0x10000) >> 10), false);
+                    u = step(u, '\\');
+                    cp = 0xdc00 + (cp & 1023);
+                }
+                unit(cp, true);
             }
             if (bn[cur].prop_idx < 0) bn[cur].prop_idx = static_cast<int32_t>(p);
         }
