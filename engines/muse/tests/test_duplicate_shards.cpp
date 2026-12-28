@@ -34,8 +34,26 @@ int main() {
         std::fprintf(stderr, "FAIL: accepted duplicate, read 0x%04x instead of 0x3f80\n", value);
     std::remove(old.c_str());
     const bool again = st.open(dir) && st.tensor_count() == 2;
+    // With an index, even a single copy can be stale after an interrupted update.
+    const std::string index = dir + "/model.safetensors.index.json";
+    std::ofstream(index) << R"({"weight_map":{"model.norm.weight":"model-00001-of-00002.safetensors",)"
+                           R"("lm_head.weight":"model-00002-of-00002.safetensors"}})";
+    const bool indexed = st.open(dir) && st.read_slice("lm_head.weight", 0, &value, 2) && value == 0x4000;
+    std::remove(b.c_str());
+    const bool missing = st.open(dir);
+    shard(old, "lm_head.weight", 0x4040);
+    std::string why;
+    const bool stale = st.open(dir, &why);
+    if (stale && st.read_slice("lm_head.weight", 0, &value, 2))
+        std::fprintf(stderr, "FAIL: read 0x%04x from an old shard in place of the missing head\n", value);
+    std::remove(old.c_str());
+    shard(b, "lm_head.weight", 0x4080);
+    const bool resumed = st.open(dir) && st.read_slice("lm_head.weight", 0, &value, 2) && value == 0x4080;
+    std::remove(index.c_str());
     std::remove(a.c_str());
     std::remove(b.c_str());
     rmdir(tmp);
-    return !good || mixed || err.find("model.norm.weight") == std::string::npos || !again;
+    return !good || mixed || err.find("model.norm.weight") == std::string::npos || !again ||
+           !indexed || missing || stale || why.find("lm_head.weight") == std::string::npos ||
+           why.find("model-00002-of-00002.safetensors") == std::string::npos || !resumed;
 }
