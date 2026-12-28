@@ -1158,7 +1158,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const auto count = std::to_string(out_ids.size());
         if (stream) {
             const auto end = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" + stop +
-                "},\"usage\":{\"output_tokens\":" + count + "}}\n\n"
+                "},\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                ",\"output_tokens\":" + count + "}}\n\n"
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             send_all(fd, end.data(), end.size());
         } else {
@@ -1293,7 +1294,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
             std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + sr +
-                                 "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
+                                 "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                                 ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             send_all(fd, end_ev.data(), end_ev.size());
         } else if (is_responses) {

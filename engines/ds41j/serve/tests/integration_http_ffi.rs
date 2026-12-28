@@ -853,6 +853,37 @@ async fn test_live_sse_openai_and_anthropic_tools_empty_eos_stops_and_errors() {
 }
 
 #[tokio::test]
+async fn test_messages_delta_usage_matches_whole_reply() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(tok.encode_literal("OK"), true);
+    let drv = EngineDriver::spawn_with_tuning(backend, 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    for cache in [false, true] {
+        let mut req = json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 32});
+        if cache {
+            req["system"] = json!([{"type": "text", "text": "Be brief", "cache_control": {"type": "ephemeral"}}]);
+        }
+        let (code, _, body) = post_json(&st, "/v1/messages", &req, "").await;
+        assert_eq!(code, 200);
+        let whole: Value = serde_json::from_str(&body).unwrap();
+        assert!(whole["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(whole["usage"]["cache_creation_input_tokens"].is_u64(), cache);
+        req["stream"] = json!(true);
+        let (code, _, stream) = post_json(&st, "/v1/messages", &req, "").await;
+        assert_eq!(code, 200);
+        let events: Vec<Value> = stream.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert_eq!(events[0]["message"]["usage"]["input_tokens"], whole["usage"]["input_tokens"]);
+        let delta = &events[events.len() - 2];
+        assert_eq!(delta["type"], "message_delta");
+        assert_eq!(delta["usage"], whole["usage"]);
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_non_streaming_disconnect_reaps_slot_promptly() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = ScriptedBackend::new(tok.encode_literal("hello"), true);

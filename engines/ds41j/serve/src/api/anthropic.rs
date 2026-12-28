@@ -625,7 +625,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         }};
     }
 
-    let start_usage = anthropic_usage(
+    let mut usage = anthropic_usage(
         prompt_len,
         cached_tokens,
         0,
@@ -644,7 +644,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
                 "content": [],
                 "stop_reason": Value::Null,
                 "stop_sequence": Value::Null,
-                "usage": start_usage,
+                "usage": usage,
             }
         })
     );
@@ -929,12 +929,13 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     if let Some(seq) = stop_seq {
         delta_obj.insert("stop_sequence".to_string(), json!(seq));
     }
+    usage["output_tokens"] = json!(completion_tokens);
     send_anth!(
         "message_delta",
         json!({
             "type": "message_delta",
             "delta": Value::Object(delta_obj),
-            "usage": { "output_tokens": completion_tokens },
+            "usage": usage,
         })
     );
     send_anth!("message_stop", json!({"type": "message_stop"}));
