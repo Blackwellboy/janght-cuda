@@ -544,7 +544,13 @@ std::string Hy41Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_spe
     return out;
 }
 
-static void render_calls(const std::string& raw, std::string& s, std::vector<std::string>& ids) {
+static void append_plain(std::string& s, const std::string& text, Hy41Tokenizer::TextSpans* plain) {
+    if (plain && !text.empty()) plain->emplace_back(s.size(), s.size() + text.size());
+    s += text;
+}
+
+static void render_calls(const std::string& raw, std::string& s, std::vector<std::string>& ids,
+                         Hy41Tokenizer::TextSpans* plain) {
     json_fsm::JsonValue calls;
     if (!json_fsm::parse_json(raw, calls) || calls.arr_val.empty()) return;
     s += "<tool_calls:opensource>";
@@ -558,15 +564,18 @@ static void render_calls(const std::string& raw, std::string& s, std::vector<std
         if (!id || id->str_val.empty()) id = call.find("tool_call_id");
         ids.push_back(id ? id->str_val : "");
 
-        s += "<tool_call:opensource>" + name->str_val;
+        s += "<tool_call:opensource>";
+        append_plain(s, name->str_val, plain);
         const auto* args = fn->find("arguments");
         if (!args) args = fn->find("input");
         json_fsm::JsonValue decoded;
         if (args && args->is_string() && json_fsm::parse_json(args->str_val, decoded)) args = &decoded;
-        if (args && args->is_string()) s += args->str_val;
+        if (args && args->is_string()) append_plain(s, args->str_val, plain);
         if (args) for (const auto& kv : args->obj_val) {
-            s += "<arg_key:opensource>" + kv.first + "</arg_key:opensource><arg_value:opensource>";
-            s += kv.second.is_string() ? kv.second.str_val : argument_json(kv.second);
+            s += "<arg_key:opensource>";
+            append_plain(s, kv.first, plain);
+            s += "</arg_key:opensource><arg_value:opensource>";
+            append_plain(s, kv.second.is_string() ? kv.second.str_val : argument_json(kv.second), plain);
             s += "</arg_value:opensource>";
         }
         s += "</tool_call:opensource>";
@@ -594,10 +603,7 @@ std::string Hy41Tokenizer::apply_chat_template(
     const bool has_sys = (!messages.empty() && messages[0].role == "system");
 
     std::string s;
-    auto add_plain = [&](const std::string& text) {
-        if (plain && !text.empty()) plain->emplace_back(s.size(), s.size() + text.size());
-        s += text;
-    };
+    auto add_plain = [&](const std::string& text) { append_plain(s, text, plain); };
     // Hy4.1-flash chat_template.jinja, render_tools_prompt(). Tool calls use
     // a single envelope, even when several functions are requested.
     auto tools_prompt = [&] {
@@ -649,11 +655,14 @@ std::string Hy41Tokenizer::apply_chat_template(
             s += hy_start + "assistant" + hy_mid;
             if (effort != "no_think" && !m.reasoning_content.empty() &&
                 (!history || !tools_json.empty() || idx >= after_user)) {
-                s += think_b + m.reasoning_content + think_e + m.content;
+                s += think_b;
+                add_plain(m.reasoning_content);
+                s += think_e;
             } else {
-                s += think_b + think_e + m.content;
+                s += think_b + think_e;
             }
-            if (!m.tool_calls_json.empty()) render_calls(m.tool_calls_json, s, ids);
+            add_plain(m.content);
+            if (!m.tool_calls_json.empty()) render_calls(m.tool_calls_json, s, ids, plain);
             s += hy_end;
         } else if (m.role == "tool") {
             // One tool turn per run of results. Reorder only on a complete,

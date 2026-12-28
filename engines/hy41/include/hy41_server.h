@@ -238,7 +238,7 @@ public:
     bool load(const std::string& tokenizer_json_path, std::string* err = nullptr);
     bool loaded() const noexcept { return loaded_; }
 
-    // Byte ranges [begin, end) of a rendered prompt that came from a user message or a tool result.
+    // Byte ranges [begin, end) of a rendered prompt that came from a message: user text, tool results, earlier replies.
     using TextSpans = std::vector<std::pair<size_t, size_t>>;
 
     // Special tokens are not looked for inside `plain` (sorted, no overlaps): a marker typed there stays text.

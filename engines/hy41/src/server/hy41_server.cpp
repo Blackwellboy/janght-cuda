@@ -1113,7 +1113,7 @@ static void handle_client(int cfd, ServerState& st) {
     std::vector<ChatMessage> resp_clean_msgs;
 
     std::string prompt_str;
-    Hy41Tokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+    Hy41Tokenizer::TextSpans plain;  // text from messages: typed markers stay text
     if (is_comp) {
         size_t p = 0;
         bool ok = extract_json_string(body, "prompt", prompt_str);
