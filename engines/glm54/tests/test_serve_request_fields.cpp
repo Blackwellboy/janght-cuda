@@ -278,6 +278,21 @@ int main() {
         {"type":"tool_use","id":"x","name":"get","input":{}},{"type":"text","text":"After."}]}]})", "/v1/messages");
     CHECK(has(p, "</think>Before.<tool_call>get</tool_call>After."), "moved a text block: %s", p.c_str());
 
+    // Text and results in the same user turn keep their places, even with role after content.
+    const std::string result_turn = R"({"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"x","name":"read","input":{}}]},
+        {"content":[)";
+    const std::string text = R"({"type":"text","text":"Check this."})";
+    const std::string result = R"({"type":"tool_result","tool_use_id":"x","content":[{"type":"text","text":"OK"}]})";
+    const std::string end_turn = R"(],"role":"user"}]})";
+    const std::string observation = "<|observation|><tool_response>OK</tool_response>";
+    p = prompt(result_turn + text + "," + result + end_turn, "/v1/messages");
+    CHECK(has(p, "</tool_call><|user|>Check this." + observation + "<|assistant|>"), "text first: %s", p.c_str());
+    p = prompt(result_turn + result + "," + text + end_turn, "/v1/messages");
+    CHECK(has(p, "</tool_call>" + observation + "<|user|>Check this.<|assistant|>"), "result first: %s", p.c_str());
+    p = prompt(result_turn + text + "," + result + "," + text + end_turn, "/v1/messages");
+    CHECK(has(p, "<|user|>Check this." + observation + "<|user|>Check this.<|assistant|>"), "both sides: %s", p.c_str());
+
     // One observation per run of results. A new turn starts a new observation.
     p = prompt(R"({"messages":[{"role":"tool","content":"A"},{"role":"tool","content":"B"},
                 {"role":"user","content":"again"},{"role":"tool","content":"C"}]})");
