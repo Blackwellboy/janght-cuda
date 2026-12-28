@@ -96,6 +96,7 @@ def test_items_and_choice():
             ("Before." + BOTH + " After." + PING, {"tool_choice": "auto"}, ["Before.", lookup, ping, " After.", ping]),
             (BOTH, {"parallel_tool_calls": False}, [lookup]),
             (PING, {"tool_choice": NAMED, "tools": BUILTINS + TOOLS}, [ping]),
+            (BOTH, {"tool_choice": NAMED}, [ping]),
             ("plain", {"tool_choice": "required"}, ["plain"]),
             ("plain", {"tool_choice": NAMED}, ["plain"]),
             ("A" + NOT_A_CALL + "B", {}, ["A" + NOT_A_CALL + "B"]),
@@ -134,7 +135,7 @@ def test_same_functions_as_chat():
 
 
 def test_allowed_tools():
-    with Server([*PING.encode(), EOS]) as s:
+    with Server([*BOTH.encode(), EOS]) as s:
         for stream in (False, True):
             for mode in ("auto", "required"):
                 choice = {"type": "allowed_tools", "mode": mode, "tools": [NAMED, BUILTINS[0]]}
