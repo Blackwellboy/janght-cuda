@@ -8,7 +8,7 @@
 //  - Exact TP=2 (1152/1152) and TP=4 (640/640/512/512 H128-aligned) sharding
 //    including +1 trailing lookahead halo u32 word on JANGT down_proj so 12-bit
 //    trellis state at every slice boundary is 0-ULP bit-exact!
-//  - Packs DSpark (dspark/dspark.safetensors), Vision (affine6 -> Rank 0),
+//  - Packs DSpark (dspark/), Vision (affine6 -> Rank 0),
 //    and Engram hash metadata (engram/engram_aux.safetensors).
 //  - Keeps the 203 GB Engram embedding tables untouched on disk!
 //
@@ -524,8 +524,40 @@ int main(int argc, char** argv) {
     }
 
     bool has_dspark = (all_tensors.count("mtp.0.main_proj.weight") > 0);
-    std::string dspark_path = model_dir + "/dspark/dspark.safetensors";
-    if (!has_dspark && ::access(dspark_path.c_str(), R_OK) == 0) {
+    const std::string dspark_dir = model_dir + "/dspark/";
+    const std::string dspark_index = dspark_dir + "model.safetensors.index.json";
+    const std::string dspark_path = dspark_dir + "dspark.safetensors";
+    if (!has_dspark && ::access(dspark_index.c_str(), F_OK) == 0) {
+        // A preserved draft may span several files. Only use the indexed copy of each tensor.
+        auto index = parse_json_str(read_text_file(dspark_index));
+        const auto& weights = index.obj["weight_map"].obj;
+        if (!weights.count("mtp.0.main_proj.weight")) {
+            std::fprintf(stderr, "Missing mtp.0.main_proj.weight in %s\n", dspark_index.c_str());
+            return 1;
+        }
+        std::map<std::string, std::vector<std::string>> shards;
+        for (const auto& kv : weights) {
+            if (kv.first.rfind("mtp.", 0) == 0) shards[kv.second.str].push_back(kv.first);
+        }
+        for (const auto& sh : shards) {
+            std::unordered_map<std::string, StTensorMeta> tensors;
+            const auto path = dspark_dir + sh.first;
+            if (sh.first.empty() || ::access(path.c_str(), R_OK) != 0) {
+                std::fprintf(stderr, "Cannot read indexed DSpark shard %s\n", path.c_str());
+                return 1;
+            }
+            scan_safetensors(path, tensors);
+            for (const auto& name : sh.second) {
+                auto it = tensors.find(name);
+                if (it == tensors.end()) {
+                    std::fprintf(stderr, "Missing DSpark tensor %s in %s\n", name.c_str(), sh.first.c_str());
+                    return 1;
+                }
+                all_tensors[name] = std::move(it->second);
+            }
+        }
+        has_dspark = true;
+    } else if (!has_dspark && ::access(dspark_path.c_str(), R_OK) == 0) {
         std::printf("[ds41j_pack] Including DSpark drafter: %s\n", dspark_path.c_str());
         scan_safetensors(dspark_path, all_tensors);
         has_dspark = true;

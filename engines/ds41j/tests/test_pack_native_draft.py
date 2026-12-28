@@ -31,7 +31,7 @@ def read(path):
     return result
 
 
-def test_native_draft():
+def round_trip(indexed):
     with tempfile.TemporaryDirectory() as tmp:
         model = Path(tmp)
         subprocess.run(["g++", "-std=c++17", "-I", ROOT / "include", ROOT / "src/packer/ds41j_pack.cpp",
@@ -53,7 +53,16 @@ def test_native_draft():
                 for field, div in (("weight", 2), ("scale", 32)):
                     data = bytes((i + e * 31 + int(proj[1])) % 251 for i in range(n * (k // div)))
                     draft[f"mtp.0.ffn.experts.{e}.{proj}.{field}"] = ("U8", [n, k // div], data)
-        write(model / "dspark/dspark.safetensors", draft)
+        if indexed:
+            weights = {k: v for k, v in draft.items() if k.endswith(".weight")}
+            scales = {k: v for k, v in draft.items() if k.endswith(".scale")}
+            index = {**dict.fromkeys(weights, "a.safetensors"), **dict.fromkeys(scales, "b.safetensors")}
+            write(model / "dspark/a.safetensors", weights)
+            write(model / "dspark/b.safetensors", scales)
+            path = model / "dspark/model.safetensors.index.json"
+            path.write_text(json.dumps({"weight_map": index}))
+        else:
+            write(model / "dspark/dspark.safetensors", draft)
 
         for bounds in ([0, INTER], [0, 1152, INTER], [0, 640, 1280, 1792, INTER]):
             out = model / "out"
@@ -77,6 +86,29 @@ def test_native_draft():
                                 shape = [EXPERTS, hi - lo, cols]
                         assert got[f"mtp.0.ffn.experts.{name}_proj.mxfp4_{suffix}"] == (shape, want)
 
+        if indexed:
+            # The scale exists, but not in the file the index names.
+            cmd = [model / "pack", "--model", model, "--out", out, "--tp", "1"]
+            for shard in ("a.safetensors", "missing.safetensors"):
+                index["mtp.0.main_proj.scale"] = shard
+                path.write_text(json.dumps({"weight_map": index}))
+                run = subprocess.run(cmd, text=True, capture_output=True)
+                assert run.returncode == 1 and shard in run.stderr, run.stderr
+                if shard == "a.safetensors":
+                    assert "mtp.0.main_proj.scale" in run.stderr
+            path.write_text(json.dumps({"weight_map": {}}))
+            run = subprocess.run(cmd, text=True, capture_output=True)
+            assert run.returncode == 1 and "mtp.0.main_proj.weight" in run.stderr
+
+
+def test_native_draft():
+    round_trip(False)
+
+
+def test_indexed_draft():
+    round_trip(True)
+
 
 if __name__ == "__main__":
+    test_indexed_draft()
     test_native_draft()
