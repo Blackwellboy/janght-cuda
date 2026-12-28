@@ -10,7 +10,7 @@ use crate::dsml::{
 };
 use crate::ffi::{SubmitSpec, JANGHT_STOP_CANCELLED, JANGHT_STOP_EOS};
 use crate::http::{
-    write_json_response, write_simple_error, write_sse_frame, write_sse_headers,
+    write_json_response, write_simple_error, ParsedHttpRequest,
     PeerDisconnectCheck, PEER_CHECK_INTERVAL,
 };
 use crate::json_fsm::{parse_response_format, ConstrainedMasker};
@@ -149,10 +149,10 @@ fn incomplete_details(status: &str) -> Value {
 
 pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
     state: &Arc<ServerState>,
-    body: &[u8],
+    req: &ParsedHttpRequest,
     stream: &mut S,
 ) {
-    let val = match parse_json_strict(body) {
+    let val = match parse_json_strict(&req.body) {
         Ok(v) => v,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
@@ -542,7 +542,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     }
 
     // Live Responses SSE streaming
-    if write_sse_headers(stream).await.is_err() {
+    if req.write_sse_headers(stream).await.is_err() {
         state.driver.cancel(req_id);
         return;
     }
@@ -560,7 +560,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             "event: {ev_name}\ndata: {}\n\n",
             json!({"type": ev_name, "response": base_resp})
         );
-        if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+        if req.write_sse_frame(stream, frame.as_bytes(), false).await.is_err() {
             state.driver.cancel(req_id);
             return;
         }
@@ -602,7 +602,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                 sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
             }
             let frame = format!("event: {}\ndata: {}\n\n", $name, $payload);
-            if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+            if req.write_sse_frame(stream, frame.as_bytes(), false).await.is_err() {
                 state.driver.cancel(req_id);
                 return;
             }
@@ -944,7 +944,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         let payload = json!({
             "error": { "type": "server_error", "code": err.sse_code(), "message": err.message() }
         });
-        let _ = write_sse_frame(stream, format!("event: error\ndata: {payload}\n\n").as_bytes())
+        let _ = req.write_sse_frame(stream, format!("event: error\ndata: {payload}\n\n").as_bytes(), true)
             .await;
         return;
     }
@@ -1066,5 +1066,5 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         "event: {final_ev_name}\ndata: {}\n\n",
         json!({"type": final_ev_name, "response": final_resp})
     );
-    let _ = write_sse_frame(stream, frame.as_bytes()).await;
+    let _ = req.write_sse_frame(stream, frame.as_bytes(), true).await;
 }

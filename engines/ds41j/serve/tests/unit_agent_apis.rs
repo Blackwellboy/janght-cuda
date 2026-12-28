@@ -297,6 +297,7 @@ async fn send_req(
 ) -> (u16, String) {
     let raw_body = body.map(|b| serde_json::to_vec(b).unwrap()).unwrap_or_default();
     let req = ParsedHttpRequest {
+        http11: true,
         method: method.to_string(),
         path: path.to_string(),
         headers: vec![("host".to_string(), "127.0.0.1:8080".to_string())],

@@ -16,7 +16,7 @@ use crate::ffi::{
     JANGHT_STOP_CANCELLED, JANGHT_STOP_EOS,
 };
 use crate::http::{
-    write_json_response, write_simple_error, write_sse_frame, write_sse_headers,
+    write_json_response, write_simple_error, ParsedHttpRequest,
     PeerDisconnectCheck, PEER_CHECK_INTERVAL,
 };
 use crate::json_fsm::{parse_response_format, ConstrainedMasker};
@@ -62,10 +62,10 @@ fn check_choice_count(body: &Value) -> Result<(), ApiParamError> {
 
 pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
     state: &Arc<ServerState>,
-    body: &[u8],
+    req: &ParsedHttpRequest,
     stream: &mut S,
 ) {
-    let val = match parse_json_strict(body) {
+    let val = match parse_json_strict(&req.body) {
         Ok(v) => v,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
@@ -362,7 +362,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     }
 
     // Live SSE streaming
-    if write_sse_headers(stream).await.is_err() {
+    if req.write_sse_headers(stream).await.is_err() {
         state.driver.cancel(req_id);
         return;
     }
@@ -465,7 +465,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
                 if let Some(chunk) = chunk_opt {
                     sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
                     let frame = format!("data: {chunk}\n\n");
-                    if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+                    if req.write_sse_frame(stream, frame.as_bytes(), false).await.is_err() {
                         state.driver.cancel(req_id);
                         return;
                     }
@@ -559,7 +559,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
             }
         });
         let frame = format!("event: error\ndata: {payload}\n\n");
-        let _ = write_sse_frame(stream, frame.as_bytes()).await;
+        let _ = req.write_sse_frame(stream, frame.as_bytes(), true).await;
         return;
     }
 
@@ -594,7 +594,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
             "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": Value::Null}],
         });
         let frame = format!("data: {role_chunk}\n\n");
-        if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+        if req.write_sse_frame(stream, frame.as_bytes(), false).await.is_err() {
             return;
         }
     }
@@ -612,7 +612,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
     });
-    if write_sse_frame(stream, format!("data: {fin_chunk}\n\n").as_bytes())
+    if req.write_sse_frame(stream, format!("data: {fin_chunk}\n\n").as_bytes(), false)
         .await
         .is_err()
     {
@@ -633,7 +633,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
                 "prompt_tokens_details": { "cached_tokens": cached_tokens },
             }
         });
-        if write_sse_frame(stream, format!("data: {usage_chunk}\n\n").as_bytes())
+        if req.write_sse_frame(stream, format!("data: {usage_chunk}\n\n").as_bytes(), false)
             .await
             .is_err()
         {
@@ -641,7 +641,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         }
     }
 
-    let _ = write_sse_frame(stream, b"data: [DONE]\n\n").await;
+    let _ = req.write_sse_frame(stream, b"data: [DONE]\n\n", true).await;
 }
 
 pub async fn handle_tokenize<S: AsyncRead + AsyncWrite + Unpin>(
@@ -698,10 +698,10 @@ pub async fn handle_tokenize<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
     state: &Arc<ServerState>,
-    body: &[u8],
+    req: &ParsedHttpRequest,
     stream: &mut S,
 ) {
-    let val = match parse_json_strict(body) {
+    let val = match parse_json_strict(&req.body) {
         Ok(v) => v,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
@@ -1017,8 +1017,8 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     } else {
                         format!("data: {chunk}\n\ndata: [DONE]\n\n")
                     };
-                    if write_sse_headers(stream).await.is_ok() {
-                        let _ = write_sse_frame(stream, frames.as_bytes()).await;
+                    if req.write_sse_headers(stream).await.is_ok() {
+                        let _ = req.write_sse_frame(stream, frames.as_bytes(), true).await;
                     }
                     return;
                 }
@@ -1156,7 +1156,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
     }
 
     // Streaming legacy completion SSE
-    if write_sse_headers(stream).await.is_err() {
+    if req.write_sse_headers(stream).await.is_err() {
         state.driver.cancel(req_id);
         return;
     }
@@ -1183,7 +1183,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             "model": model,
             "choices": [{"index": 0, "text": echo_text, "logprobs": Value::Null, "finish_reason": Value::Null}],
         });
-        if write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes())
+        if req.write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes(), false)
             .await
             .is_err()
         {
@@ -1253,7 +1253,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                                 "model": model,
                                 "choices": [{"index": 0, "text": piece, "logprobs": Value::Null, "finish_reason": Value::Null}],
                             });
-                            if write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes())
+                            if req.write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes(), false)
                                 .await
                                 .is_err()
                             {
@@ -1282,7 +1282,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         let payload = json!({
             "error": { "type": "server_error", "code": err.sse_code(), "message": err.message() }
         });
-        let _ = write_sse_frame(stream, format!("event: error\ndata: {payload}\n\n").as_bytes())
+        let _ = req.write_sse_frame(stream, format!("event: error\ndata: {payload}\n\n").as_bytes(), true)
             .await;
         return;
     }
@@ -1308,7 +1308,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             "model": model,
             "choices": [{"index": 0, "text": tail, "logprobs": Value::Null, "finish_reason": Value::Null}],
         });
-        if write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes())
+        if req.write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes(), false)
             .await
             .is_err()
         {
@@ -1330,7 +1330,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         "model": model,
         "choices": [{"index": 0, "text": "", "logprobs": Value::Null, "finish_reason": finish_reason}],
     });
-    if write_sse_frame(stream, format!("data: {fin_chunk}\n\n").as_bytes())
+    if req.write_sse_frame(stream, format!("data: {fin_chunk}\n\n").as_bytes(), false)
         .await
         .is_err()
     {
@@ -1351,7 +1351,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 "prompt_tokens_details": { "cached_tokens": cached_tokens },
             }
         });
-        if write_sse_frame(stream, format!("data: {usage_chunk}\n\n").as_bytes())
+        if req.write_sse_frame(stream, format!("data: {usage_chunk}\n\n").as_bytes(), false)
             .await
             .is_err()
         {
@@ -1359,5 +1359,5 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         }
     }
 
-    let _ = write_sse_frame(stream, b"data: [DONE]\n\n").await;
+    let _ = req.write_sse_frame(stream, b"data: [DONE]\n\n", true).await;
 }

@@ -86,6 +86,12 @@ fn write_test_glp_gguf(path: &std::path::Path, ver: u32, hook: &str, alpha: f32,
 }
 
 async fn dispatch_raw(state: &Arc<ServerState>, raw_http: &[u8]) -> (u16, String, String) {
+    let (status, hdr, wire) = dispatch_wire(state, raw_http).await;
+    let body = response_body(&hdr, &wire).expect("early EOF in HTTP response");
+    (status, hdr, body)
+}
+
+async fn dispatch_wire(state: &Arc<ServerState>, raw_http: &[u8]) -> (u16, String, String) {
     let (mut client, mut server) = UnixStream::pair().unwrap();
     let st = Arc::clone(state);
     let srv_task = tokio::spawn(async move {
@@ -117,6 +123,22 @@ async fn dispatch_raw(state: &Arc<ServerState>, raw_http: &[u8]) -> (u16, String
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     (status, hdr.to_string(), body.to_string())
+}
+
+fn response_body(hdr: &str, mut wire: &str) -> Option<String> {
+    if !hdr.contains("Transfer-Encoding: chunked") {
+        return Some(wire.to_string());
+    }
+    let mut out = String::new();
+    loop {
+        let (size, rest) = wire.split_once("\r\n")?;
+        let n = usize::from_str_radix(size, 16).ok()?;
+        out.push_str(rest.get(..n)?);
+        wire = rest.get(n..)?.strip_prefix("\r\n")?;
+        if n == 0 {
+            return wire.is_empty().then_some(out);
+        }
+    }
 }
 
 async fn post_json(state: &Arc<ServerState>, path: &str, body: &Value, extra_hdrs: &str) -> (u16, String, String) {
@@ -880,6 +902,27 @@ async fn test_messages_delta_usage_matches_whole_reply() {
         assert_eq!(delta["type"], "message_delta");
         assert_eq!(delta["usage"], whole["usage"]);
     }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_eof_after_a_delta_is_not_a_complete_reply() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(tok.encode_literal("hello there"), true);
+    let drv = EngineDriver::spawn_with_tuning(backend, 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let body = r#"{"prompt":"hi","stream":true,"max_tokens":16}"#;
+    let req = format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let (code, hdr, wire) = dispatch_wire(&st, req.as_bytes()).await;
+    assert_eq!(code, 200);
+    let complete = response_body(&hdr, &wire).unwrap();
+    assert!(complete.ends_with("data: [DONE]\n\n"));
+
+    // Drop the socket after the first complete event, as at shutdown.
+    let delimiter = if hdr.contains("Transfer-Encoding: chunked") { "\n\n\r\n" } else { "\n\n" };
+    let first = wire.split_inclusive(delimiter).next().unwrap();
+    assert!(first.contains("\"finish_reason\":null"));
+    assert!(response_body(&hdr, first).is_none(), "accepted a partial answer");
     drv.shutdown();
 }
 
