@@ -320,6 +320,33 @@ int main() {
         {"type":"function_call_output","call_id":"c1","output":"AAA"},{"type":"function_call_output","call_id":"c2","output":"BBB"}]})", "/v1/responses");
     CHECK(has(p, "<|user|>go" + turn + "<|assistant|>"), "responses history was: %s", p.c_str());
 
+    // A nested argument is JSON inside the call. Only its separators get spaces.
+    const std::string nested = R"(<tool_call>find<arg_key>filter</arg_key><arg_value>{"tags": ["a,b:c", "雪"], "more": {"ok": true}}</arg_value></tool_call>)";
+    p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","content":null,"tool_calls":[
+        {"type":"function","id":"c","function":{"name":"find","arguments":"{\"filter\":{\"tags\":[\"a,b:c\",\"雪\"],\"more\":{\"ok\":true}}}"}}]},
+        {"role":"tool","tool_call_id":"c","content":"found"}]})");
+    CHECK(has(p, nested + "<|observation|>"), "nested Chat argument: %s", p.c_str());
+    p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[
+        {"type":"tool_use","id":"c","name":"find","input":{"filter":{"tags":["a,b:c","雪"],"more":{"ok":true}}}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"found"}]}]})", "/v1/messages");
+    CHECK(has(p, nested + "<|observation|>"), "nested Messages argument: %s", p.c_str());
+
+    // A saved Responses call written in template form must be reusable token for token.
+    {
+        const std::string tools = R"("tools":[{"type":"function","name":"find","parameters":{"type":"object","properties":{"filter":{"type":"object"}}}}])";
+        reply(nested);
+        const auto first = post("/v1/responses", "{" + tools + R"(,"input":"go"})");
+        const auto at = first.find("\"id\":\"resp_") + 6;
+        const auto id = first.substr(at, first.find('"', at) - at);
+        auto prefix = g_prompt;
+        prefix.insert(prefix.end(), g_reply.begin(), g_reply.end() - 1);
+        reply("ok");
+        prompt("{" + tools + ",\"previous_response_id\":\"" + id +
+               R"(","input":[{"type":"function_call_output","call_id":"call_)" + id + R"(_0","output":"found"}]})", "/v1/responses");
+        CHECK(g_prompt.size() > prefix.size() && std::equal(prefix.begin(), prefix.end(), g_prompt.begin()),
+              "saved prompt changed the call");
+    }
+
     // The template uses the previous turn's call order, even for a subset of the results.
     const std::string ab = "<|observation|><tool_response>A</tool_response><tool_response>B</tool_response>";
     const std::string ba = "<|observation|><tool_response>B</tool_response><tool_response>A</tool_response>";

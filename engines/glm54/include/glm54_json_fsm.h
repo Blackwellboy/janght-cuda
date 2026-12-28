@@ -146,7 +146,7 @@ struct JsonValue {
         return nullptr;
     }
 
-    std::string to_canonical_json() const {
+    std::string to_canonical_json(bool spaced = false) const {
         switch (kind) {
             case kNull:   return "null";
             case kBool:   return bval ? "true" : "false";
@@ -155,8 +155,8 @@ struct JsonValue {
             case kArray: {
                 std::string out = "[";
                 for (size_t i = 0; i < arr.size(); ++i) {
-                    if (i) out.push_back(',');
-                    out += arr[i].to_canonical_json();
+                    if (i) out += spaced ? ", " : ",";
+                    out += arr[i].to_canonical_json(spaced);
                 }
                 out.push_back(']');
                 return out;
@@ -164,10 +164,10 @@ struct JsonValue {
             case kObject: {
                 std::string out = "{";
                 for (size_t i = 0; i < obj.size(); ++i) {
-                    if (i) out.push_back(',');
+                    if (i) out += spaced ? ", " : ",";
                     out += json_quote_escape(obj[i].first);
-                    out.push_back(':');
-                    out += obj[i].second.to_canonical_json();
+                    out += spaced ? ": " : ":";
+                    out += obj[i].second.to_canonical_json(spaced);
                 }
                 out.push_back('}');
                 return out;
