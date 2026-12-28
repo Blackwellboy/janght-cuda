@@ -204,6 +204,36 @@ int main() {
             CHECK(deltas("response.output_text.delta") == text, "responses text lost%s: %s", extra, deltas("response.output_text.delta").c_str());
         }
     }
+    // Messages keeps text and tool_use blocks in generation order. A possible
+    // stop may hold a closing tag until the first letter of the next block.
+    const std::string tools = R"("tools":[{"name":"read","input_schema":{"type":"object"}},{"name":"list","input_schema":{"type":"object"}}],)";
+    for (bool s : {false, true}) {
+        for (const char* stop : {"", R"("stop_sequences":["</tool_call>\n"],)"}) {
+            reply("plan</think>Before." + call + "Between.<tool_call>list</tool_call>After.");
+            const auto q = std::string(R"({"max_tokens":2048,"thinking":{"type":"enabled","budget_tokens":1024},)") +
+                stop + tools + (s ? R"("stream":true,)" : "") + ask;
+            out = post("/v1/messages", q);
+            std::vector<std::string> blocks;
+            if (s) {
+                const std::string start = "event: content_block_start\n";
+                for (size_t p = out.find(start); p != std::string::npos; p = out.find(start, p + 1)) {
+                    const auto block = out.substr(p, out.find("event: content_block_stop", p) - p);
+                    blocks.push_back(joined(block, "thinking") + joined(block, "text") + joined(block, "name"));
+                }
+            } else {
+                glm54::json_fsm::detail::JsonValue msg;
+                if (glm54::json_fsm::detail::JsonParser(out.substr(out.find("\r\n\r\n") + 4)).parse(msg) && msg.find("content")) {
+                    for (const auto& block : msg.find("content")->arr)
+                        for (const char* key : {"thinking", "text", "name"})
+                            if (const auto* value = block.find(key)) blocks.push_back(value->sval);
+                }
+            }
+            const std::vector<std::string> expected = {"plan", "Before.", "read", "Between.", "list", "After."};
+            CHECK(blocks == expected, "messages reordered blocks (stream=%d, %s)", s, stop);
+            CHECK(has(out, R"("stop_reason":"tool_use")"), "messages lost the tool stop reason");
+        }
+    }
+
     // Every event names the place its item has in the finished response, with reasoning before the message or without.
     for (const char* think : {"plan", ""}) {
         reply(std::string(think) + "</think>Looking." + call + call);
