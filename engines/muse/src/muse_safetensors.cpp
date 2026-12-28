@@ -635,6 +635,23 @@ bool SafeTensorDir::open(const std::string& dir_path, std::string* err) {
     for (const auto& fp : files) {
         if (!parse_safetensors_header(fp, err)) return false;
     }
+    // An old shard can be the only copy of a weight during a partial update.
+    const std::string index_path = dir_path + "/model.safetensors.index.json";
+    if (file_exists(index_path)) {
+        JVal index;
+        if (!parse_json_file(index_path, index) || !index.get("weight_map") ||
+            index.get("weight_map")->as_obj().empty()) {
+            if (err) *err = "Invalid weight map in " + index_path;
+            return false;
+        }
+        for (const auto& [name, shard] : index.get("weight_map")->as_obj()) {
+            const auto* tensor = get(name);
+            if (!tensor || tensor->file_path != dir_path + "/" + shard.as_str()) {
+                if (err) *err = "Missing indexed tensor " + name + " in " + shard.as_str();
+                return false;
+            }
+        }
+    }
     return true;
 }
 
