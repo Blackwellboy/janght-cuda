@@ -654,6 +654,14 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 
 #ifdef LING33_HAS_IBVERBS
     std::vector<std::string> req_devs = cfg.ib_devs;
+    // Zero means automatic. Agree before one rank sends a card list while
+    // the other is already waiting for a queue pair descriptor.
+    uint32_t my_n = std::min<size_t>(req_devs.size(), kMaxRails), peer_n = 0;
+    if (!exchange_small(&my_n, &peer_n, sizeof(my_n))) return false;
+    if ((my_n == 0) != (peer_n == 0)) {
+        if (err) *err = "Set --ib-devs on both ranks or omit it on both";
+        return false;
+    }
     if (req_devs.empty()) {
         // Multi-HCA peer-subnet auto-matching: exchange all active local HCAs over TCP
         // and pair matching /24 subnets (essential on 4-port mesh DGX Sparks!).
@@ -703,15 +711,8 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                 req_devs.emplace_back(l.dev_name);
             }
         }
-    }
-    if (req_devs.size() > kMaxRails) req_devs.resize(kMaxRails);
-
-    uint32_t my_n = static_cast<uint32_t>(req_devs.size());
-    uint32_t peer_n = 0;
-    if (rank_ == 0) {
-        if (!send_exact(impl_->tcp_fd, &my_n, 4) || !recv_exact(impl_->tcp_fd, &peer_n, 4)) return false;
-    } else {
-        if (!recv_exact(impl_->tcp_fd, &peer_n, 4) || !send_exact(impl_->tcp_fd, &my_n, 4)) return false;
+        my_n = static_cast<uint32_t>(req_devs.size());
+        if (!exchange_small(&my_n, &peer_n, sizeof(my_n))) return false;
     }
     const int n_rails = static_cast<int>(std::min<uint32_t>(my_n, peer_n));
     int active = 0;
