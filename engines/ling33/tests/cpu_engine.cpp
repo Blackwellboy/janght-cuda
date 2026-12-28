@@ -598,6 +598,27 @@ static void joined_chat() {
     }
 }
 
+// LING33_MAX_BATCH set on one Spark only: both must start with the same number of chats.
+static void uneven_batch() {
+    for (auto [head, peer] : {std::pair{1, 0}, {0, 1}, {3, 5}}) {
+        auto cfg = [&, h = head, p = peer](int rank) {
+            auto c = config(rank, 2, 256, 0);
+            c.max_batch = rank ? p : h;
+            return c;
+        };
+        int peer_slots = -1;
+        std::thread second([&] {
+            t_rank = 1;
+            Ling33Engine e;
+            if (e.init(cfg(1))) peer_slots = e.max_batch_size();
+        });
+        Ling33Engine e;
+        const bool up = e.init(cfg(0));
+        second.join();
+        check(up && peer_slots == e.max_batch_size() && peer_slots == (head && peer ? std::min(head, peer) : 1), "both Sparks keep the smaller number of chats");
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
@@ -609,6 +630,7 @@ int main(int argc, char** argv) {
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
     else if (name == "joined-chat") joined_chat();
+    else if (name == "uneven-batch") uneven_batch();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }
