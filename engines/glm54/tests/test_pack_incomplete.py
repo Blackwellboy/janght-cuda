@@ -59,6 +59,35 @@ with tempfile.TemporaryDirectory() as d:
     rc, valid, log = model("extra", GATES, shard2=[*GATES, NORM])
     check(rc == 0 and valid, f"all indexed tensors present: rc={rc} header={valid}")
 
+    # A copy can stop between entries while both shard files are intact.
+    index = d / "good/model.safetensors.index.json"
+    complete = json.dumps({"weight_map": {**dict.fromkeys(GATES, "b.safetensors"), NORM: "a.safetensors"}}, indent=2)
+    out = d / "good_out"
+    args = ("--model-dir", index.parent, "--out-dir", out)
+
+    def check_norms():
+        for rank in range(4):
+            with (out / f"rank{rank}.glm54").open("rb") as f:
+                assert f.read(8) == b"GLM54PK1"
+                f.seek(24)
+                count, = struct.unpack("<I", f.read(4))
+                f.seek(4096)
+                offsets = dict(struct.unpack("<112sQ32x", f.read(152)) for _ in range(count))
+                f.seek(offsets[b"final_norm".ljust(112, b"\0")])
+                check(f.read(HIDDEN * 2) == b"\x80\x3f" * HIDDEN, f"rank {rank} final norm")
+
+    index.write_text(complete)
+    assert pack(*args)[0] == 0
+    check_norms()
+    for cut in (complete.index('"' + NORM), complete.index(',\n    "' + NORM)):
+        index.write_text(complete[:cut])
+        rc, log = pack(*args)
+        check(rc != 0 and index.name in log, "cut-off weight map accepted")
+        check_norms()
+    index.write_text(complete)
+    assert pack(*args)[0] == 0
+    check_norms()
+
     rc, log = pack("--model", d / "good", "--out-dir", d / "x")
     check(rc != 0 and "--model " in log, "an unknown option is not named")
 print(f"{fails} failed" if fails else "all passed")
