@@ -702,14 +702,15 @@ struct ResponseItems {
         output += item;
     }
 
+    void start_text() {
+        event("output_item.added", position() + ",\"item\":{\"type\":\"message\",\"id\":\"" +
+              message_id() + "\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}");
+        event("content_part.added", text_ref() +
+              ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+    }
     void delta(const std::string& text, bool thinking = false) {
         if (thinking || !stream || text.empty()) return;
-        if (!sent) {
-            event("output_item.added", position() + ",\"item\":{\"type\":\"message\",\"id\":\"" +
-                  message_id() + "\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}");
-            event("content_part.added", text_ref() +
-                  ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
-        }
+        if (!sent) start_text();
         event("output_text.delta", text_ref() + ",\"logprobs\":[],\"delta\":\"" + json_escape_str(text) + "\"");
         sent += text.size();
     }
@@ -717,6 +718,11 @@ struct ResponseItems {
     void text(const std::string& text, bool thinking, bool cut) {
         if (thinking || text.empty()) return;
         if (stream) delta(text.substr(sent));
+        finish_text(text, cut);
+    }
+
+    void finish_text(const std::string& text, bool cut) {
+        if (stream && !sent) start_text(); // An empty plain reply still has a message.
         const auto escaped = json_escape_str(text);
         const auto part = "{\"type\":\"output_text\",\"text\":\"" + escaped + "\",\"annotations\":[]}";
         event("output_text.done", text_ref() + ",\"logprobs\":[],\"text\":\"" + escaped + "\"");
@@ -1167,14 +1173,18 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         ::close(fd); return;
     }
 
-    if (is_responses && chat_tools) {
-        ResponseItems items(req_id, stream);
-        const auto head = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"created_at\":" +
+    ResponseItems items(req_id, stream);
+    std::string head;
+    if (is_responses && (chat_tools || stream)) {
+        head = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"created_at\":" +
             std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
-            "\",\"tools\":" + req.find("tools")->to_json_literal() + ",\"status\":\"";
+            "\",\"tools\":" + (chat_tools ? req.find("tools")->to_json_literal() : "[]") + ",\"status\":\"";
         const auto started = "\"response\":" + head + "in_progress\",\"output\":[]}";
         items.event("created", started);
         items.event("in_progress", started);
+    }
+
+    if (is_responses && chat_tools) {
         if (!generate_items(items)) { ::close(fd); return; }
         const bool cut = cut_by_limit();
         const std::string status = cut ? "incomplete" : "completed";
@@ -1205,6 +1215,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     if (stream) {
         send_sse_headers(fd);
+        if (is_responses) {
+            if (!send_all(fd, items.events.data(), items.events.size())) { ::close(fd); return; }
+            items.events.clear();
+        }
         if (is_anthropic) {
             std::string ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + req_id +
                              "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape_str(cfg.model_name) +
@@ -1230,8 +1244,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
                         json_escape_str(txt) + "\"}}\n\n";
             } else if (is_responses) {
-                chunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" +
-                        json_escape_str(txt) + "\"}\n\n";
+                items.delta(txt);
+                chunk.swap(items.events);
             } else {
                 const char* field = is_reason ? "reasoning_content" : "content";
                 chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
@@ -1301,25 +1315,21 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             parse_think_and_tools(full_raw, content_start, allow_tools, rc, ct, tcs);
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
             const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
+            items.finish_text(ct, cut_by_len);
+            const auto response = head + st_str + "\"" + inc_j + ",\"output\":[" + items.output +
+                "],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                ",\"output_tokens\":" + std::to_string(out_ids.size()) +
+                ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
             if (store_resp) {
                 StoredResponse sr;
-                sr.id = req_id; sr.model = cfg.model_name; sr.created_at = std::time(nullptr);
-                sr.history = history_msgs;
+                sr.serialized = response;
+                sr.history = std::move(history_msgs);
                 sr.history.push_back({"assistant", ct, rc, "", {}, "", true});
-                sr.output_text = ct; sr.reasoning_text = rc; sr.status = st_str;
-                sr.prompt_tokens = static_cast<int>(pids.size());
-                sr.completion_tokens = static_cast<int>(out_ids.size());
                 std::lock_guard<std::mutex> lk(g_resp_mu);
                 g_responses[req_id] = std::move(sr);
             }
-            std::string ev_name = cut_by_len ? "response.incomplete" : "response.completed";
-            std::string done_ev = "event: " + ev_name + "\ndata: {\"type\":\"" + ev_name + "\",\"response\":{\"id\":\"" +
-                                  req_id + "\",\"status\":\"" + st_str + "\"" + inc_j +
-                                  ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                                  json_escape_str(ct) + "\"}]}],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-                                  ",\"output_tokens\":" + std::to_string(out_ids.size()) +
-                                  ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}}\n\n";
-            send_all(fd, done_ev.data(), done_ev.size());
+            items.event(st_str, "\"response\":" + response);
+            send_all(fd, items.events.data(), items.events.size());
         } else {
             for (size_t i = 0; i < tools.size(); ++i) {
                 const auto& tc = tools[i];
