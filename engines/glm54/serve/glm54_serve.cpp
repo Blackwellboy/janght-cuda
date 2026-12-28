@@ -1490,6 +1490,7 @@ static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, b
     const auto* type = choice.find("type");
     if (!type) return;
     if (messages && type->sval == "none") r.text_only = true;
+    if (messages && type->sval == "any") r.require_tool = true;
     if (type->sval != (messages ? "tool" : "function")) return;
     const auto* fn = choice.find("function");
     const auto* name = (fn ? fn : &choice)->find("name");

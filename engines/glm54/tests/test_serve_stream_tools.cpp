@@ -397,6 +397,14 @@ int main() {
                 reply(call);
                 out = post(path, start + choices + R"("tool_choice":{"type":"auto"},)" + ask);
                 CHECK(has(tok.decode(g_prompt), "You may call") && has(out, "tool_use"), "Messages auto changed");
+                const std::string any = R"("tool_choice":{"type":"any"},)";
+                out = post(path, start + (streaming ? any + choices : choices + any) + ask);
+                const auto required = tok.decode(g_prompt);
+                CHECK(has(required, "You MUST call") && has(required, "list") && has(required, "read") &&
+                      has(out, "tool_use"), "Messages any should require a call and offer both tools");
+                out = post(path, start + any + ask);
+                CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "You MUST call"),
+                      "Messages any without tools should still get an answer");
             }
         }
     }
