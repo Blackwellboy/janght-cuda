@@ -39,14 +39,16 @@ if [ "${USE_DFLASH2}" = "1" ] || { [ "${USE_DFLASH2}" = "auto" ] && [ -f "${PACK
   DFLASH2_ON=1
 fi
 
+# The worker's shell parses these paths a second time.
+printf -v REMOTE_PACK_DIR '%q' "$PACK_DIR"
 for idx in 0 1 2; do
   rank=$((idx + 1))
   h="${HOSTS[$idx]}"
   DF_ARG=""
-  if [ "${DFLASH2_ON}" = "1" ]; then DF_ARG="--dflash2 ${PACK_DIR}/dflash2_rank${rank}.glm54"; fi
+  if [ "${DFLASH2_ON}" = "1" ]; then DF_ARG="--dflash2 ${REMOTE_PACK_DIR}/dflash2_rank${rank}.glm54"; fi
   echo "[run_4x_spark] Starting Rank ${rank} worker on ${h}..."
   ssh -n "${USER_SSH}@${h}" "LD_LIBRARY_PATH=${BIN_DIR}:\$LD_LIBRARY_PATH ${BIN_DIR}/glm54_worker \
-    --pack ${PACK_DIR}/rank${rank}.glm54 --peers ${PEERS} --rank ${rank} --world-size 4 \
+    --pack ${REMOTE_PACK_DIR}/rank${rank}.glm54 --peers ${PEERS} --rank ${rank} --world-size 4 \
     --max-ctx ${MAX_CTX} --mtp ${MTP_STEPS} ${DCP_FLAG} ${DF_ARG}" &
   PIDS+=($!)
 done
