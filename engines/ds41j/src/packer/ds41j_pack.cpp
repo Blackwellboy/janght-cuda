@@ -495,6 +495,14 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     ::mkdir(out_dir.c_str(), 0755);
 
+    // The server uses the tokenizer beside the pack by default. Check before replacing any ranks.
+    if (::access((out_dir + "/tokenizer.json").c_str(), F_OK) == 0) {
+        std::ifstream tokenizer(model_dir + "/tokenizer.json", std::ios::binary);
+        if (tokenizer.peek() == std::ifstream::traits_type::eof())
+            die("No usable tokenizer.json in %s to replace the one in %s. Supply it or use a fresh output directory.",
+                model_dir.c_str(), out_dir.c_str());
+    }
+
     // 1. Parse config.json for dspark_noise_token_id
     uint32_t dspark_noise_id = kDsparkNoiseTokenId;
     {
