@@ -138,6 +138,7 @@ IB_DEVS="rocep1s0f0,roceP2p1s0f0"
 PEER_IB_DEVS="rocep1s0f1,roceP2p1s0f1"
 MAX_CTX=65536
 DRAFT_K=4
+USE_DSPARK=1
 MODEL_NAME="Ling-3.3-flash"
 EXTRA_SERVE=()
 EXTRA_WORKER=()
@@ -155,7 +156,7 @@ while [[ $# -gt 0 ]]; do
         --max-ctx)      MAX_CTX="$2"; shift 2 ;;
         --draft-k)      DRAFT_K="$2"; shift 2 ;;
         --model-name)   MODEL_NAME="$2"; shift 2 ;;
-        --no-dspark)    EXTRA_SERVE+=(--no-dspark); EXTRA_WORKER+=(--no-dspark); shift ;;
+        --no-dspark)    USE_DSPARK=0; EXTRA_SERVE+=(--no-dspark); EXTRA_WORKER+=(--no-dspark); shift ;;
         --no-graphs)    EXTRA_SERVE+=(--no-graphs); EXTRA_WORKER+=(--no-graphs); shift ;;
         --no-thinking)  EXTRA_SERVE+=(--no-thinking); shift ;;
         *)              echo "[ling33spark] unknown option: $1" >&2; usage >&2; exit 1 ;;
@@ -190,7 +191,7 @@ if [[ ! -x "$BIN_DIR/ling33_serve" || ! -f "$rank" || ! -r "$rank" || ! -s "$PAC
 fi
 # Match the pack header before stopping the old process. Only rank 0 is local.
 if ! read -r magic < <(od -An -tx8 -N8 "$rank") ||
-   ! read -r version rank_id world < <(od -An -tu4 -j8 -N12 "$rank") ||
+   ! read -r version rank_id world has_dspark < <(od -An -tu4 -j8 -N16 "$rank") ||
    ! read -r bytes < <(od -An -tu8 -j48 -N8 "$rank") ||
    [[ "$magic" != 3333474e494c4a47 || "$version" != 1 || "$rank_id" != 0 || "$world" != "$TP" ||
       "$bytes" != "$(stat -Lc %s "$rank")" ]] || (( bytes < 4096 )); then
@@ -210,8 +211,19 @@ fi
 # SSH reports success. Check it on the peer before replacing a running server.
 if [[ "$TP" == 2 ]]; then
     printf -v prepare_log 'mkdir -p %q && : >> %q' "$STATE_DIR" "$STATE_DIR/rank1.log"
-    if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PEER_HOST" "$prepare_log"; then
-        echo "[ling33spark] cannot prepare rank1.log on peer $PEER_HOST" >&2
+    # If rank 0 proposes drafts, rank 1 must join the same exchanges.
+    need_draft=0
+    if [[ "$USE_DSPARK" == 1 && "$has_dspark" == 1 && "$DRAFT_K" != 0 ]]; then
+        need_draft=1
+        printf -v prepare_log '%s && od -An -tu4 -j20 -N4 %q' "$prepare_log" "$PACK_DIR/rank1.ling33"
+    fi
+    if ! peer_draft="$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PEER_HOST" "$prepare_log")"; then
+        echo "[ling33spark] cannot prepare rank1.log or read rank1.ling33 on peer $PEER_HOST" >&2
+        exit 1
+    fi
+    # Only the last line counts: a login script on the peer may print something first.
+    if [[ "$need_draft" == 1 && ! "${peer_draft##*$'\n'}" =~ ^[[:space:]]*1[[:space:]]*$ ]]; then
+        echo "[ling33spark] rank1.ling33 needs the matching drafter. Update both packs or use --no-dspark." >&2
         exit 1
     fi
 fi
