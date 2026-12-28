@@ -282,6 +282,7 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
     cudaMemcpy(moe_meta.data(), d_mm, moe_meta.size() * sizeof(MoeProjMeta), cudaMemcpyDeviceToHost);
 
     auto bind_moe = [&](MoeProjWeights& dst, const std::string& pfx, const MoeProjMeta& m, int E, int N, int K) -> bool {
+        dst = MoeProjWeights{}; // Optional scales and outliers belong to this pack only.
         dst.meta = m; dst.E = E; dst.N = N; dst.K = K;
         dst.packed = static_cast<uint32_t*>(ptr_of(pfx + ".packed"));
         if (!dst.packed) return false;

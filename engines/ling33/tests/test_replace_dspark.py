@@ -13,7 +13,7 @@ from test_missing_tensor import CUDA, PROBE
 from test_pack_publish import ROOT, model
 
 
-def draft(file, value, *, packed=False, short_norm=False, holes=None):
+def draft(file, value, *, packed=False, channel_scales=False, short_norm=False, holes=None):
     header, data = {}, bytearray()
 
     def add(key, *shape, dtype="BF16"):
@@ -48,6 +48,8 @@ def draft(file, value, *, packed=False, short_norm=False, holes=None):
                         add(name + "jt_packed", 3, 128, 6, dtype="U32")
                         add(name + "jt_scale", 3, 128)
                         add(name + "jt_su", 128)
+                        if channel_scales:
+                            add(name + "jt_cs", 3, 128)
                     else:
                         add(name + "tq2_packed", 3, 128, 8, dtype="U32")
                         add(name + "tq2_scales", 3, 128, dtype="F16")
@@ -125,6 +127,9 @@ def test_replace_dspark():
             pack = [exe, "--model", src, "--dspark", ds, "--tp", str(tp), "--out"]
             bare, jt = tmp / f"bare{tp}", tmp / f"jt{tp}"
             subprocess.run([exe, "--model", src, "--tp", str(tp), "--out", bare], check=True)
+            scaled = tmp / f"scaled{tp}"
+            draft(ds, 8, packed="jt", channel_scales=True)
+            subprocess.run(pack + [scaled], check=True)
             draft(ds, 8, packed="jt")
             subprocess.run(pack + [jt], check=True)
             trellis = ds.read_bytes()
@@ -145,6 +150,7 @@ def test_replace_dspark():
             subprocess.run(pack + [fresh], check=True)
             good = ds.read_bytes()
             for rank in range(tp):
+                subprocess.run([tmp / "probe", str(rank), str(tp), scaled, jt], check=True)
                 path = out / f"rank{rank}.ling33"
                 old = path.read_bytes()
                 cmd = [exe, "--replace-dspark", path, "--dspark", ds]

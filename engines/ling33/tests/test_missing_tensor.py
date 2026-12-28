@@ -23,6 +23,22 @@ PROBE = """
 int main(int argc, char** argv) {
     ling33::ModelWeights model;
     std::string err;
+    if (argc == 5) {
+        // Reload a JANGT pack without the channel scales of the previous pack.
+        for (int i : {3, 4}) {
+            if (!model.load_pack(argv[i], std::stoi(argv[1]), std::stoi(argv[2]), true, &err)) {
+                std::cerr << err;
+                return 1;
+            }
+            for (const auto& layer : model.dspark.layers)
+                for (auto* w : {&layer.exp_gate, &layer.exp_up, &layer.exp_down})
+                    if (bool(w->meta.has_cs) != (i == 3) || bool(w->cs) != (i == 3)) {
+                        std::cerr << "Wrong channel scales after load " << i - 2 << std::endl;
+                        return 2;
+                    }
+        }
+        return 0;
+    }
     bool ok = model.load_pack(".", std::stoi(argv[1]), std::stoi(argv[2]), true, argc > 3 ? nullptr : &err);
     std::cout << err;
     return ok ? 0 : 1;
