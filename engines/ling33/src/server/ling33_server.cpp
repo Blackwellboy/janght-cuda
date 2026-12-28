@@ -620,7 +620,7 @@ static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, 
     return cs;
 }
 
-// For Messages with functions, start blocks lazily. A tool-only reply
+// For Messages, start blocks lazily. A tool-only reply
 // needs no text placeholder, even when it follows a thinking block.
 struct MessageBlocks {
     const std::string& rid;
@@ -641,11 +641,14 @@ struct MessageBlocks {
         output += block;
         ++index;
     }
-    void delta(const std::string& text, bool thinking) {
-        if (text.empty()) return;
-        if (!sent) event("start", thinking ?
+    void start_text(bool thinking) {
+        event("start", thinking ?
             ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" :
             ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}");
+    }
+    void delta(const std::string& text, bool thinking) {
+        if (text.empty()) return;
+        if (!sent) start_text(thinking);
         event("delta", std::string(thinking ? ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" :
                                              ",\"delta\":{\"type\":\"text_delta\",\"text\":\"") +
                        json_escape_str(text) + "\"}");
@@ -1204,12 +1207,12 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     }
 
     if (stream) {
+        MessageBlocks blocks(req_id, stream);
         send_sse_headers(fd);
         if (is_anthropic) {
             std::string ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + req_id +
                              "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape_str(cfg.model_name) +
-                             "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0}}}\n\n"
-                             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+                             "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0}}}\n\n";
             if (!send_all(fd, ev.data(), ev.size())) { ::close(fd); return; }
         }
         auto last_send = std::chrono::steady_clock::now();
@@ -1218,7 +1221,6 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         auto flush_delta = [&](const std::string& txt, bool is_reason) -> bool {
             if (txt.empty()) return true;
             if (is_responses && is_reason) return true; // never leak reasoning into output_text.delta
-            if (is_anthropic && is_reason) return true;
             if (cfg.sse_pace_ms > 0) {
                 auto now = std::chrono::steady_clock::now();
                 auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send).count();
@@ -1227,8 +1229,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             }
             std::string chunk;
             if (is_anthropic) {
-                chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
-                        json_escape_str(txt) + "\"}}\n\n";
+                blocks.delta(txt, is_reason);
+                chunk.swap(blocks.events);
             } else if (is_responses) {
                 chunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" +
                         json_escape_str(txt) + "\"}\n\n";
@@ -1267,6 +1269,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (ended) {
                     if (released != full_raw.size() && !release_to(full_raw.size())) return false;
+                    if (is_anthropic) blocks.close_text();
                     close_thinking();
                     utf8_buf.clear();
                     released = full_raw.size();
@@ -1291,7 +1294,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (is_anthropic) {
             std::string sr = cut_by_len ? "max_tokens" : (matched_stop.empty() ? "end_turn" : "stop_sequence");
             std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
-            std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            if (content_start == std::string::npos) blocks.close_text();
+            // Whole replies include a text block even if the limit fell inside thinking.
+            if (!blocks.sent) blocks.start_text(false);
+            blocks.event("stop");
+            std::string end_ev = blocks.events +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + sr +
                                  "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
