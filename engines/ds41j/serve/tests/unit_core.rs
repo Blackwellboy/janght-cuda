@@ -330,6 +330,34 @@ fn test_sampling_validation_and_seed_and_salt() {
 }
 
 #[test]
+fn tools_follow_the_system_content_even_when_empty() {
+    use janght_serve::tokenizer::ModelTokenizer;
+
+    let tok = ModelTokenizer::builtin_fallback();
+    for system in [None, Some(""), Some("Be brief")] {
+        let mut req = json!({
+            "messages": [{"role": "user", "content": "Check"}],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+        });
+        if let Some(text) = system {
+            req["messages"].as_array_mut().unwrap().insert(0, json!({"role": "system", "content": text}));
+        }
+        let root = req.as_object().unwrap();
+        let conv = parse_chat_conversation(root, false, true).unwrap();
+        let tools = parse_tools(root).unwrap();
+        for thinking in [true, false] {
+            let enc = encode_messages_1214(&conv.messages, &tools, &ToolChoiceMode::Auto, thinking, 75, false).unwrap();
+            let (head, _) = enc.prompt.text.split_once("## Tools").unwrap();
+            let (_, body) = head.split_once(SYSTEM_TOKEN).unwrap();
+            let text = if thinking { body.split_once("\n\n").unwrap().1 } else { body };
+            assert_eq!(text, format!("{}\n\n", system.unwrap_or_default()));
+            let ids = tok.encode_prompt(&enc.prompt).unwrap();
+            assert!(ids.starts_with(&tok.encode_with_specials(&format!("{head}## Tools"))));
+        }
+    }
+}
+
+#[test]
 fn test_1214_encoding_tools_anti_injection_grounding_and_billing() {
     // Billing header strip preserves CRLF when absent and strips cleanly when present
     assert_eq!(strip_billing_headers("a\r\nb\r\n"), Some("a\r\nb\r\n".to_string()));
