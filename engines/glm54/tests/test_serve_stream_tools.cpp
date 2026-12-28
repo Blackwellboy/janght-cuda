@@ -129,7 +129,6 @@ int main() {
 
     reply("plan</think>Looking." + call + call);
     std::string out = post("/v1/chat/completions", stream);
-    CHECK(joined(out, "role") == "assistant", "missing or repeated assistant role in chat stream");
     CHECK(joined(out, "reasoning_content") == "plan" && joined(out, "content") == "Looking.", "text was: %s", joined(out, "content").c_str());
     CHECK(joined(out, "name") == "readread", "tool names: %s", joined(out, "name").c_str());
     const std::string args = "{\"path\":\"a \\\"b\\\"\\n\"}";
