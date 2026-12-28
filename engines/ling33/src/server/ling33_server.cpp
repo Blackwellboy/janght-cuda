@@ -1118,7 +1118,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
     }
 
-    std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking);
+    const auto* kwargs = req.find("chat_template_kwargs");
+    const auto* keep = kwargs ? kwargs->find("preserve_thinking") : nullptr;
+    const bool preserve_thinking = !keep || !keep->is_bool() || keep->bool_val;
+    std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking);
     auto pids = tok.encode(prompt_str);
     if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
