@@ -506,6 +506,34 @@ async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
 }
 
 #[test]
+fn test_enum_also_respects_field_type() {
+    let field = |schema: Value| {
+        let root = json!({"type":"object","properties":{"x":schema},"additionalProperties":false});
+        JsonFsm::new(CompiledSchema::compile(&root).unwrap())
+    };
+    let mut counts = field(json!({"type":"integer","enum":["a",1,1.5,2.0,true]}));
+    assert!(counts.validates_full(r#"{"x":1}"#));
+    assert!(counts.validates_full(r#"{"x":2.0}"#));
+    assert!(counts.advance_bytes(br#"{"x":"#));
+    assert!(!counts.can_advance_bytes(b"\""));
+    assert!(!counts.can_advance_bytes(b"1.5}"));
+    assert!(!counts.can_advance_bytes(b"true}"));
+    assert!(!counts.can_advance_bytes(b"3}"));
+
+    let label = field(json!({"type":["string","null"],"enum":[null,"red",1]}));
+    assert!(label.validates_full(r#"{"x":null}"#));
+    assert!(label.validates_full(r#"{"x":"red"}"#));
+    assert!(!label.validates_full(r#"{"x":1}"#));
+    assert!(field(json!({"type":"number","enum":[1,1.5]})).validates_full(r#"{"x":1}"#));
+    assert!(field(json!({"enum":["a",1]})).validates_full(r#"{"x":"a"}"#));
+
+    // If no choice has the declared type, the list still decides.
+    let mistyped = field(json!({"type":"integer","enum":["1","2"]}));
+    assert!(mistyped.validates_full(r#"{"x":"1"}"#));
+    assert!(!mistyped.validates_full(r#"{"x":1}"#));
+}
+
+#[test]
 fn test_json_fsm_never_ends_after_a_comma() {
     let parse = |v: Value| parse_response_format(v.as_object().unwrap()).unwrap().unwrap();
     let any = parse(json!({"response_format": {"type": "json_object"}}));

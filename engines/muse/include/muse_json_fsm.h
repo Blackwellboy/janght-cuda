@@ -137,6 +137,23 @@ struct JsonValue {
     bool is_array()  const noexcept { return type == Type::Array; }
     bool is_object() const noexcept { return type == Type::Object; }
 
+    bool matches_enum_type(const JsonValue* declared) const {
+        if (!declared) return true;
+        auto matches = [&](const JsonValue& t) {
+            if (!t.is_string()) return true;
+            if (t.str_val == "null") return is_null();
+            if (t.str_val == "boolean") return is_bool();
+            if (t.str_val == "string") return is_string();
+            if (t.str_val == "number") return is_number();
+            if (t.str_val == "integer") return is_number() && std::trunc(num_val) == num_val;
+            if (t.str_val == "array") return is_array();
+            if (t.str_val == "object") return is_object();
+            return true;
+        };
+        if (!declared->is_array()) return matches(*declared);
+        return declared->arr_val.empty() || std::any_of(declared->arr_val.begin(), declared->arr_val.end(), matches);
+    }
+
     const JsonValue* find(const std::string& key) const noexcept {
         if (type != Type::Object) return nullptr;
         for (const auto& kv : obj_val) {
@@ -923,11 +940,15 @@ private:
             return id;
         }
 
-        int32_t compile_enum_values(const std::vector<JsonValue>& vals) {
+        int32_t compile_enum_values(const std::vector<JsonValue>& vals, const JsonValue* type = nullptr) {
             int32_t id = alloc_node(NodeKind::Enum);
             std::vector<std::pair<std::string, int16_t>> entries;
             entries.reserve(vals.size());
+            // A schema whose type matches no choice still gets an answer from the list.
+            if (std::none_of(vals.begin(), vals.end(),
+                             [&](const JsonValue& v) { return v.matches_enum_type(type); })) type = nullptr;
             for (size_t i = 0; i < vals.size(); ++i) {
+                if (!vals[i].matches_enum_type(type)) continue;
                 entries.emplace_back(vals[i].dump_canonical(), static_cast<int16_t>(std::min<size_t>(i, 32766)));
             }
             out->nodes[static_cast<size_t>(id)].lit_trie = ByteTrie::build(entries);
@@ -974,7 +995,7 @@ private:
 
             // 3. enum (exact literal set)
             if (const JsonValue* ev = s.find("enum"); ev && ev->is_array()) {
-                return compile_enum_values(ev->arr_val);
+                return compile_enum_values(ev->arr_val, s.find("type"));
             }
 
             // 4. anyOf / oneOf

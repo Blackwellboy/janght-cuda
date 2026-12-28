@@ -156,6 +156,23 @@ struct Refs {
     todo: Vec<(String, u32)>,
 }
 
+fn matches_enum_type(item: &Value, declared: &Value) -> bool {
+    let matches = |t: &Value| match t.as_str() {
+        Some("null") => item.is_null(),
+        Some("boolean") => item.is_boolean(),
+        Some("string") => item.is_string(),
+        Some("number") => item.is_number(),
+        Some("integer") => item.as_f64().is_some_and(|n| n.fract() == 0.0),
+        Some("array") => item.is_array(),
+        Some("object") => item.is_object(),
+        _ => true,
+    };
+    match declared {
+        Value::Array(types) => types.is_empty() || types.iter().any(matches),
+        _ => matches(declared),
+    }
+}
+
 fn compile_node(
     val: &Value,
     defs: &HashMap<String, Value>,
@@ -201,7 +218,12 @@ fn compile_node(
             return Err("json_schema enum must not be empty".to_string());
         }
         let mut lits = Vec::with_capacity(arr.len());
+        // A schema whose type matches no choice still gets an answer from the list.
+        let declared = obj.get("type").filter(|t| arr.iter().any(|item| matches_enum_type(item, t)));
         for item in arr {
+            if declared.is_some_and(|t| !matches_enum_type(item, t)) {
+                continue;
+            }
             let lit =
                 serde_json::to_vec(item).map_err(|e| format!("invalid enum item in schema: {e}"))?;
             lits.push(lit);
