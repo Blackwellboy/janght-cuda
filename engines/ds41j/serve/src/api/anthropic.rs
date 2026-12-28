@@ -510,7 +510,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     let msg_id = format!("msg_ds41_{req_id}");
     let model = state.anthropic_model_name();
 
-    let mut parser = StreamingDsmlParser::for_prompt(&encoded);
+    let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
     if !want_stream {
         match collect_generation(
             state,

@@ -6,7 +6,7 @@ use crate::api::{
 };
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
-    parse_assistant_output, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
+    parse_with_parser, PostThinkStopFilter, StreamEvent, StreamingDsmlParser,
 };
 use crate::ffi::{SubmitSpec, JANGHT_STOP_CANCELLED, JANGHT_STOP_EOS};
 use crate::http::{
@@ -423,6 +423,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let model = state.openai_model_name();
     let resp_id = format!("resp_ds41_{req_id}");
 
+    let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
     if !want_stream {
         match collect_generation(
             state,
@@ -437,11 +438,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         .await
         {
             Ok(gen) => {
-                let mut parsed = parse_assistant_output(
-                    &gen.raw_text,
-                    encoded.output_starts_in_thinking,
-                    encoded.tools_active,
-                );
+                let mut parsed = parse_with_parser(&gen.raw_text, parser);
                 let cut_in_text = gen.matched_stop.is_none() && parsed.show_unfinished_call();
                 let status = response_status(
                     gen.matched_stop.is_some(),
@@ -573,7 +570,6 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let has_stops = stops.iter().any(|s| !s.is_empty());
     let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
     let mut decoder = StreamingUtf8Decoder::new();
-    let mut parser = StreamingDsmlParser::new(encoded.output_starts_in_thinking, encoded.tools_active);
 
     let mut next_output_idx: usize = 0;
     let mut assembled_output: Vec<Value> = Vec::new();
