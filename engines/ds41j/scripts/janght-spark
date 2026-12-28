@@ -808,7 +808,7 @@ cmd_start() {
     if [[ "${no_wait}" -eq 0 ]]; then
         local probe_host
         probe_host="$(probe_host_for_bind "${bind}")"
-        for i in $(seq 1 180); do
+        for i in $(seq 1 900); do # a large pack can take minutes to read
             if curl -sf "http://${probe_host}:${port}/health" >/dev/null 2>&1; then
                 echo "[janght-spark] READY in ${i}s (PID ${pid})"
                 echo "[janght-spark] OpenAI Chat   : http://${bind}/v1/chat/completions"
