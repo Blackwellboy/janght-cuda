@@ -298,6 +298,7 @@ private:
     size_t shadow_bytes_ = 0;
     void*  d_dp_arena_   = nullptr;
     size_t dp_bytes_     = 0;
+    std::vector<void*> fast_decoys_;
     int    tp_rank_      = 0;
     int    tp_world_     = 1;
     int    vocab_loc_    = kVocab;

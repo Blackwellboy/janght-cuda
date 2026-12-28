@@ -49,6 +49,8 @@ void ModelWeights::destroy() {
         d_arena_ = nullptr;
     }
     arena_bytes_ = 0;
+    for (void* p : fast_decoys_) cudaFree(p);
+    fast_decoys_.clear();
 }
 
 static bool pread_full(int fd, void* dst, size_t n, uint64_t off) {
@@ -65,6 +67,68 @@ static bool pread_full(int fd, void* dst, size_t n, uint64_t off) {
         n -= static_cast<size_t>(r);
     }
     return true;
+}
+
+// Clean-room zero-root UMA fast-page placement for unified-memory GPUs (e.g., GB10):
+// Drains fragmented low-order pages into temporary decoys (on top of any already-allocated
+// temporary BF16 staging buffer) before allocating the persistent weight arena and runtime
+// shadows; caller keeps `out_decoys` live until `d_shadow_` is also allocated, then frees
+// them together with `d_bf16_tmp_` so BOTH d_arena_ and d_shadow_ land on fast contiguous pages.
+static cudaError_t alloc_fast_arena(void** out_ptr, size_t bytes, size_t pre_drained_bytes, std::vector<void*>& out_decoys) {
+    *out_ptr = nullptr;
+    int dev_id = 0, is_uma = 0;
+    if (cudaGetDevice(&dev_id) == cudaSuccess) {
+        cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, dev_id);
+    }
+    const char* env_fp = std::getenv("HY41_FAST_PAGES");
+    const bool enable_fp = (is_uma != 0) && (env_fp == nullptr || std::atoi(env_fp) != 0);
+    if (!enable_fp || bytes < (4ULL << 30)) {
+        return cudaMalloc(out_ptr, bytes);
+    }
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        return cudaMalloc(out_ptr, bytes);
+    }
+
+    // Reserve >= 12 GiB above arena so d_shadow_ (~4-7.5 GiB) fits cleanly while decoys stay held!
+    constexpr size_t kReserve  = 12ULL << 30;
+    constexpr size_t kStep     = 1ULL << 30;
+    constexpr size_t kMaxTotal = 14ULL << 30;
+    size_t drained = 0;
+    const size_t want_extra = (pre_drained_bytes < kMaxTotal) ? (kMaxTotal - pre_drained_bytes) : 0ULL;
+    if (want_extra >= kStep && free_b > bytes + kReserve + kStep) {
+        const size_t cap    = ((free_b - bytes - kReserve) / kStep) * kStep;
+        const size_t target = std::min((want_extra / kStep) * kStep, cap);
+        out_decoys.reserve(target / kStep);
+        while (drained < target) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, kStep) != cudaSuccess) {
+                (void)cudaGetLastError();
+                break;
+            }
+            out_decoys.push_back(p);
+            drained += kStep;
+        }
+    }
+
+    cudaError_t ce = cudaMalloc(out_ptr, bytes);
+    if (ce != cudaSuccess) {
+        for (void* p : out_decoys) cudaFree(p);
+        out_decoys.clear();
+        (void)cudaGetLastError();
+        drained = 0;
+        ce = cudaMalloc(out_ptr, bytes);
+    }
+    if (ce == cudaSuccess && (drained + pre_drained_bytes) > 0) {
+        std::printf("[hy41] Fast-page placement active: bypassed %.1f GiB fragmented pages (%.1f GiB tmp + %.1f GiB decoy) for %.2f GiB weight arena\n",
+                    static_cast<double>(drained + pre_drained_bytes) / 1073741824.0,
+                    static_cast<double>(pre_drained_bytes) / 1073741824.0,
+                    static_cast<double>(drained) / 1073741824.0,
+                    static_cast<double>(bytes) / 1073741824.0);
+        std::fflush(stdout);
+    }
+    return ce;
 }
 
 bool ModelWeights::load(const std::string& pack_path, int expected_rank, int expected_world, std::string* err) {
@@ -235,23 +299,25 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         });
         arena_bytes_ = align256(keep_cur);
         tmp_bytes_   = align256(tmp_cur);
-        cudaError_t ce = cudaMalloc(&d_arena_, arena_bytes_);
-        if (ce != cudaSuccess) {
-            if (err) *err = std::string("cudaMalloc arena failed: ") + cudaGetErrorString(ce);
-            return false;
-        }
+        // Allocate reclaimable d_bf16_tmp_ FIRST so it absorbs fragmented low-order pages
+        // before persistent d_arena_ (which then lands on fast contiguous pages via alloc_fast_arena!).
         if (tmp_bytes_ > 0) {
-            ce = cudaMalloc(&d_bf16_tmp_, tmp_bytes_);
+            cudaError_t ce = cudaMalloc(&d_bf16_tmp_, tmp_bytes_);
             if (ce != cudaSuccess) {
                 destroy();
                 if (err) *err = std::string("cudaMalloc temp BF16 buffer failed: ") + cudaGetErrorString(ce);
                 return false;
             }
         }
+        cudaError_t ce = alloc_fast_arena(&d_arena_, arena_bytes_, tmp_bytes_, fast_decoys_);
+        if (ce != cudaSuccess) {
+            destroy();
+            if (err) *err = std::string("cudaMalloc arena failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
     } else {
         arena_bytes_ = static_cast<size_t>(hdr.payload_bytes);
-        // Allocate unified/device GPU arena (on DGX Spark GB10 UMA, cudaMalloc is fast & direct!)
-        cudaError_t ce = cudaMalloc(&d_arena_, arena_bytes_);
+        cudaError_t ce = alloc_fast_arena(&d_arena_, arena_bytes_, 0ULL, fast_decoys_);
         if (ce != cudaSuccess) {
             if (err) *err = std::string("cudaMalloc arena failed: ") + cudaGetErrorString(ce);
             return false;
@@ -671,13 +737,26 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
     }
 
     tot = align256(tot);
-    if (tot == 0) return true;
+    if (tot == 0) {
+        for (void* p : fast_decoys_) cudaFree(p);
+        fast_decoys_.clear();
+        return true;
+    }
 
     cudaError_t ce = cudaMalloc(&d_shadow_, tot);
+    if (ce != cudaSuccess && !fast_decoys_.empty()) {
+        for (void* p : fast_decoys_) cudaFree(p);
+        fast_decoys_.clear();
+        (void)cudaGetLastError();
+        ce = cudaMalloc(&d_shadow_, tot);
+    }
     if (ce != cudaSuccess) {
         if (err) *err = std::string("cudaMalloc MXFP8/Cert shadow failed: ") + cudaGetErrorString(ce);
         return false;
     }
+    // Release fast-page decoys now that BOTH d_arena_ and d_shadow_ are placed on contiguous pages!
+    for (void* p : fast_decoys_) cudaFree(p);
+    fast_decoys_.clear();
     shadow_bytes_ = tot;
 
     uint8_t* base = static_cast<uint8_t*>(d_shadow_);
