@@ -32,6 +32,8 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -60,6 +62,7 @@ struct StoredResponse {
     std::string status = "completed";
     int prompt_tokens = 0;
     int completion_tokens = 0;
+    size_t bytes = 0;
 };
 
 static bool client_gone(int fd) {
@@ -137,8 +140,48 @@ static bool resolve_enable_thinking(const JsonValue& req, bool default_on) {
 }
 
 static std::mutex g_engine_mu;
+// A saved response includes a copy of the conversation so far. Bound both
+// the number of conversations and their approximate size, as in hy41.
 static std::mutex g_resp_mu;
-static std::unordered_map<std::string, StoredResponse> g_responses;
+static std::list<std::shared_ptr<const StoredResponse>> g_responses;
+static size_t g_response_bytes = 0;
+
+static void save_response(const std::string& id, StoredResponse r) {
+    r.id = id;
+    constexpr size_t max_bytes = 32 * 1024 * 1024;
+    r.bytes = sizeof(r) + r.id.size() + r.model.size() + r.serialized.size() +
+              r.output_text.size() + r.reasoning_text.size() + r.status.size() +
+              r.history.capacity() * sizeof(Tokenizer::ChatMessage);
+    for (const auto& m : r.history) {
+        r.bytes += m.role.size() + m.content.size() + m.reasoning_content.size() +
+                   m.tool_calls_raw.size() + m.result_id.size() + m.call_ids.capacity() * sizeof(std::string);
+        for (const auto& id : m.call_ids) r.bytes += id.size();
+    }
+    if (r.bytes > max_bytes) return;
+    std::lock_guard<std::mutex> lk(g_resp_mu);
+    while (g_responses.size() >= 256 || g_response_bytes + r.bytes > max_bytes) {
+        g_response_bytes -= g_responses.back()->bytes;
+        g_responses.pop_back();
+    }
+    g_response_bytes += r.bytes;
+    g_responses.push_front(std::make_shared<StoredResponse>(std::move(r)));
+}
+
+// Hold the entry, not the store lock, while sending it to a client.
+static std::shared_ptr<const StoredResponse> find_response(const std::string& id, bool erase = false) {
+    std::lock_guard<std::mutex> lk(g_resp_mu);
+    auto it = std::find_if(g_responses.begin(), g_responses.end(), [&](const auto& r) { return r->id == id; });
+    if (it == g_responses.end()) return {};
+    auto response = *it;
+    if (erase) {
+        g_response_bytes -= response->bytes;
+        g_responses.erase(it);
+    } else {
+        g_responses.splice(g_responses.begin(), g_responses, it);
+    }
+    return response;
+}
+
 static std::atomic<uint64_t> g_id_seq{1};
 
 static std::string gen_id(const char* pfx) {
@@ -781,18 +824,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     // GET / DELETE /v1/responses/{id}
     if (path.rfind("/v1/responses/", 0) == 0 && (method == "GET" || method == "DELETE")) {
         std::string rid = path.substr(14);
-        std::lock_guard<std::mutex> lk(g_resp_mu);
-        auto it = g_responses.find(rid);
-        if (it == g_responses.end()) {
+        auto saved = find_response(rid, method == "DELETE");
+        if (!saved) {
             send_http(fd, 404, "Not Found", "application/json", "{\"error\":\"response not found\"}");
             ::close(fd); return;
         }
         if (method == "DELETE") {
-            g_responses.erase(it);
             send_http(fd, 200, "OK", "application/json", "{\"id\":\"" + json_escape_str(rid) + "\",\"deleted\":true}");
             ::close(fd); return;
         }
-        const auto& r = it->second;
+        const auto& r = *saved;
         if (!r.serialized.empty()) {
             send_http(fd, 200, "OK", "application/json", r.serialized);
             ::close(fd); return;
@@ -943,14 +984,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     if (is_responses) {
         if (auto* prev = req.find("previous_response_id"); prev && prev->is_string() && !prev->str_val.empty()) {
-            std::lock_guard<std::mutex> lk(g_resp_mu);
-            auto it = g_responses.find(prev->str_val);
-            if (it == g_responses.end()) {
+            auto saved = find_response(prev->str_val);
+            if (!saved) {
                 send_http(fd, 404, "Not Found", "application/json",
                           "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"response_not_found\",\"message\":\"previous_response_id not found\"}}");
                 ::close(fd); return;
             }
-            history_msgs = it->second.history;
+            history_msgs = saved->history;
         }
         if (auto* inp = req.find("input")) {
             if (inp->is_string()) history_msgs.push_back({"user", inp->str_val, "", ""});
@@ -1206,8 +1246,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (parse_json("[" + items.output + "]", output))
                 for (const auto& item : output.arr_val) append_history(saved.history, item, false);
             for (size_t i = earlier; i < saved.history.size(); ++i) saved.history[i].split = true;
-            std::lock_guard<std::mutex> lk(g_resp_mu);
-            g_responses[req_id] = std::move(saved);
+            save_response(req_id, std::move(saved));
         }
         if (stream) {
             items.event(status, "\"response\":" + response);
@@ -1337,8 +1376,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 sr.serialized = response;
                 sr.history = std::move(history_msgs);
                 sr.history.push_back({"assistant", ct, rc, "", {}, "", true});
-                std::lock_guard<std::mutex> lk(g_resp_mu);
-                g_responses[req_id] = std::move(sr);
+                save_response(req_id, std::move(sr));
             }
             items.event(st_str, "\"response\":" + response);
             send_all(fd, items.events.data(), items.events.size());
@@ -1401,14 +1439,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             const int64_t now_ts = std::time(nullptr);
             if (store_resp) {
                 StoredResponse sr;
-                sr.id = req_id; sr.model = cfg.model_name; sr.created_at = now_ts;
+                sr.model = cfg.model_name; sr.created_at = now_ts;
                 sr.history = history_msgs;
                 sr.history.push_back({"assistant", content, reasoning, "", {}, "", true});
                 sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
                 sr.prompt_tokens = static_cast<int>(pids.size());
                 sr.completion_tokens = static_cast<int>(out_ids.size());
-                std::lock_guard<std::mutex> lk(g_resp_mu);
-                g_responses[req_id] = std::move(sr);
+                save_response(req_id, std::move(sr));
             }
 
             std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"status\":\"" + st_str + "\"" + inc_j +
