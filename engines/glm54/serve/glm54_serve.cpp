@@ -2044,11 +2044,19 @@ static std::string arg_json(const std::vector<std::string>& tools, const std::st
             if (!name || name->sval != fname) continue;
             const V* schema = tool.find("parameters");
             if (!schema) schema = tool.find("input_schema");
+            // The parameter object itself may be a reference. Keep the original
+            // schema as the base for any references inside that object.
+            const V* root = schema;
+            for (int depth = 0; schema && depth < 16; ++depth) {
+                const V* ref = schema->find("$ref");
+                if (!ref || schema->find("properties")) break;
+                schema = schema_at(*root, ref->sval);
+            }
             const V* props = schema ? schema->find("properties") : nullptr;
             const V* param = props ? props->find(key.c_str()) : nullptr;
             if (!param) break;
             std::vector<std::string> types;
-            schema_types(*param, *schema, types);
+            schema_types(*param, *root, types);
             auto allows = [&](const char* t) { return std::find(types.begin(), types.end(), t) != types.end(); };
             const bool str = allows("string"), any = allows("any");
             if ((parsed.kind == V::kNull && allows("null")) ||

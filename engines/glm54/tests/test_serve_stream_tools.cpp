@@ -154,6 +154,28 @@ int main() {
         CHECK(has(joined(out, "arguments"), want), "responses %s arguments: %s", s, joined(out, "arguments").c_str());
     }
 
+    // A local reference can describe the whole argument object. Property references
+    // inside it still start at the original parameters (or input_schema).
+    const std::string by_ref = R"({"$ref":"#/$defs/Args","$defs":{"Args":{"type":"object","properties":{
+        "id":{"$ref":"#/$defs/Id"},"verbose":{"type":"boolean"},"code":{"type":"string"}}},"Id":{"type":"integer"}}})";
+    const std::string lookup = "<tool_call>lookup<arg_key>id</arg_key><arg_value>18446744073709551617</arg_value>"
+        "<arg_key>verbose</arg_key><arg_value>false</arg_value><arg_key>code</arg_key><arg_value>123</arg_value></tool_call>";
+    const std::string exact = R"({"id":18446744073709551617,"verbose":false,"code":"123"})";
+    for (const std::string start : {"{", R"({"stream":true,)"}) {
+        reply("plan</think>" + lookup);
+        out = post("/v1/chat/completions", start + R"("tools":[{"type":"function","function":{"name":"lookup","parameters":)" + by_ref + "}}]," + ask);
+        CHECK(joined(out, "arguments") == exact, "chat root reference: %s", joined(out, "arguments").c_str());
+        reply(lookup);
+        out = post("/v1/responses", start + R"("input":"go","tools":[{"type":"function","name":"lookup","parameters":)" + by_ref + "}]}");
+        CHECK(has(joined(out, "arguments"), exact), "responses root reference: %s", joined(out, "arguments").c_str());
+        out = post("/v1/messages", start + R"("tools":[{"name":"lookup","input_schema":)" + by_ref + "}]," + ask);
+        CHECK(has(out, "\"input\":" + exact) || joined(out, "partial_json") == exact, "messages root reference");
+    }
+    for (const char* ref : {"#/$defs/missing", "#"}) {
+        const std::string tool = std::string(R"({"name":"lookup","parameters":{"$ref":")") + ref + "\"}}";
+        CHECK(arg_json({tool}, "lookup", "id", "123") == "\"123\"", "unresolved reference %s", ref);
+    }
+
     reply("abcdef", false);
     for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[{"role":"user","content":"a"}]})"}) {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);
