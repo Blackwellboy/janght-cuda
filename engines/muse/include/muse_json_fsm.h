@@ -2393,7 +2393,9 @@ private:
             bool has_quote_or_bs = false;
             for (unsigned char c : tb) {
                 if (c < 0x20u) { has_ctrl = true; break; }
-                if (c == '"' || c == '\\') has_quote_or_bs = true;
+                // A quote can end the string before a newline. Let the
+                // parser check the rest, including escapes and field names.
+                if (c == '"' || c == '\\') { has_quote_or_bs = true; break; }
             }
             if (!has_ctrl) {
                 if (!has_quote_or_bs) {

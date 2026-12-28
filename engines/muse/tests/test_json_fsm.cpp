@@ -318,6 +318,11 @@ static CompiledVocab make_test_vocab(SpecialTokenIds& out_sids) {
     out_sids.eot     = static_cast<int32_t>(toks.size()); toks.push_back(""); sp.push_back(1); // 147 <|eot|>
     out_sids.eos     = static_cast<int32_t>(toks.size()); toks.push_back(""); sp.push_back(1); // 148 <|end_of_text|>
 
+    toks.push_back("\",\n  \"age\":"); sp.push_back(0);   // 149
+    toks.push_back("end\"\r\n,\t"); sp.push_back(0);      // 150
+    toks.push_back("\\\"\n"); sp.push_back(0);            // 151, escaped quote
+    toks.push_back("\",\n  \"extra\":"); sp.push_back(0); // 152, unknown key
+
     CompiledVocab vocab;
     vocab.build(std::move(toks), std::move(sp), out_sids);
     return vocab;
@@ -480,7 +485,12 @@ static void test_muse_channel_and_tokenizer_json() {
     // Emit valid JSON tokens
     gen.push_back(128); // `{"name":"`
     gen.push_back(131); // `hello`
-    gen.push_back(129); // `","age":`
+    sess.next_mask(gen, mask);
+    CHECK(bit_is_set(mask, 149));
+    CHECK(bit_is_set(mask, 150));
+    CHECK(!bit_is_set(mask, 151));
+    CHECK(!bit_is_set(mask, 152));
+    gen.push_back(149); // close the string and start the next field on a new line
     gen.push_back(130); // `42}`
     sess.next_mask(gen, mask);
     CHECK(sess.fsm().is_accepting());
