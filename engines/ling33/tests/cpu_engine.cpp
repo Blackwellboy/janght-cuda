@@ -4,6 +4,7 @@
 #define LING33_WITH_CUDA 1
 #include "ling33_engine.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -510,6 +511,25 @@ static void full_slot() {
         check(c.out == c.want, "and the words it has alone");
         check(c.t.prompt_tokens == c.words && c.t.generated_tokens == c.limit, "counts leave out the move");
     }
+
+    // Stopped on the word that fills its slot, a chat ends at once and not after the one in the big slot.
+    Chat stopped{1000, 200, 0.0f};
+    std::atomic<bool> first_ends{false};
+    bool waited = true;
+    std::thread stops;
+    run(e, chats[0], chats[0].out, [&](int32_t) {
+        if (!stops.joinable()) stops = std::thread([&] {
+            int n = 0;
+            run(e, stopped, stopped.out, [&](int32_t) { return ++n < 24; });
+            waited = first_ends;
+        });
+        return true;
+    });
+    first_ends = true;
+    stops.join();
+    check(!waited, "a stopped chat doesn't wait for the big slot");
+    check(stopped.out.size() == 24 && stopped.t.prompt_tokens == 1000, "and keeps what it wrote");
+    check(chats[0].out == chats[0].want, "the other chat goes on");
 }
 
 // The drafter must see the same after a saved chat as after reading it all.

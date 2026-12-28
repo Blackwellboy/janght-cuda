@@ -600,6 +600,13 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                         auto it = sched_->pending.begin();
                         while (it != sched_->pending.end()) {
                             auto& cand = *it;
+                            if (cand->cancelled.load()) { // no need to wait for a slot
+                                if (!cand->moved_prompt) cand->t_dec_start = cand->t_start;
+                                finish_job(*cand, true, slot_busy);
+                                it = sched_->pending.erase(it);
+                                sched_->pending_count.fetch_sub(1);
+                                continue;
+                            }
                             const int plen = static_cast<int>(cand->prompt_ids.size());
                             if (plen <= 0 || plen > cfg_.max_seq_len) {
                                 cand->t_dec_start = cand->t_start;
