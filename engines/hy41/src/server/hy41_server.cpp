@@ -1336,7 +1336,7 @@ static void handle_client(int cfd, ServerState& st) {
                               json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"delta\":{" +
                               fields + "},\"finish_reason\":null}]}\n\n", raw_send);
         };
-        if (is_chat && tools.active() && !chat_delta("\"role\":\"assistant\"")) return;
+        if (is_chat && !chat_delta("\"role\":\"assistant\"")) return;
 
         auto emit_piece = [&](const std::string& piece, bool is_think_piece) -> bool {
             if (piece.empty()) return true;

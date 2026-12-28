@@ -34,6 +34,7 @@ def test_tools():
                 result = srv.request(ROUTE, {**body, **options})
                 if stream:
                     choices = [e["choices"][0] for e in result]
+                    assert choices[0]["delta"].get("role") == "assistant"
                     text = "".join(c["delta"].get("content", "") for c in choices)
                     calls = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
                     assert [tc["index"] for tc in calls] == list(range(len(calls)))

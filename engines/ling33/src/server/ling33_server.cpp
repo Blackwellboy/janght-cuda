@@ -1211,6 +1211,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                              "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0}}}\n\n"
                              "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
             if (!send_all(fd, ev.data(), ev.size())) { ::close(fd); return; }
+        } else if (!is_responses) {
+            const std::string role = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+            if (!send_all(fd, role.data(), role.size())) { ::close(fd); return; }
         }
         auto last_send = std::chrono::steady_clock::now();
         std::string utf8_buf;
