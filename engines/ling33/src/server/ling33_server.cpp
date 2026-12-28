@@ -1049,7 +1049,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             return false;
         }
         if (thinking || (pending_call.empty() && id != kToolCallOpenId)) return false;
-        if (tok.is_special(id)) {
+        if (tok.is_special(id) && id != kThinkCloseId) { // a closing token here is quoted text
             pending_call += tok.decode_token(id);
             call_text = pending_call.size();
         } else {
@@ -1165,8 +1165,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             saved.history = std::move(history_msgs);
             // Replay the very same items that a client could send back.
             JsonValue output;
+            const size_t earlier = saved.history.size();
             if (parse_json("[" + items.output + "]", output))
                 for (const auto& item : output.arr_val) append_history(saved.history, item, false);
+            for (size_t i = earlier; i < saved.history.size(); ++i) saved.history[i].split = true;
             std::lock_guard<std::mutex> lk(g_resp_mu);
             g_responses[req_id] = std::move(saved);
         }
@@ -1278,7 +1280,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 StoredResponse sr;
                 sr.id = req_id; sr.model = cfg.model_name; sr.created_at = std::time(nullptr);
                 sr.history = history_msgs;
-                sr.history.push_back({"assistant", ct, rc, ""});
+                sr.history.push_back({"assistant", ct, rc, "", {}, "", true});
                 sr.output_text = ct; sr.reasoning_text = rc; sr.status = st_str;
                 sr.prompt_tokens = static_cast<int>(pids.size());
                 sr.completion_tokens = static_cast<int>(out_ids.size());
@@ -1347,7 +1349,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 StoredResponse sr;
                 sr.id = req_id; sr.model = cfg.model_name; sr.created_at = now_ts;
                 sr.history = history_msgs;
-                sr.history.push_back({"assistant", content, reasoning, ""});
+                sr.history.push_back({"assistant", content, reasoning, "", {}, "", true});
                 sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
                 sr.prompt_tokens = static_cast<int>(pids.size());
                 sr.completion_tokens = static_cast<int>(out_ids.size());

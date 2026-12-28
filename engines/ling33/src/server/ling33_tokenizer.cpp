@@ -613,7 +613,7 @@ std::string Tokenizer::format_chat(
         } else if (m.role == "assistant") {
             auto content = m.content;
             auto reasoning = m.reasoning_content;
-            if (reasoning.empty() && content.find("</think>") != std::string::npos) {
+            if (!m.split && reasoning.empty() && content.find("</think>") != std::string::npos) {
                 reasoning = content.substr(0, content.find("</think>"));
                 const auto open = reasoning.rfind("<think>");
                 if (open != std::string::npos) reasoning.erase(0, open + 7);
