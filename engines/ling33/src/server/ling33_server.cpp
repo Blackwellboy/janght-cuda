@@ -862,28 +862,57 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool echo = (req.find("echo") && req.find("echo")->is_bool() && req.find("echo")->bool_val);
         std::vector<int32_t> out_ids;
         std::string generated, stop;
+        const std::string head = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
+                                 std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
+                                 "\",\"choices\":[{\"text\":\"";
+        size_t released = 0;
+        std::string utf8 = stream && echo ? prompt : "";
+        auto release_to = [&](size_t end) {
+            utf8.append(generated, released, end - released);
+            released = end;
+            const auto piece = take_finished_utf8(utf8);
+            if (piece.empty()) return true;
+            const std::string ev = "data: " + head + json_escape_str(valid_utf8(piece)) +
+                                   "\",\"index\":0,\"finish_reason\":null}]}\n\n";
+            return send_all(fd, ev.data(), ev.size());
+        };
+        if (stream) {
+            send_sse_headers(fd);
+            if (!release_to(0)) { ::close(fd); return; } // echo is outside stop matching
+        }
         StepTiming tm{};
+        bool disconnected = false;
         {
             std::lock_guard<std::mutex> lk(g_engine_mu);
             if (client_gone(fd)) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
-                if (!stop_strs.empty() && !tok.is_special(id))
-                    append_piece(generated, tok.decode_token(id), stop_strs, stop);
-                return stop.empty() && !client_gone(fd);
+                if (client_gone(fd)) { disconnected = true; return false; }
+                if ((stream || !stop_strs.empty()) && !tok.is_special(id)) {
+                    const size_t safe = append_piece(generated, tok.decode_token(id), stop_strs, stop, released, stream);
+                    if (stream && !release_to(safe)) disconnected = true;
+                }
+                return !disconnected && stop.empty();
             });
         }
         const bool cut = stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
                          static_cast<int>(out_ids.size()) >= sp.max_tokens;
-        std::string txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
-        txt.resize(finished_utf8_size(txt));
-        txt = valid_utf8(txt);
-        std::string resp = "{\"id\":\"" + gen_id("cmpl") + "\",\"object\":\"text_completion\",\"created\":" +
-                           std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
-                           "\",\"choices\":[{\"text\":\"" + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
+        std::string txt;
+        if (stream) {
+            // A possible stop prefix at the end was ordinary text after all.
+            if (disconnected || !release_to(generated.size())) { ::close(fd); return; }
+        } else {
+            txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
+            txt.resize(finished_utf8_size(txt));
+            txt = valid_utf8(txt);
+        }
+        std::string resp = head + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
                            "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
                            ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
                            ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
-        send_http(fd, 200, "OK", "application/json", resp);
+        if (stream) {
+            resp = "data: " + resp + "\n\ndata: [DONE]\n\n";
+            send_all(fd, resp.data(), resp.size());
+        } else send_http(fd, 200, "OK", "application/json", resp);
         ::close(fd); return;
     }
 

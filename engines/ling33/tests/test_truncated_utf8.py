@@ -6,6 +6,8 @@ from cpu_server import EOS, SPECIAL, server
 
 def text(route, result):
     if route == "completions":
+        if isinstance(result, list):
+            return "".join(e["choices"][0]["text"] for e in result)
         return result["choices"][0]["text"]
     if isinstance(result, list):
         if route == "chat/completions":
