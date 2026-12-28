@@ -59,19 +59,33 @@ if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
   if [[ ( $CMD == restart || $CMD == reload ) && $# == 0 && -f "$ROOT_DIR/.last_start_args" ]]; then
     eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
   fi
+  skip_value=0 is_local=0
   args=("$@")
   for arg in "$@"; do
-    [[ "$arg" == --local ]] || continue
+    # An option value such as --model-name --local does not select local mode.
+    if (( skip_value )); then skip_value=0; continue; fi
+    case "$arg" in
+      --no-wait|--no-dflash2) continue ;;
+      --local) ;;
+      *) skip_value=1; continue ;;
+    esac
+    is_local=1
     # Check before saving arguments or stopping a running server.
     local_tp=1
+    local_model=""
     for ((i=1; i<${#args[@]}; i++)); do
       if [[ ${args[i-1]} == --tp || ${args[i-1]} == --world-size ]]; then local_tp=${args[i]}; fi
       if [[ ${args[i-1]} == --model || ${args[i-1]} == --model-dir ]]; then
         [[ -z ${args[i]} || ${args[i]} == /* ]] || args[i]="$PWD/${args[i]}"
+        local_model="${args[i]}"
       fi
     done
     if [[ "$local_tp" != 1 ]]; then
       echo "Error: --local supports only --tp 1. Use a fleet for multiple ranks." >&2
+      exit 1
+    fi
+    if [[ ! -d "$local_model" ]]; then
+      echo "Error: --local needs an existing model directory. Check --model '$local_model'." >&2
       exit 1
     fi
     set -- "${args[@]}"
@@ -98,12 +112,9 @@ case "$CMD" in
     fi
     # A remote restart must check the fleet before stopping any of it.
     export MUSE_RESTART=1
-    for arg in "$@"; do
-      if [[ "$arg" == --local ]]; then
-        FLEET_CONF=/dev/null bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
-        break
-      fi
-    done
+    if [[ "$is_local" == 1 ]]; then
+      FLEET_CONF=/dev/null bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
+    fi
     exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     ;;
   stop|down)
