@@ -224,7 +224,7 @@ void launch_q8_lm_head(const B* x, const Q8Linear& w, float* lg, int M, S) {
         const uint64_t v = get(x + static_cast<size_t>(m) * w.K + 4);
         float* row = lg + static_cast<size_t>(m) * w.N;
         std::fill(row, row + w.N, -20.0f);
-        if (tok == kMaskTokId || t_drafts == nullptr) continue;
+        if (tok == kMaskTokId) continue;
         bump(row, w.N, easy_next(tok), v % 4 ? 26.0f : 24.0f);
         bump(row, w.N, 2000 + static_cast<int>(v % 50), 25.0f);
     }
@@ -497,6 +497,53 @@ static void drafter_memory() {
     check(!seen[0].empty() && seen[0] == seen[1], "the drafter sees the same after a saved chat");
 }
 
+// A second chat joins one that started alone. The first then gets another turn.
+static void joined_chat() {
+    auto cfg = [](int rank, int world, int batch) {
+        auto c = config(rank, world, 256, 3);
+        c.max_batch = batch;
+        return c;
+    };
+    auto run = [](Ling33Engine& e, const std::vector<int32_t>& prompt, int limit, std::function<bool(int32_t)> on_token = nullptr) {
+        std::vector<int32_t> out;
+        SamplingParams sp;
+        sp.temperature = 0.0f; sp.max_tokens = limit; sp.use_dspark = false;
+        e.generate(prompt, sp, out, nullptr, std::move(on_token));
+        return out;
+    };
+    Ling33Engine alone;
+    alone.init(cfg(0, 1, 1));
+    const auto first = words(300, 70), other = words(200, 71);
+    const auto want = run(alone, first, 400), want_other = run(alone, other, 60);
+    auto next = first;
+    next.insert(next.end(), want.begin(), want.end());
+    for (int w : words(30, 72)) next.push_back(w);
+    const auto want_next = run(alone, next, 40);
+    for (int world : {1, 2}) {
+        std::thread second([&] {
+            if (world == 1) return;
+            t_rank = 1;
+            Ling33Engine e;
+            e.init(cfg(1, 2, 2));
+            e.run_worker_loop();
+        });
+        Ling33Engine e;
+        check(e.init(cfg(0, world, 2)) && e.max_batch_size() == 2, "two chats fit");
+        std::thread joins;
+        std::vector<int32_t> got_other;
+        const auto got = run(e, first, 400, [&](int32_t) {
+            if (!joins.joinable()) joins = std::thread([&] { got_other = run(e, other, 60); });
+            return true;
+        });
+        joins.join();
+        check(got == want, "the first chat goes on as if alone");
+        check(got_other == want_other, "so does the one that joins");
+        check(run(e, next, 40) == want_next, "and the next turn");
+        e.stop_workers();
+        second.join();
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
@@ -506,6 +553,7 @@ int main(int argc, char** argv) {
     else if (name == "prompt-reuse") prompt_reuse();
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
+    else if (name == "joined-chat") joined_chat();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }
