@@ -404,12 +404,19 @@ int main() {
                 CHECK(has(out, R"("name":"read")") && has(out, R"("name":"ping")") && !has(out, R"("name":"list")"),
                       "%s ignored allowed_tools", path.c_str());
                 CHECK(joined(out, chat ? "content" : "output_text") == other, "%s lost the unselected text", path.c_str());
+                CHECK(!has(offered, "You MUST call"), "%s auto must not demand a call", path.c_str());
+                auto required = allow;
+                required.replace(required.find("auto"), 4, "required");
+                out = post(path, start + (streaming ? required + all : all + required) + end);
+                CHECK(has(out, "200 OK") && has(tok.decode(g_prompt), "You MUST call"), "%s ignored the required mode", path.c_str());
                 // No matching local function still allows a text answer.
                 auto unavailable = choices;
                 unavailable.replace(unavailable.find("read"), 4, "other");
                 out = post(path, start + allow + unavailable + end);
                 CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "<tools>") &&
                       !has(out, R"("name":"read")") && !has(out, R"("name":"ping")"), "%s no match", path.c_str());
+                out = post(path, start + required + unavailable + end);
+                CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "You MUST call"), "%s required without a match", path.c_str());
                 if (!chat) {
                     out = post(path, start + R"("tool_choice":{"type":"allowed_tools","tools":[{"type":"web_search"}]},)" + all + end);
                     CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "<tools>") &&

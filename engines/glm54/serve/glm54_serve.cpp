@@ -1495,7 +1495,8 @@ static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, b
     if (messages && type->sval == "any") r.require_tool = true;
     if (!messages && type->sval == "allowed_tools") {
         const auto* nested = choice.find("allowed_tools");
-        const auto* tools = (nested ? nested : &choice)->find("tools");
+        const auto* list = nested ? nested : &choice;
+        const auto* tools = list->find("tools");
         if (!tools || tools->kind != json_fsm::detail::JsonValue::kArray) return;
         for (const auto& item : tools->arr) {
             const auto* kind = item.find("type");
@@ -1506,6 +1507,8 @@ static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, b
                 r.allowed_tools.insert(name->sval);
         }
         r.text_only = r.allowed_tools.empty();
+        const auto* mode = list->find("mode");
+        r.require_tool = !r.text_only && mode && mode->sval == "required";
         return;
     }
     if (type->sval != (messages ? "tool" : "function")) return;
@@ -1536,6 +1539,7 @@ static void select_tool(ParsedReq& r) {
         }), tools.end());
         r.allowed_tools = std::move(selected);
         r.text_only = tools.empty();
+        if (r.text_only) r.require_tool = false; // none of the list is offered: answer with text
         return;
     }
     if (r.chosen_tool.empty()) return;
