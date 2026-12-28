@@ -2147,6 +2147,19 @@ static std::string tool_name(const std::string& text, size_t start, size_t end) 
     return name;
 }
 
+// Whether a value runs into another argument: <arg_key>k</arg_key><arg_value>. Single tags can be part of the text.
+static bool starts_argument(const std::string& s, size_t pos, size_t end) {
+    while ((pos = s.find("<arg_key>", pos)) < end) {
+        pos += 9;
+        size_t v = s.find("</arg_key>", pos);
+        if (v >= end) return false;
+        v += 10;
+        skip_ws(s, v);
+        if (v < end && s.compare(v, 11, "<arg_value>") == 0) return true;
+    }
+    return false;
+}
+
 // Parse <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call> blocks from assistant content
 static void split_reasoning_and_tools(
     const std::string& raw, bool started_in_think, const ParsedReq& req,
@@ -2193,10 +2206,9 @@ static void split_reasoning_and_tools(
             size_t vb = inner.find("<arg_value>", ke + 10);
             if (vb == std::string::npos) break;
             size_t ve = inner.find("</arg_value>", vb + 11);
-            const size_t next = inner.find("<arg_key>", kp + 9);
             // Do not borrow the next argument's value or closing tag.
-            if (ve == std::string::npos || next < vb ||
-                (next < ve && inner.find("<arg_value>", next + 9) < ve)) break;
+            if (ve == std::string::npos || inner.find("<arg_key>", kp + 9) < vb ||
+                starts_argument(inner, vb + 11, ve)) break;
             std::string av = inner.substr(vb + 11, ve - (vb + 11));
             if (!first_arg) args += ",";
             first_arg = false;

@@ -247,6 +247,11 @@ int main() {
         reply("</think><tool_call>f<arg_key>text</arg_key><arg_value>Use <arg_key> here</arg_value></tool_call>");
         out = post("/v1/chat/completions", start + oai + ask);
         CHECK(joined(out, "arguments") == R"({"text":"Use <arg_key> here"})", "literal tag in a string");
+        const std::string tags = "<arg_value> and </arg_key>, <arg_key> with <arg_value>, <arg_key>k</arg_key>";
+        reply("</think><tool_call>f<arg_key>text</arg_key><arg_value>" + tags + "</arg_value>"
+              "<arg_key>n</arg_key><arg_value>5</arg_value></tool_call>");
+        out = post("/v1/chat/completions", start + oai + ask);
+        CHECK(joined(out, "arguments") == "{\"text\":\"" + tags + "\",\"n\":5}" && has(out, "tool_calls"), "literal tags in a string");
         const auto unfinished = "<tool_call>f" + first + "</tool_call>";
         reply("</think><tool_call>g</tool_call>" + unfinished + "<tool_call>f" + first + "</arg_value></tool_call>");
         out = post("/v1/chat/completions", start + oai + ask);
