@@ -49,6 +49,8 @@ def test_anthropic_stream():
         events = s.stream("/v1/messages", ASK)
         assert read_blocks(events) == [("thinking", "hmm"), ("text", "answer")], events
         assert events[0]["message"]["usage"]["input_tokens"] > 0, events[0]
+        assert events[-2]["type"] == "message_delta"
+        assert events[-2]["usage"] == s.post("/v1/messages", ASK)["usage"]
         events = s.stream("/v1/messages", dict(ASK, max_tokens=2))
         assert read_blocks(events) == [("thinking", "hm")], events
 

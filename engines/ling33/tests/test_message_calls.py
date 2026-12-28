@@ -73,5 +73,19 @@ def test_message_calls():
             assert "<tools>" not in s.prompts()[-1]
 
 
+def test_message_usage():
+    plain = [*b"plan", THINK_END, *b"answer", EOS]
+    tool = [*b"plan", THINK_END, *call({}), EOS]
+    with server(plain, plain, tool, tool) as s:
+        for extra in ({}, {"tools": TOOLS}):
+            body = dict(messages=[USER], max_tokens=1024, **extra)
+            usage = s.request(ROUTE, body)["usage"]
+            events = s.request(ROUTE, dict(body, stream=True))
+            assert events[0]["message"]["usage"]["input_tokens"] == usage["input_tokens"] > 0
+            assert events[-2]["type"] == "message_delta"
+            assert events[-2]["usage"] == usage
+
+
 if __name__ == "__main__":
     test_message_calls()
+    test_message_usage()

@@ -1495,8 +1495,8 @@ static void handle_client(int cfd, ServerState& st) {
             const std::string stop_seq_json = stopped_by_seq ? ("\"" + json_escape(stop_filter.matched) + "\"") : "null";
             std::string end_ev = (message_tools ? blocks.data : block_stop()) +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
-                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json + "},\"usage\":{\"output_tokens\":" +
-                                 std::to_string(out_ids.size()) + "}}\n\n"
+                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json + "},\"usage\":{\"input_tokens\":" +
+                                 std::to_string(prompt_ids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
         } else if (response_tools) {
