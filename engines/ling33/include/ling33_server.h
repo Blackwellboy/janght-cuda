@@ -20,7 +20,7 @@ class Tokenizer {
 public:
     bool load(const std::string& model_or_pack_dir, std::string* err = nullptr);
 
-    // Byte ranges [begin, end) of a rendered prompt that came from a user message or a tool result.
+    // Byte ranges [begin, end) of a rendered prompt that came from a message: user text, tool results, earlier replies.
     using TextSpans = std::vector<std::pair<size_t, size_t>>;
 
     // Special tokens are not looked for inside `plain` (sorted, no overlaps): a marker typed there stays text.
@@ -40,6 +40,7 @@ public:
         std::vector<std::string> call_ids{};
         std::string result_id{};
         bool split = false;  // the server's own reply: a </think> in content is text
+        TextSpans calls_plain{};  // names, keys and values in tool_calls_raw
     };
     std::string format_chat(
         const std::vector<ChatMessage>& messages,

@@ -497,10 +497,18 @@ static void append_call(ChatMessage& msg, const JsonValue& call) {
     if (args && args->is_string() && parse_json(args->str_val, decoded)) args = &decoded;
     msg.call_ids.push_back(call_id(call, call.find("call_id") ? "call_id" : "id"));
     if (!msg.tool_calls_raw.empty()) msg.tool_calls_raw += '\n';
-    msg.tool_calls_raw += "<tool_call>" + name;
+    auto add_plain = [&](const std::string& text) {
+        if (!text.empty()) msg.calls_plain.emplace_back(msg.tool_calls_raw.size(), msg.tool_calls_raw.size() + text.size());
+        msg.tool_calls_raw += text;
+    };
+    msg.tool_calls_raw += "<tool_call>";
+    add_plain(name);
     if (args) for (const auto& kv : args->obj_val) {
-        msg.tool_calls_raw += "\n<arg_key>" + kv.first + "</arg_key>\n<arg_value>" +
-            (kv.second.is_string() ? kv.second.str_val : argument_json(kv.second)) + "</arg_value>";
+        msg.tool_calls_raw += "\n<arg_key>";
+        add_plain(kv.first);
+        msg.tool_calls_raw += "</arg_key>\n<arg_value>";
+        add_plain(kv.second.is_string() ? kv.second.str_val : argument_json(kv.second));
+        msg.tool_calls_raw += "</arg_value>";
     }
     msg.tool_calls_raw += "\n</tool_call>";
 }
@@ -1017,7 +1025,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
     }
 
-    Tokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+    Tokenizer::TextSpans plain;  // text from messages: typed markers stay text
     std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, &plain);
     auto pids = tok.encode(prompt_str, &plain);
     if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {

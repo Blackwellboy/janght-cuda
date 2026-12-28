@@ -642,9 +642,13 @@ std::string Tokenizer::format_chat(
                 content.erase(0, content.find_first_not_of('\n'));
             }
             if (!m.tool_calls_raw.empty()) content.erase(content.find_last_not_of('\n') + 1);
-            out += "<role>ASSISTANT</role>\n<think>" + reasoning + "</think>" + content;
+            out += "<role>ASSISTANT</role>\n<think>";
+            add_plain(reasoning);
+            out += "</think>";
+            add_plain(content);
             if (!m.tool_calls_raw.empty()) {
                 if (!content.empty()) out += '\n';
+                if (plain) for (const auto& [begin, end] : m.calls_plain) plain->emplace_back(out.size() + begin, out.size() + end);
                 out += m.tool_calls_raw;
             }
             out += "<|role_end|>";
