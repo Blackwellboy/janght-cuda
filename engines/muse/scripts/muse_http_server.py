@@ -1316,6 +1316,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _begin_sse(self) -> None:
+        self._streaming = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1457,6 +1458,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "not_found"}})
 
+    _streaming = False
     _sent_prefix = False
 
     def _check_reader(self, backend=None) -> None:
@@ -1477,11 +1479,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             if flags & (select.POLLERR | select.POLLHUP):
                 raise _ReaderGone
             if flags & select.POLLIN:
-                # FIN also means shutdown(SHUT_WR). Probe with the first byte of
-                # the eventual status line. Only a lost reader resets the socket.
+                # FIN also means shutdown(SHUT_WR). Probe once with an SSE comment
+                # or the first byte of the status line. Only a lost reader resets.
                 try:
                     if not self.connection.recv(1, socket.MSG_PEEK):
-                        self.wfile.write(b"H")
+                        self.wfile.write(b":\n\n" if self._streaming else b"H")
                         self._sent_prefix = True
                 except OSError:
                     raise _ReaderGone from None
@@ -1774,7 +1776,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stopped_by_seq = stop_filter.matched_stop is not None
             return not stopped_by_seq
 
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         client_ok = True
         for kind, val in gen:
             if kind == "error":
@@ -1954,7 +1956,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         stop_filter = StopStringFilter(stops)
         pacer = self._new_sse_pacer()
         stopped_by_seq = False
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
@@ -2299,7 +2301,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     tool_calls.append(ev_val)
             return True
 
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         client_ok = True
         for kind, val in gen:
             if kind == "error":
@@ -2596,7 +2598,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stopped_by_seq = matched_stop is not None
             return not stopped_by_seq
 
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         client_ok = True
         for kind, val in gen:
             if kind == "error":

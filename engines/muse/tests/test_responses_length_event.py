@@ -42,7 +42,7 @@ class LengthEvent(unittest.TestCase):
         reply = [SPECIAL["<|start|>"], *b"assistant to=user", SPECIAL["<|message|>"], *b"hello"]
         full = {}
 
-        def stream_tokens(_payload):
+        def stream_tokens(_payload, check_reader=None):
             yield from (("token", t) for t in reply)
             yield "stats", {"completion_tokens": len(reply), **full}
 

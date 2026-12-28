@@ -71,7 +71,7 @@ class DisconnectTest(unittest.TestCase):
             self.addCleanup(s.server_close)
             self.addCleanup(s.shutdown)
 
-    def submit(self, path, text=TEXT):
+    def submit(self, path, text=TEXT, stream=False):
         job = http.client.HTTPConnection("localhost", self.server.server_port, timeout=5)
         self.addCleanup(job.close)
         job.text = text
@@ -80,7 +80,7 @@ class DisconnectTest(unittest.TestCase):
             setattr(job, name, threading.Event())
         self.addCleanup(job.proceed.set)
         self.backend.jobs.append(job)
-        job.request("POST", "/v1/" + path, json.dumps(dict(ROUTES[path], stream=False, max_tokens=128)))
+        job.request("POST", "/v1/" + path, json.dumps(dict(ROUTES[path], stream=stream, max_tokens=128)))
         self.assertTrue(job.arrived.wait(2))
         return job
 
@@ -89,6 +89,36 @@ class DisconnectTest(unittest.TestCase):
         self.assertEqual(reply.status, 200)
         self.assertIn(job.text, json.dumps(json.loads(reply.read())))
         self.assertTrue(job.finished.wait(2))
+
+    def test_queued_streams(self):
+        for path in ROUTES:
+            with self.subTest(path=path):
+                busy = self.submit("completions", "busy")
+                self.assertTrue(busy.prompt.wait(2))
+                gone = self.submit(path, stream=True)
+                reply = gone.getresponse()
+                self.assertEqual(reply.status, 200)
+                reply.close()
+
+                # A client that only finished writing should still get the stream.
+                live = self.submit(path, stream=True)
+                live.sock.shutdown(socket.SHUT_WR)
+                gone.proceed.set()
+                live.proceed.set()
+                deadline = time.monotonic() + 1
+                while self.server.muse_state.backend.active_prefills > 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                busy.proceed.set()
+                self.complete(busy)
+                data = live.getresponse().read()
+                self.assertTrue(gone.finished.wait(2))
+                self.assertFalse(gone.started.is_set())
+                self.assertTrue(live.started.is_set())
+                end = {"messages": b"message_stop", "responses": b"response.completed"}.get(path, b"[DONE]")
+                self.assertIn(end, data)
+                for line in data.splitlines():
+                    self.assertTrue(not line or line.startswith((b":", b"event: ", b"data: ")), line)
+                self.assertEqual(self.server.muse_state.backend.active_prefills, 0)
 
     def test_reader(self):
         for path in ROUTES:
