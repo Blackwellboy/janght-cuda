@@ -38,7 +38,10 @@ bool comm::DirectComm::send_step(uint32_t) { return true; }
 bool comm::DirectComm::tcp_barrier() { ++calls; return barrier_ok; }
 }
 
-namespace muse::kernels { void reserve_scratch_q8() {} } // init may call it
+namespace muse::kernels {
+void reserve_scratch_q8() {}
+bool fp8_prefill_enabled() { return false; }
+}
 
 int main() {
     int bad = 0;
