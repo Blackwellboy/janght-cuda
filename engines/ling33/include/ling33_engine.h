@@ -33,6 +33,8 @@ struct EngineConfig {
     bool        enable_graphs  = true;
     bool        reclaim_bf16   = true;    // Free temp BF16 after MXFP8 shadow build (more UMA for prefix cache!)
     int         prefix_slots   = 16;      // Branching multi-turn hybrid checkpoints (KDA 261/131 MiB + 9 MLA layers!)
+    int         max_batch      = 0;       // 0 = auto (8 on TP=2, 4 on TP=1, bounded by UMA headroom), 1 = single-stream
+    int         batch_slot_ctx = 8192;    // Context capacity for secondary batch slots 1..max_batch-1 (slot 0 keeps max_seq_len)
     bool        profile_layers = false;
     comm::CommConfig comm_cfg;
 };
@@ -132,6 +134,7 @@ public:
     int  rank() const noexcept { return cfg_.rank; }
     int  world_size() const noexcept { return cfg_.world_size; }
     int  max_seq_len() const noexcept { return cfg_.max_seq_len; }
+    int  max_batch_size() const noexcept { return max_batch_size_; }
     bool has_dspark() const noexcept { return weights_.dspark.loaded && cfg_.enable_dspark; }
     const ModelWeights& weights() const noexcept { return weights_; }
     const comm::DirectComm& comm() const noexcept { return comm_; }
@@ -154,6 +157,14 @@ public:
         std::vector<int32_t>& out_ids,
         StepTiming* timing = nullptr,
         std::function<bool(int32_t)> on_token = nullptr);
+
+    // Lockstep multi-sequence continuous batch benchmark/execution helper (B in 1..max_batch_size())
+    bool generate_batch(
+        const std::vector<std::vector<int32_t>>& prompts,
+        const SamplingParams& params,
+        std::vector<std::vector<int32_t>>& out_ids,
+        double* out_decode_ms = nullptr,
+        double* out_prefill_ms = nullptr);
 
     bool compute_prompt_nll(const std::vector<int32_t>& tokens, double& out_nll, bool step_by_step_m1 = false);
 
@@ -194,6 +205,18 @@ private:
     int                  seq_len_ = 0;
     int                  saved_seq_len_ = 0;
     int                  kda_bank_ = 0;
+    int                  max_batch_size_ = 1;
+    int                  batch_slot_ctx_ = 0;
+    std::array<int, 16>  slot_seq_len_{};
+    std::array<int, 16>  slot_max_ctx_{};
+    __nv_bfloat16*       d_ex_conv_q_ = nullptr; // [max_batch-1, 63, dim_loc, 3]
+    __nv_bfloat16*       d_ex_conv_k_ = nullptr;
+    __nv_bfloat16*       d_ex_conv_v_ = nullptr;
+    float*               d_ex_ssm_    = nullptr; // [max_batch-1, 63, h_loc, 128, 128]
+    std::vector<MlaState> mla_slots_;
+    void*                d_mla_tables_ = nullptr; // [9] MlaBatchTable on GPU
+    size_t               kda_conv_slot_stride_ = 0;
+    size_t               kda_ssm_slot_stride_  = 0;
     std::vector<int32_t> token_history_;
     std::vector<float>   live_last_logits_;
     int                  live_last_logits_len_ = -1;
@@ -213,6 +236,9 @@ private:
     struct DsparkWorkspace;
     DsparkWorkspace* dspark_ws_ = nullptr;
 
+    struct BatchScheduler;
+    std::unique_ptr<BatchScheduler> sched_;
+
     // Multi-turn hybrid branching prefix cache
     std::vector<HybridCheckpoint> checkpoints_;
     uint64_t lru_clock_ = 0;
@@ -220,8 +246,21 @@ private:
     bool restore_checkpoint(int slot_idx);
     void save_checkpoint_current(const float* last_logits_opt);
 
+    void reset_slot(int slot);
+    bool prefill_slot(int slot, const int32_t* tokens, int n, float* out_logits_host, int32_t* out_greedy_tok);
+    bool forward_batch_step(const int32_t* slot_ids, const int32_t* tokens, int B,
+                            float* out_logits_host, int32_t* out_greedy_toks);
+    bool forward_batch_impl(int B, bool capture_safe, bool exact_full_logits);
+    bool generate_solo(
+        const std::vector<int32_t>& prompt_ids,
+        const SamplingParams& params,
+        std::vector<int32_t>& out_ids,
+        StepTiming* timing,
+        std::function<bool(int32_t)> on_token);
+
     bool forward_chunk_impl(const int32_t* d_toks, int n, int pos0, int logit_rows,
-                            bool record_rollback, bool capture_safe, bool exact_full_logits = true);
+                            bool record_rollback, bool capture_safe, bool exact_full_logits = true,
+                            int seq_slot = 0);
 };
 
 } // namespace ling33

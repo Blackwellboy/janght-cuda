@@ -162,17 +162,35 @@ static void kda(const B* in, float* st, float* js, B* save, B* out, int M, int h
 }
 void launch_kda_step_smem(const B* q, const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*, const uint16_t*, B*, B*, B*, float* s,
                           B*, B*, B*, float* js, B* o, int M, int h, S, B* save) { kda(q, s, js, save, o, M, h); }
+void launch_kda_step_smem_batched(const B* q, const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*, const uint16_t*,
+                                  B*, B*, B*, float* s0, B*, B*, B*, float* ex, size_t, size_t ss_stride,
+                                  const BatchDecodeMeta* bm, B* o, int Bn, int h, S) {
+    const int stride = 5 * h * kKdaHeadDim + h, dim = h * kKdaHeadDim;
+    for (int b = 0; b < Bn; ++b) {
+        const int sl = bm->slot[b];
+        float* st = (sl == 0) ? s0 : (ex + static_cast<size_t>(sl - 1) * ss_stride);
+        kda(q + static_cast<size_t>(b) * stride, st, nullptr, nullptr, o + static_cast<size_t>(b) * dim, 1, h);
+    }
+}
 void launch_kda_prefill_chunked(const B* q, const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*, const uint16_t*, B*, B*, B*, float* s,
                                 B* o, KdaPrefillScratch&, int M, int h, S) { kda(q, s, nullptr, nullptr, o, M, h); }
 void launch_bf16_gemm(cublasHandle_t, const B*, const B*, B*, int, int, int, bool, S) {}
 void launch_csa_indexer_update_and_topk(cublasHandle_t, B*, const B*, const B*, const uint16_t*, const uint16_t*, const uint16_t*, const float*, B*, B*, B*, B*, B*, float*, B*, size_t, int32_t*, const int32_t*, int, int, int, S) {}
+void launch_csa_indexer_batched(B*, const B*, const B*, const uint16_t*, const uint16_t*, const uint16_t*, const float*, const MlaBatchTable*, float*, int32_t*, const BatchDecodeMeta*, int, int, S) {}
 void launch_mla_kv_write_rope(const B* q, const uint16_t*, const uint16_t*, B*, B* kv, const int32_t* dp, int p, int M, int h, int ring, S) {
     const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h, w = kKvLoraRank + kQkRopeDim;
     if (dp) p = *dp;
     // On a GPU all rows go at once; here the last goes first, so two rows for one slot leave the wrong one.
     for (int m = M; m-- > 0;) std::memcpy(kv + static_cast<size_t>(ring ? (p + m) % ring : p + m) * w, q + static_cast<size_t>(m) * stride, 16);
 }
+void launch_mla_kv_write_rope_batched(const B* q, const uint16_t*, const uint16_t*, B*, const MlaBatchTable* tbl, const BatchDecodeMeta* bm, int Bn, int h, S) {
+    const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h, w = kKvLoraRank + kQkRopeDim;
+    for (int b = 0; b < Bn; ++b) {
+        std::memcpy(tbl->kv_cache[bm->slot[b]] + static_cast<size_t>(bm->pos[b]) * w, q + static_cast<size_t>(b) * stride, 16);
+    }
+}
 void launch_mla_q_rope_absorb(cublasHandle_t, const B*, const uint16_t*, B*, B*, const int32_t*, int, int, int, S) {}
+void launch_mla_q_rope_absorb_batched(cublasHandle_t, const B*, const uint16_t*, B*, B*, const BatchDecodeMeta*, int, int, S) {}
 void launch_flash_mla_absorbed(const B*, const B*, const B* kv, const int32_t*, B* o, MlaScratch&, const int32_t* dp, int p, int M, int h, int win, bool, S) {
     const int w = kKvLoraRank + kQkRopeDim;
     if (dp) p = *dp;
@@ -185,6 +203,16 @@ void launch_flash_mla_absorbed(const B*, const B*, const B* kv, const int32_t*, 
     uint64_t v = 0;
     for (int i = 0; i < p; ++i) v = mix(v, get(kv + static_cast<size_t>(i) * w));
     for (int m = 0; m < M; ++m) { v = mix(v, get(kv + static_cast<size_t>(p + m) * w)); put(o + static_cast<size_t>(m) * h * kKvLoraRank + 4, v); }
+}
+void launch_flash_mla_absorbed_batched(const B*, const B*, const MlaBatchTable* tbl, const int32_t*, B* o, MlaScratch&, const BatchDecodeMeta* bm, int Bn, int h, S) {
+    const int w = kKvLoraRank + kQkRopeDim;
+    for (int b = 0; b < Bn; ++b) {
+        const B* kv = tbl->kv_cache[bm->slot[b]];
+        const int p = bm->pos[b];
+        uint64_t v = 0;
+        for (int i = 0; i <= p; ++i) v = mix(v, get(kv + static_cast<size_t>(i) * w));
+        put(o + static_cast<size_t>(b) * h * kKvLoraRank + 4, v);
+    }
 }
 void launch_mla_v_absorb_and_gate(cublasHandle_t, const B* o, const uint16_t*, const B*, B* y, int M, int h, S) {
     for (int m = 0; m < M; ++m) std::memcpy(y + static_cast<size_t>(m) * h * kVHeadDim, o + static_cast<size_t>(m) * h * kKvLoraRank, 16);
@@ -252,6 +280,7 @@ static EngineConfig config(int rank, int world, int chunk = 256, int slots = 0) 
     EngineConfig c;
     c.rank = c.comm_cfg.rank = rank; c.world_size = c.comm_cfg.world_size = world;
     c.max_seq_len = 8192; c.prefill_chunk = chunk; c.enable_graphs = false; c.prefix_slots = slots;
+    c.max_batch = 1; // keep thread_local probe counters on the caller's thread
     if (rank == 0) c.dspark_conf_stop = 0; // the server's --conf-stop; a worker only has the default
     return c;
 }

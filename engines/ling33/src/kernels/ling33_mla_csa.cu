@@ -58,6 +58,16 @@ __device__ __forceinline__ float rope_inv_freq(int pair) {
     return powf(kRopeTheta, -static_cast<float>(pair * 2) * (1.0f / 64.0f));
 }
 
+// Stack-free RoPE sincosf: exact FP64 range reduction into [-pi, pi] followed by
+// hardware MUFU __sincosf (~2^-22 accuracy, 15 bits tighter than BF16, 0 STL/LDL).
+__device__ __forceinline__ void rope_sincosf(float ang, float* s, float* c) {
+    constexpr double kInv2Pi = 0.15915494309189533576888376337251;
+    constexpr double k2Pi    = 6.28318530717958647692528676655901;
+    const double d = static_cast<double>(ang);
+    const float red = static_cast<float>(d - rint(d * kInv2Pi) * k2Pi);
+    __sincosf(red, s, c);
+}
+
 // ============================================================================
 // 1. KV Write + q_a_norm + kv_a_norm + Interleaved RoPE on k_rot
 // ============================================================================
@@ -112,12 +122,323 @@ void k_mla_kv_write_rope(
     if (tid < 32) {
         const float ang = static_cast<float>(pos) * rope_inv_freq(tid);
         float s, c;
-        sincosf(ang, &s, &c);
+        rope_sincosf(ang, &s, &c);
         const float xe = __bfloat162float(k_rot[tid * 2 + 0]);
         const float xo = __bfloat162float(k_rot[tid * 2 + 1]);
         dst_kv[kKvLoraRank + tid * 2 + 0] = __float2bfloat16_rn(xe * c - xo * s);
         dst_kv[kKvLoraRank + tid * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
     }
+}
+
+__global__ __launch_bounds__(256)
+void k_mla_kv_write_rope_batched(
+    const __nv_bfloat16*   __restrict__ qkvg,
+    const uint16_t*        __restrict__ q_a_norm,
+    const uint16_t*        __restrict__ kv_a_norm,
+    __nv_bfloat16*         __restrict__ q_norm_out,
+    const MlaBatchTable*   __restrict__ tbl,
+    const BatchDecodeMeta* __restrict__ batch,
+    int B, int h_loc)
+{
+    const int m = blockIdx.x;
+    if (m >= B) return;
+    const int tid = threadIdx.x;
+    const int sl  = batch->slot[m];
+    const int pos = batch->pos[m];
+    const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h_loc;
+    const __nv_bfloat16* row = qkvg + static_cast<size_t>(m) * stride;
+
+    float q_sq = 0.0f;
+    for (int i = tid; i < kQLoraRank; i += 256) {
+        const float v = __bfloat162float(row[i]);
+        q_sq = fmaf(v, v, q_sq);
+    }
+    const float q_inv = rsqrtf(block_sum_256(q_sq) * (1.0f / static_cast<float>(kQLoraRank)) + kRmsNormEps);
+    const auto* qw = reinterpret_cast<const __nv_bfloat16*>(q_a_norm);
+    __nv_bfloat16* qdst = q_norm_out + static_cast<size_t>(m) * kQLoraRank;
+    for (int i = tid; i < kQLoraRank; i += 256) {
+        qdst[i] = __float2bfloat16_rn(__bfloat162float(row[i]) * q_inv * __bfloat162float(qw[i]));
+    }
+
+    const __nv_bfloat16* k_pass = row + kQLoraRank;
+    const __nv_bfloat16* k_rot  = row + kQLoraRank + kKvLoraRank;
+    float kv_sq = 0.0f;
+    for (int i = tid; i < kKvLoraRank; i += 256) {
+        const float v = __bfloat162float(k_pass[i]);
+        kv_sq = fmaf(v, v, kv_sq);
+    }
+    const float kv_inv = rsqrtf(block_sum_256(kv_sq) * (1.0f / static_cast<float>(kKvLoraRank)) + kRmsNormEps);
+    const auto* kvw = reinterpret_cast<const __nv_bfloat16*>(kv_a_norm);
+    __nv_bfloat16* dst_kv = tbl->kv_cache[sl] + static_cast<size_t>(pos) * (kKvLoraRank + kQkRopeDim);
+    for (int i = tid; i < kKvLoraRank; i += 256) {
+        dst_kv[i] = __float2bfloat16_rn(__bfloat162float(k_pass[i]) * kv_inv * __bfloat162float(kvw[i]));
+    }
+
+    if (tid < 32) {
+        float s, c;
+        rope_sincosf(static_cast<float>(pos) * rope_inv_freq(tid), &s, &c);
+        const float xe = __bfloat162float(k_rot[tid * 2 + 0]);
+        const float xo = __bfloat162float(k_rot[tid * 2 + 1]);
+        dst_kv[kKvLoraRank + tid * 2 + 0] = __float2bfloat16_rn(xe * c - xo * s);
+        dst_kv[kKvLoraRank + tid * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
+    }
+}
+
+__global__ __launch_bounds__(128, 4)
+void k_mla_q_rope_only_batched(
+    const __nv_bfloat16*   __restrict__ q_full,
+    __nv_bfloat16*         __restrict__ q_rope,
+    const BatchDecodeMeta* __restrict__ batch,
+    int B, int h_loc)
+{
+    const int m = blockIdx.y;
+    const int h = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int pair = threadIdx.x & 31;
+    if (m >= B || h >= h_loc) return;
+    const int pos = batch->pos[m];
+    float s, c;
+    rope_sincosf(static_cast<float>(pos) * rope_inv_freq(pair), &s, &c);
+    const __nv_bfloat16* src = q_full + (static_cast<size_t>(m) * h_loc + h) * kQkHeadDim + kQkNopeDim;
+    __nv_bfloat16*       dst = q_rope + (static_cast<size_t>(m) * h_loc + h) * kQkRopeDim;
+    const float xe = __bfloat162float(src[pair * 2 + 0]);
+    const float xo = __bfloat162float(src[pair * 2 + 1]);
+    dst[pair * 2 + 0] = __float2bfloat16_rn(xe * c - xo * s);
+    dst[pair * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
+}
+
+__global__ __launch_bounds__(128)
+void k_csa_indexer_pool_blocks_batched(
+    const __nv_bfloat16*   __restrict__ idx_k_tok,
+    const __nv_bfloat16*   __restrict__ idx_kg,
+    const uint16_t*        __restrict__ idx_ape,
+    const uint16_t*        __restrict__ k_norm_w,
+    const uint16_t*        __restrict__ k_norm_b,
+    const MlaBatchTable*   __restrict__ tbl,
+    const BatchDecodeMeta* __restrict__ batch,
+    int B)
+{
+    const int m = blockIdx.x;
+    const int d = threadIdx.x;
+    if (m >= B) return;
+    const int sl         = batch->slot[m];
+    const int pos        = batch->pos[m];
+    const int max_blocks = batch->max_blks[m];
+    const int slot       = pos & 3;
+    __nv_bfloat16* k_tok_buf  = tbl->k_buf[sl];
+    __nv_bfloat16* kg_tok_buf = tbl->kg_buf[sl];
+    __nv_bfloat16* idx_k_cache = tbl->idx_k[sl];
+
+    k_tok_buf [slot * 128 + d] = idx_k_tok[static_cast<size_t>(m) * 128 + d];
+    kg_tok_buf[slot * 128 + d] = idx_kg   [static_cast<size_t>(m) * 128 + d];
+    __syncthreads();
+
+    if (slot != 3) return;
+    const int blk = pos >> 2;
+    if (blk >= max_blocks) return;
+
+    const auto* ape = reinterpret_cast<const __nv_bfloat16*>(idx_ape);
+    const auto* lnw = reinterpret_cast<const __nv_bfloat16*>(k_norm_w);
+    const auto* lnb = reinterpret_cast<const __nv_bfloat16*>(k_norm_b);
+    const float g0 = __bfloat162float(kg_tok_buf[0 * 128 + d]) + __bfloat162float(ape[0 * 128 + d]);
+    const float g1 = __bfloat162float(kg_tok_buf[1 * 128 + d]) + __bfloat162float(ape[1 * 128 + d]);
+    const float g2 = __bfloat162float(kg_tok_buf[2 * 128 + d]) + __bfloat162float(ape[2 * 128 + d]);
+    const float g3 = __bfloat162float(kg_tok_buf[3 * 128 + d]) + __bfloat162float(ape[3 * 128 + d]);
+    const float gm = fmaxf(fmaxf(g0, g1), fmaxf(g2, g3));
+    const float e0 = expf(g0 - gm), e1 = expf(g1 - gm), e2 = expf(g2 - gm), e3 = expf(g3 - gm);
+    const float inv_z = 1.0f / (e0 + e1 + e2 + e3);
+    const float pooled = (__bfloat162float(k_tok_buf[0 * 128 + d]) * e0 +
+                          __bfloat162float(k_tok_buf[1 * 128 + d]) * e1 +
+                          __bfloat162float(k_tok_buf[2 * 128 + d]) * e2 +
+                          __bfloat162float(k_tok_buf[3 * 128 + d]) * e3) * inv_z;
+
+    __shared__ float s_ln[128];
+    __shared__ float s_red[4];
+    const int lane = d & 31, wid = d >> 5;
+    float sum = warp_sum(pooled);
+    if (lane == 0) s_red[wid] = sum;
+    __syncthreads();
+    float mean = (lane < 4) ? s_red[lane] : 0.0f;
+    mean = warp_sum(mean) * (1.0f / 128.0f);
+    __syncthreads();
+
+    const float diff = pooled - mean;
+    float vs = warp_sum(diff * diff);
+    if (lane == 0) s_red[wid] = vs;
+    __syncthreads();
+    float var = (lane < 4) ? s_red[lane] : 0.0f;
+    var = warp_sum(var) * (1.0f / 128.0f);
+    __syncthreads();
+
+    s_ln[d] = diff * rsqrtf(var + kRmsNormEps) * __bfloat162float(lnw[d]) + __bfloat162float(lnb[d]);
+    __syncthreads();
+
+    float out_v = s_ln[d];
+    if (d < 64) {
+        const int pair = d >> 1;
+        float s, c;
+        rope_sincosf(static_cast<float>(blk * 4) * rope_inv_freq(pair), &s, &c);
+        const float xe = s_ln[pair * 2 + 0];
+        const float xo = s_ln[pair * 2 + 1];
+        out_v = ((d & 1) == 0) ? (xe * c - xo * s) : (xo * c + xe * s);
+    }
+    idx_k_cache[static_cast<size_t>(blk) * 128 + d] = __float2bfloat16_rn(out_v);
+}
+
+__global__ __launch_bounds__(128, 1)
+void k_csa_indexer_score_blocks_batched(
+    const __nv_bfloat16*   __restrict__ idx_q,
+    const float*           __restrict__ idx_w,
+    const MlaBatchTable*   __restrict__ tbl,
+    float*                 __restrict__ idx_scores,
+    const BatchDecodeMeta* __restrict__ batch,
+    int B, int max_blocks_stride)
+{
+    const int m = blockIdx.y;
+    const int b = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (m >= B) return;
+
+    const int pos   = batch->pos[m];
+    const int total = pos + 1;
+    if (total < (kIdxBudgetBlocks + 1) * kIdxCompressRatio) return;
+    const int complete_blks = total >> 2;
+    if (b >= complete_blks) {
+        if (b < max_blocks_stride && lane == 0) idx_scores[static_cast<size_t>(m) * max_blocks_stride + b] = -CUDART_INF_F;
+        return;
+    }
+
+    // Compute RoPE cos/sin BEFORE loading kb/k0..k3 so live register count across sincosf stays minimal (0 spills).
+    float s0 = 0.0f, c0 = 1.0f, s1 = 0.0f, c1 = 1.0f;
+    if (lane < 16) {
+        rope_sincosf(static_cast<float>(pos) * rope_inv_freq(lane * 2 + 0), &s0, &c0);
+        rope_sincosf(static_cast<float>(pos) * rope_inv_freq(lane * 2 + 1), &s1, &c1);
+    }
+
+    const int sl = batch->slot[m];
+    const __nv_bfloat16* kb = tbl->idx_k[sl] + static_cast<size_t>(b) * 128;
+    const float k0 = __bfloat162float(kb[lane * 4 + 0]);
+    const float k1 = __bfloat162float(kb[lane * 4 + 1]);
+    const float k2 = __bfloat162float(kb[lane * 4 + 2]);
+    const float k3 = __bfloat162float(kb[lane * 4 + 3]);
+
+    float total_score = 0.0f;
+    const __nv_bfloat16* qm = idx_q + static_cast<size_t>(m) * (kIdxNumHeads * kIdxHeadDim);
+    const float* wm = idx_w + static_cast<size_t>(m) * kIdxNumHeads;
+#pragma unroll 1
+    for (int h = 0; h < kIdxNumHeads; ++h) {
+        const __nv_bfloat16* qh = qm + h * kIdxHeadDim;
+        float q0 = __bfloat162float(qh[lane * 4 + 0]);
+        float q1 = __bfloat162float(qh[lane * 4 + 1]);
+        float q2 = __bfloat162float(qh[lane * 4 + 2]);
+        float q3 = __bfloat162float(qh[lane * 4 + 3]);
+        if (lane < 16) {
+            const float rq0 = q0 * c0 - q1 * s0, rq1 = q1 * c0 + q0 * s0;
+            const float rq2 = q2 * c1 - q3 * s1, rq3 = q3 * c1 + q2 * s1;
+            q0 = rq0; q1 = rq1; q2 = rq2; q3 = rq3;
+        }
+        float dot = warp_sum(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+        if (lane == 0 && dot > 0.0f) total_score = fmaf(dot, wm[h], total_score);
+    }
+    if (lane == 0) idx_scores[static_cast<size_t>(m) * max_blocks_stride + b] = total_score;
+}
+
+__global__ __launch_bounds__(128, 3)
+void k_flash_mla_splitk_part_batched(
+    const __nv_bfloat16*   __restrict__ q_abs,
+    const __nv_bfloat16*   __restrict__ q_rope,
+    const MlaBatchTable*   __restrict__ tbl,
+    const int32_t*         __restrict__ topk_blk,
+    float*                 __restrict__ split_m,
+    float*                 __restrict__ split_l,
+    float*                 __restrict__ split_o,
+    const BatchDecodeMeta* __restrict__ batch,
+    int B, int h_loc, int n_splits)
+{
+    const int sp  = blockIdx.x;
+    const int h   = blockIdx.y;
+    const int m   = blockIdx.z;
+    const int tid = threadIdx.x;
+    if (sp >= n_splits || h >= h_loc || m >= B) return;
+
+    const int sl        = batch->slot[m];
+    const int cur_pos   = batch->pos[m];
+    const int total_len = cur_pos + 1;
+    const __nv_bfloat16* kv_cache = tbl->kv_cache[sl];
+
+    const bool use_sparse = (topk_blk != nullptr &&
+                             total_len >= (kIdxBudgetBlocks + 1) * kIdxCompressRatio);
+    const int tail_start = (total_len >> 2) << 2;
+    const int tail_len   = total_len - tail_start;
+    const int num_items  = use_sparse ? (kIdxBudgetBlocks * kIdxCompressRatio + tail_len) : total_len;
+
+    const int per_sp = (num_items + n_splits - 1) / n_splits;
+    const int i_beg  = sp * per_sp;
+    const int i_end  = min(num_items, i_beg + per_sp);
+
+    const size_t sp_idx = (static_cast<size_t>(m) * h_loc + h) * n_splits + sp;
+    if (i_beg >= i_end) {
+        if (tid == 0) { split_m[sp_idx] = -CUDART_INF_F; split_l[sp_idx] = 0.0f; }
+        float* o_dst = split_o + sp_idx * kKvLoraRank;
+        o_dst[tid * 4 + 0] = 0.0f; o_dst[tid * 4 + 1] = 0.0f;
+        o_dst[tid * 4 + 2] = 0.0f; o_dst[tid * 4 + 3] = 0.0f;
+        return;
+    }
+
+    const __nv_bfloat16* qa = q_abs  + (static_cast<size_t>(m) * h_loc + h) * kKvLoraRank;
+    const __nv_bfloat16* qr = q_rope + (static_cast<size_t>(m) * h_loc + h) * kQkRopeDim;
+    const float qa0 = __bfloat162float(qa[tid * 4 + 0]);
+    const float qa1 = __bfloat162float(qa[tid * 4 + 1]);
+    const float qa2 = __bfloat162float(qa[tid * 4 + 2]);
+    const float qa3 = __bfloat162float(qa[tid * 4 + 3]);
+    const float qr0 = (tid < 64) ? __bfloat162float(qr[tid]) : 0.0f;
+
+    __shared__ float s_red[4];
+    const int lane = tid & 31, wid = tid >> 5;
+    const int32_t* my_blks = use_sparse ? (topk_blk + static_cast<size_t>(m) * kIdxBudgetBlocks) : nullptr;
+
+    float run_m = -CUDART_INF_F;
+    float run_l = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int it = i_beg; it < i_end; ++it) {
+        int kv_pos;
+        if (use_sparse) {
+            kv_pos = (it < kIdxBudgetBlocks * kIdxCompressRatio)
+                   ? (my_blks[it >> 2] * kIdxCompressRatio + (it & 3))
+                   : (tail_start + (it - kIdxBudgetBlocks * kIdxCompressRatio));
+        } else {
+            kv_pos = it;
+        }
+        const __nv_bfloat16* kv = kv_cache + static_cast<size_t>(kv_pos) * (kKvLoraRank + kQkRopeDim);
+        const float k0 = __bfloat162float(kv[tid * 4 + 0]);
+        const float k1 = __bfloat162float(kv[tid * 4 + 1]);
+        const float k2 = __bfloat162float(kv[tid * 4 + 2]);
+        const float k3 = __bfloat162float(kv[tid * 4 + 3]);
+        float dot = qa0 * k0 + qa1 * k1 + qa2 * k2 + qa3 * k3;
+        if (tid < 64) dot = fmaf(qr0, __bfloat162float(kv[kKvLoraRank + tid]), dot);
+
+        float wsum = warp_sum(dot);
+        if (lane == 0) s_red[wid] = wsum;
+        __syncthreads();
+        float s_val = (lane < 4) ? s_red[lane] : 0.0f;
+        s_val = warp_sum(s_val) * kMlaSoftmaxScale;
+        __syncthreads();
+
+        const float new_m = fmaxf(run_m, s_val);
+        const float alpha = (run_m > -1e30f) ? expf(run_m - new_m) : 0.0f;
+        const float p     = expf(s_val - new_m);
+        run_l = run_l * alpha + p;
+        run_m = new_m;
+        o0 = fmaf(p, k0, o0 * alpha);
+        o1 = fmaf(p, k1, o1 * alpha);
+        o2 = fmaf(p, k2, o2 * alpha);
+        o3 = fmaf(p, k3, o3 * alpha);
+    }
+
+    if (tid == 0) { split_m[sp_idx] = run_m; split_l[sp_idx] = run_l; }
+    float* o_dst = split_o + sp_idx * kKvLoraRank;
+    o_dst[tid * 4 + 0] = o0; o_dst[tid * 4 + 1] = o1;
+    o_dst[tid * 4 + 2] = o2; o_dst[tid * 4 + 3] = o3;
 }
 
 // ============================================================================
@@ -136,7 +457,7 @@ void k_mla_q_rope_only(
     if (m >= M || h >= h_loc) return;
     const int pos = (d_pos_dev ? d_pos_dev[0] : pos0_host) + m;
     float s, c;
-    sincosf(static_cast<float>(pos) * rope_inv_freq(pair), &s, &c);
+    rope_sincosf(static_cast<float>(pos) * rope_inv_freq(pair), &s, &c);
     const __nv_bfloat16* src = q_full + (static_cast<size_t>(m) * h_loc + h) * kQkHeadDim + kQkNopeDim;
     __nv_bfloat16*       dst = q_rope + (static_cast<size_t>(m) * h_loc + h) * kQkRopeDim;
     const float xe = __bfloat162float(src[pair * 2 + 0]);
@@ -283,7 +604,7 @@ void k_csa_indexer_pool_blocks(
                 if (d < 64) {
                     const int pair = d >> 1;
                     float s, c;
-                    sincosf(static_cast<float>(blk * 4) * rope_inv_freq(pair), &s, &c);
+                    rope_sincosf(static_cast<float>(blk * 4) * rope_inv_freq(pair), &s, &c);
                     const float xe = s_ln[pair * 2 + 0];
                     const float xo = s_ln[pair * 2 + 1];
                     out_v = ((d & 1) == 0) ? (xe * c - xo * s) : (xo * c + xe * s);
@@ -354,7 +675,7 @@ void k_csa_indexer_pool_blocks_parallel(
     if (d < 64) {
         const int pair = d >> 1;
         float s, c;
-        sincosf(static_cast<float>(blk * 4) * rope_inv_freq(pair), &s, &c);
+        rope_sincosf(static_cast<float>(blk * 4) * rope_inv_freq(pair), &s, &c);
         const float xe = s_ln[pair * 2 + 0];
         const float xo = s_ln[pair * 2 + 1];
         out_v = ((d & 1) == 0) ? (xe * c - xo * s) : (xo * c + xe * s);
@@ -374,7 +695,7 @@ void k_csa_rope_idx_q(
     if (m >= M || h >= kIdxNumHeads) return;
     const int pos = pos0_host + m;
     float s, c;
-    sincosf(static_cast<float>(pos) * rope_inv_freq(pair), &s, &c);
+    rope_sincosf(static_cast<float>(pos) * rope_inv_freq(pair), &s, &c);
     __nv_bfloat16* qh = idx_q + (static_cast<size_t>(m) * kIdxNumHeads + h) * kIdxHeadDim;
     const float xe = __bfloat162float(qh[pair * 2 + 0]);
     const float xo = __bfloat162float(qh[pair * 2 + 1]);
@@ -446,8 +767,8 @@ void k_csa_indexer_score_blocks(
     // Precompute leading-64 RoPE cos/sin for this lane's pairs (lanes 0..15 cover dims 0..63!)
     float s0 = 0.0f, c0 = 1.0f, s1 = 0.0f, c1 = 1.0f;
     if (lane < 16) {
-        sincosf(static_cast<float>(pos) * rope_inv_freq(lane * 2 + 0), &s0, &c0);
-        sincosf(static_cast<float>(pos) * rope_inv_freq(lane * 2 + 1), &s1, &c1);
+        rope_sincosf(static_cast<float>(pos) * rope_inv_freq(lane * 2 + 0), &s0, &c0);
+        rope_sincosf(static_cast<float>(pos) * rope_inv_freq(lane * 2 + 1), &s1, &c1);
     }
 
     float total_score = 0.0f;
@@ -539,6 +860,62 @@ void k_csa_select_topk512(
     const int tid = threadIdx.x;
 
     // Find the exact cutoff, refining just one byte of its key per pass.
+    __shared__ int hist[256];
+    __shared__ uint32_t cutoff;
+    __shared__ int need, done;
+    if (tid == 0) { cutoff = 0; need = kIdxBudgetBlocks; }
+    uint32_t mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        const uint32_t prefix = cutoff;
+        for (int b = tid; b < n_blks; b += 256) {
+            const uint32_t key = csa_score_key(sc[b]);
+            if ((key & mask) == prefix) {
+                const int bin = (key >> shift) & 255u;
+                atomicAdd(&hist[bin], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) done = csa_refine(hist, shift, cutoff, need);
+        __syncthreads();
+        if (done) break;
+        mask |= 255u << shift;
+    }
+
+    const int lane = tid & 31, warp = tid >> 5;
+    const int begin = n_blks * warp / 8, end = n_blks * (warp + 1) / 8;
+    __shared__ int n_higher[8], n_tied[8];
+    int higher = 0, tied = 0;
+    csa_scan_range<false>(sc, dst, begin, end, lane, cutoff, need, higher, tied);
+    if (lane == 0) { n_higher[warp] = higher; n_tied[warp] = tied; }
+    __syncthreads();
+    higher = tied = 0;
+    for (int w = 0; w < warp; ++w) {
+        higher += n_higher[w];
+        tied += n_tied[w];
+    }
+    csa_scan_range<true>(sc, dst, begin, end, lane, cutoff, need, higher, tied);
+}
+
+__global__ __launch_bounds__(256)
+void k_csa_select_topk512_batched(
+    const float*           __restrict__ idx_scores,
+    int32_t*               __restrict__ topk_blk,
+    const BatchDecodeMeta* __restrict__ batch,
+    int B, int max_blocks_stride)
+{
+    const int m = blockIdx.x;
+    if (m >= B) return;
+    const int pos   = batch->pos[m];
+    const int total = pos + 1;
+    if (total < (kIdxBudgetBlocks + 1) * kIdxCompressRatio) return;
+
+    const int n_blks = total >> 2;
+    const float* sc  = idx_scores + static_cast<size_t>(m) * max_blocks_stride;
+    int32_t* dst     = topk_blk + static_cast<size_t>(m) * kIdxBudgetBlocks;
+    const int tid    = threadIdx.x;
+
     __shared__ int hist[256];
     __shared__ uint32_t cutoff;
     __shared__ int need, done;
@@ -1430,6 +1807,84 @@ void MlaScratch::destroy() {
     freea(d_o_proj); freea(d_o_lat); freea(d_q_rope); freea(d_q_abs); freea(d_q_full);
     freep(d_q_norm); freep(d_qkvg);
     owns_pf_arena = true;
+}
+
+void launch_mla_kv_write_rope_batched(
+    const __nv_bfloat16*   d_qkvg,
+    const uint16_t*        d_q_a_norm,
+    const uint16_t*        d_kv_a_norm,
+    __nv_bfloat16*         d_q_norm_out,
+    const MlaBatchTable*   d_tbl,
+    const BatchDecodeMeta* d_batch,
+    int B, int h_loc, cudaStream_t stream)
+{
+    k_mla_kv_write_rope_batched<<<B, 256, 0, stream>>>(
+        d_qkvg, d_q_a_norm, d_kv_a_norm, d_q_norm_out, d_tbl, d_batch, B, h_loc);
+}
+
+void launch_mla_q_rope_absorb_batched(
+    cublasHandle_t         cublas,
+    const __nv_bfloat16*   d_q_full,
+    const uint16_t*        d_w_kc,
+    __nv_bfloat16*         d_q_abs,
+    __nv_bfloat16*         d_q_rope,
+    const BatchDecodeMeta* d_batch,
+    int B, int h_loc, cudaStream_t stream)
+{
+    (void)cublas;
+    k_mla_q_rope_only_batched<<<dim3((h_loc + 3) / 4, B), 128, 0, stream>>>(
+        d_q_full, d_q_rope, d_batch, B, h_loc);
+    if (B == 1) {
+        k_mla_q_absorb_small<1><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, B, h_loc);
+    } else if (B <= 4) {
+        k_mla_q_absorb_small<4><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, B, h_loc);
+    } else if (B == 5) {
+        k_mla_q_absorb_small<5><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, B, h_loc);
+    } else if (B == 6) {
+        k_mla_q_absorb_small<6><<<dim3(kKvLoraRank / 128, h_loc, 1), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, B, h_loc);
+    } else {
+        k_mla_q_absorb_small<8><<<dim3(kKvLoraRank / 128, h_loc, (B + 7) / 8), 128, 0, stream>>>(d_q_full, d_w_kc, d_q_abs, B, h_loc);
+    }
+}
+
+void launch_csa_indexer_batched(
+    __nv_bfloat16*         d_idx_q,
+    const __nv_bfloat16*   d_idx_k_tok,
+    const __nv_bfloat16*   d_idx_kg,
+    const uint16_t*        d_idx_ape,
+    const uint16_t*        d_k_norm_w,
+    const uint16_t*        d_k_norm_b,
+    const float*           d_idx_w,
+    const MlaBatchTable*   d_tbl,
+    float*                 d_idx_scores,
+    int32_t*               d_topk_blk,
+    const BatchDecodeMeta* d_batch,
+    int B, int max_blocks_stride, cudaStream_t stream)
+{
+    k_csa_indexer_pool_blocks_batched<<<B, 128, 0, stream>>>(
+        d_idx_k_tok, d_idx_kg, d_idx_ape, d_k_norm_w, d_k_norm_b, d_tbl, d_batch, B);
+    k_csa_indexer_score_blocks_batched<<<dim3((max_blocks_stride + 3) / 4, B), 128, 0, stream>>>(
+        d_idx_q, d_idx_w, d_tbl, d_idx_scores, d_batch, B, max_blocks_stride);
+    k_csa_select_topk512_batched<<<B, 256, 0, stream>>>(
+        d_idx_scores, d_topk_blk, d_batch, B, max_blocks_stride);
+}
+
+void launch_flash_mla_absorbed_batched(
+    const __nv_bfloat16*   d_q_abs,
+    const __nv_bfloat16*   d_q_rope,
+    const MlaBatchTable*   d_tbl,
+    const int32_t*         d_topk_blk,
+    __nv_bfloat16*         d_o_lat,
+    MlaScratch&            sc,
+    const BatchDecodeMeta* d_batch,
+    int B, int h_loc, cudaStream_t stream)
+{
+    constexpr int n_splits = 16;
+    k_flash_mla_splitk_part_batched<<<dim3(n_splits, h_loc, B), 128, 0, stream>>>(
+        d_q_abs, d_q_rope, d_tbl, d_topk_blk,
+        sc.d_split_m, sc.d_split_l, sc.d_split_o, d_batch, B, h_loc, n_splits);
+    k_flash_mla_splitk_reduce<<<dim3(h_loc, B), 128, 0, stream>>>(
+        sc.d_split_m, sc.d_split_l, sc.d_split_o, d_o_lat, B, h_loc, n_splits);
 }
 
 void launch_mla_kv_write_rope(

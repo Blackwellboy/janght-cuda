@@ -304,6 +304,165 @@ void k_kda_step_smem(
     }
 }
 
+// Batched M=1-per-slot SMEM-resident KDA decode kernel (Grid (h_loc, B), 0-ULP == M=1!)
+__global__ __launch_bounds__(256, 1)
+void k_kda_step_smem_batched(
+    const __nv_bfloat16*   __restrict__ qkvfgb,
+    const uint16_t*        __restrict__ q_conv_w,
+    const uint16_t*        __restrict__ k_conv_w,
+    const uint16_t*        __restrict__ v_conv_w,
+    const float*           __restrict__ a_log,
+    const float*           __restrict__ dt_bias,
+    const uint16_t*        __restrict__ o_norm_w,
+    __nv_bfloat16*         __restrict__ s0_conv_q,
+    __nv_bfloat16*         __restrict__ s0_conv_k,
+    __nv_bfloat16*         __restrict__ s0_conv_v,
+    float*                 __restrict__ s0_ssm,
+    __nv_bfloat16*         __restrict__ ex_conv_q,
+    __nv_bfloat16*         __restrict__ ex_conv_k,
+    __nv_bfloat16*         __restrict__ ex_conv_v,
+    float*                 __restrict__ ex_ssm,
+    size_t                              conv_slot_stride,
+    size_t                              ssm_slot_stride,
+    const BatchDecodeMeta* __restrict__ batch,
+    __nv_bfloat16*         __restrict__ out_bf16,
+    int B, int h_loc)
+{
+    extern __shared__ float s_S[];
+    __shared__ float s_q[kKdaD];
+    __shared__ float s_k[kKdaD];
+    __shared__ float s_v[kKdaD];
+    __shared__ float s_g[kKdaD];
+    __shared__ float s_dec[kKdaD];
+    __shared__ float s_pred_hi[kKdaD];
+    __shared__ float s_y_hi[kKdaD];
+    __shared__ float s_wsum[2][4];
+    __shared__ float s_beta;
+
+    const int h    = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int half = tid >> 7;
+    const int d    = tid & 127;
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    if (h >= h_loc || b >= B) return;
+
+    const int sl      = batch->slot[b];
+    const int dim_loc = h_loc * kKdaD;
+    const int stride  = 5 * dim_loc + h_loc;
+    const int ch      = h * kKdaD + d;
+    const int j0      = half * 64;
+    const int j1      = j0 + 64;
+
+    __nv_bfloat16* conv_q = (sl == 0) ? s0_conv_q : (ex_conv_q + static_cast<size_t>(sl - 1) * conv_slot_stride);
+    __nv_bfloat16* conv_k = (sl == 0) ? s0_conv_k : (ex_conv_k + static_cast<size_t>(sl - 1) * conv_slot_stride);
+    __nv_bfloat16* conv_v = (sl == 0) ? s0_conv_v : (ex_conv_v + static_cast<size_t>(sl - 1) * conv_slot_stride);
+    float*         g_S    = ((sl == 0) ? s0_ssm : (ex_ssm + static_cast<size_t>(sl - 1) * ssm_slot_stride))
+                          + static_cast<size_t>(h) * (kKdaD * kKdaD);
+
+    float rate = 0.0f, dtb = 0.0f, onw = 0.0f;
+    float q_val = 0.0f, k_val = 0.0f, f_raw = 0.0f;
+    float cq1 = 0.0f, cq2 = 0.0f, ck1 = 0.0f, ck2 = 0.0f, cv1 = 0.0f, cv2 = 0.0f;
+    float q_raw = 0.0f, k_raw = 0.0f, v_raw = 0.0f;
+
+    if (half == 0) {
+        rate = expf(a_log[h]);
+        dtb  = dt_bias[ch];
+        onw  = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(o_norm_w)[d]);
+
+        const auto* qw = reinterpret_cast<const __nv_bfloat16*>(q_conv_w) + static_cast<size_t>(ch) * 4;
+        const auto* kw = reinterpret_cast<const __nv_bfloat16*>(k_conv_w) + static_cast<size_t>(ch) * 4;
+        const auto* vw = reinterpret_cast<const __nv_bfloat16*>(v_conv_w) + static_cast<size_t>(ch) * 4;
+        const float qw0 = __bfloat162float(qw[0]), qw1 = __bfloat162float(qw[1]), qw2 = __bfloat162float(qw[2]), qw3 = __bfloat162float(qw[3]);
+        const float kw0 = __bfloat162float(kw[0]), kw1 = __bfloat162float(kw[1]), kw2 = __bfloat162float(kw[2]), kw3 = __bfloat162float(kw[3]);
+        const float vw0 = __bfloat162float(vw[0]), vw1 = __bfloat162float(vw[1]), vw2 = __bfloat162float(vw[2]), vw3 = __bfloat162float(vw[3]);
+
+        const float cq0 = __bfloat162float(conv_q[ch * 3 + 0]); cq1 = __bfloat162float(conv_q[ch * 3 + 1]); cq2 = __bfloat162float(conv_q[ch * 3 + 2]);
+        const float ck0 = __bfloat162float(conv_k[ch * 3 + 0]); ck1 = __bfloat162float(conv_k[ch * 3 + 1]); ck2 = __bfloat162float(conv_k[ch * 3 + 2]);
+        const float cv0 = __bfloat162float(conv_v[ch * 3 + 0]); cv1 = __bfloat162float(conv_v[ch * 3 + 1]); cv2 = __bfloat162float(conv_v[ch * 3 + 2]);
+
+        const __nv_bfloat16* row = qkvfgb + static_cast<size_t>(b) * stride;
+        q_raw = __bfloat162float(row[0 * dim_loc + ch]);
+        k_raw = __bfloat162float(row[1 * dim_loc + ch]);
+        v_raw = __bfloat162float(row[2 * dim_loc + ch]);
+        f_raw = __bfloat162float(row[3 * dim_loc + ch]);
+
+        q_val = silu_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, q_raw * qw3))));
+        k_val = silu_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, k_raw * kw3))));
+        s_v[d] = silu_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, v_raw * vw3))));
+        s_g[d] = __bfloat162float(row[4 * dim_loc + ch]);
+        if (d == 0) s_beta = sigmoid_f32(__bfloat162float(row[5 * dim_loc + h]));
+
+        const float qw_s = warp_sum(q_val * q_val);
+        const float kw_s = warp_sum(k_val * k_val);
+        if (lane == 0) { s_wsum[0][warp] = qw_s; s_wsum[1][warp] = kw_s; }
+    }
+
+#pragma unroll 4
+    for (int j = j0; j < j1; ++j) {
+        s_S[j * kKdaD + d] = g_S[j * kKdaD + d];
+    }
+    __syncthreads();
+
+    if (half == 0) {
+        const float q_sq = (s_wsum[0][0] + s_wsum[0][1]) + (s_wsum[0][2] + s_wsum[0][3]);
+        const float k_sq = (s_wsum[1][0] + s_wsum[1][1]) + (s_wsum[1][2] + s_wsum[1][3]);
+        s_q[d]   = (q_val * rsqrtf(q_sq + 1e-6f)) * kInvSqrt128;
+        s_k[d]   =  k_val * rsqrtf(k_sq + 1e-6f);
+        s_dec[d] = expf(kKdaLowerBound * sigmoid_f32(rate * (f_raw + dtb)));
+
+        conv_q[ch * 3 + 0] = __float2bfloat16_rn(cq1);
+        conv_q[ch * 3 + 1] = __float2bfloat16_rn(cq2);
+        conv_q[ch * 3 + 2] = __float2bfloat16_rn(q_raw);
+        conv_k[ch * 3 + 0] = __float2bfloat16_rn(ck1);
+        conv_k[ch * 3 + 1] = __float2bfloat16_rn(ck2);
+        conv_k[ch * 3 + 2] = __float2bfloat16_rn(k_raw);
+        conv_v[ch * 3 + 0] = __float2bfloat16_rn(cv1);
+        conv_v[ch * 3 + 1] = __float2bfloat16_rn(cv2);
+        conv_v[ch * 3 + 2] = __float2bfloat16_rn(v_raw);
+    }
+    __syncthreads();
+
+    float pred_p = 0.0f;
+#pragma unroll 4
+    for (int j = j0; j < j1; ++j) {
+        const float sj = s_S[j * kKdaD + d] * s_dec[j];
+        s_S[j * kKdaD + d] = sj;
+        pred_p = fmaf(s_k[j], sj, pred_p);
+    }
+    if (half == 1) s_pred_hi[d] = pred_p;
+    __syncthreads();
+    if (half == 0) {
+        s_pred_hi[d] = s_beta * (s_v[d] - (pred_p + s_pred_hi[d]));
+    }
+    __syncthreads();
+
+    const float b_delta = s_pred_hi[d];
+    float y_p = 0.0f;
+#pragma unroll 4
+    for (int j = j0; j < j1; ++j) {
+        const float sj = fmaf(s_k[j], b_delta, s_S[j * kKdaD + d]);
+        g_S[j * kKdaD + d] = sj;
+        y_p = fmaf(s_q[j], sj, y_p);
+    }
+    if (half == 1) s_y_hi[d] = y_p;
+    __syncthreads();
+    float y_tot = 0.0f;
+    if (half == 0) {
+        y_tot = y_p + s_y_hi[d];
+        const float yw = warp_sum(y_tot * y_tot);
+        if (lane == 0) s_wsum[0][warp] = yw;
+    }
+    __syncthreads();
+    if (half == 0) {
+        const float y_sq = (s_wsum[0][0] + s_wsum[0][1]) + (s_wsum[0][2] + s_wsum[0][3]);
+        const float inv_rms = rsqrtf(y_sq * (1.0f / static_cast<float>(kKdaD)) + kRmsNormEps);
+        const float y_norm  = (y_tot * inv_rms) * onw * sigmoid_f32(s_g[d]);
+        out_bf16[static_cast<size_t>(b) * dim_loc + ch] = __float2bfloat16_rn(y_norm);
+    }
+}
+
 // ============================================================================
 // 2. M > 16 LOSSLESS CHUNKWISE PARALLEL WY/UT PREFILL (BT = 16, FUSED CONV1D!)
 //    Algebraically identical to step-by-step recurrence; keeps S[128, 32]
@@ -771,6 +930,7 @@ static void ensure_kda_smem_attrs() {
     static bool done = false;
     if (!done) {
         cudaFuncSetAttribute(k_kda_step_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        cudaFuncSetAttribute(k_kda_step_smem_batched, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
         done = true;
     }
 }
@@ -857,6 +1017,37 @@ void launch_kda_step_smem(
         d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w, d_a_log, d_dt_bias, d_o_norm_w,
         d_conv_q, d_conv_k, d_conv_v, d_ssm_state,
         d_j_conv_q, d_j_conv_k, d_j_conv_v, d_j_ssm, d_j_qkv_save, d_out, M, h_loc);
+}
+
+void launch_kda_step_smem_batched(
+    const __nv_bfloat16*   d_qkvfgb,
+    const uint16_t*        d_q_conv_w,
+    const uint16_t*        d_k_conv_w,
+    const uint16_t*        d_v_conv_w,
+    const float*           d_a_log,
+    const float*           d_dt_bias,
+    const uint16_t*        d_o_norm_w,
+    __nv_bfloat16*         d_s0_conv_q,
+    __nv_bfloat16*         d_s0_conv_k,
+    __nv_bfloat16*         d_s0_conv_v,
+    float*                 d_s0_ssm,
+    __nv_bfloat16*         d_ex_conv_q,
+    __nv_bfloat16*         d_ex_conv_k,
+    __nv_bfloat16*         d_ex_conv_v,
+    float*                 d_ex_ssm,
+    size_t                 conv_slot_stride,
+    size_t                 ssm_slot_stride,
+    const BatchDecodeMeta* d_batch,
+    __nv_bfloat16*         d_out,
+    int B, int h_loc, cudaStream_t stream)
+{
+    if (B <= 0 || h_loc <= 0) return;
+    ensure_kda_smem_attrs();
+    k_kda_step_smem_batched<<<dim3(h_loc, B), 256, 65536, stream>>>(
+        d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w, d_a_log, d_dt_bias, d_o_norm_w,
+        d_s0_conv_q, d_s0_conv_k, d_s0_conv_v, d_s0_ssm,
+        d_ex_conv_q, d_ex_conv_k, d_ex_conv_v, d_ex_ssm,
+        conv_slot_stride, ssm_slot_stride, d_batch, d_out, B, h_loc);
 }
 
 void launch_kda_prefill_chunked(

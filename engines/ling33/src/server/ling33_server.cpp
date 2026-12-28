@@ -883,7 +883,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         StepTiming tm{};
         bool disconnected = false;
         {
-            std::lock_guard<std::mutex> lk(g_engine_mu);
+            std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
+            if (engine.max_batch_size() <= 1) lk.lock();
             if (client_gone(fd)) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { disconnected = true; return false; }
@@ -1100,7 +1101,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             released = 0;
         };
         {
-            std::lock_guard<std::mutex> lk(g_engine_mu);
+            std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
+            if (engine.max_batch_size() <= 1) lk.lock();
             if (client_gone(fd)) return false;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
@@ -1241,7 +1243,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         };
 
         {
-            std::lock_guard<std::mutex> lk(g_engine_mu);
+            std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
+            if (engine.max_batch_size() <= 1) lk.lock();
             if (client_gone(fd)) { ::close(fd); return; }
             size_t tok_seen = 0;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
@@ -1336,7 +1339,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
     } else {
         {
-            std::lock_guard<std::mutex> lk(g_engine_mu);
+            std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
+            if (engine.max_batch_size() <= 1) lk.lock();
             if (client_gone(fd)) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }

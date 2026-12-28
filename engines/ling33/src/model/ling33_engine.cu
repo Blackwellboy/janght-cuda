@@ -12,23 +12,33 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace ling33 {
 
 namespace {
 enum WorkerOp : uint32_t {
-    kOpForward  = 1u,
-    kOpRollback = 2u,
-    kOpReset    = 3u,
-    kOpDspark   = 4u,
-    kOpRestore  = 5u,
-    kOpSaveCkpt = 6u,
-    kOpStop     = 99u,
+    kOpForward      = 1u,
+    kOpRollback     = 2u,
+    kOpReset        = 3u,
+    kOpDspark       = 4u,
+    kOpRestore      = 5u,
+    kOpSaveCkpt     = 6u,
+    kOpSlotReset    = 7u,
+    kOpSlotPrefill  = 8u,
+    kOpForwardBatch = 9u,
+    kOpSlotRestore  = 10u,
+    kOpStop         = 99u,
 };
 
 // Single-shot packed RDMA mailbox packet (96B <= 232B kMboxPayload):
@@ -64,6 +74,7 @@ struct Ling33Engine::Workspace {
     // Inputs / Outputs
     int32_t* d_tok_ids         = nullptr; // [max_chunk]
     int32_t* d_pos_dev         = nullptr; // [1] (CUDA-Graph safe position pointer!)
+    kernels::BatchDecodeMeta* d_batch_meta = nullptr; // [1] (CUDA-Graph safe batched slot/pos POD!)
     float*   d_logits          = nullptr; // [max_chunk, vocab_loc]
     float*   d_max_val         = nullptr; // [16]
     int32_t* d_max_id          = nullptr; // [16]
@@ -75,6 +86,13 @@ struct Ling33Engine::Workspace {
     uint64_t        graph_ring_ops[kMaxGraphM + 1][kGraphSlots]{};
     bool            graph_warm[kMaxGraphM + 1][kGraphSlots]{};
     bool            graph_ready[kMaxGraphM + 1][kGraphSlots]{};
+
+    // CUDA Graphs for lockstep continuous batching B = 2..16, indexed by [B][kda_bank]
+    static constexpr int kMaxBatchGraph = 16;
+    cudaGraphExec_t batch_graphs[kMaxBatchGraph + 1][2]{};
+    uint64_t        batch_graph_ring_ops[kMaxBatchGraph + 1][2]{};
+    bool            batch_graph_warm[kMaxBatchGraph + 1][2]{};
+    bool            batch_graph_ready[kMaxBatchGraph + 1][2]{};
 
     // Host staging buffers
     std::vector<float> h_logits_loc;
@@ -89,19 +107,64 @@ struct Ling33Engine::Workspace {
                 graph_ring_ops[m][s] = 0;
             }
         }
+        for (int b = 0; b <= kMaxBatchGraph; ++b) {
+            for (int s = 0; s < 2; ++s) {
+                if (batch_graphs[b][s]) { cudaGraphExecDestroy(batch_graphs[b][s]); batch_graphs[b][s] = nullptr; }
+                batch_graph_warm[b][s] = false;
+                batch_graph_ready[b][s] = false;
+                batch_graph_ring_ops[b][s] = 0;
+            }
+        }
     }
 
     void destroy() {
         destroy_graphs();
         auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         freep(d_max_id); freep(d_max_val); freep(d_logits);
-        freep(d_pos_dev); freep(d_tok_ids);
+        freep(d_batch_meta); freep(d_pos_dev); freep(d_tok_ids);
         freep(d_tap71); freep(d_tap63); freep(d_tap55);
         freep(d_moe_out); freep(d_sh_out);
         d_mlp_mid = nullptr; d_mlp_gu = nullptr; d_kda_qkv = nullptr; // owned by d_prefill_arena_
         freep(d_attn_out); freep(d_kda_out);
         freep(d_norm); freep(d_x);
     }
+};
+
+struct BatchJob {
+    std::vector<int32_t> prompt_ids;
+    SamplingParams       params;
+    std::vector<int32_t> out_ids;
+    StepTiming           timing{};
+    bool                 ok = false;
+
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<int32_t>     ready_toks;
+    bool                    done = false;
+    std::atomic<bool>       cancelled{false};
+
+    // Driver-thread-owned execution state
+    int                     slot = -1;
+    bool                    need_host_logits = false;
+    bool                    use_ds = false;
+    bool                    batched_ever = false;
+    int32_t                 last_tok = 0;
+    uint64_t                rng = 42;
+    std::unique_ptr<TokenPenalties> penalties;
+    std::chrono::steady_clock::time_point t_start;
+    std::chrono::steady_clock::time_point t_dec_start;
+    double                  pf_ms = 0.0;
+    int                     matched = 0;
+    int                     ds_steps = 0, ds_drafted = 0, ds_accepted = 0;
+};
+
+struct Ling33Engine::BatchScheduler {
+    std::mutex              mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<BatchJob>> pending;
+    std::atomic<int>        pending_count{0};
+    bool                    stop = false;
+    std::thread             worker;
 };
 
 // On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand. After loading a pack
@@ -214,20 +277,21 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
     ws_->d_kda_qkv = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_);
     ws_->d_mlp_gu  = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_);
     ws_->d_mlp_mid = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_ + mlp_gu_b);
-    if (!ok(cudaMalloc(&ws_->d_x,        static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_norm,     static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_kda_out,  static_cast<size_t>(mc) * weights_.kda_dim_loc * 2)) ||
-        !ok(cudaMalloc(&ws_->d_attn_out, static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_sh_out,   static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_moe_out,  static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tap55,    static_cast<size_t>(tap_cap) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tap63,    static_cast<size_t>(tap_cap) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tap71,    static_cast<size_t>(tap_cap) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tok_ids,  static_cast<size_t>(mc) * sizeof(int32_t))) ||
-        !ok(cudaMalloc(&ws_->d_pos_dev,  sizeof(int32_t))) ||
-        !ok(cudaMalloc(&ws_->d_logits,   static_cast<size_t>(16) * weights_.vocab_loc * sizeof(float))) ||
-        !ok(cudaMalloc(&ws_->d_max_val,  16 * sizeof(float))) ||
-        !ok(cudaMalloc(&ws_->d_max_id,   16 * sizeof(int32_t)))) {
+    if (!ok(cudaMalloc(&ws_->d_x,          static_cast<size_t>(mc) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_norm,       static_cast<size_t>(mc) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_kda_out,    static_cast<size_t>(mc) * weights_.kda_dim_loc * 2)) ||
+        !ok(cudaMalloc(&ws_->d_attn_out,   static_cast<size_t>(mc) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_sh_out,     static_cast<size_t>(mc) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_moe_out,    static_cast<size_t>(mc) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tap55,      static_cast<size_t>(tap_cap) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tap63,      static_cast<size_t>(tap_cap) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tap71,      static_cast<size_t>(tap_cap) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tok_ids,    static_cast<size_t>(mc) * sizeof(int32_t))) ||
+        !ok(cudaMalloc(&ws_->d_pos_dev,    sizeof(int32_t))) ||
+        !ok(cudaMalloc(&ws_->d_batch_meta, sizeof(kernels::BatchDecodeMeta))) ||
+        !ok(cudaMalloc(&ws_->d_logits,     static_cast<size_t>(16) * weights_.vocab_loc * sizeof(float))) ||
+        !ok(cudaMalloc(&ws_->d_max_val,    16 * sizeof(float))) ||
+        !ok(cudaMalloc(&ws_->d_max_id,     16 * sizeof(int32_t)))) {
         if (err) *err = "Failed allocating engine workspace";
         return false;
     }
@@ -235,6 +299,103 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
     ws_->h_logits_peer.resize(static_cast<size_t>(16) * weights_.vocab_loc);
 
     if (!dspark_init(err)) return false;
+
+    // ------------------------------------------------------------------------
+    // Unanimous UMA-Budgeted Multi-Slot Continuous Batching Pool (C = 4 / 8):
+    //   Slot 0 keeps full cfg_.max_seq_len (64K+); slots 1..max_batch-1 hold
+    //   batch_slot_ctx (8K default -> ~217 MiB/slot TP=2, ~350 MiB/slot TP=1),
+    //   always leaving >= 6.5 GiB free UMA for decode shadows + prefix cache!
+    // ------------------------------------------------------------------------
+    {
+        int req_batch = cfg_.max_batch;
+        if (const char* env_b = std::getenv("LING33_MAX_BATCH")) {
+            req_batch = std::atoi(env_b);
+        }
+        if (req_batch <= 0) req_batch = (cfg_.world_size >= 2) ? 8 : 4;
+        req_batch = std::max(1, std::min(req_batch, 8));
+
+        batch_slot_ctx_ = std::min(cfg_.max_seq_len, std::max(1024, cfg_.batch_slot_ctx));
+        const int b_blks = (batch_slot_ctx_ + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+        const size_t kda_slot_b = 3ULL * conv_el * 2ULL + ssm_el * 4ULL;
+        const size_t mla_slot_b = static_cast<size_t>(kNumMlaLayers) * (
+            static_cast<size_t>(batch_slot_ctx_) * (kKvLoraRank + kQkRopeDim) * 2ULL +
+            static_cast<size_t>(b_blks) * kIdxHeadDim * 2ULL +
+            8ULL * kIdxHeadDim * 2ULL);
+        const size_t per_slot_b = kda_slot_b + mla_slot_b;
+
+        uint64_t mine_f = free_memory(), peer_f = mine_f;
+        if (cfg_.world_size > 1) comm_.exchange_small(&mine_f, &peer_f, sizeof(mine_f));
+        const uint64_t min_f = std::min(mine_f, peer_f);
+        constexpr uint64_t kBatchReserve = 6144ULL << 20; // leave >= 6.0 GiB for shadows + graphs + prefix cache!
+        const int fit_extra = (min_f > kBatchReserve && per_slot_b > 0)
+            ? static_cast<int>((min_f - kBatchReserve) / per_slot_b) : 0;
+        max_batch_size_ = std::max(1, std::min(req_batch, 1 + fit_extra));
+        kda_conv_slot_stride_ = conv_el;
+        kda_ssm_slot_stride_  = ssm_el;
+
+        mla_slots_.resize(static_cast<size_t>(max_batch_size_));
+        mla_slots_[0] = mla_state_;
+        slot_seq_len_.fill(0);
+        slot_max_ctx_.fill(0);
+        slot_max_ctx_[0] = cfg_.max_seq_len;
+
+        if (max_batch_size_ > 1) {
+            const size_t extra = static_cast<size_t>(max_batch_size_ - 1);
+            bool alloc_ok = ok(cudaMalloc(&d_ex_conv_q_, extra * conv_el * 2ULL)) &&
+                            ok(cudaMalloc(&d_ex_conv_k_, extra * conv_el * 2ULL)) &&
+                            ok(cudaMalloc(&d_ex_conv_v_, extra * conv_el * 2ULL)) &&
+                            ok(cudaMalloc(&d_ex_ssm_,    extra * ssm_el  * 4ULL));
+            for (int s = 1; alloc_ok && s < max_batch_size_; ++s) {
+                slot_max_ctx_[s] = batch_slot_ctx_;
+                for (int i = 0; alloc_ok && i < kNumMlaLayers; ++i) {
+                    alloc_ok = ok(cudaMalloc(&mla_slots_[s].d_kv_cache[i], static_cast<size_t>(batch_slot_ctx_) * (kKvLoraRank + kQkRopeDim) * 2ULL)) &&
+                               ok(cudaMalloc(&mla_slots_[s].d_idx_k[i],    static_cast<size_t>(b_blks) * kIdxHeadDim * 2ULL)) &&
+                               ok(cudaMalloc(&mla_slots_[s].d_k_buf[i],    4ULL * kIdxHeadDim * 2ULL)) &&
+                               ok(cudaMalloc(&mla_slots_[s].d_kg_buf[i],   4ULL * kIdxHeadDim * 2ULL));
+                }
+            }
+            std::vector<kernels::MlaBatchTable> h_tbl(kNumMlaLayers);
+            std::memset(h_tbl.data(), 0, h_tbl.size() * sizeof(kernels::MlaBatchTable));
+            for (int i = 0; i < kNumMlaLayers; ++i) {
+                for (int s = 0; s < max_batch_size_; ++s) {
+                    h_tbl[i].kv_cache[s] = mla_slots_[s].d_kv_cache[i];
+                    h_tbl[i].idx_k[s]    = mla_slots_[s].d_idx_k[i];
+                    h_tbl[i].k_buf[s]    = mla_slots_[s].d_k_buf[i];
+                    h_tbl[i].kg_buf[s]   = mla_slots_[s].d_kg_buf[i];
+                }
+            }
+            if (alloc_ok) {
+                alloc_ok = ok(cudaMalloc(&d_mla_tables_, static_cast<size_t>(kNumMlaLayers) * sizeof(kernels::MlaBatchTable))) &&
+                           ok(cudaMemcpyAsync(d_mla_tables_, h_tbl.data(), static_cast<size_t>(kNumMlaLayers) * sizeof(kernels::MlaBatchTable), cudaMemcpyHostToDevice, stream_)) &&
+                           ok(cudaStreamSynchronize(stream_));
+            }
+            int32_t my_ok = alloc_ok ? 1 : 0, peer_ok = my_ok;
+            if (cfg_.world_size > 1) comm_.exchange_small(&my_ok, &peer_ok, sizeof(my_ok));
+            if (!my_ok || !peer_ok) {
+                // Clean fallback to max_batch_size_ = 1 if any rank ran short of UMA
+                if (d_mla_tables_) { cudaFree(d_mla_tables_); d_mla_tables_ = nullptr; }
+                for (int s = 1; s < max_batch_size_; ++s) {
+                    for (int i = 0; i < kNumMlaLayers; ++i) {
+                        if (mla_slots_[s].d_kg_buf[i])   cudaFree(mla_slots_[s].d_kg_buf[i]);
+                        if (mla_slots_[s].d_k_buf[i])    cudaFree(mla_slots_[s].d_k_buf[i]);
+                        if (mla_slots_[s].d_idx_k[i])    cudaFree(mla_slots_[s].d_idx_k[i]);
+                        if (mla_slots_[s].d_kv_cache[i]) cudaFree(mla_slots_[s].d_kv_cache[i]);
+                    }
+                }
+                if (d_ex_ssm_)    { cudaFree(d_ex_ssm_);    d_ex_ssm_    = nullptr; }
+                if (d_ex_conv_v_) { cudaFree(d_ex_conv_v_); d_ex_conv_v_ = nullptr; }
+                if (d_ex_conv_k_) { cudaFree(d_ex_conv_k_); d_ex_conv_k_ = nullptr; }
+                if (d_ex_conv_q_) { cudaFree(d_ex_conv_q_); d_ex_conv_q_ = nullptr; }
+                mla_slots_.resize(1);
+                max_batch_size_ = 1;
+            } else if (cfg_.rank == 0) {
+                std::printf("[ling33] Continuous batching pool ready: max_batch=%d (slot0=%d ctx, slots1..%d=%d ctx, %.2f GiB)\n",
+                            max_batch_size_, cfg_.max_seq_len, max_batch_size_ - 1, batch_slot_ctx_,
+                            static_cast<double>(extra * per_slot_b) / 1073741824.0);
+                std::fflush(stdout);
+            }
+        }
+    }
 
     // ------------------------------------------------------------------------
     // Post-Workspace Unanimous UMA-Budgeted Decode Shadow Builder (PR #249):
@@ -346,23 +507,563 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
     }
 
     reset_sequence();
+    if (cfg_.rank == 0 && max_batch_size_ > 1) {
+        sched_ = std::make_unique<BatchScheduler>();
+        sched_->worker = std::thread([this]() {
+            cudaSetDevice(0);
+            auto is_stopped_job = [](const BatchJob& j, int32_t t) -> bool {
+                if (is_stop_token(t)) return true;
+                for (int32_t st : j.params.stop_tokens) if (t == st) return true;
+                return false;
+            };
+            std::vector<float> probs(kVocab);
+            std::vector<uint64_t> bitset;
+            auto pick_for_job = [&](BatchJob& j, float* lg) -> int32_t {
+                j.penalties->apply(lg, kVocab);
+                if (j.params.logit_mask_fn) {
+                    j.params.logit_mask_fn(j.out_ids, bitset);
+                    if (!bitset.empty()) {
+                        for (int i = 0; i < kVocab; ++i) {
+                            if (((bitset[i >> 6] >> (i & 63)) & 1ULL) == 0ULL) lg[i] = -1e30f;
+                        }
+                    }
+                }
+                if (j.params.temperature <= 0.0f) {
+                    return static_cast<int32_t>(std::max_element(lg, lg + kVocab) - lg);
+                }
+                sampling_probs(lg, kVocab, j.params.temperature, j.params.top_k, j.params.top_p, probs.data());
+                return draw_token(probs.data(), kVocab, j.rng);
+            };
+            auto push_tok = [](BatchJob& j, int32_t tok) {
+                {
+                    std::lock_guard<std::mutex> lk(j.mu);
+                    j.ready_toks.push_back(tok);
+                }
+                j.cv.notify_one();
+            };
+            auto finish_job = [&](BatchJob& j, bool ok_flag, std::array<bool, 16>& slot_busy) {
+                if (j.slot >= 0 && j.slot < 16) slot_busy[j.slot] = false;
+                const double dec_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - j.t_dec_start).count();
+                j.timing.prefill_ms       = j.pf_ms;
+                j.timing.decode_ms        = dec_ms;
+                j.timing.prompt_tokens    = static_cast<int>(j.prompt_ids.size());
+                j.timing.cached_tokens    = j.matched;
+                j.timing.generated_tokens = static_cast<int>(j.out_ids.size());
+                j.timing.dspark_steps     = j.ds_steps;
+                j.timing.dspark_drafted   = j.ds_drafted;
+                j.timing.dspark_accepted  = j.ds_accepted;
+                j.timing.ttft_ms          = j.pf_ms;
+                j.timing.avg_accept_len   = (j.ds_steps > 0) ? (1.0 + static_cast<double>(j.ds_accepted) / j.ds_steps) : 1.0;
+                const int to_pf           = std::max(0, j.timing.prompt_tokens - j.matched);
+                j.timing.prefill_tps      = (j.pf_ms > 0.0 && to_pf > 0) ? (to_pf * 1000.0 / j.pf_ms) : 0.0;
+                j.timing.decode_tps       = (dec_ms > 0.0 && j.out_ids.size() > 1) ? ((j.out_ids.size() - 1) * 1000.0 / dec_ms) : 0.0;
+                {
+                    std::lock_guard<std::mutex> lk(j.mu);
+                    j.ok   = ok_flag;
+                    j.done = true;
+                }
+                j.cv.notify_one();
+            };
+
+            std::vector<std::shared_ptr<BatchJob>> active;
+            std::array<bool, 16> slot_busy{};
+            std::vector<float> logits_one(kVocab);
+            std::vector<float> batch_logits;
+
+            while (true) {
+                // 1. Wait for work when idle
+                if (active.empty()) {
+                    std::unique_lock<std::mutex> lk(sched_->mu);
+                    sched_->cv.wait(lk, [&]() { return sched_->stop || !sched_->pending.empty(); });
+                    if (sched_->stop && sched_->pending.empty()) break;
+                }
+
+                // 2. Admit pending jobs into free slots
+                {
+                    std::vector<std::shared_ptr<BatchJob>> to_admit;
+                    {
+                        std::lock_guard<std::mutex> lk(sched_->mu);
+                        if (sched_->stop && active.empty() && sched_->pending.empty()) break;
+                        auto it = sched_->pending.begin();
+                        while (it != sched_->pending.end()) {
+                            auto& cand = *it;
+                            const int plen = static_cast<int>(cand->prompt_ids.size());
+                            if (plen <= 0 || plen > cfg_.max_seq_len) {
+                                cand->t_dec_start = cand->t_start;
+                                finish_job(*cand, plen == 0, slot_busy);
+                                it = sched_->pending.erase(it);
+                                sched_->pending_count.fetch_sub(1);
+                                continue;
+                            }
+                            int chosen = -1;
+                            if (active.empty() && sched_->pending.size() == 1 && !slot_busy[0]) {
+                                chosen = 0; // Solo request always takes slot 0 (full ctx + prefix cache + DSpark!)
+                            } else {
+                                // Prefer secondary slots 1..max_batch-1 for prompts fitting batch_slot_ctx_
+                                if (plen < batch_slot_ctx_) {
+                                    for (int s = 1; s < max_batch_size_; ++s) {
+                                        if (!slot_busy[s]) { chosen = s; break; }
+                                    }
+                                }
+                                if (chosen < 0 && !slot_busy[0]) chosen = 0;
+                            }
+                            if (chosen < 0) { ++it; continue; }
+                            slot_busy[chosen] = true;
+                            cand->slot = chosen;
+                            to_admit.push_back(cand);
+                            it = sched_->pending.erase(it);
+                            sched_->pending_count.fetch_sub(1);
+                        }
+                    }
+
+                    // Prefill admitted jobs
+                    for (auto& j : to_admit) {
+                        if (j->cancelled.load()) {
+                            j->t_dec_start = j->t_start;
+                            finish_job(*j, true, slot_busy);
+                            continue;
+                        }
+                        const int s = j->slot;
+                        const int plen = static_cast<int>(j->prompt_ids.size());
+                        j->need_host_logits = (j->params.temperature > 0.0f || j->params.logit_mask_fn != nullptr ||
+                                               (j->params.repetition_penalty > 0.0f && j->params.repetition_penalty != 1.0f) ||
+                                               j->params.presence_penalty != 0.0f || j->params.frequency_penalty != 0.0f);
+                        j->use_ds = (s == 0) && has_dspark() && j->params.use_dspark && cfg_.dspark_draft_k > 0;
+                        j->rng = j->params.seed;
+                        j->penalties = std::make_unique<TokenPenalties>(
+                            j->params.repetition_penalty, j->params.presence_penalty, j->params.frequency_penalty, j->prompt_ids);
+
+                        int32_t first_tok = 0;
+                        bool have_first_logits = false;
+                        int matched = 0;
+                        if (s == 0) {
+                            const bool live_match = (seq_len_ > 0 && seq_len_ <= plen &&
+                                std::memcmp(token_history_.data(), j->prompt_ids.data(), static_cast<size_t>(seq_len_) * 4) == 0);
+                            int ckpt_idx = -1, ckpt_match = 0;
+                            ckpt_idx = find_best_checkpoint(j->prompt_ids, ckpt_match);
+                            const bool ckpt_whole = ckpt_idx >= 0 && ckpt_match == plen && !checkpoints_[ckpt_idx].last_logits_host.empty();
+                            if (live_match && seq_len_ >= ckpt_match && !ckpt_whole) {
+                                matched = seq_len_;
+                                if (matched == plen && live_last_logits_len_ == plen && !live_last_logits_.empty()) {
+                                    logits_one = live_last_logits_;
+                                    have_first_logits = true;
+                                }
+                            } else if (ckpt_idx >= 0 && ckpt_match > 0) {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpRestore; msg.a0 = ckpt_idx;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                restore_checkpoint(ckpt_idx);
+                                matched = ckpt_match;
+                                if (matched == plen && !checkpoints_[ckpt_idx].last_logits_host.empty()) {
+                                    logits_one = checkpoints_[ckpt_idx].last_logits_host;
+                                    have_first_logits = true;
+                                }
+                            } else {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpReset;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                reset_sequence();
+                                matched = 0;
+                            }
+                            if (matched == plen && !have_first_logits) {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpReset;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                reset_sequence();
+                                matched = 0;
+                            }
+                            const int to_pf = plen - matched;
+                            const bool can_save = cfg_.prefix_slots > 0;
+                            const bool save_prompt = can_save && to_pf >= 64;
+                            const bool want_logits = j->need_host_logits || save_prompt;
+                            auto read_to_s0 = [&](int end, bool with_logits) {
+                                const int beg = seq_len_, n = end - beg, rows = (end == plen) ? 1 : 0;
+                                const bool do_commit = j->use_ds || can_save;
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{};
+                                    msg.op = kOpForward; msg.a0 = n; msg.a1 = rows; msg.a2 = 0;
+                                    msg.a3 = (with_logits ? 1 : 0) | 2 | (do_commit ? 0 : 4);
+                                    if (n <= 16) std::memcpy(msg.toks, j->prompt_ids.data() + beg, static_cast<size_t>(n) * 4);
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                    if (n > 16) comm_.bcast_ctrl(const_cast<int32_t*>(j->prompt_ids.data() + beg), static_cast<size_t>(n) * 4);
+                                }
+                                forward_tokens(j->prompt_ids.data() + beg, n, rows, with_logits ? logits_one.data() : nullptr, false, &first_tok, do_commit);
+                                if (with_logits && end == plen) {
+                                    live_last_logits_ = logits_one;
+                                    live_last_logits_len_ = plen;
+                                }
+                            };
+                            const auto sys_it = std::find(j->prompt_ids.begin(), j->prompt_ids.end(), kEosTokId);
+                            const int sys_end = (sys_it == j->prompt_ids.end()) ? 0 : static_cast<int>(sys_it - j->prompt_ids.begin()) + 1;
+                            if (can_save && sys_end - matched >= 512 && plen - sys_end >= 1) {
+                                read_to_s0(sys_end, false);
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                save_checkpoint_current(nullptr);
+                            }
+                            if (to_pf > 0) read_to_s0(plen, want_logits);
+                            j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
+                            if (save_prompt) {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                save_checkpoint_current(logits_one.data());
+                            }
+                            slot_seq_len_[0] = seq_len_;
+                            ema_acc_ = 3.5;
+                        } else {
+                            // Secondary slot s in 1..max_batch-1: check prefix checkpoint first!
+                            int ckpt_idx = -1, ckpt_match = 0;
+                            ckpt_idx = find_best_checkpoint(j->prompt_ids, ckpt_match);
+                            if (ckpt_idx >= 0 && ckpt_match > 0 && ckpt_match <= slot_max_ctx_[s] &&
+                                (ckpt_match < plen || !checkpoints_[ckpt_idx].last_logits_host.empty())) {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpSlotRestore; msg.a0 = ckpt_idx; msg.a1 = s;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                // Restore checkpoint directly into slot s!
+                                auto& ck = checkpoints_[ckpt_idx];
+                                ck.lru_stamp = ++lru_clock_;
+                                const int cn = static_cast<int>(ck.tokens.size());
+                                const uint8_t* p = static_cast<const uint8_t*>(ck.d_blob);
+                                const size_t conv_b = kda_conv_slot_stride_ * 2ULL;
+                                const size_t ssm_b  = kda_ssm_slot_stride_  * 4ULL;
+                                const size_t ex_i   = static_cast<size_t>(s - 1);
+                                cudaMemcpyAsync(d_ex_conv_q_ + ex_i * kda_conv_slot_stride_, p, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
+                                cudaMemcpyAsync(d_ex_conv_k_ + ex_i * kda_conv_slot_stride_, p, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
+                                cudaMemcpyAsync(d_ex_conv_v_ + ex_i * kda_conv_slot_stride_, p, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
+                                cudaMemcpyAsync(d_ex_ssm_    + ex_i * kda_ssm_slot_stride_,  p, ssm_b,  cudaMemcpyDeviceToDevice, stream_); p += ssm_b;
+                                const size_t kv_b  = static_cast<size_t>(cn) * (kKvLoraRank + kQkRopeDim) * 2ULL;
+                                const size_t idx_b = static_cast<size_t>(cn >> 2) * kIdxHeadDim * 2ULL;
+                                const size_t buf_b = 4ULL * kIdxHeadDim * 2ULL;
+                                for (int i = 0; i < kNumMlaLayers; ++i) {
+                                    if (kv_b > 0)  cudaMemcpyAsync(mla_slots_[s].d_kv_cache[i], p, kv_b,  cudaMemcpyDeviceToDevice, stream_); p += kv_b;
+                                    if (idx_b > 0) cudaMemcpyAsync(mla_slots_[s].d_idx_k[i],    p, idx_b, cudaMemcpyDeviceToDevice, stream_); p += idx_b;
+                                    cudaMemcpyAsync(mla_slots_[s].d_k_buf[i],  p, buf_b, cudaMemcpyDeviceToDevice, stream_); p += buf_b;
+                                    cudaMemcpyAsync(mla_slots_[s].d_kg_buf[i], p, buf_b, cudaMemcpyDeviceToDevice, stream_); p += buf_b;
+                                }
+                                cudaStreamSynchronize(stream_);
+                                slot_seq_len_[s] = cn;
+                                matched = cn;
+                                if (matched == plen && !ck.last_logits_host.empty()) {
+                                    logits_one = ck.last_logits_host;
+                                    have_first_logits = true;
+                                }
+                            } else {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpSlotReset; msg.a0 = s;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                reset_slot(s);
+                                matched = 0;
+                            }
+                            const int to_pf = plen - matched;
+                            if (to_pf > 0) {
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{};
+                                    msg.op = kOpSlotPrefill; msg.a0 = to_pf; msg.a1 = s;
+                                    msg.a3 = (j->need_host_logits ? 1 : 0) | 2;
+                                    if (to_pf <= 16) std::memcpy(msg.toks, j->prompt_ids.data() + matched, static_cast<size_t>(to_pf) * 4);
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                    if (to_pf > 16) comm_.bcast_ctrl(const_cast<int32_t*>(j->prompt_ids.data() + matched), static_cast<size_t>(to_pf) * 4);
+                                }
+                                prefill_slot(s, j->prompt_ids.data() + matched, to_pf,
+                                             j->need_host_logits ? logits_one.data() : nullptr, &first_tok);
+                            }
+                            j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
+                        }
+
+                        j->matched = matched;
+                        if (j->need_host_logits || have_first_logits) {
+                            first_tok = pick_for_job(*j, logits_one.data());
+                        }
+                        j->t_dec_start = std::chrono::steady_clock::now();
+                        if (j->params.max_tokens <= 0) {
+                            finish_job(*j, true, slot_busy);
+                            continue;
+                        }
+                        j->out_ids.push_back(first_tok);
+                        j->penalties->note(first_tok);
+                        j->last_tok = first_tok;
+                        const bool stop0 = is_stopped_job(*j, first_tok);
+                        if (!stop0) push_tok(*j, first_tok);
+                        if (stop0 || static_cast<int>(j->out_ids.size()) >= j->params.max_tokens ||
+                            slot_seq_len_[s] + 1 >= slot_max_ctx_[s] || j->cancelled.load()) {
+                            finish_job(*j, true, slot_busy);
+                        } else {
+                            active.push_back(j);
+                        }
+                    }
+                }
+
+                // Prune any cancelled active jobs before stepping
+                for (auto it = active.begin(); it != active.end();) {
+                    if ((*it)->cancelled.load()) {
+                        finish_job(**it, true, slot_busy);
+                        it = active.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (active.empty()) continue;
+
+                // 3A. Solo slot-0 DSpark+SAM fast path (when active==1 && no pending arrivals!)
+                if (active.size() == 1 && active[0]->slot == 0 && !active[0]->batched_ever &&
+                    sched_->pending_count.load() == 0) {
+                    auto& j = *active[0];
+                    const int32_t anchor = j.last_tok;
+                    bool keep_going = true;
+                    if (j.use_ds && seq_len_ + 6 < cfg_.max_seq_len &&
+                        (j.params.max_tokens - static_cast<int>(j.out_ids.size())) >= 2) {
+                        const int rem_toks   = j.params.max_tokens - static_cast<int>(j.out_ids.size());
+                        const int room_draft = std::max(0, cfg_.max_seq_len - seq_len_ - 2);
+                        int dyn_k = cfg_.dspark_draft_k;
+                        if (cfg_.dspark_draft_k >= 5) {
+                            if (ema_acc_ < 1.15)      dyn_k = 3;
+                            else if (ema_acc_ < 1.85) dyn_k = 4;
+                        }
+                        const int max_k     = std::min(dyn_k, std::min(room_draft, rem_toks));
+                        const int max_sam_k = std::min({11, room_draft, rem_toks});
+                        std::vector<int32_t> draft;
+                        std::vector<float> draft_probs;
+                        const bool sample_mode = (j.params.temperature > 0.0f);
+                        if (comm_.is_distributed()) {
+                            SmallStepMsg msg{};
+                            msg.op = kOpDspark; msg.a0 = anchor; msg.a1 = max_k;
+                            msg.a2 = sample_mode ? 1 : 0; msg.a3 = max_sam_k;
+                            msg.f0 = j.params.temperature; msg.f1 = j.params.top_p;
+                            comm_.bcast_ctrl(&msg, sizeof(msg));
+                        }
+                        dspark_propose(anchor, token_history_, max_k,
+                                       sample_mode ? j.params.temperature : 0.0f, j.params.top_p, j.params.top_k, j.rng,
+                                       draft, sample_mode ? &draft_probs : nullptr, max_sam_k);
+                        const int k_got = static_cast<int>(draft.size());
+                        if (k_got > 0) {
+                            ++j.ds_steps;
+                            j.ds_drafted += k_got;
+                            std::vector<int32_t> verify_in(1 + k_got);
+                            verify_in[0] = anchor;
+                            for (int i = 0; i < k_got; ++i) verify_in[1 + i] = draft[i];
+                            const int V = 1 + k_got;
+                            std::vector<float> v_logits;
+                            if (j.need_host_logits) v_logits.resize(static_cast<size_t>(V) * kVocab);
+                            std::vector<int32_t> v_greedy(V, 0);
+                            if (comm_.is_distributed()) {
+                                SmallStepMsg msg{};
+                                msg.op = kOpForward; msg.a0 = V; msg.a1 = V; msg.a2 = 1;
+                                msg.a3 = (j.need_host_logits ? 1 : 0) | 2;
+                                std::memcpy(msg.toks, verify_in.data(), static_cast<size_t>(V) * 4);
+                                comm_.bcast_ctrl(&msg, sizeof(msg));
+                            }
+                            forward_tokens(verify_in.data(), V, V,
+                                           j.need_host_logits ? v_logits.data() : nullptr,
+                                           true, v_greedy.data());
+                            int accepted = 0;
+                            for (int i = 0; i < k_got; ++i) {
+                                int32_t target_tok = v_greedy[i];
+                                if (j.need_host_logits) {
+                                    float* lg = v_logits.data() + static_cast<size_t>(i) * kVocab;
+                                    if (j.params.temperature <= 0.0f) {
+                                        target_tok = pick_for_job(j, lg);
+                                    } else {
+                                        j.penalties->apply(lg, kVocab);
+                                        if (j.params.logit_mask_fn) {
+                                            j.params.logit_mask_fn(j.out_ids, bitset);
+                                            if (!bitset.empty()) {
+                                                for (int v = 0; v < kVocab; ++v)
+                                                    if (((bitset[v >> 6] >> (v & 63)) & 1ULL) == 0ULL) lg[v] = -1e30f;
+                                            }
+                                        }
+                                        sampling_probs(lg, kVocab, j.params.temperature, j.params.top_k, j.params.top_p, probs.data());
+                                        if (draft_probs.empty()) {
+                                            target_tok = draw_token(probs.data(), kVocab, j.rng);
+                                        } else if (accept_draft(probs.data(), draft_probs.data() + static_cast<size_t>(i) * kVocab,
+                                                                kVocab, draft[i], j.rng, target_tok)) {
+                                            target_tok = draft[i];
+                                        }
+                                    }
+                                }
+                                if (target_tok == draft[i]) {
+                                    ++accepted;
+                                    j.out_ids.push_back(target_tok);
+                                    j.penalties->note(target_tok);
+                                    j.last_tok = target_tok;
+                                    const bool st = is_stopped_job(j, target_tok);
+                                    if (!st) push_tok(j, target_tok);
+                                    if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens) {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                } else {
+                                    j.out_ids.push_back(target_tok);
+                                    j.penalties->note(target_tok);
+                                    j.last_tok = target_tok;
+                                    const bool st = is_stopped_job(j, target_tok);
+                                    if (!st) push_tok(j, target_tok);
+                                    if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens) {
+                                        keep_going = false;
+                                    }
+                                    break;
+                                }
+                            }
+                            if (accepted == k_got && keep_going && static_cast<int>(j.out_ids.size()) < j.params.max_tokens) {
+                                int32_t bonus = j.need_host_logits
+                                    ? pick_for_job(j, v_logits.data() + static_cast<size_t>(k_got) * kVocab)
+                                    : v_greedy[k_got];
+                                j.out_ids.push_back(bonus);
+                                j.penalties->note(bonus);
+                                j.last_tok = bonus;
+                                const bool st = is_stopped_job(j, bonus);
+                                if (!st) push_tok(j, bonus);
+                                if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens) {
+                                    keep_going = false;
+                                }
+                            }
+                            const int retained = std::min(V, 1 + accepted);
+                            j.ds_accepted += accepted;
+                            if (k_got <= kDsparkMaxDraft) ema_acc_ = 0.70 * ema_acc_ + 0.30 * static_cast<double>(accepted);
+                            if (comm_.is_distributed()) {
+                                SmallStepMsg msg{}; msg.op = kOpRollback; msg.a0 = retained; msg.a1 = V;
+                                comm_.bcast_ctrl(&msg, sizeof(msg));
+                            }
+                            rollback_verify(retained, V);
+                            slot_seq_len_[0] = seq_len_;
+                            if (!keep_going || seq_len_ + 1 >= cfg_.max_seq_len) {
+                                finish_job(j, true, slot_busy);
+                                active.clear();
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Solo M=1 AR step on slot 0
+                    int32_t next_tok = 0;
+                    if (comm_.is_distributed()) {
+                        SmallStepMsg msg{};
+                        msg.op = kOpForward; msg.a0 = 1; msg.a1 = 1; msg.a2 = 0;
+                        msg.a3 = (j.need_host_logits ? 1 : 0) | 2 | (j.use_ds ? 0 : 4);
+                        msg.toks[0] = anchor;
+                        comm_.bcast_ctrl(&msg, sizeof(msg));
+                    }
+                    forward_tokens(&anchor, 1, 1, j.need_host_logits ? logits_one.data() : nullptr, false, &next_tok, j.use_ds);
+                    slot_seq_len_[0] = seq_len_;
+                    if (j.need_host_logits) next_tok = pick_for_job(j, logits_one.data());
+                    j.out_ids.push_back(next_tok);
+                    j.penalties->note(next_tok);
+                    j.last_tok = next_tok;
+                    const bool st = is_stopped_job(j, next_tok);
+                    if (!st) push_tok(j, next_tok);
+                    if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens ||
+                        seq_len_ + 1 >= cfg_.max_seq_len) {
+                        finish_job(j, true, slot_busy);
+                        active.clear();
+                    }
+                    continue;
+                }
+
+                // 3B. Multi-Slot Lockstep Continuous Batching Step (B in 1..max_batch_size_!)
+                const int B = static_cast<int>(active.size());
+                int32_t slot_ids[16]{};
+                int32_t step_toks[16]{};
+                int32_t greedy_toks[16]{};
+                bool any_logits = false;
+                for (int b = 0; b < B; ++b) {
+                    active[b]->batched_ever = true;
+                    slot_ids[b]  = active[b]->slot;
+                    step_toks[b] = active[b]->last_tok;
+                    if (active[b]->need_host_logits) any_logits = true;
+                    if (active[b]->slot == 0) {
+                        // Invalidate solo live-prefix match because slot 0 moved without DSpark taps
+                        live_last_logits_len_ = -1;
+                    }
+                }
+                if (any_logits && batch_logits.size() < static_cast<size_t>(B) * kVocab) {
+                    batch_logits.resize(static_cast<size_t>(B) * kVocab);
+                }
+                if (comm_.is_distributed()) {
+                    SmallStepMsg msg{};
+                    msg.op = kOpForwardBatch;
+                    msg.a0 = B;
+                    msg.a3 = (any_logits ? 1 : 0) | 2;
+                    for (int b = 0; b < B; ++b) {
+                        msg.toks[b]     = step_toks[b];
+                        msg.toks[8 + b] = slot_ids[b];
+                    }
+                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                }
+                forward_batch_step(slot_ids, step_toks, B, any_logits ? batch_logits.data() : nullptr, greedy_toks);
+
+                std::vector<std::shared_ptr<BatchJob>> still_active;
+                still_active.reserve(active.size());
+                for (int b = 0; b < B; ++b) {
+                    auto& j = *active[b];
+                    if (j.slot == 0) {
+                        seq_len_ = slot_seq_len_[0];
+                        token_history_.push_back(step_toks[b]);
+                    }
+                    int32_t next_tok = j.need_host_logits
+                        ? pick_for_job(j, batch_logits.data() + static_cast<size_t>(b) * kVocab)
+                        : greedy_toks[b];
+                    j.out_ids.push_back(next_tok);
+                    j.penalties->note(next_tok);
+                    j.last_tok = next_tok;
+                    const bool st = is_stopped_job(j, next_tok);
+                    if (!st) push_tok(j, next_tok);
+                    if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens ||
+                        slot_seq_len_[j.slot] + 1 >= slot_max_ctx_[j.slot]) {
+                        finish_job(j, true, slot_busy);
+                    } else {
+                        still_active.push_back(active[b]);
+                    }
+                }
+                active.swap(still_active);
+            }
+        });
+    }
     return true;
 }
 
 void Ling33Engine::destroy() {
+    if (sched_) {
+        {
+            std::lock_guard<std::mutex> lk(sched_->mu);
+            sched_->stop = true;
+        }
+        sched_->cv.notify_all();
+        if (sched_->worker.joinable()) sched_->worker.join();
+        sched_.reset();
+    }
     for (auto& ck : checkpoints_) {
         if (ck.d_blob) { cudaFree(ck.d_blob); ck.d_blob = nullptr; }
     }
     checkpoints_.clear();
     dspark_destroy();
     if (ws_) { ws_->destroy(); ws_.reset(); }
+    if (d_mla_tables_) { cudaFree(d_mla_tables_); d_mla_tables_ = nullptr; }
+    for (size_t s = 1; s < mla_slots_.size(); ++s) {
+        for (int i = 0; i < kNumMlaLayers; ++i) {
+            if (mla_slots_[s].d_kg_buf[i])   cudaFree(mla_slots_[s].d_kg_buf[i]);
+            if (mla_slots_[s].d_k_buf[i])    cudaFree(mla_slots_[s].d_k_buf[i]);
+            if (mla_slots_[s].d_idx_k[i])    cudaFree(mla_slots_[s].d_idx_k[i]);
+            if (mla_slots_[s].d_kv_cache[i]) cudaFree(mla_slots_[s].d_kv_cache[i]);
+        }
+    }
+    mla_slots_.clear();
+    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    freep(d_ex_ssm_); freep(d_ex_conv_v_); freep(d_ex_conv_k_); freep(d_ex_conv_q_);
+    max_batch_size_ = 1;
     for (int i = 0; i < kNumMlaLayers; ++i) {
-        auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         freep(mla_state_.d_saved_kg_buf[i]); freep(mla_state_.d_saved_k_buf[i]);
         freep(mla_state_.d_kg_buf[i]);       freep(mla_state_.d_k_buf[i]);
         freep(mla_state_.d_idx_k[i]);        freep(mla_state_.d_kv_cache[i]);
     }
-    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     freep(kda_state_.d_j_qkv);
     freep(kda_state_.d_j_ssm); freep(kda_state_.d_j_conv_v); freep(kda_state_.d_j_conv_k); freep(kda_state_.d_j_conv_q);
     freep(kda_state_.d_ssm);   freep(kda_state_.d_conv_v);   freep(kda_state_.d_conv_k);   freep(kda_state_.d_conv_q);
@@ -529,12 +1230,19 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
 // ============================================================================
 bool Ling33Engine::forward_chunk_impl(
     const int32_t* d_toks, int n, int pos0, int logit_rows,
-    bool record_rollback, bool capture_safe, bool exact_full_logits)
+    bool record_rollback, bool capture_safe, bool exact_full_logits,
+    int seq_slot)
 {
     const int32_t* d_pos = capture_safe ? ws_->d_pos_dev : nullptr;
     const size_t kda_conv_stride = static_cast<size_t>(weights_.kda_dim_loc) * 3ULL;
     const size_t kda_ssm_stride  = static_cast<size_t>(weights_.h_loc) * kKdaHeadDim * kKdaHeadDim;
-    const int max_blks = (cfg_.max_seq_len + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+    const int slot_ctx = (seq_slot == 0) ? cfg_.max_seq_len : batch_slot_ctx_;
+    const int max_blks = (slot_ctx + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+    const MlaState& ms = (seq_slot == 0) ? mla_state_ : mla_slots_[static_cast<size_t>(seq_slot)];
+    __nv_bfloat16* slot_cq_base = (seq_slot == 0) ? kda_state_.d_conv_q : (d_ex_conv_q_ + static_cast<size_t>(seq_slot - 1) * kda_conv_slot_stride_);
+    __nv_bfloat16* slot_ck_base = (seq_slot == 0) ? kda_state_.d_conv_k : (d_ex_conv_k_ + static_cast<size_t>(seq_slot - 1) * kda_conv_slot_stride_);
+    __nv_bfloat16* slot_cv_base = (seq_slot == 0) ? kda_state_.d_conv_v : (d_ex_conv_v_ + static_cast<size_t>(seq_slot - 1) * kda_conv_slot_stride_);
+    float*         slot_ss_base = (seq_slot == 0) ? kda_state_.d_ssm    : (d_ex_ssm_    + static_cast<size_t>(seq_slot - 1) * kda_ssm_slot_stride_);
 
     const bool do_prof = cfg_.profile_layers && !capture_safe && (n == 1 || n == 5 || n == 6 || n >= 1024);
     double t_qkv = 0, t_kda = 0, t_mla = 0, t_o = 0, t_sh = 0, t_rtr = 0, t_moe = 0, t_lm = 0, t_norm = 0;
@@ -572,10 +1280,10 @@ bool Ling33Engine::forward_chunk_impl(
             }
             mark(t_qkv);
 
-            __nv_bfloat16* cq = kda_state_.d_conv_q + static_cast<size_t>(ki) * kda_conv_stride;
-            __nv_bfloat16* ck = kda_state_.d_conv_k + static_cast<size_t>(ki) * kda_conv_stride;
-            __nv_bfloat16* cv = kda_state_.d_conv_v + static_cast<size_t>(ki) * kda_conv_stride;
-            float*         ss = kda_state_.d_ssm    + static_cast<size_t>(ki) * kda_ssm_stride;
+            __nv_bfloat16* cq = slot_cq_base + static_cast<size_t>(ki) * kda_conv_stride;
+            __nv_bfloat16* ck = slot_ck_base + static_cast<size_t>(ki) * kda_conv_stride;
+            __nv_bfloat16* cv = slot_cv_base + static_cast<size_t>(ki) * kda_conv_stride;
+            float*         ss = slot_ss_base + static_cast<size_t>(ki) * kda_ssm_stride;
 
             if (n <= 16) {
                 const size_t qkv_layer_el = static_cast<size_t>(Workspace::kMaxGraphM) *
@@ -604,7 +1312,7 @@ bool Ling33Engine::forward_chunk_impl(
             kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mla.qkvg_fp8, lw.mla.qkvg_bf16, mla_sc_.d_qkvg, n, stream_);
             kernels::launch_mla_kv_write_rope(
                 mla_sc_.d_qkvg, lw.mla.q_a_norm, lw.mla.kv_a_norm,
-                mla_sc_.d_q_norm, mla_state_.d_kv_cache[mi],
+                mla_sc_.d_q_norm, ms.d_kv_cache[mi],
                 d_pos, pos0, n, weights_.h_loc, /*kv_ring_mod=*/0, stream_);
 
             // BailingCSAIndexer update + top-512 sparse block selection
@@ -625,10 +1333,10 @@ bool Ling33Engine::forward_chunk_impl(
                 mxfp8_ws_.cublas,
                 mla_sc_.d_idx_q, mla_sc_.d_idx_k_tok, mla_sc_.d_idx_kg,
                 lw.mla.idx_wk_gate_ape, lw.mla.idx_k_norm_w, lw.mla.idx_k_norm_b,
-                mla_sc_.d_idx_w, mla_state_.d_k_buf[mi], mla_state_.d_kg_buf[mi],
-                record_rollback ? mla_state_.d_saved_k_buf[mi] : nullptr,
-                record_rollback ? mla_state_.d_saved_kg_buf[mi] : nullptr,
-                mla_state_.d_idx_k[mi], mla_sc_.d_idx_scores,
+                mla_sc_.d_idx_w, ms.d_k_buf[mi], ms.d_kg_buf[mi],
+                (record_rollback && seq_slot == 0) ? mla_state_.d_saved_k_buf[mi] : nullptr,
+                (record_rollback && seq_slot == 0) ? mla_state_.d_saved_kg_buf[mi] : nullptr,
+                ms.d_idx_k[mi], mla_sc_.d_idx_scores,
                 mla_sc_.d_idx_gemm, mla_sc_.idx_gemm_elems, mla_sc_.d_topk_blk,
                 d_pos, pos0, n, max_blks, stream_);
 
@@ -638,7 +1346,7 @@ bool Ling33Engine::forward_chunk_impl(
                 mxfp8_ws_.cublas, mla_sc_.d_q_full, lw.mla.w_kc,
                 mla_sc_.d_q_abs, mla_sc_.d_q_rope, d_pos, pos0, n, weights_.h_loc, stream_);
             kernels::launch_flash_mla_absorbed(
-                mla_sc_.d_q_abs, mla_sc_.d_q_rope, mla_state_.d_kv_cache[mi],
+                mla_sc_.d_q_abs, mla_sc_.d_q_rope, ms.d_kv_cache[mi],
                 mla_sc_.d_topk_blk, mla_sc_.d_o_lat, mla_sc_,
                 d_pos, pos0, n, weights_.h_loc, /*swa_window=*/0, /*non_causal=*/false, stream_);
             kernels::launch_mla_v_absorb_and_gate(
@@ -699,7 +1407,7 @@ bool Ling33Engine::forward_chunk_impl(
         }
 
         // Tap backbone layers {55, 63, 71} (last 3 CSA layers, pre-norm residual) for bundled DSpark!
-        if (dspark_ws_ && (L == 55 || L == 63 || L == 71)) {
+        if (seq_slot == 0 && dspark_ws_ && (L == 55 || L == 63 || L == 71)) {
             const int keep = std::min(n, ws_->tap_cap);
             const size_t src_off = static_cast<size_t>(n - keep) * kHidden;
             __nv_bfloat16* dst = (L == 55) ? ws_->d_tap55 : ((L == 63) ? ws_->d_tap63 : ws_->d_tap71);
@@ -928,7 +1636,439 @@ bool Ling33Engine::rollback_verify(int retained, int verify_n) {
     return true;
 }
 
+void Ling33Engine::reset_slot(int slot) {
+    if (slot == 0) {
+        reset_sequence();
+        slot_seq_len_[0] = 0;
+        return;
+    }
+    if (slot < 1 || slot >= max_batch_size_) return;
+    slot_seq_len_[slot] = 0;
+    const size_t ex_i = static_cast<size_t>(slot - 1);
+    cudaMemsetAsync(d_ex_conv_q_ + ex_i * kda_conv_slot_stride_, 0, kda_conv_slot_stride_ * 2ULL, stream_);
+    cudaMemsetAsync(d_ex_conv_k_ + ex_i * kda_conv_slot_stride_, 0, kda_conv_slot_stride_ * 2ULL, stream_);
+    cudaMemsetAsync(d_ex_conv_v_ + ex_i * kda_conv_slot_stride_, 0, kda_conv_slot_stride_ * 2ULL, stream_);
+    cudaMemsetAsync(d_ex_ssm_    + ex_i * kda_ssm_slot_stride_,  0, kda_ssm_slot_stride_  * 4ULL, stream_);
+    for (int i = 0; i < kNumMlaLayers; ++i) {
+        cudaMemsetAsync(mla_slots_[slot].d_k_buf[i],  0, 4ULL * kIdxHeadDim * 2ULL, stream_);
+        cudaMemsetAsync(mla_slots_[slot].d_kg_buf[i], 0, 4ULL * kIdxHeadDim * 2ULL, stream_);
+    }
+    cudaStreamSynchronize(stream_);
+}
+
+bool Ling33Engine::prefill_slot(int slot, const int32_t* tokens, int n, float* out_logits_host, int32_t* out_greedy_tok) {
+    if (slot == 0) {
+        const bool r = forward_tokens(tokens, n, 1, out_logits_host, false, out_greedy_tok, false);
+        slot_seq_len_[0] = seq_len_;
+        return r;
+    }
+    if (slot < 1 || slot >= max_batch_size_ || n <= 0) return false;
+    int off = 0;
+    while (off < n) {
+        const int cur = std::min(n - off, cfg_.prefill_chunk);
+        const bool is_last = (off + cur == n);
+        const int cur_lr = is_last ? 1 : 0;
+        cudaMemcpyAsync(ws_->d_tok_ids, tokens + off, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        const int pos0 = slot_seq_len_[slot];
+        forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, false, false, out_logits_host != nullptr, slot);
+        slot_seq_len_[slot] += cur;
+        off += cur;
+    }
+    if (out_logits_host != nullptr) {
+        const size_t loc_n = static_cast<size_t>(weights_.vocab_loc);
+        cudaMemcpyAsync(ws_->h_logits_loc.data(), ws_->d_logits, loc_n * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        if (comm_.is_distributed()) {
+            comm_.exchange_small(ws_->h_logits_loc.data(), ws_->h_logits_peer.data(), loc_n * sizeof(float));
+            if (cfg_.rank == 0) {
+                std::memcpy(out_logits_host, ws_->h_logits_loc.data(), loc_n * sizeof(float));
+                std::memcpy(out_logits_host + weights_.vocab_loc, ws_->h_logits_peer.data(), loc_n * sizeof(float));
+            }
+        } else {
+            std::memcpy(out_logits_host, ws_->h_logits_loc.data(), loc_n * sizeof(float));
+        }
+    }
+    if (out_greedy_tok != nullptr) {
+        struct GreedyOne { float mv; int32_t mi; };
+        GreedyOne loc{}, peer{};
+        cudaMemcpyAsync(&loc.mv, ws_->d_max_val, sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(&loc.mi, ws_->d_max_id,  sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        if (comm_.is_distributed()) {
+            comm_.exchange_small(&loc, &peer, sizeof(GreedyOne));
+            *out_greedy_tok = (peer.mv > loc.mv || (peer.mv == loc.mv && peer.mi < loc.mi)) ? peer.mi : loc.mi;
+        } else {
+            *out_greedy_tok = loc.mi;
+        }
+    } else if (out_logits_host == nullptr) {
+        cudaStreamSynchronize(stream_);
+    }
+    if (comm_.is_distributed()) comm_.ring_wait_idle();
+    return true;
+}
+
+bool Ling33Engine::forward_batch_impl(int B, bool capture_safe, bool exact_full_logits) {
+    (void)capture_safe;
+    const size_t kda_conv_stride = static_cast<size_t>(weights_.kda_dim_loc) * 3ULL;
+    const size_t kda_ssm_stride  = static_cast<size_t>(weights_.h_loc) * kKdaHeadDim * kKdaHeadDim;
+    const int max_blks_stride    = (cfg_.max_seq_len + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+    const auto* d_mla_tbl        = static_cast<const kernels::MlaBatchTable*>(d_mla_tables_);
+
+    kernels::launch_embed_lookup(weights_.embed_tokens, ws_->d_tok_ids, ws_->d_x, B, kHidden, stream_);
+
+    for (int L = 0; L < kNumLayers; ++L) {
+        const auto& lw = weights_.layers[L];
+        if (L == 0) {
+            kernels::launch_rmsnorm(ws_->d_x, lw.input_norm, ws_->d_norm, B, kHidden, kRmsNormEps, stream_);
+        }
+
+        if (!lw.is_mla) {
+            const int ki = kda_index_of_layer(L);
+            if (lw.kda.qkv_i4.valid()) {
+                kernels::launch_kda_qkvfgb_decode(
+                    mxfp8_ws_, ws_->d_norm, lw.kda, ws_->d_kda_qkv,
+                    B, weights_.kda_dim_loc, weights_.h_loc, stream_);
+            } else {
+                kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.kda.qkvfgb_fp8, lw.kda.qkvfgb_bf16, ws_->d_kda_qkv, B, stream_);
+            }
+            kernels::launch_kda_step_smem_batched(
+                ws_->d_kda_qkv, lw.kda.q_conv_w, lw.kda.k_conv_w, lw.kda.v_conv_w,
+                lw.kda.a_log, lw.kda.dt_bias, lw.kda.o_norm_w,
+                kda_state_.d_conv_q + static_cast<size_t>(ki) * kda_conv_stride,
+                kda_state_.d_conv_k + static_cast<size_t>(ki) * kda_conv_stride,
+                kda_state_.d_conv_v + static_cast<size_t>(ki) * kda_conv_stride,
+                kda_state_.d_ssm    + static_cast<size_t>(ki) * kda_ssm_stride,
+                d_ex_conv_q_        + static_cast<size_t>(ki) * kda_conv_stride,
+                d_ex_conv_k_        + static_cast<size_t>(ki) * kda_conv_stride,
+                d_ex_conv_v_        + static_cast<size_t>(ki) * kda_conv_stride,
+                d_ex_ssm_           + static_cast<size_t>(ki) * kda_ssm_stride,
+                kda_conv_slot_stride_, kda_ssm_slot_stride_,
+                ws_->d_batch_meta, ws_->d_kda_out, B, weights_.h_loc, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_kda_out, lw.kda.o_proj_fp8, lw.kda.o_proj_bf16, ws_->d_attn_out, B, stream_);
+        } else {
+            const int mi = mla_index_of_layer(L);
+            const kernels::MlaBatchTable* tbl = d_mla_tbl + mi;
+            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mla.qkvg_fp8, lw.mla.qkvg_bf16, mla_sc_.d_qkvg, B, stream_);
+            kernels::launch_mla_kv_write_rope_batched(
+                mla_sc_.d_qkvg, lw.mla.q_a_norm, lw.mla.kv_a_norm,
+                mla_sc_.d_q_norm, tbl, ws_->d_batch_meta, B, weights_.h_loc, stream_);
+
+            kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_q_norm, lw.mla.idx_wq_b_fp8, lw.mla.idx_wq_b_bf16, mla_sc_.d_idx_q, B, stream_);
+            kernels::launch_bf16_gemm(mxfp8_ws_.cublas, ws_->d_norm, reinterpret_cast<const __nv_bfloat16*>(lw.mla.idx_wk_bf16),      mla_sc_.d_idx_k_tok, B, kIdxHeadDim, kHidden, false, stream_);
+            kernels::launch_bf16_gemm(mxfp8_ws_.cublas, ws_->d_norm, reinterpret_cast<const __nv_bfloat16*>(lw.mla.idx_wk_gate_bf16), mla_sc_.d_idx_kg,    B, kIdxHeadDim, kHidden, false, stream_);
+            {
+                cublasSetStream(mxfp8_ws_.cublas, stream_);
+                const float alpha = 1.0f, beta = 0.0f;
+                cublasGemmEx(mxfp8_ws_.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                             kIdxNumHeads, B, kHidden, &alpha,
+                             lw.mla.idx_weights_proj, CUDA_R_16BF, kHidden,
+                             ws_->d_norm,             CUDA_R_16BF, kHidden,
+                             &beta, mla_sc_.d_idx_w,  CUDA_R_32F,  kIdxNumHeads,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
+            kernels::launch_csa_indexer_batched(
+                mla_sc_.d_idx_q, mla_sc_.d_idx_k_tok, mla_sc_.d_idx_kg,
+                lw.mla.idx_wk_gate_ape, lw.mla.idx_k_norm_w, lw.mla.idx_k_norm_b,
+                mla_sc_.d_idx_w, tbl, mla_sc_.d_idx_scores, mla_sc_.d_topk_blk,
+                ws_->d_batch_meta, B, max_blks_stride, stream_);
+
+            kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_q_norm, lw.mla.q_b_fp8, lw.mla.q_b_bf16, mla_sc_.d_q_full, B, stream_);
+            kernels::launch_mla_q_rope_absorb_batched(
+                mxfp8_ws_.cublas, mla_sc_.d_q_full, lw.mla.w_kc,
+                mla_sc_.d_q_abs, mla_sc_.d_q_rope, ws_->d_batch_meta, B, weights_.h_loc, stream_);
+            kernels::launch_flash_mla_absorbed_batched(
+                mla_sc_.d_q_abs, mla_sc_.d_q_rope, tbl,
+                mla_sc_.d_topk_blk, mla_sc_.d_o_lat, mla_sc_,
+                ws_->d_batch_meta, B, weights_.h_loc, stream_);
+            kernels::launch_mla_v_absorb_and_gate(
+                mxfp8_ws_.cublas, mla_sc_.d_o_lat, lw.mla.w_vc, mla_sc_.d_qkvg,
+                mla_sc_.d_o_proj, B, weights_.h_loc, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_o_proj, lw.mla.dense_fp8, lw.mla.dense_bf16, ws_->d_attn_out, B, stream_);
+        }
+
+        comm_.allreduce_residual_norm_bf16(
+            ws_->d_attn_out, nullptr, ws_->d_x,
+            reinterpret_cast<const __nv_bfloat16*>(lw.post_attn_norm),
+            ws_->d_norm, B, kHidden, kRmsNormEps, stream_);
+
+        const float sw_lim = swiglu_limit_for_layer(L);
+        const uint16_t* next_norm_w = (L + 1 < kNumLayers) ? weights_.layers[L + 1].input_norm : weights_.final_norm;
+
+        if (!lw.is_moe) {
+            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mlp_gu_fp8, lw.mlp_gu_bf16, ws_->d_mlp_gu, B, stream_);
+            kernels::launch_clamped_swiglu_split(ws_->d_mlp_gu, ws_->d_mlp_mid, B, weights_.dense_loc, sw_lim, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_mlp_mid, lw.mlp_dn_fp8, lw.mlp_dn_bf16, ws_->d_sh_out, B, stream_);
+            comm_.allreduce_residual_norm_bf16(
+                ws_->d_sh_out, nullptr, ws_->d_x,
+                reinterpret_cast<const __nv_bfloat16*>(next_norm_w),
+                ws_->d_norm, B, kHidden, kRmsNormEps, stream_);
+        } else {
+            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.mlp_gu_fp8, lw.mlp_gu_bf16, ws_->d_mlp_gu, B, stream_);
+            kernels::launch_clamped_swiglu_split(ws_->d_mlp_gu, ws_->d_mlp_mid, B, weights_.moe_loc, sw_lim, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_mlp_mid, lw.mlp_dn_fp8, lw.mlp_dn_bf16, ws_->d_sh_out, B, stream_);
+            kernels::launch_moe_router(
+                mxfp8_ws_.cublas,
+                ws_->d_norm, lw.router_w, lw.router_bias, moe_sc_.d_router_logits,
+                moe_sc_.d_route_ids, moe_sc_.d_route_w,
+                B, kNumRoutedExperts, kTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_,
+                lw.router_w_i8, lw.router_s_i8);
+            kernels::launch_ling33_moe(
+                ws_->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
+                lw.exp_gate, lw.exp_up, lw.exp_down,
+                ws_->d_moe_out, moe_sc_, B, kTopK, sw_lim, stream_);
+            comm_.allreduce_residual_norm_bf16(
+                ws_->d_moe_out, ws_->d_sh_out, ws_->d_x,
+                reinterpret_cast<const __nv_bfloat16*>(next_norm_w),
+                ws_->d_norm, B, kHidden, kRmsNormEps, stream_);
+        }
+    }
+
+    if (!exact_full_logits && weights_.lm_head_q8.has_cert_i4()) {
+        kernels::launch_q8_lm_head_certified_greedy(ws_->d_norm, weights_.lm_head_q8, ws_->d_logits, B, stream_);
+    } else {
+        kernels::launch_q8_lm_head(ws_->d_norm, weights_.lm_head_q8, ws_->d_logits, B, stream_);
+    }
+    kernels::launch_argmax_f32_local(
+        ws_->d_logits, ws_->d_max_val, ws_->d_max_id,
+        B, weights_.vocab_loc, weights_.vocab_start, stream_);
+    return true;
+}
+
+bool Ling33Engine::forward_batch_step(
+    const int32_t* slot_ids, const int32_t* tokens, int B,
+    float* out_logits_host, int32_t* out_greedy_toks)
+{
+    if (B <= 0 || B > max_batch_size_) return false;
+    kernels::BatchDecodeMeta bm{};
+    for (int b = 0; b < B; ++b) {
+        const int sl = slot_ids[b];
+        bm.slot[b]     = sl;
+        bm.pos[b]      = slot_seq_len_[sl];
+        bm.max_blks[b] = (slot_max_ctx_[sl] + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+    }
+    cudaMemcpyAsync(ws_->d_tok_ids, tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(ws_->d_batch_meta, &bm, sizeof(bm), cudaMemcpyHostToDevice, stream_);
+
+    const bool need_full_logits = (out_logits_host != nullptr);
+    const int gslot = kda_bank_ & 1;
+    const bool can_graph = cfg_.enable_graphs && !need_full_logits &&
+                           B <= Workspace::kMaxBatchGraph &&
+                           (!comm_.is_distributed() || comm_.ring_active());
+    if (can_graph) {
+        if (!ws_->batch_graph_warm[B][gslot]) {
+            forward_batch_impl(B, true, false);
+            cudaStreamSynchronize(stream_);
+            if (comm_.is_distributed()) comm_.ring_wait_idle();
+            ws_->batch_graph_warm[B][gslot] = true;
+        } else if (!ws_->batch_graph_ready[B][gslot]) {
+            cudaStreamSynchronize(stream_);
+            if (comm_.is_distributed()) {
+                comm_.ring_wait_idle();
+                comm_.reset_capture_ring_ops();
+            }
+            cudaGraph_t g = nullptr;
+            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                forward_batch_impl(B, true, false);
+                if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr) {
+                    if (cudaGraphInstantiate(&ws_->batch_graphs[B][gslot], g, nullptr, nullptr, 0) == cudaSuccess) {
+                        ws_->batch_graph_ring_ops[B][gslot] = comm_.take_capture_ring_ops();
+                        ws_->batch_graph_ready[B][gslot] = true;
+                    }
+                    cudaGraphDestroy(g);
+                }
+            }
+            if (ws_->batch_graph_ready[B][gslot]) {
+                cudaGraphLaunch(ws_->batch_graphs[B][gslot], stream_);
+                if (comm_.is_distributed()) {
+                    comm_.advance_slot(ws_->batch_graph_ring_ops[B][gslot]);
+                    comm_.ring_note_submitted(ws_->batch_graph_ring_ops[B][gslot]);
+                }
+            } else {
+                forward_batch_impl(B, true, false);
+            }
+        } else {
+            cudaGraphLaunch(ws_->batch_graphs[B][gslot], stream_);
+            if (comm_.is_distributed()) {
+                comm_.advance_slot(ws_->batch_graph_ring_ops[B][gslot]);
+                comm_.ring_note_submitted(ws_->batch_graph_ring_ops[B][gslot]);
+            }
+        }
+    } else {
+        forward_batch_impl(B, false, need_full_logits);
+    }
+
+    for (int b = 0; b < B; ++b) slot_seq_len_[slot_ids[b]] += 1;
+
+    if (out_logits_host != nullptr) {
+        const size_t loc_n = static_cast<size_t>(B) * weights_.vocab_loc;
+        cudaMemcpyAsync(ws_->h_logits_loc.data(), ws_->d_logits, loc_n * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        if (comm_.is_distributed()) {
+            comm_.exchange_small(ws_->h_logits_loc.data(), ws_->h_logits_peer.data(), loc_n * sizeof(float));
+            if (cfg_.rank == 0) {
+                for (int r = 0; r < B; ++r) {
+                    std::memcpy(out_logits_host + static_cast<size_t>(r) * kVocab,
+                                ws_->h_logits_loc.data() + static_cast<size_t>(r) * weights_.vocab_loc,
+                                weights_.vocab_loc * sizeof(float));
+                    std::memcpy(out_logits_host + static_cast<size_t>(r) * kVocab + weights_.vocab_loc,
+                                ws_->h_logits_peer.data() + static_cast<size_t>(r) * weights_.vocab_loc,
+                                weights_.vocab_loc * sizeof(float));
+                }
+            }
+        } else {
+            std::memcpy(out_logits_host, ws_->h_logits_loc.data(), loc_n * sizeof(float));
+        }
+    }
+    if (out_greedy_toks != nullptr) {
+        struct GreedyPack { float mv[16]; int32_t mi[16]; };
+        GreedyPack loc{}, peer{};
+        cudaMemcpyAsync(loc.mv, ws_->d_max_val, static_cast<size_t>(B) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(loc.mi, ws_->d_max_id,  static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+        if (comm_.is_distributed()) {
+            comm_.exchange_small(&loc, &peer, sizeof(GreedyPack));
+            for (int r = 0; r < B; ++r) {
+                out_greedy_toks[r] = (peer.mv[r] > loc.mv[r] || (peer.mv[r] == loc.mv[r] && peer.mi[r] < loc.mi[r])) ? peer.mi[r] : loc.mi[r];
+            }
+        } else {
+            for (int r = 0; r < B; ++r) out_greedy_toks[r] = loc.mi[r];
+        }
+    } else if (out_logits_host == nullptr) {
+        cudaStreamSynchronize(stream_);
+    }
+    if (comm_.is_distributed()) comm_.ring_wait_idle();
+    return true;
+}
+
 bool Ling33Engine::generate(
+    const std::vector<int32_t>& prompt_ids,
+    const SamplingParams& params,
+    std::vector<int32_t>& out_ids,
+    StepTiming* timing,
+    std::function<bool(int32_t)> on_token)
+{
+    if (!sched_) {
+        return generate_solo(prompt_ids, params, out_ids, timing, std::move(on_token));
+    }
+    out_ids.clear();
+    if (prompt_ids.empty()) return true;
+    if (prompt_ids.size() > static_cast<size_t>(cfg_.max_seq_len)) {
+        std::fprintf(stderr, "[ling33] prompt exceeds the context limit\n");
+        return false;
+    }
+
+    auto job = std::make_shared<BatchJob>();
+    job->prompt_ids = prompt_ids;
+    job->params     = params;
+    job->t_start    = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(sched_->mu);
+        sched_->pending.push_back(job);
+        sched_->pending_count.fetch_add(1);
+    }
+    sched_->cv.notify_one();
+
+    // Drain tokens on caller's thread (non-blocking for GPU driver thread!)
+    bool cb_active = static_cast<bool>(on_token);
+    while (true) {
+        std::deque<int32_t> local;
+        bool is_done = false;
+        {
+            std::unique_lock<std::mutex> lk(job->mu);
+            job->cv.wait(lk, [&]() { return !job->ready_toks.empty() || job->done; });
+            local.swap(job->ready_toks);
+            is_done = job->done;
+        }
+        if (cb_active) {
+            for (int32_t t : local) {
+                if (!on_token(t)) {
+                    job->cancelled.store(true);
+                    cb_active = false;
+                    break;
+                }
+            }
+        }
+        if (is_done) break;
+    }
+    out_ids = std::move(job->out_ids);
+    if (timing) *timing = job->timing;
+    return job->ok;
+}
+
+bool Ling33Engine::generate_batch(
+    const std::vector<std::vector<int32_t>>& prompts,
+    const SamplingParams& params,
+    std::vector<std::vector<int32_t>>& out_ids,
+    double* out_decode_ms,
+    double* out_prefill_ms)
+{
+    const int B = static_cast<int>(prompts.size());
+    out_ids.assign(static_cast<size_t>(B), {});
+    if (B <= 0) return true;
+    if (B == 1 || max_batch_size_ <= 1) {
+        StepTiming tm{};
+        bool r = generate(prompts[0], params, out_ids[0], &tm);
+        if (out_prefill_ms) *out_prefill_ms = tm.prefill_ms;
+        if (out_decode_ms)  *out_decode_ms  = tm.decode_ms;
+        return r;
+    }
+    if (B > max_batch_size_) return false;
+
+    // Direct lockstep batch execution across slots 0..B-1 (deterministic B-slot benchmark!)
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> slot_ids(static_cast<size_t>(B));
+    std::vector<int32_t> cur_toks(static_cast<size_t>(B), 0);
+    std::vector<int32_t> next_toks(static_cast<size_t>(B), 0);
+
+    for (int b = 0; b < B; ++b) {
+        slot_ids[b] = b;
+        if (comm_.is_distributed()) {
+            SmallStepMsg msg{}; msg.op = kOpSlotReset; msg.a0 = b;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
+        reset_slot(b);
+        const int plen = static_cast<int>(prompts[b].size());
+        if (plen <= 0 || plen >= slot_max_ctx_[b]) return false;
+        if (comm_.is_distributed()) {
+            SmallStepMsg msg{};
+            msg.op = kOpSlotPrefill; msg.a0 = plen; msg.a1 = b; msg.a3 = 2;
+            if (plen <= 16) std::memcpy(msg.toks, prompts[b].data(), static_cast<size_t>(plen) * 4);
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+            if (plen > 16) comm_.bcast_ctrl(const_cast<int32_t*>(prompts[b].data()), static_cast<size_t>(plen) * 4);
+        }
+        int32_t tok0 = 0;
+        prefill_slot(b, prompts[b].data(), plen, nullptr, &tok0);
+        cur_toks[b] = tok0;
+        if (params.max_tokens > 0) out_ids[b].push_back(tok0);
+    }
+    const auto t_pf_end = std::chrono::steady_clock::now();
+    if (out_prefill_ms) *out_prefill_ms = std::chrono::duration<double, std::milli>(t_pf_end - t0).count();
+
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    for (int step = 1; step < params.max_tokens; ++step) {
+        if (comm_.is_distributed()) {
+            SmallStepMsg msg{};
+            msg.op = kOpForwardBatch; msg.a0 = B; msg.a3 = 2;
+            for (int b = 0; b < B; ++b) {
+                msg.toks[b]     = cur_toks[b];
+                msg.toks[8 + b] = slot_ids[b];
+            }
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
+        forward_batch_step(slot_ids.data(), cur_toks.data(), B, nullptr, next_toks.data());
+        for (int b = 0; b < B; ++b) {
+            out_ids[b].push_back(next_toks[b]);
+            cur_toks[b] = next_toks[b];
+        }
+    }
+    const auto t_dec1 = std::chrono::steady_clock::now();
+    if (out_decode_ms) *out_decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    live_last_logits_len_ = -1;
+    seq_len_ = slot_seq_len_[0];
+    return true;
+}
+
+bool Ling33Engine::generate_solo(
     const std::vector<int32_t>& prompt_ids,
     const SamplingParams& params,
     std::vector<int32_t>& out_ids,
@@ -1355,6 +2495,68 @@ int Ling33Engine::run_worker_loop() {
         if (op == kOpSaveCkpt) { save_checkpoint_current(nullptr); continue; }
         if (op == kOpRestore) {
             restore_checkpoint(msg.a0);
+            continue;
+        }
+        if (op == kOpSlotReset) {
+            reset_slot(msg.a0);
+            continue;
+        }
+        if (op == kOpSlotRestore) {
+            const int ckpt_idx = msg.a0;
+            const int s = msg.a1;
+            if (ckpt_idx >= 0 && ckpt_idx < static_cast<int>(checkpoints_.size()) && s >= 1 && s < max_batch_size_) {
+                auto& ck = checkpoints_[ckpt_idx];
+                ck.lru_stamp = ++lru_clock_;
+                const int cn = static_cast<int>(ck.tokens.size());
+                const uint8_t* p = static_cast<const uint8_t*>(ck.d_blob);
+                const size_t conv_b = kda_conv_slot_stride_ * 2ULL;
+                const size_t ssm_b  = kda_ssm_slot_stride_  * 4ULL;
+                const size_t ex_i   = static_cast<size_t>(s - 1);
+                cudaMemcpyAsync(d_ex_conv_q_ + ex_i * kda_conv_slot_stride_, p, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
+                cudaMemcpyAsync(d_ex_conv_k_ + ex_i * kda_conv_slot_stride_, p, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
+                cudaMemcpyAsync(d_ex_conv_v_ + ex_i * kda_conv_slot_stride_, p, conv_b, cudaMemcpyDeviceToDevice, stream_); p += conv_b;
+                cudaMemcpyAsync(d_ex_ssm_    + ex_i * kda_ssm_slot_stride_,  p, ssm_b,  cudaMemcpyDeviceToDevice, stream_); p += ssm_b;
+                const size_t kv_b  = static_cast<size_t>(cn) * (kKvLoraRank + kQkRopeDim) * 2ULL;
+                const size_t idx_b = static_cast<size_t>(cn >> 2) * kIdxHeadDim * 2ULL;
+                const size_t buf_b = 4ULL * kIdxHeadDim * 2ULL;
+                for (int i = 0; i < kNumMlaLayers; ++i) {
+                    if (kv_b > 0)  cudaMemcpyAsync(mla_slots_[s].d_kv_cache[i], p, kv_b,  cudaMemcpyDeviceToDevice, stream_); p += kv_b;
+                    if (idx_b > 0) cudaMemcpyAsync(mla_slots_[s].d_idx_k[i],    p, idx_b, cudaMemcpyDeviceToDevice, stream_); p += idx_b;
+                    cudaMemcpyAsync(mla_slots_[s].d_k_buf[i],  p, buf_b, cudaMemcpyDeviceToDevice, stream_); p += buf_b;
+                    cudaMemcpyAsync(mla_slots_[s].d_kg_buf[i], p, buf_b, cudaMemcpyDeviceToDevice, stream_); p += buf_b;
+                }
+                cudaStreamSynchronize(stream_);
+                slot_seq_len_[s] = cn;
+            }
+            continue;
+        }
+        if (op == kOpSlotPrefill) {
+            const int m = msg.a0;
+            const int s = msg.a1;
+            std::vector<int32_t> toks(static_cast<size_t>(m));
+            if (m <= 16) {
+                std::memcpy(toks.data(), msg.toks, static_cast<size_t>(m) * 4);
+            } else {
+                if (!comm_.bcast_ctrl(toks.data(), toks.size() * 4)) return 1;
+            }
+            const bool want_log = (msg.a3 & 1) != 0;
+            const bool want_g   = (msg.a3 & 2) != 0;
+            std::vector<float> dummy_log;
+            if (want_log) dummy_log.resize(kVocab);
+            int32_t dummy_g = 0;
+            prefill_slot(s, toks.data(), m, want_log ? dummy_log.data() : nullptr, want_g ? &dummy_g : nullptr);
+            continue;
+        }
+        if (op == kOpForwardBatch) {
+            const int B = msg.a0;
+            const bool want_log = (msg.a3 & 1) != 0;
+            const bool want_g   = (msg.a3 & 2) != 0;
+            int32_t toks[16]{}, slots[16]{};
+            for (int b = 0; b < B; ++b) { toks[b] = msg.toks[b]; slots[b] = msg.toks[8 + b]; }
+            std::vector<float> dummy_log;
+            if (want_log) dummy_log.resize(static_cast<size_t>(B) * kVocab);
+            int32_t dummy_g[16]{};
+            forward_batch_step(slots, toks, B, want_log ? dummy_log.data() : nullptr, want_g ? dummy_g : nullptr);
             continue;
         }
         if (op == kOpRollback) {

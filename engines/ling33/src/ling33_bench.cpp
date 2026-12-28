@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
 
     int max_tokens = 128;
     std::vector<int> prefill_lens;
+    std::vector<int> batch_sizes;
     bool run_parity = true;
     bool run_nll = false;
     bool run_multiturn = false;
@@ -64,6 +65,12 @@ int main(int argc, char** argv) {
             for (const auto& s : split_csv(need("--prefill-len"))) {
                 int v = std::atoi(s.c_str());
                 if (v > 0) prefill_lens.push_back(v);
+            }
+        }
+        else if (a == "--batch") {
+            for (const auto& s : split_csv(need("--batch"))) {
+                int v = std::atoi(s.c_str());
+                if (v > 0) batch_sizes.push_back(v);
             }
         }
         else if (a == "--draft-k")      cfg.dspark_draft_k = std::atoi(need("--draft-k"));
@@ -246,7 +253,7 @@ int main(int argc, char** argv) {
         prompt.insert(prompt.end(), ask.begin(), ask.end());
 
         engine.reset_sequence();
-        SamplingParams sp; sp.max_tokens = 24; sp.temperature = 0.0f; sp.use_dspark = engine.has_dspark();
+        SamplingParams sp; sp.max_tokens = 96; sp.temperature = 0.0f; sp.use_dspark = engine.has_dspark();
         std::vector<int32_t> out;
         StepTiming tm{};
         if (!engine.generate(prompt, sp, out, &tm)) { engine.stop_workers(); return 1; }
@@ -254,6 +261,57 @@ int main(int argc, char** argv) {
         const bool pass = (ans.find("RUBY-FALCON-94217") != std::string::npos);
         std::printf("[NIAH %d] %s | pf=%.1f tok/s (%.1f ms) | ans=\"%s\"\n",
                     static_cast<int>(prompt.size()), pass ? "PASS" : "FAIL", tm.prefill_tps, tm.prefill_ms, ans.c_str());
+    }
+
+    // 6. Multi-Slot Continuous Batching Throughput & 0-ULP Parity (B = 4, 8)
+    for (int B : batch_sizes) {
+        if (B > engine.max_batch_size()) {
+            std::printf("[BATCH C=%d] skipped (max_batch_size=%d)\n", B, engine.max_batch_size());
+            continue;
+        }
+        const char* bank[8] = {
+            "Write a concise technical overview of RDMA RoCEv2 zero-copy transport.",
+            "Implement a thread-safe LRU cache in C++17 with O(1) lookup and eviction.",
+            "Explain how Blackwell Tensor Core block-scaled MXFP8 matrix multiplication works.",
+            "Summarize the CAP theorem and linearizability vs eventual consistency.",
+            "Write a Python async generator that rate-limits concurrent HTTP calls.",
+            "Describe how hybrid recurrent-attention models combine linear SSM with sparse MLA.",
+            "Implement lock-free ring buffer head/tail atomic memory ordering in C++.",
+            "Explain NVMe O_DIRECT alignment rules and page-cache bypass on Linux."
+        };
+        std::vector<std::vector<int32_t>> prompts(static_cast<size_t>(B));
+        for (int b = 0; b < B; ++b) {
+            std::vector<Tokenizer::ChatMessage> ms = {{"user", bank[b % 8], "", ""}};
+            prompts[b] = tok.encode(tok.format_chat(ms, "", true, false));
+        }
+        SamplingParams sp; sp.max_tokens = std::min(max_tokens, 96); sp.temperature = 0.0f; sp.use_dspark = false;
+
+        // Solo B=1 reference for slot 0 to prove 0-ULP per-slot batch parity!
+        std::vector<int32_t> ref0;
+        engine.reset_sequence();
+        if (!engine.generate(prompts[0], sp, ref0)) { engine.stop_workers(); return 1; }
+
+        // Warmup + timed lockstep C=B batch!
+        std::vector<std::vector<int32_t>> outs;
+        double pf_ms = 0.0, dec_ms = 0.0;
+        if (!engine.generate_batch(prompts, sp, outs, &dec_ms, &pf_ms)) { engine.stop_workers(); return 1; }
+        // Second timed pass hits steady-state CUDA Graph for B!
+        if (!engine.generate_batch(prompts, sp, outs, &dec_ms, &pf_ms)) { engine.stop_workers(); return 1; }
+
+        int mismatch0 = 0, first_mm = -1;
+        const size_t cmp = std::min(ref0.size(), outs[0].size());
+        for (size_t i = 0; i < cmp; ++i) {
+            if (ref0[i] != outs[0][i]) {
+                if (first_mm < 0) first_mm = static_cast<int>(i);
+                ++mismatch0;
+            }
+        }
+        const double total_gen = static_cast<double>(B) * static_cast<double>(sp.max_tokens - 1);
+        const double agg_tps   = (dec_ms > 0.0) ? (total_gen * 1000.0 / dec_ms) : 0.0;
+        std::printf("[BATCH C=%d] agg=%.2f tok/s (per-slot=%.2f tok/s, dec=%.1f ms, pf=%.1f ms) | 0-ULP slot0 mismatch=%d/%zu",
+                    B, agg_tps, agg_tps / B, dec_ms, pf_ms, mismatch0, cmp);
+        if (first_mm >= 0) std::printf(" (first@%d ref=%d got=%d)", first_mm, ref0[first_mm], outs[0][first_mm]);
+        std::printf("\n");
     }
 
     engine.stop_workers();

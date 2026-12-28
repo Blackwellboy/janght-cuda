@@ -315,10 +315,90 @@ void launch_kda_prefill_chunked(
     KdaPrefillScratch&   sc,
     int M, int h_loc, cudaStream_t stream);
 
+// Multi-slot continuous-batching decode metadata (CUDA-Graph safe POD, uploaded per step!)
+struct alignas(16) BatchDecodeMeta {
+    int32_t slot[16];     // active slot index [0..max_batch-1] for batch item b
+    int32_t pos[16];      // exact token position for batch item b
+    int32_t max_blks[16]; // max CSA indexer blocks for slot[b]
+    int32_t pad[16];
+};
+
+struct alignas(16) MlaBatchTable {
+    __nv_bfloat16* kv_cache[16];
+    __nv_bfloat16* idx_k[16];
+    __nv_bfloat16* k_buf[16];
+    __nv_bfloat16* kg_buf[16];
+};
+
+// Batched M=1-per-slot KDA step (Grid (h_loc, B), 0-ULP identical to single-slot M=1!)
+void launch_kda_step_smem_batched(
+    const __nv_bfloat16*   d_qkvfgb,         // [B, 5*dim_loc + h_loc]
+    const uint16_t*        d_q_conv_w,       // [dim_loc, 4]
+    const uint16_t*        d_k_conv_w,       // [dim_loc, 4]
+    const uint16_t*        d_v_conv_w,       // [dim_loc, 4]
+    const float*           d_a_log,          // [h_loc]
+    const float*           d_dt_bias,        // [dim_loc]
+    const uint16_t*        d_o_norm_w,       // [128]
+    __nv_bfloat16*         d_s0_conv_q,      // slot 0 layer ptr (ping-pong safe!)
+    __nv_bfloat16*         d_s0_conv_k,
+    __nv_bfloat16*         d_s0_conv_v,
+    float*                 d_s0_ssm,
+    __nv_bfloat16*         d_ex_conv_q,      // slots 1..B-1 layer base (stride = conv_slot_stride)
+    __nv_bfloat16*         d_ex_conv_k,
+    __nv_bfloat16*         d_ex_conv_v,
+    float*                 d_ex_ssm,
+    size_t                 conv_slot_stride, // elements between consecutive extra slots
+    size_t                 ssm_slot_stride,  // floats between consecutive extra slots
+    const BatchDecodeMeta* d_batch,
+    __nv_bfloat16*         d_out,            // [B, dim_loc]
+    int B, int h_loc, cudaStream_t stream);
+
 // ============================================================================
 // 4. Sparse CSA-MLA + BailingCSAIndexer + Absorbed FlashMLA (ling33_mla_csa.cu)
 //    (Also powers DSpark's 3-layer SWA-2048 non-causal MLA!)
 // ============================================================================
+void launch_mla_kv_write_rope_batched(
+    const __nv_bfloat16*   d_qkvg,
+    const uint16_t*        d_q_a_norm,
+    const uint16_t*        d_kv_a_norm,
+    __nv_bfloat16*         d_q_norm_out,
+    const MlaBatchTable*   d_tbl,
+    const BatchDecodeMeta* d_batch,
+    int B, int h_loc, cudaStream_t stream);
+
+void launch_mla_q_rope_absorb_batched(
+    cublasHandle_t         cublas,
+    const __nv_bfloat16*   d_q_full,
+    const uint16_t*        d_w_kc,
+    __nv_bfloat16*         d_q_abs,
+    __nv_bfloat16*         d_q_rope,
+    const BatchDecodeMeta* d_batch,
+    int B, int h_loc, cudaStream_t stream);
+
+void launch_csa_indexer_batched(
+    __nv_bfloat16*         d_idx_q,
+    const __nv_bfloat16*   d_idx_k_tok,
+    const __nv_bfloat16*   d_idx_kg,
+    const uint16_t*        d_idx_ape,
+    const uint16_t*        d_k_norm_w,
+    const uint16_t*        d_k_norm_b,
+    const float*           d_idx_w,
+    const MlaBatchTable*   d_tbl,
+    float*                 d_idx_scores,
+    int32_t*               d_topk_blk,
+    const BatchDecodeMeta* d_batch,
+    int B, int max_blocks_stride, cudaStream_t stream);
+
+void launch_flash_mla_absorbed_batched(
+    const __nv_bfloat16*   d_q_abs,
+    const __nv_bfloat16*   d_q_rope,
+    const MlaBatchTable*   d_tbl,
+    const int32_t*         d_topk_blk,
+    __nv_bfloat16*         d_o_lat,
+    MlaScratch&            sc,
+    const BatchDecodeMeta* d_batch,
+    int B, int h_loc, cudaStream_t stream);
+
 void launch_mla_kv_write_rope(
     const __nv_bfloat16* d_qkvg,       // [M, 1536 + 576 + h_loc]
     const uint16_t*      d_q_a_norm,   // [1536]

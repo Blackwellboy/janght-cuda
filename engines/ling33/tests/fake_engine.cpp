@@ -18,6 +18,7 @@ void MlaScratch::destroy() {}
 }
 void ModelWeights::destroy() {}
 struct Ling33Engine::Workspace {};
+struct Ling33Engine::BatchScheduler {};
 Ling33Engine::Ling33Engine() = default;
 Ling33Engine::~Ling33Engine() = default;
 bool Ling33Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; return true; }
