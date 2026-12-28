@@ -1548,19 +1548,22 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 size_t t_beg = i;
                 skip_jval(body, i);
                 std::string raw_obj = body.substr(t_beg, i - t_beg);
-                // Extract inner "function":{...} if OpenAI wrapper format {"type":"function","function":{...}}
-                size_t fk = raw_obj.find("\"function\"");
-                if (fk != std::string::npos) {
-                    size_t col = raw_obj.find(':', fk + 10);
-                    if (col != std::string::npos) {
-                        size_t fi = col + 1;
-                        skip_ws(raw_obj, fi);
-                        if (fi < raw_obj.size() && raw_obj[fi] == '{') {
-                            size_t fb = fi;
-                            skip_jval(raw_obj, fi);
-                            raw_obj = raw_obj.substr(fb, fi - fb);
-                        }
+                // Unwrap only a top-level "function" object. Keep its original
+                // spelling and spacing, since this text goes into the prompt.
+                size_t p = 1;
+                std::string key;
+                while (parse_jstr(raw_obj, p, key)) {
+                    skip_ws(raw_obj, p);
+                    if (p == raw_obj.size() || raw_obj[p++] != ':') break;
+                    skip_ws(raw_obj, p);
+                    const size_t begin = p;
+                    if (!skip_jval(raw_obj, p)) break;
+                    if (key == "function" && raw_obj[begin] == '{') {
+                        raw_obj = raw_obj.substr(begin, p - begin);
+                        break;
                     }
+                    skip_ws(raw_obj, p);
+                    if (p == raw_obj.size() || raw_obj[p++] != ',') break;
                 }
                 if (!raw_obj.empty()) r.tools_json.push_back(std::move(raw_obj));
             }

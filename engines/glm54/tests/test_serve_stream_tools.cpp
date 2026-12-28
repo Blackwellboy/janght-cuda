@@ -110,6 +110,23 @@ int main() {
         CHECK(has(tok.decode(g_prompt), "<tools>") && has(r, "\"tool_calls\""), "tools did not come back");
     }
 
+    // Only a top-level function member wraps a Chat tool. Preserve the
+    // definition in the prompt and use all its properties for the reply.
+    const std::string inspect = R"({"name":"inspect", "parameters":{"type":"object","properties":{
+        "function":{"type":"string"},"line":{"type":"integer"},"trace":{"type":"boolean"}}}})";
+    const std::string wrapped = R"({"type":"function", "function": )" + inspect + "}";
+    const std::string flat = R"({"type":"function", )" + inspect.substr(1);
+    for (const auto& tool : {inspect, wrapped, flat}) {
+        for (const std::string start : {"{", R"({"stream":true,)"}) {
+            reply("plan</think><tool_call>inspect<arg_key>function</arg_key><arg_value>123</arg_value>"
+                  "<arg_key>line</arg_key><arg_value>42</arg_value><arg_key>trace</arg_key><arg_value>false</arg_value></tool_call>");
+            const auto r = post("/v1/chat/completions", start + R"("tools":[)" + tool + "]," + ask);
+            CHECK(has(tok.decode(g_prompt), "<tools>\n" + (tool == wrapped ? inspect : tool) + "\n</tools>"), "lost tool schema");
+            CHECK(joined(r, "arguments") == R"({"function":"123","line":42,"trace":false})",
+                  "wrong argument types: %s", joined(r, "arguments").c_str());
+        }
+    }
+
     reply("plan</think>Looking." + call + call);
     std::string out = post("/v1/chat/completions", stream);
     CHECK(joined(out, "reasoning_content") == "plan" && joined(out, "content") == "Looking.", "text was: %s", joined(out, "content").c_str());
