@@ -1660,9 +1660,12 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
             let (mut choice, mut usage, mut text) = (Value::Null, Value::Null, String::new());
             for v in frames.map(|d| serde_json::from_str::<Value>(d).unwrap()) {
                 if let Some(c) = v["choices"].get(0) {
+                    assert!(v["usage"].is_null(), "{body}");
                     text.push_str(c["text"].as_str().unwrap());
                     choice = c.clone();
                 } else {
+                    assert_eq!(v["choices"], json!([]));
+                    assert!(usage.is_null() && v["usage"].is_object(), "{body}");
                     usage = v["usage"].clone();
                 }
             }
@@ -1676,9 +1679,17 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
         assert_eq!(echoed["text"], format!("Once upon{plain}"), "stream={stream}");
         assert_eq!(run(json!({}), stream).await.0["text"], plain);
     }
-    for max_tokens in [0, 1] {
-        let req = json!({"echo": true, "logprobs": 1, "max_tokens": max_tokens});
-        assert_eq!(run(req.clone(), true).await, run(req, false).await);
+    for mut req in [
+        json!({}),
+        json!({"echo": true, "logprobs": 1, "max_tokens": 0}),
+        json!({"echo": true, "logprobs": 1, "max_tokens": 1}),
+    ] {
+        let expected = run(req.clone(), false).await;
+        assert_eq!(run(req.clone(), true).await, expected);
+        req["stream_options"] = json!({"include_usage": true});
+        assert_eq!(run(req.clone(), true).await, expected);
+        req["stream_options"] = json!({"include_usage": false});
+        assert_eq!(run(req, true).await, (expected.0, Value::Null));
     }
     drv.shutdown();
 }

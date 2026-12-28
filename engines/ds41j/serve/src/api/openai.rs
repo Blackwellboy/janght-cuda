@@ -785,6 +785,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         }
     }
 
+    let include_usage = val["stream_options"]["include_usage"].as_bool().unwrap_or(true);
     let echo = match parse_bool_field(root, "echo", false) {
         Ok(b) => b,
         Err(e) => {
@@ -995,8 +996,12 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     if let Some(o) = chunk.as_object_mut() {
                         o.shift_remove("usage");
                     }
-                    usage["choices"] = json!([]);
-                    let frames = format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+                    let frames = if include_usage {
+                        usage["choices"] = json!([]);
+                        format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+                    } else {
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                    };
                     if write_sse_headers(stream).await.is_ok() {
                         let _ = write_sse_frame(stream, frames.as_bytes()).await;
                     }
@@ -1317,24 +1322,26 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         return;
     }
 
-    let usage_chunk = json!({
-        "id": cmpl_id,
-        "object": "text_completion",
-        "created": created,
-        "model": model,
-        "choices": [],
-        "usage": {
-            "prompt_tokens": prompt_len,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_len + completion_tokens,
-            "prompt_tokens_details": { "cached_tokens": cached_tokens },
+    if include_usage {
+        let usage_chunk = json!({
+            "id": cmpl_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_len,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_len + completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": cached_tokens },
+            }
+        });
+        if write_sse_frame(stream, format!("data: {usage_chunk}\n\n").as_bytes())
+            .await
+            .is_err()
+        {
+            return;
         }
-    });
-    if write_sse_frame(stream, format!("data: {usage_chunk}\n\n").as_bytes())
-        .await
-        .is_err()
-    {
-        return;
     }
 
     let _ = write_sse_frame(stream, b"data: [DONE]\n\n").await;
