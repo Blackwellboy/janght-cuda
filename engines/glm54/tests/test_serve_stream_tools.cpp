@@ -224,6 +224,36 @@ int main() {
         CHECK(has(out, "\"finish_reason\":\"length\"") && !has(out, "\"finish_reason\":\"stop\""), "cut reply is not marked as length");
     }
 
+    // A closing tool tag cannot complete a missing argument. Keep all of the
+    // unfinished call as text, even when the first argument was complete.
+    const std::string first = "<arg_key>n</arg_key><arg_value>5";
+    const std::string second = "<arg_key>all</arg_key><arg_value>true";
+    for (bool streaming : {false, true}) {
+        const std::string start = streaming ? R"({"stream":true,)" : "{";
+        for (const auto& broken : {first, first + "</arg_value>" + second, first + second + "</arg_value>"}) {
+            const auto text = "Before<tool_call>f" + broken + "</tool_call>After";
+            reply("plan</think>" + text);
+            out = post("/v1/chat/completions", start + oai + ask);
+            CHECK(joined(out, "content") == text && !has(out, "tool_calls") && has(out, R"("finish_reason":"stop")"),
+                  "Chat returned an incomplete call");
+            out = post("/v1/messages", start + anth + ask);
+            CHECK(joined(out, "text") == text && !has(out, "tool_use") && has(out, R"("stop_reason":"end_turn")"),
+                  "Messages returned an incomplete call");
+            reply(text);
+            out = post("/v1/responses", resp + (streaming ? R"(,"stream":true})" : "}"));
+            CHECK(joined(out, "output_text") == text && !has(out, "function_call"), "Responses returned an incomplete call");
+            if (streaming) CHECK(joined(out, "delta") == text, "Responses deltas lost an incomplete call");
+        }
+        reply("</think><tool_call>f<arg_key>text</arg_key><arg_value>Use <arg_key> here</arg_value></tool_call>");
+        out = post("/v1/chat/completions", start + oai + ask);
+        CHECK(joined(out, "arguments") == R"({"text":"Use <arg_key> here"})", "literal tag in a string");
+        const auto unfinished = "<tool_call>f" + first + "</tool_call>";
+        reply("</think><tool_call>g</tool_call>" + unfinished + "<tool_call>f" + first + "</arg_value></tool_call>");
+        out = post("/v1/chat/completions", start + oai + ask);
+        CHECK(joined(out, "content") == unfinished && joined(out, "name") == "gf" &&
+              joined(out, "arguments") == R"({}{"n":5})", "complete calls around an incomplete one changed");
+    }
+
     // /v1/responses: calls are items of their own, never answer text.
     auto deltas = [&](const char* type) {
         std::string all, part;
@@ -320,6 +350,49 @@ int main() {
             }
             CHECK(events >= 2, "%s: %zu events", id.c_str(), events);
             ++n;
+        }
+    }
+    // An object choice applies both to the prompt and to what the client can call.
+    for (bool streaming : {false, true}) {
+        const std::string start = streaming ? R"({"stream":true,)" : "{";
+        for (const std::string path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+            const bool chat = has(path, "chat"), messages = has(path, "messages");
+            const std::string end = chat || messages ? ask : R"("input":"hi"})";
+            const std::string choices = chat ?
+                R"("tools":[{"type":"function","function":{"name":"list"}},{"type":"function","function":{"name":"read"}}],)" :
+                messages ? R"("tools":[{"name":"list","input_schema":{"type":"object"}},{"name":"read","input_schema":{"type":"object"}}],)" :
+                R"("tools":[{"type":"function","name":"list"},{"type":"function","name":"read"}],)";
+            const std::string choose = chat ? R"("tool_choice":{"type":"function","function":{"name":"read"}},)" :
+                messages ? R"("tool_choice":{"type":"tool","name":"read"},)" : R"("tool_choice":{"type":"function","name":"read"},)";
+            const std::string other = "<tool_call>list</tool_call>";
+            auto selected = call;
+            if (!streaming) selected.replace(selected.find("read"), 4, " read \n");
+            reply((chat ? "plan</think>" : "") + other + selected);
+            out = post(path, start + (streaming ? choose + choices : choices + choose) + end);
+            const auto prompt = tok.decode(g_prompt);
+            CHECK(has(prompt, "You MUST call") && has(prompt, "read") && !has(prompt, "list"),
+                  "%s offered other tools", path.c_str());
+            CHECK(has(out, R"("name":"read")") && !has(out, R"("name":"list")"), "%s called another tool", path.c_str());
+            CHECK(joined(out, chat ? "content" : messages ? "text" : "output_text") == other,
+                  "%s lost the other call's text", path.c_str());
+            if (streaming && !chat && !messages)
+                CHECK(deltas("response.output_text.delta") == other, "wrong tool in Responses deltas");
+            g_prompt.clear();
+            auto unknown = choose;
+            unknown.replace(unknown.find("read"), 4, "missing");
+            out = post(path, start + unknown + choices + end);
+            CHECK(has(out, "400 Bad Request") && g_prompt.empty(), "%s accepted an unavailable tool", path.c_str());
+            if (messages) {
+                const std::string off = R"("tool_choice":{"type":"none"},)";
+                reply((streaming ? "plan</think>Example " : "Example ") + call + "END");
+                out = post(path, start + (streaming ? choices + off + R"("thinking":{"type":"enabled","budget_tokens":1024},"max_tokens":2048,)" : off + choices) + R"("stop_sequences":["END"],)" + ask);
+                CHECK(!has(tok.decode(g_prompt), "<tools>") && !has(out, "tool_use") && joined(out, "text") == "Example " + call,
+                      "Messages ignored none");
+                if (streaming) CHECK(joined(out, "thinking") == "plan", "Messages lost thinking");
+                reply(call);
+                out = post(path, start + choices + R"("tool_choice":{"type":"auto"},)" + ask);
+                CHECK(has(tok.decode(g_prompt), "You may call") && has(out, "tool_use"), "Messages auto changed");
+            }
         }
     }
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);

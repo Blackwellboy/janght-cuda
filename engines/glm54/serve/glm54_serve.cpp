@@ -1358,6 +1358,7 @@ struct ParsedReq {
     std::vector<std::string> stop_sequences;
     bool text_only = false;
     bool require_tool = false;
+    std::string chosen_tool;
     std::string prompt; // for /v1/completions
     bool prompt_batch = false;
     std::string reasoning_effort = "max";
@@ -1437,6 +1438,40 @@ static bool read_num_in(const std::string& s, size_t i, double lo, double hi, fl
     return true;
 }
 
+// Chat nests the name under function. Responses and Messages put it next to type.
+static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, bool messages = false) {
+    const size_t start = i;
+    skip_jval(body, i);
+    json_fsm::detail::JsonValue choice;
+    if (!json_fsm::detail::JsonParser(body.substr(start, i - start)).parse(choice)) return;
+    const auto* type = choice.find("type");
+    if (!type) return;
+    if (messages && type->sval == "none") r.text_only = true;
+    if (type->sval != (messages ? "tool" : "function")) return;
+    const auto* fn = choice.find("function");
+    const auto* name = (fn ? fn : &choice)->find("name");
+    if (!name || name->kind != json_fsm::detail::JsonValue::kString || name->sval.empty())
+        r.bad_setting = "tool_choice needs a tool name";
+    else r.chosen_tool = name->sval;
+}
+
+// Wait until both fields have been read, in either order.
+static void select_tool(ParsedReq& r) {
+    if (r.text_only) r.tools_json.clear();
+    if (r.chosen_tool.empty()) return;
+    for (const auto& raw : r.tools_json) {
+        json_fsm::detail::JsonValue tool;
+        if (!json_fsm::detail::JsonParser(raw).parse(tool)) continue;
+        const auto* name = tool.find("name");
+        if (name && name->sval == r.chosen_tool) {
+            r.tools_json = {raw};
+            r.require_tool = true;
+            return;
+        }
+    }
+    r.bad_setting = "tool_choice names a tool not in tools";
+}
+
 static ParsedReq parse_openai_req(const std::string& body) {
     ParsedReq r{};
     r.sp = default_sample_params();
@@ -1494,6 +1529,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
             size_t beg = i;
             skip_jval(body, i);
             parse_response_format_obj(body.substr(beg, i - beg), r.response_format);
+        } else if (k == "tool_choice" && i < body.size() && body[i] == '{') {
+            read_tool_choice(body, i, r);
         } else if (k == "messages" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
@@ -1593,7 +1630,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
-    if (r.text_only) r.tools_json.clear();
+    select_tool(r);
     return r;
 }
 
@@ -1695,6 +1732,8 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     }
                 }
             }
+        } else if (k == "tool_choice" && i < body.size() && body[i] == '{') {
+            read_tool_choice(body, i, rr.base);
         } else if (k == "input") {
             if (i < body.size() && body[i] == '"') {
                 std::string s;
@@ -1772,7 +1811,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
-    if (rr.base.text_only) rr.base.tools_json.clear();
+    select_tool(rr.base);
     return rr;
 }
 
@@ -1815,6 +1854,8 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
             std::string tobj = body.substr(beg, i - beg);
             if (tobj.find("\"enabled\"") != std::string::npos) r.enable_thinking = true;
             else if (tobj.find("\"disabled\"") != std::string::npos) r.enable_thinking = false;
+        } else if (k == "tool_choice" && i < body.size() && body[i] == '{') {
+            read_tool_choice(body, i, r, true);
         } else if (k == "messages" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
@@ -1914,6 +1955,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
+    select_tool(r);
     if (!system_text.empty()) {
         r.messages.insert(r.messages.begin(), ChatMsg{"system", std::move(system_text)});
     }
@@ -2099,9 +2141,15 @@ static std::string arg_json(const std::vector<std::string>& tools, const std::st
     return "\"" + json_escape(val) + "\"";
 }
 
+static std::string tool_name(const std::string& text, size_t start, size_t end) {
+    std::string name;
+    append_stripped(name, text, start, end);
+    return name;
+}
+
 // Parse <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call> blocks from assistant content
 static void split_reasoning_and_tools(
-    const std::string& raw, bool started_in_think, const std::vector<std::string>& tools,
+    const std::string& raw, bool started_in_think, const ParsedReq& req,
     std::string& reasoning, std::string& content,
     std::vector<std::pair<std::string, std::string>>& tool_calls,
     std::vector<size_t>* call_offsets = nullptr)
@@ -2129,8 +2177,12 @@ static void split_reasoning_and_tools(
         if (end_tc == std::string::npos) { content += body.substr(tc); break; }
         std::string inner = body.substr(tc + 11, end_tc - (tc + 11));
         size_t first_key = inner.find("<arg_key>");
-        std::string fname = inner.substr(0, first_key);
-        while (!fname.empty() && (fname.back() == ' ' || fname.back() == '\n' || fname.back() == '\r')) fname.pop_back();
+        const std::string fname = tool_name(inner, 0, std::min(first_key, inner.size()));
+        if (!req.chosen_tool.empty() && fname != req.chosen_tool) {
+            content.append(body, tc, end_tc + 12 - tc);
+            pos = end_tc + 12;
+            continue;
+        }
         std::string args = "{";
         size_t kp = first_key;
         bool first_arg = true;
@@ -2141,12 +2193,21 @@ static void split_reasoning_and_tools(
             size_t vb = inner.find("<arg_value>", ke + 10);
             if (vb == std::string::npos) break;
             size_t ve = inner.find("</arg_value>", vb + 11);
-            if (ve == std::string::npos) break;
+            const size_t next = inner.find("<arg_key>", kp + 9);
+            // Do not borrow the next argument's value or closing tag.
+            if (ve == std::string::npos || next < vb ||
+                (next < ve && inner.find("<arg_value>", next + 9) < ve)) break;
             std::string av = inner.substr(vb + 11, ve - (vb + 11));
             if (!first_arg) args += ",";
             first_arg = false;
-            args += "\"" + json_escape(ak) + "\":" + arg_json(tools, fname, ak, av);
+            args += "\"" + json_escape(ak) + "\":" + arg_json(req.tools_json, fname, ak, av);
             kp = inner.find("<arg_key>", ve + 12);
+        }
+        if (kp != std::string::npos) {
+            // A key without a complete value invalidates the entire call.
+            content.append(body, tc, end_tc + 12 - tc);
+            pos = end_tc + 12;
+            continue;
         }
         args += "}";
         if (call_offsets) call_offsets->push_back(content.size());
@@ -2180,7 +2241,7 @@ static std::string function_call_item(const std::string& rid, size_t k, const st
 }
 
 // Takes the text to show out of `held`: finished <tool_call> blocks are left out, what may still become one waits unless `last`.
-static std::string take_plain_text(std::string& held, bool last) {
+static std::string take_plain_text(std::string& held, bool last, const ParsedReq& req) {
     static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
     std::string out;
     while (!held.empty()) {
@@ -2199,6 +2260,11 @@ static std::string take_plain_text(std::string& held, bool last) {
             if (last) { out += held; held.clear(); }
             break;
         }
+        // Use the same completeness check as the final response. Argument
+        // types are irrelevant here, only the text is sent in these deltas.
+        std::string unused;
+        std::vector<std::pair<std::string, std::string>> calls;
+        split_reasoning_and_tools(held.substr(0, end + kClose.size()), false, req, unused, out, calls);
         held.erase(0, end + kClose.size());
     }
     return out;
@@ -2262,7 +2328,7 @@ static NonStreamResult run_non_streaming(
     const std::vector<int32_t>& prompt_ids,
     const glm54_sample_params_t& sp,
     bool started_in_think,
-    const std::vector<std::string>* tools, // null: do not look for tool calls
+    const ParsedReq* req, // null: do not look for tool calls
     const std::vector<std::string>& stop_sequences,
     json_fsm::JsonFsmSession* fsm_session,
     int client_fd)
@@ -2273,7 +2339,7 @@ static NonStreamResult run_non_streaming(
     void* mask_ctx = fsm_session;
 
     // The incremental path can separate reasoning without interpreting tool tags.
-    if (stop_sequences.empty() && (tools || !started_in_think)) {
+    if (stop_sequences.empty() && (req || !started_in_think)) {
         struct SimpleCtx {
             std::vector<int32_t> out_ids;
             ActivePrefillGuard* guard;
@@ -2290,8 +2356,8 @@ static NonStreamResult run_non_streaming(
         res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
         std::string raw = tok.decode(sctx.out_ids, true);
         std::string text = take_utf8(raw, true);
-        if (tools) {
-            split_reasoning_and_tools(text, started_in_think, *tools, res.reasoning, res.content, res.tool_calls, &res.call_offsets);
+        if (req) {
+            split_reasoning_and_tools(text, started_in_think, *req, res.reasoning, res.content, res.tool_calls, &res.call_offsets);
         } else {
             res.content = std::move(text);
         }
@@ -2358,9 +2424,9 @@ static NonStreamResult run_non_streaming(
     res.matched_stop = sctx.matcher.matched();
     res.ended_with_eos = sctx.ended_eos;
     res.reasoning = std::move(sctx.reasoning);
-    if (tools) {
+    if (req) {
         std::string dummy_r;
-        split_reasoning_and_tools(sctx.content_raw, false, *tools, dummy_r, res.content, res.tool_calls, &res.call_offsets);
+        split_reasoning_and_tools(sctx.content_raw, false, *req, dummy_r, res.content, res.tool_calls, &res.call_offsets);
     } else {
         res.content = std::move(sctx.content_raw);
     }
@@ -2656,6 +2722,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
                 std::string rid;
+                const ParsedReq& req;
                 bool in_think;
                 bool client_gone;
                 bool ended_eos;
@@ -2672,7 +2739,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     full_content += piece;
                     if (text_only) return piece;
                     held += piece;
-                    return take_plain_text(held, last);
+                    return take_plain_text(held, last, req);
                 }
 
                 // Place of the message in the finished response: behind the reasoning, if there was any.
@@ -2696,7 +2763,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                           "\"text\":\"\",\"annotations\":[]}}\n\n";
                     return pacer->send_event(ev, false);
                 }
-            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}, rr.base.text_only};
+            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}, rr.base.text_only};
             sctx.stop_matcher.reset(rr.base.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2778,7 +2845,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string dummy_r, clean_content;
                 std::vector<std::pair<std::string, std::string>> tcs;
                 if (rr.base.text_only) clean_content = std::move(sctx.full_content);
-                else split_reasoning_and_tools(sctx.full_content, false, rr.base.tools_json, dummy_r, clean_content, tcs);
+                else split_reasoning_and_tools(sctx.full_content, false, rr.base, dummy_r, clean_content, tcs);
                 const bool cut_len = (!sctx.stop_matcher.hit() && !sctx.ended_eos &&
                                       static_cast<int>(st.generated_tokens) >= rr.base.sp.max_tokens);
                 const std::string status = cut_len ? "incomplete" : "completed";
@@ -2827,7 +2894,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
-                rr.base.text_only ? nullptr : &rr.base.tools_json, rr.base.stop_sequences, fsm_session.get(), cfd);
+                rr.base.text_only ? nullptr : &rr.base, rr.base.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2902,7 +2969,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
-                const std::vector<std::string>* tools;
+                const ParsedReq* req;
                 std::string mid;
                 bool in_think;
                 bool client_gone;
@@ -2917,7 +2984,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string think_buf;
                 std::string held;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, mid, pr.enable_thinking, false, false, false,
+            } sctx{&pacer, &prefill_guard, &tok, &pr, mid, pr.enable_thinking, false, false, false,
                    false, false, 0, 0, 0, {}, {}, {}, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
@@ -2986,9 +3053,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 // Emit each stretch of text before the call that follows it.
                 // The stop matcher can release a whole call and more text together.
                 while (!ctx->held.empty()) {
-                    const bool flush_all = fin || did_stop;
+                    const bool flush_all = ctx->req->text_only || fin || did_stop;
                     static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
-                    size_t at = ctx->held.find(kOpen);
+                    size_t at = ctx->req->text_only ? std::string::npos : ctx->held.find(kOpen);
                     const size_t end = ctx->held.find(kClose, at);
                     if (at == std::string::npos) {
                         at = ctx->held.size();
@@ -2999,6 +3066,14 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         at = ctx->held.size(); // unfinished call stays text
                     }
 
+                    std::vector<std::pair<std::string, std::string>> ready_tcs;
+                    size_t consumed = at;
+                    if (end != std::string::npos) {
+                        consumed = end + kClose.size();
+                        std::string dummy_r, dummy_c;
+                        split_reasoning_and_tools(ctx->held.substr(at, consumed - at), false, *ctx->req, dummy_r, dummy_c, ready_tcs);
+                        if (ready_tcs.empty()) at = consumed;
+                    }
                     if (at) {
                         if (!ctx->text_block_open) {
                             std::string open_ev =
@@ -3014,11 +3089,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         if (!ctx->pacer->send_event(delta_ev, false)) { ctx->client_gone = true; return 1; }
                     }
 
-                    if (end == std::string::npos) { ctx->held.erase(0, at); break; }
-                    std::string dummy_r, dummy_c;
-                    std::vector<std::pair<std::string, std::string>> ready_tcs;
-                    split_reasoning_and_tools(ctx->held.substr(at, end + kClose.size() - at), false, *ctx->tools, dummy_r, dummy_c, ready_tcs);
-                    ctx->held.erase(0, end + kClose.size());
+                    ctx->held.erase(0, consumed);
+                    if (end == std::string::npos) break;
                     for (const auto& tc : ready_tcs) {
                         if (ctx->text_block_open) {
                             std::string close_ev =
@@ -3090,7 +3162,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
         } else {
             NonStreamResult res = run_non_streaming(
-                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, &pr.tools_json, pr.stop_sequences, nullptr, cfd);
+                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, pr.text_only ? nullptr : &pr, pr.stop_sequences, nullptr, cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -3221,7 +3293,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
-                const std::vector<std::string>* tools;
+                const ParsedReq* req;
                 std::string cid;
                 std::string model;
                 bool text_only = false;
@@ -3232,7 +3304,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, cid, model_name, pr.text_only, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
+            } sctx{&pacer, &prefill_guard, &tok, &pr, cid, model_name, pr.text_only, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -3289,9 +3361,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                                 if (flush_tools) { c_part += ctx->held; ctx->held.clear(); }
                                 break;
                             }
-                            std::string reasoning, content;
+                            std::string reasoning;
                             std::vector<std::pair<std::string, std::string>> tcs;
-                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->tools, reasoning, content, tcs);
+                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->req, reasoning, c_part, tcs);
                             ctx->held.erase(0, end + kClose.size());
                             for (const auto& tc : tcs) {
                                 if (!calls.empty()) calls += ",";
@@ -3351,7 +3423,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
-                is_chat && !pr.text_only ? &pr.tools_json : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
+                is_chat && !pr.text_only ? &pr : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
                           engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
