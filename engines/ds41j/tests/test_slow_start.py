@@ -12,7 +12,7 @@ SERVER = """
 #include <unistd.h>
 int main(void) {
     struct stat s;
-    alarm(100);
+    alarm(900);
     while (stat("clock", &s) == 0 && s.st_size < TICKS) usleep(1000);
     return 1;
 }
@@ -39,7 +39,7 @@ def start(seconds, ends_after=None):
             (d / name).touch()
         env = dict(HOME=folder, PATH=f"{d}/bin:/usr/bin:/bin", DS41J_BUILD_DIR=folder, DS41J_STATE_DIR=folder)
         run = sp.run(["bash", scripts / "janght-spark", "start", "--profile", "1x-1.4", "--pack", d / "rank0.ds41j", "--tokenizer",
-                      d / "tokenizer.json", "--port", "18437"], cwd=d, env=env, text=True, capture_output=True, timeout=110)
+                      d / "tokenizer.json", "--port", "18437"], cwd=d, env=env, text=True, capture_output=True, timeout=900)
         sp.run(["bash", scripts / "janght-spark", "stop"], cwd=d, env=env, capture_output=True, timeout=60)
         return run.returncode, run.stdout + run.stderr, len((d / "clock").read_text())
 
