@@ -1048,21 +1048,31 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     uint8_t* d_tmp_sc  = nullptr;
     size_t free_b = 0, tot_b = 0;
     if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) free_b = 0;
+    // Every expert layer in a validated pack uses the same exchange format.
+    // NVFP4 sends 976 bytes per token and JANG sends 3184. Use the pack version
+    // for a yes vote so ranks cannot start DP prefill with different row sizes.
+    const uint32_t version = layers[1].moe.exp_gu_kind == kExpNvfp4 ? kPackVersion : kPackVersionJang;
     const uint32_t my_ok = (free_b >= (14ULL << 30) || reclaimable_free_bytes(free_b) >= tot + dp_spare_bytes) &&
                            cudaMalloc(&d_dp_arena_, tot) == cudaSuccess &&
                            cudaMalloc(&d_tmp_fp8, max_tmp_fp8) == cudaSuccess &&
-                           cudaMalloc(&d_tmp_sc, max_tmp_sc) == cudaSuccess ? 1u : 0u;
+                           cudaMalloc(&d_tmp_sc, max_tmp_sc) == cudaSuccess ? version : 0u;
     if (!my_ok) (void)cudaGetLastError();
     uint32_t all_ok[comm::kMaxWorld]{};
     const bool voted = comm.allgather_small(&my_ok, all_ok, sizeof(uint32_t));
     int no_room = -1;
     for (int r = tp_world_ - 1; r >= 0; --r) if (!all_ok[r]) no_room = r;
-    if (!voted || no_room >= 0) {
+    const bool mixed = no_room < 0 && !std::all_of(all_ok, all_ok + tp_world_,
+                                                [version](uint32_t v) { return v == version; });
+    if (!voted || no_room >= 0 || mixed) {
         if (d_tmp_fp8) cudaFree(d_tmp_fp8);
         if (d_tmp_sc)  cudaFree(d_tmp_sc);
         if (d_dp_arena_) { cudaFree(d_dp_arena_); d_dp_arena_ = nullptr; }
         if (!voted) {
             if (err) *err = "DP-Prefill RAM check allgather failed";
+            return false;
+        }
+        if (mixed) {
+            if (err) *err = "DP-Prefill needs matching pack versions on all ranks (NVFP4 or JANG)";
             return false;
         }
         if (tp_rank_ == 0) {
