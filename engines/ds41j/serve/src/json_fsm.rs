@@ -1524,6 +1524,44 @@ impl BitmaskLruCache {
             any_allowed = true;
         }
 
+        // Many tokens start with the same byte or a space. Remember
+        // which bytes fail and which leave the entire branch set unchanged.
+        #[derive(Clone, Copy)]
+        enum Step { Reject, Unchanged, Advance }
+        let mut steps = [None; 256];
+        let mut next = Vec::new();
+        let free_key = matches!(fsm.branches.as_slice(), [br] if matches!(
+            br.stack.last(), Some(Frame::ObjectFreeKey { escaped: false, unicode_rem: 0, .. })
+        ));
+        let mut allows = |bytes: &[u8]| {
+            // Open keys collect their bytes, but plain text can neither
+            // close a key nor start an escape. Actual generation still feeds every byte.
+            if free_key && bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                return true;
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                let step = steps[b as usize].get_or_insert_with(|| {
+                    next.clear();
+                    for br in &fsm.branches {
+                        step_branch(&fsm.schema, br, b, &mut next);
+                    }
+                    if next.is_empty() {
+                        Step::Reject
+                    } else if next == fsm.branches {
+                        Step::Unchanged
+                    } else {
+                        Step::Advance
+                    }
+                });
+                match step {
+                    Step::Reject => return false,
+                    Step::Unchanged => continue,
+                    Step::Advance => return fsm.can_advance_bytes(&bytes[i..]),
+                }
+            }
+            true
+        };
+
         for id in 0..vocab_size {
             let Some((bytes, is_special)) = tok.token_bytes(id as i32) else {
                 continue;
@@ -1531,7 +1569,7 @@ impl BitmaskLruCache {
             if is_special || bytes.is_empty() {
                 continue;
             }
-            if fsm.can_advance_bytes(bytes) {
+            if allows(bytes) {
                 bits[id >> 6] |= 1u64 << (id & 63);
                 any_allowed = true;
             }
