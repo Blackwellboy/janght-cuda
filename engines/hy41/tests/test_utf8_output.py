@@ -9,6 +9,7 @@ ASK = {"messages": [{"role": "user", "content": "q"}], "max_tokens": 200}
 def test_streams():
     with Server(REPLY, [*TEXT.encode(), EOS]) as s:
         deltas = [d["choices"][0]["delta"] for d in s.stream("/v1/chat/completions", ASK)]
+        assert deltas[0].get("role") == "assistant"
         assert "".join(d.get("reasoning_content", "") for d in deltas) == TEXT, deltas
         assert "".join(d.get("content", "") for d in deltas) == TEXT, deltas
         got = s.stream("/v1/completions", {"prompt": "q"})
