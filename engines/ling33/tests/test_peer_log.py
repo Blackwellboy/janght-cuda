@@ -29,13 +29,21 @@ with tempfile.TemporaryDirectory() as tmp:
     state = home / ".ling33spark"
     (home / "peer").mkdir()
     pack = home / "my pack"
-    pack.mkdir()
-    header = struct.pack("<Q6I3Q", 0x3333474E494C4A47, 1, 0, 2, 0, 1, 0, 4096, 0, 4096)
-    (pack / "rank0.ling33").write_bytes(header.ljust(4096, b"\0"))
+    (pack / "peer").mkdir(parents=True)
+
+    def write_rank(rank, draft):
+        header = struct.pack("<Q6I3Q", 0x3333474E494C4A47, 1, rank, 2, draft, 1, 0, 4096, 0, 4096)
+        folder = pack / "peer" if rank else pack
+        (folder / f"rank{rank}.ling33").write_bytes(header.ljust(4096, b"\0"))
+
+    write_rank(0, True)
+    write_rank(1, True)
     (pack / "tokenizer.json").write_text("{}")
     for name, body in {
         "ssh": r'''[[ ! -e "$HOME/offline" ]] || exit 255
+echo "Welcome back"
 cmd=${!#}
+cmd=${cmd//rank1.ling33/peer\/rank1.ling33}
 exec bash -c "${cmd//.ling33spark/peer\/.ling33spark}"''',
         "pkill": "exit 0",
         "ling33_worker": "echo ready",
@@ -64,6 +72,12 @@ exec bash -c "${cmd//.ling33spark/peer\/.ling33spark}"''',
     try:
         run(*start)
         old = pid.read_text()
+        # Only the first half has had the drafter added. Keep the old server up.
+        write_rank(1, False)
+        assert "rank1.ling33" in run("restart", ok=False)
+        assert pid.read_text() == old
+        run("status")
+        write_rank(1, True)
         offline.touch()
         assert "peer" in run("restart", ok=False)
         assert pid.read_text() == old
@@ -80,6 +94,13 @@ exec bash -c "${cmd//.ling33spark/peer\/.ling33spark}"''',
         assert "rank1.log" in run(*start, ok=False)
         assert not pid.exists()
         log.rmdir()
+        write_rank(1, False)
+        assert "rank1.ling33" in run(*start, ok=False)
+        assert not pid.exists()
+        for flags in (("--no-dspark",), ("--draft-k", "0")):
+            run(*start, *flags)
+            run("stop")
+        write_rank(0, False)
         run(*start)
     finally:
         offline.unlink(missing_ok=True)
