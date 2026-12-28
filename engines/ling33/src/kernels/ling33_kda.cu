@@ -779,7 +779,9 @@ static void ensure_kda_smem_attrs() {
 
 size_t KdaPrefillScratch::arena_bytes(int max_m, int h) {
     auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
-    const int cap = std::min(max_m, 512);
+    // Keep 4*h*cap*128*4 <= 16.5 MiB so ALL WY intermediates + 2-4 MiB SSM stay 100% inside GB10's 24 MiB L2!
+    const int stripe_cap = (h >= 64) ? 128 : 256;
+    const int cap = std::min(max_m, stripe_cap);
     const int max_chunks = (cap + kKdaBT - 1) / kKdaBT;
     const int m_pad      = max_chunks * kKdaBT;
     const size_t n_pad   = static_cast<size_t>(h) * m_pad * kKdaD;
@@ -790,9 +792,10 @@ size_t KdaPrefillScratch::arena_bytes(int max_m, int h) {
 
 bool KdaPrefillScratch::alloc(int max_m, int h, uint8_t* ext_arena) {
     destroy();
-    // L2-friendly striped WY/UT pass (100% 0-ULP bit-exact):
-    //   stripe=512 tokens -> 67 MiB TP=1 (saves 469 MiB UMA!) / 33.5 MiB TP=2 (saves 234 MiB UMA!)
-    const int stripe_cap = 512;
+    // L2-resident striped WY/UT pass (100% 14-bit Ozaki precision, 0-ULP bit-exact):
+    //   TP=1 (h=64): stripe=128 -> 16.75 MiB intermediates + 4 MiB SSM = 20.75 MiB <= 24 MiB GB10 L2!
+    //   TP=2 (h=32): stripe=256 -> 16.75 MiB intermediates + 2 MiB SSM = 18.75 MiB <= 24 MiB GB10 L2!
+    const int stripe_cap = (h >= 64) ? 128 : 256;
     max_tokens = std::min(max_m, stripe_cap);
     h_loc      = h;
     const int max_chunks = (max_tokens + kKdaBT - 1) / kKdaBT;

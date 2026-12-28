@@ -2676,7 +2676,9 @@ void k_lmoe_pf_mxfp8_jangh(
     constexpr int WN_COLS  = BN / WN_WARPS;
     constexpr int WN_N8    = WN_COLS / 8;
     constexpr int W_ROWS   = BN / 32; // 2 (BN=64) or 4 (BN=128)
-    constexpr int NW       = 2 * BITS;
+    [[maybe_unused]] constexpr int NW = 2 * BITS;
+    constexpr bool USE_U2  = !PairMode || (BM == 32) || (BM == 64 && BN == 64);
+    using PwWord = std::conditional_t<USE_U2, uint2, uint32_t>;
 
     __shared__ alignas(16) uint8_t s_x[2][BM][BK];
     __shared__ alignas(16) uint8_t s_w[2][BN][BK];
@@ -2706,8 +2708,6 @@ void k_lmoe_pf_mxfp8_jangh(
     const int ql      = tid & 7;
     const int c16_ql  = ql >> 1;
     const int sub_ql  = ql & 1;
-    const int row_words = (K >> 5) * BITS;
-    const int K_blk   = K >> 5;
 
     uint32_t lut_u8 = 0u;
     if (lane < (1 << BITS)) {
@@ -2737,31 +2737,67 @@ void k_lmoe_pf_mxfp8_jangh(
         }
     };
 
-    auto prefetch_w = [&](const uint32_t* wp, int e, int col0, int k0, uint32_t pw[W_ROWS]) {
+    auto prefetch_w = [&](const uint32_t* wp, int e, int col0, int k0, PwWord pw[W_ROWS]) {
         const int w0_idx = (k0 >> 5) * BITS;
-        const bool ld = (ql < NW);
+        const int rw = (K >> 5) * BITS;
         const int r0 = qw * W_ROWS;
         const size_t er0 = static_cast<size_t>(e) * N + col0 + r0;
+        if constexpr (USE_U2) {
+            const bool ld = (ql < BITS);
 #pragma unroll
-        for (int j = 0; j < W_ROWS; ++j) {
-            pw[j] = (col0 + r0 + j < N && ld) ? ld_stream_u32(wp + (er0 + j) * row_words + w0_idx + ql) : 0u;
+            for (int j = 0; j < W_ROWS; ++j) {
+                if (col0 + r0 + j < N && ld) {
+                    const uint32_t* p = wp + (er0 + j) * rw + w0_idx + (ql << 1);
+                    uint2 v;
+                    asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+                    pw[j] = v;
+                } else {
+                    pw[j] = make_uint2(0u, 0u);
+                }
+            }
+        } else {
+            const bool ld = (ql < NW);
+#pragma unroll
+            for (int j = 0; j < W_ROWS; ++j) {
+                pw[j] = (col0 + r0 + j < N && ld) ? ld_stream_u32(wp + (er0 + j) * rw + w0_idx + ql) : 0u;
+            }
         }
     };
 
-    auto finish_w_row = [&](int wstage, int col0, int j, uint32_t mw_j) {
+    auto finish_w_row = [&](int wstage, int col0, int j, PwWord mw_j) {
         const int rr = qw * W_ROWS + j;
+        const int qwb = (qw & 3) << 3;
         uint32_t bits;
-        if constexpr (BITS == 4) {
-            bits = mw_j;
+        if constexpr (USE_U2) {
+            auto get_w = [&](int wi) -> uint32_t {
+                const int sl = qwb + (wi >> 1);
+                const uint32_t lo = __shfl_sync(0xFFFFFFFFu, mw_j.x, sl);
+                const uint32_t hi = __shfl_sync(0xFFFFFFFFu, mw_j.y, sl);
+                return (wi & 1) ? hi : lo;
+            };
+            if constexpr (BITS == 4) {
+                bits = get_w(ql);
+            } else {
+                const int rbit = ql * (8 * BITS);
+                const int rwi  = rbit >> 5;
+                const int rsh  = rbit & 31;
+                const uint32_t p0 = get_w(rwi);
+                const uint32_t p1 = (BITS == 3) ? get_w((rwi + 1) & 7) : 0u;
+                if constexpr (BITS == 2) bits = p0 >> rsh;
+                else                     bits = (rsh == 0) ? p0 : fshr_u32(p0, p1, rsh);
+            }
         } else {
-            const int rbit = ql * (8 * BITS);
-            const int rwi  = rbit >> 5;
-            const int rsh  = rbit & 31;
-            const int qwb  = (qw & 3) << 3;
-            const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, mw_j, qwb + rwi);
-            const uint32_t p1 = (BITS == 3) ? __shfl_sync(0xFFFFFFFFu, mw_j, qwb + ((rwi + 1) & 7)) : 0u;
-            if constexpr (BITS == 2) bits = p0 >> rsh;
-            else                     bits = (rsh == 0) ? p0 : fshr_u32(p0, p1, rsh);
+            if constexpr (BITS == 4) {
+                bits = mw_j;
+            } else {
+                const int rbit = ql * (8 * BITS);
+                const int rwi  = rbit >> 5;
+                const int rsh  = rbit & 31;
+                const uint32_t p0 = __shfl_sync(0xFFFFFFFFu, mw_j, qwb + rwi);
+                const uint32_t p1 = (BITS == 3) ? __shfl_sync(0xFFFFFFFFu, mw_j, qwb + ((rwi + 1) & 7)) : 0u;
+                if constexpr (BITS == 2) bits = p0 >> rsh;
+                else                     bits = (rsh == 0) ? p0 : fshr_u32(p0, p1, rsh);
+            }
         }
         if (col0 + rr < N) {
             const uint32_t qa = decode4_fp8(bits);
@@ -2855,7 +2891,7 @@ void k_lmoe_pf_mxfp8_jangh(
             if (tid < BM) {
                 const int xr = (tid < cnt) ? (PairMode ? s_tok[tid] : (start + tid)) : 0;
                 sA_sc[stage][tid] = (tid < cnt)
-                    ? __ldg(reinterpret_cast<const uint16_t*>(x_sc + static_cast<size_t>(xr) * K_blk + (k0 >> 5)))
+                    ? __ldg(reinterpret_cast<const uint16_t*>(x_sc + static_cast<size_t>(xr) * (K >> 5) + (k0 >> 5)))
                     : static_cast<uint16_t>(0x7F7Fu);
             }
         };
@@ -2877,8 +2913,8 @@ void k_lmoe_pf_mxfp8_jangh(
         constexpr int HALF_W = W_ROWS >> 1;
 
         if constexpr (PairMode) {
-            // Shared x_fp8 across Gate & Up in 1 K-loop using a single pw[W_ROWS] buffer (0 spills!)
-            uint32_t pw[W_ROWS];
+            // Shared x_fp8 across Gate & Up in 1 K-loop (0 spills!)
+            PwWord pw[W_ROWS];
             load_x(0, 0);
             prefetch_w(w0_packed, e, col0, 0, pw);
 #pragma unroll
@@ -2916,7 +2952,7 @@ void k_lmoe_pf_mxfp8_jangh(
                 }
             }
         } else {
-            uint32_t pw[W_ROWS];
+            PwWord pw[W_ROWS];
             load_x(0, 0);
             prefetch_w(w0_packed, e, col0, 0, pw);
 #pragma unroll

@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
     cfg.comm_cfg.rank = 0; cfg.comm_cfg.world_size = 1; cfg.comm_cfg.tcp_port = 29833;
 
     int max_tokens = 128;
-    int prefill_len = 0;
+    std::vector<int> prefill_lens;
     bool run_parity = true;
     bool run_nll = false;
     bool run_multiturn = false;
@@ -60,7 +60,12 @@ int main(int argc, char** argv) {
         else if (a == "--gid")          cfg.comm_cfg.gid_index = std::atoi(need("--gid"));
         else if (a == "--max-ctx")      cfg.max_seq_len = std::atoi(need("--max-ctx"));
         else if (a == "--max-tokens")   max_tokens = std::atoi(need("--max-tokens"));
-        else if (a == "--prefill-len")  prefill_len = std::atoi(need("--prefill-len"));
+        else if (a == "--prefill-len") {
+            for (const auto& s : split_csv(need("--prefill-len"))) {
+                int v = std::atoi(s.c_str());
+                if (v > 0) prefill_lens.push_back(v);
+            }
+        }
         else if (a == "--draft-k")      cfg.dspark_draft_k = std::atoi(need("--draft-k"));
         else if (a == "--conf-stop")    cfg.dspark_conf_stop = std::strtof(need("--conf-stop"), nullptr);
         else if (a == "--no-dspark")    cfg.enable_dspark = false;
@@ -161,12 +166,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 3. Cold Prefill + Warm Prefix Cache Replay Benchmark
-    if (prefill_len > 0) {
+    // 3. Cold Prefill + Full-Hit & Delta Warm Prefix Cache Replay Benchmarks
+    for (int prefill_len : prefill_lens) {
+        std::string hdr = "Benchmark cold prefill sequence target=" + std::to_string(prefill_len) + " tokens. ";
         std::string filler = "The quick brown fox jumps over the lazy dog while distributed consensus protocols verify every replicated state machine transition deterministically. ";
+        auto hids = tok.encode(hdr);
         auto fids = tok.encode(filler);
         std::vector<int32_t> long_ids;
         long_ids.reserve(prefill_len);
+        for (int32_t id : hids) {
+            long_ids.push_back(id);
+            if (static_cast<int>(long_ids.size()) >= prefill_len) break;
+        }
         while (static_cast<int>(long_ids.size()) < prefill_len) {
             for (int32_t id : fids) {
                 long_ids.push_back(id);
@@ -174,19 +185,24 @@ int main(int argc, char** argv) {
             }
         }
         SamplingParams sp; sp.max_tokens = 16; sp.temperature = 0.0f; sp.use_dspark = engine.has_dspark();
-        std::vector<int32_t> out1, out2;
-        StepTiming t1{}, t2{};
+        std::vector<int32_t> out1, out_hit, out2;
+        StepTiming t1{}, t_hit{}, t2{};
         engine.reset_sequence();
         if (!engine.generate(long_ids, sp, out1, &t1)) { engine.stop_workers(); return 1; }
         std::printf("[PREFILL COLD %d] pf=%.1f tok/s (ttft=%.1f ms) | dec=%.2f tok/s\n",
                     prefill_len, t1.prefill_tps, t1.ttft_ms, t1.decode_tps);
 
-        // Warm replay with 16-token follow-up turn!
+        // Exact 100% full-hit replay (0 prefill tokens -> instant checkpoint restore!)
+        if (!engine.generate(long_ids, sp, out_hit, &t_hit)) { engine.stop_workers(); return 1; }
+        std::printf("[PREFIX HIT   %d] cached=%d/%d | replay_ttft=%.2f ms | dec=%.2f tok/s\n",
+                    prefill_len, t_hit.cached_tokens, t_hit.prompt_tokens, t_hit.ttft_ms, t_hit.decode_tps);
+
+        // Warm delta replay with 9-token follow-up turn!
         auto follow = long_ids;
         auto q = tok.encode(" Summarize the main topic in one sentence.");
         follow.insert(follow.end(), q.begin(), q.end());
         if (!engine.generate(follow, sp, out2, &t2)) { engine.stop_workers(); return 1; }
-        std::printf("[PREFIX WARM  %d] cached=%d/%d | replay_ttft=%.2f ms | dec=%.2f tok/s\n",
+        std::printf("[PREFIX DELTA %d] cached=%d/%d | replay_ttft=%.2f ms | dec=%.2f tok/s\n",
                     prefill_len, t2.cached_tokens, t2.prompt_tokens, t2.ttft_ms, t2.decode_tps);
     }
 
