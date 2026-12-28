@@ -18,6 +18,12 @@ static cudaError_t fake_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess
 static cudaError_t fake_cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 static cudaError_t fake_cudaEventCreateWithFlags(cudaEvent_t*, unsigned) { return cudaSuccess; }
 static cudaError_t fake_cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
+static cudaError_t fake_cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { std::memset(p, v, n); return cudaSuccess; }
+static cudaError_t fake_cudaEventCreate(cudaEvent_t*) { return cudaSuccess; }
+static cudaError_t fake_cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
+static cudaError_t fake_cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
+static cudaError_t fake_cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) { *ms = 1.0f; return cudaSuccess; }
+template <class F> static cudaError_t fake_cudaFuncSetAttribute(F*, cudaFuncAttribute, int) { return cudaSuccess; }
 static const char* fake_cudaGetErrorString(cudaError_t) { return ""; }
 #define cudaMalloc fake_cudaMalloc
 #define cudaFree fake_cudaFree
@@ -28,6 +34,12 @@ static const char* fake_cudaGetErrorString(cudaError_t) { return ""; }
 #define cudaStreamWaitEvent fake_cudaStreamWaitEvent
 #define cudaEventCreateWithFlags fake_cudaEventCreateWithFlags
 #define cudaEventRecord fake_cudaEventRecord
+#define cudaMemsetAsync fake_cudaMemsetAsync
+#define cudaEventCreate fake_cudaEventCreate
+#define cudaEventDestroy fake_cudaEventDestroy
+#define cudaEventSynchronize fake_cudaEventSynchronize
+#define cudaEventElapsedTime fake_cudaEventElapsedTime
+#define cudaFuncSetAttribute fake_cudaFuncSetAttribute
 #define cudaGetErrorString fake_cudaGetErrorString
 #include "../src/muse_fp8_prefill.cu"
 
@@ -40,6 +52,10 @@ static std::vector<int> g_x; // what each GEMM read as X
 template <class F> static cudaKernel_t kernel(F* f) { return reinterpret_cast<cudaKernel_t>(f); }
 template <class T> static T arg(void** a, int i) { return *static_cast<T*>(a[i]); }
 
+static bool no_plan, reject;
+static cudaKernel_t fallback;
+static int retries;
+
 extern "C" {
 unsigned __cudaPushCallConfiguration(dim3, dim3, size_t, cudaStream_t) { return 0; }
 cudaError_t __cudaPopCallConfiguration(dim3*, dim3*, size_t*, void*) { return cudaSuccess; }
@@ -47,9 +63,16 @@ void** __cudaRegisterFatBinary(void*) { static void* h; return &h; }
 void __cudaRegisterFatBinaryEnd(void**) {}
 void __cudaUnregisterFatBinary(void**) {}
 char __cudaInitModule(void**) { return 0; }
-void __cudaRegisterFunction(void**, const char*, char*, const char*, int, uint3*, uint3*, dim3*, dim3*, int*) {}
+void __cudaRegisterFunction(void**, const char* host, char*, const char* name, int, uint3*, uint3*, dim3*, dim3*, int*) {
+    if (std::strstr(name, "k_row_fp8_fallback")) fallback = reinterpret_cast<cudaKernel_t>(const_cast<char*>(host));
+}
 cudaError_t __cudaGetKernel(cudaKernel_t* k, const void* f) { *k = reinterpret_cast<cudaKernel_t>(const_cast<void*>(f)); return cudaSuccess; }
 cudaError_t __cudaLaunchKernel(cudaKernel_t f, dim3, dim3, void** a, size_t, cudaStream_t) {
+    if (f == fallback) {
+        ++retries;
+        g_x.push_back(*arg<const int*>(a, 0));
+        *arg<int*>(a, 2) = 42;  // distinct from a stale output
+    }
     if (f == kernel(k_bf16_to_row_fp8_pad)) *arg<int*>(a, 1) = *arg<const int*>(a, 0);
     if (f == kernel(k_fp8_rescale_sandwich_to_fp8) && arg<bool>(a, 15)) *arg<int*>(a, 7) = kSandwich;
     if (f == kernel(k_fp8_fused_swiglu_to_row_fp8)) *arg<int*>(a, 5) = kAct;
@@ -59,14 +82,18 @@ cudaError_t __cudaLaunchKernel(cudaKernel_t f, dim3, dim3, void** a, size_t, cud
 cublasStatus_t cublasLtCreate(cublasLtHandle_t* h) { static int x; *h = reinterpret_cast<cublasLtHandle_t>(&x); return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t*, cublasComputeType_t, cudaDataType_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t, cublasLtMatmulDescAttributes_t, const void*, size_t) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t*, cudaDataType, uint64_t, uint64_t, int64_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t*) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t, cublasLtMatmulPreferenceAttributes_t, const void*, size_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t, cublasLtMatmulDesc_t, cublasLtMatrixLayout_t, cublasLtMatrixLayout_t, cublasLtMatrixLayout_t,
-    cublasLtMatrixLayout_t, cublasLtMatmulPreference_t, int, cublasLtMatmulHeuristicResult_t[], int* n) { *n = 1; return CUBLAS_STATUS_SUCCESS; }
+    cublasLtMatrixLayout_t, cublasLtMatmulPreference_t, int, cublasLtMatmulHeuristicResult_t[], int* n) { *n = no_plan ? 0 : 1; return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmul(cublasLtHandle_t, cublasLtMatmulDesc_t, const void*, const void*, cublasLtMatrixLayout_t, const void* x, cublasLtMatrixLayout_t,
-    const void*, const void*, cublasLtMatrixLayout_t, void*, cublasLtMatrixLayout_t, const cublasLtMatmulAlgo_t*, void*, size_t, cudaStream_t) {
+    const void*, const void*, cublasLtMatrixLayout_t, void* out, cublasLtMatrixLayout_t, const cublasLtMatmulAlgo_t*, void*, size_t, cudaStream_t) {
+    if (reject) return CUBLAS_STATUS_NOT_SUPPORTED;
+    *static_cast<int*>(out) = 42;
     g_x.push_back(*static_cast<const int*>(x)); return CUBLAS_STATUS_SUCCESS;
 }
 }
@@ -99,6 +126,38 @@ int main() {
         std::printf("%s M=%d: gate read %d, up read %d (want %d), down read %d (want %d)\n", right ? "ok  " : "FAIL", M,
                     ok ? g_x[5] : -1, ok ? g_x[6] : -1, kSandwich, ok ? g_x[7] : -1, kAct);
         fail += !right;
+    }
+    // A missing plan is cached. The raw projection must still produce its
+    // output on both ranks, even if the other rank has a working Lt plan.
+    for (int mode : {0, 1, 2}) {
+        no_plan = mode == 1;
+        reject = mode == 2;
+        const int m = 257;
+        // The plans are remembered per weight shape, so each mode has to look them up again.
+        fp8_state().plans.clear();
+        fp8_state().shape_algos.clear();
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            g_x.clear();
+            retries = 0;
+            fp8_prefill_invalidate_x_cache();
+            bool ok = fp8_prefill_qkva_overlapped(q, ag, k, v, norm, norm, norm, norm, norm, m, nullptr, &o);
+            ok = ok && fp8_prefill_linear_sandwich(o, attn, norm, norm, norm, norm, m, 1e-8f, 1e-5f, false, false, true, nullptr, &gate);
+            ok = ok && fp8_prefill_fused_gate_up_swiglu(gate, up, norm, act, m, false, false, nullptr, &down);
+            // Exercise each critical call even if an earlier shape failed.
+            *reinterpret_cast<int*>(fp8_state().d_c0) = -1;
+            Fp8PrefillRaw raw{};
+            const bool raw_ok = fp8_prefill_linear_raw(down, act, m, false, raw, nullptr, nullptr);
+            const bool written = raw_ok && raw.d_c0 && *reinterpret_cast<const int*>(raw.d_c0) == 42;
+            if (raw_ok) fp8_prefill_finish_raw(raw, nullptr, m, H, false, false, nullptr);
+            // Ordinary linear is also used for draft KV and its output is consumed unconditionally.
+            const bool kv_ok = fp8_prefill_linear(k, norm, norm, nullptr, m, 1, 0, false, false, nullptr);
+            ok = ok && written && kv_ok && retries == (mode ? 9 : 0) && g_x.size() == 9
+                && g_x[5] == kSandwich && g_x[6] == kSandwich && g_x[7] == kAct;
+            std::printf("%s %s pass %d, raw=%d KV=%d fallback launches=%d\n", ok ? "ok" : "FAIL",
+                        no_plan ? "missing plan" : reject ? "rejected plan" : "normal plan",
+                        repeat, written, kv_ok, retries);
+            fail += !ok;
+        }
     }
     return fail != 0;
 }
