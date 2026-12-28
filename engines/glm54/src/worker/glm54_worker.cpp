@@ -26,7 +26,13 @@ int main(int argc, char** argv) {
     std::string pack_path, dflash2_path, peers, verbs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        auto next = [&]() -> std::string { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "glm54_worker: missing argument for %s\n", a.c_str());
+                std::exit(1);
+            }
+            return argv[++i];
+        };
         if      (a == "--pack")       pack_path = next();
         else if (a == "--dflash2")    dflash2_path = next();
         else if (a == "--peers")      peers = next();
