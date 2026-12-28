@@ -56,11 +56,12 @@ for r in 0 1 2 3; do
   [[ -n "$host" ]] || continue
   if ! ssh -n -o StrictHostKeyChecking=no "$host" "
     http_pid=\$(cat $RUN_DIR/http.pid 2>/dev/null || true)
-    if [[ -n \$http_pid ]]; then kill \"\$http_pid\" 2>/dev/null || true; fi
+    # The number may belong to another program by now.
+    http_running() { [[ -n \$http_pid ]] && grep -qzx '.*/muse_http_server.py' /proc/\$http_pid/cmdline 2>/dev/null; }
+    if http_running; then kill \"\$http_pid\" 2>/dev/null || true; fi
     pkill -x muse_server 2>/dev/null || true
     pkill -x muse_worker 2>/dev/null || true
     running() { pgrep -x muse_server >/dev/null || pgrep -x muse_worker >/dev/null; }
-    http_running() { [[ -n \$http_pid && -e /proc/\$http_pid/exe ]]; }
     for _ in \$(seq 1 30); do running || http_running || break; sleep 0.1; done
     if http_running; then exit 1; fi
     if [[ -n \$http_pid && \$(cat $RUN_DIR/http.pid 2>/dev/null) == \"\$http_pid\" ]]; then rm -f $RUN_DIR/http.pid; fi

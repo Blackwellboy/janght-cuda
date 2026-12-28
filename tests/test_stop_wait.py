@@ -69,5 +69,19 @@ exec bash -c "${!#}"''',
             finally:
                 server.kill()
                 record.unlink(missing_ok=True)
+    # The recorded number can belong to another program by now. Leave that alone and forget the record.
+    stubborn = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('up', flush=True)\nsignal.pause()\n"
+    for other, code in (("ignores", stubborn), ("ends", stubborn.replace("SIG_IGN", "SIG_DFL"))):
+        with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE) as program:
+            try:
+                assert program.stdout.readline() == b"up\n"
+                record.write_text(str(program.pid))
+                result = subprocess.run(["bash", engine / "musespark", "stop", "--fleet", "one"],
+                                        cwd=root, env=env, text=True, capture_output=True, timeout=5)
+                if result.returncode or record.exists() or program.poll() is not None:
+                    failures.append((other, result.returncode, record.exists(), program.poll(), result.stderr))
+            finally:
+                program.kill()
+                record.unlink(missing_ok=True)
     assert not failures, failures
     print("Empty stop, delayed exit, last sleep and timeout passed for both fleets")
