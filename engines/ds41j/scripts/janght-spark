@@ -487,8 +487,9 @@ cmd_start() {
             esac
         done
         [[ -n "${own_listen}${own_port}" ]] && pass+=(--listen "${own_listen:-0.0.0.0}:${own_port:-8000}")
-        # These engines don't stop this one, and both don't fit in memory.
-        stop_replaced || return 1
+        # Both wrappers exec their start script. Only this launch should stop
+        # DS41J, after the other engine has checked its options and all four ranks.
+        if [[ "$CMD" == restart || "$CMD" == reload ]]; then export DS41J_SWITCH_PID=$$; fi
         if [[ "${profile}" == "4x-ergo" ]]; then
             [[ -n "${api_key}" ]] && export ERGO_API_KEY="${ERGO_API_KEY:-${api_key}}"
             exec "${REPO_ROOT}/engines/ergo/ergospark" up ${pass[@]+"${pass[@]}"}

@@ -43,6 +43,11 @@ for host in "$RANK0_SSH" "$RANK1_SSH" "$RANK2_SSH" "$RANK3_SSH"; do
   fi
 done
 
+# A profile switch needs the memory held by the old server.
+if [[ "${DS41J_SWITCH_PID:-}" == "$$" ]]; then
+  bash "$ROOT_DIR/../ds41j/scripts/janght-spark" stop
+fi
+
 echo "[k3spark] Syncing binaries & stopping any prior processes across 4 DGX Sparks..."
 SYNC_PIDS=()
 for r in 0 1 2 3; do
