@@ -686,13 +686,15 @@ void k_kda_wy_stage1(
     // Step 3: Invert 16x16 unit lower-triangular (I + A) in-place in s_T using Warp 0 only (0 CTA barriers!)
     if (d < 16) {
         for (int i = 2; i < bt; ++i) {
+            float acc = 0.0f;
             if (d < i) {
-                float acc = s_T[i * kKdaBT + d];
+                acc = s_T[i * kKdaBT + d];
                 for (int m = d + 1; m < i; ++m) {
                     acc = fmaf(s_T[i * kKdaBT + m], s_T[m * kKdaBT + d], acc);
                 }
-                s_T[i * kKdaBT + d] = acc;
             }
+            __syncwarp(0x0000FFFFu); // all lanes have read row i before any lane overwrites it
+            if (d < i) s_T[i * kKdaBT + d] = acc;
             __syncwarp(0x0000FFFFu);
         }
     }
