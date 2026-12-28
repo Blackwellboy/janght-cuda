@@ -20,6 +20,22 @@ def test_refused():
         assert s.prompts() == [], s.prompts()
 
 
+def test_one_choice_per_prompt():
+    for path, body in (("/v1/completions", {"prompt": "Say ok"}),
+                       ("/v1/chat/completions", {"messages": MSGS, "reasoning_effort": "none"})):
+        with Server([*b"ok", EOS]) as s:
+            for stream in (False, True):
+                for n in (2, 0, "2"):
+                    status, raw = s.request(path, dict(body, n=n, stream=stream))
+                    assert status == 400 and "n=1" in json.loads(raw)["error"]["message"], raw
+            assert s.prompts() == []
+            for opts in ({}, {"n": 1}, {"n": None}):
+                ask = {**body, **opts}
+                for reply in (s.post(path, ask), s.stream(path, ask)[-1]):
+                    choice, = reply["choices"]
+                    assert choice["index"] == 0 and choice["finish_reason"] == "stop", reply
+
+
 def test_still_answered():
     with Server([THINK_END, *b"ok", EOS]) as s:
         s.post("/v1/chat/completions", {"messages": MSGS})

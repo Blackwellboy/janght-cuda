@@ -989,6 +989,12 @@ static void handle_client(int cfd, ServerState& st) {
                   "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(why) + "\"}}");
     };
 
+    size_t n_pos = 0;
+    if ((is_chat || is_comp) && find_json_key(body, "n", n_pos) && body.compare(n_pos, 4, "null") != 0) {
+        float n;
+        if (!read_num_in(body, n_pos, 1, 1, n) || n != 1) return refuse("Only n=1 is supported");
+    }
+
     SamplingParams sp;
     if (is_resp) {
         sp.max_tokens = static_cast<int>(extract_json_num(body, "max_output_tokens",
