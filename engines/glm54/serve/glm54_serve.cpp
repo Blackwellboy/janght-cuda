@@ -2054,6 +2054,12 @@ static std::string arg_json(const std::vector<std::string>& tools, const std::st
             }
             const V* props = schema ? schema->find("properties") : nullptr;
             const V* param = props ? props->find(key.c_str()) : nullptr;
+            // A map can give its unnamed fields a type. A boolean only
+            // permits or forbids extra keys, and says nothing about their type.
+            if (!param && schema && !schema->find("patternProperties")) {
+                const V* extra = schema->find("additionalProperties");
+                if (extra && extra->kind == V::kObject) param = extra;
+            }
             if (!param) break;
             std::vector<std::string> types;
             schema_types(*param, *root, types);

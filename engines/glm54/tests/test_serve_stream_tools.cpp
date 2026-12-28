@@ -128,6 +128,31 @@ int main() {
     out = post("/v1/chat/completions", stream);
     CHECK(joined(out, "content") == "x<tool_call>read<arg_key>", "unfinished call lost: %s", joined(out, "content").c_str());
 
+    // A map can name a few fields and use one schema for all remaining keys.
+    const std::string counts = R"({"type":"object","properties":{"code":{"type":"string"}},
+        "additionalProperties":{"$ref":"#/$defs/Count"},"$defs":{"Count":{"type":"integer"}}})";
+    const std::string tally = "<tool_call>tally<arg_key>code</arg_key><arg_value>123</arg_value>"
+        "<arg_key>red</arg_key><arg_value>0</arg_value><arg_key>blue</arg_key><arg_value>42</arg_value></tool_call>";
+    const std::string totals = R"({"code":"123","red":0,"blue":42})";
+    for (const std::string start : {"{", R"({"stream":true,)"}) {
+        reply("plan</think>" + tally);
+        out = post("/v1/chat/completions", start + R"("tools":[{"type":"function","function":{"name":"tally","parameters":)" + counts + "}}]," + ask);
+        CHECK(joined(out, "arguments") == totals, "chat counts: %s", joined(out, "arguments").c_str());
+        reply(tally);
+        out = post("/v1/messages", start + R"("tools":[{"name":"tally","input_schema":)" + counts + "}]," + ask);
+        CHECK(has(out, "\"input\":" + totals) || joined(out, "partial_json") == totals, "messages counts");
+        out = post("/v1/responses", start + R"("input":"go","tools":[{"type":"function","name":"tally","parameters":)" + counts + "}]}");
+        CHECK(has(joined(out, "arguments"), totals), "responses counts: %s", joined(out, "arguments").c_str());
+    }
+    for (const char* extra : {"true", "false", R"({"type":"string"})"}) {
+        const std::string tool = std::string(R"({"name":"f","parameters":{"additionalProperties":)") + extra + "}}";
+        CHECK(arg_json({tool}, "f", "key", "[1]") == "\"[1]\"", "changed text with additionalProperties %s", extra);
+    }
+    const std::string flags = R"({"name":"f","parameters":{"type":"object","additionalProperties":{"type":"boolean"}}})";
+    CHECK(arg_json({flags}, "f", "a", "false") == "false", "boolean map without named fields");
+    const std::string mixed = R"({"name":"f","parameters":{"patternProperties":{"^id":{"type":"string"}},"additionalProperties":{"type":"integer"}}})";
+    CHECK(arg_json({mixed}, "f", "id1", "123") == "\"123\"", "pattern field treated as an extra key");
+
     // Arguments get the JSON type the tool's schema asks for; text stays text, also when it looks like a number.
     const std::string props = R"({"type":"object","properties":{"n":{"type":"integer"},"all":{"type":"boolean"},
         "opt":{"anyOf":[{"type":"number"},{"type":"null"}]},"list":{"type":"array","items":{"type":"string"}},
