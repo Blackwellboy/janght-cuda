@@ -299,14 +299,16 @@ static bool skip_jval(const std::string& s, size_t& i) {
 }
 
 // Text given as a string, a list of strings, or a list of parts like {"type":"text","text":"..."}. Anything else is skipped.
-static void parse_text(const std::string& s, size_t& i, std::string& out) {
+// Return the number of plain strings so completions can distinguish a batch from text parts.
+static size_t parse_text(const std::string& s, size_t& i, std::string& out) {
     out.clear();
-    if (i < s.size() && s[i] == '"') { parse_jstr(s, i, out); return; }
-    if (i >= s.size() || s[i] != '[') { skip_jval(s, i); return; }
+    if (i < s.size() && s[i] == '"') { parse_jstr(s, i, out); return 1; }
+    if (i >= s.size() || s[i] != '[') { skip_jval(s, i); return 0; }
     const size_t beg = i;
     skip_jval(s, i); // one past the closing bracket
     size_t p = beg + 1;
     std::string k, v;
+    size_t strings = 0;
     bool in_part = false;
     while (p < i) {
         skip_ws(s, p);
@@ -315,13 +317,14 @@ static void parse_text(const std::string& s, size_t& i, std::string& out) {
         if (s[p] == '}') { in_part = false; ++p; continue; }
         if (s[p] != '"') { const size_t at = p; skip_jval(s, p); if (p == at) ++p; continue; }
         if (!parse_jstr(s, p, k)) break;
-        if (!in_part) { out += k; continue; }
+        if (!in_part) { ++strings; out += k; continue; }
         skip_ws(s, p);
         if (p < i && s[p] == ':') ++p;
         skip_ws(s, p);
         if (k == "text" && p < i && s[p] == '"') { if (parse_jstr(s, p, v)) out += v; }
         else skip_jval(s, p);
     }
+    return strings;
 }
 
 static void parse_stop_field(const std::string& s, size_t& i, std::vector<std::string>& out) {
@@ -1356,6 +1359,7 @@ struct ParsedReq {
     bool text_only = false;
     bool require_tool = false;
     std::string prompt; // for /v1/completions
+    bool prompt_batch = false;
     std::string reasoning_effort = "max";
     bool stream = false;
     bool enable_thinking = true;
@@ -1442,7 +1446,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
 
         if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
         else if (k == "model")            parse_jstr(body, i, r.model);
-        else if (k == "prompt")           parse_text(body, i, r.prompt);
+        else if (k == "prompt")           r.prompt_batch = parse_text(body, i, r.prompt) > 1;
         else if (k == "reasoning_effort") { parse_jstr(body, i, r.reasoning_effort); if (r.reasoning_effort == "none") r.enable_thinking = false; }
         else if (k == "chat_template_kwargs") {
             const size_t beg = i;
@@ -3121,7 +3125,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     if (method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions")) {
         bool is_chat = (path == "/v1/chat/completions");
         ParsedReq pr = parse_openai_req(body);
-        if (is_chat && pr.messages.empty()) pr.bad_setting = "messages must be a non-empty array";
+        if (!is_chat && pr.prompt_batch) pr.bad_setting = "Send one prompt per request";
+        else if (is_chat && pr.messages.empty()) pr.bad_setting = "messages must be a non-empty array";
         else if (is_chat && pr.require_tool && pr.tools_json.empty())
             pr.bad_setting = "tool_choice required needs at least one tool";
         if (const std::string& bad = pr.bad_setting; !bad.empty()) {

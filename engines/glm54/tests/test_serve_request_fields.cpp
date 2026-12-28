@@ -181,8 +181,22 @@ int main() {
         CHECK(has(p, "<|user|>HELLO<|assistant|><think>") && !has(p, "</think>"), "%s turned thinking off: %s", f, p.c_str());
     }
 
-    p = prompt(R"({"prompt":["Once"," upon"],"max_tokens":7})", "/v1/completions");
-    CHECK(p == "Once upon" && g_sp.max_tokens == 7, "prompt list: '%s'", p.c_str());
+    for (const char* body : {R"({"prompt":"Once upon","max_tokens":7})",
+                             R"({"prompt":[ "Once upon" ],"max_tokens":7})",
+                             R"({"prompt":[{"text":"Once"},{"text":" upon"}],"max_tokens":7})"}) {
+        p = prompt(body, "/v1/completions");
+        CHECK(p == "Once upon" && g_sp.max_tokens == 7, "single prompt: '%s'", p.c_str());
+    }
+    for (const char* body : {R"({"prompt":["Say ok","Say no"]})",
+                             R"({"stream":true,"prompt":[ "", "Say no" ]})"}) {
+        g_prompt.clear();
+        const auto r = post("/v1/completions", body);
+        CHECK(has(r, "400 Bad Request") && has(r, "one prompt") && g_prompt.empty(), "answered batch: %s", body);
+    }
+    for (const char* body : {"{}", R"({"prompt":null})", R"({"prompt":""})", R"({"prompt":[]})"})
+        CHECK(has(post("/v1/completions", body), "400 Bad Request"), "answered empty prompt: %s", body);
+    p = prompt(R"({"messages":[{"role":"user","content":["Once"," upon"]}]})");
+    CHECK(has(p, "<|user|>Once upon<|assistant|>"), "chat parts: %s", p.c_str());
 
     // Earlier assistant turns have exactly one thinking span, even before a tool call.
     for (const char* msg : {R"("content":"answer","reasoning_content":"plan")",
