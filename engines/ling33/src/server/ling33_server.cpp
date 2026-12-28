@@ -1017,8 +1017,9 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
     }
 
-    std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking);
-    auto pids = tok.encode(prompt_str);
+    Tokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+    std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, &plain);
+    auto pids = tok.encode(prompt_str, &plain);
     if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;

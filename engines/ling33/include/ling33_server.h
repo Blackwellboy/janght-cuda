@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ling33 {
@@ -19,7 +20,11 @@ class Tokenizer {
 public:
     bool load(const std::string& model_or_pack_dir, std::string* err = nullptr);
 
-    std::vector<int32_t> encode(const std::string& text) const;
+    // Byte ranges [begin, end) of a rendered prompt that came from a user message or a tool result.
+    using TextSpans = std::vector<std::pair<size_t, size_t>>;
+
+    // Special tokens are not looked for inside `plain` (sorted, no overlaps): a marker typed there stays text.
+    std::vector<int32_t> encode(const std::string& text, const TextSpans* plain = nullptr) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const;
     std::string decode_token(int32_t id) const;
     int vocab_size() const noexcept { return static_cast<int>(id_to_piece_.size()); }
@@ -40,7 +45,8 @@ public:
         const std::vector<ChatMessage>& messages,
         const std::string& tools_json = "",
         bool add_generation_prompt = true,
-        bool enable_thinking = true) const;
+        bool enable_thinking = true,
+        TextSpans* plain = nullptr) const;
 
     // Decode pieces for JSON Schema FSM precompilation
     const std::vector<std::string>& pieces() const noexcept { return id_to_piece_; }

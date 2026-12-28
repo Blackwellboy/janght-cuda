@@ -525,18 +525,27 @@ void Tokenizer::bpe_encode_chunk(const std::string& chunk, std::vector<int32_t>&
     }
 }
 
-std::vector<int32_t> Tokenizer::encode(const std::string& text) const {
+std::vector<int32_t> Tokenizer::encode(const std::string& text, const TextSpans* plain) const {
     std::vector<int32_t> out;
     const size_t n = text.size();
     size_t plain_start = 0;
     size_t i = 0;
+    size_t span = 0;
     // O(N) single-pass SpecialTokenTrie scan (zero BPE DoS!)
     while (i < n) {
+        size_t limit = n;
+        if (plain) {
+            while (span < plain->size() && (*plain)[span].second <= i) ++span;
+            if (span < plain->size()) {
+                limit = std::min(limit, (*plain)[span].first);
+                if (limit <= i) { i = (*plain)[span].second; continue; }
+            }
+        }
         int cur = 0;
         int32_t best_id = -1;
         size_t best_end = i;
         size_t j = i;
-        while (j < n) {
+        while (j < limit) {
             auto it = special_trie_[cur].next.find(static_cast<unsigned char>(text[j]));
             if (it == special_trie_[cur].next.end()) break;
             cur = it->second;
@@ -577,9 +586,14 @@ std::string Tokenizer::format_chat(
     const std::vector<ChatMessage>& messages,
     const std::string& tools_json,
     bool add_generation_prompt,
-    bool enable_thinking) const
+    bool enable_thinking,
+    TextSpans* plain) const
 {
     std::string out = "<role>SYSTEM</role>";
+    auto add_plain = [&](const std::string& text) {
+        if (plain && !text.empty()) plain->emplace_back(out.size(), out.size() + text.size());
+        out += text;
+    };
     size_t start_idx = 0;
     bool has_think_instr = false;
     if (!messages.empty() && messages[0].role == "system") {
@@ -609,7 +623,9 @@ std::string Tokenizer::format_chat(
     for (size_t i = start_idx; i < messages.size(); ++i) {
         const auto& m = messages[i];
         if (m.role == "user") {
-            out += "<role>HUMAN</role>" + m.content + "<|role_end|>";
+            out += "<role>HUMAN</role>";
+            add_plain(m.content);
+            out += "<|role_end|>";
         } else if (m.role == "assistant") {
             auto content = m.content;
             auto reasoning = m.reasoning_content;
@@ -655,8 +671,11 @@ std::string Tokenizer::format_chat(
                 }
             }
             out += "<role>OBSERVATION</role>";
-            for (size_t j = first; j <= i; ++j)
-                out += "\n<tool_response>\n" + messages[order.empty() ? j : order[j-first]].content + "\n</tool_response>";
+            for (size_t j = first; j <= i; ++j) {
+                out += "\n<tool_response>\n";
+                add_plain(messages[order.empty() ? j : order[j-first]].content);
+                out += "\n</tool_response>";
+            }
             out += "<|role_end|>";
         } else if (m.role == "system") {
             out += "<role>SYSTEM</role>" + m.content + "<|role_end|>";
