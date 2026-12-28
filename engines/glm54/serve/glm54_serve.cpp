@@ -1728,7 +1728,10 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
             }
         } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
             std::string choice;
-            if (parse_jstr(body, i, choice)) rr.base.require_tool = choice == "required";
+            if (parse_jstr(body, i, choice)) {
+                rr.base.text_only = choice == "none";
+                rr.base.require_tool = choice == "required";
+            }
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
             ++i;
             while (i < body.size()) {
@@ -1746,6 +1749,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
+    if (rr.base.text_only) rr.base.tools_json.clear();
     return rr;
 }
 
@@ -2620,7 +2624,15 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string full_content;
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 StopSequenceMatcher stop_matcher;
+                bool text_only;
                 bool opened = false;
+
+                std::string answer_text(const std::string& piece, bool last) {
+                    full_content += piece;
+                    if (text_only) return piece;
+                    held += piece;
+                    return take_plain_text(held, last);
+                }
 
                 // Place of the message in the finished response: behind the reasoning, if there was any.
                 std::string msg_index() const { return full_reasoning.empty() ? "0" : "1"; }
@@ -2643,7 +2655,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                           "\"text\":\"\",\"annotations\":[]}}\n\n";
                     return pacer->send_event(ev, false);
                 }
-            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}};
+            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}, rr.base.text_only};
             sctx.stop_matcher.reset(rr.base.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2686,9 +2698,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                 if (!ctx->in_think) {
                     std::string emit_c = ctx->stop_matcher.push(c_part, fin != 0);
-                    ctx->full_content += emit_c;
-                    ctx->held += emit_c;
-                    emit_c = take_plain_text(ctx->held, fin != 0 || ctx->stop_matcher.hit());
+                    emit_c = ctx->answer_text(emit_c, fin != 0 || ctx->stop_matcher.hit());
                     if (!emit_c.empty()) {
                         if (!ctx->open_message()) { ctx->client_gone = true; return 1; }
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
@@ -2714,10 +2724,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
             if (!sctx.client_gone) {
                 if (!sctx.stop_matcher.hit() && !sctx.in_think) {
-                    std::string tail = sctx.stop_matcher.push("", true);
-                    sctx.full_content += tail;
-                    sctx.held += tail;
-                    tail = take_plain_text(sctx.held, true);
+                    std::string tail = sctx.answer_text(sctx.stop_matcher.push("", true), true);
                     if (!tail.empty()) {
                         sctx.open_message();
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
@@ -2729,7 +2736,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 }
                 std::string dummy_r, clean_content;
                 std::vector<std::pair<std::string, std::string>> tcs;
-                split_reasoning_and_tools(sctx.full_content, false, rr.base.tools_json, dummy_r, clean_content, tcs);
+                if (rr.base.text_only) clean_content = std::move(sctx.full_content);
+                else split_reasoning_and_tools(sctx.full_content, false, rr.base.tools_json, dummy_r, clean_content, tcs);
                 const bool cut_len = (!sctx.stop_matcher.hit() && !sctx.ended_eos &&
                                       static_cast<int>(st.generated_tokens) >= rr.base.sp.max_tokens);
                 const std::string status = cut_len ? "incomplete" : "completed";
@@ -2778,7 +2786,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
-                &rr.base.tools_json, rr.base.stop_sequences, fsm_session.get(), cfd);
+                rr.base.text_only ? nullptr : &rr.base.tools_json, rr.base.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
