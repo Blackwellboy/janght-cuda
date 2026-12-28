@@ -1,5 +1,6 @@
 """Pack a preserved DFly2 next to a tiny JANGH model on CPU."""
 import json
+from math import prod
 from pathlib import Path
 import re
 import struct
@@ -50,6 +51,22 @@ def test_dfly2():
             shape = [128, 256] if proj == "down" else [256, 128]
             raw = b"".join(struct.pack("<H", 0x3f00 + i * 256 + j % 251) for j in range(128 * 256))
             mlp[prefix + "mlp." + proj + "_proj.weight"] = ("BF16", shape, raw)
+        shapes = {"mtp_fusion.eh_proj.weight": [128, 256], "confidence_head.proj.weight": [160],
+                  "confidence_head.proj.bias": [1], "logit_correction.slot_scale": [7]}
+        for name in ("enorm.weight", "hnorm.weight", "gate", "gate1", "gate2"):
+            shapes["mtp_fusion." + name] = [128]
+        for name in ("final_norm", "logit_correction.hidden_norm", "logit_correction.embed_norm"):
+            shapes[name + ".weight"] = [128]
+        for proj, shape in dict(gate=[128, 256], up=[128, 256], down=[32, 128], out=[128, 32]).items():
+            shapes[f"logit_correction.{proj}_proj.weight"] = shape
+        attn = {"q_a_proj.weight": [1024, 128], "kv_a_proj_with_mqa.weight": [576, 128],
+                "linear_gate.weight": [1024, 128], "q_a_layernorm.weight": [1024], "q_b_proj.weight": [1024, 1024],
+                "kv_a_layernorm.weight": [512], "kv_b_proj.weight": [1792, 512], "learnable_sink_param": [4],
+                "o_proj.weight": [128, 1024], "post_proj_norm.weight": [128]}
+        shapes["0.post_attention_layernorm.weight"] = [128]
+        shapes.update({"0.self_attn." + name: shape for name, shape in attn.items()})
+        for name, shape in shapes.items():
+            norms["model.dfly_layers." + name] = ("BF16", shape, bytes(2 * prod(shape)))
         wm = shard(draft / "a.safetensors", norms)
         wm.update(shard(draft / "b.safetensors", mlp))
         (draft / index).write_text(json.dumps({"weight_map": wm}))
@@ -87,6 +104,15 @@ def test_dfly2():
             assert struct.unpack("<I", f.read(4)) == (1,)
 
         # Prefer the index over a leftover single file.
+        (draft / index).write_text(json.dumps({"weight_map": wm}))
+        # Every weight is needed. Without one of them, the pack must not claim a draft.
+        for name in wm:
+            (draft / index).write_text(json.dumps({"weight_map": {k: v for k, v in wm.items() if k != name}}))
+            run = subprocess.run(cmd + ["1"], capture_output=True, text=True, check=True)
+            assert "no draft model" in run.stderr, name
+            with (d / "out/rank0.hy41").open("rb") as f:
+                f.seek(20)
+                assert struct.unpack("<I", f.read(4)) == (0,), name
         (draft / index).write_text(json.dumps({"weight_map": wm}))
         # A quantized sidecar must not be copied as floating-point weights.
         mlp[prefix + "mlp.up_proj.weight"] = ("U32", [256, 16], bytes(256 * 64))

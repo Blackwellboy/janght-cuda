@@ -313,8 +313,6 @@ static bool parse_safetensors_header(
     return !out.empty();
 }
 
-static constexpr const char* kDflyNorm = "model.dfly_layers.0.input_layernorm.weight";
-
 // A preserved draft has its own shard names relative to dfly2/.
 static bool add_dfly2(const std::string& dir, std::unordered_map<std::string, std::string>& weights) {
     const std::string index = dir + "model.safetensors.index.json";
@@ -328,7 +326,30 @@ static bool add_dfly2(const std::string& dir, std::unordered_map<std::string, st
         if (!parse_safetensors_header(dir + file, headers[file])) return false;
         for (const auto& kv : headers[file]) draft.emplace(kv.first, file);
     }
-    if (!draft.count(kDflyNorm)) return false;
+    // The engine needs every one of these. A missing one would stay zero in the pack.
+    std::vector<std::string> needed;
+    for (const char* name : {"mtp_fusion.enorm.weight", "mtp_fusion.hnorm.weight", "mtp_fusion.eh_proj.weight",
+                             "mtp_fusion.gate", "mtp_fusion.gate1", "mtp_fusion.gate2", "final_norm.weight",
+                             "logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight",
+                             "logit_correction.gate_proj.weight", "logit_correction.up_proj.weight",
+                             "logit_correction.down_proj.weight", "logit_correction.out_proj.weight",
+                             "logit_correction.slot_scale", "confidence_head.proj.weight", "confidence_head.proj.bias"}) {
+        needed.push_back(name);
+    }
+    for (int i = 0; i < kDflyNumLayers; ++i) {
+        for (const char* name : {"input_layernorm.weight", "post_attention_layernorm.weight", "self_attn.q_a_proj.weight",
+                                 "self_attn.kv_a_proj_with_mqa.weight", "self_attn.linear_gate.weight",
+                                 "self_attn.q_a_layernorm.weight", "self_attn.q_b_proj.weight",
+                                 "self_attn.kv_a_layernorm.weight", "self_attn.kv_b_proj.weight",
+                                 "self_attn.learnable_sink_param", "self_attn.o_proj.weight",
+                                 "self_attn.post_proj_norm.weight", "mlp.gate_proj.weight", "mlp.up_proj.weight",
+                                 "mlp.down_proj.weight"}) {
+            needed.push_back(std::to_string(i) + "." + name);
+        }
+    }
+    for (const auto& name : needed) {
+        if (!draft.count("model.dfly_layers." + name)) return false;
+    }
     for (const auto& kv : draft) {
         if (kv.first.rfind("model.dfly_layers.", 0) != 0) continue;
         auto& hdr = headers[kv.second];
@@ -669,12 +690,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    bool has_dfly2 = weight_map.count(kDflyNorm) > 0;
+    bool has_dfly2 = weight_map.count("model.dfly_layers.0.input_layernorm.weight") > 0;
     const std::string dfly_dir = model_dir + "/dfly2/";
     if (!has_dfly2 && ::access(dfly_dir.c_str(), F_OK) == 0) {
         has_dfly2 = add_dfly2(dfly_dir, weight_map);
         if (!has_dfly2)
-            std::fprintf(stderr, "[hy41_pack] WARNING: expected floating-point model.dfly_layers weights in dfly2/. "
+            std::fprintf(stderr, "[hy41_pack] WARNING: expected all model.dfly_layers weights as floating point in dfly2/. "
                                  "This pack will have no draft model.\n");
     }
     // Classify the entire index. A missing first projection must not select NVFP4.
