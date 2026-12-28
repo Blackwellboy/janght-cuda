@@ -156,20 +156,27 @@ struct Refs {
     todo: Vec<(String, u32)>,
 }
 
-fn matches_enum_type(item: &Value, declared: &Value) -> bool {
-    let matches = |t: &Value| match t.as_str() {
-        Some("null") => item.is_null(),
-        Some("boolean") => item.is_boolean(),
-        Some("string") => item.is_string(),
-        Some("number") => item.is_number(),
-        Some("integer") => item.as_f64().is_some_and(|n| n.fract() == 0.0),
-        Some("array") => item.is_array(),
-        Some("object") => item.is_object(),
-        _ => true,
+/// Types an enum item can have, as bits in the order of the names below.
+fn declared_types(declared: Option<&Value>) -> u8 {
+    const NAMES: [&str; 7] = ["null", "boolean", "string", "number", "integer", "array", "object"];
+    let bit = |t: &Value| NAMES.iter().position(|n| t.as_str() == Some(n)).map_or(u8::MAX, |i| 1 << i);
+    let bits = match declared {
+        Some(Value::Array(types)) => types.iter().fold(0, |bits, t| bits | bit(t)),
+        Some(t) => bit(t),
+        None => 0,
     };
-    match declared {
-        Value::Array(types) => types.is_empty() || types.iter().any(matches),
-        _ => matches(declared),
+    if bits == 0 { u8::MAX } else { bits }
+}
+
+fn type_bits(item: &Value) -> u8 {
+    match item {
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::String(_) => 4,
+        Value::Number(n) if n.as_f64().is_some_and(|n| n.fract() == 0.0) => 8 | 16,
+        Value::Number(_) => 8,
+        Value::Array(_) => 32,
+        Value::Object(_) => 64,
     }
 }
 
@@ -219,9 +226,12 @@ fn compile_node(
         }
         let mut lits = Vec::with_capacity(arr.len());
         // A schema whose type matches no choice still gets an answer from the list.
-        let declared = obj.get("type").filter(|t| arr.iter().any(|item| matches_enum_type(item, t)));
+        let mut types = declared_types(obj.get("type"));
+        if !arr.iter().any(|item| type_bits(item) & types != 0) {
+            types = u8::MAX;
+        }
         for item in arr {
-            if declared.is_some_and(|t| !matches_enum_type(item, t)) {
+            if type_bits(item) & types == 0 {
                 continue;
             }
             let lit =

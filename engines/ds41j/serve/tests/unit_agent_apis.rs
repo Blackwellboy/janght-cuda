@@ -531,6 +531,14 @@ fn test_enum_also_respects_field_type() {
     let mistyped = field(json!({"type":"integer","enum":["1","2"]}));
     assert!(mistyped.validates_full(r#"{"x":"1"}"#));
     assert!(!mistyped.validates_full(r#"{"x":1}"#));
+
+    // Long lists of types and choices must not multiply.
+    let mut types = vec!["null"; 50_000];
+    types.push("integer");
+    let start = Instant::now();
+    let long = field(json!({"type":types,"enum":(0..50_000).collect::<Vec<i32>>()}));
+    assert!(long.validates_full(r#"{"x":0}"#));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]

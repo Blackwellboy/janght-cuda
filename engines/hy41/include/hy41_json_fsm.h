@@ -115,21 +115,27 @@ struct JsonValue {
     bool is_array()  const noexcept { return type == Type::Array; }
     bool is_object() const noexcept { return type == Type::Object; }
 
-    bool matches_enum_type(const JsonValue* declared) const {
-        if (!declared) return true;
-        auto matches = [&](const JsonValue& t) {
-            if (!t.is_string()) return true;
-            if (t.str_val == "null") return is_null();
-            if (t.str_val == "boolean") return is_bool();
-            if (t.str_val == "string") return is_string();
-            if (t.str_val == "number") return is_number();
-            if (t.str_val == "integer") return is_number() && std::trunc(double_val) == double_val;
-            if (t.str_val == "array") return is_array();
-            if (t.str_val == "object") return is_object();
-            return true;
+    // Types an enum item can have, as bits in the order of the names below.
+    static unsigned declared_types(const JsonValue* declared) {
+        static const char* const names[] = {"null", "boolean", "string", "number", "integer", "array", "object"};
+        if (!declared) return ~0u;
+        unsigned bits = 0;
+        auto add = [&](const JsonValue& t) {
+            size_t i = 0;
+            while (i < 7 && !(t.is_string() && t.str_val == names[i])) ++i;
+            bits |= i < 7 ? 1u << i : ~0u;
         };
-        if (!declared->is_array()) return matches(*declared);
-        return declared->arr_val.empty() || std::any_of(declared->arr_val.begin(), declared->arr_val.end(), matches);
+        if (declared->is_array()) std::for_each(declared->arr_val.begin(), declared->arr_val.end(), add);
+        else add(*declared);
+        return bits ? bits : ~0u;
+    }
+
+    unsigned type_bits() const {
+        if (is_null())   return 1;
+        if (is_bool())   return 2;
+        if (is_string()) return 4;
+        if (is_number()) return std::trunc(double_val) == double_val ? 8 | 16 : 8;
+        return is_array() ? 32 : 64;
     }
 
     const JsonValue* find(const std::string& key) const noexcept {
@@ -890,12 +896,12 @@ private:
         if (const JsonValue* ev = schema.find("enum"); ev && ev->is_array()) {
             std::vector<std::string> lits;
             lits.reserve(ev->arr_val.size());
-            const auto* type = schema.find("type");
+            unsigned types = JsonValue::declared_types(schema.find("type"));
             // A schema whose type matches no choice still gets an answer from the list.
             if (std::none_of(ev->arr_val.begin(), ev->arr_val.end(),
-                             [&](const auto& item) { return item.matches_enum_type(type); })) type = nullptr;
+                             [&](const auto& item) { return item.type_bits() & types; })) types = ~0u;
             for (const auto& item : ev->arr_val) {
-                if (item.matches_enum_type(type)) lits.push_back(item.to_json_literal());
+                if (item.type_bits() & types) lits.push_back(item.to_json_literal());
             }
             SchemaNode n;
             n.kind = NodeKind::LiteralSet;

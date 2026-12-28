@@ -3,6 +3,7 @@
 #include "../engines/hy41/include/hy41_json_fsm.h"
 #include "../engines/ling33/include/ling33_json_fsm.h"
 #include "../engines/muse/include/muse_json_fsm.h"
+#include <chrono>
 #include <cstdio>
 
 int main() {
@@ -53,5 +54,18 @@ int main() {
     // If no choice has the declared type, the list still decides.
     check(R"({"type":"integer","enum":["1","2"]})", R"({"x":"1"})", true);
     check(R"({"type":"integer","enum":["1","2"]})", R"({"x":1})", false);
+
+    // Long lists of types and choices must not multiply.
+    std::string types, choices;
+    for (int i = 0; i < 50000; ++i) {
+        types += "\"null\",";
+        choices += std::to_string(i) + ",";
+    }
+    const auto start = std::chrono::steady_clock::now();
+    check(R"({"type":[)" + types + R"("integer"],"enum":[)" + choices + "50000]}", R"({"x":49999})", true);
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) {
+        std::fprintf(stderr, "Long lists of types and choices take too long\n");
+        ++failures;
+    }
     return failures != 0;
 }
