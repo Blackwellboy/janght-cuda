@@ -76,7 +76,9 @@ class TestToolChoice(AgentApiTestCase):
                         self.TOKENS = [*b" to=list", SPECIAL["<|message|>"], *b'{"key":"<atem:invoke"}', SPECIAL["<|eot|>"]]
                         for named in (True, False):
                             _, raw = self.request("POST", "/v1/" + route, request if named else body)
-                            self.assertEqual(raw.count("<atem:invoke"), 1, raw)
+                            reply = json.loads(raw)
+                            reply.pop("output_text", None)  # Responses repeats the whole text here
+                            self.assertEqual(json.dumps(reply).count("<atem:invoke"), 1, raw)
 
                     count = len(self.payloads)
                     status, raw = self.request("POST", "/v1/" + route, dict(request, tools=body["tools"][:1]))
