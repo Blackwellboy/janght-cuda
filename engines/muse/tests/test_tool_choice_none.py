@@ -1,4 +1,5 @@
-"""An explicit tool opt-out must hold even if the model emits a call."""
+"""An explicit tool choice must hold even if the model emits another call."""
+import json
 import unittest
 
 from test_agent_apis import AgentApiTestCase, RecordingByteTokenizer, SPECIAL
@@ -20,6 +21,60 @@ class TestToolChoice(AgentApiTestCase):
                                                    dict(request, tool_choice=mode, stream=stream))
                         self.assertEqual(status, 200, raw)
                         self.assertEqual(self.payload.get("allow_tool_calls", False), mode == "auto")
+
+    def test_named_tool(self):
+        def names(raw, stream):
+            found = set()
+
+            def collect(obj):
+                if "name" in obj:
+                    found.add(obj["name"])
+                return obj
+
+            lines = [line[6:] for line in raw.splitlines() if line.startswith("data: ")] if stream else [raw]
+            for line in lines:
+                if line != "[DONE]":
+                    json.loads(line, object_hook=collect)
+            return found
+
+        messages = [{"role": "user", "content": "Read the note"}]
+        schema = {"type": "object", "properties": {"key": {"type": "string"}}}
+        functions = [{"name": name, "parameters": schema} for name in ("list", "read")]
+        chat = dict(messages=messages, tools=[dict(type="function", function=f) for f in functions])
+        responses = dict(input=messages, tools=[dict(type="function", **f) for f in functions])
+        anthropic = dict(messages=messages, tools=[dict(name=f["name"], input_schema=schema) for f in functions])
+        calls = (b'<atem:function_calls><atem:invoke name="list"></atem:invoke>'
+                 b'<atem:invoke name="read"><atem:parameter name="key">note</atem:parameter>'
+                 b'</atem:invoke></atem:function_calls>')
+        for route, body, choice in [
+            ("chat/completions", chat, {"type": "function", "function": {"name": "read"}}),
+            ("responses", responses, {"type": "function", "name": "read"}),
+            ("messages", anthropic, {"type": "tool", "name": "read"}),
+        ]:
+            for stream in (False, True):
+                with self.subTest(route=route, stream=stream):
+                    self.TOKENS = [SPECIAL["<|message|>"], *calls, SPECIAL["<|eot|>"]]
+                    request = dict(body, tool_choice=choice, stream=stream)
+                    status, raw = self.request("POST", "/v1/" + route, request)
+                    self.assertEqual(status, 200, raw)
+                    self.assertEqual(names(raw, stream), {"read"})
+                    offered = RecordingByteTokenizer.last_kwargs["tools"]
+                    self.assertEqual([t["function"]["name"] for t in offered], ["read"])
+
+                    # The model can also send JSON directly to a recipient.
+                    self.TOKENS = [*b" to=list", SPECIAL["<|message|>"], *b'{"key":"note"}', SPECIAL["<|eot|>"]]
+                    status, raw = self.request("POST", "/v1/" + route, request)
+                    self.assertEqual(status, 200, raw)
+                    self.assertEqual(names(raw, stream), set())
+                    status, raw = self.request("POST", "/v1/" + route, dict(body, stream=stream))
+                    self.assertEqual(status, 200, raw)
+                    self.assertEqual(names(raw, stream), {"list"})
+                    self.assertEqual(len(RecordingByteTokenizer.last_kwargs["tools"]), 2)
+
+                    count = len(self.payloads)
+                    status, raw = self.request("POST", "/v1/" + route, dict(request, tools=body["tools"][:1]))
+                    self.assertEqual(status, 400, raw)
+                    self.assertEqual(len(self.payloads), count)
 
     def test_none_and_auto(self):
         messages = [{"role": "user", "content": "Explain how lookup works."}]
