@@ -5,7 +5,7 @@
 //! for `--tokenizer`-less CPU mock tests.
 
 use crate::cli::parse_tok_threads_str;
-use crate::template::{EncodedPrompt, IMAGE_PLACEHOLDER};
+use crate::template::{EncodedPrompt, BOS_TOKEN, EOS_TOKEN, IMAGE_PLACEHOLDER};
 use crate::vision::PreparedImage;
 use rayon::prelude::*;
 use regex::Regex;
@@ -443,6 +443,14 @@ impl ModelTokenizer {
                 item.get("id").and_then(|x| x.as_u64()),
                 item.get("content").and_then(|x| x.as_str()),
             ) {
+                // The engine uses fixed sentence IDs for prompts and stopping.
+                if (content == BOS_TOKEN && id != BOS_TOKEN_ID_FALLBACK as u64)
+                    || (content == EOS_TOKEN && id != EOS_TOKEN_ID_DEFAULT as u64)
+                {
+                    return Err(format!(
+                        "tokenizer.json maps {content} to {id}, expected BOS={BOS_TOKEN_ID_FALLBACK} and EOS={EOS_TOKEN_ID_DEFAULT}"
+                    ));
+                }
                 max_id = max_id.max(id as usize);
                 special_to_id.insert(content.to_string(), id as i32);
             }
@@ -479,11 +487,11 @@ impl ModelTokenizer {
             .map_err(|e| format!("failed to initialize HuggingFace BPE tokenizer: {e}"))?;
 
         let bos_id = special_to_id
-            .get("<｜begin▁of▁sentence｜>")
+            .get(BOS_TOKEN)
             .copied()
             .unwrap_or(BOS_TOKEN_ID_FALLBACK);
         let eos_id = special_to_id
-            .get("<｜end▁of▁sentence｜>")
+            .get(EOS_TOKEN)
             .copied()
             .unwrap_or(EOS_TOKEN_ID_DEFAULT);
         let image_id = special_to_id
