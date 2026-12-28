@@ -238,7 +238,12 @@ public:
     bool load(const std::string& tokenizer_json_path, std::string* err = nullptr);
     bool loaded() const noexcept { return loaded_; }
 
-    std::vector<int32_t> encode(const std::string& text, bool add_special = false) const;
+    // Byte ranges [begin, end) of a rendered prompt that came from a user message or a tool result.
+    using TextSpans = std::vector<std::pair<size_t, size_t>>;
+
+    // Special tokens are not looked for inside `plain` (sorted, no overlaps): a marker typed there stays text.
+    std::vector<int32_t> encode(const std::string& text, bool add_special = false,
+                                const TextSpans* plain = nullptr) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const;
     std::string decode_token(int32_t id) const;
 
@@ -252,7 +257,8 @@ public:
         const std::vector<ChatMessage>& messages,
         const std::string& reasoning_effort = "high",
         const std::string& tools_json = "",
-        bool add_generation_prompt = true) const;
+        bool add_generation_prompt = true,
+        TextSpans* plain = nullptr) const;
 
     // Parse <think:opensource>...</think:opensource> and <tool_calls:opensource>...</tool_calls:opensource>
     // `thinking`: the prompt already opened the think block, so text with no closing tag is all reasoning.

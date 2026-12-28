@@ -1113,6 +1113,7 @@ static void handle_client(int cfd, ServerState& st) {
     std::vector<ChatMessage> resp_clean_msgs;
 
     std::string prompt_str;
+    Hy41Tokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
     if (is_comp) {
         size_t p = 0;
         bool ok = extract_json_string(body, "prompt", prompt_str);
@@ -1147,7 +1148,7 @@ static void handle_client(int cfd, ServerState& st) {
             prompt_msgs.push_back(ChatMessage{"system", resp_instructions, "", "", ""});
         }
         prompt_msgs.insert(prompt_msgs.end(), resp_clean_msgs.begin(), resp_clean_msgs.end());
-        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true);
+        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, &plain);
     } else {
         auto msgs = extract_messages(body);
         if (has_unknown_role(msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
@@ -1156,10 +1157,10 @@ static void handle_client(int cfd, ServerState& st) {
         if (is_anth && extract_json_text(body, "system", sys_top, 0, "\n") && !sys_top.empty()) {
             msgs.insert(msgs.begin(), ChatMessage{"system", sys_top, "", "", ""});
         }
-        prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true);
+        prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true, &plain);
     }
 
-    auto prompt_ids = st.tok.encode(prompt_str, false);
+    auto prompt_ids = st.tok.encode(prompt_str, false, &plain);
     if (prompt_ids.empty()) prompt_ids.push_back(kBosTokId);
     if (prompt_ids.size() > static_cast<size_t>(st.engine.max_seq_len())) {
         send_http(cfd, 400, "application/json",

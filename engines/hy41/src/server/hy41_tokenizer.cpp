@@ -427,7 +427,7 @@ const SpecialTokenTrie& Hy41Tokenizer::special_trie() const noexcept {
     return loaded_ ? impl_->special_trie : kEmpty;
 }
 
-std::vector<int32_t> Hy41Tokenizer::encode(const std::string& text, bool add_special) const {
+std::vector<int32_t> Hy41Tokenizer::encode(const std::string& text, bool add_special, const TextSpans* plain) const {
     std::vector<int32_t> out;
     if (!loaded_) return out;
     if (add_special) out.push_back(kBosTokId);
@@ -481,10 +481,19 @@ std::vector<int32_t> Hy41Tokenizer::encode(const std::string& text, bool add_spe
     const size_t text_len = text.size();
     size_t pos = 0;
     size_t plain_start = 0;
+    size_t span = 0;
     if (!trie.empty()) {
         while (pos < text_len) {
+            size_t limit = text_len;
+            if (plain) {
+                while (span < plain->size() && (*plain)[span].second <= pos) ++span;
+                if (span < plain->size()) {
+                    limit = std::min(limit, (*plain)[span].first);
+                    if (limit <= pos) { pos = (*plain)[span].second; continue; }
+                }
+            }
             size_t matched_len = 0;
-            const int32_t matched_id = trie.match_longest(text_ptr + pos, text_len - pos, matched_len);
+            const int32_t matched_id = trie.match_longest(text_ptr + pos, limit - pos, matched_len);
             if (matched_id >= 0) {
                 if (pos > plain_start) {
                     for (const auto& pc : pretokenize_plain(text.substr(plain_start, pos - plain_start)))
@@ -569,7 +578,8 @@ std::string Hy41Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     const std::string& reasoning_effort,
     const std::string& tools_json,
-    bool add_generation_prompt) const
+    bool add_generation_prompt,
+    TextSpans* plain) const
 {
     const std::string hy_start  = "<\xef\xbd\x9chy_start:opensource\xef\xbd\x9c>";
     const std::string hy_mid    = "<\xef\xbd\x9chy_middle:opensource\xef\xbd\x9c>";
@@ -584,6 +594,10 @@ std::string Hy41Tokenizer::apply_chat_template(
     const bool has_sys = (!messages.empty() && messages[0].role == "system");
 
     std::string s;
+    auto add_plain = [&](const std::string& text) {
+        if (plain && !text.empty()) plain->emplace_back(s.size(), s.size() + text.size());
+        s += text;
+    };
     // Hy4.1-flash chat_template.jinja, render_tools_prompt(). Tool calls use
     // a single envelope, even when several functions are requested.
     auto tools_prompt = [&] {
@@ -628,7 +642,9 @@ std::string Hy41Tokenizer::apply_chat_template(
             }
             s += hy_end;
         } else if (m.role == "user") {
-            s += hy_start + "user" + hy_mid + m.content + hy_end;
+            s += hy_start + "user" + hy_mid;
+            add_plain(m.content);
+            s += hy_end;
         } else if (m.role == "assistant") {
             s += hy_start + "assistant" + hy_mid;
             if (effort != "no_think" && !m.reasoning_content.empty() &&
@@ -656,8 +672,11 @@ std::string Hy41Tokenizer::apply_chat_template(
                 by_id.erase(it);
             }
             s += hy_start + "tool" + hy_mid;
-            for (size_t i = idx; i < end; ++i)
-                s += tr_b + messages[match ? order[i - idx] : i].content + tr_e;
+            for (size_t i = idx; i < end; ++i) {
+                s += tr_b;
+                add_plain(messages[match ? order[i - idx] : i].content);
+                s += tr_e;
+            }
             s += hy_end;
             ids.clear();
             idx = end - 1;
