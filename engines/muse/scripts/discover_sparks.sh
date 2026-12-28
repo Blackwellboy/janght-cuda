@@ -7,7 +7,7 @@ NODES_CSV=""
 BIN_DIR_CFG="~/musespark/bin"
 LOG_DIR_CFG="~/musespark/logs"
 RUN_DIR_CFG="~/musespark/run"
-PY_BIN_CFG="/home/eric/hf_venv/bin/python3"
+PY_BIN_CFG=""
 
 usage() {
   cat <<'EOF'
@@ -90,11 +90,10 @@ for i in "${!HOSTS[@]}"; do
   scan_host "${HOSTS[$i]}" "$i"
 done
 
-python3 - "$TMP_WORK" "$OUT_CONF" "$BIN_DIR_CFG" "$LOG_DIR_CFG" "$RUN_DIR_CFG" "${HOSTS[@]}" <<'PY'
+python3 - "$TMP_WORK" "$OUT_CONF" "$BIN_DIR_CFG" "$LOG_DIR_CFG" "$RUN_DIR_CFG" "$PY_BIN_CFG" "${HOSTS[@]}" <<'PY'
 import json, os, subprocess, sys
 
-work, out_conf, bin_dir, log_dir, run_dir = sys.argv[1:6]
-hosts = sys.argv[6:]
+work, out_conf, bin_dir, log_dir, run_dir, py_override, *hosts = sys.argv[1:]
 nodes = [json.load(open(os.path.join(work, f"n{i}.json"))) for i in range(len(hosts))]
 
 tp = len(hosts)
@@ -140,7 +139,7 @@ lines = [
     f"BIN_DIR={bin_dir}",
     f"LOG_DIR={log_dir}",
     f"RUN_DIR={run_dir}",
-    f"PYTHON_BIN={py_bin}",
+    f"PYTHON_BIN={py_override or py_bin}",
     "TCP_PORT=29720",
     "",
 ]
