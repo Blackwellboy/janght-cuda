@@ -21,6 +21,7 @@ def checkpoint(folder, change):
         else:
             tensors[base + "tq2_packed"] = ("U32", [2, rows, wc])
             tensors[base + "tq2_scales"] = ("F16", [2, rows])
+    tensors["model.norm.weight"] = ("BF16", [3072])
     change(tensors)
     header, offset = {}, 0
     for name, (dtype, shape) in tensors.items():
@@ -34,6 +35,8 @@ def checkpoint(folder, change):
         f.write(struct.pack("<Q", len(raw)) + raw)
         start = f.tell()
         f.truncate(start + offset)
+        f.seek(start + header["model.norm.weight"]["data_offsets"][0])
+        f.write(b"\x80\x3f" * 3072)
         # Tag each quarter of the second expert's gate, up and down projections.
         for r in range(4):
             for half in range(2):
@@ -104,6 +107,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert p.returncode > 0 and "SUCCESS" not in p.stderr, p.stderr
             return
         assert p.returncode == 0, p.stderr
+        norms = {}
         for rank in range(tp):
             with (out / f"rank{rank}.hy41").open("rb") as f:
                 magic, version, r, w = struct.unpack("<QIII", f.read(20))
@@ -116,6 +120,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 for _ in range(count):
                     name, off = struct.unpack("<96sQ32x", f.read(136))
                     offsets[name.rstrip(b"\0").decode()] = off
+                norms[out / f"rank{rank}.hy41"] = offsets["final_norm"]
+                f.seek(offsets["final_norm"])
+                assert f.read(2) == b"\x80\x3f"
                 size = len(expected) // tp
                 f.seek(offsets["lm_head"])
                 assert f.read(size) == expected[rank * size:(rank + 1) * size], (group, dtype, tp, rank)
@@ -126,8 +133,25 @@ with tempfile.TemporaryDirectory() as tmp:
                 f.seek(offsets["L2.moe.exp_dn_u32"] + 1536 * (144 // tp) * 4)
                 assert f.read(1) == bytes([20 + first])
 
+        return norms
+
     for tp in (1, 2, 4):
-        pack(tp)
+        norms = pack(tp)
+
+    # The download can stop after all experts but before the final norm.
+    index = d / "model.safetensors.index.json"
+    prefix = index.read_text().split('"model.norm.weight"')[0]
+    for broken in (prefix, prefix.rstrip(", "), prefix + '"model.norm.weight": null}}'):
+        index.write_text(broken)
+        p = subprocess.run([d / "pack", "--model", d, "--out", d / "out", "--skip-engram"],
+                           capture_output=True, text=True, timeout=5)
+        assert p.returncode > 0 and "weight_map" in p.stderr, p.stderr
+        for rank, offset in norms.items():
+            with rank.open("rb") as f:
+                f.seek(offset)
+                assert f.read(2) == b"\x80\x3f"
+    print("ok: bad index refused before overwriting the previous ranks")
+
     for tp in (1, 2):
         pack(tp, group=32, dtype="F16")
         pack(tp, group=128)
