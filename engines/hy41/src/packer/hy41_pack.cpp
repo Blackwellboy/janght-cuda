@@ -313,6 +313,37 @@ static bool parse_safetensors_header(
     return !out.empty();
 }
 
+static constexpr const char* kDflyNorm = "model.dfly_layers.0.input_layernorm.weight";
+
+// A preserved draft has its own shard names relative to dfly2/.
+static bool add_dfly2(const std::string& dir, std::unordered_map<std::string, std::string>& weights) {
+    const std::string index = dir + "model.safetensors.index.json";
+    std::unordered_map<std::string, std::string> draft;
+    std::unordered_map<std::string, std::unordered_map<std::string, SafetensorInfo>> headers;
+    if (::access(index.c_str(), F_OK) == 0) {
+        if (!parse_weight_map(read_whole_file(index), draft)) return false;
+    } else {
+        const char* file = ::access((dir + "model.safetensors").c_str(), F_OK) == 0
+                               ? "model.safetensors" : "dfly2.safetensors";
+        if (!parse_safetensors_header(dir + file, headers[file])) return false;
+        for (const auto& kv : headers[file]) draft.emplace(kv.first, file);
+    }
+    if (!draft.count(kDflyNorm)) return false;
+    for (const auto& kv : draft) {
+        if (kv.first.rfind("model.dfly_layers.", 0) != 0) continue;
+        auto& hdr = headers[kv.second];
+        if (hdr.empty() && !parse_safetensors_header(dir + kv.second, hdr)) return false;
+        auto it = hdr.find(kv.first);
+        if (it == hdr.end() || weights.count(kv.first)) return false;
+        const auto& dtype = it->second.dtype;
+        if (dtype != "BF16" && dtype != "F16" && dtype != "F32") return false;
+    }
+    for (const auto& kv : draft) {
+        if (kv.first.rfind("model.dfly_layers.", 0) == 0) weights.emplace(kv.first, "dfly2/" + kv.second);
+    }
+    return true;
+}
+
 static void convert_to_f32(const std::string& dtype, const uint8_t* raw, size_t elems, float* dst) {
     if (dtype == "F32") {
         std::memcpy(dst, raw, elems * 4);
@@ -638,7 +669,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    bool has_dfly2 = weight_map.count("model.dfly_layers.0.input_layernorm.weight") > 0;
+    bool has_dfly2 = weight_map.count(kDflyNorm) > 0;
+    const std::string dfly_dir = model_dir + "/dfly2/";
+    if (!has_dfly2 && ::access(dfly_dir.c_str(), F_OK) == 0) {
+        has_dfly2 = add_dfly2(dfly_dir, weight_map);
+        if (!has_dfly2)
+            std::fprintf(stderr, "[hy41_pack] WARNING: expected floating-point model.dfly_layers weights in dfly2/. "
+                                 "This pack will have no draft model.\n");
+    }
     // Classify the entire index. A missing first projection must not select NVFP4.
     bool is_jang = false, has_nvfp4 = false;
     for (const auto& item : weight_map) {
@@ -990,6 +1028,10 @@ int main(int argc, char** argv) {
                         return bf16_buf.data();
                     }
                     size_t elems = (ti.dtype == "BF16" || ti.dtype == "F16") ? (ti.nbytes / 2) : (ti.nbytes / 4);
+                    if (sh.rfind("dfly2/", 0) == 0) {
+                        if (!elems) return nullptr;
+                        dequant_bytes = elems * 2;
+                    }
                     if (ti.dtype == "BF16") return reinterpret_cast<const uint16_t*>(raw_buf.data());
                     bf16_buf.resize(elems);
                     convert_to_bf16(ti.dtype, raw_buf.data(), elems, bf16_buf.data());
