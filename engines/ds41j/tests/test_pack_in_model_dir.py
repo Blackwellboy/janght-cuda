@@ -37,4 +37,29 @@ with tempfile.TemporaryDirectory() as folder:
     (model / "generation_config.json").write_text("")
     run = sp.run([packer, "--model", model, "--out", tmp / "empty", "--tp", "1"], text=True, capture_output=True)
     assert run.returncode == 0 and (tmp / "empty/generation_config.json").stat().st_size == 0, run.stderr
+    # A repack must not leave a new model with the old vocabulary.
+    out = tmp / "reuse"
+    cmd = [packer, "--model", model, "--tp", "2", "--out", out]
+    tokenizer = model / "tokenizer.json"
+    old = '{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}'
+    new = '{"model":{"type":"BPE","vocab":{"a":1,"b":0},"merges":[]}}'
+    tokenizer.write_text(old)
+    sp.run(cmd, capture_output=True, check=True)
+    saved = {path: path.read_bytes() for path in out.glob("rank*.ds41j")}
+    assert len(saved) == 2
+    (model / "a.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + b"\x80\x3f" * 4)
+    tokenizer.unlink()
+    # An empty output folder still allows a separate tokenizer at serve time.
+    sp.run([*cmd[:-1], tmp / "external"], capture_output=True, check=True)
+    for missing in (True, False):
+        if not missing:
+            tokenizer.write_bytes(b"")
+        run = sp.run(cmd, capture_output=True, text=True)
+        assert run.returncode != 0 and "tokenizer.json" in run.stderr, run.stdout + run.stderr
+        assert (out / "tokenizer.json").read_text() == old
+        assert all(path.read_bytes() == data for path, data in saved.items())
+    tokenizer.write_text(new)
+    sp.run(cmd, capture_output=True, check=True)
+    assert (out / "tokenizer.json").read_text() == new
+    assert all(path.read_bytes() != data for path, data in saved.items())
 print("pack in model dir passed")
