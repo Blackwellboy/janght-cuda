@@ -224,7 +224,7 @@ void launch_q8_lm_head(const B* x, const Q8Linear& w, float* lg, int M, S) {
         const uint64_t v = get(x + static_cast<size_t>(m) * w.K + 4);
         float* row = lg + static_cast<size_t>(m) * w.N;
         std::fill(row, row + w.N, -20.0f);
-        if (tok == kMaskTokId || t_drafts == nullptr) continue;
+        if (tok == kMaskTokId) continue;
         bump(row, w.N, easy_next(tok), v % 4 ? 26.0f : 24.0f);
         bump(row, w.N, 2000 + static_cast<int>(v % 50), 25.0f);
     }
@@ -478,6 +478,40 @@ static void context_end() {
     check(e.generate(words(128, 63), sp, out) && out.size() == 1, "one that just fits is read");
 }
 
+// Beside another chat, a reply that outgrows its small slot goes on in the big one.
+static void full_slot() {
+    struct Chat { int words, limit; float temperature; std::vector<int32_t> out, want; StepTiming t; };
+    auto run = [](Ling33Engine& e, Chat& c, std::vector<int32_t>& out, std::function<bool(int32_t)> on_token = nullptr) {
+        SamplingParams sp;
+        sp.temperature = c.temperature; sp.top_p = 0.95f; sp.top_k = 20; sp.max_tokens = c.limit; sp.seed = 7;
+        sp.presence_penalty = c.temperature; sp.use_dspark = false;
+        e.generate(words(c.words, c.words), sp, out, &c.t, std::move(on_token));
+    };
+    auto cfg = [](int batch) {
+        auto c = config(0, 1);
+        c.max_seq_len = 4096; c.max_batch = batch; c.batch_slot_ctx = 1024;
+        return c;
+    };
+    Ling33Engine alone;
+    alone.init(cfg(1));
+    // The first chat keeps the big slot busy. The others fill theirs after 24, 1 and 524 words; the last has room.
+    std::vector<Chat> chats{{300, 1500, 0.0f}, {1000, 200, 0.0f}, {1023, 200, 0.0f}, {500, 600, 1.0f}, {400, 100, 0.0f}};
+    for (auto& c : chats) run(alone, c, c.want);
+    Ling33Engine e;
+    check(e.init(cfg(5)) && e.max_batch_size() == 5, "five chats fit");
+    std::vector<std::thread> others;
+    run(e, chats[0], chats[0].out, [&](int32_t) {
+        for (size_t i = others.size() + 1; i < chats.size(); ++i) others.emplace_back([&, i] { run(e, chats[i], chats[i].out); });
+        return true;
+    });
+    for (auto& t : others) t.join();
+    for (auto& c : chats) {
+        check(static_cast<int>(c.out.size()) == c.limit, "the reply has its full length");
+        check(c.out == c.want, "and the words it has alone");
+        check(c.t.prompt_tokens == c.words && c.t.generated_tokens == c.limit, "counts leave out the move");
+    }
+}
+
 // The drafter must see the same after a saved chat as after reading it all.
 static void drafter_memory() {
     std::vector<uint64_t> drafts, seen[2];
@@ -500,6 +534,7 @@ static void drafter_memory() {
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
+    else if (name == "full-slot") full_slot();
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
     else if (name == "copy") copy();
