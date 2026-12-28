@@ -150,6 +150,42 @@ fn test_json_schema_fsm_full_feature_matrix_and_lru_cache() {
 }
 
 #[test]
+fn test_enum_with_many_shared_prefixes() {
+    let codes: Vec<_> = (0..50).map(|i| format!("code{i:02}")).collect();
+    let req = json!({"response_format": {"type": "json_schema", "json_schema": {
+        "name": "result",
+        "schema": {
+            "type": "object", "additionalProperties": false, "required": ["code"],
+            "properties": {"code": {"type": "string", "enum": codes}}
+        }
+    }}});
+    let schema = parse_response_format(req.as_object().unwrap()).unwrap().unwrap();
+    let mut fsm = JsonFsm::new(Arc::clone(&schema));
+    assert!(fsm.advance_bytes(br#"{"code":"code"#));
+    for i in 0..50 {
+        assert!(fsm.can_advance_bytes(format!("{i:02}\"}}").as_bytes()), "{i}");
+    }
+    assert!(!fsm.can_advance_bytes(b"5"));
+
+    let tok = ModelTokenizer::builtin_fallback();
+    let cache = Arc::new(BitmaskLruCache::new());
+    let mut masker = ConstrainedMasker::new(schema, Arc::clone(&tok), cache, false);
+    let mut bits = [0u64; 8];
+    let prefix = tok.encode_literal(r#"{"code":"code"#);
+    assert!(masker.fill_allowed_bitset(&prefix, 512, &mut bits));
+    for digit in '0'..='9' {
+        let id = tok.encode_literal(&digit.to_string())[0] as usize;
+        assert_eq!(bits[id >> 6] & (1 << (id & 63)) != 0, digit <= '4');
+    }
+
+    // A number can end here or continue into another choice.
+    let numbers = json!({"type":"array","items":{"enum":[100, 1, 10]}});
+    let fsm = JsonFsm::new(CompiledSchema::compile(&numbers).unwrap());
+    assert!(fsm.validates_full("[1,10,100]"));
+    assert!(!fsm.validates_full("[11]"));
+}
+
+#[test]
 fn test_parse_response_format_chat_and_responses() {
     let r1 = json!({"response_format": {"type": "json_object"}});
     let s1 = parse_response_format(r1.as_object().unwrap()).unwrap().unwrap();
