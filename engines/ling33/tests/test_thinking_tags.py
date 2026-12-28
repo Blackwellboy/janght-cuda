@@ -3,6 +3,7 @@ import json
 
 from cpu_server import EOS, server
 from test_chat_tool_tokens import ROUTE, THINK_END, TOOLS, weather
+from test_message_calls import unpack
 from test_truncated_utf8 import text
 
 
@@ -14,6 +15,8 @@ def test_thinking_tags():
     answer = "Use <think>例</think>."
     cases = [
         ([*b"check", THINK_END, *b"OK", EOS], {}, "check", "OK"),
+        ([*"確認".encode(), THINK_END, *b"OK", EOS],
+         {"thinking": {"type": "enabled", "budget_tokens": 1024}, "max_tokens": 2048}, "確認", "OK"),
         ([*plan.encode(), THINK_END, *answer.encode(), *b"STOPmore", EOS], {"stop": "STOP"}, plan, answer),
         ([*plan.encode(), THINK_END, EOS], {"max_tokens": len(plan)}, plan, ""),
         ([*answer.encode(), EOS], {"enable_thinking": False}, "", answer),
@@ -23,11 +26,12 @@ def test_thinking_tags():
             for route, body in routes.items():
                 for stream in (False, True):
                     r = srv.request("/v1/" + route, dict(body, stream=stream, **options))
-                    if route == "messages" and not stream:
-                        assert "".join(b.get("thinking", "") for b in r["content"]) == reasoning
-                        actual = "".join(b.get("text", "") for b in r["content"])
-                    else:
-                        actual = text(route, r)
+                    if route == "messages":
+                        blocks, _ = unpack(r)
+                        want = ([("thinking", reasoning)] if reasoning else []) + [("text", expected)]
+                        assert [(b["type"], b[b["type"]]) for b in blocks] == want, (stream, blocks)
+                        continue
+                    actual = text(route, r)
                     assert actual == expected, (route, stream, actual)
                     if route == "chat/completions":
                         messages = ([e["choices"][0]["delta"] for e in r] if stream
