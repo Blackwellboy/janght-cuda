@@ -1362,6 +1362,7 @@ struct ParsedReq {
     bool prompt_batch = false;
     std::string reasoning_effort = "max";
     bool stream = false;
+    bool echo = false;
     bool enable_thinking = true;
     ResponseFormatSpec response_format{};
     glm54_sample_params_t sp{};
@@ -1468,6 +1469,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
             if (et && et->kind == json_fsm::detail::JsonValue::kBool) r.enable_thinking = et->bval;
             if (i == beg) ++i;
         }
+        else if (k == "echo")            { r.echo = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "stream")          { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking") { r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "temperature")     { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
@@ -1478,7 +1480,11 @@ static ParsedReq parse_openai_req(const std::string& body) {
         else if (k == "frequency_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.frequency_penalty)) r.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "max_tokens" || k == "max_completion_tokens") {
             if (!have_completion_limit || k == "max_completion_tokens") {
-                r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
+                const char* start = body.c_str() + i;
+                char* end = nullptr;
+                const double limit = std::strtod(start, &end);
+                r.sp.max_tokens = end != start && limit >= 0 && limit <= INT32_MAX && limit == static_cast<int32_t>(limit)
+                    ? static_cast<int32_t>(limit) : -1;
                 have_completion_limit = k == "max_completion_tokens";
             }
             skip_jval(body, i);
@@ -3148,6 +3154,14 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             return;
         }
 
+        if (pr.sp.max_tokens < (is_chat ? 1 : 0)) {
+            const std::string why = is_chat ? "max_tokens or max_completion_tokens must be positive"
+                                            : "max_tokens must be non-negative";
+            send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + why + "\"}}");
+            ::close(cfd);
+            return;
+        }
+
         std::shared_ptr<const json_fsm::CompiledSchema> schema;
         if (is_chat) {
             std::string schema_err;
@@ -3173,15 +3187,30 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 schema, tok.vocab_index(), default_bitmask_cache(), pr.enable_thinking);
         }
 
+        const std::string cid = make_unique_id("chatcmpl-glm54-");
+        static constexpr char shdr[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                       "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+                                       "Connection: close\r\n\r\n";
+        // A zero-token text request only needs the tokenizer.
+        if (pr.sp.max_tokens == 0) {
+            const auto count = std::to_string(prompt_ids.size());
+            const auto text = pr.echo ? json_escape(pr.prompt) : "";
+            const std::string reply = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"model\":\"" +
+                json_escape(model_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" + text +
+                "\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":" + count +
+                ",\"completion_tokens\":0,\"total_tokens\":" + count + "}}";
+            if (pr.stream) {
+                const std::string frames = std::string(shdr) + "data: " + reply + "\n\ndata: [DONE]\n\n";
+                send_all(cfd, frames.data(), frames.size());
+            } else send_json(cfd, 200, "OK", reply);
+            ::close(cfd);
+            return;
+        }
+
         std::lock_guard<std::mutex> lk(eng_mu);
         if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
-        const std::string cid = make_unique_id("chatcmpl-glm54-");
-
         if (pr.stream) {
             SseTokenPacer pacer(cfd);
-            std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                               "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-                               "Connection: close\r\n\r\n";
             if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
 
             ActivePrefillGuard prefill_guard(g_active_prefills);

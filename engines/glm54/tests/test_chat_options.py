@@ -34,6 +34,33 @@ int main() {
         }
         CHECK(has(post(chat, start + R"("messages":[{"role":"user","content":""}]})"), "200 OK"), "empty text");
         CHECK(has(post("/v1/completions", start + R"("prompt":"hello"})"), "200 OK"), "plain completion");
+        const std::string text = "/v1/completions";
+        for (auto fields : {"", R"("max_tokens":null,)", R"("max_completion_tokens":null,)", R"("max_tokens":2048,)"}) {
+            g_sp.max_tokens = 0;
+            post(text, start + fields + R"("prompt":"hello"})");
+            CHECK(g_sp.max_tokens == 2048, "text default changed for %s", fields);
+            g_sp.max_tokens = 0;
+            post(chat, start + fields + msg);
+            CHECK(g_sp.max_tokens == 2048, "chat default changed for %s", fields);
+        }
+        for (auto fields : {R"("max_tokens":0,)", R"("max_completion_tokens":0,"max_tokens":7,)",
+                            R"("max_completion_tokens":null,"max_tokens":0,)", R"("max_tokens":-1,)"}) {
+            g_prompt.clear();
+            auto r = post(chat, start + fields + msg);
+            CHECK(has(r, "400 Bad Request") && has(r, "max_tokens") && g_prompt.empty(), "accepted %s in chat", fields);
+        }
+        CHECK(has(post(text, start + R"("prompt":"hello","max_tokens":-1})"), "400 Bad Request"), "negative text limit");
+        for (auto echo : {"", R"("echo":null,)", R"("echo":false,)", R"("echo":true,)"}) {
+            g_prompt.clear();
+            auto r = post(text, start + echo + R"("prompt":"Say \"ok\"","max_tokens":0})");
+            CHECK(has(r, "200 OK") && g_prompt.empty(), "zero limit reached engine");
+            CHECK(joined(r, "text") == (has(echo, "true") ? "Say \"ok\"" : "") && has(r, R"("finish_reason":"length")"),
+                  "wrong text for %s", echo);
+            CHECK(has(r, R"("prompt_tokens":8,"completion_tokens":0,"total_tokens":8)") &&
+                  has(r, "data: [DONE]\n\n") == stream, "wrong counts or stream ending");
+        }
+        auto one = post(text, start + R"("prompt":"hello","max_tokens":0,"max_completion_tokens":1})");
+        CHECK(joined(one, "text") == "o" && g_sp.max_tokens == 1, "one token after zero");
         const std::string must = "You MUST call at least one tool";
         const std::string required = R"("tool_choice":"required",)";
         for (auto extra : {tools + required, required + tools}) {
