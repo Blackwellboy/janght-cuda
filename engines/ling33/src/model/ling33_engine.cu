@@ -148,6 +148,7 @@ struct BatchJob {
     bool                    need_host_logits = false;
     bool                    use_ds = false;
     bool                    batched_ever = false;
+    int                     moved_prompt = 0; // Original prompt length once the job has left a full secondary slot
     int32_t                 last_tok = 0;
     uint64_t                rng = 42;
     std::unique_ptr<TokenPenalties> penalties;
@@ -547,7 +548,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     std::chrono::steady_clock::now() - j.t_dec_start).count();
                 j.timing.prefill_ms       = j.pf_ms;
                 j.timing.decode_ms        = dec_ms;
-                j.timing.prompt_tokens    = static_cast<int>(j.prompt_ids.size());
+                j.timing.prompt_tokens    = j.moved_prompt ? j.moved_prompt : static_cast<int>(j.prompt_ids.size());
                 j.timing.cached_tokens    = j.matched;
                 j.timing.generated_tokens = static_cast<int>(j.out_ids.size());
                 j.timing.dspark_steps     = j.ds_steps;
@@ -568,6 +569,17 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
 
             std::vector<std::shared_ptr<BatchJob>> active;
             std::array<bool, 16> slot_busy{};
+            // A reply that outgrows a secondary slot continues in slot 0, which reads the prompt and the reply so far.
+            auto move_to_slot0 = [&](const std::shared_ptr<BatchJob>& j) {
+                slot_busy[j->slot] = false;
+                j->slot = -1;
+                j->batched_ever = false;
+                j->moved_prompt = static_cast<int>(j->prompt_ids.size());
+                j->prompt_ids.insert(j->prompt_ids.end(), j->out_ids.begin(), j->out_ids.end());
+                std::lock_guard<std::mutex> lk(sched_->mu);
+                sched_->pending.push_front(j);
+                sched_->pending_count.fetch_add(1);
+            };
             std::vector<float> logits_one(kVocab);
             std::vector<float> batch_logits;
 
@@ -600,8 +612,9 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                             if (active.empty() && sched_->pending.size() == 1 && !slot_busy[0]) {
                                 chosen = 0; // Solo request always takes slot 0 (full ctx + prefix cache + DSpark!)
                             } else {
-                                // Prefer secondary slots 1..max_batch-1 for prompts fitting batch_slot_ctx_
-                                if (plen < batch_slot_ctx_) {
+                                // Prefer secondary slots 1..max_batch-1 for requests fitting batch_slot_ctx_
+                                if (!slot_busy[0] && cand->params.max_tokens > batch_slot_ctx_ - plen) chosen = 0;
+                                if (chosen < 0 && plen < batch_slot_ctx_) {
                                     for (int s = 1; s < max_batch_size_; ++s) {
                                         if (!slot_busy[s]) { chosen = s; break; }
                                     }
@@ -620,7 +633,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     // Prefill admitted jobs
                     for (auto& j : to_admit) {
                         if (j->cancelled.load()) {
-                            j->t_dec_start = j->t_start;
+                            if (!j->moved_prompt) j->t_dec_start = j->t_start;
                             finish_job(*j, true, slot_busy);
                             continue;
                         }
@@ -630,9 +643,12 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                                                (j->params.repetition_penalty > 0.0f && j->params.repetition_penalty != 1.0f) ||
                                                j->params.presence_penalty != 0.0f || j->params.frequency_penalty != 0.0f);
                         j->use_ds = (s == 0) && has_dspark() && j->params.use_dspark && cfg_.dspark_draft_k > 0;
-                        j->rng = j->params.seed;
-                        j->penalties = std::make_unique<TokenPenalties>(
-                            j->params.repetition_penalty, j->params.presence_penalty, j->params.frequency_penalty, j->prompt_ids);
+                        const double first_pf_ms = j->pf_ms;
+                        if (!j->moved_prompt) {
+                            j->rng = j->params.seed;
+                            j->penalties = std::make_unique<TokenPenalties>(
+                                j->params.repetition_penalty, j->params.presence_penalty, j->params.frequency_penalty, j->prompt_ids);
+                        }
 
                         int32_t first_tok = 0;
                         bool have_first_logits = false;
@@ -780,11 +796,12 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                             j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
                         }
 
-                        j->matched = matched;
+                        if (j->moved_prompt) j->pf_ms = first_pf_ms;
+                        else j->matched = matched;
                         if (j->need_host_logits || have_first_logits) {
                             first_tok = pick_for_job(*j, logits_one.data());
                         }
-                        j->t_dec_start = std::chrono::steady_clock::now();
+                        if (!j->moved_prompt) j->t_dec_start = std::chrono::steady_clock::now();
                         if (j->params.max_tokens <= 0) {
                             finish_job(*j, true, slot_busy);
                             continue;
@@ -794,9 +811,12 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                         j->last_tok = first_tok;
                         const bool stop0 = is_stopped_job(*j, first_tok);
                         if (!stop0) push_tok(*j, first_tok);
+                        const bool full = slot_seq_len_[s] + 1 >= slot_max_ctx_[s];
                         if (stop0 || static_cast<int>(j->out_ids.size()) >= j->params.max_tokens ||
-                            slot_seq_len_[s] + 1 >= slot_max_ctx_[s] || j->cancelled.load()) {
+                            (full && slot_max_ctx_[s] >= cfg_.max_seq_len) || j->cancelled.load()) {
                             finish_job(*j, true, slot_busy);
+                        } else if (full) {
+                            move_to_slot0(j);
                         } else {
                             active.push_back(j);
                         }
@@ -1012,9 +1032,12 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     j.last_tok = next_tok;
                     const bool st = is_stopped_job(j, next_tok);
                     if (!st) push_tok(j, next_tok);
+                    const bool full = slot_seq_len_[j.slot] + 1 >= slot_max_ctx_[j.slot];
                     if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens ||
-                        slot_seq_len_[j.slot] + 1 >= slot_max_ctx_[j.slot]) {
+                        (full && slot_max_ctx_[j.slot] >= cfg_.max_seq_len)) {
                         finish_job(j, true, slot_busy);
+                    } else if (full) {
+                        move_to_slot0(active[b]);
                     } else {
                         still_active.push_back(active[b]);
                     }
