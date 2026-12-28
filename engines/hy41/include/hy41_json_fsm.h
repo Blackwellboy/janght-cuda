@@ -736,7 +736,8 @@ private:
                 for (const auto& kv : pv->obj_val) {
                     uint32_t val_id = any_node;
                     if (!compile_node(kv.second, root, ref_cache, depth + 1, val_id, err)) return false;
-                    required[kv.first] = false;
+                    // The key trie uses the first declaration. Give each name only one bit.
+                    if (!required.emplace(kv.first, false).second) continue;
                     props.push_back(ObjectPropSpec{kv.first, json_escape_str(kv.first), val_id});
                 }
             }

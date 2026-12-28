@@ -124,11 +124,10 @@ int main() {
     if (!muse_schema.compile_from_string(schema, muse_schema)) ++failures;
     // The pre-existing error for a forbidden required key still applies.
     if (muse_schema.compile_from_string(row(64, R"("total")", "false"), muse_schema)) ++failures;
-    // A name listed twice in properties still needs just one value in GLM.
-    auto glm = glm54::json_fsm::CompiledSchema::compile(
-        R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"a":{"type":"integer"}},"required":["a"]})");
-    for (const char* text : {R"({"a":1})", R"({"b":2})"}) {
-        if (!glm || glm54::json_fsm::JsonFsmSession::validate_json(*glm, text) != (text[2] == 'a')) ++failures;
+    // A repeated declaration still needs just one value, even with other keys in between.
+    for (string extra : {"", R"(,"additionalProperties":false)"}) {
+        check(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"a":{"type":"integer"}},"required":["a"])" + extra + "}",
+              {R"({"a":1})", R"({"b":2,"a":1})"}, {R"({})", R"({"b":2})", R"({"a":false})"});
     }
     return failures != 0;
 }
