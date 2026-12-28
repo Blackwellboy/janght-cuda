@@ -31,7 +31,16 @@ int main() {
             g_prompt.clear();
             auto r = post(chat, start + bad);
             CHECK(has(r, "400 Bad Request") && has(r, "messages") && g_prompt.empty(), "empty chat reached generation");
+            for (const char* system : {"", R"("system":"Keep it short",)"}) {
+                g_prompt.clear();
+                const auto body = start + system + R"("max_tokens":32,)" + bad;
+                r = post("/v1/messages", body);
+                CHECK(has(r, "400 Bad Request") && has(r, "invalid_request_error") && has(r, "messages") &&
+                      g_prompt.empty(), "expected a Messages error for %s", body.c_str());
+            }
         }
+        CHECK(has(post("/v1/messages", start + R"("system":"Keep it short","max_tokens":32,)" + msg), "200 OK"),
+              "valid Messages request with a system prompt");
         CHECK(has(post(chat, start + R"("messages":[{"role":"user","content":""}]})"), "200 OK"), "empty text");
         CHECK(has(post("/v1/completions", start + R"("prompt":"hello"})"), "200 OK"), "plain completion");
         const std::string text = "/v1/completions";
