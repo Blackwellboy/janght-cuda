@@ -996,7 +996,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (inp->is_string()) history_msgs.push_back({"user", inp->str_val, "", ""});
             else if (inp->is_array()) {
                 for (const auto& it : inp->arr_val) {
-                    if (it.is_object()) append_history(history_msgs, it, false);
+                    // A replayed reasoning item is not a user turn between parallel calls.
+                    if (it.is_object() && field(it, "type") != "reasoning") append_history(history_msgs, it, false);
                 }
             }
         }
