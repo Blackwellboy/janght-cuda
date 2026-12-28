@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -493,7 +494,12 @@ int main(int argc, char** argv) {
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    ::mkdir(out_dir.c_str(), 0755);
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "Cannot create output directory %s: %s\n", out_dir.c_str(), ec.message().c_str());
+        return 1;
+    }
 
     // 1. Parse config.json for dspark_noise_token_id
     uint32_t dspark_noise_id = kDsparkNoiseTokenId;
