@@ -79,6 +79,8 @@ using GenerateConstrainedFn = int (*)(
 
 [[maybe_unused]] static GenerateConstrainedFn g_generate_constrained_hook = nullptr;
 
+static constexpr int kShuttingDown = -503; // server-side cancellation, separate from engine failures
+
 static int invoke_engine_generate(
     glm54_engine_t* eng,
     const int32_t* prompt_tokens,
@@ -92,12 +94,13 @@ static int invoke_engine_generate(
     int client_fd,
     int* line_sent = nullptr) // bytes of kHttpVersion sent early. Null for streams, whose headers have already been sent
 {
-    // Stop writing when the client has left or the server is going down
+    // Remember when shutdown, rather than the token callback, cut off the reply.
     struct Watch {
         glm54_token_cb_t cb;
         void* ctx;
         int fd;
         int* line_sent;
+        bool interrupted = false;
         int probes = 0;
         std::chrono::steady_clock::time_point first{};
 
@@ -128,26 +131,25 @@ static int invoke_engine_generate(
             return client_gone(fd, reset_wait_ms);
         }
     } watch{cb, user_ctx, client_fd, line_sent};
-    if (watch.gone(50) || g_stop.load()) return -1; // left while waiting for its turn
+    if (watch.gone(50)) return -1;
+    if (g_stop.load()) return kShuttingDown;
     cb = [](int32_t tid, int fin, void* u) -> int {
         auto* w = static_cast<Watch*>(u);
         const int rc = w->cb(tid, fin, w->ctx);
-        return (rc != 0 || g_stop.load() || (!fin && w->gone())) ? 1 : 0;
+        // A final token or a matched stop sequence already ended the reply.
+        if (rc || fin) return rc;
+        w->interrupted = g_stop.load();
+        return w->interrupted || w->gone();
     };
-    user_ctx = &watch;
-    if (mask_cb == nullptr) {
-        return glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, user_ctx, out_stats);
-    }
-    if (g_generate_constrained_hook != nullptr) {
-        return g_generate_constrained_hook(eng, prompt_tokens, prompt_len, params,
-                                           cb, user_ctx, mask_cb, mask_ctx, out_stats);
-    }
+    auto constrained = g_generate_constrained_hook;
 #ifndef main
-    return glm54_engine_generate_constrained(eng, prompt_tokens, prompt_len, params,
-                                             cb, user_ctx, mask_cb, mask_ctx, out_stats);
-#else
-    return glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, user_ctx, out_stats);
+    if (!constrained) constrained = glm54_engine_generate_constrained;
 #endif
+    const int rc = mask_cb && constrained
+        ? constrained(eng, prompt_tokens, prompt_len, params, cb, &watch, mask_cb, mask_ctx, out_stats)
+        : glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, &watch, out_stats);
+    // The engine can return success when the callback asked it to stop.
+    return watch.interrupted ? kShuttingDown : rc;
 }
 
 static json_fsm::BitmaskLruCache& default_bitmask_cache() {
@@ -2393,10 +2395,25 @@ static void send_response_not_found(int fd, const std::string& id) {
 
 // The engine turned the request down (-2: prompt + max_tokens over the context) or failed.
 static std::string engine_error_json(int rc, size_t prompt_len, int max_tokens) {
+    if (rc == kShuttingDown)
+        return R"({"type":"error","error":{"type":"api_error","code":"server_shutdown","message":"Server is shutting down. Please retry."}})";
     const std::string msg = rc == -2
         ? "the prompt (" + std::to_string(prompt_len) + " tokens) plus max_tokens (" + std::to_string(max_tokens) + ") does not fit the context"
         : "engine error " + std::to_string(rc);
     return "{\"error\":{\"message\":\"" + msg + "\",\"type\":\"" + (rc == -2 ? "invalid_request_error" : "server_error") + "\"}}";
+}
+
+static void send_generation_error(int fd, int rc, size_t prompt_len, int max_tokens, int line_sent = 0) {
+    send_json(fd, rc == kShuttingDown ? 503 : rc == -2 ? 400 : 500,
+              rc == kShuttingDown ? "Service Unavailable" : rc == -2 ? "Bad Request" : "Internal Server Error",
+              engine_error_json(rc, prompt_len, max_tokens), line_sent);
+}
+
+static bool ready_to_generate(int fd) {
+    if (client_gone(fd)) return false;
+    if (!g_stop.load()) return true;
+    send_generation_error(fd, kShuttingDown, 0, 0);
+    return false;
 }
 
 // Helper for non-streaming generation with optional live stop-sequence cancellation + JSON Schema FSM
@@ -2792,7 +2809,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
 
         std::lock_guard<std::mutex> lk(eng_mu);
-        if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
+        if (!ready_to_generate(cfd)) { ::close(cfd); return; }
         if (rr.base.stream) {
             SseTokenPacer pacer(cfd);
             std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -2987,9 +3004,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
                 rr.base.text_only ? nullptr : &rr.base, rr.base.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
-                send_json(cfd, res.rc == -2 ? 400 : 500,
-                          res.rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(res.rc, prompt_ids.size(), rr.base.sp.max_tokens), res.line_sent);
+                send_generation_error(cfd, res.rc, prompt_ids.size(), rr.base.sp.max_tokens, res.line_sent);
                 ::close(cfd);
                 return;
             }
@@ -3039,7 +3054,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         const std::string mid = make_unique_id("msg_glm54_");
         const std::string eff_model = pr.model.empty() ? model_name : pr.model;
         std::lock_guard<std::mutex> lk(eng_mu);
-        if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
+        if (!ready_to_generate(cfd)) { ::close(cfd); return; }
 
         if (pr.stream) {
             SseTokenPacer pacer(cfd);
@@ -3255,9 +3270,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, pr.enable_thinking, pr.text_only ? nullptr : &pr, pr.stop_sequences, nullptr, cfd);
             if (res.rc < 0) {
-                send_json(cfd, res.rc == -2 ? 400 : 500,
-                          res.rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens), res.line_sent);
+                send_generation_error(cfd, res.rc, prompt_ids.size(), pr.sp.max_tokens, res.line_sent);
                 ::close(cfd);
                 return;
             }
@@ -3374,7 +3387,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
 
         std::lock_guard<std::mutex> lk(eng_mu);
-        if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
+        if (!ready_to_generate(cfd)) { ::close(cfd); return; }
         if (pr.stream) {
             SseTokenPacer pacer(cfd);
             if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
@@ -3508,7 +3521,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
                                                   cb, &sctx, mask_cb, fsm_session.get(), &st, cfd);
             if (rc < 0 && !sctx.client_gone) {
-                const std::string ev = "data: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\ndata: [DONE]\n\n";
+                const auto error = engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens);
+                const std::string ev = rc == kShuttingDown ? "event: error\ndata: " + error + "\n\n"
+                                                           : "data: " + error + "\n\ndata: [DONE]\n\n";
                 pacer.send_event(ev, true);
             }
         } else {
@@ -3516,8 +3531,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
                 is_chat && !pr.text_only ? &pr : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
-                send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens), res.line_sent);
+                send_generation_error(cfd, res.rc, prompt_ids.size(), pr.sp.max_tokens, res.line_sent);
                 ::close(cfd);
                 return;
             }
@@ -3698,11 +3712,14 @@ int main(int argc, char** argv) {
     }
 
     ::close(lfd);
-    // After 2 s, end what is left: a silent client, or a reply stuck in send(), would hold up the stop for 30 s.
+    // After 2 s wake silent readers and blocked writers. A slow prefill may still need to send its error.
     for (int w = 0; active_conns.load(std::memory_order_relaxed) > 0; ++w) {
         if (w >= 200) {
             std::lock_guard<std::mutex> lk(conns_mu);
-            for (int fd : conns) ::shutdown(fd, SHUT_RDWR);
+            for (int fd : conns) {
+                pollfd p{fd, POLLOUT, 0};
+                ::shutdown(fd, ::poll(&p, 1, 0) > 0 && (p.revents & POLLOUT) ? SHUT_RD : SHUT_RDWR);
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
