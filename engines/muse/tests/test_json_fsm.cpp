@@ -323,6 +323,29 @@ static CompiledVocab make_test_vocab(SpecialTokenIds& out_sids) {
     return vocab;
 }
 
+static void test_quoted_property() {
+    auto schema = std::make_shared<CompiledSchema>();
+    CHECK(CompiledSchema::compile_from_string(R"({
+        "type":"object","additionalProperties":false,
+        "properties":{"size \"in\"":{"type":"integer"},"size":{"type":"string"}},
+        "required":["size \"in\""]
+    })", *schema));
+
+    CompiledVocab vocab;
+    vocab.build({R"({"size \)", R"("in\"":)", R"({"size \"in\"":)", R"(12})", R"("large"})"});
+    JsonSchemaFsm fsm(schema);
+    std::vector<uint64_t> mask;
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 2)); // One token through the colon
+    CHECK(fsm.feed_string(vocab.token_bytes(0)));
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 1)); // Split just before the escaped quote
+    CHECK(fsm.feed_string(vocab.token_bytes(1)));
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 3) && !bit_is_set(mask, 4));
+    CHECK(fsm.feed_string(vocab.token_bytes(3)) && fsm.is_accepting());
+}
+
 static void test_bitmask_parity_and_lru() {
     SpecialTokenIds sids;
     CompiledVocab vocab = make_test_vocab(sids);
@@ -563,6 +586,7 @@ int main() {
     test_primitives();
     test_object_required_and_additional();
     test_enum_const_array_anyof_ref_json_object();
+    test_quoted_property();
     test_bitmask_parity_and_lru();
     test_muse_channel_and_tokenizer_json();
     std::printf(g_fail ? "%d checks failed\n" : "ALL JSON FSM TESTS PASSED\n", g_fail);
