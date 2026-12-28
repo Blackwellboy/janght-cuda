@@ -1210,9 +1210,15 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
         comm_.exchange_small(&mine, &peer, sizeof(mine));
         return static_cast<size_t>(std::min(mine, peer));
     };
-    size_t free_b = shared_free();
+    size_t free_b = shared_free(), saved_b = 0;
+    for (const auto& ck : checkpoints_) saved_b += ck.bytes;
+    // Only drop chats for this one if it then fits, and only down to 4 GiB if 6 GiB is out of reach.
+    // If it can't fit, drop chats only to get 4 GiB free again.
+    const size_t most = free_b + saved_b;
+    const bool fits   = most >= total + (4ULL << 30);
+    const size_t need = !fits ? (4ULL << 30) : total + (most >= total + (6ULL << 30) ? (6ULL << 30) : (4ULL << 30));
     while (!checkpoints_.empty() &&
-           (static_cast<int>(checkpoints_.size()) >= cfg_.prefix_slots || free_b < total + (6ULL << 30))) {
+           ((fits && static_cast<int>(checkpoints_.size()) >= cfg_.prefix_slots) || free_b < need)) {
         auto victim = std::min_element(checkpoints_.begin(), checkpoints_.end(),
                                        [](const auto& a, const auto& b) { return a.lru_stamp < b.lru_stamp; });
         if (victim->d_blob) cudaFree(victim->d_blob);
