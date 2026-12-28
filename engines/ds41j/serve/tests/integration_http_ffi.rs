@@ -42,6 +42,7 @@ fn open_mock_engine(max_slots: u32, max_ctx: u32, vision: bool, glp_path: Option
         enable_adaptive_depth: true,
         enable_prefill_repl: false,
         enable_vision: vision,
+        require_vision: vision,
         pack_path: None,
         peers: None,
         verbs: None,
@@ -349,7 +350,7 @@ fn test_ffi_glp_namespace_isolation_and_scaffold_guard() {
         lib_path: default_lib_path(),
         rank: 0, world_size: 1, max_ctx_len: 1024, kv_pool_tokens: 1024, max_slots: 4,
         min_free_ram_mib: 1024, enable_prefix_reuse: true, enable_sam_draft: true,
-        enable_adaptive_depth: true, enable_prefill_repl: false, enable_vision: false,
+        enable_adaptive_depth: true, enable_prefill_repl: false, enable_vision: false, require_vision: false,
         pack_path: None, peers: None, verbs: None,
         glp_path: Some("/nonexistent/glp.gguf".into()), glp_alpha: None, vision_pack_path: None,
     };

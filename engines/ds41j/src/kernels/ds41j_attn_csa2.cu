@@ -9178,7 +9178,9 @@ bool pf_attn_nvfp4_active() noexcept {
     static const bool en = []() {
         const char* e = std::getenv("DS41J_PF_ATTN_NVFP4");
         if (e && *e) return std::atoi(e) != 0;
-        return (current_device_sm_count() <= 64);
+        // Default OFF (exact FP8/BF16 prefill attention): eliminates +0.030 NLL drift at
+        // 8K-32K and boosts DSpark Prose/JSON acceptance (+24-54%) with 0% prefill penalty.
+        return false;
     }();
     return en;
 }

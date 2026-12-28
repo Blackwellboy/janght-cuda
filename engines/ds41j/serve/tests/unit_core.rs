@@ -128,10 +128,19 @@ fn test_cli_parse_cluster_flags_slots_glp_vision_and_bind_guard() {
     assert_eq!(cfg.api_key.as_deref(), Some("secret-key"));
     assert_eq!(cfg.model_name.as_deref(), Some("my-model"));
 
-    // rank != 0 implies worker mode
+    // rank != 0 implies worker mode (auto-vision off on workers unless explicitly forced)
     let r1 = parse_cli_args(&svec(&["janght-serve", "--rank", "1", "--world-size", "4"]), None).unwrap();
     assert!(r1.worker_mode);
+    assert!(!r1.enable_vision);
     assert_eq!(r1.max_slots, 64);
+
+    // rank 0 auto-enables vision by default (non-fatal if text-only pack); --no-vision opts out
+    let r0_def = parse_cli_args(&svec(&["janght-serve"]), None).unwrap();
+    assert!(r0_def.enable_vision);
+    assert!(!r0_def.require_vision);
+    let r0_nv = parse_cli_args(&svec(&["janght-serve", "--no-vision"]), None).unwrap();
+    assert!(!r0_nv.enable_vision);
+    assert!(!r0_nv.require_vision);
 
     // env slots apply to workers and CLI overrides
     let env_w = parse_cli_args(&svec(&["janght-serve", "--rank=1"]), Some("12")).unwrap();
@@ -167,6 +176,8 @@ fn test_cli_parse_cluster_flags_slots_glp_vision_and_bind_guard() {
         vec!["janght-serve", "--vision-pack", ""],
         vec!["janght-serve", "--vision-pack", "--worker"],
         vec!["janght-serve", "--vision-pack", "/a", "--vision-pack", "/b"],
+        vec!["janght-serve", "--vision", "--no-vision"],
+        vec!["janght-serve", "--no-vision", "--vision-pack", "/a"],
         vec!["janght-serve", "--bind", "0.0.0.0:8080"],
         vec!["janght-serve", "--worker=true"],
     ];

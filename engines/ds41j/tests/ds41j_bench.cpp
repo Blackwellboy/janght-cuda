@@ -317,12 +317,13 @@ int main(int argc, char** argv) {
     }
 
     const bool run_all    = (mode == "all");
+    const bool run_nll    = (mode == "nll");
     const bool run_parity = run_all || (mode == "parity");
     const bool run_perf   = run_all || (mode == "perf");
     const bool run_prefix = run_all || (mode == "prefix");
     const bool run_batch  = run_all || (mode == "batch");
     const bool run_ctx    = run_all || (mode == "ctx");
-    const bool run_vision = (run_all && enable_vision) || (mode == "vision");
+    const bool run_vision = (run_all && enable_vision) || (mode == "vision") || (run_nll && enable_vision);
 
     std::printf("================================================================\n");
     std::printf("  ds41j_bench — Blackwell RTX PRO 6000 / DGX Spark E2E Suite\n");
@@ -409,6 +410,92 @@ int main(int argc, char** argv) {
     setenv("DS41J_DISABLE_GRAPHS", "0", 1);
     janght_engine_t* eng = create_engine(pack_path, world_size, peers, max_ctx, kv_tokens, max_slots, enable_vision, true, true);
     if (!eng) return 1;
+
+    if (run_nll) {
+        janght_engine_caps_t caps{};
+        janght_engine_query_caps(eng, &caps);
+        std::printf("\n[NLL+ABLATION] max_ctx=%u | max_slots=%u | vision_active=%u | features=0x%llx\n",
+                    caps.max_ctx_len, caps.max_slots, caps.vision_active,
+                    static_cast<unsigned long long>(caps.features));
+        // Build authentic BPE token sequences for short (~200), 8K, and 32K prompt NLL!
+        std::vector<int32_t> short_p;
+        for (const auto* src : {&real_prompt_prose(), &real_prompt_code(), &real_prompt_json(), &real_prompt_reasoning()}) {
+            short_p.insert(short_p.end(), src->begin() + (short_p.empty() ? 0 : 1), src->end());
+        }
+        auto make_auth_len = [&](size_t target) {
+            std::vector<int32_t> v;
+            v.reserve(target);
+            v.push_back(0);
+            while (v.size() < target) {
+                for (size_t i = 1; i < short_p.size() && v.size() < target; ++i) v.push_back(short_p[i]);
+            }
+            return v;
+        };
+        auto eval_nll = [&](const char* lbl, const std::vector<int32_t>& toks) {
+            std::vector<float> lps(toks.size(), 0.0f);
+            int32_t next_id = -1;
+            float next_lp = 0.0f;
+            auto t0 = Clock::now();
+            janght_rc_t rc = janght_engine_prompt_logprobs(eng, toks.data(), toks.size(), lps.data(), &next_id, &next_lp);
+            double ms = ms_since(t0);
+            if (rc != JANGHT_OK) {
+                std::printf("  [FAIL] NLL %s rc=%d\n", lbl, static_cast<int>(rc));
+                ++failures;
+                return;
+            }
+            double sum = 0.0;
+            size_t cnt = 0;
+            for (size_t i = 1; i < toks.size(); ++i) { sum += -static_cast<double>(lps[i]); ++cnt; }
+            const double mean_nll = (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
+            const double tps = (ms > 0.0) ? (static_cast<double>(toks.size()) * 1000.0 / ms) : 0.0;
+            std::printf("  [NLL %-6s] len=%zu | mean_nll=%.6f | pf=%.1f tok/s (%.1f ms) | next=%d (lp=%.4f)\n",
+                        lbl, toks.size(), mean_nll, tps, ms, next_id, next_lp);
+            std::fflush(stdout);
+        };
+        std::vector<int32_t> tiny_p(real_prompt_prose().begin(),
+                                    real_prompt_prose().begin() + std::min<size_t>(36, real_prompt_prose().size()));
+        eval_nll("36tok", tiny_p);
+        eval_nll("short", short_p);
+        eval_nll("8K",    make_auth_len(8192));
+        eval_nll("32K",   make_auth_len(32768));
+
+        // 32K Cold Prefill + 32K Exact Warm Replay TTFT (both exact-same and +1 token)!
+        auto p32k = make_prompt_tokens(32768, 327681, false);
+        auto p32k_follow = p32k;
+        p32k_follow.push_back(2025);
+        GenResult r_cold{}, r_exact{}, r_warm{};
+        run_single_request(eng, next_req_id++, p32k,        16, 0.0f, 42, 444001, true, r_cold);
+        run_single_request(eng, next_req_id++, p32k,        16, 0.0f, 42, 444001, true, r_exact);
+        run_single_request(eng, next_req_id++, p32k_follow, 16, 0.0f, 42, 444001, true, r_warm);
+        double cold_tps = (r_cold.ttft_ms > 0) ? (32768.0 * 1000.0 / r_cold.ttft_ms) : 0.0;
+        double cold_dec = (r_cold.tokens.size() > 1 && r_cold.decode_ms > 0) ? ((r_cold.tokens.size() - 1) * 1000.0 / r_cold.decode_ms) : 0.0;
+        std::printf("  [32K COLD]   pf=%.1f tok/s (ttft=%.1f ms) | dec@32K=%.2f tok/s\n", cold_tps, r_cold.ttft_ms, cold_dec);
+        std::printf("  [32K EXACT]  cached=%u/32768 | replay_ttft=%.2f ms (%.1fx faster!)\n",
+                    r_exact.cached_tokens, r_exact.ttft_ms, (r_exact.ttft_ms > 0) ? (r_cold.ttft_ms / r_exact.ttft_ms) : 0.0);
+        std::printf("  [32K +1TOK]  cached=%u/32768 | replay_ttft=%.2f ms (%.1fx faster!)\n",
+                    r_warm.cached_tokens, r_warm.ttft_ms, (r_warm.ttft_ms > 0) ? (r_cold.ttft_ms / r_warm.ttft_ms) : 0.0);
+
+        // Warmup + Authentic Prose / CUDA-Code / JSON DSpark decode speed!
+        GenResult w{};
+        run_single_request(eng, next_req_id++, prompt_64, 24, 0.0f, 42, 445000, true, w);
+        auto bench_q = [&](const char* lbl, const std::vector<int32_t>& prm, uint64_t sb) {
+            std::vector<double> tv;
+            uint64_t la = 0, ld = 0;
+            for (int p = 0; p < std::max(2, probes); ++p) {
+                GenResult r{};
+                run_single_request(eng, next_req_id++, prm, gen_tokens, 0.0f, 1234, sb + p, true, r);
+                double tps = (r.tokens.size() > 1 && r.decode_ms > 0) ? ((r.tokens.size() - 1) * 1000.0 / r.decode_ms) : 0.0;
+                tv.push_back(tps); la = r.acc_toks; ld = r.draft_toks;
+            }
+            std::printf("  [DSPARK %-9s] %.2f tok/s | acc=%.1f%% (%llu/%llu)\n",
+                        lbl, median_of(tv), (ld > 0 ? 100.0 * la / ld : 0.0),
+                        (unsigned long long)la, (unsigned long long)ld);
+            std::fflush(stdout);
+        };
+        bench_q("Prose",     real_prompt_prose(), 446000);
+        bench_q("CUDA-Code", real_prompt_code(),  447000);
+        bench_q("JSON",      real_prompt_json(),  448000);
+    }
 
     // 2. Adaptive DSpark + SAM 0-ULP Parity & Frontier Decode Speed
     if (run_parity || run_perf) {

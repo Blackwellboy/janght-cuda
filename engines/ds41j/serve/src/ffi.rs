@@ -209,6 +209,7 @@ pub struct EngineOpenParams {
     pub enable_adaptive_depth: bool,
     pub enable_prefill_repl: bool,
     pub enable_vision: bool,
+    pub require_vision: bool,
     pub pack_path: Option<String>,
     pub peers: Option<String>,
     pub verbs: Option<String>,
@@ -490,7 +491,9 @@ impl DynamicEngine {
                 return Err("stock mode requested but engine reported unexpected GLP state".to_string());
             }
             if params.enable_vision {
-                if (caps.features & JANGHT_FEAT_VISION_1214) == 0 || caps.vision_active == 0 {
+                if params.require_vision
+                    && ((caps.features & JANGHT_FEAT_VISION_1214) == 0 || caps.vision_active == 0)
+                {
                     return Err("vision requested (--vision) but engine vision tower is inactive".to_string());
                 }
             } else if (caps.features & JANGHT_FEAT_VISION_1214) != 0

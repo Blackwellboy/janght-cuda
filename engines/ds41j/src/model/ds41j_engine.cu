@@ -783,7 +783,7 @@ bool Engine::alloc_full_attn(bool with_shared, bool with_nvfp4) {
                    mxfp8_slab_bytes_eng(kHiddenSize, kMoeInterSize, with_nvfp4, nvfp4_only);
         }
     }
-    constexpr size_t kSpare = 4ULL << 30;
+    const size_t kSpare = with_shared ? (4ULL << 30) : (3200ULL << 20);
     const size_t avail = reclaimable_free_bytes_eng(weights_.is_uma);
     const size_t base_parts = align256_eng(static_cast<size_t>(kHiddenSize) * kOGroups * kOLoraRank); // 40 MiB
     const size_t tmp_w_b    = align256_eng(static_cast<size_t>(kNumHeads) * kHeadDim * kQLoraRank);   // 48 MiB (wq_b max)

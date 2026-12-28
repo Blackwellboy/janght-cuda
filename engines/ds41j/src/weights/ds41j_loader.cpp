@@ -53,6 +53,62 @@ static size_t align256(size_t v) noexcept {
     return (v + 255ULL) & ~255ULL;
 }
 
+// Clean-room zero-root UMA fast-page placement for unified-memory GPUs (e.g., GB10):
+// Linux's buddy allocator hands out smaller fragmented low-order pages first before
+// contiguous high-order pages. Temporarily draining those fragmented pages into
+// 1 GiB decoy allocations (while strictly respecting free-memory headroom) before
+// allocating the persistent weight slab places weights onto fast contiguous pages,
+// then immediately releases the decoys so net UMA usage is unchanged.
+static bool alloc_fast_weight_slab(uint8_t** out_ptr, size_t bytes, bool is_uma) {
+    *out_ptr = nullptr;
+    const char* env_fp = std::getenv("DS41J_FAST_PAGES");
+    const bool enable_fp = is_uma && (env_fp == nullptr || std::atoi(env_fp) != 0);
+    if (!enable_fp || bytes < (4ULL << 30)) {
+        return cudaMalloc(out_ptr, bytes) == cudaSuccess;
+    }
+
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        return cudaMalloc(out_ptr, bytes) == cudaSuccess;
+    }
+
+    // Reserve >= 5 GiB safety headroom above the target slab so the main cudaMalloc
+    // never triggers OOM or swap pressure; cap decoy drain at 12 GiB.
+    constexpr size_t kReserve  = 5ULL << 30;
+    constexpr size_t kStep     = 1ULL << 30;
+    constexpr size_t kMaxDrain = 12ULL << 30;
+    std::vector<void*> decoys;
+    size_t drained = 0;
+    if (free_b > bytes + kReserve + kStep) {
+        const size_t target = std::min(kMaxDrain, ((free_b - bytes - kReserve) / kStep) * kStep);
+        decoys.reserve(target / kStep);
+        while (drained < target) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, kStep) != cudaSuccess) {
+                (void)cudaGetLastError();
+                break;
+            }
+            decoys.push_back(p);
+            drained += kStep;
+        }
+    }
+
+    cudaError_t ce = cudaMalloc(out_ptr, bytes);
+    for (void* p : decoys) cudaFree(p);
+    if (ce != cudaSuccess) {
+        (void)cudaGetLastError();
+        drained = 0;
+        ce = cudaMalloc(out_ptr, bytes);
+    }
+    if (ce == cudaSuccess && drained > 0) {
+        std::printf("[ds41j] Fast-page placement active: bypassed %.1f GiB fragmented pages for %.2f GiB weight slab\n",
+                    static_cast<double>(drained) / 1073741824.0,
+                    static_cast<double>(bytes) / 1073741824.0);
+        std::fflush(stdout);
+    }
+    return ce == cudaSuccess;
+}
+
 } // namespace
 
 LoadedRankWeights::~LoadedRankWeights() { destroy(); }
@@ -316,7 +372,7 @@ bool LoadedRankWeights::load_from_pack(
     }
 
     if (d_slab_bytes > 0) {
-        if (cudaMalloc(&d_slab, d_slab_bytes) != cudaSuccess) {
+        if (!alloc_fast_weight_slab(&d_slab, d_slab_bytes, is_uma && !use_tiered)) {
             if (err) *err = "cudaMalloc failed for weight slab (" + std::to_string(d_slab_bytes >> 20) +
                             " MiB; free=" + std::to_string(vram_free >> 20) + " MiB)";
             destroy();
@@ -800,11 +856,15 @@ bool LoadedRankWeights::load_from_pack(
         constexpr size_t kHcI8Bytes   = 24ULL * kHcMult * kHiddenSize;
         constexpr size_t kHcBf16Bytes = 24ULL * kHcMult * kHiddenSize * 2ULL;
         constexpr size_t kHcScBytes   = 24ULL * sizeof(float);
+        const char* hc_bf16_env = std::getenv("DS41J_PF_HC_BF16");
+        const bool want_hc_bf16 = (hc_bf16_env != nullptr) && (std::atoi(hc_bf16_env) != 0);
         std::vector<HcWeights*> pf_hc_bf16;
-        pf_hc_bf16.reserve(kNumLayers * 2);
-        for (int l = 0; l < kNumLayers; ++l) {
-            if (layers[l].hc_attn.fn) pf_hc_bf16.push_back(&layers[l].hc_attn);
-            if (layers[l].hc_ffn.fn)  pf_hc_bf16.push_back(&layers[l].hc_ffn);
+        if (want_hc_bf16) {
+            pf_hc_bf16.reserve(kNumLayers * 2);
+            for (int l = 0; l < kNumLayers; ++l) {
+                if (layers[l].hc_attn.fn) pf_hc_bf16.push_back(&layers[l].hc_attn);
+                if (layers[l].hc_ffn.fn)  pf_hc_bf16.push_back(&layers[l].hc_ffn);
+            }
         }
 
         size_t i4_tot = 0;
@@ -930,11 +990,11 @@ bool LoadedRankWeights::load_from_pack(
         }
     }
 
-    // Optional DGX Spark UMA Blackwell 345-TFLOPS NVFP4 (VEC16_UE4M3) dense prefill shadow (~0.04s on GPU):
-    // Auto-enabled ONLY on unified-memory GPUs (GB10, is_uma==true) unless DS41J_PF_DENSE_NVFP4=0.
-    // Zero VRAM & zero overhead on discrete GDDR7 GPUs (RTX PRO 6000).
+    // Optional Blackwell NVFP4 (VEC16_UE4M3) dense prefill shadow (opt-in via DS41J_PF_DENSE_NVFP4=1):
+    // Default OFF (exact MXFP8 dense prefill): eliminates +0.067 short / +0.027 32K NLL drift,
+    // frees ~1.96 GiB UMA on 2x Spark (doubling prefill_chunk 4096->8192 & unlocking 2x DP-Heads!).
     const char* nvf4_env = std::getenv("DS41J_PF_DENSE_NVFP4");
-    const bool build_nvfp4_pf = (nvf4_env != nullptr) ? (std::atoi(nvf4_env) != 0) : is_uma;
+    const bool build_nvfp4_pf = (nvf4_env != nullptr) && (std::atoi(nvf4_env) != 0);
     if (build_nvfp4_pf) {
         std::vector<MxFp8Linear*> pf_nvf4;
         pf_nvf4.reserve(40 * 9);

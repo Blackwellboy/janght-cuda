@@ -117,6 +117,7 @@ fn main() {
         enable_adaptive_depth: true,
         enable_prefill_repl: false,
         enable_vision: cli.enable_vision,
+        require_vision: cli.require_vision,
         pack_path: cli.pack_path.clone(),
         peers: cli.peers.clone(),
         verbs: cli.verbs.clone(),
@@ -169,7 +170,7 @@ fn main() {
     let state = ServerState::new(
         Arc::clone(&driver),
         tokenizer,
-        cli.enable_vision,
+        caps.vision_active != 0,
         cli.allow_remote_bind,
         api_key,
         cli.model_name.clone(),

@@ -429,7 +429,7 @@ cmd_start() {
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
     local model_name="" api_key=""
     local explicit_engram=0
-    local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
+    local vision="auto" vision_pack="" no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -454,6 +454,7 @@ cmd_start() {
             --model-name)            model_name="$2"; shift 2 ;;
             --api-key)               api_key="$2"; shift 2 ;;
             --vision)                vision=1; shift ;;
+            --no-vision)             vision=0; shift ;;
             --vision-pack)           vision_pack="$2"; vision=1; shift 2 ;;
             --no-dspark)             no_dspark=1; shift ;;
             --no-wait)               no_wait=1; shift ;;
@@ -790,7 +791,8 @@ cmd_start() {
         api_key="${JANGHT_API_KEY}"
     fi
     warn_if_open_bind "${bind}" "${api_key}" janght-spark
-    [[ "${vision}" -eq 1 ]] && serve_args+=(--vision)
+    [[ "${vision}" == "1" ]] && serve_args+=(--vision)
+    [[ "${vision}" == "0" ]] && serve_args+=(--no-vision)
     [[ -n "${vision_pack}" ]] && serve_args+=(--vision-pack "${vision_pack}")
 
     print_gpu_telemetry

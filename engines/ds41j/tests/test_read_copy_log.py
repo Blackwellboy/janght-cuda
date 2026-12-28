@@ -42,8 +42,10 @@ static bool copied(size_t free_gib, bool is_uma) {
 int main() {
     int bad = 0;
     auto check = [&](bool ok, const char* what) { std::printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
-    check(copied(20, true), "20 GiB free: the copy is made");
-    check(!copied(6, true), "6 GiB free: it is left out");
+    check(!copied(20, true), "default off: exact MXFP8 prefill");
+    setenv("DS41J_PF_DENSE_NVFP4", "1", 1);
+    check(copied(20, true), "20 GiB free (opt-in =1): the copy is made");
+    check(!copied(6, true), "6 GiB free (opt-in =1): it is left out");
     setenv("DS41J_PF_DENSE_NVFP4", "0", 1);
     check(!copied(6, true), "switched off");
     return bad != 0;

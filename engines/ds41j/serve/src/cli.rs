@@ -23,6 +23,7 @@ pub struct ServeCli {
     pub glp_path: Option<String>,
     pub glp_alpha: Option<f32>,
     pub enable_vision: bool,
+    pub require_vision: bool,
     pub vision_pack_path: Option<String>,
     pub worker_mode: bool,
     pub allow_scaffold: bool,
@@ -184,7 +185,8 @@ pub fn parse_cli_args(args: &[String], env_max_slots: Option<&str>) -> Result<Se
         max_slots: MAX_SLOTS_CAP,
         glp_path: None,
         glp_alpha: None,
-        enable_vision: false,
+        enable_vision: true,
+        require_vision: false,
         vision_pack_path: None,
         worker_mode: false,
         allow_scaffold: false,
@@ -196,6 +198,8 @@ pub fn parse_cli_args(args: &[String], env_max_slots: Option<&str>) -> Result<Se
     let mut cli_max_slots: Option<String> = None;
     let mut seen_glp = false;
     let mut seen_glp_alpha = false;
+    let mut seen_vision = false;
+    let mut seen_no_vision = false;
     let mut seen_vision_pack = false;
 
     let mut i = 1usize;
@@ -218,7 +222,16 @@ pub fn parse_cli_args(args: &[String], env_max_slots: Option<&str>) -> Result<Se
                 continue;
             }
             "--vision" => {
+                seen_vision = true;
                 cfg.enable_vision = true;
+                cfg.require_vision = true;
+                i += 1;
+                continue;
+            }
+            "--no-vision" => {
+                seen_no_vision = true;
+                cfg.enable_vision = false;
+                cfg.require_vision = false;
                 i += 1;
                 continue;
             }
@@ -286,6 +299,7 @@ pub fn parse_cli_args(args: &[String], env_max_slots: Option<&str>) -> Result<Se
                 seen_vision_pack = true;
                 cfg.vision_pack_path = Some(v);
                 cfg.enable_vision = true;
+                cfg.require_vision = true;
             }
             "--glp" => {
                 if seen_glp {
@@ -332,6 +346,12 @@ pub fn parse_cli_args(args: &[String], env_max_slots: Option<&str>) -> Result<Se
     }
     if cfg.rank != 0 {
         cfg.worker_mode = true;
+    }
+    if seen_no_vision && (seen_vision || seen_vision_pack) {
+        return Err("--no-vision cannot be combined with --vision or --vision-pack".to_string());
+    }
+    if cfg.worker_mode && !cfg.require_vision {
+        cfg.enable_vision = false;
     }
     if cfg.glp_alpha.is_some() && cfg.glp_path.is_none() {
         return Err("--glp-alpha requires --glp".to_string());

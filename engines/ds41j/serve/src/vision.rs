@@ -21,8 +21,8 @@ pub const VISION_MIN_PIXELS: u64 = 295_936; // 544 * 544
 pub const VISION_MAX_VIT_DIM: u32 = 3072;
 pub const VISION_MAX_PATCHES: usize = 16_384;
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 16;
-pub const MAX_VISION_TOKENS_PER_REQUEST: usize = 4096;
+pub const MAX_IMAGES_PER_REQUEST: usize = 32;
+pub const MAX_VISION_TOKENS_PER_REQUEST: usize = 16_384;
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
