@@ -157,7 +157,7 @@ def parse_atem_calls(
         try:
             parsed = json.loads(body.strip())
             if isinstance(parsed, dict):
-                calls.append({"name": fallback_name, "arguments": parsed})
+                calls.append({"name": fallback_name, "arguments": parsed, "span": (0, len(body))})
         except Exception:
             pass
     return calls
@@ -299,15 +299,16 @@ class MuseChannelParser:
     def _calls_and_rest(self, raw: str, recipient: str) -> List[Tuple[str, Any]]:
         """The finished calls, then a call that never ended (cut off by the token limit, say) as text."""
         events: List[Tuple[str, Any]] = []
+        end = 0
         for tc in parse_atem_calls(raw, recipient, self._tool_schemas):
+            start, end = tc["span"]
             if self._named_tool is not None and tc["name"] != self._named_tool:
                 # Keep the unwanted invocation as text, including in a mixed list.
-                start, end = tc.get("span", (0, len(raw)))
                 events.append(("text", raw[start:end]))
                 continue
             call = {"id": f"call_{uuid.uuid4().hex[:12]}", "name": tc["name"], "arguments": tc["arguments"]}
             events.append(("tool_call", call))
-        rest = _RE_INVOKE.split(raw)[-1] if events else raw
+        rest = raw[end:]
         if rest.strip() and (not events or "<atem:invoke" in rest):
             events.append(("text", rest))
         return events

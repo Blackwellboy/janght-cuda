@@ -71,6 +71,13 @@ class TestToolChoice(AgentApiTestCase):
                     self.assertEqual(names(raw, stream), {"list"})
                     self.assertEqual(len(RecordingByteTokenizer.last_kwargs["tools"]), 2)
 
+                    # JSON that mentions a call is still sent once, as text or as arguments.
+                    if not stream:
+                        self.TOKENS = [*b" to=list", SPECIAL["<|message|>"], *b'{"key":"<atem:invoke"}', SPECIAL["<|eot|>"]]
+                        for named in (True, False):
+                            _, raw = self.request("POST", "/v1/" + route, request if named else body)
+                            self.assertEqual(raw.count("<atem:invoke"), 1, raw)
+
                     count = len(self.payloads)
                     status, raw = self.request("POST", "/v1/" + route, dict(request, tools=body["tools"][:1]))
                     self.assertEqual(status, 400, raw)
