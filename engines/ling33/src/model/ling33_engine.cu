@@ -1004,10 +1004,6 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                 still_active.reserve(active.size());
                 for (int b = 0; b < B; ++b) {
                     auto& j = *active[b];
-                    if (j.slot == 0) {
-                        seq_len_ = slot_seq_len_[0];
-                        token_history_.push_back(step_toks[b]);
-                    }
                     int32_t next_tok = j.need_host_logits
                         ? pick_for_job(j, batch_logits.data() + static_cast<size_t>(b) * kVocab)
                         : greedy_toks[b];
@@ -1839,6 +1835,8 @@ bool Ling33Engine::forward_batch_step(
     float* out_logits_host, int32_t* out_greedy_toks)
 {
     if (B <= 0 || B > max_batch_size_) return false;
+    // Slot 0 may have read text on its own before this step. Both ranks must continue from there.
+    slot_seq_len_[0] = seq_len_;
     kernels::BatchDecodeMeta bm{};
     for (int b = 0; b < B; ++b) {
         const int sl = slot_ids[b];
@@ -1897,7 +1895,13 @@ bool Ling33Engine::forward_batch_step(
         forward_batch_impl(B, false, need_full_logits);
     }
 
-    for (int b = 0; b < B; ++b) slot_seq_len_[slot_ids[b]] += 1;
+    for (int b = 0; b < B; ++b) {
+        slot_seq_len_[slot_ids[b]] += 1;
+        if (slot_ids[b] == 0) {
+            seq_len_ += 1;
+            token_history_.push_back(tokens[b]);
+        }
+    }
 
     if (out_logits_host != nullptr) {
         const size_t loc_n = static_cast<size_t>(B) * weights_.vocab_loc;
@@ -2064,7 +2068,6 @@ bool Ling33Engine::generate_batch(
     const auto t_dec1 = std::chrono::steady_clock::now();
     if (out_decode_ms) *out_decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
     live_last_logits_len_ = -1;
-    seq_len_ = slot_seq_len_[0];
     return true;
 }
 
