@@ -1499,12 +1499,22 @@ int main(int argc, char** argv) {
         pw.finalize();
     }
 
+    const fs::path first = "rank" + std::to_string(r_beg) + ".ling33";
     std::vector<fs::path> files;
     for (const auto& entry : fs::directory_iterator(staging)) {
         const fs::path dest = fs::path(target) / entry.path().filename();
         if (fs::exists(dest) && !fs::is_regular_file(dest)) die("Cannot replace " + dest.string());
-        files.push_back(entry.path());
+        if (entry.path().filename() != first) files.push_back(entry.path());
     }
+    // A rename is atomic for one file only. Keep the first requested rank
+    // out of sight while replacing the other ranks and tokenizer.
+    const fs::path previous = fs::path(target) / first;
+    if (!files.empty() && fs::exists(previous)) {
+        std::error_code ec;
+        fs::rename(previous, staging / "previous", ec);
+        if (ec) die("Cannot set aside " + previous.string() + ": " + ec.message());
+    }
+    files.push_back(staging / first);
     for (const auto& path : files) {
         std::error_code ec;
         fs::rename(path, fs::path(target) / path.filename(), ec);

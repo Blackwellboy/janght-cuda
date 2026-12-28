@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import struct
 import subprocess
 import tempfile
@@ -33,8 +34,24 @@ def test_repack():
             assert n == 1
         (tmp / "ling33_config.h").write_text(config)
         exe = tmp / "pack"
+        # Stop just after a successful rename into the pack directory.
+        stop = tmp / "stop.cpp"
+        stop.write_text("""
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fcntl.h>
+extern "C" int rename(const char* src, const char* dst) noexcept {
+    const int rc = renameat(AT_FDCWD, src, AT_FDCWD, dst);
+    const char* out = std::getenv("TEST_PACK_DIR");
+    static int count = 0;
+    if (!rc && out && std::filesystem::path(dst).parent_path() == out &&
+        ++count == std::atoi(std::getenv("TEST_STOP_AFTER"))) std::raise(SIGKILL);
+    return rc;
+}
+""")
         subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-I", str(tmp),
-                        str(ROOT / "src/packer/ling33_pack.cpp"), "-o", str(exe)], check=True)
+                        ROOT / "src/packer/ling33_pack.cpp", stop, "-o", exe], check=True)
         src = tmp / "src"
         for tp in (1, 2):
             out = tmp / str(tp)
@@ -80,6 +97,22 @@ def test_repack():
             settings.write_text('{"temperature": 0.25}')
             subprocess.run(cmd, check=True)
             assert (out / settings.name).read_bytes() == settings.read_bytes()
+
+            # A complete set of rank files must never pair different runs.
+            expected = {p.name: p.read_bytes() for p in out.iterdir()}
+            for n in range(1, len(expected)):
+                model(src, 2)
+                settings.write_text('{"temperature": 0.75}')
+                subprocess.run(cmd, check=True)
+                model(src, 3)
+                settings.write_text('{"temperature": 0.25}')
+                env = dict(os.environ, TEST_PACK_DIR=str(out), TEST_STOP_AFTER=str(n))
+                result = subprocess.run(cmd, env=env)
+                assert result.returncode == -signal.SIGKILL, result.returncode
+                assert not (out / "rank0.ling33").exists(), (tp, n)
+                subprocess.run(cmd, check=True)
+                assert all((out / name).read_bytes() == data for name, data in expected.items())
+
             settings.unlink()
 
 
