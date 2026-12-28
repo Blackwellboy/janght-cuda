@@ -115,12 +115,10 @@ static std::string read_whole_file(const std::string& path) {
 static bool parse_weight_map(const std::string& json, std::unordered_map<std::string, std::string>& wm) {
     size_t pos = json.find("\"weight_map\"");
     if (pos == std::string::npos) return false;
-    pos = json.find('{', pos);
-    if (pos == std::string::npos) return false;
-    ++pos;
+    pos += sizeof("\"weight_map\"") - 1;
     const size_t n = json.size();
     auto skip_ws = [&]() {
-        while (pos < n && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t' || json[pos] == ','))
+        while (pos < n && (json[pos] == ' ' || json[pos] == '\n' || json[pos] == '\r' || json[pos] == '\t'))
             ++pos;
     };
     auto read_str = [&]() -> std::string {
@@ -132,20 +130,27 @@ static bool parse_weight_map(const std::string& json, std::unordered_map<std::st
             if (json[pos] == '\\') ++pos;
             ++pos;
         }
+        if (pos >= n) return {};
         std::string out = json.substr(s, pos - s);
-        if (pos < n) ++pos;
+        ++pos;
         return out;
     };
-    while (pos < n) {
-        skip_ws();
-        if (pos >= n || json[pos] == '}') break;
+    skip_ws();
+    if (pos >= n || json[pos++] != ':') return false;
+    skip_ws();
+    if (pos >= n || json[pos++] != '{') return false;
+    while (true) {
         std::string k = read_str();
         skip_ws();
-        if (pos < n && json[pos] == ':') ++pos;
+        if (k.empty() || pos >= n || json[pos++] != ':') return false;
         std::string v = read_str();
-        if (!k.empty() && !v.empty()) wm.emplace(std::move(k), std::move(v));
+        if (v.empty()) return false;
+        wm.emplace(std::move(k), std::move(v));
+        skip_ws();
+        if (pos >= n) return false;
+        if (json[pos] == '}') return true;
+        if (json[pos++] != ',') return false;
     }
-    return !wm.empty();
 }
 
 // Parse engram_layer_head_vocab_sizes from config.json
