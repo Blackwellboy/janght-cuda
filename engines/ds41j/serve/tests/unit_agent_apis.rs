@@ -455,6 +455,35 @@ fn test_response_store_lru_bounds() {
     assert!(store.get("resp_299").is_some());
 }
 
+#[test]
+fn test_response_store_byte_budget() {
+    use janght_serve::api::RESPONSE_STORE_MAX_BYTES as BUDGET;
+
+    let store = ResponseStore::new();
+    let save = |id: &str, approx_bytes| {
+        store.insert(StoredResponse {
+            id: id.to_owned(),
+            response_json: json!({"id": id}),
+            clean_messages: Vec::new(),
+            images: Vec::new(),
+            instructions: None,
+            approx_bytes,
+        });
+    };
+    // A conversation grows as each turn carries the earlier pictures.
+    save("first", BUDGET / 2);
+    save("other", 1024);
+    save("second", BUDGET - 1024);
+    assert!(store.get("first").is_none());
+    assert!(store.get("other").is_some());
+    assert!(store.get("second").is_some());
+
+    save("third", BUDGET + 1);
+    assert!(store.get("other").is_some());
+    assert!(store.get("second").is_some());
+    assert!(store.get("third").is_none());
+}
+
 #[tokio::test]
 async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
     let mut pacer = SsePacer::new(Duration::from_millis(5));

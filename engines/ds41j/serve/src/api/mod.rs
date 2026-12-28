@@ -62,6 +62,10 @@ impl ResponseStore {
     }
 
     pub fn insert(&self, item: StoredResponse) {
+        // A chain of pictures can outgrow the store even when each upload fits.
+        if item.approx_bytes > RESPONSE_STORE_MAX_BYTES {
+            return;
+        }
         let mut g = self.inner.lock().unwrap();
         if let Some(pos) = g.entries.iter().position(|e| e.id == item.id) {
             if let Some(old) = g.entries.remove(pos) {
@@ -70,9 +74,7 @@ impl ResponseStore {
         }
         g.total_bytes = g.total_bytes.saturating_add(item.approx_bytes);
         g.entries.push_back(item);
-        while g.entries.len() > RESPONSE_STORE_MAX_ENTRIES
-            || (g.total_bytes > RESPONSE_STORE_MAX_BYTES && g.entries.len() > 1)
-        {
+        while g.entries.len() > RESPONSE_STORE_MAX_ENTRIES || g.total_bytes > RESPONSE_STORE_MAX_BYTES {
             if let Some(evicted) = g.entries.pop_front() {
                 g.total_bytes = g.total_bytes.saturating_sub(evicted.approx_bytes);
             } else {
