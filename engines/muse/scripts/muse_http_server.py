@@ -1542,12 +1542,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     fn = tool.get("function", tool)
                     if isinstance(fn, dict) and fn.get("name") == name:
                         selected.append(tool)
-                if not selected:
-                    error = {"error": {"type": "invalid_request_error", "message": "tool_choice names an unavailable tool"}}
-                    if path == "/v1/messages":
-                        error["type"] = "error"
-                    self._send_json(400, error)
-                    return
+                # Without a match the model gets no tools and answers with text.
                 body["tools"] = selected
 
         if path == "/v1/chat/completions":

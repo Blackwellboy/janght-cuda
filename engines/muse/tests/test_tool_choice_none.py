@@ -80,10 +80,11 @@ class TestToolChoice(AgentApiTestCase):
                             reply.pop("output_text", None)  # Responses repeats the whole text here
                             self.assertEqual(json.dumps(reply).count("<atem:invoke"), 1, raw)
 
-                    count = len(self.payloads)
+                    # Without the chosen tool in the list, the answer is text.
                     status, raw = self.request("POST", "/v1/" + route, dict(request, tools=body["tools"][:1]))
-                    self.assertEqual(status, 400, raw)
-                    self.assertEqual(len(self.payloads), count)
+                    self.assertEqual(status, 200, raw)
+                    self.assertEqual(names(raw, stream), set())
+                    self.assertFalse(RecordingByteTokenizer.last_kwargs.get("tools"))
 
     def test_none_and_auto(self):
         messages = [{"role": "user", "content": "Explain how lookup works."}]
