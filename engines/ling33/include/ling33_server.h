@@ -65,7 +65,7 @@ struct ServerConfig {
     std::string model_name      = "Ling-3.3-flash";
     std::string tokenizer_dir;
     bool        enable_thinking = true;
-    int         sse_pace_ms     = 4; // 4 ms smooth SSE drip
+    int         sse_pace_ms     = 0; // least time between two streamed words. The model waits for it too, so it costs speed.
     SamplingParams sampling;          // for fields a request leaves out: the pack's generation_config.json
 };
 
