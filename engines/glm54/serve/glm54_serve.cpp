@@ -1139,6 +1139,7 @@ struct ChatMsg {
     std::string result_id{};
     std::vector<std::string> call_ids{};
     size_t first_call = std::string::npos;
+    bool reasoning_parsed = false;
 
     void append_calls(const std::string& markup) {
         if (first_call == std::string::npos) first_call = content.size();
@@ -1362,6 +1363,7 @@ struct ParsedReq {
     std::string prompt; // for /v1/completions
     bool prompt_batch = false;
     std::string reasoning_effort = "max";
+    bool clear_thinking = false;
     bool stream = false;
     bool echo = false;
     bool enable_thinking = true;
@@ -1477,6 +1479,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
     r.sp = default_sample_params();
 
     bool have_completion_limit = false;
+    bool have_effort = false;
     size_t i = body.find('{');
     if (i == std::string::npos) return r;
     ++i;
@@ -1493,15 +1496,24 @@ static ParsedReq parse_openai_req(const std::string& body) {
         if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
         else if (k == "model")            parse_jstr(body, i, r.model);
         else if (k == "prompt")           r.prompt_batch = parse_text(body, i, r.prompt) > 1;
-        else if (k == "reasoning_effort") { parse_jstr(body, i, r.reasoning_effort); if (r.reasoning_effort == "none") r.enable_thinking = false; }
+        else if (k == "reasoning_effort") {
+            have_effort = parse_jstr(body, i, r.reasoning_effort);
+            if (r.reasoning_effort == "none") r.enable_thinking = false;
+        }
         else if (k == "chat_template_kwargs") {
             const size_t beg = i;
             skip_jval(body, i);
             const std::string raw = body.substr(beg, i - beg); // the parser keeps a reference
-            json_fsm::detail::JsonValue kw;
+            using V = json_fsm::detail::JsonValue;
+            V kw;
             json_fsm::detail::JsonParser(raw).parse(kw);
+            const auto* clear = kw.find("clear_thinking");
+            if (clear && clear->kind == V::kBool) r.clear_thinking = clear->bval;
+            const auto* effort = kw.find("reasoning_effort");
+            if (!have_effort && effort && effort->kind == V::kString)
+                r.reasoning_effort = effort->sval;
             const auto* et = kw.find("enable_thinking");
-            if (et && et->kind == json_fsm::detail::JsonValue::kBool) r.enable_thinking = et->bval;
+            if (et && et->kind == V::kBool) r.enable_thinking = et->bval;
             if (i == beg) ++i;
         }
         else if (k == "echo")            { r.echo = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
@@ -1558,7 +1570,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     }
                     else if (mk == "id" && i < body.size() && body[i] == '"') parse_jstr(body, i, id);
                     else if (mk == "tool_call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
-                    else if (mk == "reasoning_content" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.reasoning);
+                    else if (mk == "reasoning_content" && i < body.size() && body[i] == '"') cm.reasoning_parsed = parse_jstr(body, i, cm.reasoning);
                     else {
                         const size_t at = i;
                         skip_jval(body, i);
@@ -1585,6 +1597,16 @@ static ParsedReq parse_openai_req(const std::string& body) {
                             continue;
                         }
                     }
+                }
+                // Without reasoning_content, only a leading <think> marks thoughts.
+                // A later tag can be part of the answer and stays visible.
+                if (cm.role == "assistant" && !cm.reasoning_parsed) {
+                    const size_t close = cm.content.find("</think>");
+                    if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
+                        cm.reasoning = cm.content.substr(7, close - 7);
+                        cm.content.erase(0, close + 8);
+                    }
+                    cm.reasoning_parsed = true;
                 }
                 if (!calls.empty()) cm.append_calls(calls);
                 r.messages.push_back(std::move(cm));
@@ -2025,6 +2047,11 @@ static std::string format_glm54_chat(const ParsedReq& req) {
                "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
                "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
     }
+    size_t last_user = 0;
+    if (req.clear_thinking) {
+        for (size_t i = 0; i < req.messages.size(); ++i)
+            if (req.messages[i].role == "user") last_user = i;
+    }
     for (size_t i = 0; i < req.messages.size(); ++i) {
         const auto& m = req.messages[i];
         if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
@@ -2033,9 +2060,11 @@ static std::string format_glm54_chat(const ParsedReq& req) {
             // The template includes the thinking span even on turns with no reasoning.
             out += "<|assistant|>";
             const size_t end = std::min(m.first_call, m.content.size());
-            const size_t close = m.content.find("</think>");
+            const size_t close = m.reasoning_parsed ? std::string::npos : m.content.find("</think>");
             size_t begin = 0;
-            if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && close < end) {
+            if (i < last_user) {
+                out += "<think></think>";
+            } else if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && close < end) {
                 begin = close + 8;
                 out.append(m.content, 0, begin);
             } else {

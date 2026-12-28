@@ -209,6 +209,44 @@ int main() {
                  {"type":"text","text":"answer"}]},{"role":"user","content":"more"}]})", "/v1/messages");
     CHECK(has(p, "<|assistant|><think>plan</think>answer<|user|>more"), "thinking block: %s", p.c_str());
 
+    // Template settings affect earlier turns, but keep the current tool exchange intact.
+    const std::string history = R"("messages":[{"role":"user","content":"start"},
+        {"role":"assistant","reasoning_content":"old","content":" first "},
+        {"role":"user","content":"again"},{"role":"assistant","content":"<think>next</think> second "},
+        {"role":"user","content":"check"},{"role":"assistant","content":null,"reasoning_content":"current",
+        "tool_calls":[{"id":"c","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"c","content":"ok"}])";
+    const std::string settings = R"("chat_template_kwargs":{"clear_thinking":true,"reasoning_effort":"low"})";
+    const std::string expected = "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>start<|assistant|><think></think>first"
+        "<|user|>again<|assistant|><think></think>second<|user|>check<|assistant|><think>current</think>"
+        "<tool_call>read</tool_call><|observation|><tool_response>ok</tool_response><|assistant|><think>";
+    for (const auto& body : {"{" + settings + "," + history + "}", "{\"stream\":true," + history + "," + settings + "}"}) {
+        p = prompt(body);
+        CHECK(p == expected, "template settings: %s", p.c_str());
+    }
+    p = prompt("{" + history + R"(,"chat_template_kwargs":{"clear_thinking":false,"reasoning_effort":"high"}})");
+    CHECK(has(p, "Reasoning Effort: High") && has(p, "<think>old</think>first") && has(p, "<think>next</think>second"),
+          "should keep thoughts: %s", p.c_str());
+    const std::string high = R"("reasoning_effort":"high")";
+    for (const auto& fields : {high + "," + settings, settings + "," + high}) {
+        p = prompt("{" + fields + "," + history + "}");
+        CHECK(has(p, "Reasoning Effort: High"), "explicit reasoning effort lost");
+    }
+    p = prompt("{" + settings + R"(,"messages":[{"role":"assistant","content":"<think>plan</think>yes"},
+        {"role":"assistant","reasoning_content":"","content":"<think>example</think> no"},{"role":"user","content":"more"}]})");
+    CHECK(has(p, "<think></think>yes<|assistant|><think></think><think>example</think> no"), "cleared visible text: %s", p.c_str());
+
+    // A closing tag inside an earlier answer is text, with any template settings.
+    for (const char* fields : {"", R"("chat_template_kwargs":{"clear_thinking":true},)",
+                               R"("chat_template_kwargs":{"clear_thinking":false},)"}) {
+        p = prompt(std::string("{") + fields + R"("messages":[{"role":"user","content":"tag"},
+            {"role":"assistant","content":"{\"tag\":\"</think>\",\"ok\":true}"},{"role":"user","content":"more"}]})");
+        CHECK(has(p, R"(<|assistant|><think></think>{"tag":"</think>","ok":true}<|user|>more)"), "literal tag: %s", p.c_str());
+        p = prompt(std::string("{") + fields + R"("messages":[{"role":"user","content":"tag"},
+            {"role":"assistant","content":"<think>plan</think>Use </think> here"},{"role":"user","content":"more"}]})");
+        CHECK(has(p, "</think>Use </think> here<|user|>more"), "literal tag after thoughts: %s", p.c_str());
+    }
+
     // Send the server's own assistant message back, including the whitespace it returned.
     reply(" plan </think>\n\nDone. \n");
     const auto chat_reply = post("/v1/chat/completions", R"({"messages":[{"role":"user","content":" go "}]})");
