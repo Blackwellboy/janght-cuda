@@ -593,6 +593,13 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
+        // INT8-direct uses packed shifts and row scales, not native per-group MXFP4 scales.
+        if (has_substr(kv.first, ".ffn.experts.") && ends_with(kv.first, ".mxfp4_packed")) {
+            std::fprintf(stderr, "Unsupported MXFP4 INT8-direct expert %s from --preserve-fp4-int8. "
+                                 "Use the original MXFP4 checkpoint or stacked JANGH/JANGT experts.\n",
+                         kv.first.c_str());
+            return 1;
+        }
         by_file[kv.second.file].push_back(kv.first);
     }
     for (auto& kv : by_file) {
