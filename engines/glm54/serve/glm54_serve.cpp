@@ -46,6 +46,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1401,6 +1402,7 @@ struct ParsedReq {
     bool text_only = false;
     bool require_tool = false;
     std::string chosen_tool;
+    std::unordered_set<std::string> allowed_tools;
     std::string prompt; // for /v1/completions
     bool prompt_batch = false;
     std::string reasoning_effort = "max";
@@ -1491,6 +1493,21 @@ static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, b
     if (!type) return;
     if (messages && type->sval == "none") r.text_only = true;
     if (messages && type->sval == "any") r.require_tool = true;
+    if (!messages && type->sval == "allowed_tools") {
+        const auto* nested = choice.find("allowed_tools");
+        const auto* tools = (nested ? nested : &choice)->find("tools");
+        if (!tools || tools->kind != json_fsm::detail::JsonValue::kArray) return;
+        for (const auto& item : tools->arr) {
+            const auto* kind = item.find("type");
+            if (kind && kind->sval != "function") continue;
+            const auto* fn = item.find("function");
+            const auto* name = (fn ? fn : &item)->find("name");
+            if (name && name->kind == json_fsm::detail::JsonValue::kString && !name->sval.empty())
+                r.allowed_tools.insert(name->sval);
+        }
+        r.text_only = r.allowed_tools.empty();
+        return;
+    }
     if (type->sval != (messages ? "tool" : "function")) return;
     const auto* fn = choice.find("function");
     const auto* name = (fn ? fn : &choice)->find("name");
@@ -1502,6 +1519,25 @@ static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, b
 // Wait until both fields have been read, in either order.
 static void select_tool(ParsedReq& r) {
     if (r.text_only) r.tools_json.clear();
+    if (!r.allowed_tools.empty()) {
+        // Chat has already unwrapped each function. Keep the original schema text.
+        std::unordered_set<std::string> selected;
+        auto& tools = r.tools_json;
+        tools.erase(std::remove_if(tools.begin(), tools.end(), [&](const auto& raw) {
+            json_fsm::detail::JsonValue tool;
+            if (!json_fsm::detail::JsonParser(raw).parse(tool)) return true;
+            const auto* type = tool.find("type");
+            const auto* name = tool.find("name");
+            if (type && type->sval != "function") return true;
+            if (!name || name->kind != json_fsm::detail::JsonValue::kString || !r.allowed_tools.count(name->sval))
+                return true;
+            selected.insert(name->sval);
+            return false;
+        }), tools.end());
+        r.allowed_tools = std::move(selected);
+        r.text_only = tools.empty();
+        return;
+    }
     if (r.chosen_tool.empty()) return;
     for (const auto& raw : r.tools_json) {
         json_fsm::detail::JsonValue tool;
@@ -2270,7 +2306,8 @@ static void split_reasoning_and_tools(
         std::string inner = body.substr(tc + 11, end_tc - (tc + 11));
         size_t first_key = inner.find("<arg_key>");
         const std::string fname = tool_name(inner, 0, std::min(first_key, inner.size()));
-        if (!req.chosen_tool.empty() && fname != req.chosen_tool) {
+        if ((!req.chosen_tool.empty() && fname != req.chosen_tool) ||
+            (!req.allowed_tools.empty() && !req.allowed_tools.count(fname))) {
             content.append(body, tc, end_tc + 12 - tc);
             pos = end_tc + 12;
             continue;
