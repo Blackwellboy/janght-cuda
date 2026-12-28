@@ -27,11 +27,17 @@ if [[ ! -f "$FLEET_CONF" ]]; then
   [[ "${HTTP_ARGS[2]:-}" == --model-dir ]] && HTTP_SCRIPT="${HTTP_ARGS[1]:-}"
   if [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" ]]; then
     kill "$HTTP_PID" 2>/dev/null || true
-    for _ in $(seq 1 30); do kill -0 "$HTTP_PID" 2>/dev/null || break; sleep 0.1; done
   fi
-  # Keep the record of a web server from another copy of this folder: its next start needs it.
-  if [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" || "$HTTP_SCRIPT" != */muse_http_server.py ]]; then
+  http_running() { [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" && -e /proc/$HTTP_PID/exe ]]; }
+  running() { pgrep -x muse_server >/dev/null || pgrep -x muse_worker >/dev/null || http_running; }
+  for _ in $(seq 1 30); do running || break; sleep 0.1; done
+  # Keep the record of a live web server or one from another copy of this folder.
+  if ! http_running && [[ "$HTTP_SCRIPT" == "$ROOT_DIR/scripts/muse_http_server.py" || "$HTTP_SCRIPT" != */muse_http_server.py ]]; then
     rm -f "$HTTP_PID_FILE"
+  fi
+  if running; then
+    echo "Could not confirm stop of local muse processes." >&2
+    exit 1
   fi
   echo "Stopped local muse processes."
   exit 0
@@ -49,10 +55,17 @@ for r in 0 1 2 3; do
   host="${!ssh_var:-}"
   [[ -n "$host" ]] || continue
   if ! ssh -n -o StrictHostKeyChecking=no "$host" "
-    if [[ -f $RUN_DIR/http.pid ]]; then kill \$(cat $RUN_DIR/http.pid) 2>/dev/null || true; rm -f $RUN_DIR/http.pid; fi
+    http_pid=\$(cat $RUN_DIR/http.pid 2>/dev/null || true)
+    # The number may belong to another program by now.
+    http_running() { [[ -n \$http_pid ]] && grep -qzx '.*/muse_http_server.py' /proc/\$http_pid/cmdline 2>/dev/null; }
+    if http_running; then kill \"\$http_pid\" 2>/dev/null || true; fi
     pkill -x muse_server 2>/dev/null || true
     pkill -x muse_worker 2>/dev/null || true
-    for _ in \$(seq 1 30); do pgrep -x muse_server >/dev/null || pgrep -x muse_worker >/dev/null || break; sleep 0.1; done
+    running() { pgrep -x muse_server >/dev/null || pgrep -x muse_worker >/dev/null; }
+    for _ in \$(seq 1 30); do running || http_running || break; sleep 0.1; done
+    if http_running; then exit 1; fi
+    if [[ -n \$http_pid && \$(cat $RUN_DIR/http.pid 2>/dev/null) == \"\$http_pid\" ]]; then rm -f $RUN_DIR/http.pid; fi
+    ! running
   "; then
     echo "Could not confirm stop on $host" >&2
     failed=1

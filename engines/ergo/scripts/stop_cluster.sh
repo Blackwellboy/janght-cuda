@@ -26,7 +26,13 @@ failed=0
 for r in 0 1 2 3; do
   ssh_var="RANK${r}_SSH"
   host="${!ssh_var}"
-  if ! ssh -n -o StrictHostKeyChecking=no "$host" "pkill -x ergofront 2>/dev/null || true; pkill -x ergo_rank 2>/dev/null || true; for _ in {1..40}; do pgrep -x ergo_rank >/dev/null || break; sleep 0.1; done"; then
+  if ! ssh -n -o StrictHostKeyChecking=no "$host" "
+    pkill -x ergofront 2>/dev/null || true
+    pkill -x ergo_rank 2>/dev/null || true
+    running() { pgrep -x ergo_rank >/dev/null || pgrep -x ergofront >/dev/null; }
+    for _ in {1..40}; do running || exit 0; sleep 0.1; done
+    ! running
+  "; then
     echo "Could not confirm stop on rank $r" >&2
     failed=1
   fi
