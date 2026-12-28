@@ -1176,6 +1176,54 @@ fn test_request_ids_are_not_reused_after_a_restart() {
 }
 
 #[tokio::test]
+async fn test_streamed_responses_only_replay_closed_calls() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(Vec::new(), false);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let first = r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="item" string="true">one</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+    // A normal cut inside a string, then a cut that happens to leave valid JSON arguments.
+    for cut in [
+        r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="item" string="true">part of two"#,
+        r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="item" string="false">3}"#,
+    ] {
+        let reply = format!("Checking.</think>Saving.\n\n<｜DSML｜ calls>\n{first}\n{cut}");
+        let ids = tok.encode_with_specials(&reply);
+        let mut req = json!({"input":"Save both.", "max_output_tokens":ids.len(),
+            "tools":[{"type":"function", "name":"save", "parameters":{"type":"object"}}]});
+        backend.inner.lock().unwrap().planned_tokens = ids;
+        for stream in [false, true] {
+            req["stream"] = json!(stream);
+            let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let response: Value = if stream {
+                let last = body.lines().rev().find_map(|l| l.strip_prefix("data: ")).unwrap();
+                let event: Value = serde_json::from_str(last).unwrap();
+                assert_eq!(event["type"], "response.incomplete");
+                assert_eq!(event["response"]["output"][3]["status"], "incomplete");
+                event["response"].clone()
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            let follow = json!({"previous_response_id":response["id"], "input":[
+                {"type":"function_call_output", "call_id":response["output"][2]["call_id"], "output":"Saved one."},
+                {"role":"user", "content":"What was saved?"}
+            ]});
+            let (code, _, body) = post_json(&st, "/v1/responses", &follow, "").await;
+            assert_eq!(code, 200, "{body}");
+            let next: Value = serde_json::from_str(&body).unwrap();
+            let stored = st.response_store.get(next["id"].as_str().unwrap()).unwrap();
+            let prior = &stored.clean_messages[1];
+            assert_eq!(prior.tool_calls.len(), 1, "stream={stream}: {prior:?}");
+            assert_eq!(prior.tool_calls[0].arguments, json!({"item":"one"}));
+            assert!(matches!(&prior.blocks[0], janght_serve::template::ContentBlock::Text(t)
+                if t == &format!("Saving.\n\n{cut}")), "{prior:?}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     let tok = ModelTokenizer::builtin_fallback();
     let encode = |text: &str| {
@@ -1242,6 +1290,44 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
             assert_eq!(r["incomplete_details"].is_null(), eos, "{r}");
         }
     }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_streamed_messages_around_a_tool_call_have_distinct_ids() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let tokens = tok.encode_with_specials(concat!(
+        "Check stock.</think>Looking it up.",
+        "<｜DSML｜ calls><｜DSML｜ invoke name=\"stock\">",
+        "<｜DSML｜ parameter name=\"item\" string=\"true\">lamp</｜DSML｜ parameter>",
+        "</｜DSML｜ invoke></｜DSML｜ calls>One moment."
+    ));
+    let drv = EngineDriver::spawn_with_tuning(ScriptedBackend::new(tokens, true), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let req = json!({
+        "input": "Any lamps left?", "stream": true,
+        "tools": [{"type": "function", "name": "stock", "parameters": {"type": "object"}}]
+    });
+    let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+    assert_eq!(code, 200, "{body}");
+    let events: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap()).collect();
+    let response = &events.last().unwrap()["response"];
+    let output = &response["output"];
+    assert_eq!(output[1]["content"][0]["text"], "Looking it up.");
+    assert_eq!(output[2]["type"], "function_call");
+    assert_eq!(output[3]["content"][0]["text"], "One moment.");
+    assert_ne!(output[1]["id"], output[3]["id"]);
+    for i in [1, 3] {
+        for event in events.iter().filter(|e| e["output_index"] == i) {
+            let id = event.get("item_id").unwrap_or(&event["item"]["id"]);
+            assert_eq!(id, &output[i]["id"], "{event}");
+        }
+    }
+    let path = format!("/v1/responses/{}", response["id"].as_str().unwrap());
+    let (code, _, stored) = get_path(&st, &path, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(&serde_json::from_str::<Value>(&stored).unwrap()["output"], output);
     drv.shutdown();
 }
 
@@ -1683,4 +1769,54 @@ async fn test_queued_disconnect_skips_submit() {
     assert_eq!(drv.snapshot_telemetry().queue_depth, 0);
     drv.shutdown();
     assert_eq!(backend.submits.load(Relaxed), 3, "submitted a disconnected prompt");
+}
+
+#[tokio::test]
+async fn test_assistant_prefill_keeps_the_start_of_the_continuation() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(Vec::new(), true);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    for (prefix, reply) in [("There are", " four left."), ("def double(x):", "\n    return x * 2")] {
+        backend.inner.lock().unwrap().planned_tokens = tok.encode_literal(reply);
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let chat = path == "/v1/chat/completions";
+            let mut req = json!({"max_tokens": 64, "messages": [
+                {"role":"user", "content":"Finish this."},
+                {"role":"assistant", "content":prefix}
+            ]});
+            if chat {
+                req["messages"][1]["prefix"] = json!(true);
+            }
+            let (code, _, body) = post_json(&st, path, &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let whole: Value = serde_json::from_str(&body).unwrap();
+            let text = if chat { &whole["choices"][0]["message"]["content"] } else { &whole["content"][0]["text"] };
+
+            req["stream"] = json!(true);
+            let (code, _, body) = post_json(&st, path, &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let mut streamed = String::new();
+            for data in body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+                let event: Value = serde_json::from_str(data).unwrap();
+                let delta = if chat { &event["choices"][0]["delta"]["content"] } else { &event["delta"]["text"] };
+                streamed.push_str(delta.as_str().unwrap_or(""));
+            }
+            assert_eq!((text.as_str().unwrap(), streamed.as_str()), (reply, reply), "{path} after {prefix}");
+        }
+    }
+
+    // Continuing a thought keeps its newline, but the answer still starts fresh.
+    backend.inner.lock().unwrap().planned_tokens = tok.encode_with_specials("\nStep 2</think>\nDone.");
+    let req = json!({"continue_final_message":true, "messages":[
+        {"role":"user", "content":"Finish this."},
+        {"role":"assistant", "reasoning_content":"Step 1", "content":""}
+    ]});
+    let (code, _, body) = post_json(&st, "/v1/chat/completions", &req, "").await;
+    assert_eq!(code, 200, "{body}");
+    let whole: Value = serde_json::from_str(&body).unwrap();
+    let msg = &whole["choices"][0]["message"];
+    assert_eq!(msg["reasoning_content"], "\nStep 2");
+    assert_eq!(msg["content"], "Done.");
+    drv.shutdown();
 }

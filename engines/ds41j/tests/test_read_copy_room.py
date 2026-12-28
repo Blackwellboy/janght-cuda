@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """CPU test, no GPU: takes the check that gives back the 4-bit copy for reading prompts out of ds41j_engine.cu and runs it on
 1, 2 and 4 ranks. If any rank has less left at the end of the start than heavy use takes, every rank must free its copy and forget
-all pointers to it."""
+all pointers to it. If the loader of any rank made no copy, every rank must free its copy before DP-Heads are built."""
 import pathlib, subprocess as sp, sys, tempfile
 
 s = (pathlib.Path(__file__).resolve().parents[1] / "src/model/ds41j_engine.cu").read_text()
 name = "void Engine::drop_read_copy_if_tight() {"
 if name not in s:
     sys.exit("FAIL the copy is never given back")
-i = s.index(name)
-func = s[i : s.index("\n}\n", i) + 3]
+def part(head):
+    i = s.index(head)
+    return s[i : s.index("\n}\n", i) + 3]
+agree = "void Engine::agree_read_copy() {"
+if agree not in s:
+    sys.exit("FAIL one rank can keep a copy that another rank doesn't have, and the start is refused")
+func = part("void Engine::free_read_copy() {") + part(agree) + part(name)
 call = s.index("    drop_read_copy_if_tight();")
 order = s.index("alloc_full_attn(with_shared, want_nvfp4)") < s.index("    slots_.resize(cfg_.max_slots);") < call < s.index("    initialized_ = true;")
 
+order &= s.index("    agree_read_copy();") < s.index("const bool want_nvfp4  =")
 code = r'''
 #include <algorithm>
 #include <cstdint>
@@ -45,7 +51,7 @@ struct Comm {
         return true;
     }
 };
-struct Engine { Weights weights_; Comm comm_; struct { uint32_t max_slots; } cfg_; std::vector<int> full_attn_; void drop_read_copy_if_tight(); };
+struct Engine { Weights weights_; Comm comm_; struct { uint32_t max_slots; } cfg_; std::vector<int> full_attn_; void free_read_copy(); void agree_read_copy(); void drop_read_copy_if_tight(); };
 ''' + func + r'''
 int main() {
     static uint8_t copy[8];
@@ -76,6 +82,26 @@ int main() {
         }
         ++total; bad += !ok;
         if (!ok) std::printf("FAIL need=%zu heads=%d uma=%d keep=%d ranks=%d short=%d missing=%d\n", z.need_mib, heads, uma, keep, n, mask, missing);
+    }
+    // the loaders' choice: a copy stays only if every rank has one
+    for (int n : {1, 2, 4}) for (int has = 0; has < (1 << n); ++has) {
+        std::memset(votes, 0, sizeof votes);
+        bool ok = true;
+        for (int pass = 0; pass < 2; ++pass) for (int r = 0; r < n; ++r) {
+            uint8_t* mine = (has >> r) & 1 ? copy : nullptr;
+            Engine e{{true, r, n, mine, mine ? size_t(2) << 30 : 0, {}}, {n, r}, {16}, {}};
+            for (auto& l : e.weights_.layers) std::fill_n(&l.wq_a, 9, MxFp8Linear{mine, mine, 1.0f});
+            freed = 0;
+            e.agree_read_copy();
+            ok &= e.comm_.calls == (n > 1);
+            if (!pass) continue;
+            const bool stays = has == (1 << n) - 1;
+            ok &= (e.weights_.d_nvfp4_slab != nullptr) == stays && freed == (mine && !stays);
+            for (auto& l : e.weights_.layers) for (auto* p = &l.wq_a; p <= &l.shared_w2; ++p)
+                ok &= (p->w_nvfp4 != nullptr) == stays && (p->s_nvfp4 != nullptr) == stays;
+        }
+        ++total; bad += !ok;
+        if (!ok) std::printf("FAIL ranks=%d with a copy=%d\n", n, has);
     }
     {   // free memory unknown: leave the copy alone
         Engine e{{true, 0, 1, copy, 8, {}}, {1, 0}, {16}, {}};

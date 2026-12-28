@@ -412,6 +412,37 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         self.assertEqual(st_c, 200)
         self.assertEqual(self.payload["response_format"], {"type": "json_object"})
 
+    def test_tool_numbers_survive_the_call_and_next_turn(self):
+        values = {"time_ns": "1700000000123456789", "count": "3", "step": "0.25", "scale": "1e-3"}
+        expected = {key: json.loads(value) for key, value in values.items()}
+        params = {"type": "object", "properties": {key: {"type": "number"} for key in values}}
+        tool = {"type": "function", "name": "lookup", "parameters": params}
+        fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
+        call = f'<atem:function_calls><atem:invoke name="lookup">{fields}</atem:invoke></atem:function_calls>'
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.TOKENS = [*b" to=lookup", SPECIAL["<|message|>"], *call.encode(), SPECIAL["<|eot|>"]]
+                status, raw = self.request("POST", "/v1/responses", {"input": "Find the sample", "tools": [tool], "stream": stream})
+                self.assertEqual(status, 200)
+                if stream:
+                    events = self.sse_events(raw)
+                    args = "".join(d["delta"] for t, d in events if t == "response.function_call_arguments.delta")
+                    self.assertEqual(json.loads(args), expected)
+                    response = events[-1][1]["response"]
+                else:
+                    response = json.loads(raw)
+                item = response["output"][0]
+                self.assertEqual(json.loads(item["arguments"]), expected)
+
+                self.TOKENS = chat_tokens("Found it")
+                result = {"type": "function_call_output", "call_id": item["call_id"], "output": "found"}
+                status, _ = self.request("POST", "/v1/responses", {
+                    "previous_response_id": response["id"], "input": [result], "tools": [tool]})
+                self.assertEqual(status, 200)
+                saved = RecordingByteTokenizer.last_messages[-2]["tool_calls"][0]
+                self.assertEqual(saved["function"]["arguments"], expected)
+
     def test_streaming_responses_sends_tool_calls_as_items(self):
         def segment(to, body):
             return [*f" to={to}".encode(), SPECIAL["<|message|>"], *body.encode(), SPECIAL["<|eom|>"], SPECIAL["<|start|>"], *b"assistant"]
@@ -447,6 +478,41 @@ class TestStatefulResponsesApi(AgentApiTestCase):
             self.assertEqual(seen, set(places.items()))
 
 
+class TestLastToken(AgentApiTestCase):
+    def test_end_token_at_limit(self):
+        messages = [{"role": "user", "content": "Say hello"}]
+        reply = [*b" to=self", SPECIAL["<|message|>"], *b"think", SPECIAL["<|eom|>"],
+                 SPECIAL["<|start|>"], *b"assistant to=user", SPECIAL["<|message|>"], *b"hello"]
+        routes = (
+            ("chat/completions", {"messages": messages}, "max_completion_tokens", "stop", "length"),
+            ("responses", {"input": "Say hello"}, "max_output_tokens", "completed", "incomplete"),
+            ("messages", {"messages": messages}, "max_tokens", "end_turn", "max_tokens"),
+        )
+        for route, body, limit, normal, cut in routes:
+            for end, ignore in (("<|eot|>", False), ("<|end_of_text|>", False), (None, False), ("<|eot|>", True)):
+                self.TOKENS = reply + ([SPECIAL[end]] if end else [])
+                for stream in (False, True):
+                    with self.subTest(route=route, end=end, stream=stream, ignore=ignore):
+                        request = {**body, limit: len(self.TOKENS), "stream": stream}
+                        if ignore:
+                            request["ignore_eos"] = True
+                        status, raw = self.request("POST", "/v1/" + route, request)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(self.payload["max_tokens"], len(self.TOKENS))
+                        events = self.sse_events(raw) if stream else []
+                        obj = events[-1][1] if stream else json.loads(raw)
+                        if route == "chat/completions":
+                            reason = obj["choices"][0]["finish_reason"]
+                        elif route == "responses":
+                            reason = (obj["response"] if stream else obj)["status"]
+                            if stream:
+                                self.assertEqual(obj["type"], "response." + reason)
+                        else:
+                            delta = next(d["delta"] for t, d in events if t == "message_delta") if stream else obj
+                            reason = delta["stop_reason"]
+                        self.assertEqual(reason, normal if end and not ignore else cut)
+
+
 class TestDefaultReasoningEffort(AgentApiTestCase):
     def test_server_default_applies_to_every_api(self):
         self.TOKENS = chat_tokens("ok")
@@ -462,6 +528,44 @@ class TestDefaultReasoningEffort(AgentApiTestCase):
             with self.subTest(path=path, body=body):
                 self.assertEqual(self.request("POST", path, body)[0], 200)
                 self.assertEqual(RecordingByteTokenizer.last_kwargs["reasoning_effort"], want)
+
+
+class TestStopsAcrossChannels(AgentApiTestCase):
+    def test_stop_split_by_thinking(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        messages = [{"role": "user", "content": "Give a short answer"}]
+        for tail, expected, hit in [("OP after", "Before ", "STOP"), ("AR", "Before STAR", None),
+                                    ("", "Before ST", None)]:
+            self.TOKENS = [*b" to=commentary", msg, *b"Before ST", eom, start,
+                           *b"assistant to=self", msg, *b"wait", eom, start,
+                           *b"assistant to=user", msg, *tail.encode(), eot]
+            for route, key in [("chat/completions", "stop"), ("messages", "stop_sequences")]:
+                for stream in (False, True):
+                    with self.subTest(route=route, tail=tail, stream=stream):
+                        body = {"messages": messages, key: ["DONE", "STOP"], "stream": stream}
+                        code, raw = self.request("POST", "/v1/" + route, body)
+                        self.assertEqual(code, 200, raw)
+                        if route == "messages":
+                            if stream:
+                                events = self.sse_events(raw)
+                                parts = [d["delta"] for t, d in events if t == "content_block_delta"]
+                                end = next(d["delta"] for t, d in events if t == "message_delta")
+                            else:
+                                end = json.loads(raw)
+                                parts = end["content"]
+                            self.assertEqual(end["stop_sequence"], hit)
+                            self.assertEqual(end["stop_reason"], "stop_sequence" if hit else "end_turn")
+                            text, thinking = "text", "thinking"
+                        else:
+                            parts = ([d["choices"][0]["delta"] for _, d in self.sse_events(raw)]
+                                     if stream else [json.loads(raw)["choices"][0]["message"]])
+                            text, thinking = "content", "reasoning_content"
+                        self.assertEqual("".join(p.get(text, "") for p in parts), expected)
+                        self.assertEqual("".join(p.get(thinking, "") for p in parts), "wait")
+                        if stream:
+                            before = expected if hit else "Before ST"
+                            self.assertEqual("".join(p.get(text, "") + p.get(thinking, "") for p in parts),
+                                             before + "wait" + ("" if hit else tail))
 
 
 class TestExactAnthropicStopSequence(AgentApiTestCase):
@@ -536,6 +640,60 @@ class TestExactAnthropicStopSequence(AgentApiTestCase):
         md2 = [d for t, d in evs2 if t == "message_delta"][-1]
         self.assertEqual(md2["delta"]["stop_reason"], "end_turn")
         self.assertIsNone(md2["delta"]["stop_sequence"])
+
+
+class TestReplyOrder(AgentApiTestCase):
+    def test_whole_replies_keep_stream_order(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        before = [*b" to=commentary", msg, *b"Checking. ", eom, start, *b"assistant"]
+        think = [*b" to=self", msg, *b"count", eom, start, *b"assistant"]
+        answer = [*b" to=user", msg, *b"Two.", eot]
+        for prefix in (before, []):
+            self.TOKENS = prefix + think + answer
+            for stream in (False, True):
+                with self.subTest(route="responses", prefix=bool(prefix), stream=stream):
+                    code, raw = self.request("POST", "/v1/responses", dict(input="How many?", stream=stream))
+                    self.assertEqual(code, 200, raw)
+                    result = self.sse_events(raw)[-1][1]["response"] if stream else json.loads(raw)
+                    expected = ["message", "reasoning"] if prefix else ["reasoning", "message"]
+                    self.assertEqual([item["type"] for item in result["output"]], expected)
+                    self.assertEqual(result["output_text"], "Checking. Two." if prefix else "Two.")
+                    code, stored = self.request("GET", "/v1/responses/" + result["id"])
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(stored)["output"], result["output"])
+
+                with self.subTest(route="messages", prefix=bool(prefix), stream=stream):
+                    body = dict(messages=[{"role": "user", "content": "How many?"}], stream=stream)
+                    code, raw = self.request("POST", "/v1/messages", body)
+                    self.assertEqual(code, 200, raw)
+                    if stream:
+                        blocks = []
+                        for event, data in self.sse_events(raw):
+                            if event == "content_block_start":
+                                blocks.append(data["content_block"])
+                            elif event == "content_block_delta":
+                                block = blocks[data["index"]]
+                                block[block["type"]] += data["delta"][block["type"]]
+                    else:
+                        blocks = json.loads(raw)["content"]
+                    expected = [("text", "Checking. ")] if prefix else []
+                    expected += [("thinking", "count"), ("text", "Two.")]
+                    self.assertEqual([(b["type"], b[b["type"]]) for b in blocks], expected)
+
+    def test_stop_leaves_one_thinking_block(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        self.TOKENS = [*b" to=commentary", msg, *b"Before ST", eom, start,
+                       *b"assistant to=self", msg, *b"one", eom, start,
+                       *b"assistant to=user", msg, *b"O", eom, start,
+                       *b"assistant to=self", msg, *b" two", eom, start,
+                       *b"assistant to=user", msg, *b"P after", eot]
+        body = dict(messages=[{"role": "user", "content": "Answer briefly"}], stop_sequences=["STOP"])
+        code, raw = self.request("POST", "/v1/messages", body)
+        self.assertEqual(code, 200, raw)
+        reply = json.loads(raw)
+        self.assertEqual(reply["stop_sequence"], "STOP")
+        self.assertEqual(reply["content"], [{"type": "text", "text": "Before "},
+                                            {"type": "thinking", "thinking": "one two"}])
 
 
 class TestSmoothSsePacer(AgentApiTestCase):

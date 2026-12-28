@@ -49,7 +49,7 @@ def checkpoint(folder, change):
 with tempfile.TemporaryDirectory() as tmp:
     d = Path(tmp)
     cfg = (root / "include/hy41_config.h").read_text()
-    for field, value in [("kNumLayers", 3), ("kNumRoutedExperts", 2)]:
+    for field, value in [("kNumLayers", 3), ("kNumRoutedExperts", 2), ("kVocab", 8)]:
         cfg, n = re.subn(rf"({field}\s*=\s*)\d+;", rf"\g<1>{value};", cfg)
         assert n == 1
     (d / "hy41_config.h").write_text(cfg)
@@ -57,12 +57,50 @@ with tempfile.TemporaryDirectory() as tmp:
                     root / "src/packer/hy41_pack.cpp", "-o", d / "pack"], check=True)
     (d / "config.json").write_text(json.dumps({"engram_layer_head_vocab_sizes": {str(i): [101]*16 for i in (2,12,22,32)}}))
 
-    def pack(tp, change=None):
+    # Stacked experts select the JANG path. Use a separate shard for the head's
+    # scale and bias, with different values for every row and group.
+    def head(group, dtype, bad=False, width=3072):
+        rows = 8
+        codes = bytes(range(256)) * (rows * width // 256)
+        index = d / "model.safetensors.index.json"
+        weight_map = json.loads(index.read_text())["weight_map"]
+
+        def shard(file, fields):
+            hdr, data = {}, bytearray()
+            for name, typ, shape, raw in fields:
+                key = "lm_head." + name
+                weight_map[key] = file
+                hdr[key] = dict(dtype=typ, shape=shape, data_offsets=[len(data), len(data) + len(raw)])
+                data.extend(raw)
+            raw = json.dumps(hdr).encode()
+            (d / file).write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+
+        def encode(values):
+            return b"".join(struct.pack("<e", x) if dtype == "F16" else struct.pack("<f", x)[2:] for x in values)
+
+        groups = rows * width // group
+        scales = [1 + i % 3 for i in range(groups)]
+        biases = [i % 17 - 8 for i in range(groups)]
+        shape = [rows, width // group]
+        shard("codes.safetensors", [("weight", "U32", [rows, width // 4], codes)])
+        shard("params.safetensors", [("scales", dtype, shape, encode(scales)),
+                                     ("biases", dtype, shape[::-1] if bad else shape, encode(biases))])
+        index.write_text(json.dumps({"weight_map": weight_map}))
+        # Exact integer arithmetic, then round the result to BF16, ties to even.
+        expected = bytearray()
+        for i, code in enumerate(codes):
+            value = code * scales[i // group] + biases[i // group]
+            lo, hi = struct.unpack("<HH", struct.pack("<f", value))
+            expected.extend(struct.pack("<H", hi + (lo > 32768 or (lo == 32768 and hi % 2))))
+        return expected
+
+    def pack(tp, change=None, group=64, dtype="BF16", bad=False, width=3072):
         checkpoint(d, change or (lambda t: None))
+        expected = head(group, dtype, bad, width)
         out = d / "out"
         p = subprocess.run([d / "pack", "--model", d, "--out", out, "--tp", str(tp),
                             "--threads", "1", "--skip-engram"], capture_output=True, text=True)
-        if change:
+        if change or bad or width != 3072:
             assert p.returncode > 0 and "SUCCESS" not in p.stderr, p.stderr
             return
         assert p.returncode == 0, p.stderr
@@ -78,6 +116,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 for _ in range(count):
                     name, off = struct.unpack("<96sQ32x", f.read(136))
                     offsets[name.rstrip(b"\0").decode()] = off
+                size = len(expected) // tp
+                f.seek(offsets["lm_head"])
+                assert f.read(size) == expected[rank * size:(rank + 1) * size], (group, dtype, tp, rank)
                 first = rank * (4 // tp)
                 for half in range(2):
                     f.seek(offsets["L1.moe.exp_gu_u32"] + ((3072 + half * 1536) // tp) * 192 * 4)
@@ -87,6 +128,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for tp in (1, 2, 4):
         pack(tp)
+    for tp in (1, 2):
+        pack(tp, group=32, dtype="F16")
+        pack(tp, group=128)
+    pack(2, group=32, bad=True)
+    # 4-bit codes in groups of 64: the same shapes as half the width in 8 bits.
+    pack(2, group=32, width=1536)
     a = "model.layers.1.mlp.experts.gate_up_proj."
     b = "model.layers.2.mlp.experts.down_proj."
     pack(2, lambda t: t.pop(a + "biases"))

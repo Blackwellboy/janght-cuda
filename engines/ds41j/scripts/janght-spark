@@ -149,22 +149,27 @@ detect_best_cuda_root() {
         echo "${DS41J_CUDA_ROOT}"
         return 0
     fi
-    local best="" cdir
+    local best="" cdir purpose="${1:-runtime}"
     while IFS= read -r cdir; do
         [[ -n "$cdir" && -d "$cdir" ]] || continue
-        if [[ -x "${cdir}/bin/nvcc" || -d "${cdir}/targets/sbsa-linux/lib" ]]; then
+        if [[ -x "${cdir}/bin/nvcc" || ( "$purpose" == runtime && -d "${cdir}/targets/sbsa-linux/lib" ) ]]; then
             best="$cdir"
         fi
     done < <(ls -d /usr/local/cuda-13.* 2>/dev/null | sort -V || true)
     if [[ -n "$best" ]]; then
         echo "$best"
-    elif [[ -d /usr/local/cuda ]]; then
+    elif [[ -d /usr/local/cuda && ( "$purpose" == runtime || -x /usr/local/cuda/bin/nvcc ) ]]; then
         echo "/usr/local/cuda"
     fi
 }
 
 detect_best_cuda_lib_dir() {
     local croot
+    # A saved restart has changed to the original start directory. Resolve
+    # the environment override where restart was invoked, as for BUILD_DIR.
+    if [[ -n "$ENV_DIR" && -n "${DS41J_CUDA_ROOT:-}" && "$DS41J_CUDA_ROOT" != /* ]]; then
+        local DS41J_CUDA_ROOT="$ENV_DIR/./$DS41J_CUDA_ROOT"
+    fi
     croot="$(detect_best_cuda_root)"
     if [[ -n "$croot" && -d "${croot}/targets/sbsa-linux/lib" ]]; then
         echo "${croot}/targets/sbsa-linux/lib"
@@ -175,7 +180,7 @@ detect_best_cuda_lib_dir() {
 
 cmd_build() {
     local cuda_arch="121a"
-    local cuda_root=""
+    local cuda_root="${DS41J_CUDA_ROOT:-}"
     local build_rust=1
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -187,10 +192,17 @@ cmd_build() {
             *) echo "Unknown build option: $1" >&2; exit 2 ;;
         esac
     done
-    [[ -z "${cuda_root}" ]] && cuda_root="$(detect_best_cuda_root)"
-    [[ -n "${cuda_root}" && -x "${cuda_root}/bin/nvcc" ]] && export PATH="${cuda_root}/bin:${PATH}"
+    [[ -z "${cuda_root}" ]] && cuda_root="$(detect_best_cuda_root build)"
     local cmake_extra=()
-    [[ -n "${cuda_root}" && -d "${cuda_root}" ]] && cmake_extra+=(-DCUDAToolkit_ROOT="${cuda_root}")
+    if [[ -n "${cuda_root}" ]]; then
+        if [[ ! -x "${cuda_root}/bin/nvcc" ]]; then
+            echo "ERROR: no executable nvcc in ${cuda_root}/bin" >&2
+            exit 2
+        fi
+        cuda_root="$(cd -- "${cuda_root}" && pwd)"
+        export PATH="${cuda_root}/bin:${PATH}"
+        cmake_extra+=(-DCUDAToolkit_ROOT="${cuda_root}")
+    fi
     echo "[janght-spark] Building CUDA sm_${cuda_arch} runtime into ${BUILD_DIR} (toolkit=${cuda_root:-PATH})..."
     cmake -S "${DS41J_DIR}" -B "${BUILD_DIR}" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -359,6 +371,26 @@ refuse_taken_port() {
     fi
 }
 
+# The port that a server was started on. Several --pid-file instances can share .last_port, so read its --bind.
+server_port() {
+    local arg
+    while IFS= read -r -d '' arg; do
+        [[ "$arg" == --bind ]] || continue
+        IFS= read -r -d '' arg || return 1
+        echo "${arg##*:}"
+        return
+    done < "/proc/$1/cmdline"
+}
+
+# Before stopping the given servers: the new port must be free, or belong to one of them.
+check_new_port() {
+    local bind="$1" pid; shift
+    for pid in "$@"; do
+        if [[ "${bind##*:}" == "$(server_port "$pid" 2>/dev/null)" ]]; then return 0; fi
+    done
+    refuse_taken_port "$bind"
+}
+
 # Strip leading/trailing whitespace (janght-serve trims keys the same way).
 trim_ws() {
     local v="$1"
@@ -384,8 +416,14 @@ pack_world_size() {
     [[ -f "$1" ]] && od -An -tu4 -j16 -N4 "$1" 2>/dev/null | tr -d ' '
 }
 
+# For a restart: the server to replace, whatever --pid-file or --build-dir the new one gets.
+stop_replaced() {
+    [[ "$CMD" == restart || "$CMD" == reload ]] || return 0
+    (PID_FILE="$old_pid_file"; BUILD_DIR="$old_build_dir"; cmd_stop)
+}
+
 cmd_start() {
-    local orig_args=("$@")
+    local orig_args=("$@") old_pid_file="$PID_FILE" old_build_dir="$BUILD_DIR"
     local profile="auto" peer="" rank_hosts="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
@@ -449,6 +487,8 @@ cmd_start() {
             esac
         done
         [[ -n "${own_listen}${own_port}" ]] && pass+=(--listen "${own_listen:-0.0.0.0}:${own_port:-8000}")
+        # These engines don't stop this one, and both don't fit in memory.
+        stop_replaced || return 1
         if [[ "${profile}" == "4x-ergo" ]]; then
             [[ -n "${api_key}" ]] && export ERGO_API_KEY="${ERGO_API_KEY:-${api_key}}"
             exec "${REPO_ROOT}/engines/ergo/ergospark" up ${pass[@]+"${pass[@]}"}
@@ -603,7 +643,14 @@ cmd_start() {
         fi
     fi
 
-    # Gracefully stop any existing managed instance before starting
+    local old_pids=()
+    if [[ "$CMD" == restart || "$CMD" == reload ]]; then
+        old_pids+=($(PID_FILE="$old_pid_file"; BUILD_DIR="$old_build_dir"
+                     python3 "$PID_GUARD" status "$PID_FILE" 0 "$(resolve_serve_bin "$(resolve_bin_dir)")")) || true
+    fi
+    old_pids+=($(python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin")) || true
+    check_new_port "${bind}" ${old_pids[@]+"${old_pids[@]}"} || return 1
+    stop_replaced || return 1
     # Gracefully stop only a verified managed instance.
     if [[ -f "$PID_FILE" ]] && python3 "$PID_GUARD" status "$PID_FILE" 0 "$serve_bin" >/dev/null; then
         cmd_stop --pid-file "${PID_FILE}" || return 1
@@ -652,6 +699,7 @@ cmd_start() {
 
     local run_id=""
     if [[ "${world_size}" -ge 2 ]]; then
+        cuda_lib_dir="$(peer_path "$cuda_lib_dir")"
         read -r run_id < /proc/sys/kernel/random/uuid
         [[ "$run_id" =~ ^[0-9a-f-]{36}$ ]] || return 1
         : > "${PEER_FILE}"
@@ -835,7 +883,7 @@ cmd_logs() {
 }
 
 cmd_restart() {
-    cmd_stop || true
+    # cmd_start checks the replacement before stopping the current server.
     if [[ $# -gt 0 ]]; then
         cmd_start "$@"
     elif [[ -f "${ARGS_FILE}" ]]; then

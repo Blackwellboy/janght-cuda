@@ -703,6 +703,33 @@ static size_t reclaimable_free_bytes_eng(bool uma) {
     return uma ? std::max(vfree, mem_available_bytes_eng()) : vfree;
 }
 
+void Engine::free_read_copy() {
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (auto& lw : weights_.layers) {
+        for (MxFp8Linear* p : {&lw.wq_a, &lw.wq_b, &lw.wkv, &lw.wo_a, &lw.wo_b,
+                               &lw.engram_wkv, &lw.shared_w1, &lw.shared_w3, &lw.shared_w2}) {
+            p->w_nvfp4 = nullptr;
+            p->s_nvfp4 = nullptr;
+            p->nvfp4_gscale = 0.0f;
+        }
+    }
+    CUDA_CHECK(cudaFree(weights_.d_nvfp4_slab));
+    weights_.d_nvfp4_slab = nullptr;
+    weights_.d_nvfp4_bytes = 0;
+}
+
+// Each loader decides by its own free memory whether to make the 4-bit copy for reading prompts. The ranks must all read the
+// same way, so if one has no copy, every rank gives its copy back. Runs before DP-Heads, which build on the same choice.
+void Engine::agree_read_copy() {
+    if (!comm_.is_distributed()) return;
+    int32_t have = weights_.d_nvfp4_slab != nullptr ? 1 : 0, all[comm::kMaxWorld]{};
+    if (!comm_.allgather_small(&have, all, sizeof(int32_t))) die("Read copy consensus failed");
+    if (!have || std::count(all, all + weights_.world_size, 1) == weights_.world_size) return;
+    std::printf("[ds41j] Rank %d: gave back the 4-bit copy for reading prompts (%.2f GiB), because another rank has none. Reading is slower without it\n",
+                weights_.rank, weights_.d_nvfp4_bytes / 1073741824.0);
+    free_read_copy();
+}
+
 // The loader makes the 4-bit copy for reading prompts before the engine's buffers exist, so it can't know what is left to run.
 // Called at the end of the start, when the word-row cache is already in memory. Heavy use still adds the saved chats and about
 // 1 GiB (measured on two Sparks), and the server refuses new requests under DS41_MIN_FREE_MIB (1 GiB from the launchers). If
@@ -726,18 +753,7 @@ void Engine::drop_read_copy_if_tight() {
                 weights_.rank, tight ? "gave back" : "kept", weights_.d_nvfp4_bytes / 1073741824.0, avail / 1073741824.0, need / 1073741824.0,
                 tight ? " on every rank. Reading is slower without it; DS41J_PF_DENSE_NVFP4=1 keeps it" : "");
     if (!tight) return;
-    CUDA_CHECK(cudaDeviceSynchronize());
-    for (auto& lw : weights_.layers) {
-        for (MxFp8Linear* p : {&lw.wq_a, &lw.wq_b, &lw.wkv, &lw.wo_a, &lw.wo_b,
-                               &lw.engram_wkv, &lw.shared_w1, &lw.shared_w3, &lw.shared_w2}) {
-            p->w_nvfp4 = nullptr;
-            p->s_nvfp4 = nullptr;
-            p->nvfp4_gscale = 0.0f;
-        }
-    }
-    CUDA_CHECK(cudaFree(weights_.d_nvfp4_slab));
-    weights_.d_nvfp4_slab = nullptr;
-    weights_.d_nvfp4_bytes = 0;
+    free_read_copy();
 }
 
 bool Engine::alloc_full_attn(bool with_shared, bool with_nvfp4) {
@@ -1395,6 +1411,8 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     for (int t = 0; t < 4; ++t) {
         for (int m = 0; m <= kMaxVerifyRows; ++m) graph_plans_[t][m] = GraphPlan{};
     }
+
+    agree_read_copy();
 
     // Wave 2B/2C (credit @Blackwellboy PRs #48/#50/#51 + NVFP4): On 2x & 4x DGX Spark UMA, gather all 64 heads
     // + whole shared expert for the 20 encoder layers (with NVFP4 shadows!) so each Spark runs Attention,

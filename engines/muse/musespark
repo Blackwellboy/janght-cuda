@@ -55,12 +55,11 @@ EOF
 }
 
 # A later local restart may run from a different directory.
-is_local=0
 if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
   if [[ ( $CMD == restart || $CMD == reload ) && $# == 0 && -f "$ROOT_DIR/.last_start_args" ]]; then
     eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
   fi
-  skip_value=0
+  skip_value=0 is_local=0
   args=("$@")
   for arg in "$@"; do
     # An option value such as --model-name --local does not select local mode.
@@ -111,17 +110,10 @@ case "$CMD" in
     if [[ $# -gt 0 ]]; then
       printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
     fi
-    # Stop the cluster that will be started, not the default one
-    stop_args=() prev=""
-    for arg in "$@"; do
-      if [[ "$prev" == --fleet ]]; then stop_args=(--fleet "$arg"); fi
-      prev="$arg"
-    done
+    # A remote restart must check the fleet before stopping any of it.
+    export MUSE_RESTART=1
     if [[ "$is_local" == 1 ]]; then
-      # Without a fleet file it stops only the processes of this Spark, and the fleet keeps running
       FLEET_CONF=/dev/null bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
-    else
-      bash "$ROOT_DIR/scripts/stop_cluster.sh" ${stop_args[@]+"${stop_args[@]}"} || true
     fi
     exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     ;;

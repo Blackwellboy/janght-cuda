@@ -2435,22 +2435,23 @@ public:
         std::shared_ptr<const CompiledSchema> schema,
         BitmaskLruCache* cache,
         const std::vector<int32_t>& prompt_tokens,
-        const std::vector<int32_t>& eos_and_stop_ids)
+        const std::vector<int32_t>& eos_and_stop_ids,
+        bool allow_tool_calls = false)
         : vocab_(vocab),
           fsm_(std::move(schema)),
           cache_(cache),
           sids_(vocab.special_ids()),
           stop_ids_(eos_and_stop_ids)
     {
-        // Always include <|eot|>, <|eom|>, <|end_of_text|> in stop_ids when valid
         auto add_stop = [&](int32_t tid) {
             if (tid >= 0 && tid < vocab_.vocab_size() &&
                 std::find(stop_ids_.begin(), stop_ids_.end(), tid) == stop_ids_.end()) {
                 stop_ids_.push_back(tid);
             }
         };
+        // EOM separates messages. A tool call can follow a complete JSON value.
+        if (allow_tool_calls) add_stop(sids_.eom);
         add_stop(sids_.eot);
-        add_stop(sids_.eom);
         add_stop(sids_.eos);
         std::sort(stop_ids_.begin(), stop_ids_.end());
 
@@ -2521,8 +2522,9 @@ private:
                 if (rec == "self") {
                     phase_ = ChannelPhase::SkipChannel;
                 } else if (rec == "user" || rec == "commentary" || rec.empty()) {
+                    // All visible messages contribute to one JSON value, even
+                    // when a tool or reasoning channel comes between them.
                     phase_ = ChannelPhase::JsonActive;
-                    fsm_.reset();
                 } else {
                     phase_ = ChannelPhase::SkipChannel;
                 }
@@ -2546,7 +2548,8 @@ private:
 
         if (phase_ == ChannelPhase::JsonActive) {
             if (tid == sids_.eom || tid == sids_.start) {
-                phase_ = ChannelPhase::Done;
+                header_buf_.clear();
+                phase_ = ChannelPhase::Header;
                 return;
             }
             if (!vocab_.is_special(tid)) {

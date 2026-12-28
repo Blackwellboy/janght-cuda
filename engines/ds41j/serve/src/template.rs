@@ -487,6 +487,7 @@ pub fn last_user_index(messages: &[ChatMessage]) -> isize {
 pub struct EncodeOutcome {
     pub prompt: EncodedPrompt,
     pub output_starts_in_thinking: bool,
+    pub continuing_assistant: bool,
     pub tools_active: bool,
 }
 
@@ -584,6 +585,7 @@ pub fn encode_messages_1214_with_opts(
     }
 
     let mut output_starts_in_thinking = thinking_mode;
+    let mut continuing_assistant = false;
 
     for (idx, msg) in msgs.iter().enumerate() {
         let is_last = idx + 1 == msgs.len();
@@ -626,6 +628,7 @@ pub fn encode_messages_1214_with_opts(
                         out.push_special(THINK_OPEN);
                         out.push_assistant_text(msg.reasoning.as_deref().unwrap_or(""));
                         output_starts_in_thinking = true;
+                        continuing_assistant = true;
                     } else {
                         if thinking_mode && has_reasoning {
                             out.push_special(THINK_OPEN);
@@ -635,6 +638,7 @@ pub fn encode_messages_1214_with_opts(
                         append_blocks(&mut out, &msg.blocks, true);
                         append_assistant_tool_calls(&mut out, &msg.tool_calls);
                         output_starts_in_thinking = false;
+                        continuing_assistant = has_text && msg.tool_calls.is_empty();
                     }
                 } else {
                     if thinking_mode && (!drop_old || (idx as isize) > last_user) {
@@ -667,6 +671,7 @@ pub fn encode_messages_1214_with_opts(
     Ok(EncodeOutcome {
         prompt: out,
         output_starts_in_thinking,
+        continuing_assistant,
         tools_active,
     })
 }

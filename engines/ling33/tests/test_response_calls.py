@@ -60,5 +60,25 @@ def test_response_calls():
             assert "<tools>" not in s.prompts()[-1]
 
 
+def test_add_string_labels():
+    params = {"type": "object", "properties": {"record": {"type": "integer"}},
+              "additionalProperties": {"type": "string"}}
+    tool = {"type": "function", "name": "add", "parameters": params}
+    args = {"record": 7, "code": "123", "ready": "false", "note": "null", "bins": "[1,2]"}
+    reply = [THINK_END, *call(args), EOS]
+    with server(reply, [EOS], reply, [EOS]) as s:
+        for stream in (False, True):
+            body = dict(input="Add labels to record 7.", tools=[tool], stream=stream)
+            r = s.request(ROUTE, body)
+            result = r[-1]["response"] if stream else r
+            item, = result["output"]
+            assert json.loads(item["arguments"]) == args
+            output = dict(type="function_call_output", call_id=item["call_id"], output="OK")
+            s.request(ROUTE, dict(body, input=[output], previous_response_id=result["id"]))
+            # An array would be written back with a space after the comma.
+            assert "<arg_value>[1,2]</arg_value>" in s.prompts()[-1]
+
+
 if __name__ == "__main__":
     test_response_calls()
+    test_add_string_labels()

@@ -657,6 +657,7 @@ private:
         }
     }
 
+public:
     static const JsonValue* resolve_ref(const JsonValue& root, const std::string& ref) {
         // Supports local JSON Pointer refs like "#/$defs/Foo" or "#/definitions/Bar"
         if (ref.size() < 2 || ref[0] != '#' || ref[1] != '/') return nullptr;
@@ -683,6 +684,7 @@ private:
         return cur;
     }
 
+private:
     bool compile_single_type(const std::string& tname, const JsonValue& schema,
                              const JsonValue& root,
                              std::unordered_map<std::string, uint32_t>& ref_cache,
@@ -1741,7 +1743,7 @@ public:
                 return;
             }
             const std::string& bs = vocab_.token_bytes[token_id];
-            if (!bs.empty()) {
+            if (!bs.empty() && !vocab_.think_end_tags.empty()) {
                 think_tail_ += bs;
                 // Check if any configured think-end tag closed
                 size_t best_pos = std::string::npos;

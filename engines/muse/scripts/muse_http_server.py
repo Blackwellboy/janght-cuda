@@ -30,6 +30,7 @@ import argparse
 import copy
 import html
 import http.client
+import itertools
 import json
 import os
 import re
@@ -42,7 +43,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
@@ -102,8 +103,7 @@ def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any
             return val
     if expected_type == "number":
         try:
-            f = float(stripped)
-            return int(f) if f.is_integer() and "." not in stripped and "e" not in stripped.lower() else f
+            return int(stripped) if ("." not in stripped and "e" not in stripped.lower()) else float(stripped)
         except ValueError:
             return val
     if expected_type in ("object", "array"):
@@ -235,13 +235,13 @@ class MuseChannelParser:
         self._tool_schemas = tool_schemas or {}
 
         # Generation starts right after `<|start|>assistant`
+        self.ended_turn = False
         self._state = "HEADER"
         self._channel = "text"  # "thinking" | "text" | "tool"
         self._recipient = "user"
         self._hdr_ids: List[int] = []
         self._tool_buf: List[str] = []
         self._dec = IncrementalTextDecoder(tokenizer)
-        self._in_inline_atem = False
         self._inline_atem_buf = ""
 
     def _emit_body_text(self, chunk: str) -> List[Tuple[str, Any]]:
@@ -256,40 +256,33 @@ class MuseChannelParser:
         if not self._allow_tools:
             return [("text", chunk)]
 
-        # Guard against rare inline `<atem:function_calls>` inside `user` channel
+        # Inline calls can start or end anywhere in a decoded token.
+        opening = "<atem:function_calls>"
+        closing = "</atem:function_calls>"
+        chunk = self._inline_atem_buf + chunk
+        self._inline_atem_buf = ""
         events: List[Tuple[str, Any]] = []
-        if self._in_inline_atem:
-            self._inline_atem_buf += chunk
-            end_tag = "</atem:function_calls>"
-            end_idx = self._inline_atem_buf.find(end_tag)
-            if end_idx != -1:
-                block = self._inline_atem_buf[: end_idx + len(end_tag)]
-                rest = self._inline_atem_buf[end_idx + len(end_tag) :]
-                self._in_inline_atem = False
-                self._inline_atem_buf = ""
-                for tc in parse_atem_calls(block, "", self._tool_schemas):
-                    events.append(
-                        (
-                            "tool_call",
-                            {
-                                "id": f"call_{uuid.uuid4().hex[:12]}",
-                                "name": tc["name"],
-                                "arguments": tc["arguments"],
-                            },
-                        )
-                    )
-                if rest:
-                    events.append(("text", rest))
-            return events
-
-        if "<atem:function_calls>" in chunk:
-            pre, post = chunk.split("<atem:function_calls>", 1)
-            if pre:
-                events.append(("text", pre))
-            self._in_inline_atem = True
-            self._inline_atem_buf = "<atem:function_calls>" + post
-            return events + self._emit_body_text("")
-        return [("text", chunk)]
+        while chunk:
+            start = chunk.find(opening)
+            if start < 0:
+                # Hold only a suffix that can still become the opening tag.
+                pos = chunk.rfind("<")
+                if pos >= 0 and opening.startswith(chunk[pos:]):
+                    self._inline_atem_buf = chunk[pos:]
+                    chunk = chunk[:pos]
+                if chunk:
+                    events.append(("text", chunk))
+                break
+            if start:
+                events.append(("text", chunk[:start]))
+            end = chunk.find(closing, start + len(opening))
+            if end < 0:
+                self._inline_atem_buf = chunk[start:]
+                break
+            end += len(closing)
+            events.extend(self._calls_and_rest(chunk[start:end], ""))
+            chunk = chunk[end:]
+        return events
 
     def _calls_and_rest(self, raw: str, recipient: str) -> List[Tuple[str, Any]]:
         """The finished calls, then a call that never ended (cut off by the token limit, say) as text."""
@@ -313,15 +306,15 @@ class MuseChannelParser:
             raw = "".join(self._tool_buf)
             self._tool_buf.clear()
             events.extend(self._calls_and_rest(raw, self._recipient))
-        if self._in_inline_atem and self._inline_atem_buf:
+        if self._inline_atem_buf:
             raw = self._inline_atem_buf
-            self._in_inline_atem = False
             self._inline_atem_buf = ""
             events.extend(self._calls_and_rest(raw, ""))
         return events
 
     def feed(self, token_id: int) -> List[Tuple[str, Any]]:
-        if token_id in (self._id_eot, self._id_eos):
+        self.ended_turn = token_id in (self._id_eot, self._id_eos)
+        if self.ended_turn:
             events = self._finalize_segment()
             self._state = "DONE"
             return events
@@ -1188,6 +1181,13 @@ class MuseFrontendState:
             return self.tokenizer.encode(prompt, add_special_tokens=True)
 
 
+def _hit_token_limit(parser: MuseChannelParser, payload: Dict[str, Any], stats: Dict[str, Any], count: int) -> bool:
+    # The backend counts the end token, even when it takes the last available slot.
+    if parser.ended_turn and not payload["ignore_eos"]:
+        return False
+    return count >= payload["max_tokens"] or bool(stats.get("context_full"))
+
+
 def _trim_stop_sequence(text: str, stops: List[str]) -> Tuple[str, Optional[str]]:
     if not stops:
         return text, None
@@ -1213,6 +1213,7 @@ class StopStringFilter:
         self._stops = [s for s in stops if s]
         self._trie = SpecialTokenTrie(self._stops) if self._stops else None
         self._held = ""
+        self._pending = deque()
         self.matched_stop: Optional[str] = None
 
     def push(self, delta: str) -> Tuple[str, Optional[str]]:
@@ -1234,6 +1235,37 @@ class StopStringFilter:
     def flush(self) -> str:
         held, self._held = self._held, ""
         return held
+
+    def filter_events(self, events: List[Tuple[str, Any]], final: bool = False) -> Iterable[Tuple[str, Any]]:
+        """Match across visible text only. Keep intervening events in order on a near miss."""
+        if self._trie is None:
+            yield from events
+            return
+
+        safe = 0
+        for kind, value in events:
+            self._pending.append((kind, value))
+            if kind == "text":
+                text, hit = self.push(value)
+                safe += len(text)
+                if hit is not None:
+                    break
+        if final:
+            safe += len(self.flush())
+
+        # Hold a possible stop and everything after it. On a match, discard
+        # the stop text but still deliver thinking or calls that preceded it.
+        while self._pending:
+            kind, value = self._pending.popleft()
+            if kind != "text":
+                yield kind, value
+                continue
+            if safe:
+                yield kind, value[:safe]
+            if safe < len(value) and self.matched_stop is None:
+                self._pending.appendleft((kind, value[safe:]))
+                break
+            safe = max(0, safe - len(value))
 
 
 class MuseHTTPHandler(BaseHTTPRequestHandler):
@@ -1491,6 +1523,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         body: Dict[str, Any],
         default_max: int,
         response_format: Optional[Dict[str, Any]] = None,
+        allow_tool_calls: bool = False,
     ) -> Dict[str, Any]:
         max_tokens = body.get("max_output_tokens") or body.get("max_completion_tokens") or body.get("max_tokens") or default_max
         temp = body.get("temperature")
@@ -1519,6 +1552,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         norm_rf = _normalize_response_format(response_format if response_format is not None else body.get("response_format"))
         if norm_rf is not None:
             payload["response_format"] = norm_rf
+            payload["allow_tool_calls"] = allow_tool_calls
         return payload
 
     # ------------------------------------------------------------------------
@@ -1548,9 +1582,10 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         model_id = body.get("model") or self.state.model_name
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
-        max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=4096, response_format=resp_fmt)
+        payload = self._build_backend_payload(
+            prompt_ids, body, default_max=4096, response_format=resp_fmt, allow_tool_calls=bool(tool_schemas)
+        )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body))
 
@@ -1614,7 +1649,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     }
                     for tc in tool_calls
                 ]
-            finish_reason = "tool_calls" if tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
+            limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
+            finish_reason = "tool_calls" if tool_calls else ("length" if limited else "stop")
 
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
@@ -1677,14 +1713,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 }
             )
 
-        def emit_held() -> bool:
-            return emit_text(stop_filter.flush())
-
-        def emit_events(events: List[Tuple[str, Any]]) -> bool:
+        def emit_events(events: List[Tuple[str, Any]], final: bool = False) -> bool:
             nonlocal tc_index, has_tool_calls, stopped_by_seq
-            for ev_type, ev_val in events:
-                if ev_type != "text" and not emit_held():
-                    return False
+            for ev_type, ev_val in stop_filter.filter_events(events, final):
                 if ev_type == "thinking":
                     pacer.pace_before_emit()
                     chunk = {
@@ -1697,12 +1728,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     if not self._write_sse(chunk):
                         return False
                 elif ev_type == "text":
-                    to_send, hit_stop = stop_filter.push(ev_val)
-                    if hit_stop is not None:
-                        stopped_by_seq = True
-                    if not emit_text(to_send):
-                        return False
-                    if stopped_by_seq:
+                    if not emit_text(ev_val):
                         return False
                 elif ev_type == "tool_call":
                     has_tool_calls = True
@@ -1734,7 +1760,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     tc_index += 1
                     if not self._write_sse(chunk):
                         return False
-            return True
+            stopped_by_seq = stop_filter.matched_stop is not None
+            return not stopped_by_seq
 
         gen = self.state.backend.stream_tokens(payload)
         client_ok = True
@@ -1754,11 +1781,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            if emit_events(parser.finish()):
-                emit_held()
+            emit_events(parser.finish(), final=True)
         pacer.flush()
 
-        finish_reason = "tool_calls" if has_tool_calls else ("length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop")
+        limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
+        finish_reason = "tool_calls" if has_tool_calls else ("length" if limited else "stop")
         final_chunk: Dict[str, Any] = {
             "id": req_id,
             "object": "chat.completion.chunk",
@@ -2007,7 +2034,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": f"Chat template error: {exc}", "type": "invalid_request_error"}})
             return
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf)
+        payload = self._build_backend_payload(
+            prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
+        )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body))
 
@@ -2102,6 +2131,19 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             tool_calls: List[Dict[str, Any]] = []
             stats: Dict[str, Any] = {}
             tok_count = 0
+            reason_index = 0
+
+            def collect(events: List[Tuple[str, Any]]) -> None:
+                nonlocal reason_index
+                for kind, value in events:
+                    if kind == "thinking":
+                        if not reason_parts:
+                            reason_index = int(bool(text_parts))
+                        reason_parts.append(value)
+                    elif kind == "text":
+                        text_parts.append(value)
+                    elif kind == "tool_call":
+                        tool_calls.append(value)
 
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
@@ -2112,27 +2154,14 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     stats = val
                     continue
                 tok_count += 1
-                for ev_type, ev_val in parser.feed(val):
-                    if ev_type == "thinking":
-                        reason_parts.append(ev_val)
-                    elif ev_type == "text":
-                        text_parts.append(ev_val)
-                    elif ev_type == "tool_call":
-                        tool_calls.append(ev_val)
+                collect(parser.feed(val))
 
-            for ev_type, ev_val in parser.finish():
-                if ev_type == "thinking":
-                    reason_parts.append(ev_val)
-                elif ev_type == "text":
-                    text_parts.append(ev_val)
-                elif ev_type == "tool_call":
-                    tool_calls.append(ev_val)
-
+            collect(parser.finish())
             full_text = "".join(text_parts)
             full_reason = "".join(reason_parts)
-            is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
+            is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
             status = "incomplete" if is_incomplete else "completed"
-            resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count)
+            resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_index)
             if store_flag:
                 self.state.response_store.put(
                     resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
@@ -2312,7 +2341,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             ):
                 self._write_sse({"type": event, **fields}, event=event)
 
-        is_incomplete = (tok_count >= max_output_tokens or bool(stats.get("context_full"))) and not tool_calls
+        is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
         status = "incomplete" if is_incomplete else "completed"
         resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_output_index)
         if store_flag:
@@ -2341,20 +2370,29 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream", False))
         model_id = body.get("model") or self.state.model_name
         msg_id = f"msg_{uuid.uuid4().hex[:20]}"
-        max_tokens = int(body.get("max_tokens") or 4096)
 
-        payload = self._build_backend_payload(prompt_ids, body, default_max=4096)
+        payload = self._build_backend_payload(
+            prompt_ids, body, default_max=4096, allow_tool_calls=bool(tool_schemas)
+        )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body))
 
         if not stream:
-            think_parts: List[str] = []
-            text_parts: List[str] = []
-            tool_calls: List[Dict[str, Any]] = []
+            parts: List[Tuple[str, Any]] = []
             stats: Dict[str, Any] = {}
             tok_count = 0
-            stopped_by_seq = False
-            matched_stop: Optional[str] = None
+            stop_filter = StopStringFilter(stops)
+            visible_chars = 0
+
+            def collect(events: List[Tuple[str, Any]]) -> None:
+                nonlocal visible_chars
+                for kind, value in events:
+                    parts.append((kind, value))
+                    if kind == "text":
+                        text, hit = stop_filter.push(value)
+                        visible_chars += len(text)
+                        if hit is not None:
+                            break
 
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
@@ -2365,48 +2403,43 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     stats = val
                     continue
                 tok_count += 1
-                for ev_type, ev_val in parser.feed(val):
-                    if ev_type == "thinking":
-                        think_parts.append(ev_val)
-                    elif ev_type == "text":
-                        text_parts.append(ev_val)
-                        if stops:
-                            joined = "".join(text_parts)
-                            trimmed, hit_stop = _trim_stop_sequence(joined, stops)
-                            if hit_stop is not None:
-                                text_parts = [trimmed]
-                                stopped_by_seq = True
-                                matched_stop = hit_stop
-                                break
-                    elif ev_type == "tool_call":
-                        tool_calls.append(ev_val)
-                if stopped_by_seq:
+                collect(parser.feed(val))
+                if stop_filter.matched_stop is not None:
                     gen.close()
                     break
 
-            for ev_type, ev_val in parser.finish():
-                if ev_type == "thinking":
-                    think_parts.append(ev_val)
-                elif ev_type == "text" and not stopped_by_seq:
-                    text_parts.append(ev_val)
-                elif ev_type == "tool_call":
-                    tool_calls.append(ev_val)
+            if stop_filter.matched_stop is None:
+                collect(parser.finish())
+            visible_chars += len(stop_filter.flush())
+            matched_stop = stop_filter.matched_stop
+            stopped_by_seq = matched_stop is not None
+
+            # Trim before grouping. A stop can remove all the text
+            # between two thinking segments, leaving one continuous block.
+            def visible_parts() -> Iterable[Tuple[str, Any]]:
+                remaining = visible_chars
+                for kind, value in parts:
+                    if kind == "text":
+                        value = value[:remaining]
+                        remaining -= len(value)
+                        if not value:
+                            continue
+                    yield kind, value
 
             blocks: List[Dict[str, Any]] = []
-            if think_parts:
-                blocks.append({"type": "thinking", "thinking": "".join(think_parts)})
-            txt = "".join(text_parts)
-            if stops and matched_stop is None:
-                txt, hit_stop = _trim_stop_sequence(txt, stops)
-                if hit_stop is not None:
-                    stopped_by_seq = True
-                    matched_stop = hit_stop
-            if txt or (not blocks and not tool_calls):
-                blocks.append({"type": "text", "text": txt})
-            for tc in tool_calls:
-                blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
+            tool_calls: List[Dict[str, Any]] = []
+            for kind, group in itertools.groupby(visible_parts(), key=lambda part: part[0]):
+                if kind == "tool_call":
+                    for _, tc in group:
+                        tool_calls.append(tc)
+                        blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["arguments"]})
+                else:
+                    blocks.append({"type": kind, kind: "".join(value for _, value in group)})
+            if not blocks:
+                blocks.append({"type": "text", "text": ""})
 
-            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
+            limited = _hit_token_limit(parser, payload, stats, tok_count)
+            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
             comp_n = int(stats.get("completion_tokens", tok_count))
@@ -2489,14 +2522,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 event="content_block_delta",
             )
 
-        def emit_held() -> bool:
-            return emit_text(stop_filter.flush())
-
-        def emit_events(events: List[Tuple[str, Any]]) -> bool:
+        def emit_events(events: List[Tuple[str, Any]], final: bool = False) -> bool:
             nonlocal has_tools, stopped_by_seq, matched_stop
-            for ev_type, ev_val in events:
-                if ev_type != "text" and not emit_held():
-                    return False
+            for ev_type, ev_val in stop_filter.filter_events(events, final):
                 if ev_type == "thinking":
                     if cur_blk_type != "thinking":
                         if not open_block("thinking", {"type": "thinking", "thinking": ""}):
@@ -2508,13 +2536,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     ):
                         return False
                 elif ev_type == "text":
-                    to_send, hit_stop = stop_filter.push(ev_val)
-                    if hit_stop is not None:
-                        stopped_by_seq = True
-                        matched_stop = hit_stop
-                    if not emit_text(to_send):
-                        return False
-                    if stopped_by_seq:
+                    if not emit_text(ev_val):
                         return False
                 elif ev_type == "tool_call":
                     has_tools = True
@@ -2531,7 +2553,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         return False
                     if not close_block():
                         return False
-            return True
+            matched_stop = stop_filter.matched_stop
+            stopped_by_seq = matched_stop is not None
+            return not stopped_by_seq
 
         gen = self.state.backend.stream_tokens(payload)
         client_ok = True
@@ -2550,12 +2574,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 break
 
         if not stopped_by_seq and client_ok:
-            if emit_events(parser.finish()):
-                emit_held()
+            emit_events(parser.finish(), final=True)
         pacer.flush()
         close_block()
 
-        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if (tok_count >= max_tokens or stats.get("context_full")) else "end_turn"))
+        limited = _hit_token_limit(parser, payload, stats, tok_count)
+        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))
         prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
         cached_n = int(stats.get("cached_tokens", 0))
         comp_n = int(stats.get("completion_tokens", tok_count))

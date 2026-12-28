@@ -182,16 +182,38 @@ fi
 CHUNK_VAL="${PREFILL_CHUNK:-$([[ "$TP" == "4" ]] && echo 8192 || ([[ "$TP" == "2" ]] && echo 4096 || echo 2048))}"
 RANK0_HOST="${RANK0_SSH##*@}"
 REMOTE_MODEL_DIR="${MODEL_DIR/#\~\//\$HOME/}"
-echo "$HTTP_PORT" > "$ROOT_DIR/.last_http_port" 2>/dev/null || true
 
 DF_FLAG=""
 [[ "$NO_DFLASH2" == "1" ]] && DF_FLAG="--no-dflash2"
 
-echo "[musespark] Syncing binaries & stopping any prior Muse processes (TP=${TP})..."
 HOSTS=("$RANK0_SSH")
 [[ "$TP" -ge 2 ]] && HOSTS+=("$RANK1_SSH")
 [[ "$TP" == "4" ]] && HOSTS+=("$RANK2_SSH" "$RANK3_SSH")
 
+# Check every rank we will start before stopping anything.
+reachable() { ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$1" true; }
+for host in "${HOSTS[@]}"; do
+  if ! reachable "$host"; then
+    echo "Cannot reach $host over SSH. Aborting start." >&2
+    exit 1
+  fi
+done
+# A restart also stops workers outside the new TP. One that is offline must not
+# block it: a restart with fewer ranks is how you carry on without that machine.
+if [[ "${MUSE_RESTART:-0}" == 1 ]]; then
+  for ((r=TP; r<4; r++)); do
+    ssh_var="RANK${r}_SSH"
+    [[ -n "${!ssh_var:-}" ]] || continue
+    if reachable "${!ssh_var}"; then
+      HOSTS+=("${!ssh_var}")
+    else
+      echo "Warning: cannot reach ${!ssh_var}, which this start doesn't use. An old worker may still run there." >&2
+    fi
+  done
+fi
+
+echo "$HTTP_PORT" > "$ROOT_DIR/.last_http_port" 2>/dev/null || true
+echo "[musespark] Syncing binaries & stopping any prior Muse processes (TP=${TP})..."
 PIDS=()
 for idx in "${!HOSTS[@]}"; do
   h="${HOSTS[$idx]}"
@@ -203,6 +225,7 @@ for idx in "${!HOSTS[@]}"; do
       pkill -x muse_worker 2>/dev/null || true
       for _ in \$(seq 1 30); do pgrep -x muse_server >/dev/null || pgrep -x muse_worker >/dev/null || break; sleep 0.1; done
     "
+    if (( idx >= TP )); then exit 0; fi
     if [[ -n "$BIN_SRC" ]]; then
       scp -q -o StrictHostKeyChecking=no "$BIN_SRC/libmusej.so" "$BIN_SRC/muse_server" "$BIN_SRC/muse_worker" "$BIN_SRC/muse_bench" "$h:$BIN_DIR/"
       ssh -n -o StrictHostKeyChecking=no "$h" "chmod +x $BIN_DIR/muse_server $BIN_DIR/muse_worker $BIN_DIR/muse_bench"

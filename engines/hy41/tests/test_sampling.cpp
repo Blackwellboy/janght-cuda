@@ -14,6 +14,33 @@ static double distance(const std::vector<double>& count, const std::vector<float
     return 0.5 * d;
 }
 
+// A spread of scores, in a different order from the token IDs. Work out
+// the smallest prefix covering top_p independently of the sampler.
+static bool check_top_p(float top_p, int top_k = -1) {
+    constexpr int n = 1024;
+    auto id = [](int rank) { return (rank * 37) % n; };
+    std::vector<float> logits(n), probs(n);
+    std::vector<double> weight(n);
+    for (int i = 0; i < n; ++i) {
+        logits[id(i)] = -0.005f * i;
+        weight[i] = std::exp(logits[id(i)] / 0.9);
+    }
+    const double total = std::accumulate(weight.begin(), weight.end(), 0.0);
+    int count = 0;
+    double mass = 0;
+    while (count < (top_k < 0 ? n : top_k) && mass < top_p * total) mass += weight[count++];
+
+    sampling_probs(logits.data(), n, 0.9f, top_k, top_p, probs.data());
+    int kept = 0;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        kept += probs[id(i)] > 0;
+        if (std::fabs(probs[id(i)] - (i < count ? weight[i] / mass : 0.0)) > 1e-7) ok = false;
+    }
+    std::printf("top_p %g, top_k %d: %s  kept %d, expected %d\n", top_p, top_k, ok ? "PASS" : "FAIL", kept, count);
+    return ok;
+}
+
 int main() {
     const float lp[V] = {2.0f, 1.5f, 1.0f, 0.8f, 0.5f, 0.0f, -0.3f, -0.5f, -1.0f, -1.5f, -2.0f, -4.0f};
     const float lq[V] = {0.5f, 2.2f, 0.1f, 1.8f, -1.0f, 0.7f, -0.3f, 0.5f, -2.0f, 0.5f, -1.0f, 1.0f};
@@ -21,6 +48,8 @@ int main() {
     const Case cases[] = {{"no filter", 1.0f, -1, 1.0f, 1.0f}, {"temperature 0.6", 0.6f, -1, 1.0f, 1.0f},
                           {"top_p 0.8", 1.0f, -1, 0.8f, 0.8f}, {"top_k 4, drafter unfiltered", 1.0f, 4, 1.0f, 1.0f}};
     int fails = 0;
+    for (float p : {0.5f, 0.95f, 0.99995f, 1.0f}) fails += !check_top_p(p);
+    fails += !check_top_p(0.95f, 40);
     for (const Case& c : cases) {
         std::vector<float> p(V), q(V);
         sampling_probs(lp, V, c.temp, c.top_k, c.top_p, p.data());

@@ -390,6 +390,8 @@ private:
     uint8_t*       d_full_attn_slab_ = nullptr;
     uint8_t*       d_full_attn_parts_= nullptr; // startup gather scratch (freed after gather)
     size_t         full_attn_bytes_  = 0;
+    void free_read_copy();
+    void agree_read_copy();
     void drop_read_copy_if_tight();
     bool alloc_full_attn(bool with_shared, bool with_nvfp4);
     void drop_full_attn();

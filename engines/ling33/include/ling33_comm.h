@@ -22,7 +22,7 @@ inline constexpr int    kMaxWorld        = 2;
 inline constexpr int    kMaxRails        = 2;
 inline constexpr int    kRoceSlots       = 4;
 inline constexpr int    kSmallSlots      = 2;
-inline constexpr size_t kDefaultBufBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr size_t kDefaultBufBytes = 16ULL * 1024ULL * 1024ULL;
 
 struct alignas(128) CommRingCtrl {
     uint64_t          dev_seq;

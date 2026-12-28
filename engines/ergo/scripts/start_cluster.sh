@@ -49,7 +49,6 @@ done < "$FLEET_CONF"
 RANK0_HOST="${RANK0_SSH##*@}"
 REMOTE_MODEL_DIR="${MODEL_DIR/#\~\//\$HOME/}"
 HTTP_PORT="${HTTP_LISTEN##*:}"
-echo "$HTTP_PORT" > "$ROOT_DIR/.last_http_port" 2>/dev/null || true
 DSPARK_FLAG=""
 DSPARK_LABEL="ON"
 if [[ "$NO_DSPARK" == "1" ]]; then
@@ -57,6 +56,15 @@ if [[ "$NO_DSPARK" == "1" ]]; then
   DSPARK_LABEL="OFF"
 fi
 
+# Check the whole fleet before any rank stops a running server.
+for host in "$RANK0_SSH" "$RANK1_SSH" "$RANK2_SSH" "$RANK3_SSH"; do
+  if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$host" true; then
+    echo "Cannot reach $host over SSH. Aborting start." >&2
+    exit 1
+  fi
+done
+
+echo "$HTTP_PORT" > "$ROOT_DIR/.last_http_port" 2>/dev/null || true
 echo "[ergospark] Syncing binaries & stopping any prior processes across 4 DGX Sparks..."
 SYNC_PIDS=()
 for r in 0 1 2 3; do

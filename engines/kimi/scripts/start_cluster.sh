@@ -35,6 +35,14 @@ fi
 source "$FLEET_CONF"
 HTTP_PORT="${HTTP_LISTEN##*:}"
 
+# Check the whole fleet before any rank stops a running server.
+for host in "$RANK0_SSH" "$RANK1_SSH" "$RANK2_SSH" "$RANK3_SSH"; do
+  if ! ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$host" true; then
+    echo "Cannot reach $host over SSH. Aborting start." >&2
+    exit 1
+  fi
+done
+
 echo "[k3spark] Syncing binaries & stopping any prior processes across 4 DGX Sparks..."
 SYNC_PIDS=()
 for r in 0 1 2 3; do

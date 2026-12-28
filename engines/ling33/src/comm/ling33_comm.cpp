@@ -654,7 +654,62 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
 
 #ifdef LING33_HAS_IBVERBS
     std::vector<std::string> req_devs = cfg.ib_devs;
-    if (req_devs.empty()) req_devs = detect_local_roce_devs();
+    if (req_devs.empty()) {
+        // Multi-HCA peer-subnet auto-matching: exchange all active local HCAs over TCP
+        // and pair matching /24 subnets (essential on 4-port mesh DGX Sparks!).
+        std::vector<RoceDevInfo> mine = enumerate_active_roce_devs();
+        if (mine.size() > 16) mine.resize(16);
+        uint32_t my_cnt = static_cast<uint32_t>(mine.size());
+        uint32_t peer_cnt = 0;
+        if (rank_ == 0) {
+            if (!send_exact(impl_->tcp_fd, &my_cnt, 4) || !recv_exact(impl_->tcp_fd, &peer_cnt, 4)) return false;
+        } else {
+            if (!recv_exact(impl_->tcp_fd, &peer_cnt, 4) || !send_exact(impl_->tcp_fd, &my_cnt, 4)) return false;
+        }
+        std::vector<RoceDevInfo> peer(std::min<uint32_t>(peer_cnt, 16u));
+        if (rank_ == 0) {
+            if (my_cnt > 0 && !send_exact(impl_->tcp_fd, mine.data(), my_cnt * sizeof(RoceDevInfo))) return false;
+            if (!peer.empty() && !recv_exact(impl_->tcp_fd, peer.data(), peer.size() * sizeof(RoceDevInfo))) return false;
+        } else {
+            if (!peer.empty() && !recv_exact(impl_->tcp_fd, peer.data(), peer.size() * sizeof(RoceDevInfo))) return false;
+            if (my_cnt > 0 && !send_exact(impl_->tcp_fd, mine.data(), my_cnt * sizeof(RoceDevInfo))) return false;
+        }
+        // Parse optional peer_ip /24 subnet to prioritize its rail first
+        uint32_t pref_net24 = 0u;
+        if (!cfg.peer_ip.empty()) {
+            struct in_addr ia{};
+            if (::inet_pton(AF_INET, cfg.peer_ip.c_str(), &ia) == 1) {
+                pref_net24 = ntohl(ia.s_addr) & 0xFFFFFF00u;
+            }
+        }
+        struct MatchedRail { uint32_t net24; std::string dev; };
+        std::vector<MatchedRail> matched;
+        for (const auto& l : mine) {
+            if (l.ipv4_net24 == 0u) continue;
+            for (const auto& p : peer) {
+                if (p.ipv4_net24 == l.ipv4_net24 && p.ipv4_addr != l.ipv4_addr) {
+                    matched.push_back({l.ipv4_net24, std::string(l.dev_name)});
+                    break;
+                }
+            }
+        }
+        std::sort(matched.begin(), matched.end(), [pref_net24](const MatchedRail& a, const MatchedRail& b) {
+            const bool pa = (pref_net24 != 0u && a.net24 == pref_net24);
+            const bool pb = (pref_net24 != 0u && b.net24 == pref_net24);
+            if (pa != pb) return pa;
+            return a.net24 < b.net24;
+        });
+        for (const auto& m : matched) {
+            if (req_devs.size() >= kMaxRails) break;
+            req_devs.push_back(m.dev);
+        }
+        if (req_devs.empty()) {
+            for (const auto& l : mine) {
+                if (req_devs.size() >= kMaxRails) break;
+                req_devs.emplace_back(l.dev_name);
+            }
+        }
+    }
     if (req_devs.size() > kMaxRails) req_devs.resize(kMaxRails);
 
     uint32_t my_n = static_cast<uint32_t>(req_devs.size());
@@ -692,6 +747,15 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         ring_active_ = true;
         impl_->stop_ring.store(false, std::memory_order_relaxed);
         impl_->ring_thread = std::thread([this]() {
+#if defined(__linux__)
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpus >= 4) {
+                CPU_SET(static_cast<int>(ncpus - 1), &cpuset);
+                ::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+            }
+#endif
             auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
             uint64_t done = 0;
             while (!impl_->stop_ring.load(std::memory_order_relaxed)) {

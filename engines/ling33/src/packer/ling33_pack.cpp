@@ -5,7 +5,7 @@
 //     - dealignai/Ling-3.3-flash-UNCENSORED-JANGHT3.0 (TP=2)
 //     - Bundled DSpark (dspark/dspark.safetensors, TP=1 & TP=2)
 //
-//   - Auto-dequants 8-bit/4-bit affine (g64) non-expert tensors -> exact BF16
+//   - Auto-dequants 8/6/4-bit affine (g64) and 8-bit affine (g32) non-expert tensors -> exact BF16
 //   - Fuses KDA [q|k|v|f|g|b], MLA [q_a|kv_a|g], Dense/Shared [gate|up]
 //   - Splits lossless BF16 kv_b_proj [16384,512] -> w_kc & w_vc [h_loc,128,512]
 //   - Exact TP=2 H128/H32/u32 MoE down_proj sharding + lookahead halo + ocol remap
@@ -154,6 +154,17 @@ struct StEntry {
     uint64_t nbytes   = 0;
 };
 
+// Eight words per scale can mean either 32 bytes or 64 nibbles.
+// The input width of the layer distinguishes the two layouts.
+static int affine_bits(uint64_t cols, uint64_t words, uint64_t groups) {
+    if (!groups || cols % groups) return 0;
+    const auto gs = cols / groups;
+    if ((gs == 32 || gs == 64) && words == cols / 4) return 8;
+    if (gs == 64 && words == groups * 12) return 6;
+    if (gs == 64 && words == groups * 8) return 4;
+    return 0;
+}
+
 // Minimal safetensors header parser (handles nested {"dtype":..., "shape":[...], "data_offsets":[a,b]})
 class SafetensorsIndex {
 public:
@@ -293,8 +304,8 @@ public:
     }
 
     // Read a linear or 1D/2D tensor as BF16, automatically dequantizing affine U32+scales+biases if present!
-    // Supports row slicing [row0, row0 + rows) to keep peak RAM tiny even on 157K embeddings!
-    std::vector<uint16_t> read_as_bf16(const std::string& prefix, uint64_t* out_r = nullptr, uint64_t* out_c = nullptr) const {
+    std::vector<uint16_t> read_as_bf16(const std::string& prefix, uint64_t affine_cols = kHidden,
+                                       uint64_t* out_r = nullptr, uint64_t* out_c = nullptr) const {
         const std::string w_key = prefix + ".weight";
         const std::string s_key = prefix + ".scales";
         const std::string b_key = prefix + ".biases";
@@ -309,16 +320,10 @@ public:
             const auto raw_s = read_raw(s_key);
             const auto raw_b = read_raw(b_key);
 
-            // Detect bits & group_size from shapes: K = G * gs, W_u32 = K * bits / 32
-            // Ling-3.3 non-expert quantized tensors are 8-bit g64 (W_u32 == G * 16 -> K = G * 64)
-            // Also handle 4-bit g64 (W_u32 == G * 8), 6-bit g64 (W_u32 == G * 12), 8-bit g32 (W_u32 == G * 8)
-            uint64_t gs = 64, bits = 8;
-            if (W_u32 == G * 16)      { gs = 64; bits = 8; }
-            else if (W_u32 == G * 8)  { gs = 64; bits = 4; }
-            else if (W_u32 == G * 12) { gs = 64; bits = 6; }
-            else die("Unsupported affine shape for " + prefix + " W_u32=" + std::to_string(W_u32) + " G=" + std::to_string(G));
-
-            const uint64_t K = G * gs;
+            const uint64_t K = affine_cols;
+            const int bits = affine_bits(K, W_u32, G);
+            if (!bits) die("Unsupported affine shape for " + prefix + " W_u32=" + std::to_string(W_u32) + " G=" + std::to_string(G));
+            const uint64_t gs = K / G;
             if (out_r) *out_r = N;
             if (out_c) *out_c = K;
 
@@ -340,7 +345,7 @@ public:
                     const float bi = get_sb(bp, static_cast<size_t>(r * G + g));
                     const uint64_t k0 = g * gs;
                     if (bits == 8) {
-                        const uint8_t* wb = reinterpret_cast<const uint8_t*>(wr + g * 16);
+                        const uint8_t* wb = reinterpret_cast<const uint8_t*>(wr) + k0;
                         for (uint64_t i = 0; i < gs; ++i) {
                             dst[k0 + i] = f32_to_bf16(static_cast<float>(wb[i]) * sc + bi);
                         }
@@ -662,7 +667,7 @@ MoeProjMeta pack_bf16_experts_to_jangh4(
                     die("Unexpected expert size for " + key);
             }
             uint64_t rows = 0, cols = 0;
-            auto w_bf16 = idx.read_as_bf16(key, &rows, &cols);
+            auto w_bf16 = idx.read_as_bf16(key, K_full, &rows, &cols);
             if (rows != static_cast<uint64_t>(N_full) || cols != static_cast<uint64_t>(K_full) ||
                 w_bf16.size() != static_cast<size_t>(N_full) * K_full)
                 die("Unexpected expert dimensions for " + key);
@@ -1004,12 +1009,12 @@ void check_dspark_patch(const SafetensorsIndex& idx) {
         const auto& x = idx.get(key);
         if (idx.has(p + ".scales") && idx.has(p + ".biases")) {
             const auto& s = idx.get(p + ".scales");
-            if (x.shape.size() != 2 || x.shape[0] != rows || x.shape[1] > cols ||
-                s.shape != std::vector<uint64_t>{rows, cols / 64} || cols % 64)
+            if (x.shape.size() != 2 || x.shape[0] != rows || s.shape.size() != 2 ||
+                s.shape[0] != rows || !affine_bits(cols, x.shape[1], s.shape[1]))
                 die("Unexpected DSpark affine shape: " + p);
             check(key, rows * x.shape[1], 4);
-            check(p + ".scales", rows * (cols / 64), 2);
-            check(p + ".biases", rows * (cols / 64), 2);
+            check(p + ".scales", rows * s.shape[1], 2);
+            check(p + ".biases", rows * s.shape[1], 2);
         } else {
             if (cols > 1 && x.shape != std::vector<uint64_t>{rows, cols})
                 die("Unexpected DSpark tensor shape: " + key);
@@ -1079,14 +1084,14 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
     const int moe_loc   = kMoeInter / tp_world;
     const int vocab_loc = kVocab / tp_world;
 
-    auto tp = ds_idx.read_as_bf16("dspark.target_proj");
+    auto tp = ds_idx.read_as_bf16("dspark.target_proj", 3 * kHidden);
     auto tn = ds_idx.read_as_bf16("dspark.target_norm");
     auto fn = ds_idx.read_as_bf16("dspark.final_layernorm");
     warn_if_corrupted_norm("dspark.target_norm", tn, pw.patching());
     warn_if_corrupted_norm("dspark.final_layernorm", fn, pw.patching());
 
-    auto m1 = ds_idx.read_as_bf16("dspark.markov_head.markov_w1");
-    auto m2 = ds_idx.read_as_bf16("dspark.markov_head.markov_w2");
+    auto m1 = ds_idx.read_as_bf16("dspark.markov_head.markov_w1", kDsparkMarkovRank);
+    auto m2 = ds_idx.read_as_bf16("dspark.markov_head.markov_w2", kDsparkMarkovRank);
     auto m2_s = slice_bf16_2d(m2, kDsparkMarkovRank, static_cast<size_t>(rank) * vocab_loc, vocab_loc, 0, kDsparkMarkovRank);
     auto cp = ds_idx.read_as_bf16("dspark.confidence_head.proj.weight");
     auto cb = ds_idx.read_as_f32("dspark.confidence_head.proj.bias");
@@ -1131,11 +1136,11 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
         pw.add_tensor(dp + ".mla.q_a_norm",  kDtypeBF16, {kQLoraRank},  qan.data(),  qan.size() * 2);
         pw.add_tensor(dp + ".mla.kv_a_norm", kDtypeBF16, {kKvLoraRank}, kvan.data(), kvan.size() * 2);
 
-        auto qb = ds_idx.read_as_bf16(lp + ".attention.q_b_proj");
+        auto qb = ds_idx.read_as_bf16(lp + ".attention.q_b_proj", kQLoraRank);
         auto qb_s = slice_bf16_2d(qb, kQLoraRank, r0_h * kQkHeadDim, static_cast<size_t>(h_loc) * kQkHeadDim, 0, kQLoraRank);
         add_mxfp8_linear(pw, dp + ".mla.q_b", qb_s.data(), h_loc * kQkHeadDim, kQLoraRank);
 
-        auto kvb = ds_idx.read_as_bf16(lp + ".attention.kv_b_proj");
+        auto kvb = ds_idx.read_as_bf16(lp + ".attention.kv_b_proj", kKvLoraRank);
         std::vector<uint16_t> w_kc(static_cast<size_t>(h_loc) * kQkNopeDim * kKvLoraRank);
         std::vector<uint16_t> w_vc(static_cast<size_t>(h_loc) * kVHeadDim  * kKvLoraRank);
         for (int h = 0; h < h_loc; ++h) {
@@ -1147,13 +1152,13 @@ void pack_dspark_section(const SafetensorsIndex& ds_idx, PackWriter& pw, int ran
         pw.add_tensor(dp + ".mla.w_kc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kQkNopeDim, kKvLoraRank}, w_kc.data(), w_kc.size() * 2);
         pw.add_tensor(dp + ".mla.w_vc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kVHeadDim,  kKvLoraRank}, w_vc.data(), w_vc.size() * 2);
 
-        auto dn = ds_idx.read_as_bf16(lp + ".attention.dense");
+        auto dn = ds_idx.read_as_bf16(lp + ".attention.dense", kNumHeads * kVHeadDim);
         auto dn_s = slice_bf16_2d(dn, kNumHeads * kVHeadDim, 0, kHidden, r0_h * kVHeadDim, static_cast<size_t>(h_loc) * kVHeadDim);
         add_mxfp8_linear(pw, dp + ".mla.dense", dn_s.data(), kHidden, h_loc * kVHeadDim);
 
         auto gw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.gate_proj");
         auto uw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.up_proj");
-        auto dw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.down_proj");
+        auto dw = ds_idx.read_as_bf16(lp + ".mlp.shared_experts.down_proj", kMoeInter);
         std::vector<uint16_t> gu(static_cast<size_t>(2 * moe_loc) * kHidden);
         std::memcpy(gu.data(), gw.data() + r0_m * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
         std::memcpy(gu.data() + static_cast<size_t>(moe_loc) * kHidden, uw.data() + r0_m * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
@@ -1229,6 +1234,9 @@ int main(int argc, char** argv) {
     const bool src_has_tok = fs::exists(model_dir + "/tokenizer.json");
     if (!src_has_tok && fs::exists(out_dir + "/tokenizer.json")) {
         die("Model dir lacks tokenizer.json, refusing to leave stale tokenizer.json in " + out_dir);
+    }
+    if (!fs::exists(model_dir + "/generation_config.json") && fs::exists(out_dir + "/generation_config.json")) {
+        die("Model dir lacks generation_config.json, refusing to leave stale generation_config.json in " + out_dir);
     }
     if (!src_has_tok) {
         std::fprintf(stderr, "[ling33_pack] WARNING: %s/tokenizer.json is missing\n", model_dir.c_str());
@@ -1366,7 +1374,7 @@ int main(int argc, char** argv) {
                 auto onw = bb_idx.read_as_bf16(lp + ".attention.o_norm");
                 pw.add_tensor(dp + ".kda.o_norm", kDtypeBF16, {kKdaHeadDim}, onw.data(), onw.size() * 2);
 
-                auto op = bb_idx.read_as_bf16(lp + ".attention.o_proj");
+                auto op = bb_idx.read_as_bf16(lp + ".attention.o_proj", kNumHeads * kKdaHeadDim);
                 auto op_s = slice_bf16_2d(op, kNumHeads * kKdaHeadDim, 0, kHidden, r0_dim, kda_dim_loc);
                 add_mxfp8_linear(pw, dp + ".kda.o_proj", op_s.data(), kHidden, kda_dim_loc);
             } else {
@@ -1388,12 +1396,12 @@ int main(int argc, char** argv) {
                 pw.add_tensor(dp + ".mla.q_a_norm",  kDtypeBF16, {kQLoraRank},  qan.data(),  qan.size() * 2);
                 pw.add_tensor(dp + ".mla.kv_a_norm", kDtypeBF16, {kKvLoraRank}, kvan.data(), kvan.size() * 2);
 
-                auto qb = bb_idx.read_as_bf16(lp + ".attention.q_b_proj");
+                auto qb = bb_idx.read_as_bf16(lp + ".attention.q_b_proj", kQLoraRank);
                 auto qb_s = slice_bf16_2d(qb, kQLoraRank, r0_h * kQkHeadDim, static_cast<size_t>(h_loc) * kQkHeadDim, 0, kQLoraRank);
                 add_mxfp8_linear(pw, dp + ".mla.q_b", qb_s.data(), h_loc * kQkHeadDim, kQLoraRank);
 
                 // Split kv_b_proj [64*(128+128), 512] -> w_kc [h_loc, 128, 512], w_vc [h_loc, 128, 512]
-                auto kvb = bb_idx.read_as_bf16(lp + ".attention.kv_b_proj");
+                auto kvb = bb_idx.read_as_bf16(lp + ".attention.kv_b_proj", kKvLoraRank);
                 std::vector<uint16_t> w_kc(static_cast<size_t>(h_loc) * kQkNopeDim * kKvLoraRank);
                 std::vector<uint16_t> w_vc(static_cast<size_t>(h_loc) * kVHeadDim  * kKvLoraRank);
                 for (int h = 0; h < h_loc; ++h) {
@@ -1409,15 +1417,15 @@ int main(int argc, char** argv) {
                 pw.add_tensor(dp + ".mla.w_kc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kQkNopeDim, kKvLoraRank}, w_kc.data(), w_kc.size() * 2);
                 pw.add_tensor(dp + ".mla.w_vc", kDtypeBF16, {static_cast<uint32_t>(h_loc), kVHeadDim,  kKvLoraRank}, w_vc.data(), w_vc.size() * 2);
 
-                auto dn = bb_idx.read_as_bf16(lp + ".attention.dense");
+                auto dn = bb_idx.read_as_bf16(lp + ".attention.dense", kNumHeads * kVHeadDim);
                 auto dn_s = slice_bf16_2d(dn, kNumHeads * kVHeadDim, 0, kHidden, r0_h * kVHeadDim, static_cast<size_t>(h_loc) * kVHeadDim);
                 add_mxfp8_linear(pw, dp + ".mla.dense", dn_s.data(), kHidden, h_loc * kVHeadDim);
 
                 // BailingCSAIndexer (replicated)
-                auto i_wq  = bb_idx.read_as_bf16(lp + ".attention.indexer.wq_b");
+                auto i_wq  = bb_idx.read_as_bf16(lp + ".attention.indexer.wq_b", kQLoraRank);
                 auto i_wk  = bb_idx.read_as_bf16(lp + ".attention.indexer.wk");
                 auto i_wkg = bb_idx.read_as_bf16(lp + ".attention.indexer.wk_gate");
-                auto i_ape = bb_idx.read_as_bf16(lp + ".attention.indexer.wk_gate_ape");
+                auto i_ape = bb_idx.read_as_bf16(lp + ".attention.indexer.wk_gate_ape", kIdxHeadDim);
                 auto i_knw = bb_idx.read_as_bf16(lp + ".attention.indexer.k_norm.weight");
                 auto i_knb = bb_idx.read_as_bf16(lp + ".attention.indexer.k_norm.bias");
                 auto i_wp  = bb_idx.read_as_bf16(lp + ".attention.indexer.weights_proj");
@@ -1434,7 +1442,7 @@ int main(int argc, char** argv) {
             if (L < kFirstKDense) {
                 auto gw = bb_idx.read_as_bf16(lp + ".mlp.gate_proj");
                 auto uw = bb_idx.read_as_bf16(lp + ".mlp.up_proj");
-                auto dw = bb_idx.read_as_bf16(lp + ".mlp.down_proj");
+                auto dw = bb_idx.read_as_bf16(lp + ".mlp.down_proj", kDenseInter);
                 const size_t r0 = static_cast<size_t>(rank) * dense_loc;
                 std::vector<uint16_t> gu(static_cast<size_t>(2 * dense_loc) * kHidden);
                 std::memcpy(gu.data(), gw.data() + r0 * kHidden, static_cast<size_t>(dense_loc) * kHidden * 2);
@@ -1446,7 +1454,7 @@ int main(int argc, char** argv) {
                 // Shared expert
                 auto gw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.gate_proj");
                 auto uw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.up_proj");
-                auto dw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.down_proj");
+                auto dw = bb_idx.read_as_bf16(lp + ".mlp.shared_experts.down_proj", kMoeInter);
                 const size_t r0 = static_cast<size_t>(rank) * moe_loc;
                 std::vector<uint16_t> gu(static_cast<size_t>(2 * moe_loc) * kHidden);
                 std::memcpy(gu.data(), gw.data() + r0 * kHidden, static_cast<size_t>(moe_loc) * kHidden * 2);
