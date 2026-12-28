@@ -1527,7 +1527,7 @@ static void handle_client(int cfd, ServerState& st) {
         } else {
             const std::string finish = stopped_by_seq ? "stop" : (cut ? "length" : "stop");
             std::string done = "data: {\"id\":\"" + rid + "\",";
-            if (tools.active()) done += "\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(st.cfg.served_name) + "\",";
+            if (is_chat) done += "\"object\":\"chat.completion.chunk\",\"model\":\"" + json_escape(st.cfg.served_name) + "\",";
             done += std::string("\"choices\":[{\"index\":0,") + (is_comp ? "\"text\":\"\"" : "\"delta\":{}") +
                                ",\"finish_reason\":\"" + (calls.empty() ? finish : "tool_calls") + "\"}]";
             std::string options;
