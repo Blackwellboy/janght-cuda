@@ -367,7 +367,7 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
             });
             if (msgs.size() != before && m.content.empty()) return;
         }
-        if (!m.tool_calls_json.empty()) {
+        if (m.role == "assistant") {
             extract_json_string(body, "reasoning", reasoning, obj);
             if (!reasoning.empty()) m.reasoning_content = std::move(reasoning);
         }
