@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -493,7 +494,12 @@ int main(int argc, char** argv) {
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    ::mkdir(out_dir.c_str(), 0755);
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "Cannot create output directory %s: %s\n", out_dir.c_str(), ec.message().c_str());
+        return 1;
+    }
 
     // The server uses the tokenizer beside the pack by default. Check before replacing any ranks.
     if (::access((out_dir + "/tokenizer.json").c_str(), F_OK) == 0) {

@@ -21,6 +21,17 @@ with tempfile.TemporaryDirectory() as folder:
     (model / "model.safetensors.index.json").write_text('{"weight_map": {"norm.weight": "a.safetensors"}}')
     for name in names:
         (model / name).write_text(f'{{"file": "{name}"}}')
+    # The first profile pack also needs to create the parent of the rank directory.
+    launcher = root / "scripts/janght-rtxpro"
+    env = dict(HOME=folder, PATH="/usr/bin:/bin", DS41J_BUILD_DIR=folder, DS41J_MODELS_ROOT=folder)
+    run = sp.run(["bash", launcher, "pack", "--profile", "4x-3.0", "--model", model],
+                 env=env, text=True, capture_output=True)
+    assert run.returncode == 0, run.stderr
+    for rank in range(4):
+        assert (tmp / "janght-packs/janght30-tp4" / f"rank{rank}.ds41j").stat().st_size
+    blocked = model / "config.json" / "pack"
+    run = sp.run([packer, "--model", model, "--out", blocked], text=True, capture_output=True)
+    assert run.returncode == 1 and str(blocked) in run.stderr, run.stderr
     for out in (tmp / "pack", model, model / "../model"):
         run = sp.run([packer, "--model", model, "--out", out, "--tp", "1"], text=True, capture_output=True)
         assert run.returncode == 0 and (out / "rank0.ds41j").stat().st_size, run.stderr
