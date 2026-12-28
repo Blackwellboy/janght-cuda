@@ -808,6 +808,14 @@ bool load_muse_weights(
         c.lm_head_name  = "lm_head";
     }
 
+    const bool has_head = st.contains(c.lm_head_name + ".weight") || st.contains(c.lm_head_name + ".tq2_packed");
+    // Only fall back to the embedding when the model allows sharing or says nothing.
+    const auto* tied = tc->get("tie_word_embeddings");
+    if (tied && tied->is_bool() && !c.tie_word_embeddings && !has_head) {
+        if (err) *err = "Missing " + c.lm_head_name + " with tie_word_embeddings=false";
+        return false;
+    }
+
     // Check jang_config.json for norm_convention & profile
     c.zero_centered_layer_norms = true;
     c.zero_centered_final_norm  = (c.weight_prefix != "model.language_model.");
@@ -878,7 +886,7 @@ bool load_muse_weights(
     // Load embedding (replicated!), lm_head (block-16 cyclic vocab-sharded for balanced DFlash2 active vocab!), and final norm
     const ShardMode head_shard = out.vocab_block16 ? ShardMode::ColParallelBlock16 : ShardMode::ColParallel;
     if (!load_linear(st, c.weight_prefix + "embed_tokens", c.vocab_size, c.hidden_size, ShardMode::Replicated, rank, world_size, out.embed_tokens, out.total_gpu_bytes, err)) return false;
-    if (st.contains(c.lm_head_name + ".weight") || st.contains(c.lm_head_name + ".tq2_packed")) {
+    if (has_head) {
         if (!load_linear(st, c.lm_head_name, c.vocab_size, c.hidden_size, head_shard, rank, world_size, out.lm_head, out.total_gpu_bytes, err)) return false;
     } else {
         if (!load_linear(st, c.weight_prefix + "embed_tokens", c.vocab_size, c.hidden_size, head_shard, rank, world_size, out.lm_head, out.total_gpu_bytes, err)) return false;
