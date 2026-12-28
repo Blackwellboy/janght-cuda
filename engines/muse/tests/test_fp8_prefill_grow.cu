@@ -18,6 +18,12 @@ static cudaError_t fake_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess
 static cudaError_t fake_cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 static cudaError_t fake_cudaEventCreateWithFlags(cudaEvent_t*, unsigned) { return cudaSuccess; }
 static cudaError_t fake_cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
+static cudaError_t fake_cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t) { std::memset(p, v, n); return cudaSuccess; }
+static cudaError_t fake_cudaEventCreate(cudaEvent_t*) { return cudaSuccess; }
+static cudaError_t fake_cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
+static cudaError_t fake_cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
+static cudaError_t fake_cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) { *ms = 1.0f; return cudaSuccess; }
+template <class F> static cudaError_t fake_cudaFuncSetAttribute(F*, cudaFuncAttribute, int) { return cudaSuccess; }
 static const char* fake_cudaGetErrorString(cudaError_t) { return ""; }
 #define cudaMalloc fake_cudaMalloc
 #define cudaFree fake_cudaFree
@@ -28,6 +34,12 @@ static const char* fake_cudaGetErrorString(cudaError_t) { return ""; }
 #define cudaStreamWaitEvent fake_cudaStreamWaitEvent
 #define cudaEventCreateWithFlags fake_cudaEventCreateWithFlags
 #define cudaEventRecord fake_cudaEventRecord
+#define cudaMemsetAsync fake_cudaMemsetAsync
+#define cudaEventCreate fake_cudaEventCreate
+#define cudaEventDestroy fake_cudaEventDestroy
+#define cudaEventSynchronize fake_cudaEventSynchronize
+#define cudaEventElapsedTime fake_cudaEventElapsedTime
+#define cudaFuncSetAttribute fake_cudaFuncSetAttribute
 #define cudaGetErrorString fake_cudaGetErrorString
 #include "../src/muse_fp8_prefill.cu"
 
@@ -70,6 +82,8 @@ cudaError_t __cudaLaunchKernel(cudaKernel_t f, dim3, dim3, void** a, size_t, cud
 cublasStatus_t cublasLtCreate(cublasLtHandle_t* h) { static int x; *h = reinterpret_cast<cublasLtHandle_t>(&x); return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulDescCreate(cublasLtMatmulDesc_t*, cublasComputeType_t, cudaDataType_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t, cublasLtMatmulDescAttributes_t, const void*, size_t) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtMatmulDescDestroy(cublasLtMatmulDesc_t) { return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasLtMatrixLayoutDestroy(cublasLtMatrixLayout_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t*, cudaDataType, uint64_t, uint64_t, int64_t) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t*) { return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t) { return CUBLAS_STATUS_SUCCESS; }
@@ -118,7 +132,10 @@ int main() {
     for (int mode : {0, 1, 2}) {
         no_plan = mode == 1;
         reject = mode == 2;
-        const int m = mode == 1 ? 129 : 257;
+        const int m = 257;
+        // The plans are remembered per weight shape, so each mode has to look them up again.
+        fp8_state().plans.clear();
+        fp8_state().shape_algos.clear();
         for (int repeat = 0; repeat < 2; ++repeat) {
             g_x.clear();
             retries = 0;
