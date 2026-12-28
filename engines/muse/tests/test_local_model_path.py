@@ -51,6 +51,9 @@ with tempfile.TemporaryDirectory() as folder:
     assert retry.returncode == 0 and "good model" in retry.stdout, retry.stderr
     # A remote model need not be installed here, even if its API name looks like a flag.
     (root / "fleet.conf").write_text("RANK0_SSH=0\n")
-    remote = run("musespark", "start", "--model", "remote", "--model-name", "--local")
-    assert remote.returncode == 0 and "READY" in remote.stdout, remote.stderr
+    stops.write_text("")
+    for cmd in ("start", "restart"):
+        remote = run("musespark", cmd, "--model", "remote", "--model-name", "--local")
+        assert remote.returncode == 0 and "READY" in remote.stdout, remote.stderr
+        assert not stops.read_text(), "a cluster " + cmd + " stopped the local server"
     print("Missing local model left the server and its saved restart intact")

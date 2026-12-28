@@ -55,6 +55,7 @@ EOF
 }
 
 # A later local restart may run from a different directory.
+is_local=0
 if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
   if [[ ( $CMD == restart || $CMD == reload ) && $# == 0 && -f "$ROOT_DIR/.last_start_args" ]]; then
     eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
@@ -69,6 +70,7 @@ if [[ $CMD == start || $CMD == up || $CMD == restart || $CMD == reload ]]; then
       --local) ;;
       *) skip_value=1; continue ;;
     esac
+    is_local=1
     # Check before saving arguments or stopping a running server.
     local_tp=1
     local_model=""
@@ -110,10 +112,9 @@ case "$CMD" in
       printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
     fi
     # Stop the cluster that will be started, not the default one
-    stop_args=() prev="" is_local=0
+    stop_args=() prev=""
     for arg in "$@"; do
       if [[ "$prev" == --fleet ]]; then stop_args=(--fleet "$arg"); fi
-      if [[ "$arg" == --local ]]; then is_local=1; fi
       prev="$arg"
     done
     if [[ "$is_local" == 1 ]]; then
