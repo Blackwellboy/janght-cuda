@@ -1942,6 +1942,9 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     }
                                 }
                                 if (btype == "tool_result") {
+                                    // A result ends the preceding run of user text.
+                                    if (!cm.content.empty())
+                                        r.messages.push_back({"user", std::exchange(cm.content, {})});
                                     r.messages.push_back({"tool", std::move(bcontent), {}, std::move(use_id)}); // one message a result; text beside them stays the user's
                                     has_results = true;
                                 } else if (btype == "thinking") {
