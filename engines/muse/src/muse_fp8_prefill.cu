@@ -799,6 +799,23 @@ struct LtPlan {
     bool valid = false;
 };
 
+// Fused producers can leave X only in row FP8. A retry from the BF16
+// pointer would then read an old activation. Produce the same unscaled
+// [M_pad,N] layout so the rescale and collective still run as planned.
+__global__ void k_row_fp8_fallback(const __nv_fp8_e4m3* x, const __nv_fp8_e4m3* w,
+                                   __nv_bfloat16* out, int N, int K) {
+    const i64 i = static_cast<i64>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    x += (i / N) * K;
+    w += (i % N) * K;
+    float sum = 0.0f;
+    for (int k = lane; k < K; k += 32) {
+        sum = fmaf(static_cast<float>(x[k]), static_cast<float>(w[k]), sum);
+    }
+    sum = warp_sum_f(sum);
+    if (lane == 0) out[i] = __float2bfloat16(sum);
+}
+
 struct Fp8PrefillState {
     cublasLtHandle_t lt = nullptr;
     cudaStream_t     deq_stream = nullptr;
@@ -976,6 +993,21 @@ struct Fp8PrefillState {
         }
         auto ins = plans.emplace(key, p);
         return ins.first->second.valid ? &ins.first->second : nullptr;
+    }
+
+    void multiply(const LtPlan* plan, int slot, __nv_bfloat16* out, int M_pad,
+                  const LinearWeight& w, cudaStream_t stream) {
+        const float alpha = 1.0f, beta = 0.0f;
+        if (plan && cublasLtMatmul(lt, plan->op, &alpha, d_w_fp8[slot], plan->lA, d_x_fp8, plan->lB,
+                                   &beta, out, plan->lC, out, plan->lC, &plan->algo, d_ws, ws_bytes, stream)
+                    == CUBLAS_STATUS_SUCCESS) return;
+        static const bool warned = (std::fprintf(stderr,
+            "[muse] cuBLASLt FP8 unavailable for M=%d N=%d K=%d, using slow FP8 fallback\n",
+            M_pad, w.N, w.K), true);
+        (void)warned;
+        // Eight warps per block. Both padded rows and N are multiples of 16.
+        k_row_fp8_fallback<<<static_cast<unsigned>(static_cast<i64>(M_pad) * w.N / 8), 256, 0, stream>>>(
+            d_x_fp8, d_w_fp8[slot], out, w.N, w.K);
     }
 
     void dequant_w_to_slot(const LinearWeight& w, int w_slot, int sw_slot, cudaStream_t s) {
@@ -1184,7 +1216,6 @@ bool fp8_prefill_linear_raw(
     const int max_k = next_prefetch_w ? std::max(w.K, next_prefetch_w->K) : w.K;
     st.ensure(M_pad, max_n, max_k, need_h32 && !in_is_h32);
     const LtPlan* plan = st.get_plan(M_pad, w.N, w.K);
-    if (!plan) return false;
 
     int w_slot = 0, sw_slot = 0;
     if (st.pref_w_ptr == w.d_weight && st.pref_w_slot >= 0) {
@@ -1206,10 +1237,7 @@ bool fp8_prefill_linear_raw(
         st.launch_async_deq(*next_prefetch_w, nw_slot, nsw_slot);
     }
 
-    const float alpha = 1.0f, beta = 0.0f;
-    if (cublasLtMatmul(st.lt, plan->op, &alpha, st.d_w_fp8[w_slot], plan->lA, st.d_x_fp8, plan->lB,
-                       &beta, st.d_c0, plan->lC, st.d_c0, plan->lC, &plan->algo, st.d_ws, st.ws_bytes, stream)
-        != CUBLAS_STATUS_SUCCESS) return false;
+    st.multiply(plan, w_slot, st.d_c0, M_pad, w, stream);
     MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[w_slot], stream));
 
     out.d_c0     = st.d_c0;
@@ -1261,7 +1289,6 @@ bool fp8_prefill_linear(
     const int max_k = next_prefetch_w ? std::max(w.K, next_prefetch_w->K) : w.K;
     st.ensure(M_pad, max_n, max_k, need_h32 && !x_is_h32);
     const LtPlan* plan = st.get_plan(M_pad, w.N, w.K);
-    if (!plan) return false;
 
     int w_slot = 0, sw_slot = 0;
     if (st.pref_w_ptr == w.d_weight && st.pref_w_slot >= 0) {
@@ -1283,16 +1310,7 @@ bool fp8_prefill_linear(
         st.launch_async_deq(*next_prefetch_w, nw_slot, nsw_slot);
     }
 
-    const float alpha = 1.0f, beta = 0.0f;
-    auto err = cublasLtMatmul(
-        st.lt, plan->op, &alpha,
-        st.d_w_fp8[w_slot], plan->lA,
-        st.d_x_fp8, plan->lB,
-        &beta,
-        st.d_c0, plan->lC,
-        st.d_c0, plan->lC,
-        &plan->algo, st.d_ws, st.ws_bytes, stream);
-    if (err != CUBLAS_STATUS_SUCCESS) return false;
+    st.multiply(plan, w_slot, st.d_c0, M_pad, w, stream);
     MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[w_slot], stream));
 
     const i64 n2 = static_cast<i64>(M) * (w.N >> 1);
@@ -1325,7 +1343,6 @@ bool fp8_prefill_linear_sandwich(
     const int max_k = next_prefetch_w ? std::max(w.K, next_prefetch_w->K) : w.K;
     st.ensure(M_pad, max_n, max_k, need_h32 && !in_is_h32);
     const LtPlan* plan = st.get_plan(M_pad, w.N, w.K);
-    if (!plan) return false;
 
     int w_slot = 0, sw_slot = 0;
     if (st.pref_w_ptr == w.d_weight && st.pref_w_slot >= 0) {
@@ -1347,10 +1364,7 @@ bool fp8_prefill_linear_sandwich(
         st.launch_async_deq(*next_prefetch_w, nw_slot, nsw_slot);
     }
 
-    const float alpha = 1.0f, beta = 0.0f;
-    if (cublasLtMatmul(st.lt, plan->op, &alpha, st.d_w_fp8[w_slot], plan->lA, st.d_x_fp8, plan->lB,
-                       &beta, st.d_c0, plan->lC, st.d_c0, plan->lC, &plan->algo, st.d_ws, st.ws_bytes, stream)
-        != CUBLAS_STATUS_SUCCESS) return false;
+    st.multiply(plan, w_slot, st.d_c0, M_pad, w, stream);
     MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[w_slot], stream));
 
     const bool do_fp8_out = write_fp8 && (d_next_norm_w != nullptr);
@@ -1398,7 +1412,6 @@ bool fp8_prefill_qkva_overlapped(
     for (int i = 0; i < 4; ++i) {
         if ((ws[i]->N & 15) != 0) return false;
         plans[i] = st.get_plan(M_pad, ws[i]->N, ws[i]->K);
-        if (!plans[i]) return false;
     }
 
     int cur = 0, cur_sw = 0;
@@ -1414,7 +1427,6 @@ bool fp8_prefill_qkva_overlapped(
     const bool hit_prequant = (st.last_x_ptr == d_x && st.last_x_M == M && st.last_x_K == wq.K && !st.last_x_h32);
     st.prepare_x(d_x, M, M_pad, wq.K, false, false, !hit_prequant, stream);
 
-    const float alpha = 1.0f, beta = 0.0f;
     for (int i = 0; i < 4; ++i) {
         const int nxt    = cur ^ 1;
         const int nxt_sw = (cur_sw == 0) ? 1 : 0;
@@ -1426,12 +1438,7 @@ bool fp8_prefill_qkva_overlapped(
             // Overlap o_proj dequant behind v_proj GEMM + QK-Norm/RoPE + Attention!!
             st.launch_async_deq(*next_prefetch_w, nxt, 2);
         }
-        if (cublasLtMatmul(st.lt, plans[i]->op, &alpha,
-                           st.d_w_fp8[cur], plans[i]->lA, st.d_x_fp8, plans[i]->lB,
-                           &beta, st.d_c0, plans[i]->lC, st.d_c0, plans[i]->lC,
-                           &plans[i]->algo, st.d_ws, st.ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) {
-            return false;
-        }
+        st.multiply(plans[i], cur, st.d_c0, M_pad, *ws[i], stream);
         MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[cur], stream));
         const i64 n2 = static_cast<i64>(M) * (ws[i]->N >> 1);
         k_fp8_rescale_bf16<<<static_cast<int>((n2 + 255) / 256), 256, 0, stream>>>(
@@ -1466,7 +1473,6 @@ bool fp8_prefill_fused_gate_up_swiglu(
     const int max_k = next_prefetch_w ? std::max({wg.K, wg.N, next_prefetch_w->K}) : std::max(wg.K, wg.N);
     st.ensure(M_pad, max_n, max_k, need_h32 && !x_is_h32);
     const LtPlan* plan = st.get_plan(M_pad, wg.N, wg.K);
-    if (!plan) return false;
 
     int g_slot = 0, g_sw = 0;
     if (st.pref_w_ptr == wg.d_weight && st.pref_w_slot >= 0) {
@@ -1483,15 +1489,12 @@ bool fp8_prefill_fused_gate_up_swiglu(
     const bool hit_prequant = (st.last_x_ptr == d_x && st.last_x_M == M && st.last_x_K == wg.K && st.last_x_h32 == need_h32);
     st.prepare_x(d_x, M, M_pad, wg.K, need_h32, x_is_h32, !hit_prequant, stream);
 
-    const float alpha = 1.0f, beta = 0.0f;
     // 1. Wait for gate dequant -> launch up dequant in parallel with gate GEMM!
     MUSE_CUDA_CHECK(cudaStreamWaitEvent(stream, st.ev_deq_done[g_slot], 0));
     st.launch_async_deq(wu, u_slot, u_sw);
     st.pref_w_ptr = nullptr;
 
-    if (cublasLtMatmul(st.lt, plan->op, &alpha, st.d_w_fp8[g_slot], plan->lA, st.d_x_fp8, plan->lB,
-                       &beta, st.d_c0, plan->lC, st.d_c0, plan->lC, &plan->algo, st.d_ws, st.ws_bytes, stream)
-        != CUBLAS_STATUS_SUCCESS) return false;
+    st.multiply(plan, g_slot, st.d_c0, M_pad, wg, stream);
     MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[g_slot], stream));
 
     // 2. IMMEDIATELY prefetch down_proj into `g_slot` + `sw_slot 2` (NOT touching `d_sw[g_sw]`!)
@@ -1502,9 +1505,7 @@ bool fp8_prefill_fused_gate_up_swiglu(
 
     // 3. Wait for up dequant (already done during gate GEMM!) -> run up GEMM!
     MUSE_CUDA_CHECK(cudaStreamWaitEvent(stream, st.ev_deq_done[u_slot], 0));
-    if (cublasLtMatmul(st.lt, plan->op, &alpha, st.d_w_fp8[u_slot], plan->lA, st.d_x_fp8, plan->lB,
-                       &beta, st.d_c1, plan->lC, st.d_c1, plan->lC, &plan->algo, st.d_ws, st.ws_bytes, stream)
-        != CUBLAS_STATUS_SUCCESS) return false;
+    st.multiply(plan, u_slot, st.d_c1, M_pad, wu, stream);
     MUSE_CUDA_CHECK(cudaEventRecord(st.ev_w_done[u_slot], stream));
 
     // 4. Vectorized Fused SwiGLU + RowRescale -> Direct Row-FP8 (+ H32 if down_proj is JANGH2!)
