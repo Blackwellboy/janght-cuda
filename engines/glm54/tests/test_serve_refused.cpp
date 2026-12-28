@@ -87,6 +87,23 @@ static void load_tokenizer() {
 int main() {
     load_tokenizer();
     reply("ok");
+    for (const std::string path : {"/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
+        const std::string key = path == "/v1/responses" ? "input" : "messages";
+        const std::string user = R"({"role":"user","content":"go"})";
+        const std::string other = R"({"role":"other","content":"keep this"})";
+        for (const char* stream : {"false", "true"}) {
+            for (const auto& messages : {other, user + "," + other + "," + user}) {
+                g_prompt.clear();
+                auto r = post(path, "{\"" + key + "\":[" + messages + "],\"stream\":" + stream + "}");
+                CHECK(has(r, "400 Bad Request") && has(r, "role") && g_prompt.empty(), "dropped a message on %s", path.c_str());
+            }
+        }
+        for (const char* role : {"", R"(,"role":null)", R"(,"role":"user")", R"(,"role":"developer")"}) {
+            g_prompt.clear();
+            auto r = post(path, "{\"" + key + "\":[{\"content\":\"start\"" + role + "}," + user + "]}");
+            CHECK(has(r, "200 OK") && has(tok.decode(g_prompt), "<|user|>go"), "lost user message on %s", path.c_str());
+        }
+    }
     const std::string msg = R"("max_tokens":2147483647,"enable_thinking":false,"messages":[{"role":"user","content":"hi"}])";
     for (int rc : {-2, -1}) {
         g_rc = rc;
