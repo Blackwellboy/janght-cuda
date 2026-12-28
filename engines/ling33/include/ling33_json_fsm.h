@@ -67,10 +67,26 @@ inline uint64_t fnv1a_u64_alt(uint64_t v, uint64_t h = kFnvOffsetBasis2) noexcep
     return h ^ (h >> 33);
 }
 
+// Token IDs can begin, end or break inside a character. JSON needs whole ones, so a stray byte becomes U+FFFD.
+inline std::string valid_utf8(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto at = [&](size_t k) { return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u; };
+        const unsigned lead = at(i), next = at(i + 1);
+        size_t n = lead < 0x80 ? 1 : lead >= 0xC2 && lead <= 0xDF ? 2 : (lead & 0xF0) == 0xE0 ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+        // Overlong forms, surrogates and values past U+10FFFF.
+        if ((lead == 0xE0 && next < 0xA0) || (lead == 0xED && next > 0x9F) || (lead == 0xF0 && next < 0x90) || (lead == 0xF4 && next > 0x8F)) n = 0;
+        for (size_t k = 1; k < n; ++k) if ((at(i + k) & 0xC0) != 0x80) n = 0;
+        if (n) out.append(s, i, n); else out += "\xEF\xBF\xBD";
+        i += n ? n : 1;
+    }
+    return out;
+}
+
 inline std::string json_escape_str(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
+    for (unsigned char c : valid_utf8(s)) {
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;

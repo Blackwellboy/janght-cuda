@@ -94,22 +94,6 @@ static size_t finished_utf8_size(const std::string& buf) {
     return cut;
 }
 
-// Token IDs can begin, end or break inside a character. JSON needs whole ones, so a stray byte becomes U+FFFD.
-static std::string valid_utf8(const std::string& s) {
-    std::string out;
-    for (size_t i = 0; i < s.size();) {
-        const auto at = [&](size_t k) { return k < s.size() ? static_cast<unsigned char>(s[k]) : 0u; };
-        const unsigned lead = at(i), next = at(i + 1);
-        size_t n = lead < 0x80 ? 1 : lead >= 0xC2 && lead <= 0xDF ? 2 : (lead & 0xF0) == 0xE0 ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
-        // Overlong forms, surrogates and values past U+10FFFF.
-        if ((lead == 0xE0 && next < 0xA0) || (lead == 0xED && next > 0x9F) || (lead == 0xF0 && next < 0x90) || (lead == 0xF4 && next > 0x8F)) n = 0;
-        for (size_t k = 1; k < n; ++k) if ((at(i + k) & 0xC0) != 0x80) n = 0;
-        if (n) out.append(s, i, n); else out += "\xEF\xBF\xBD";
-        i += n ? n : 1;
-    }
-    return out;
-}
-
 static std::string take_finished_utf8(std::string& buf) {
     const size_t cut = finished_utf8_size(buf);
     std::string out = buf.substr(0, cut);
@@ -240,7 +224,8 @@ struct LingTools {
                 for (const auto& x : opts->arr_val) schema_types(x, root, types, visited);
     }
 
-    static std::string arg_json(const Value* params, const std::string& key, const std::string& raw) {
+    static std::string arg_json(const Value* params, const std::string& key, const std::string& text) {
+        const std::string raw = json_fsm::valid_utf8(text);
         Value v;
         if (json_fsm::parse_json(raw, v) && !v.is_string()) {
             const auto* props = params ? params->find("properties") : nullptr;
