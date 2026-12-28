@@ -1561,15 +1561,13 @@ static ParsedReq parse_openai_req(const std::string& body) {
                         }
                     }
                 }
-                // An explicit reasoning string, even an empty one, makes all
-                // the content visible. Otherwise split before appending calls.
+                // Without reasoning_content, only a leading <think> marks thoughts.
+                // A later tag can be part of the answer and stays visible.
                 if (cm.role == "assistant" && !cm.reasoning_parsed) {
                     const size_t close = cm.content.find("</think>");
-                    if (close != std::string::npos) {
-                        const size_t open = cm.content.rfind("<think>", close);
-                        const size_t begin = open == std::string::npos ? 0 : open + 7;
-                        cm.reasoning = cm.content.substr(begin, close - begin);
-                        cm.content.erase(0, cm.content.rfind("</think>") + 8);
+                    if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
+                        cm.reasoning = cm.content.substr(7, close - 7);
+                        cm.content.erase(0, close + 8);
                     }
                     cm.reasoning_parsed = true;
                 }

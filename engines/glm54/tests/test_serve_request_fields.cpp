@@ -232,9 +232,20 @@ int main() {
         p = prompt("{" + fields + "," + history + "}");
         CHECK(has(p, "Reasoning Effort: High"), "explicit reasoning effort lost");
     }
-    p = prompt("{" + settings + R"(,"messages":[{"role":"assistant","content":"plan</think>yes"},
+    p = prompt("{" + settings + R"(,"messages":[{"role":"assistant","content":"<think>plan</think>yes"},
         {"role":"assistant","reasoning_content":"","content":"<think>example</think> no"},{"role":"user","content":"more"}]})");
     CHECK(has(p, "<think></think>yes<|assistant|><think></think><think>example</think> no"), "cleared visible text: %s", p.c_str());
+
+    // A closing tag inside an earlier answer is text, with any template settings.
+    for (const char* fields : {"", R"("chat_template_kwargs":{"clear_thinking":true},)",
+                               R"("chat_template_kwargs":{"clear_thinking":false},)"}) {
+        p = prompt(std::string("{") + fields + R"("messages":[{"role":"user","content":"tag"},
+            {"role":"assistant","content":"{\"tag\":\"</think>\",\"ok\":true}"},{"role":"user","content":"more"}]})");
+        CHECK(has(p, R"(<|assistant|><think></think>{"tag":"</think>","ok":true}<|user|>more)"), "literal tag: %s", p.c_str());
+        p = prompt(std::string("{") + fields + R"("messages":[{"role":"user","content":"tag"},
+            {"role":"assistant","content":"<think>plan</think>Use </think> here"},{"role":"user","content":"more"}]})");
+        CHECK(has(p, "</think>Use </think> here<|user|>more"), "literal tag after thoughts: %s", p.c_str());
+    }
 
     // Send the server's own assistant message back, including the whitespace it returned.
     reply(" plan </think>\n\nDone. \n");
