@@ -314,6 +314,12 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
         }
         if (req_batch <= 0) req_batch = (cfg_.world_size >= 2) ? 8 : 4;
         req_batch = std::max(1, std::min(req_batch, 8));
+        if (cfg_.world_size > 1) {
+            // LING33_MAX_BATCH can be set on one Spark only: take the smaller number, or the ranks wait for different messages.
+            int32_t mine_b = req_batch, peer_b = mine_b;
+            comm_.exchange_small(&mine_b, &peer_b, sizeof(mine_b));
+            req_batch = std::max(1, std::min(mine_b, peer_b));
+        }
 
         batch_slot_ctx_ = std::min(cfg_.max_seq_len, std::max(1024, cfg_.batch_slot_ctx));
         const int b_blks = (batch_slot_ctx_ + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
