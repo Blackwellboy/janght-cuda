@@ -559,11 +559,30 @@ public:
         // Build GPT-2 / HuggingFace ByteLevel unicode bijection (bytes 0..255 <-> printable UTF-8)
         init_byte_tables();
 
+        // Read direct members in any order. A merge operand or vocabulary
+        // entry can have the same name as a tokenizer setting.
+        auto member = [&](size_t pos, const char* name) -> size_t {
+            if (pos == std::string::npos) return pos;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != '{') return std::string::npos;
+            for (;;) {
+                skip_ws(s, pos);
+                std::string key;
+                if (!parse_jstr(s, pos, key)) break;
+                skip_ws(s, pos);
+                if (pos >= s.size() || s[pos++] != ':') break;
+                skip_ws(s, pos);
+                if (key == name && pos < s.size()) return pos;
+                if (!skip_jval(s, pos)) break;
+                skip_ws(s, pos);
+                if (pos >= s.size() || s[pos++] != ',') break;
+            }
+            return std::string::npos;
+        };
+
         // 1. Parse "added_tokens" (special tokens like <|system|>, <|user|>, <|assistant|>, <think>, ...)
-        size_t at_pos = s.find("\"added_tokens\"");
-        if (at_pos != std::string::npos) {
-            size_t arr = s.find('[', at_pos);
-            if (arr != std::string::npos) {
+        if (size_t arr = member(0, "added_tokens"); arr != std::string::npos) {
+            if (s[arr] == '[') {
                 size_t i = arr + 1;
                 while (i < s.size()) {
                     skip_ws(s, i);
@@ -615,35 +634,17 @@ public:
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
         special_trie_.build(special_list_);
 
-        // Read only model.ignore_merges. A vocabulary entry or nested
-        // field with the same name is not a tokenizer option.
-        auto member = [&](size_t pos, const char* name) -> size_t {
-            if (pos == std::string::npos) return pos;
-            skip_ws(s, pos);
-            if (pos >= s.size() || s[pos++] != '{') return std::string::npos;
-            for (;;) {
-                skip_ws(s, pos);
-                std::string key;
-                if (!parse_jstr(s, pos, key)) break;
-                skip_ws(s, pos);
-                if (pos >= s.size() || s[pos++] != ':') break;
-                skip_ws(s, pos);
-                if (key == name) return pos;
-                if (!skip_jval(s, pos)) break;
-                skip_ws(s, pos);
-                if (pos >= s.size() || s[pos++] != ',') break;
-            }
-            return std::string::npos;
-        };
-        const size_t flag = member(member(0, "model"), "ignore_merges");
+        const size_t model = member(0, "model");
+        const size_t flag = member(model, "ignore_merges");
         ignore_merges_ = flag != std::string::npos && s.compare(flag, 4, "true") == 0;
 
-        // 2. Parse model.vocab
-        size_t mpos = s.find("\"model\"");
-        size_t vpos = (mpos != std::string::npos) ? s.find("\"vocab\"", mpos) : s.find("\"vocab\"");
-        if (vpos == std::string::npos) return false;
-        size_t i = s.find('{', vpos);
-        if (i == std::string::npos) return false;
+        // Also accept files with vocab and merges at the top level.
+        auto bpe_member = [&](const char* name) {
+            const size_t pos = member(model, name);
+            return pos == std::string::npos ? member(0, name) : pos;
+        };
+        size_t i = bpe_member("vocab");
+        if (i == std::string::npos || s[i] != '{') return false;
         ++i;
         while (i < s.size()) {
             skip_ws(s, i);
@@ -668,10 +669,8 @@ public:
         }
 
         // 3. Parse model.merges (handles both ["a b", ...] and [["a","b"], ...] formats!)
-        size_t mgpos = s.find("\"merges\"", vpos);
-        if (mgpos != std::string::npos) {
-            size_t mi = s.find('[', mgpos);
-            if (mi != std::string::npos) {
+        if (size_t mi = bpe_member("merges"); mi != std::string::npos) {
+            if (s[mi] == '[') {
                 ++mi;
                 int rank = 0;
                 while (mi < s.size()) {
