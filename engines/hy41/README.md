@@ -57,18 +57,18 @@ Measured on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB LPDDR5X UM
 
 ### JANG Quantized Models (`dealignai/Hy4.1-flash-UNCENSORED-JANGH2` & `JANG_4M`, `1× / 2×` DGX Spark)
 
-Measured on **NVIDIA DGX Spark (`GB10`, `sm_121a`)** with all 4 Engram tables (`119 GiB`, RAM-resident L1 on `1×` + `10 GiB` LRU; `[0, 1, -1, -1]` RAM-resident L1+L11 on `2×`), bank-free transposed `float4` SMEM + vectorized 16-weight/step 2-bit/3-bit JANGH decode (incl. PR `#216`), zero-memset deterministic `M ≤ 2048` JANG MoE combine, long-context DSA CUDA Graphs, **0 warnings, 0 spills, 0 odd-UR `LDGSTS`, 0 local-mem ops** across all 241 kernels, and **0-ULP exact parity (`diff=-1`)**:
+Measured unprofiled on **NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5 / `libcublasLt 13.11`)** with all 4 Engram tables (`119 GiB`: `1 RAM + 3 SSD io_uring 10 GiB LRU` on `1× JANGH2`, `4 SSD io_uring 4 GiB LRU` on `1× JANG_4M`, `[0, 1, 0, 1]` `1 RAM + 1 SSD io_uring 10 GiB LRU` on `2× JANG_4M`), GB10 UMA fast-page placement (`HY41_FAST_PAGES=1` covering both `d_arena_` and `d_shadow_`), 2-stage double-buffered SMEM ping-pong + Blackwell `red.relaxed.gpu.global.add.v4.f32` JANG prefill MoE, bank-free transposed `float4` SMEM + vectorized 16-weight/step 2-bit/3-bit JANGH decode (incl. PR `#216`), zero-memset deterministic `M ≤ 2048` JANG MoE combine, long-context DSA CUDA Graphs, **0 warnings, 0 spills, 0 odd-UR `LDGSTS`, 0 local-mem ops across all 241 kernels**, `50/50` Python tests PASS, and **0-ULP exact parity (`diff=-1`)**:
 
-| Metric | **1× Spark (`TP=1`)** `JANGH2` *(post-PR #216)* | **1× Spark (`TP=1`)** `JANG_4M` | **2× Spark (`TP=2`)** `JANG_4M` |
+| Metric | **1× Spark (`TP=1`)** `JANGH2` | **1× Spark (`TP=1`)** `JANG_4M` | **2× Spark (`TP=2`)** `JANG_4M` |
 |---|---:|---:|---:|
-| **Resident Weights / Rank** | **`44.38 GiB`** (`7.05 s` load, `13.06 GiB` reclaimed, `27.57 GiB` free UMA) | `84.6 GiB` (reclaimed BF16 shadow) | `42.3 GiB / rank` (`+6.92 GiB/rank` reclaimed) |
-| **Pure Single-Stream AR (`M=1`)** | **`24.57 tok/s`** | **`21.42 tok/s`** | **`35.87 tok/s`** |
-| **DFly2.1 Prose / Code / Struct** *(0-ULP Exact)* | **`36.72 / 37.24 / 61.86 tok/s`** (`acc=2.23/2.42/5.33`) | **`30.02 / 31.81 / 49.36 tok/s`** | **`49.37 / 52.03 / 96.05 tok/s`** |
+| **Resident Weights / Rank** | **`44.38 GiB`** (`7.23 s` load, `13.06 GiB` reclaimed, `28.64 GiB` free UMA) | **`89.41 GiB`** (`13.57 s` load, `13.06 GiB` reclaimed, `14.03 GiB` free UMA) | **`52.22 GiB / rank`** (`6.99 s` load, `6.92 GiB/rank` reclaimed, `24.39 GiB` free UMA) |
+| **Pure Single-Stream AR (`M=1`)** | **`24.91 tok/s`** | **`21.18 tok/s`** | **`36.06 tok/s`** |
+| **DFly2.1 Prose / Code / Struct** *(0-ULP Exact)* | **`36.40 / 37.28 / 62.36 tok/s`** (`acc=2.25/2.35/5.33`) | **`29.47 / 28.48 / 48.61 tok/s`** (`acc=2.25/2.19/5.33`) | **`49.48 / 46.73 / 95.61 tok/s`** (`acc=2.29/2.19/8.53`) |
 | **0-ULP Greedy Parity (Prose / Code / Struct)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
-| **Cold Raw Prefill (`4K / 8K / 16K / 32K`)** | **`2,141.7 / 2,235.1 / 2,202.9 / 2,164.6 tok/s`** | **`1,711 tok/s`** (`16K`) | **`3,118 tok/s`** (`8K`) |
-| **Exact Prefix Replay TTFT (`4K / 8K / 16K / 32K`)** | **`0.081 / 0.082 / 0.083 / 0.090 s`** | — | — |
-| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** (`2,191.8 tok/s` prefill · **`47.43 tok/s`** decode) | **PASS** | **PASS** |
-| **Active-Load GPU SM Clock / Temp** | `2,411 MHz` · `67 °C` | `~2,410 MHz` | `~2,410 MHz` |
+| **Cold Raw Prefill (`4K / 8K / 16K / 32K`)** | **`2,215.4 / 2,280.6 / 2,256.4 / 2,209.2 tok/s`** | **`1,581.8 / 1,727.8 / 1,731.9 / 1,705.7 tok/s`** | **`2,944.0 / 3,221.7 / 3,207.1 / 3,169.8 tok/s`** |
+| **Exact Prefix Replay TTFT (`4K / 8K / 16K / 32K`)** | **`0.080 / 0.082 / 0.083 / 0.089 s`** | **`0.097 / 0.098 / 0.099 / 0.108 s`** | **`0.059 / 0.059 / 0.061 / 0.067 s`** |
+| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** (`2,236.7 tok/s` prefill · **`47.92 tok/s`** decode) | **PASS** (`1,773.5 tok/s` prefill · **`39.85 tok/s`** decode) | **PASS** (`3,208.6 tok/s` prefill · **`66.34 tok/s`** decode) |
+| **Active-Load GPU SM Clock / Temp** | `2,406 avg / 2,522 peak MHz` · `79 °C` | `2,430 avg / 2,528 peak MHz` · `79 °C` | `2,407 avg / 2,548 peak MHz` · `75 °C` |
 
 ---
 

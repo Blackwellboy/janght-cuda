@@ -8,7 +8,11 @@ Clean-room native Blackwell CUDA inference runtime for **Ling-3.3-flash JANGT / 
 
 ## Highlights
 
-- **Strictly Lossless Blackwell Binaries (`sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 162 kernels** (`scripts/audit_blackwell_sass.py`), **exact `delta=0.000000` NLL**, and **0-ULP greedy parity (`AR == DSpark+SAM`, `mismatch=0`)**.
+- **Strictly Lossless Blackwell Binaries (`sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 206 kernels** (`scripts/audit_blackwell_sass.py`, unified stack-free FP64-reduced `__sincosf` RoPE across all 10 MLA kernels), **exact `delta=0.000000` NLL**, and **0-ULP greedy parity (`AR == DSpark+SAM == Batch C=4/8`, `mismatch=0`)**.
+- **GB10 UMA Fast-Page Placement & Zero-ULP Multi-Slot Continuous Batching (`max_batch=8` TP=2 / `4` TP=1):**
+  - Clean-room zero-root UMA fast-page placement (`LING33_FAST_PAGES=1` default on UMA) places persistent weights on contiguous pages for higher sustained LPDDR5X bandwidth.
+  - Dedicated non-blocking `BatchScheduler` driver thread + 2-bank CUDA Graphs (`batch_graphs[B][kda_bank & 1]`) serving up to 8 concurrent chats with **`0-ULP` bit-exact parity (`slot0 mismatch=0/96`)**, dual-Spark mid-flight joined-chat synchronization (`#306`), and seamless secondary-slot-to-slot-0 promotion (`#307`).
+  - Instant **`2.01–3.22 ms`** exact warm prefix replay (`4K–16K`), plus auto-paired dual-rail ConnectX-7 RoCEv2 (`--ib-devs` optional, `#302` + `#303`).
 - **Full 72-Layer Hybrid Architecture (`63 KDA + 9 CSA-MLA`, `4 Dense + 68 MoE`):**
   - **KDA (Key-Driven Linear Attention, 63 layers):** Fused `conv1d (k=4, SiLU)` directly inside the `g_mid`-shifted 100% BF16 Tensor Core WY/UT chunked prefill kernel (`k_kda_wy_stage1` with compile-time unrolled register state -> 19.1 KiB SMEM, 4 CTAs/SM, 0 local-mem ops) + 4×32-col V-tiled `k_kda_tc_recurrence` + Zero-Journal speculative verify backup (`-1.32 GiB` VRAM, exact `O(retained)` replay).
   - **CSA-MLA (Compressed Sparse Attention MLA, 9 layers):** 16-warp 512-thread XOR-swizzled `ldmatrix.x4` + `ldmatrix.x2.trans` FlashMLA prefill (`k_flash_mla_prefill_tc`) + 2-token paired 64-Q-row dense causal FlashMLA (`k_flash_mla_prefill_tc64<true>`, halving dense KV L2 traffic on `TP=2`), exact radix-pass deterministic top-512 block selector (`k_csa_select_topk512`), and 6-slot MLA rollback journal.
@@ -28,19 +32,20 @@ Measured unprofiled on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB
 
 | Metric | **1× DGX Spark (`TP=1`)** `JANGT1.5` | **2× DGX Spark (`TP=2`)** `JANGHT3.0` |
 |---|---:|---:|
-| **Pack Size / Rank** | `82.6 GiB` (UMA direct load) | `102.29 GiB / rank` (`37.6–39.3 s` load) |
-| **Exact NLL (`chunked` vs `m1_step`)** | `3.295518` vs `3.295518` (**`Δ = 0.000000`**) | `2.700438` vs `2.700438` (**`Δ = 0.000000`**) |
-| **0-ULP Greedy Parity (`AR == DSpark`)** | **EXACT PASS (`mismatch=0`)** | **EXACT PASS (`mismatch=0`)** |
-| **Pure Single-Stream AR (`M=1`, CUDA Graphs)** | **`10.93 tok/s`** | **`18.24 tok/s`** |
-| **DSpark+SAM Prose** *(0-ULP Exact)* | **`16.87 – 18.59 tok/s`** (`1.55–1.71×`) | **`31.14 – 33.17 tok/s`** (`1.71–2.00×`, `acc=2.57–2.78`) |
-| **DSpark+SAM Easy Code** *(0-ULP Exact)* | **`21.01 – 21.58 tok/s`** (`1.93–1.99×`) | **`38.76 – 41.96 tok/s`** (`2.13–2.31×`, `acc=3.56–3.94`) |
-| **DSpark+SAM Long-Context Decode** | **`29.98 tok/s`** (`2.76×`) | **`42.22 – 52.38 tok/s`** |
-| **Sustained Multi-Turn Agentic (`T1 → T4`)** | **`27.26 → 30.75 → 31.60 tok/s`** (`acc=5.20`) | **`21.97 → 27.50 → 53.62 → 48.29 tok/s`** (`acc=5.05`, `ttft=214.7 ms`) |
-| **Cold Raw Prefill — `4K / 8K / 16K / 32K`** | **`799.0 tok/s`** sustained @ `32,739` tok | **`1,649.0 / 1,696.3 / 1,717.2 / 1,702.9 tok/s`** (`2.48 / 4.83 / 9.54 / 19.24 s`) |
-| **Warm Prefix Replay TTFT** | **`272 ms`** (`4K`) | **`161.3 ms`** (`16K`, `59.1×`) · **`222.0 ms`** (`32K`, `86.7×`) |
-| **32K NIAH Recall (`RUBY-FALCON-94217`)** | **PASS** (`32,739` tok, `799.0 tok/s`) | **PASS** (`30,079` tok via live HTTP `/v1/chat/completions`, `1,608.5 tok/s` E2E) |
-| **Live `ling33_serve` Production Agent APIs** | **PASS** (Chat SSE, Responses, Anthropic, JSON FSM) | **PASS** (Chat SSE **`33.80 tok/s`**, Tools+`T=0.7`, JSON FSM, Responses CRUD, Anthropic, Completions) |
-| **Active-Load GPU SM Clock / Temp** | `~2,400 MHz` · `~60 °C` | **`2,405–2,411 MHz`** · **`60–62 °C`** (both Sparks) |
+| **Pack Size / Rank** | `82.6 GiB` (UMA direct load, fast pages) | `102.29 GiB / rank` (`38.7 s` load, fast pages) |
+| **Exact NLL (`chunked` vs `m1_step`)** | `2.610935` vs `2.610935` (**`Δ = 0.000000`**) | `2.651711` vs `2.651711` (**`Δ = 0.000000`**) |
+| **0-ULP Greedy Parity (`AR == DSpark == Batch`)** | **EXACT PASS (`mismatch=0`)** | **EXACT PASS (`mismatch=0`)** |
+| **Pure Single-Stream AR (`M=1`, CUDA Graphs)** | **`11.95 – 11.96 tok/s`** | **`19.65 – 19.76 tok/s`** |
+| **DSpark+SAM Prose** *(0-ULP Exact)* | **`22.52 tok/s`** (`1.88×`, `mismatch=0`) | **`31.20 – 34.06 tok/s`** (`mismatch=0`) |
+| **DSpark+SAM Easy Code** *(0-ULP Exact)* | **`24.93 tok/s`** (`2.09×`, `mismatch=0`) | **`40.39 – 42.99 tok/s`** (`2.18×`, `mismatch=0`) |
+| **Continuous Batching (`ling33_bench`, 0-ULP `0/96`)** | **`C=4: 35.54 tok/s`** | **`C=4: 52.32 tok/s` · `C=8: 71.08 – 71.49 tok/s`** |
+| **Live HTTP SSE Batching (`ling33_serve`, E2E)** | — | **`C=1: 26.98` · `C=4: 47.01`** (`581 ms` TTFT) · **`C=8: 62.01 tok/s`** (`1,008 ms` TTFT) |
+| **Sustained Multi-Turn Agentic (`T1 → T4`)** | **`27.26 → 30.75 → 31.60 tok/s`** (`acc=5.20`) | **`30.59 → 40.83 → 66.10 → 48.71 tok/s`** |
+| **Cold Raw Prefill — `4K / 8K / 16K / 32K`** | **`1,132.6 tok/s`** sustained @ `32K` NIAH | **`1,724.0 / 1,738.4 / 1,720.1 / 1,678.2 tok/s`** |
+| **Exact Warm Prefix Replay TTFT** | **`272 ms`** (`4K`) | **`2.01 ms`** (`4K`) · **`2.39 ms`** (`8K`) · **`3.22 ms`** (`16K`) |
+| **32K NIAH Recall (`RUBY-FALCON-94217`)** | **PASS** (`1,132.6 tok/s`) | **PASS** (plus live 2× HTTP joined-chat bit-exact parity **PASS**) |
+| **Live `ling33_serve` Production Agent APIs** | **PASS** (Chat SSE, Responses, Anthropic, JSON FSM) | **PASS** (Chat SSE, `C=4/8` Batch, Tools, JSON FSM, Responses CRUD, Anthropic, Completions) |
+| **Active-Load GPU SM Clock / Temp** | `2,480–2,520 MHz` · `66–74 °C` | **`2,483–2,528 MHz`** · **`66–75 °C`** (both Sparks) |
 
 > **Drafter integrity note:** The bundled `dspark/dspark.safetensors` inside the `dealignai/Ling-3.3-flash-UNCENSORED-{JANGT1.5,JANGHT3.0}` repositories contained zero-filled norm holes; `ling33_pack` automatically detects norm corruption and supports packing or atomically patching (`--replace-dspark`) the clean upstream [`inclusionAI/Ling-3.3-flash-dspark/draft_model.safetensors`](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark).
 
@@ -100,4 +105,4 @@ cmake --build build -j
 
 ## Community Contributors
 
-- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#190–#195, #200, #203, #211–#213, #217–#225, #227, #230, #235–#239`: whole-UTF-8/exact-stop streaming (#190), exact BPE split rules (#191), tool calls on all 3 chat routes (#192), atomic pack publishing (#193), launcher PID ownership & safe pre-restart validation (#194, #200, #213), missing-tensor pack guard (#195), 2-Spark startup sync (#203), EOS-at-limit `finish_reason` (#211), chunked HTTP request body decoding (#212), `generation_config.json` request defaults (#217), UMA `/proc/meminfo` `MemAvailable` multi-turn prefix checkpoints (#218), exact deterministic CSA top-512 & fixed-step MoE long prefill (#219), `POLLRDHUP` peer-loss fail-fast (#220), stalled-client 30 s socket timeouts (#221), `/v1/completions` list/ID prompts (#222), cut-off tool calls returned as text (#223), FP16 rounding carry fix in `ling33_pack` (#224), crash-safe atomic `--replace-dspark` with `flock` & corruption checks (#225), `skeleton_sam_match` newest-word copy fix (+6.7% file copying, #227), full-context utilization / over-context prompt rejection (#230), `--conf-stop` sampled draft broadcast (#235), rail-failure link consensus & 0-rail graph guard (#236), drafter SWA-2048 ring race fix & checkpoint save/restore (#237), sampled SAM suffix copying + drafter `top_k` (`33.6 → 45.2 tok/s` on 2× Spark, #238), and long system-prompt checkpointing (`3.76 s → 0.17 s`) + repeated greedy prompt logit reuse (`1.32 s → 0.01 s`, #239).
+- **[@Blackwellboy](https://github.com/Blackwellboy)** — PRs `#190–#195, #200, #203, #211–#213, #217–#225, #227, #230, #235–#239, #240–#307`: whole-UTF-8/exact-stop streaming (#190), exact BPE split rules (#191), tool calls on all 3 chat routes (#192), atomic pack publishing (#193), launcher PID ownership & safe pre-restart validation (#194, #200, #213), missing-tensor pack guard (#195), 2-Spark startup sync (#203), EOS-at-limit `finish_reason` (#211), chunked HTTP request body decoding (#212), `generation_config.json` request defaults (#217), UMA `/proc/meminfo` `MemAvailable` multi-turn prefix checkpoints (#218), exact deterministic CSA top-512 & fixed-step MoE long prefill (#219), `POLLRDHUP` peer-loss fail-fast (#220), stalled-client 30 s socket timeouts (#221), `/v1/completions` list/ID prompts (#222), cut-off tool calls returned as text (#223), FP16 rounding carry fix in `ling33_pack` (#224), crash-safe atomic `--replace-dspark` with `flock` & corruption checks (#225), `skeleton_sam_match` newest-word copy fix (+6.7% file copying, #227), full-context utilization / over-context prompt rejection (#230), `--conf-stop` sampled draft broadcast (#235), rail-failure link consensus & 0-rail graph guard (#236), drafter SWA-2048 ring race fix & checkpoint save/restore (#237), sampled SAM suffix copying + drafter `top_k` (`33.6 → 45.2 tok/s` on 2× Spark, #238), long system-prompt checkpointing (`3.76 s → 0.17 s`) + repeated greedy prompt logit reuse (`1.32 s → 0.01 s`, #239), deterministic auto-paired dual-rail RoCEv2 link ordering (#302), mixed `--ib-devs` mismatch fail-fast (#303), pack-reload scale reset (#304), peer drafter header validation in `ling33spark` (#305), dual-Spark joined-chat `slot_seq_len_[0]` synchronization (#306), and full secondary-slot-to-slot-0 continuation (#307).
