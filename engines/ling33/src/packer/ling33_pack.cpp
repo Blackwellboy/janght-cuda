@@ -1266,8 +1266,8 @@ int main(int argc, char** argv) {
     }
     SafetensorsIndex ds_idx;
     bool has_dspark = false;
-    if (!dspark_path.empty() && fs::exists(dspark_path)) {
-        if (!ds_idx.add_file(dspark_path)) die("Failed parsing DSpark: " + dspark_path);
+    if (!dspark_path.empty()) {
+        if (!ds_idx.add_file(dspark_path)) die("Cannot read DSpark file: " + dspark_path);
         has_dspark = true;
         std::printf("[ling33_pack] Indexed bundled DSpark: %s\n", dspark_path.c_str());
     }

@@ -130,6 +130,13 @@ def test_replace_dspark():
             trellis = ds.read_bytes()
             draft(ds, 1)
             subprocess.run(pack + [out], check=True)
+            # A mistyped draft path must not replace a working pack with a bare one.
+            saved = {p.name: p.read_bytes() for p in out.iterdir()}
+            missing = tmp / "missing.safetensors"
+            result = subprocess.run([exe, "--model", src, "--out", out, "--tp", str(tp),
+                                     "--dspark", missing], capture_output=True)
+            assert result.returncode and missing.name.encode() in result.stderr, result.stderr
+            assert {p.name: p.read_bytes() for p in out.iterdir()} == saved
             packed = tmp / f"packed{tp}"
             draft(ds, 7, packed=True)
             subprocess.run(pack + [packed], check=True)
