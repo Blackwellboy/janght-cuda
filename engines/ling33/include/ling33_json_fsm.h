@@ -514,6 +514,9 @@ public:
         }
         sc.root_node = root_id;
         if (!sc.flatten_unions(err)) return false;
+        if (sc.required_overflow_) {
+            std::fputs("[warning] JSON object has more than 64 required fields. Only 64 are checked.\n", stderr);
+        }
         out = std::move(sc);
         return true;
     }
@@ -539,6 +542,8 @@ public:
     }
 
 private:
+    bool required_overflow_ = false;
+
     static void build_lit_trie(const std::vector<std::string>& literals,
                                std::vector<LitTrieNode>& out_nodes,
                                std::vector<CompactEdge>& out_edges) {
@@ -740,12 +745,12 @@ private:
             const uint32_t my_id = add_node(std::move(obj));
 
             std::vector<ObjectPropSpec> props;
-            std::unordered_map<std::string, size_t> prop_index;
+            std::unordered_map<std::string, bool> required;
             if (const JsonValue* pv = schema.find("properties"); pv && pv->is_object()) {
                 for (const auto& kv : pv->obj_val) {
                     uint32_t val_id = any_node;
                     if (!compile_node(kv.second, root, ref_cache, depth + 1, val_id, err)) return false;
-                    prop_index[kv.first] = props.size();
+                    required[kv.first] = false;
                     props.push_back(ObjectPropSpec{kv.first, json_escape_str(kv.first), val_id});
                 }
             }
@@ -762,25 +767,25 @@ private:
                 }
             }
 
-            uint64_t req_mask = 0ULL;
             if (const JsonValue* rv = schema.find("required"); rv && rv->is_array()) {
                 for (const auto& elem : rv->arr_val) {
                     if (!elem.is_string()) continue;
-                    auto it = prop_index.find(elem.str_val);
-                    size_t pidx = 0;
-                    if (it != prop_index.end()) {
-                        pidx = it->second;
-                    } else if (addl_allowed) {
-                        pidx = props.size();
-                        prop_index[elem.str_val] = pidx;
+                    if (!required.insert_or_assign(elem.str_val, true).second) continue;
+                    if (addl_allowed) {
                         props.push_back(ObjectPropSpec{elem.str_val, json_escape_str(elem.str_val), addl_node});
                     } else {
                         if (err) *err = "required property '" + elem.str_val + "' forbidden by additionalProperties:false";
                         return false;
                     }
-                    if (pidx < 64) req_mask |= (1ULL << pidx);
                 }
             }
+
+            // Trie terminals and subtree masks both use the final property index.
+            auto optional = std::stable_partition(props.begin(), props.end(),
+                [&](const ObjectPropSpec& p) { return required.at(p.name); });
+            const size_t count = optional - props.begin();
+            if (count > 64) required_overflow_ = true;
+            const uint64_t req_mask = count >= 64 ? ~0ULL : (1ULL << count) - 1;
 
             uint64_t all_mask = 0ULL;
             if (props.size() >= 64) all_mask = ~0ULL;

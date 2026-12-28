@@ -505,6 +505,92 @@ async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
     assert!(t1.elapsed() >= Duration::from_millis(12), "active pacer did not pace: {:?}", t1.elapsed());
 }
 
+fn row_schema(count: usize, required: &[String], additional: bool) -> Value {
+    let mut row = json!({"type": "object", "properties": {}, "required": required,
+                         "additionalProperties": additional});
+    for i in 0..count {
+        row["properties"][format!("col{i:03}")] = json!({"type": if i == 0 { "string" } else { "integer" }});
+    }
+    row
+}
+
+#[test]
+fn test_required_property_limit() {
+    for count in [64, 65, 200] {
+        let last = format!("col{:03}", count - 1);
+        for additional in [true, false] {
+            let row = row_schema(count, std::slice::from_ref(&last), additional);
+            let mut fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
+            assert!(fsm.validates_full(&json!({&last: 1, "col000": "x"}).to_string()));
+            assert!(!fsm.validates_full(&json!({&last: 1, "col000": 1}).to_string()));
+            assert!(!fsm.validates_full(&json!({&last: false}).to_string()));
+            assert!(fsm.advance_bytes(br#"{"col000":"x""#));
+            assert!(!fsm.can_advance_bytes(b"}"), "{count} properties");
+            assert!(fsm.can_advance_bytes(format!(r#","{last}":1}}"#).as_bytes()));
+        }
+    }
+    let row = row_schema(200, &["total".into()], true);
+    let fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
+    assert!(!fsm.validates_full(r#"{"col001":1}"#));
+    assert!(fsm.validates_full(r#"{"total":7}"#));
+    assert!(!fsm.validates_full(r#"{"total":7,"col199":false}"#));
+
+    // Closed objects only offer names in the 64-bit candidate set.
+    let row = row_schema(200, &[], false);
+    let fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
+    assert!(fsm.validates_full(r#"{"col000":"x"}"#));
+    assert!(!fsm.validates_full(r#"{"col199":1}"#));
+    assert!(!fsm.validates_full(r#"{"other":1}"#));
+
+    let required: Vec<_> = (136..200).map(|i| format!("col{i}")).collect();
+    let mut values = json!({});
+    for key in required.iter().rev() {
+        values[key] = json!(1);
+    }
+    for additional in [true, false] {
+        let row = row_schema(200, &required, additional);
+        let fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
+        assert!(fsm.validates_full(&values.to_string()));
+        let mut missing = values.clone();
+        missing.as_object_mut().unwrap().remove("col199");
+        assert!(!fsm.validates_full(&missing.to_string()));
+        let mut extra = values.clone();
+        extra["other"] = json!(1);
+        assert_eq!(fsm.validates_full(&extra.to_string()), additional);
+    }
+}
+
+#[test]
+fn test_required_property_warning() {
+    // Capture just this test's stderr, without redirecting concurrent tests.
+    if std::env::var_os("TEST_REQUIRED_WARNING_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "test_required_property_warning", "--nocapture"])
+            .env("TEST_REQUIRED_WARNING_CHILD", "1")
+            .output().unwrap();
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        assert_eq!(log, "[warning] JSON object has more than 64 required fields. Only 64 are checked.\n".repeat(2));
+        return;
+    }
+    let mut keys: Vec<_> = (135..200).map(|i| format!("col{i}")).collect();
+    let mut values = json!({});
+    for key in &keys {
+        values[key] = json!(1);
+    }
+    let wide = row_schema(200, &keys, true);
+    let schema = json!({"type":"object", "properties":{"row":wide, "other":wide}, "required":["row"]});
+    let req = json!({"response_format":{"type":"json_schema","json_schema":{"schema":schema}}});
+    for _ in 0..2 {
+        let compiled = parse_response_format(req.as_object().unwrap()).unwrap().unwrap();
+        let fsm = JsonFsm::new(compiled);
+        assert!(fsm.validates_full(&json!({"row":values}).to_string()));
+        assert!(!fsm.validates_full(r#"{"row":{}}"#));
+    }
+    keys[64] = keys[0].clone(); // A repeated name takes just one bit.
+    CompiledSchema::compile(&row_schema(200, &keys, true)).unwrap();
+}
+
 #[test]
 fn test_json_fsm_never_ends_after_a_comma() {
     let parse = |v: Value| parse_response_format(v.as_object().unwrap()).unwrap().unwrap();

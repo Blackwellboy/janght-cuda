@@ -713,6 +713,9 @@ struct CompiledSchema {
         int32_t rid = comp.compile_node(schema_json, 0);
         if (rid < 0) return false;
         out.root_id = rid;
+        if (comp.required_overflow) {
+            std::fputs("[warning] JSON object has more than 64 required fields. Only 64 are checked.\n", stderr);
+        }
         return true;
     }
 
@@ -776,6 +779,8 @@ private:
         CompiledSchema*  out;
         std::unordered_map<std::string, int32_t> ref_cache;
         std::string* err;
+
+        bool required_overflow = false;
 
         static constexpr int kMaxCompileDepth = 64;
 
@@ -847,6 +852,21 @@ private:
             return id;
         }
 
+        // These subschemas used to be skipped. If one is unsupported, keep the
+        // additionalProperties fallback without leaving partial nodes or $ref entries.
+        int32_t compile_late_property(const JsonValue& s, int depth, int32_t fallback) {
+            const size_t start = out->nodes.size();
+            Compiler late{root_doc, out, ref_cache, nullptr};
+            int32_t pid = late.compile_node(s, depth);
+            if (pid < 0) {
+                out->nodes.resize(start);
+                return fallback;
+            }
+            ref_cache = std::move(late.ref_cache);
+            required_overflow |= late.required_overflow;
+            return pid;
+        }
+
         int32_t compile_object(const JsonValue& s, int depth) {
             int32_t id = alloc_node(NodeKind::Object);
 
@@ -863,45 +883,49 @@ private:
                 }
             }
 
+            const JsonValue* props = s.find("properties");
+            const size_t count = props && props->is_object() ? props->obj_val.size() : 0;
+            // As before, untracked names in wide objects use additionalProperties.
+            if (count > 64) allow_add = true;
+
             std::vector<std::string> prop_names;
             std::vector<int32_t> prop_schemas;
             std::unordered_map<std::string, int16_t> name_to_idx;
 
-            if (const JsonValue* props = s.find("properties"); props && props->is_object()) {
-                for (const auto& kv : props->obj_val) {
-                    if (prop_names.size() >= 64) {
-                        // Properties beyond 64 fall back to additionalProperties handling
-                        allow_add = true;
-                        break;
-                    }
-                    int32_t pid = compile_node(kv.second, depth + 1);
-                    if (pid < 0) return -1;
-                    int16_t idx = static_cast<int16_t>(prop_names.size());
-                    name_to_idx[kv.first] = idx;
-                    prop_names.push_back(kv.first);
-                    prop_schemas.push_back(pid);
-                }
-            }
-
+            // Reserve slots before optional keys can fill the trie. A required key
+            // may have no entry in properties, in which case it uses add_schema.
             uint64_t req_mask = 0ULL;
             if (const JsonValue* req = s.find("required"); req && req->is_array()) {
                 for (const auto& r : req->arr_val) {
-                    if (!r.is_string()) continue;
-                    auto it = name_to_idx.find(r.str_val);
-                    if (it != name_to_idx.end()) {
-                        req_mask |= (1ULL << static_cast<unsigned>(it->second));
-                    } else if (allow_add && prop_names.size() < 64) {
-                        // Required key not declared in properties: synthesize entry with add_schema
-                        int16_t idx = static_cast<int16_t>(prop_names.size());
-                        name_to_idx[r.str_val] = idx;
-                        prop_names.push_back(r.str_val);
-                        prop_schemas.push_back(add_schema);
-                        req_mask |= (1ULL << static_cast<unsigned>(idx));
-                    } else if (!allow_add) {
-                        // Unsatisfiable required key under additionalProperties: false
+                    if (!r.is_string() || name_to_idx.count(r.str_val)) continue;
+                    if (!allow_add && (!props || !props->find(r.str_val))) {
                         if (err) *err = "required property '" + r.str_val + "' not in properties with additionalProperties=false";
                         return -1;
                     }
+                    if (prop_names.size() == 64) {
+                        required_overflow = true;
+                        break;
+                    }
+                    req_mask |= 1ULL << prop_names.size();
+                    name_to_idx[r.str_val] = static_cast<int16_t>(prop_names.size());
+                    prop_names.push_back(r.str_val);
+                    prop_schemas.push_back(add_schema);
+                }
+            }
+
+            for (size_t i = 0; i < count; ++i) {
+                const auto& kv = props->obj_val[i];
+                auto it = name_to_idx.find(kv.first);
+                // Compile the original 64 in order, including any shared $ref targets.
+                if (i >= 64 && it == name_to_idx.end()) continue;
+                int32_t pid = i < 64 ? compile_node(kv.second, depth + 1)
+                                     : compile_late_property(kv.second, depth + 1, add_schema);
+                if (pid < 0) return -1;
+                if (it != name_to_idx.end()) {
+                    prop_schemas[it->second] = pid;
+                } else if (prop_names.size() < 64) {
+                    prop_names.push_back(kv.first);
+                    prop_schemas.push_back(pid);
                 }
             }
 

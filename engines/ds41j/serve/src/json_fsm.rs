@@ -94,6 +94,9 @@ impl CompiledSchema {
             nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
         }
         flatten_unions(&mut nodes)?;
+        if refs.required_overflow {
+            eprintln!("[warning] JSON object has more than 64 required fields. Only 64 are checked.");
+        }
         let canon = serde_json::to_vec(schema).unwrap_or_default();
         let fingerprint = fnv1a_bytes(&canon);
         Ok(Arc::new(Self {
@@ -154,6 +157,7 @@ fn collect_defs(root: &Value) -> HashMap<String, Value> {
 struct Refs {
     ids: HashMap<String, u32>,
     todo: Vec<(String, u32)>,
+    required_overflow: bool,
 }
 
 fn compile_node(
@@ -307,36 +311,32 @@ fn compile_node(
         }
         "object" => {
             let mut props = Vec::new();
-            let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+            let mut required = HashMap::new();
             if let Some(pm) = obj.get("properties").and_then(|v| v.as_object()) {
                 for (k, v) in pm {
                     let vnode = compile_node(v, defs, refs, nodes, depth + 1)?;
                     let quoted = serde_json::to_vec(k).unwrap_or_else(|_| format!("\"{k}\"").into_bytes());
-                    let idx = props.len();
-                    name_to_idx.insert(k.clone(), idx);
+                    required.insert(k.as_str(), false);
                     props.push((k.clone(), vnode, quoted));
                 }
             }
             let mut required_mask: u64 = 0;
             if let Some(req_arr) = obj.get("required").and_then(|v| v.as_array()) {
-                for r in req_arr {
-                    if let Some(name) = r.as_str() {
-                        if let Some(&idx) = name_to_idx.get(name) {
-                            if idx < 64 {
-                                required_mask |= 1u64 << idx;
-                            }
-                        } else {
-                            // Required property not listed in `properties`: synthesize Any entry
-                            let idx = props.len();
+                for name in req_arr.iter().filter_map(Value::as_str) {
+                    match required.insert(name, true) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => {
+                            // Required property not listed in properties.
                             let quoted = serde_json::to_vec(name)
                                 .unwrap_or_else(|_| format!("\"{name}\"").into_bytes());
-                            name_to_idx.insert(name.to_string(), idx);
                             props.push((name.to_string(), 0, quoted));
-                            if idx < 64 {
-                                required_mask |= 1u64 << idx;
-                            }
                         }
                     }
+                    if required_mask == u64::MAX {
+                        refs.required_overflow = true;
+                    }
+                    required_mask = (required_mask << 1) | 1;
                 }
             }
             let additional = match obj.get("additionalProperties") {
@@ -348,6 +348,8 @@ fn compile_node(
                 Some(_) => AdditionalProps::True,
             };
             let id = nodes.len() as u32;
+            // Both the fixed-key candidate mask and the free-key decoder use this order.
+            props.sort_by_key(|(name, _, _)| !required[name.as_str()]);
             nodes.push(SchemaNode::Object {
                 props,
                 required_mask,
