@@ -725,7 +725,7 @@ public:
         return !piece_to_id_.empty();
     }
 
-    // Byte ranges [begin, end) of a rendered prompt that came from a user message or a tool result.
+    // Byte ranges [begin, end) of a rendered prompt that came from a message: user text, tool results, earlier replies.
     using TextSpans = std::vector<std::pair<size_t, size_t>>;
 
     // Strict O(N) encoding via flat SpecialTokenTrie (no O(N^2) special-token scan!)
@@ -1186,6 +1186,21 @@ private:
 // ============================================================================
 // Bounded Thread-Safe LRU ResponseStore (max_entries = 256, max_bytes = 32 MiB)
 // ============================================================================
+// Tool calls written as markup. `marks` are the byte ranges of the real markers, the rest is the model's own text.
+struct CallText {
+    std::string text;
+    HfBpeTokenizer::TextSpans marks{};
+
+    void mark(const std::string& marker) {
+        marks.emplace_back(text.size(), text.size() + marker.size());
+        text += marker;
+    }
+    void append(const CallText& other) {
+        for (const auto& [begin, end] : other.marks) marks.emplace_back(text.size() + begin, text.size() + end);
+        text += other.text;
+    }
+};
+
 struct ChatMsg {
     std::string role;
     std::string content;
@@ -1194,10 +1209,12 @@ struct ChatMsg {
     std::vector<std::string> call_ids{};
     size_t first_call = std::string::npos;
     bool reasoning_parsed = false;
+    HfBpeTokenizer::TextSpans marks{}; // the real markers of the calls in content
 
-    void append_calls(const std::string& markup) {
+    void append_calls(const CallText& calls) {
         if (first_call == std::string::npos) first_call = content.size();
-        content += markup;
+        for (const auto& [begin, end] : calls.marks) marks.emplace_back(content.size() + begin, content.size() + end);
+        content += calls.text;
     }
 };
 
@@ -1448,16 +1465,22 @@ static glm54_sample_params_t default_sample_params() {
 }
 
 // A tool call from the history, written the way format_glm54_chat asks the model to write one. `args` is a JSON object.
-static std::string tool_call_text(const std::string& name, const std::string& args) {
+static CallText tool_call_text(const std::string& name, const std::string& args) {
     using V = json_fsm::detail::JsonValue;
-    std::string out = "<tool_call>" + name;
+    CallText out;
+    out.mark("<tool_call>");
+    out.text += name;
     V a;
-    if (!json_fsm::detail::JsonParser(args).parse(a)) out += args;
+    if (!json_fsm::detail::JsonParser(args).parse(a)) out.text += args;
     for (const auto& kv : a.obj) {
-        out += "<arg_key>" + kv.first + "</arg_key><arg_value>" +
-               (kv.second.kind == V::kString ? kv.second.sval : kv.second.to_canonical_json()) + "</arg_value>";
+        out.mark("<arg_key>");
+        out.text += kv.first;
+        out.mark("</arg_key><arg_value>");
+        out.text += kv.second.kind == V::kString ? kv.second.sval : kv.second.to_canonical_json();
+        out.mark("</arg_value>");
     }
-    return out + "</tool_call>";
+    out.mark("</tool_call>");
+    return out;
 }
 
 // The template uses tool_call_id first, then id.
@@ -1468,9 +1491,9 @@ static std::string history_id(const json_fsm::detail::JsonValue& item) {
 }
 
 // The "tool_calls" list of an OpenAI assistant message.
-static std::string openai_calls_text(const std::string& raw, std::vector<std::string>& ids) {
+static CallText openai_calls_text(const std::string& raw, std::vector<std::string>& ids) {
     using V = json_fsm::detail::JsonValue;
-    std::string out;
+    CallText out;
     V list;
     if (!json_fsm::detail::JsonParser(raw).parse(list)) return out;
     for (const V& tc : list.arr) {
@@ -1478,7 +1501,7 @@ static std::string openai_calls_text(const std::string& raw, std::vector<std::st
         const V* fn = tc.find("function");
         const V* name = fn ? fn->find("name") : nullptr;
         const V* args = fn ? fn->find("arguments") : nullptr;
-        if (name) out += tool_call_text(name->sval, !args ? "{}" : args->kind == V::kString ? args->sval : args->to_canonical_json());
+        if (name) out.append(tool_call_text(name->sval, !args ? "{}" : args->kind == V::kString ? args->sval : args->to_canonical_json()));
     }
     return out;
 }
@@ -1611,7 +1634,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
-                std::string calls, id;
+                CallText calls;
+                std::string id;
                 size_t parts = std::string::npos;
                 while (i < body.size()) {
                     skip_ws(body, i);
@@ -1667,7 +1691,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     }
                     cm.reasoning_parsed = true;
                 }
-                if (!calls.empty()) cm.append_calls(calls);
+                if (!calls.text.empty()) cm.append_calls(calls);
                 r.messages.push_back(std::move(cm));
             }
         } else if (k == "tool_choice" && i < body.size() && body[i] == '"') {
@@ -2046,7 +2070,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
     return r;
 }
 
-// Text from a user or a tool. Markers typed in it must stay text, see HfBpeTokenizer::encode.
+// Text from a message. Markers typed in it must stay text, see HfBpeTokenizer::encode.
 static void append_plain(std::string& out, const std::string& text, HfBpeTokenizer::TextSpans* plain) {
     if (plain && !text.empty()) plain->emplace_back(out.size(), out.size() + text.size());
     out += text;
@@ -2083,7 +2107,8 @@ static void append_results(std::string& out, const std::vector<ChatMsg>& msgs, s
 }
 
 // Match the template's str.strip() on complete UTF-8 characters, independent of locale.
-static void append_stripped(std::string& out, const std::string& text, size_t begin, size_t end) {
+static void append_stripped(std::string& out, const std::string& text, size_t begin, size_t end,
+                            HfBpeTokenizer::TextSpans* plain) {
     static const std::string spaces =
         "\t\n\v\f\r\x1c\x1d\x1e\x1f \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
         "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
@@ -2099,7 +2124,7 @@ static void append_stripped(std::string& out, const std::string& text, size_t be
         if (spaces.find(text.data() + last, 0, end - last) == std::string::npos) break;
         end = last;
     }
-    out.append(text, begin, end - begin);
+    append_plain(out, text.substr(begin, end - begin), plain);
 }
 
 static std::string format_glm54_chat(const ParsedReq& req, HfBpeTokenizer::TextSpans* plain = nullptr) {
@@ -2139,12 +2164,23 @@ static std::string format_glm54_chat(const ParsedReq& req, HfBpeTokenizer::TextS
                 out += "<think></think>";
             } else if (m.reasoning.empty() && m.content.rfind("<think>", 0) == 0 && close < end) {
                 begin = close + 8;
-                out.append(m.content, 0, begin);
+                out += "<think>";
+                append_plain(out, m.content.substr(7, close - 7), plain);
+                out += "</think>";
             } else {
-                out += "<think>" + m.reasoning + "</think>";
+                out += "<think>";
+                append_plain(out, m.reasoning, plain);
+                out += "</think>";
             }
-            append_stripped(out, m.content, begin, end);
-            out.append(m.content, end, std::string::npos); // Keep calls and any later blocks in place.
+            append_stripped(out, m.content, begin, end, plain);
+            // Keep calls and any later blocks in place.
+            size_t at = end;
+            for (const auto& [from, to] : m.marks) {
+                append_plain(out, m.content.substr(at, from - at), plain);
+                out.append(m.content, from, to - from);
+                at = to;
+            }
+            append_plain(out, m.content.substr(at), plain);
         }
         else if (m.role == "tool") {
             const size_t first = i;
@@ -2245,7 +2281,7 @@ static std::string arg_json(const std::vector<std::string>& tools, const std::st
 
 static std::string tool_name(const std::string& text, size_t start, size_t end) {
     std::string name;
-    append_stripped(name, text, start, end);
+    append_stripped(name, text, start, end, nullptr);
     return name;
 }
 
@@ -2799,7 +2835,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             prompt_req.messages.push_back(m);
         }
 
-        HfBpeTokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+        HfBpeTokenizer::TextSpans plain;  // text from messages: typed markers stay text
         std::string full_prompt = format_glm54_chat(prompt_req, &plain);
         std::vector<int32_t> prompt_ids = tok.encode(full_prompt, &plain);
         if (prompt_ids.empty()) {
@@ -3053,7 +3089,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             ::close(cfd);
             return;
         }
-        HfBpeTokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+        HfBpeTokenizer::TextSpans plain;  // text from messages: typed markers stay text
         std::string full_prompt = format_glm54_chat(pr, &plain);
         std::vector<int32_t> prompt_ids = tok.encode(full_prompt, &plain);
         if (prompt_ids.empty()) {
@@ -3366,7 +3402,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
         }
 
-        HfBpeTokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+        HfBpeTokenizer::TextSpans plain;  // text from messages: typed markers stay text
         std::string full_prompt = is_chat ? format_glm54_chat(pr, &plain) : pr.prompt;
         std::vector<int32_t> prompt_ids = tok.encode(full_prompt, &plain);
         if (prompt_ids.empty()) {

@@ -1,4 +1,4 @@
-// CPU check of glm54_serve: chat markers typed in a user message or a tool result stay text.
+// CPU check of glm54_serve: chat markers typed in a message stay text: user text, tool results and earlier replies.
 // g++ -std=c++17 -O1 -Iengines/glm54/include engines/glm54/tests/test_serve_typed_markers.cpp -o /tmp/t -lpthread && /tmp/t
 #define main glm54_serve_main
 #include "../serve/glm54_serve.cpp"
@@ -102,6 +102,19 @@ int main() {
                          R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"@"}]}],"max_tokens":1})"},
         {"/v1/responses", R"({"input":"@","max_output_tokens":1})"},
     };
+    // One "@" in a reply's text, thinking, argument name or argument value. The others are "ok".
+    const std::string turn = R"({"messages":[{"role":"user","content":"read"},{"role":"assistant","content":"1","reasoning_content":"2",)"
+                             R"("tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":{"3":"4"}}}]},)"
+                             R"({"role":"tool","tool_call_id":"a","content":"done"}],"max_tokens":1})";
+    std::vector<std::pair<std::string, std::string>> all = cases;
+    for (const char spot : {'1', '2', '3', '4'}) {
+        std::string body = turn;
+        for (const char c : {'1', '2', '3', '4'}) {
+            const size_t at = body.find(std::string("\"") + c + "\"") + 1;
+            body.replace(at, 1, c == spot ? "@" : "ok");
+        }
+        all.push_back({"/v1/chat/completions", body});
+    }
     auto send = [&](const std::pair<std::string, std::string>& c, const std::string& text) {
         std::string body = c.second;
         body.replace(body.find('@'), 1, json_escape(text));
@@ -109,7 +122,7 @@ int main() {
         post(c.first, body);
         return g_prompt;
     };
-    for (const auto& c : cases) {
+    for (const auto& c : all) {
         const auto clean = markers(send(c, "plain"));
         CHECK(!clean.empty(), "%s: no prompt", c.first.c_str());
         // The last ones would complete a marker with the template's own text around the message.
