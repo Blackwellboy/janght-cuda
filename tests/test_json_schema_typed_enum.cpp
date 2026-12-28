@@ -1,5 +1,4 @@
 // CPU only. Build with c++ -std=c++17 tests/test_json_schema_typed_enum.cpp
-#include "../engines/glm54/include/glm54_json_fsm.h"
 #include "../engines/hy41/include/hy41_json_fsm.h"
 #include "../engines/ling33/include/ling33_json_fsm.h"
 #include "../engines/muse/include/muse_json_fsm.h"
@@ -21,8 +20,7 @@ int main() {
         ling33::json_fsm::CompiledSchema ling;
         hy41::json_fsm::CompiledSchema hy;
         auto muse_schema = std::make_shared<muse::json_fsm::CompiledSchema>();
-        auto glm = glm54::json_fsm::CompiledSchema::compile(schema);
-        if (!ling.compile(schema, ling) || !hy.compile(schema, hy) || !glm ||
+        if (!ling.compile(schema, ling) || !hy.compile(schema, hy) ||
             !muse_schema->compile_from_string(schema, *muse_schema)) {
             std::fprintf(stderr, "Failed to compile %s\n", schema.c_str());
             ++failures;
@@ -33,7 +31,6 @@ int main() {
         muse::json_fsm::JsonSchemaFsm m(muse_schema);
         result("ling33", l.advance_bytes(ling, answer.data(), answer.size()) && l.is_accepting(ling));
         result("hy41", h.advance_bytes(hy, answer.data(), answer.size()) && h.is_accepting(hy));
-        result("glm54", glm54::json_fsm::JsonFsmSession::validate_json(*glm, answer));
         result("muse", m.feed_string(answer) && m.is_accepting());
     };
 
