@@ -250,6 +250,7 @@ struct ParsedToolCall {
 struct LingTools {
     using Value = JsonValue;
     std::unordered_map<std::string, Value> params;
+    std::unordered_set<std::string> selected;
     bool parallel = true;
 
     // As in glm54_serve, use the schema to recover types, not to validate
@@ -358,7 +359,6 @@ static void parse_think_and_tools(
                 if (auto* nm = jv.find("name"); nm && nm->is_string()) tc.name = nm->str_val;
                 if (auto* ag = jv.find("arguments")) tc.arguments_json = ag->is_string() ? ag->str_val : ag->to_json_literal();
                 else tc.arguments_json = "{}";
-                if (!tc.name.empty()) out_tools.push_back(std::move(tc));
             }
         } else {
             size_t nl = inner.find_first_of("\r\n<");
@@ -390,8 +390,12 @@ static void parse_think_and_tools(
             }
             args.push_back('}');
             tc.arguments_json = args;
-            if (!tc.name.empty()) out_tools.push_back(std::move(tc));
         }
+        if (tc.name.empty()) continue;
+        if (spec && !spec->selected.empty() && !spec->selected.count(tc.name))
+            out_content.append(rest, s, pos - s);
+        else
+            out_tools.push_back(std::move(tc));
     }
     // Trim leading newlines on content after </think>
     while (!out_content.empty() && (out_content[0] == '\n' || out_content[0] == '\r')) out_content.erase(0, 1);
@@ -1042,7 +1046,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         ::close(fd); return;
     }
 
-    const bool allow_tools = !is_tool_choice_none(req);
+    bool allow_tools = !is_tool_choice_none(req);
     LingTools spec;
     if (const auto* p = req.find("parallel_tool_calls"); p && p->is_bool()) spec.parallel = p->bool_val;
     std::string tools_json;
@@ -1054,15 +1058,39 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         const auto* selected = choice ? choice->find("function") : nullptr;
         const auto name = selected ? field(*selected, "name") : (choice ? field(*choice, "name") : "");
+        if (!name.empty() && (field(*choice, "type") == "function" || field(*choice, "type") == "tool"))
+            spec.selected.insert(name);
         const auto* allowed = choice && field(*choice, "type") == "allowed_tools" ? choice->find("tools") : nullptr;
+        // Chat wraps the list in allowed_tools. Responses puts it on the choice itself.
+        if (!allowed && choice && field(*choice, "type") == "allowed_tools") {
+            if (const auto* nested = choice->find("allowed_tools")) allowed = nested->find("tools");
+        }
+        if (allowed && allowed->is_array() && !is_anthropic) {
+            auto function_name = [](const JsonValue& tool) -> std::string {
+                if (const auto type = field(tool, "type"); !type.empty() && type != "function") return {};
+                const auto* fn = tool.find("function");
+                return field(fn ? *fn : tool, "name");
+            };
+            std::unordered_set<std::string> names;
+            for (const auto& item : allowed->arr_val) names.insert(function_name(item));
+            // Keep the prompt, the Responses tools field and the reply parser in sync.
+            for (auto& [key, list] : req.obj_val) if (key == "tools") {
+                auto& tools = list.arr_val;
+                tools.erase(std::remove_if(tools.begin(), tools.end(), [&](const auto& tool) {
+                    const auto n = function_name(tool);
+                    if (n.empty() || !names.count(n)) return true;
+                    spec.selected.insert(n);
+                    return false;
+                }), tools.end());
+            }
+            allow_tools = !spec.selected.empty();
+        }
         if (const auto* tv = req.find("tools")) for (const auto& tool : tv->arr_val) {
             if (is_anthropic || (is_responses && !tool.find("function"))) {
                 // Convert flat declarations to the template's chat form.
                 if (is_anthropic ? !tool.find("input_schema") : field(tool, "type") != "function") continue;
                 const auto n = field(tool, "name");
                 if (n.empty() || (!name.empty() && name != n)) continue;
-                if (allowed && std::none_of(allowed->arr_val.begin(), allowed->arr_val.end(),
-                    [&](const auto& item) { return field(item, "name") == n; })) continue;
                 auto fn = tool;
                 auto& fields = fn.obj_val;
                 fields.erase(std::remove_if(fields.begin(), fields.end(),
@@ -1135,7 +1163,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     auto ends_thinking = [&](int32_t id) {
         return id == kThinkCloseId && (chat_tools ? thinking : content_start == std::string::npos);
     };
-    auto read_chat_call = [&](int32_t id) {
+    auto read_chat_call = [&](int32_t id, std::string& text) {
         if (!chat_tools) return false;
         if (id == kThinkOpenId || ends_thinking(id)) {
             thinking = id == kThinkOpenId;
@@ -1152,8 +1180,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         if (id == kToolCallCloseId) {
             std::string reasoning, content;
-            if (spec.parallel || tools.empty())
+            if (spec.parallel || tools.empty()) {
                 parse_think_and_tools(pending_call, 0, true, reasoning, content, tools, &spec);
+                if (!spec.selected.empty()) text += content; // an unselected call stays visible as text
+            }
             pending_call.clear();
         }
         return true;
@@ -1190,7 +1220,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
                 const auto count = tools.size();
                 const bool quoted = id == kThinkCloseId && !ends_thinking(id);
-                if (read_chat_call(id)) {
+                if (read_chat_call(id, span)) {
                     if (tools.size() != count) items.tool(tools.back());
                 } else if (quoted || !tok.is_special(id)) {
                     const auto safe = append_piece(span, tok.decode_token(id), stop_strs, matched_stop, released, stream);
@@ -1343,7 +1373,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
                 const bool ended = ends_thinking(id);
-                if (read_chat_call(id)) {
+                if (read_chat_call(id, full_raw)) {
                     if (tok_seen % 8 == 1 && !sse.send(":\n\n")) { aborted_disconnect = true; return false; }
                     return matched_stop.empty();
                 }
@@ -1438,7 +1468,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
                 const bool ended = ends_thinking(id);
-                if (read_chat_call(id)) return matched_stop.empty();
+                if (read_chat_call(id, full_raw)) return matched_stop.empty();
                 if (ended) {
                     close_thinking();
                     span_start = full_raw.size();
@@ -1455,7 +1485,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
-        parse_think_and_tools(full_raw, content_start, allow_tools && !chat_tools, reasoning, content, tools);
+        parse_think_and_tools(full_raw, content_start, allow_tools && !chat_tools && spec.selected.empty(), reasoning, content, tools);
 
         if (is_responses) {
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
