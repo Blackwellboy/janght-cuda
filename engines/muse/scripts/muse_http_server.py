@@ -1564,6 +1564,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": "messages must be a non-empty list", "type": "invalid_request_error"}})
             return
 
+        max_tokens = body.get("max_output_tokens") or body.get("max_completion_tokens", body.get("max_tokens", 4096))
+        if max_tokens < 1:
+            self._send_json(400, {"error": {"message": "max_tokens or max_completion_tokens must be positive", "type": "invalid_request_error"}})
+            return
+
         tools = body.get("tools")
         tool_schemas = _extract_tool_schemas(tools)
         effort = body.get("reasoning_effort")
@@ -1843,7 +1848,35 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         model_id = body.get("model") or self.state.model_name
         req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
-        max_tokens = int(body.get("max_tokens") or 512)
+        max_tokens = body.get("max_output_tokens") or body.get("max_completion_tokens", body.get("max_tokens", 512))
+        if max_tokens < 0:
+            self._send_json(400, {"error": {"message": "max_tokens must be non-negative", "type": "invalid_request_error"}})
+            return
+        if max_tokens == 0:
+            text = ""
+            if body.get("echo") is True:
+                if isinstance(prompt, list):
+                    try:
+                        with self.state.tok_lock:
+                            text = self.state.tokenizer.decode(prompt_ids, skip_special_tokens=False)
+                    except (ValueError, OverflowError, TypeError):
+                        self._send_json(400, {"error": {"message": "Invalid prompt token IDs", "type": "invalid_request_error"}})
+                        return
+                else:
+                    text = str(prompt)
+            reply = {
+                "id": req_id, "object": "text_completion", "created": created, "model": model_id,
+                "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": 0, "total_tokens": len(prompt_ids),
+                          "prompt_tokens_details": {"cached_tokens": 0}},
+            }
+            if stream:
+                self._begin_sse()
+                self._write_sse(reply)
+                self._write_sse("[DONE]")
+            else:
+                self._send_json(200, reply)
+            return
         payload = self._build_backend_payload(prompt_ids, body, default_max=512)
         eos_set = {x for x in (self.state.special_ids.get("eot"), self.state.special_ids.get("eos")) if x is not None}
 

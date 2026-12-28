@@ -116,6 +116,52 @@ class RequestParams(FrontEndCase):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.post("/v1/completions", {"prompt": prompt})[0], 400)
 
+    def test_zero_text_limit(self):
+        path = "/v1/completions"
+        self.payload = None
+        for prompt in ('Say "ok"', ['Say "ok"'], list(b'Say "ok"')):
+            for opts in ({}, {"echo": None}, {"echo": False}, {"echo": True}):
+                ask = dict(prompt=prompt, max_tokens=0, **opts)
+                status, raw = self.post(path, ask)
+                self.assertEqual(status, 200)
+                whole = json.loads(raw)
+                choice, = whole["choices"]
+                self.assertEqual(choice["text"], 'Say "ok"' if opts.get("echo") else "")
+                self.assertEqual(choice["finish_reason"], "length")
+                usage = whole["usage"]
+                self.assertEqual([usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")], [8, 0, 8])
+                status, raw = self.post(path, dict(ask, stream=True))
+                self.assertEqual(status, 200)
+                self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+                events = self.events(raw)
+                self.assertEqual("".join(e["choices"][0]["text"] for e in events), choice["text"])
+                self.assertEqual(events[-1]["choices"][0]["finish_reason"], "length")
+                self.assertEqual(events[-1]["usage"], usage)
+        self.assertEqual(self.post(path, {"prompt": "hi", "max_tokens": -1})[0], 400)
+        self.assertEqual(self.post(path, {"prompt": [], "max_tokens": 0})[0], 400)
+        self.assertIsNone(self.payload)
+
+    def test_zero_chat_limit(self):
+        path = "/v1/chat/completions"
+        self.payload = None
+        for stream in (False, True):
+            for fields in ({"max_tokens": 0}, {"max_tokens": -1}, {"max_completion_tokens": 0, "max_tokens": 7},
+                           {"max_completion_tokens": None, "max_tokens": 0}):
+                status, raw = self.post(path, dict(CHAT, stream=stream, **fields))
+                self.assertEqual(status, 400)
+                self.assertIn("max_tokens", json.loads(raw)["error"]["message"])
+        self.assertIsNone(self.payload)
+
+    def test_completion_limit_defaults(self):
+        for path, default in (("/v1/completions", 512), ("/v1/chat/completions", 4096)):
+            cases = [({}, default), ({"max_tokens": None}, default), ({"max_tokens": default}, default),
+                     ({"max_completion_tokens": None}, default), ({"max_output_tokens": None}, default),
+                     ({"max_completion_tokens": 1, "max_tokens": 0}, 1), ({"max_output_tokens": 1, "max_tokens": 0}, 1)]
+            for fields, expected in cases:
+                self.payload = None
+                self.assertEqual(self.post(path, {**PATHS[path], **fields})[0], 200)
+                self.assertEqual(self.payload["max_tokens"], expected)
+
     def test_values_still_reach_the_backend(self):
         self.assertEqual(self.post("/v1/chat/completions", {**CHAT, "top_p": 0.5, "top_k": 7, "max_tokens": 9})[0], 200)
         self.assertEqual([self.payload[k] for k in ("top_p", "top_k", "max_tokens")], [0.5, 7, 9])
