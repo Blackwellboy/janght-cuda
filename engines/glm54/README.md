@@ -23,18 +23,19 @@ Prebuilt stripped dual-architecture (`sm_120a;sm_121a`) `aarch64` binaries ship 
 ```bash
 # 1. One-time streaming TP=4 pack (~98.25 GiB/Spark target + ~566 MiB/Spark DFlash2)
 bin/dgx-spark/glm54_pack \
-  --model-dir /home/eric/models/GLM-5.4-NVFP4 \
-  --out-dir /home/eric/models/glm54-tp4 \
+  --model-dir ~/models/GLM-5.4-NVFP4 \
+  --out-dir ~/models/glm54-tp4 \
   --tp 4
 
 # Optional: pack native TP=4 Inferact/GLM-5.4-DFlash2 drafter
 bin/dgx-spark/glm54_pack \
-  --dflash2-dir /home/eric/models/GLM-5.4-DFlash2 \
-  --out-dir /home/eric/models/glm54-tp4 \
+  --dflash2-dir ~/models/GLM-5.4-DFlash2 \
+  --out-dir ~/models/glm54-tp4 \
   --tp 4
 
 # Copy rank{1..3}.glm54 (and dflash2_rank{1..3}.glm54) to Sparks 2..4, then launch:
-engines/glm54/scripts/run_4x_spark.sh
+GLM54_PACK_DIR=~/models/glm54-tp4 GLM54_TOKENIZER=~/models/GLM-5.4-NVFP4/tokenizer.json \
+  engines/glm54/scripts/run_4x_spark.sh
 ```
 
 `run_4x_spark.sh` auto-detects `dflash2_rank*.glm54`, defaults to `--dcp` (override with `GLM54_DCP_FLAG=--no-dcp` for peak short-context decode speed), and serves OpenAI HTTP + SSE on `:8080`:
