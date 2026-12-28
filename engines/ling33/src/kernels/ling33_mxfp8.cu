@@ -733,6 +733,10 @@ void launch_mxfp8_linear(
     }
 
     if (M <= 16) {
+        if (w.i4.valid()) {
+            launch_int4_g32_linear(d_x, w.i4, d_y, M, stream);
+            return;
+        }
         // M = 1..16: streaming ld.global.nc.L1::no_allocate hits 245-250 GB/s (91% LPDDR5X peak)
         // in ONE weight pass across ALL M=1..16 with exact 0-ULP M=1 == M=2..16 parity!
         if (M == 1) {

@@ -98,13 +98,11 @@ __device__ __forceinline__ float silu_f32(float x) {
 }
 
 // ============================================================================
-// 1. M == 1..16 SMEM-RESIDENT [128, 128] FP32 KDA STEP KERNEL
-//    Grid: h_loc CTAs (1 CTA = 1 head), Block: 128 threads (d = threadIdx.x)
-//    Dynamic SMEM: 64 KiB for S[128][128] FP32!
-//    Layout of fused qkvfgb[m]:
-//      [q (dim_loc) | k (dim_loc) | v (dim_loc) | f (dim_loc) | g (dim_loc) | b (h_loc)]
+// 1. M == 1..16 DUAL-HALF 256-THREAD SMEM-RESIDENT [128, 128] FP32 KDA STEP KERNEL
+//    Grid: h_loc CTAs (1 CTA = 1 head), Block: 256 threads (half=tid>>7, d=tid&127)
+//    Dynamic SMEM: 64 KiB for S[128][128] FP32 — 2x parallel load/compute/store!
 // ============================================================================
-__global__ __launch_bounds__(128, 1)
+__global__ __launch_bounds__(256, 1)
 void k_kda_step_smem(
     const __nv_bfloat16* __restrict__ qkvfgb,
     const uint16_t*      __restrict__ q_conv_w,
@@ -128,117 +126,155 @@ void k_kda_step_smem(
     extern __shared__ float s_S[]; // [128 * 128] = 64 KiB
     __shared__ float s_q[kKdaD];
     __shared__ float s_k[kKdaD];
+    __shared__ float s_v[kKdaD];
+    __shared__ float s_g[kKdaD];
     __shared__ float s_dec[kKdaD];
+    __shared__ float s_pred_hi[kKdaD];
+    __shared__ float s_y_hi[kKdaD];
+    __shared__ float s_wsum[2][4];
+    __shared__ float s_beta;
 
     const int h       = blockIdx.x;
-    const int d       = threadIdx.x; // 0..127
+    const int tid     = threadIdx.x;
+    const int half    = tid >> 7;   // 0 (j=0..63) or 1 (j=64..127)
+    const int d       = tid & 127;  // 0..127
+    const int warp    = d >> 5;     // 0..3 within each half
+    const int lane    = d & 31;
     if (h >= h_loc) return;
 
     const int dim_loc = h_loc * kKdaD;
     const int stride  = 5 * dim_loc + h_loc;
     const int ch      = h * kKdaD + d;
+    const int j0      = half * 64;
+    const int j1      = j0 + 64;
 
-    // Load per-head / per-channel static params into registers ONCE
-    const float rate = expf(a_log[h]);
-    const float dtb  = dt_bias[ch];
-    const float onw  = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(o_norm_w)[d]);
+    // Load per-head / per-channel static params into registers ONCE (only half==0 needs conv/norm)
+    float rate = 0.0f, dtb = 0.0f, onw = 0.0f;
+    float qw0 = 0.0f, qw1 = 0.0f, qw2 = 0.0f, qw3 = 0.0f;
+    float kw0 = 0.0f, kw1 = 0.0f, kw2 = 0.0f, kw3 = 0.0f;
+    float vw0 = 0.0f, vw1 = 0.0f, vw2 = 0.0f, vw3 = 0.0f;
+    float cq0 = 0.0f, cq1 = 0.0f, cq2 = 0.0f;
+    float ck0 = 0.0f, ck1 = 0.0f, ck2 = 0.0f;
+    float cv0 = 0.0f, cv1 = 0.0f, cv2 = 0.0f;
 
-    const auto* qw = reinterpret_cast<const __nv_bfloat16*>(q_conv_w) + static_cast<size_t>(ch) * 4;
-    const auto* kw = reinterpret_cast<const __nv_bfloat16*>(k_conv_w) + static_cast<size_t>(ch) * 4;
-    const auto* vw = reinterpret_cast<const __nv_bfloat16*>(v_conv_w) + static_cast<size_t>(ch) * 4;
-    const float qw0 = __bfloat162float(qw[0]), qw1 = __bfloat162float(qw[1]), qw2 = __bfloat162float(qw[2]), qw3 = __bfloat162float(qw[3]);
-    const float kw0 = __bfloat162float(kw[0]), kw1 = __bfloat162float(kw[1]), kw2 = __bfloat162float(kw[2]), kw3 = __bfloat162float(kw[3]);
-    const float vw0 = __bfloat162float(vw[0]), vw1 = __bfloat162float(vw[1]), vw2 = __bfloat162float(vw[2]), vw3 = __bfloat162float(vw[3]);
+    if (half == 0) {
+        rate = expf(a_log[h]);
+        dtb  = dt_bias[ch];
+        onw  = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(o_norm_w)[d]);
 
-    // Load rolling conv states [3] into registers ONCE
-    float cq0 = __bfloat162float(conv_q[ch * 3 + 0]);
-    float cq1 = __bfloat162float(conv_q[ch * 3 + 1]);
-    float cq2 = __bfloat162float(conv_q[ch * 3 + 2]);
-    float ck0 = __bfloat162float(conv_k[ch * 3 + 0]);
-    float ck1 = __bfloat162float(conv_k[ch * 3 + 1]);
-    float ck2 = __bfloat162float(conv_k[ch * 3 + 2]);
-    float cv0 = __bfloat162float(conv_v[ch * 3 + 0]);
-    float cv1 = __bfloat162float(conv_v[ch * 3 + 1]);
-    float cv2 = __bfloat162float(conv_v[ch * 3 + 2]);
+        const auto* qw = reinterpret_cast<const __nv_bfloat16*>(q_conv_w) + static_cast<size_t>(ch) * 4;
+        const auto* kw = reinterpret_cast<const __nv_bfloat16*>(k_conv_w) + static_cast<size_t>(ch) * 4;
+        const auto* vw = reinterpret_cast<const __nv_bfloat16*>(v_conv_w) + static_cast<size_t>(ch) * 4;
+        qw0 = __bfloat162float(qw[0]); qw1 = __bfloat162float(qw[1]); qw2 = __bfloat162float(qw[2]); qw3 = __bfloat162float(qw[3]);
+        kw0 = __bfloat162float(kw[0]); kw1 = __bfloat162float(kw[1]); kw2 = __bfloat162float(kw[2]); kw3 = __bfloat162float(kw[3]);
+        vw0 = __bfloat162float(vw[0]); vw1 = __bfloat162float(vw[1]); vw2 = __bfloat162float(vw[2]); vw3 = __bfloat162float(vw[3]);
 
-    // Coalesced load of S[128, 128] into dynamic SMEM ONCE!
+        cq0 = __bfloat162float(conv_q[ch * 3 + 0]); cq1 = __bfloat162float(conv_q[ch * 3 + 1]); cq2 = __bfloat162float(conv_q[ch * 3 + 2]);
+        ck0 = __bfloat162float(conv_k[ch * 3 + 0]); ck1 = __bfloat162float(conv_k[ch * 3 + 1]); ck2 = __bfloat162float(conv_k[ch * 3 + 2]);
+        cv0 = __bfloat162float(conv_v[ch * 3 + 0]); cv1 = __bfloat162float(conv_v[ch * 3 + 1]); cv2 = __bfloat162float(conv_v[ch * 3 + 2]);
+    }
+
+    // 256-thread coalesced load of S[128, 128] into dynamic SMEM ONCE (2x faster!)
     float* g_S = ssm_state + static_cast<size_t>(h) * (kKdaD * kKdaD);
-    for (int j = 0; j < kKdaD; ++j) {
+#pragma unroll 4
+    for (int j = j0; j < j1; ++j) {
         s_S[j * kKdaD + d] = g_S[j * kKdaD + d];
     }
     __syncthreads();
 
     for (int m = 0; m < M; ++m) {
-        const __nv_bfloat16* row = qkvfgb + static_cast<size_t>(m) * stride;
-        const __nv_bfloat16 qb = row[0 * dim_loc + ch];
-        const __nv_bfloat16 kb = row[1 * dim_loc + ch];
-        const __nv_bfloat16 vb = row[2 * dim_loc + ch];
-        const __nv_bfloat16 fb = row[3 * dim_loc + ch];
-        const __nv_bfloat16 gb = row[4 * dim_loc + ch];
-        const __nv_bfloat16 bb = row[5 * dim_loc + h];
-        if (j_qkv_save) {
-            __nv_bfloat16* srow = j_qkv_save + static_cast<size_t>(m) * stride;
-            srow[0 * dim_loc + ch] = qb;
-            srow[1 * dim_loc + ch] = kb;
-            srow[2 * dim_loc + ch] = vb;
-            srow[3 * dim_loc + ch] = fb;
-            srow[4 * dim_loc + ch] = gb;
-            if (d == 0) srow[5 * dim_loc + h] = bb;
+        float q_val = 0.0f, k_val = 0.0f, f_raw = 0.0f;
+        if (half == 0) {
+            const __nv_bfloat16* row = qkvfgb + static_cast<size_t>(m) * stride;
+            const __nv_bfloat16 qb = row[0 * dim_loc + ch];
+            const __nv_bfloat16 kb = row[1 * dim_loc + ch];
+            const __nv_bfloat16 vb = row[2 * dim_loc + ch];
+            const __nv_bfloat16 fb = row[3 * dim_loc + ch];
+            const __nv_bfloat16 gb = row[4 * dim_loc + ch];
+            const __nv_bfloat16 bb = row[5 * dim_loc + h];
+            if (j_qkv_save) {
+                __nv_bfloat16* srow = j_qkv_save + static_cast<size_t>(m) * stride;
+                srow[0 * dim_loc + ch] = qb;
+                srow[1 * dim_loc + ch] = kb;
+                srow[2 * dim_loc + ch] = vb;
+                srow[3 * dim_loc + ch] = fb;
+                srow[4 * dim_loc + ch] = gb;
+                if (d == 0) srow[5 * dim_loc + h] = bb;
+            }
+            const float q_raw = __bfloat162float(qb);
+            const float k_raw = __bfloat162float(kb);
+            const float v_raw = __bfloat162float(vb);
+            f_raw = __bfloat162float(fb);
+
+            q_val = silu_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, q_raw * qw3))));
+            k_val = silu_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, k_raw * kw3))));
+            const float v_val = silu_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, v_raw * vw3))));
+            cq0 = cq1; cq1 = cq2; cq2 = q_raw;
+            ck0 = ck1; ck1 = ck2; ck2 = k_raw;
+            cv0 = cv1; cv1 = cv2; cv2 = v_raw;
+
+            s_v[d] = v_val;
+            s_g[d] = __bfloat162float(gb);
+            if (d == 0) s_beta = sigmoid_f32(__bfloat162float(bb));
+
+            const float qw_s = warp_sum(q_val * q_val);
+            const float kw_s = warp_sum(k_val * k_val);
+            if (lane == 0) { s_wsum[0][warp] = qw_s; s_wsum[1][warp] = kw_s; }
         }
-        const float q_raw = __bfloat162float(qb);
-        const float k_raw = __bfloat162float(kb);
-        const float v_raw = __bfloat162float(vb);
-        const float f_raw = __bfloat162float(fb);
-        const float g_raw = __bfloat162float(gb);
-        const float b_raw = __bfloat162float(bb);
-
-        // Depthwise ShortConvolution k=4 + SiLU
-        const float q_val = silu_f32(fmaf(cq0, qw0, fmaf(cq1, qw1, fmaf(cq2, qw2, q_raw * qw3))));
-        const float k_val = silu_f32(fmaf(ck0, kw0, fmaf(ck1, kw1, fmaf(ck2, kw2, k_raw * kw3))));
-        const float v_val = silu_f32(fmaf(cv0, vw0, fmaf(cv1, vw1, fmaf(cv2, vw2, v_raw * vw3))));
-        cq0 = cq1; cq1 = cq2; cq2 = q_raw;
-        ck0 = ck1; ck1 = ck2; ck2 = k_raw;
-        cv0 = cv1; cv1 = cv2; cv2 = v_raw;
-
-        // Exact L2-norm on q & k (eps = 1e-6) + q scaling by 1/sqrt(128)
-        const float q_norm = rsqrtf(block_sum_128(q_val * q_val) + 1e-6f);
-        const float k_norm = rsqrtf(block_sum_128(k_val * k_val) + 1e-6f);
-        s_q[d]   = (q_val * q_norm) * kInvSqrt128;
-        s_k[d]   = k_val * k_norm;
-        // Exact safe_gate decay: log_decay = -5.0 * sigmoid(exp(A_log[h]) * (f + dt_bias))
-        const float log_dec = kKdaLowerBound * sigmoid_f32(rate * (f_raw + dtb));
-        s_dec[d] = expf(log_dec);
         __syncthreads();
 
-        const float beta = sigmoid_f32(b_raw);
+        if (half == 0) {
+            const float q_sq = (s_wsum[0][0] + s_wsum[0][1]) + (s_wsum[0][2] + s_wsum[0][3]);
+            const float k_sq = (s_wsum[1][0] + s_wsum[1][1]) + (s_wsum[1][2] + s_wsum[1][3]);
+            s_q[d]   = (q_val * rsqrtf(q_sq + 1e-6f)) * kInvSqrt128;
+            s_k[d]   =  k_val * rsqrtf(k_sq + 1e-6f);
+            s_dec[d] = expf(kKdaLowerBound * sigmoid_f32(rate * (f_raw + dtb)));
+        }
+        __syncthreads();
 
-        // Pass 1: decay S[j, d] in SMEM & compute pred[d] = sum_j k_hat[j] * S[j, d]
-        float pred = 0.0f;
+        // Pass 1 (256 threads in parallel: half 0 owns j=0..63, half 1 owns j=64..127!)
+        float pred_p = 0.0f;
 #pragma unroll 4
-        for (int j = 0; j < kKdaD; ++j) {
+        for (int j = j0; j < j1; ++j) {
             const float sj = s_S[j * kKdaD + d] * s_dec[j];
             s_S[j * kKdaD + d] = sj;
-            pred = fmaf(s_k[j], sj, pred);
+            pred_p = fmaf(s_k[j], sj, pred_p);
         }
+        if (half == 1) s_pred_hi[d] = pred_p;
+        __syncthreads();
+        if (half == 0) {
+            s_pred_hi[d] = s_beta * (s_v[d] - (pred_p + s_pred_hi[d]));
+        }
+        __syncthreads();
 
-        // Pass 2: delta update S[j, d] += (beta * k_hat[j]) * (v[d] - pred[d]) & out[d] = sum_j q_hat[j] * S[j, d]
-        const float b_delta = beta * (v_val - pred);
+        // Pass 2 (256 threads in parallel: delta update + y dot!)
+        const float b_delta = s_pred_hi[d];
         if (out_bf16) {
-            float y = 0.0f;
+            float y_p = 0.0f;
 #pragma unroll 4
-            for (int j = 0; j < kKdaD; ++j) {
+            for (int j = j0; j < j1; ++j) {
                 const float sj = fmaf(s_k[j], b_delta, s_S[j * kKdaD + d]);
                 s_S[j * kKdaD + d] = sj;
-                y = fmaf(s_q[j], sj, y);
+                y_p = fmaf(s_q[j], sj, y_p);
             }
-            // Exact FusedRMSNormGated(activation='sigmoid')
-            const float inv_rms = rsqrtf(block_sum_128(y * y) * (1.0f / static_cast<float>(kKdaD)) + kRmsNormEps);
-            const float y_norm  = (y * inv_rms) * onw * sigmoid_f32(g_raw);
-            out_bf16[static_cast<size_t>(m) * dim_loc + ch] = __float2bfloat16_rn(y_norm);
+            if (half == 1) s_y_hi[d] = y_p;
+            __syncthreads();
+            float y_tot = 0.0f;
+            if (half == 0) {
+                y_tot = y_p + s_y_hi[d];
+                const float yw = warp_sum(y_tot * y_tot);
+                if (lane == 0) s_wsum[0][warp] = yw;
+            }
+            __syncthreads();
+            if (half == 0) {
+                const float y_sq = (s_wsum[0][0] + s_wsum[0][1]) + (s_wsum[0][2] + s_wsum[0][3]);
+                const float inv_rms = rsqrtf(y_sq * (1.0f / static_cast<float>(kKdaD)) + kRmsNormEps);
+                const float y_norm  = (y_tot * inv_rms) * onw * sigmoid_f32(s_g[d]);
+                out_bf16[static_cast<size_t>(m) * dim_loc + ch] = __float2bfloat16_rn(y_norm);
+            }
         } else {
-            // State-only exact 0-ULP replay during partial verify rollback!
 #pragma unroll 4
-            for (int j = 0; j < kKdaD; ++j) {
+            for (int j = j0; j < j1; ++j) {
                 s_S[j * kKdaD + d] = fmaf(s_k[j], b_delta, s_S[j * kKdaD + d]);
             }
         }
@@ -246,22 +282,24 @@ void k_kda_step_smem(
     }
 
     // Zero-Journal Verify: when j_ssm != nullptr, keep original conv/ssm UNTOUCHED and write ONLY final state ONCE!
-    __nv_bfloat16* dst_cq = (j_ssm && j_conv_q) ? j_conv_q : conv_q;
-    __nv_bfloat16* dst_ck = (j_ssm && j_conv_k) ? j_conv_k : conv_k;
-    __nv_bfloat16* dst_cv = (j_ssm && j_conv_v) ? j_conv_v : conv_v;
-    float*         dst_S  = j_ssm ? (j_ssm + static_cast<size_t>(h) * (kKdaD * kKdaD)) : g_S;
+    if (half == 0) {
+        __nv_bfloat16* dst_cq = (j_ssm && j_conv_q) ? j_conv_q : conv_q;
+        __nv_bfloat16* dst_ck = (j_ssm && j_conv_k) ? j_conv_k : conv_k;
+        __nv_bfloat16* dst_cv = (j_ssm && j_conv_v) ? j_conv_v : conv_v;
+        dst_cq[ch * 3 + 0] = __float2bfloat16_rn(cq0);
+        dst_cq[ch * 3 + 1] = __float2bfloat16_rn(cq1);
+        dst_cq[ch * 3 + 2] = __float2bfloat16_rn(cq2);
+        dst_ck[ch * 3 + 0] = __float2bfloat16_rn(ck0);
+        dst_ck[ch * 3 + 1] = __float2bfloat16_rn(ck1);
+        dst_ck[ch * 3 + 2] = __float2bfloat16_rn(ck2);
+        dst_cv[ch * 3 + 0] = __float2bfloat16_rn(cv0);
+        dst_cv[ch * 3 + 1] = __float2bfloat16_rn(cv1);
+        dst_cv[ch * 3 + 2] = __float2bfloat16_rn(cv2);
+    }
 
-    dst_cq[ch * 3 + 0] = __float2bfloat16_rn(cq0);
-    dst_cq[ch * 3 + 1] = __float2bfloat16_rn(cq1);
-    dst_cq[ch * 3 + 2] = __float2bfloat16_rn(cq2);
-    dst_ck[ch * 3 + 0] = __float2bfloat16_rn(ck0);
-    dst_ck[ch * 3 + 1] = __float2bfloat16_rn(ck1);
-    dst_ck[ch * 3 + 2] = __float2bfloat16_rn(ck2);
-    dst_cv[ch * 3 + 0] = __float2bfloat16_rn(cv0);
-    dst_cv[ch * 3 + 1] = __float2bfloat16_rn(cv1);
-    dst_cv[ch * 3 + 2] = __float2bfloat16_rn(cv2);
-
-    for (int j = 0; j < kKdaD; ++j) {
+    float* dst_S = j_ssm ? (j_ssm + static_cast<size_t>(h) * (kKdaD * kKdaD)) : g_S;
+#pragma unroll 4
+    for (int j = j0; j < j1; ++j) {
         dst_S[j * kKdaD + d] = s_S[j * kKdaD + d];
     }
 }
@@ -739,7 +777,18 @@ static void ensure_kda_smem_attrs() {
 
 } // namespace
 
-bool KdaPrefillScratch::alloc(int max_m, int h) {
+size_t KdaPrefillScratch::arena_bytes(int max_m, int h) {
+    auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+    const int cap = std::min(max_m, 512);
+    const int max_chunks = (cap + kKdaBT - 1) / kKdaBT;
+    const int m_pad      = max_chunks * kKdaBT;
+    const size_t n_pad   = static_cast<size_t>(h) * m_pad * kKdaD;
+    return 4ULL * a256(n_pad * sizeof(float))
+         + a256(static_cast<size_t>(h) * max_chunks * kKdaD * sizeof(float))
+         + a256(static_cast<size_t>(h) * max_chunks * kKdaBT * kKdaBT * sizeof(float));
+}
+
+bool KdaPrefillScratch::alloc(int max_m, int h, uint8_t* ext_arena) {
     destroy();
     // L2-friendly striped WY/UT pass (100% 0-ULP bit-exact):
     //   stripe=512 tokens -> 67 MiB TP=1 (saves 469 MiB UMA!) / 33.5 MiB TP=2 (saves 234 MiB UMA!)
@@ -749,6 +798,20 @@ bool KdaPrefillScratch::alloc(int max_m, int h) {
     const int max_chunks = (max_tokens + kKdaBT - 1) / kKdaBT;
     const int m_pad      = max_chunks * kKdaBT;
     const size_t n_pad   = static_cast<size_t>(h_loc) * m_pad * kKdaD;
+    if (ext_arena) {
+        owns_arena = false;
+        auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+        uint8_t* p = ext_arena;
+        auto take = [&](size_t bytes) -> float* { float* r = reinterpret_cast<float*>(p); p += a256(bytes); return r; };
+        d_w      = take(n_pad * sizeof(float));
+        d_u      = take(n_pad * sizeof(float));
+        d_q_dec  = take(n_pad * sizeof(float));
+        d_k_end  = take(n_pad * sizeof(float));
+        d_g_last = take(static_cast<size_t>(h_loc) * max_chunks * kKdaD * sizeof(float));
+        d_attn   = take(static_cast<size_t>(h_loc) * max_chunks * kKdaBT * kKdaBT * sizeof(float));
+        return true;
+    }
+    owns_arena = true;
     if (cudaMalloc(&d_w,      n_pad * sizeof(float)) != cudaSuccess) return false;
     if (cudaMalloc(&d_u,      n_pad * sizeof(float)) != cudaSuccess) return false;
     if (cudaMalloc(&d_q_dec,  n_pad * sizeof(float)) != cudaSuccess) return false;
@@ -759,9 +822,10 @@ bool KdaPrefillScratch::alloc(int max_m, int h) {
 }
 
 void KdaPrefillScratch::destroy() {
-    auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    auto freep = [&](auto*& p) { if (p) { if (owns_arena) cudaFree(p); p = nullptr; } };
     freep(d_attn); freep(d_g_last); freep(d_k_end); freep(d_q_dec);
     freep(d_u); freep(d_w);
+    owns_arena = true;
 }
 
 void launch_kda_step_smem(
@@ -786,7 +850,7 @@ void launch_kda_step_smem(
 {
     if (M <= 0 || h_loc <= 0) return;
     ensure_kda_smem_attrs();
-    k_kda_step_smem<<<h_loc, 128, 65536, stream>>>(
+    k_kda_step_smem<<<h_loc, 256, 65536, stream>>>(
         d_qkvfgb, d_q_conv_w, d_k_conv_w, d_v_conv_w, d_a_log, d_dt_bias, d_o_norm_w,
         d_conv_q, d_conv_k, d_conv_v, d_ssm_state,
         d_j_conv_q, d_j_conv_k, d_j_conv_v, d_j_ssm, d_j_qkv_save, d_out, M, h_loc);

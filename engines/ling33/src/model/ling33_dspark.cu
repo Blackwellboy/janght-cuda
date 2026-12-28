@@ -37,8 +37,9 @@ struct Ling33Engine::DsparkWorkspace {
     __nv_bfloat16* d_kv_ring[kDsparkLayers]{};
 
     // Scratch for commit_taps & 5-token block diffusion pass
-    __nv_bfloat16* d_concat  = nullptr; // [max_chunk, 12288]
-    __nv_bfloat16* d_th      = nullptr; // [max_chunk, 4096]
+    __nv_bfloat16* d_concat  = nullptr; // [min(max_chunk, 2048), 12288] (aliased in shared arena!)
+    __nv_bfloat16* d_th      = nullptr; // [min(max_chunk, 2048), 4096]
+    bool           owns_concat = true;
     __nv_bfloat16* d_x       = nullptr; // [kDsparkBlockSize, 4096]
     __nv_bfloat16* d_norm    = nullptr; // [kDsparkBlockSize, 4096]
     __nv_bfloat16* d_attn    = nullptr; // [kDsparkBlockSize, 4096]
@@ -48,31 +49,50 @@ struct Ling33Engine::DsparkWorkspace {
     __nv_bfloat16* d_moe_out = nullptr; // [kDsparkBlockSize, 4096]
     __nv_bfloat16* d_pre_h   = nullptr; // [kDsparkBlockSize, 4096]
 
-    int32_t* d_blk_toks = nullptr;      // [kDsparkBlockSize]
-    int32_t* d_prev_tok = nullptr;      // [1]
-    float*   d_logits   = nullptr;      // [kDsparkBlockSize, vocab_loc]
-    float*   d_slot_log = nullptr;      // [vocab_loc]
-    float*   d_max_val  = nullptr;      // [1]
-    int32_t* d_max_id   = nullptr;      // [1]
-    float*   d_conf     = nullptr;      // [kDsparkBlockSize]
-    int32_t* d_chain    = nullptr;      // [kDsparkBlockSize + 1] (zero-sync TP=1 & TP=2 chain!)
-    float*   d_part_val = nullptr;      // [192]
-    int32_t* d_part_id  = nullptr;      // [192]
-    void*    d_loc_pair = nullptr;      // [8B] {float val, int32_t id} for GPU-direct TP=2 argmax!
+    int32_t* d_blk_toks   = nullptr;    // [kDsparkBlockSize]
+    int32_t* d_kv_len_dev = nullptr;    // [1] (CUDA-Graph safe dynamic SWA ring pos!)
+    int32_t* d_prev_tok   = nullptr;    // [1]
+    float*   d_logits     = nullptr;    // [kDsparkBlockSize, vocab_loc]
+    float*   d_slot_log   = nullptr;    // [vocab_loc]
+    float*   d_max_val    = nullptr;    // [1]
+    int32_t* d_max_id     = nullptr;    // [1]
+    float*   d_conf       = nullptr;    // [kDsparkBlockSize]
+    int32_t* d_chain      = nullptr;    // [kDsparkBlockSize + 1] (zero-sync TP=1 & TP=2 chain!)
+    float*   d_part_val   = nullptr;    // [200]: [0..191] partials, [192]=lb, [193]=emb_l2
+    int32_t* d_part_id    = nullptr;    // [192]
+    void*    d_loc_pair   = nullptr;    // [8B] {float val, int32_t id} for GPU-direct TP=2 argmax!
+
+    // Full dynamic-slot CUDA Graphs for greedy dspark_propose (K = 1..5 -> kills ~95 launches/step!)
+    cudaGraphExec_t graphs[kDsparkMaxDraft + 1]{};
+    uint64_t        graph_ring_ops[kDsparkMaxDraft + 1]{};
+    bool            graph_warm[kDsparkMaxDraft + 1]{};
+    bool            graph_ready[kDsparkMaxDraft + 1]{};
 
     // Host staging
     std::vector<float> h_logits_loc;
     std::vector<float> h_logits_full;
     std::vector<float> h_probs;
 
+    void destroy_graphs() {
+        for (int k = 0; k <= kDsparkMaxDraft; ++k) {
+            if (graphs[k]) { cudaGraphExecDestroy(graphs[k]); graphs[k] = nullptr; }
+            graph_warm[k] = false;
+            graph_ready[k] = false;
+            graph_ring_ops[k] = 0;
+        }
+    }
+
     void destroy() {
+        destroy_graphs();
         auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         for (int L = 0; L < kDsparkLayers; ++L) freep(d_kv_ring[L]);
         freep(d_loc_pair); freep(d_part_id); freep(d_part_val); freep(d_chain);
         freep(d_conf); freep(d_max_id); freep(d_max_val);
-        freep(d_slot_log); freep(d_logits); freep(d_prev_tok); freep(d_blk_toks);
+        freep(d_slot_log); freep(d_logits); freep(d_prev_tok); freep(d_kv_len_dev); freep(d_blk_toks);
         freep(d_pre_h); freep(d_moe_out); freep(d_sh_out); freep(d_sh_mid); freep(d_sh_gu);
-        freep(d_attn); freep(d_norm); freep(d_x); freep(d_th); freep(d_concat);
+        freep(d_attn); freep(d_norm); freep(d_x);
+        if (owns_concat) { freep(d_th); freep(d_concat); }
+        else { d_th = nullptr; d_concat = nullptr; }
     }
 };
 
@@ -82,7 +102,7 @@ bool Ling33Engine::dspark_init(std::string* err) {
 
     auto* dw = new DsparkWorkspace();
     auto ok = [](cudaError_t e) { return e == cudaSuccess; };
-    const int mc = std::max(cfg_.prefill_chunk, kDsparkBlockSize);
+    const int tap_cap = std::min(std::max(cfg_.prefill_chunk, kDsparkBlockSize), DsparkWorkspace::kRingCap);
     const int ml = weights_.moe_loc;
     const int vl = weights_.vocab_loc;
 
@@ -91,8 +111,17 @@ bool Ling33Engine::dspark_init(std::string* err) {
         alloc_ok &= ok(cudaMalloc(&dw->d_kv_ring[L], static_cast<size_t>(DsparkWorkspace::kRingCap) * (kKvLoraRank + kQkRopeDim) * 2));
         if (alloc_ok) cudaMemset(dw->d_kv_ring[L], 0, static_cast<size_t>(DsparkWorkspace::kRingCap) * (kKvLoraRank + kQkRopeDim) * 2);
     }
-    alloc_ok &= ok(cudaMalloc(&dw->d_concat,   static_cast<size_t>(mc) * (3 * kHidden) * 2));
-    alloc_ok &= ok(cudaMalloc(&dw->d_th,       static_cast<size_t>(mc) * kHidden * 2));
+    const size_t concat_b = (static_cast<size_t>(tap_cap) * (3 * kHidden) * 2 + 255ULL) & ~255ULL;
+    const size_t th_b     = (static_cast<size_t>(tap_cap) * kHidden * 2 + 255ULL) & ~255ULL;
+    if (d_prefill_arena_ && prefill_arena_bytes_ >= concat_b + th_b) {
+        dw->owns_concat = false;
+        dw->d_concat    = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_);
+        dw->d_th        = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_ + concat_b);
+    } else {
+        dw->owns_concat = true;
+        alloc_ok &= ok(cudaMalloc(&dw->d_concat, concat_b));
+        alloc_ok &= ok(cudaMalloc(&dw->d_th,     th_b));
+    }
     alloc_ok &= ok(cudaMalloc(&dw->d_x,        static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
     alloc_ok &= ok(cudaMalloc(&dw->d_norm,     static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
     alloc_ok &= ok(cudaMalloc(&dw->d_attn,     static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
@@ -101,17 +130,23 @@ bool Ling33Engine::dspark_init(std::string* err) {
     alloc_ok &= ok(cudaMalloc(&dw->d_sh_out,   static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
     alloc_ok &= ok(cudaMalloc(&dw->d_moe_out,  static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
     alloc_ok &= ok(cudaMalloc(&dw->d_pre_h,    static_cast<size_t>(kDsparkBlockSize) * kHidden * 2));
-    alloc_ok &= ok(cudaMalloc(&dw->d_blk_toks, static_cast<size_t>(kDsparkBlockSize) * sizeof(int32_t)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_prev_tok, sizeof(int32_t)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_logits,   static_cast<size_t>(kDsparkBlockSize) * vl * sizeof(float)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_slot_log, static_cast<size_t>(vl) * sizeof(float)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_max_val,  sizeof(float)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_max_id,   sizeof(int32_t)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_conf,     static_cast<size_t>(kDsparkBlockSize) * sizeof(float)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_chain,    static_cast<size_t>(kDsparkBlockSize + 1) * sizeof(int32_t)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_part_val, 192 * sizeof(float)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_part_id,  192 * sizeof(int32_t)));
-    alloc_ok &= ok(cudaMalloc(&dw->d_loc_pair, 16));
+    alloc_ok &= ok(cudaMalloc(&dw->d_blk_toks,   static_cast<size_t>(kDsparkBlockSize) * sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_kv_len_dev, sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_prev_tok,   sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_logits,     static_cast<size_t>(kDsparkBlockSize) * vl * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_slot_log,   static_cast<size_t>(vl) * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_max_val,    sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_max_id,     sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_conf,       static_cast<size_t>(kDsparkBlockSize) * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_chain,      static_cast<size_t>(kDsparkBlockSize + 1) * sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_part_val,   200 * sizeof(float)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_part_id,    192 * sizeof(int32_t)));
+    alloc_ok &= ok(cudaMalloc(&dw->d_loc_pair,   16));
+    if (alloc_ok) {
+        int32_t h_init[kDsparkBlockSize] = {0, kMaskTokId, kMaskTokId, kMaskTokId, kMaskTokId};
+        cudaMemcpyAsync(dw->d_blk_toks, h_init, sizeof(h_init), cudaMemcpyHostToDevice, stream_);
+        cudaStreamSynchronize(stream_);
+    }
 
     if (!alloc_ok) {
         dw->destroy();
@@ -222,141 +257,196 @@ bool Ling33Engine::dspark_propose(
     int draft_k,
     float temperature, float top_p, int top_k, uint64_t& rng_state,
     std::vector<int32_t>& out_draft_toks,
-    std::vector<float>* out_draft_probs)
+    std::vector<float>* out_draft_probs,
+    int sam_max_k)
 {
     out_draft_toks.clear();
     if (out_draft_probs) out_draft_probs->clear();
     if (!dspark_ws_ || !weights_.dspark.loaded || draft_k <= 0) return true;
 
     const auto t0 = std::chrono::steady_clock::now();
-    const int K = std::min(draft_k, kDsparkMaxDraft);
+    const int K_sam = std::min((sam_max_k > 0 ? sam_max_k : draft_k), 11);
+    const int K     = std::min(draft_k, kDsparkMaxDraft);
 
-    // 1. Fast path: check Skeleton SAM exact suffix match (0.00 ms GPU cost!). A copy has no draft odds: out_draft_probs stays empty.
+    // 1. Fast path: check Skeleton SAM exact suffix match (0.00 ms GPU cost, up to K_sam=11 tokens!).
+    //    A copy has no draft odds: out_draft_probs stays empty.
     //    Deterministic on both TP=2 ranks (identical token_history_ & anchor_tok -> 0 bcast needed!)
     {
         std::vector<int32_t> sam_draft;
-        const int sam_n = skeleton_sam_match(history, anchor_tok, K, sam_draft);
+        const int sam_n = skeleton_sam_match(history, anchor_tok, K_sam, sam_draft);
         if (sam_n >= 3) {
             out_draft_toks = std::move(sam_draft);
             return true;
         }
     }
 
+    if (K <= 0) return true;
     auto* dw = dspark_ws_;
     const auto& ds = weights_.dspark;
     constexpr int B = kDsparkBlockSize; // 5: [anchor, gMASK, gMASK, gMASK, gMASK]
-
-    int32_t h_blk[B] = {anchor_tok, kMaskTokId, kMaskTokId, kMaskTokId, kMaskTokId};
-    cudaMemcpyAsync(dw->d_blk_toks, h_blk, sizeof(h_blk), cudaMemcpyHostToDevice, stream_);
-    kernels::launch_embed_lookup(weights_.embed_tokens, dw->d_blk_toks, dw->d_x, B, kHidden, stream_);
-
-    // 2. Run 3 DSpark layers (non-causal 5-token block over SWA-2048 committed KV!)
-    //    Fuse next layer's input_norm & final_norm into allreduce_residual_norm_bf16 (saves 3 norms + d_pre_h copy!)
-    kernels::launch_rmsnorm(dw->d_x, ds.layers[0].input_norm, dw->d_norm, B, kHidden, kRmsNormEps, stream_);
-    for (int L = 0; L < kDsparkLayers; ++L) {
-        const auto& dl = ds.layers[L];
-
-        // MLA QKV + temporary block KV write at [dw->kv_len .. dw->kv_len + B - 1]
-        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_norm, dl.qkvg_fp8, dl.qkvg_bf16, mla_sc_.d_qkvg, B, stream_);
-        kernels::launch_mla_kv_write_rope(
-            mla_sc_.d_qkvg, dl.q_a_norm, dl.kv_a_norm,
-            mla_sc_.d_q_norm, dw->d_kv_ring[L],
-            nullptr, dw->kv_len, B, weights_.h_loc,
-            DsparkWorkspace::kRingCap, stream_);
-        kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_q_norm, dl.q_b_fp8, dl.q_b_bf16, mla_sc_.d_q_full, B, stream_);
-        kernels::launch_mla_q_rope_absorb(
-            mxfp8_ws_.cublas, mla_sc_.d_q_full, dl.w_kc,
-            mla_sc_.d_q_abs, mla_sc_.d_q_rope,
-            nullptr, dw->kv_len, B, weights_.h_loc, stream_);
-        kernels::launch_flash_mla_absorbed(
-            mla_sc_.d_q_abs, mla_sc_.d_q_rope, dw->d_kv_ring[L], nullptr,
-            mla_sc_.d_o_lat, mla_sc_,
-            nullptr, dw->kv_len, B, weights_.h_loc,
-            DsparkWorkspace::kRingCap, /*non_causal_block=*/true, stream_);
-        kernels::launch_mla_v_absorb_and_gate(
-            mxfp8_ws_.cublas, mla_sc_.d_o_lat, dl.w_vc, mla_sc_.d_qkvg,
-            mla_sc_.d_o_proj, B, weights_.h_loc, stream_);
-        kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_o_proj, dl.dense_fp8, dl.dense_bf16, dw->d_attn, B, stream_);
-
-        // Fused AllReduce + Residual + Post-Attn RMSNorm
-        comm_.allreduce_residual_norm_bf16(
-            dw->d_attn, nullptr, dw->d_x,
-            reinterpret_cast<const __nv_bfloat16*>(dl.post_attn_norm),
-            dw->d_norm, B, kHidden, kRmsNormEps, stream_);
-
-        // Shared Expert + Routed 128E top-4 JANGT MoE
-        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_norm, dl.sh_gu_fp8, dl.sh_gu_bf16, dw->d_sh_gu, B, stream_);
-        kernels::launch_clamped_swiglu_split(dw->d_sh_gu, dw->d_sh_mid, B, weights_.moe_loc, 0.0f, stream_);
-        kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_sh_mid, dl.sh_dn_fp8, dl.sh_dn_bf16, dw->d_sh_out, B, stream_);
-
-        kernels::launch_moe_router(
-            mxfp8_ws_.cublas,
-            dw->d_norm, dl.router_w, dl.router_bias, moe_sc_.d_router_logits,
-            moe_sc_.d_route_ids, moe_sc_.d_route_w,
-            B, kDsparkExperts, kDsparkTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_);
-        kernels::launch_ling33_moe(
-            dw->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
-            dl.exp_gate, dl.exp_up, dl.exp_down,
-            dw->d_moe_out, moe_sc_, B, kDsparkTopK, 0.0f, stream_);
-
-        // Fused [moe_out + sh_out] -> AllReduce -> dw->d_x += sum -> next input_norm or final_norm!
-        // Note: dw->d_x retains exact pre-norm hidden state after L==2 for DSparkConfidenceHead!
-        const uint16_t* next_nw = (L + 1 < kDsparkLayers) ? ds.layers[L + 1].input_norm : ds.final_norm;
-        comm_.allreduce_residual_norm_bf16(
-            dw->d_moe_out, dw->d_sh_out, dw->d_x,
-            reinterpret_cast<const __nv_bfloat16*>(next_nw),
-            dw->d_norm, B, kHidden, kRmsNormEps, stream_);
-    }
-
-    // 3. Base LM logits [B, vocab_loc] directly from fused final_norm output dw->d_norm!
-    kernels::launch_q8_lm_head(dw->d_norm, weights_.lm_head_q8, dw->d_logits, B, stream_);
-
-    // 4. Autoregressive Markov + Confidence decoding across draft slots s = 0 .. K-1
-    //    sample_from_anchor = true: ALL 5 block positions [0..4] predict draft[0..4]!
     const int vl = weights_.vocab_loc;
 
-    // Zero-Sync TP=1 & TP=2 Greedy Fast Path:
-    //   Runs ALL K slots asynchronously on GPU with 0 D2D copies, 0 per-slot GPU->CPU syncs,
-    //   GPU-direct 8-byte inline RoCEv2 argmax on TP=2, and 1 final 40B D2H sync!
-    if (temperature <= 0.0f && out_draft_probs == nullptr) {
-        cudaMemcpyAsync(dw->d_chain, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-        const bool do_conf = (cfg_.dspark_conf_stop > 0.0f && ds.conf_proj != nullptr);
-        for (int s = 0; s < K; ++s) {
-            if (s >= 1 && do_conf) {
-                kernels::launch_dspark_confidence(
-                    dw->d_x + static_cast<size_t>(s) * kHidden,
-                    dw->d_chain + s, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf + s, 1, stream_);
-            }
-            if (comm_.is_distributed()) {
-                kernels::launch_dspark_markov_argmax_fused(
-                    dw->d_logits + static_cast<size_t>(s) * vl,
-                    dw->d_chain + s, ds.markov_w1, ds.markov_w2,
-                    dw->d_part_val, dw->d_part_id, nullptr,
-                    vl, weights_.vocab_start, stream_, dw->d_loc_pair);
-                comm_.ring_argmax_reduce_pair_gpu(dw->d_loc_pair, dw->d_chain + (s + 1), stream_);
-            } else {
-                kernels::launch_dspark_markov_argmax_fused(
-                    dw->d_logits + static_cast<size_t>(s) * vl,
-                    dw->d_chain + s, ds.markov_w1, ds.markov_w2,
-                    dw->d_part_val, dw->d_part_id, dw->d_chain + (s + 1),
-                    vl, weights_.vocab_start, stream_);
-            }
+    auto run_dspark_layers = [&](const int32_t* d_pos_ptr, int pos_host) {
+        kernels::launch_embed_lookup(weights_.embed_tokens, dw->d_blk_toks, dw->d_x, B, kHidden, stream_);
+
+        // 2. Run 3 DSpark layers (non-causal 5-token block over SWA-2048 committed KV!)
+        //    Fuse next layer's input_norm & final_norm into allreduce_residual_norm_bf16 (saves 3 norms + d_pre_h copy!)
+        kernels::launch_rmsnorm(dw->d_x, ds.layers[0].input_norm, dw->d_norm, B, kHidden, kRmsNormEps, stream_);
+        for (int L = 0; L < kDsparkLayers; ++L) {
+            const auto& dl = ds.layers[L];
+
+            // MLA QKV + temporary block KV write at [kv_len .. kv_len + B - 1]
+            kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_norm, dl.qkvg_fp8, dl.qkvg_bf16, mla_sc_.d_qkvg, B, stream_);
+            kernels::launch_mla_kv_write_rope(
+                mla_sc_.d_qkvg, dl.q_a_norm, dl.kv_a_norm,
+                mla_sc_.d_q_norm, dw->d_kv_ring[L],
+                d_pos_ptr, pos_host, B, weights_.h_loc,
+                DsparkWorkspace::kRingCap, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_q_norm, dl.q_b_fp8, dl.q_b_bf16, mla_sc_.d_q_full, B, stream_);
+            kernels::launch_mla_q_rope_absorb(
+                mxfp8_ws_.cublas, mla_sc_.d_q_full, dl.w_kc,
+                mla_sc_.d_q_abs, mla_sc_.d_q_rope,
+                d_pos_ptr, pos_host, B, weights_.h_loc, stream_);
+            kernels::launch_flash_mla_absorbed(
+                mla_sc_.d_q_abs, mla_sc_.d_q_rope, dw->d_kv_ring[L], nullptr,
+                mla_sc_.d_o_lat, mla_sc_,
+                d_pos_ptr, pos_host, B, weights_.h_loc,
+                DsparkWorkspace::kRingCap, /*non_causal_block=*/true, stream_);
+            kernels::launch_mla_v_absorb_and_gate(
+                mxfp8_ws_.cublas, mla_sc_.d_o_lat, dl.w_vc, mla_sc_.d_qkvg,
+                mla_sc_.d_o_proj, B, weights_.h_loc, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, mla_sc_.d_o_proj, dl.dense_fp8, dl.dense_bf16, dw->d_attn, B, stream_);
+
+            // Fused AllReduce + Residual + Post-Attn RMSNorm
+            comm_.allreduce_residual_norm_bf16(
+                dw->d_attn, nullptr, dw->d_x,
+                reinterpret_cast<const __nv_bfloat16*>(dl.post_attn_norm),
+                dw->d_norm, B, kHidden, kRmsNormEps, stream_);
+
+            // Shared Expert + Routed 128E top-4 JANGT MoE
+            kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_norm, dl.sh_gu_fp8, dl.sh_gu_bf16, dw->d_sh_gu, B, stream_);
+            kernels::launch_clamped_swiglu_split(dw->d_sh_gu, dw->d_sh_mid, B, weights_.moe_loc, 0.0f, stream_);
+            kernels::launch_mxfp8_linear(mxfp8_ws_, dw->d_sh_mid, dl.sh_dn_fp8, dl.sh_dn_bf16, dw->d_sh_out, B, stream_);
+
+            kernels::launch_moe_router(
+                mxfp8_ws_.cublas,
+                dw->d_norm, dl.router_w, dl.router_bias, moe_sc_.d_router_logits,
+                moe_sc_.d_route_ids, moe_sc_.d_route_w,
+                B, kDsparkExperts, kDsparkTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_,
+                dl.router_w_i8, dl.router_s_i8);
+            kernels::launch_ling33_moe(
+                dw->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
+                dl.exp_gate, dl.exp_up, dl.exp_down,
+                dw->d_moe_out, moe_sc_, B, kDsparkTopK, 0.0f, stream_);
+
+            // Fused [moe_out + sh_out] -> AllReduce -> dw->d_x += sum -> next input_norm or final_norm!
+            const uint16_t* next_nw = (L + 1 < kDsparkLayers) ? ds.layers[L + 1].input_norm : ds.final_norm;
+            comm_.allreduce_residual_norm_bf16(
+                dw->d_moe_out, dw->d_sh_out, dw->d_x,
+                reinterpret_cast<const __nv_bfloat16*>(next_nw),
+                dw->d_norm, B, kHidden, kRmsNormEps, stream_);
         }
+
+        // 3. Fast INT4-g32 TC LM head for DSpark proposal (target verifies 100% 0-ULP!)
+        kernels::launch_i4_lm_head_approx(dw->d_norm, weights_.lm_head_q8, dw->d_logits, B, stream_);
+    };
+
+    // 4. Autoregressive Markov + Confidence decoding across draft slots s = 0 .. K-1
+    //    Zero-Sync CUDA-Graphed TP=1 & TP=2 Greedy Fast Path (0 per-slot syncs, 67x pruned exact Markov!)
+    if (temperature <= 0.0f && out_draft_probs == nullptr) {
+        const bool do_conf = (ds.conf_proj != nullptr); // Always compute conf inside graph so both ranks match!
+        auto run_greedy_graph_body = [&]() {
+            run_dspark_layers(dw->d_kv_len_dev, dw->kv_len);
+            for (int s = 0; s < K; ++s) {
+                if (s >= 1 && do_conf) {
+                    kernels::launch_dspark_confidence(
+                        dw->d_x + static_cast<size_t>(s) * kHidden,
+                        dw->d_chain + s, ds.markov_w1, ds.conf_proj, ds.conf_bias, dw->d_conf + s, 1, stream_);
+                }
+                if (comm_.is_distributed()) {
+                    kernels::launch_dspark_markov_argmax_fused(
+                        dw->d_logits + static_cast<size_t>(s) * vl,
+                        dw->d_chain + s, ds.markov_w1, ds.markov_w2,
+                        dw->d_part_val, dw->d_part_id, nullptr,
+                        vl, weights_.vocab_start, stream_, dw->d_loc_pair, ds.markov_w2_l2);
+                    comm_.ring_argmax_reduce_pair_gpu(dw->d_loc_pair, dw->d_chain + (s + 1), stream_);
+                } else {
+                    kernels::launch_dspark_markov_argmax_fused(
+                        dw->d_logits + static_cast<size_t>(s) * vl,
+                        dw->d_chain + s, ds.markov_w1, ds.markov_w2,
+                        dw->d_part_val, dw->d_part_id, dw->d_chain + (s + 1),
+                        vl, weights_.vocab_start, stream_, nullptr, ds.markov_w2_l2);
+                }
+            }
+        };
+
+        // Only copy 3 scalars (12B) before launching the entire 3L + INT4-LM + Pruned-Markov CUDA Graph!
+        cudaMemcpyAsync(dw->d_blk_toks,   &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(dw->d_chain,      &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(dw->d_kv_len_dev, &dw->kv_len, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+
+        const bool can_graph = cfg_.enable_graphs && (!comm_.is_distributed() || comm_.ring_active());
+        if (can_graph) {
+            if (!dw->graph_warm[K]) {
+                run_greedy_graph_body();
+                cudaStreamSynchronize(stream_);
+                if (comm_.is_distributed()) comm_.ring_wait_idle();
+                dw->graph_warm[K] = true;
+            } else if (!dw->graph_ready[K]) {
+                cudaStreamSynchronize(stream_);
+                if (comm_.is_distributed()) {
+                    comm_.ring_wait_idle();
+                    comm_.reset_capture_ring_ops();
+                }
+                cudaGraph_t g = nullptr;
+                if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    run_greedy_graph_body();
+                    if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr) {
+                        if (cudaGraphInstantiate(&dw->graphs[K], g, nullptr, nullptr, 0) == cudaSuccess) {
+                            dw->graph_ring_ops[K] = comm_.take_capture_ring_ops();
+                            dw->graph_ready[K] = true;
+                        }
+                        cudaGraphDestroy(g);
+                    }
+                }
+                if (dw->graph_ready[K]) {
+                    cudaGraphLaunch(dw->graphs[K], stream_);
+                    if (comm_.is_distributed()) {
+                        comm_.advance_slot(dw->graph_ring_ops[K]);
+                        comm_.ring_note_submitted(dw->graph_ring_ops[K]);
+                    }
+                } else {
+                    run_greedy_graph_body();
+                }
+            } else {
+                cudaGraphLaunch(dw->graphs[K], stream_);
+                if (comm_.is_distributed()) {
+                    comm_.advance_slot(dw->graph_ring_ops[K]);
+                    comm_.ring_note_submitted(dw->graph_ring_ops[K]);
+                }
+            }
+        } else {
+            run_greedy_graph_body();
+        }
+
         int32_t h_chain[kDsparkBlockSize + 1]{};
         float   h_conf[kDsparkBlockSize]{};
         cudaMemcpyAsync(h_chain, dw->d_chain, static_cast<size_t>(K + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
-        if (do_conf) {
+        if (do_conf && cfg_.dspark_conf_stop > 0.0f) {
             cudaMemcpyAsync(h_conf, dw->d_conf, static_cast<size_t>(K) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
         }
         cudaStreamSynchronize(stream_);
         if (comm_.is_distributed()) comm_.ring_wait_idle();
         for (int s = 0; s < K; ++s) {
-            if (s >= 1 && do_conf && h_conf[s] < cfg_.dspark_conf_stop) break;
+            if (s >= 1 && do_conf && cfg_.dspark_conf_stop > 0.0f && h_conf[s] < cfg_.dspark_conf_stop) break;
             const int32_t tok = h_chain[s + 1];
             out_draft_toks.push_back(tok);
             if (is_stop_token(tok)) break;
         }
     } else {
+        int32_t h_blk[B] = {anchor_tok, kMaskTokId, kMaskTokId, kMaskTokId, kMaskTokId};
+        cudaMemcpyAsync(dw->d_blk_toks, h_blk, sizeof(h_blk), cudaMemcpyHostToDevice, stream_);
+        run_dspark_layers(nullptr, dw->kv_len);
         int32_t prev_tok = anchor_tok;
         for (int s = 0; s < K; ++s) {
             const int row_idx = s;

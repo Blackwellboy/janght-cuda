@@ -106,6 +106,8 @@ bool ModelWeights::load_pack(const std::string&, int r, int w, bool, std::string
     return true;
 }
 bool ModelWeights::build_runtime_shadows(bool, std::string*) { return true; }
+bool ModelWeights::build_runtime_shadows_consensus(int, size_t, bool, bool, bool, std::string*) { return true; }
+void ModelWeights::free_dense_int4_shadows() {}
 void ModelWeights::destroy() {}
 
 namespace ling33::kernels {
@@ -113,11 +115,14 @@ using B = __nv_bfloat16;
 using S = cudaStream_t;
 bool Mxfp8Workspace::init(int, int) { return true; }
 void Mxfp8Workspace::destroy() {}
-bool MoeScratch::alloc(int, int) { return true; }
+size_t MoeScratch::pf_arena_bytes(int, int) { return 4096; }
+bool MoeScratch::alloc(int, int, uint8_t*) { return true; }
 void MoeScratch::destroy() {}
-bool KdaPrefillScratch::alloc(int, int) { return true; }
+size_t KdaPrefillScratch::arena_bytes(int, int) { return 4096; }
+bool KdaPrefillScratch::alloc(int, int, uint8_t*) { return true; }
 void KdaPrefillScratch::destroy() {}
-bool MlaScratch::alloc(int m, int h, int) {
+size_t MlaScratch::pf_arena_bytes(int, int, int) { return 4096; }
+bool MlaScratch::alloc(int m, int h, int, uint8_t*) {
     const size_t n = static_cast<size_t>(m);
     for (auto [p, w] : {std::pair<B**, int>{&d_qkvg, kQLoraRank + kKvLoraRank + kQkRopeDim + h}, {&d_o_lat, h * kKvLoraRank}, {&d_o_proj, h * kVHeadDim}})
         cudaMalloc(p, n * w * 2);
@@ -131,7 +136,10 @@ void launch_embed_lookup(const uint16_t*, const int32_t* t, B* o, int M, int H, 
 }
 void launch_rmsnorm(const B* i, const uint16_t*, B* o, int M, int D, float, S) { std::memcpy(o, i, static_cast<size_t>(M) * D * 2); }
 void launch_clamped_swiglu_split(const B*, B*, int, int, float, S) {}
-void launch_moe_router(cublasHandle_t, const B*, const uint16_t*, const float*, float*, int32_t*, float*, int, int, int, int, int, float, S) {}
+void launch_moe_router(cublasHandle_t, const B*, const uint16_t*, const float*, float*, int32_t*, float*, int, int, int, int, int, float, S, const int8_t*, const float*) {}
+void launch_kda_qkvfgb_decode(Mxfp8Workspace& ws, const B* x, const KdaLayerWeights& kda, B* y, int M, int, int, S s) {
+    launch_mxfp8_linear(ws, x, kda.qkvfgb_fp8, kda.qkvfgb_bf16, y, M, s);
+}
 void launch_ling33_moe(const B*, const int32_t*, const float*, const MoeProjWeights&, const MoeProjWeights&, const MoeProjWeights&, B* o, MoeScratch&, int M, int, float, S) {
     std::memset(o, 0, static_cast<size_t>(M) * kHidden * 2);
 }
@@ -204,7 +212,9 @@ void launch_dspark_target_fuse_norm(Mxfp8Workspace&, const B* a, const B*, const
     std::memcpy(o, a, static_cast<size_t>(M) * kHidden * 2);
 }
 void launch_dspark_markov_add(float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, int, int n, S) { bump(lg, n, easy_next(*prev), 30.0f); }
-void launch_dspark_markov_argmax_fused(const float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, float*, int32_t*, int32_t* next, int n, int start, S, void* out_pair) {
+void launch_q8_lm_head_certified_greedy(const B* x, const Q8Linear& w, float* lg, int M, S s) { launch_q8_lm_head(x, w, lg, M, s); }
+void launch_i4_lm_head_approx(const B* x, const Q8Linear& w, float* lg, int M, S s) { launch_q8_lm_head(x, w, lg, M, s); }
+void launch_dspark_markov_argmax_fused(const float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, float*, int32_t*, int32_t* next, int n, int start, S, void* out_pair, const float*) {
     std::vector<float> row(lg, lg + n);
     bump(row.data(), n, easy_next(*prev), 30.0f);
     const auto it = std::max_element(row.begin(), row.end());

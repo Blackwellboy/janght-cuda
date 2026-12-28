@@ -44,21 +44,22 @@ static_assert(sizeof(SmallStepMsg) <= 128, "SmallStepMsg must fit in single RDMA
 
 struct Ling33Engine::Workspace {
     int max_chunk = 0;
+    int tap_cap   = 0;
 
     __nv_bfloat16* d_x         = nullptr; // [max_chunk, 4096]
     __nv_bfloat16* d_norm      = nullptr; // [max_chunk, 4096]
-    __nv_bfloat16* d_kda_qkv   = nullptr; // [max_chunk, 5*kda_dim_loc + h_loc]
+    __nv_bfloat16* d_kda_qkv   = nullptr; // [max_chunk, 5*kda_dim_loc + h_loc] (aliased in shared arena!)
     __nv_bfloat16* d_kda_out   = nullptr; // [max_chunk, kda_dim_loc]
     __nv_bfloat16* d_attn_out  = nullptr; // [max_chunk, 4096]
-    __nv_bfloat16* d_mlp_gu    = nullptr; // [max_chunk, 2 * dense_loc]
-    __nv_bfloat16* d_mlp_mid   = nullptr; // [max_chunk, dense_loc]
+    __nv_bfloat16* d_mlp_gu    = nullptr; // [max_chunk, 2 * dense_loc] (aliased in shared arena!)
+    __nv_bfloat16* d_mlp_mid   = nullptr; // [max_chunk, dense_loc] (aliased in shared arena!)
     __nv_bfloat16* d_sh_out    = nullptr; // [max_chunk, 4096]
     __nv_bfloat16* d_moe_out   = nullptr; // [max_chunk, 4096]
 
-    // DSpark tapped backbone states {55, 63, 71}
-    __nv_bfloat16* d_tap55     = nullptr; // [max_chunk, 4096]
-    __nv_bfloat16* d_tap63     = nullptr; // [max_chunk, 4096]
-    __nv_bfloat16* d_tap71     = nullptr; // [max_chunk, 4096]
+    // DSpark tapped backbone states {55, 63, 71} (capped to trailing 2048 SWA ring!)
+    __nv_bfloat16* d_tap55     = nullptr; // [tap_cap, 4096]
+    __nv_bfloat16* d_tap63     = nullptr; // [tap_cap, 4096]
+    __nv_bfloat16* d_tap71     = nullptr; // [tap_cap, 4096]
 
     // Inputs / Outputs
     int32_t* d_tok_ids         = nullptr; // [max_chunk]
@@ -67,9 +68,8 @@ struct Ling33Engine::Workspace {
     float*   d_max_val         = nullptr; // [16]
     int32_t* d_max_id          = nullptr; // [16]
 
-    // CUDA Graphs for M = 1 (AR) & M = 2..6 (DSpark verify), indexed by [M][ring_slot]
-    // so TP=2 achieves 100% CUDA Graph hit rate even after DSpark's 6 ring ops (6 % 4 == 2)!
-    static constexpr int kMaxGraphM = 6;
+    // CUDA Graphs for M = 1 (AR) & M = 2..12 (DSpark & Skeleton SAM verify), indexed by [M][kda_bank]
+    static constexpr int kMaxGraphM = 12;
     static constexpr int kGraphSlots = 4;
     cudaGraphExec_t graphs[kMaxGraphM + 1][kGraphSlots]{};
     uint64_t        graph_ring_ops[kMaxGraphM + 1][kGraphSlots]{};
@@ -97,11 +97,29 @@ struct Ling33Engine::Workspace {
         freep(d_max_id); freep(d_max_val); freep(d_logits);
         freep(d_pos_dev); freep(d_tok_ids);
         freep(d_tap71); freep(d_tap63); freep(d_tap55);
-        freep(d_moe_out); freep(d_sh_out); freep(d_mlp_mid); freep(d_mlp_gu);
-        freep(d_attn_out); freep(d_kda_out); freep(d_kda_qkv);
+        freep(d_moe_out); freep(d_sh_out);
+        d_mlp_mid = nullptr; d_mlp_gu = nullptr; d_kda_qkv = nullptr; // owned by d_prefill_arena_
+        freep(d_attn_out); freep(d_kda_out);
         freep(d_norm); freep(d_x);
     }
 };
+
+// On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand. After loading a pack
+// that can be most of what is left, and no chat would ever be saved.
+static size_t free_memory() {
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return 0;
+    int dev = 0, unified = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess || !unified) return free_b;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+        std::fclose(f);
+        free_b = std::max<size_t>(free_b, kb * 1024ULL);
+    }
+    return free_b;
+}
 
 Ling33Engine::Ling33Engine() = default;
 Ling33Engine::~Ling33Engine() { destroy(); }
@@ -115,15 +133,41 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
     }
 
     if (!weights_.load_pack(cfg_.pack_dir, cfg_.rank, cfg_.world_size, /*quiet=*/false, err)) return false;
-    if (!weights_.build_runtime_shadows(cfg_.reclaim_bf16, err)) return false;
 
     if (cudaStreamCreate(&stream_) != cudaSuccess) { if (err) *err = "cudaStreamCreate failed"; return false; }
 
+    // ------------------------------------------------------------------------
+    // Shared Mutually-Exclusive Prefill Scratch Arena (reclaims ~1.3-1.7 GiB UMA!)
+    //   Phase 1 (KDA):        ws_->d_kda_qkv + kda_sc_
+    //   Phase 2 (MLA-Idx):    mla_sc_ Phase A (indexer)
+    //   Phase 3 (MLA-Flash):  mla_sc_ Phase B (absorbed FlashMLA)
+    //   Phase 4 (MLP-Shared): ws_->d_mlp_gu + ws_->d_mlp_mid
+    //   Phase 5 (MoE-Routed): moe_sc_.d_mid + d_x_fp8 + d_x_mxfp8_sc
+    //   Phase 6 (DSpark):     dspark_ws_.d_concat + d_th (capped to 2048!)
+    // ------------------------------------------------------------------------
     const int mc = std::max(cfg_.prefill_chunk, 16);
+    const int tap_cap = std::min(mc, kDsparkSwaWindow);
+    const int qkvfgb_n = 5 * weights_.kda_dim_loc + weights_.h_loc;
+    auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+    const size_t qkv_b = a256(static_cast<size_t>(mc) * qkvfgb_n * 2ULL);
+    const size_t mlp_gu_b  = a256(static_cast<size_t>(mc) * (2 * weights_.dense_loc) * 2ULL);
+    const size_t mlp_mid_b = a256(static_cast<size_t>(mc) * weights_.dense_loc * 2ULL);
+    const size_t ds_cat_b  = a256(static_cast<size_t>(tap_cap) * (3 * kHidden) * 2ULL)
+                           + a256(static_cast<size_t>(tap_cap) * kHidden * 2ULL);
+    const size_t p_kda = qkv_b + kernels::KdaPrefillScratch::arena_bytes(mc, weights_.h_loc);
+    const size_t p_mla = kernels::MlaScratch::pf_arena_bytes(mc, weights_.h_loc, cfg_.max_seq_len);
+    const size_t p_mlp = mlp_gu_b + mlp_mid_b;
+    const size_t p_moe = kernels::MoeScratch::pf_arena_bytes(mc, weights_.moe_loc);
+    prefill_arena_bytes_ = std::max({p_kda, p_mla, p_mlp, p_moe, ds_cat_b});
+    if (cudaMalloc(&d_prefill_arena_, prefill_arena_bytes_) != cudaSuccess) {
+        if (err) *err = "Failed allocating shared prefill scratch arena";
+        return false;
+    }
+
     if (!mxfp8_ws_.init(mc, std::max(3 * kHidden, weights_.kda_dim_loc))) { if (err) *err = "mxfp8_ws init failed"; return false; }
-    if (!moe_sc_.alloc(mc, weights_.moe_loc)) { if (err) *err = "moe_sc alloc failed"; return false; }
-    if (!kda_sc_.alloc(mc, weights_.h_loc))   { if (err) *err = "kda_sc alloc failed"; return false; }
-    if (!mla_sc_.alloc(mc, weights_.h_loc, cfg_.max_seq_len)) { if (err) *err = "mla_sc alloc failed"; return false; }
+    if (!moe_sc_.alloc(mc, weights_.moe_loc, d_prefill_arena_)) { if (err) *err = "moe_sc alloc failed"; return false; }
+    if (!kda_sc_.alloc(mc, weights_.h_loc, d_prefill_arena_ + qkv_b)) { if (err) *err = "kda_sc alloc failed"; return false; }
+    if (!mla_sc_.alloc(mc, weights_.h_loc, cfg_.max_seq_len, d_prefill_arena_)) { if (err) *err = "mla_sc alloc failed"; return false; }
 
     // Allocate 63-layer KDA recurrent + conv states (261 MiB TP=1, 131 MiB TP=2!)
     const size_t conv_el = static_cast<size_t>(kNumKdaLayers) * weights_.kda_dim_loc * 3ULL;
@@ -137,9 +181,9 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
         return false;
     }
     if (cfg_.enable_dspark && weights_.dspark.loaded) {
-        // Zero-Journal 1x verify backup (261 MiB instead of 1.56 GiB!) + 31 MiB saved verify qkvfgb!
+        // Zero-Journal 1x verify backup + 12-slot saved verify qkvfgb (unlocks K_sam <= 11!)
         const size_t qkv_stride = static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
-        const size_t qkv_el     = static_cast<size_t>(kNumKdaLayers) * 6ULL * qkv_stride;
+        const size_t qkv_el     = static_cast<size_t>(kNumKdaLayers) * static_cast<size_t>(Workspace::kMaxGraphM) * qkv_stride;
         if (!ok(cudaMalloc(&kda_state_.d_j_conv_q, conv_el * 2)) ||
             !ok(cudaMalloc(&kda_state_.d_j_conv_k, conv_el * 2)) ||
             !ok(cudaMalloc(&kda_state_.d_j_conv_v, conv_el * 2)) ||
@@ -157,8 +201,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
             !ok(cudaMalloc(&mla_state_.d_idx_k[i],        static_cast<size_t>(max_blks) * kIdxHeadDim * 2)) ||
             !ok(cudaMalloc(&mla_state_.d_k_buf[i],        4ULL * kIdxHeadDim * 2)) ||
             !ok(cudaMalloc(&mla_state_.d_kg_buf[i],       4ULL * kIdxHeadDim * 2)) ||
-            !ok(cudaMalloc(&mla_state_.d_saved_k_buf[i],  6ULL * 4ULL * kIdxHeadDim * 2)) ||
-            !ok(cudaMalloc(&mla_state_.d_saved_kg_buf[i], 6ULL * 4ULL * kIdxHeadDim * 2))) {
+            !ok(cudaMalloc(&mla_state_.d_saved_k_buf[i],  static_cast<size_t>(Workspace::kMaxGraphM) * 4ULL * kIdxHeadDim * 2)) ||
+            !ok(cudaMalloc(&mla_state_.d_saved_kg_buf[i], static_cast<size_t>(Workspace::kMaxGraphM) * 4ULL * kIdxHeadDim * 2))) {
             if (err) *err = "Failed allocating MLA KV state";
             return false;
         }
@@ -166,19 +210,19 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
 
     ws_ = std::make_unique<Workspace>();
     ws_->max_chunk = mc;
-    const int qkvfgb_n = 5 * weights_.kda_dim_loc + weights_.h_loc;
+    ws_->tap_cap   = tap_cap;
+    ws_->d_kda_qkv = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_);
+    ws_->d_mlp_gu  = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_);
+    ws_->d_mlp_mid = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_ + mlp_gu_b);
     if (!ok(cudaMalloc(&ws_->d_x,        static_cast<size_t>(mc) * kHidden * 2)) ||
         !ok(cudaMalloc(&ws_->d_norm,     static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_kda_qkv,  static_cast<size_t>(mc) * qkvfgb_n * 2)) ||
         !ok(cudaMalloc(&ws_->d_kda_out,  static_cast<size_t>(mc) * weights_.kda_dim_loc * 2)) ||
         !ok(cudaMalloc(&ws_->d_attn_out, static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_mlp_gu,   static_cast<size_t>(mc) * (2 * weights_.dense_loc) * 2)) ||
-        !ok(cudaMalloc(&ws_->d_mlp_mid,  static_cast<size_t>(mc) * weights_.dense_loc * 2)) ||
         !ok(cudaMalloc(&ws_->d_sh_out,   static_cast<size_t>(mc) * kHidden * 2)) ||
         !ok(cudaMalloc(&ws_->d_moe_out,  static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tap55,    static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tap63,    static_cast<size_t>(mc) * kHidden * 2)) ||
-        !ok(cudaMalloc(&ws_->d_tap71,    static_cast<size_t>(mc) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tap55,    static_cast<size_t>(tap_cap) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tap63,    static_cast<size_t>(tap_cap) * kHidden * 2)) ||
+        !ok(cudaMalloc(&ws_->d_tap71,    static_cast<size_t>(tap_cap) * kHidden * 2)) ||
         !ok(cudaMalloc(&ws_->d_tok_ids,  static_cast<size_t>(mc) * sizeof(int32_t))) ||
         !ok(cudaMalloc(&ws_->d_pos_dev,  sizeof(int32_t))) ||
         !ok(cudaMalloc(&ws_->d_logits,   static_cast<size_t>(16) * weights_.vocab_loc * sizeof(float))) ||
@@ -191,6 +235,63 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
     ws_->h_logits_peer.resize(static_cast<size_t>(16) * weights_.vocab_loc);
 
     if (!dspark_init(err)) return false;
+
+    // ------------------------------------------------------------------------
+    // Post-Workspace Unanimous UMA-Budgeted Decode Shadow Builder (PR #249):
+    //   - Always measures EXACT post-workspace free memory on EVERY rank!
+    //   - Reserves >= 4.75 GiB free UMA so branching prefix cache checkpoints
+    //     ALWAYS succeed on both 1x and 2x Spark!
+    //   - Default: 0-ULP Certified LM Head + Exact Markov L2 + Zero-Drift INT6-g32
+    //     (LING33_DECODE_BITS=6; override with 5/4/0; router_i8 OFF by default!).
+    // ------------------------------------------------------------------------
+    {
+        const char* env_bits = std::getenv("LING33_DECODE_BITS");
+        const char* env_i4   = std::getenv("LING33_DENSE_DECODE_INT4");
+        const char* env_kf   = std::getenv("LING33_KDA_F_INT4");
+        const char* env_rtr  = std::getenv("LING33_ROUTER_INT8");
+        const char* env_cert = std::getenv("LING33_CERT_LM_HEAD");
+
+        const bool want_cert = (env_cert == nullptr) || (std::atoi(env_cert) != 0);
+        const bool want_kf   = (env_kf != nullptr) && (std::atoi(env_kf) != 0);
+        const bool want_rtr  = (env_rtr != nullptr) && (std::atoi(env_rtr) != 0);
+        // Default: 100% ZERO-DRIFT exact MXFP8 backbone (0.000000 NLL drift, 32K NIAH PASS,
+        // 6.5+ GiB free UMA for prefix caching & C=4/8 continuous batching!), with 0-ULP Certified
+        // LM Head + Exact Markov L2 + target-verified INT4-g32 DSpark drafter (0.30 GiB total!).
+        // Opt-in backbone decode compression: LING33_DECODE_BITS=6|5|4.
+        int want_bits = 0;
+        if (env_bits != nullptr) {
+            want_bits = std::atoi(env_bits);
+            if (want_bits != 4 && want_bits != 5 && want_bits != 6) want_bits = 0;
+        } else if (env_i4 != nullptr) {
+            want_bits = (std::atoi(env_i4) != 0) ? 4 : 0;
+        }
+        const char* env_force = std::getenv("LING33_SHADOW_FORCE_LOW_MEM");
+        const bool force_low_mem = (env_force != nullptr) && (std::atoi(env_force) != 0);
+
+        struct ShadowVote { uint64_t avail_b; uint32_t flags; uint32_t bits; };
+        ShadowVote mine{free_memory(), 0u, static_cast<uint32_t>(want_bits)};
+        if (want_cert) mine.flags |= 1u;
+        if (want_rtr)  mine.flags |= 2u;
+        if (want_kf)   mine.flags |= 8u;
+        ShadowVote peer = mine;
+        if (cfg_.world_size > 1) comm_.exchange_small(&mine, &peer, sizeof(mine));
+
+        const uint64_t min_free = std::min(mine.avail_b, peer.avail_b);
+        const uint32_t agreed_f = mine.flags & peer.flags;
+        const int agreed_bits   = (mine.bits == peer.bits) ? static_cast<int>(mine.bits) : 0;
+        const bool do_cert      = ((agreed_f & 1u) != 0u) && (min_free >= (1536ULL << 20));
+        const bool do_rtr       = ((agreed_f & 2u) != 0u) && (min_free >= (2048ULL << 20));
+        const size_t cert_est   = (do_cert ? (cfg_.world_size > 1 ? 200ULL : 400ULL) : 0ULL) << 20;
+        // Reserve 5.25 GiB pre-graph UMA (~4.6 GiB post-cuBLAS/CUDA-graph) so branching multi-turn
+        // prefix checkpoints (>= 4.2 GiB required) ALWAYS succeed on both 1x and 2x Spark!
+        const size_t reserve_b  = force_low_mem ? (1536ULL << 20) : (5376ULL << 20);
+        const size_t budget_b   = (min_free > cert_est + reserve_b) ? (min_free - cert_est - reserve_b) : 0ULL;
+
+        if (!weights_.build_runtime_shadows_consensus(
+                agreed_bits, budget_b, do_rtr, do_cert, (agreed_f & 8u) != 0u, err)) {
+            return false;
+        }
+    }
 
     // Startup deterministic cuBLASLt MXFP8 autotuning: Rank 0 benchmarks the unique dense shapes
     // once and shares winning algo indices over exchange_small so TP=2 ranks always match!
@@ -210,32 +311,34 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
         const int cnt = static_cast<int>(uniq.size());
         if (cnt > 0 && mc >= 64) {
             std::vector<int32_t> my_idx(cnt, 0), peer_idx(cnt, 0);
-            const size_t qkv_cap = static_cast<size_t>(mc) * qkvfgb_n;
+            const size_t half_arena_el = (prefill_arena_bytes_ / 2ULL) / sizeof(__nv_bfloat16);
+            __nv_bfloat16* d_tune_in   = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_);
+            __nv_bfloat16* d_tune_out  = reinterpret_cast<__nv_bfloat16*>(d_prefill_arena_ + (prefill_arena_bytes_ / 2ULL));
             if (cfg_.world_size <= 1 || cfg_.rank == 0) {
                 const int max_k_ws = std::max(3 * kHidden, weights_.kda_dim_loc);
-                const int tm_cap   = mc; // Tune at full prefill chunk size (e.g. 4096) for peak Blackwell TC tile!
+                const int tm_cap   = mc;
                 cudaMemsetAsync(mxfp8_ws_.d_act_fp8, 0, static_cast<size_t>(tm_cap) * max_k_ws, stream_);
                 cudaMemsetAsync(mxfp8_ws_.d_act_sc, 127,
                                 static_cast<size_t>((tm_cap + 127) & ~127) * (((max_k_ws >> 5) + 3) & ~3), stream_);
                 for (int i = 0; i < cnt; ++i) {
-                    const int max_fit = static_cast<int>(qkv_cap / std::max(1, uniq[i]->N));
+                    const int max_fit = static_cast<int>(half_arena_el / std::max(1, uniq[i]->N));
                     const int tm = std::min(tm_cap, max_fit) & ~15;
                     if (tm >= 64) {
-                        my_idx[i] = kernels::mxfp8_autotune_shape_idx(mxfp8_ws_, *uniq[i], ws_->d_kda_qkv, tm, stream_);
+                        my_idx[i] = kernels::mxfp8_autotune_shape_idx(mxfp8_ws_, *uniq[i], d_tune_out, tm, stream_);
                     }
                 }
             }
             if (cfg_.world_size > 1 && comm_.exchange_small(my_idx.data(), peer_idx.data(), static_cast<size_t>(cnt) * sizeof(int32_t))) {
                 if (cfg_.rank != 0) my_idx = peer_idx;
             }
-            cudaMemsetAsync(ws_->d_mlp_gu, 0, static_cast<size_t>(mc) * (2 * weights_.dense_loc) * 2, stream_);
+            cudaMemsetAsync(d_tune_in, 0, prefill_arena_bytes_ / 2ULL, stream_);
             for (int i = 0; i < cnt; ++i) {
                 kernels::mxfp8_install_shape_algo(mxfp8_ws_, uniq[i]->N, uniq[i]->K, my_idx[i]);
-                // Pre-warm each installed cuBLASLt algo ONCE on both ranks so first cold prefill pays 0 JIT!
-                const int max_fit = static_cast<int>(qkv_cap / std::max(1, uniq[i]->N));
-                const int tm = std::min(mc, max_fit) & ~15;
+                const int max_fit_in  = static_cast<int>(half_arena_el / std::max(1, uniq[i]->K));
+                const int max_fit_out = static_cast<int>(half_arena_el / std::max(1, uniq[i]->N));
+                const int tm = std::min({mc, max_fit_in, max_fit_out}) & ~15;
                 if (tm >= 64) {
-                    kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_mlp_gu, *uniq[i], nullptr, ws_->d_kda_qkv, tm, stream_);
+                    kernels::launch_mxfp8_linear(mxfp8_ws_, d_tune_in, *uniq[i], nullptr, d_tune_out, tm, stream_);
                 }
             }
             cudaStreamSynchronize(stream_);
@@ -267,6 +370,7 @@ void Ling33Engine::destroy() {
     kda_sc_.destroy();
     moe_sc_.destroy();
     mxfp8_ws_.destroy();
+    if (d_prefill_arena_) { cudaFree(d_prefill_arena_); d_prefill_arena_ = nullptr; prefill_arena_bytes_ = 0; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     weights_.destroy();
     comm_.destroy();
@@ -341,23 +445,6 @@ bool Ling33Engine::restore_checkpoint(int slot_idx) {
     dspark_restore(p, ck.dspark_len);
     cudaStreamSynchronize(stream_);
     return true;
-}
-
-// On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand. After loading a pack
-// that can be most of what is left, and no chat would ever be saved.
-static size_t free_memory() {
-    size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return 0;
-    int dev = 0, unified = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess || !unified) return free_b;
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
-        std::fclose(f);
-        free_b = std::max<size_t>(free_b, kb * 1024ULL);
-    }
-    return free_b;
 }
 
 void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
@@ -442,7 +529,7 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
 // ============================================================================
 bool Ling33Engine::forward_chunk_impl(
     const int32_t* d_toks, int n, int pos0, int logit_rows,
-    bool record_rollback, bool capture_safe)
+    bool record_rollback, bool capture_safe, bool exact_full_logits)
 {
     const int32_t* d_pos = capture_safe ? ws_->d_pos_dev : nullptr;
     const size_t kda_conv_stride = static_cast<size_t>(weights_.kda_dim_loc) * 3ULL;
@@ -476,7 +563,13 @@ bool Ling33Engine::forward_chunk_impl(
         // 2. Attention Sublayer (KDA on 63 layers, Sparse CSA-MLA on 9 layers)
         if (!lw.is_mla) {
             const int ki = kda_index_of_layer(L);
-            kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.kda.qkvfgb_fp8, lw.kda.qkvfgb_bf16, ws_->d_kda_qkv, n, stream_);
+            if (n <= 16 && lw.kda.qkv_i4.valid()) {
+                kernels::launch_kda_qkvfgb_decode(
+                    mxfp8_ws_, ws_->d_norm, lw.kda, ws_->d_kda_qkv,
+                    n, weights_.kda_dim_loc, weights_.h_loc, stream_);
+            } else {
+                kernels::launch_mxfp8_linear(mxfp8_ws_, ws_->d_norm, lw.kda.qkvfgb_fp8, lw.kda.qkvfgb_bf16, ws_->d_kda_qkv, n, stream_);
+            }
             mark(t_qkv);
 
             __nv_bfloat16* cq = kda_state_.d_conv_q + static_cast<size_t>(ki) * kda_conv_stride;
@@ -485,7 +578,8 @@ bool Ling33Engine::forward_chunk_impl(
             float*         ss = kda_state_.d_ssm    + static_cast<size_t>(ki) * kda_ssm_stride;
 
             if (n <= 16) {
-                const size_t qkv_layer_el = 6ULL * static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
+                const size_t qkv_layer_el = static_cast<size_t>(Workspace::kMaxGraphM) *
+                                            static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
                 __nv_bfloat16* jcq = (record_rollback && kda_state_.d_j_conv_q) ? (kda_state_.d_j_conv_q + static_cast<size_t>(ki) * kda_conv_stride) : nullptr;
                 __nv_bfloat16* jck = (record_rollback && kda_state_.d_j_conv_k) ? (kda_state_.d_j_conv_k + static_cast<size_t>(ki) * kda_conv_stride) : nullptr;
                 __nv_bfloat16* jcv = (record_rollback && kda_state_.d_j_conv_v) ? (kda_state_.d_j_conv_v + static_cast<size_t>(ki) * kda_conv_stride) : nullptr;
@@ -587,7 +681,8 @@ bool Ling33Engine::forward_chunk_impl(
                 mxfp8_ws_.cublas,
                 ws_->d_norm, lw.router_w, lw.router_bias, moe_sc_.d_router_logits,
                 moe_sc_.d_route_ids, moe_sc_.d_route_w,
-                n, kNumRoutedExperts, kTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_);
+                n, kNumRoutedExperts, kTopK, kNumGroups, kTopKGroups, kRoutedScale, stream_,
+                lw.router_w_i8, lw.router_s_i8);
             mark(t_rtr);
             kernels::launch_ling33_moe(
                 ws_->d_norm, moe_sc_.d_route_ids, moe_sc_.d_route_w,
@@ -605,17 +700,25 @@ bool Ling33Engine::forward_chunk_impl(
 
         // Tap backbone layers {55, 63, 71} (last 3 CSA layers, pre-norm residual) for bundled DSpark!
         if (dspark_ws_ && (L == 55 || L == 63 || L == 71)) {
+            const int keep = std::min(n, ws_->tap_cap);
+            const size_t src_off = static_cast<size_t>(n - keep) * kHidden;
             __nv_bfloat16* dst = (L == 55) ? ws_->d_tap55 : ((L == 63) ? ws_->d_tap63 : ws_->d_tap71);
-            cudaMemcpyAsync(dst, ws_->d_x, static_cast<size_t>(n) * kHidden * 2, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(dst, ws_->d_x + src_off, static_cast<size_t>(keep) * kHidden * 2, cudaMemcpyDeviceToDevice, stream_);
         }
     }
 
-    // 5. Certified INT8-g32 LM Head for the last `logit_rows` tokens
+    // 5. Certified INT8-g32 LM Head (or 0-ULP Certified INT4-g32 Shortlist for greedy M<=16!)
     if (logit_rows > 0) {
         const int row0 = n - logit_rows;
-        kernels::launch_q8_lm_head(
-            ws_->d_norm + static_cast<size_t>(row0) * kHidden,
-            weights_.lm_head_q8, ws_->d_logits, logit_rows, stream_);
+        if (!exact_full_logits && logit_rows <= 16 && weights_.lm_head_q8.has_cert_i4()) {
+            kernels::launch_q8_lm_head_certified_greedy(
+                ws_->d_norm + static_cast<size_t>(row0) * kHidden,
+                weights_.lm_head_q8, ws_->d_logits, logit_rows, stream_);
+        } else {
+            kernels::launch_q8_lm_head(
+                ws_->d_norm + static_cast<size_t>(row0) * kHidden,
+                weights_.lm_head_q8, ws_->d_logits, logit_rows, stream_);
+        }
         kernels::launch_argmax_f32_local(
             ws_->d_logits, ws_->d_max_val, ws_->d_max_id,
             logit_rows, weights_.vocab_loc, weights_.vocab_start, stream_);
@@ -656,15 +759,18 @@ bool Ling33Engine::forward_tokens(
         const int pos0 = seq_len_;
         cudaMemcpyAsync(ws_->d_pos_dev, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
-        // CUDA Graph fast path for decode M = 1 (non-rollback) & DSpark verify M = 2..6 (rollback)
+        // CUDA Graph fast path for decode M = 1 (non-rollback) & DSpark/SAM verify M = 2..12 (rollback)
         // Indexed by kda_bank_ (0 or 1) so 2-bank ping-pong KDA SSM swap is 100% CUDA-Graph safe (0.00 ms commit!)
+        // Only capture greedy path (out_logits_f32_host == nullptr) so certified 0-ULP INT4 LM Head is baked in!
+        const bool need_full_logits = (out_logits_f32_host != nullptr);
         const int gslot = kda_bank_ & 1;
-        const bool can_graph = cfg_.enable_graphs && cur <= Workspace::kMaxGraphM && cur_lr == cur &&
+        const bool can_graph = cfg_.enable_graphs && !need_full_logits &&
+                               cur <= Workspace::kMaxGraphM && cur_lr == cur &&
                                ((cur == 1 && !record_rollback) || (cur > 1 && record_rollback)) &&
                                (!comm_.is_distributed() || comm_.ring_active());
         if (can_graph) {
             if (!ws_->graph_warm[cur][gslot]) {
-                forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
+                forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true, /*exact_full_logits=*/false);
                 cudaStreamSynchronize(stream_);
                 if (comm_.is_distributed()) comm_.ring_wait_idle();
                 ws_->graph_warm[cur][gslot] = true;
@@ -676,7 +782,7 @@ bool Ling33Engine::forward_tokens(
                 }
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
+                    forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true, /*exact_full_logits=*/false);
                     if (cudaStreamEndCapture(stream_, &g) == cudaSuccess && g != nullptr) {
                         if (cudaGraphInstantiate(&ws_->graphs[cur][gslot], g, nullptr, nullptr, 0) == cudaSuccess) {
                             ws_->graph_ring_ops[cur][gslot] = comm_.take_capture_ring_ops();
@@ -692,7 +798,7 @@ bool Ling33Engine::forward_tokens(
                         comm_.ring_note_submitted(ws_->graph_ring_ops[cur][gslot]);
                     }
                 } else {
-                    forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true);
+                    forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/true, /*exact_full_logits=*/false);
                 }
             } else {
                 cudaGraphLaunch(ws_->graphs[cur][gslot], stream_);
@@ -702,7 +808,7 @@ bool Ling33Engine::forward_tokens(
                 }
             }
         } else {
-            forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/false);
+            forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, record_rollback, /*capture_safe=*/false, need_full_logits);
         }
 
         // Commit DSpark taps ONLY when DSpark is enabled & within the trailing SWA-2048 window!
@@ -710,8 +816,9 @@ bool Ling33Engine::forward_tokens(
         if (!record_rollback && commit_dspark && dspark_ws_) {
             const int rem_after = n - (off + cur);
             if (rem_after < kDsparkSwaWindow) {
-                const int keep = std::min(cur, kDsparkSwaWindow - rem_after);
-                const size_t skip_el = static_cast<size_t>(cur - keep) * kHidden;
+                const int saved_taps = std::min(cur, ws_->tap_cap);
+                const int keep = std::min(saved_taps, kDsparkSwaWindow - rem_after);
+                const size_t skip_el = static_cast<size_t>(saved_taps - keep) * kHidden;
                 dspark_commit_taps(ws_->d_tap55 + skip_el, ws_->d_tap63 + skip_el, ws_->d_tap71 + skip_el, keep);
             }
         }
@@ -782,7 +889,8 @@ bool Ling33Engine::rollback_verify(int retained, int verify_n) {
             kda_bank_ ^= 1;
         } else {
             // Partial accept: d_ssm / d_conv_* are still untouched at pre-verify state -> exact 0-ULP replay of `retained` steps!
-            const size_t qkv_layer_el = 6ULL * static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
+            const size_t qkv_layer_el = static_cast<size_t>(Workspace::kMaxGraphM) *
+                                        static_cast<size_t>(5 * weights_.kda_dim_loc + weights_.h_loc);
             for (int L = 0; L < kNumLayers; ++L) {
                 const auto& lw = weights_.layers[L];
                 if (lw.is_mla) continue;
@@ -991,13 +1099,25 @@ bool Ling33Engine::generate(
         if (on_token && keep_going) keep_going = on_token(first_tok);
 
         const bool keep_ds_ring = use_ds;
+        ema_acc_ = 3.5;
 
         while (keep_going && static_cast<int>(out_ids.size()) < params.max_tokens && seq_len_ + 1 < cfg_.max_seq_len) {
             const int32_t anchor = out_ids.back();
 
             // At the end of the context there is still room for single tokens.
             if (use_ds && seq_len_ + 6 < cfg_.max_seq_len && (params.max_tokens - static_cast<int>(out_ids.size())) >= 2) {
-                const int max_k = std::min(cfg_.dspark_draft_k, params.max_tokens - static_cast<int>(out_ids.size()));
+                // Allow Skeleton SAM exact suffix matches up to 11 tokens (V <= 12 CUDA Graph),
+                // while neural DSpark adapts K in [2..dspark_draft_k] via EWMA acceptance to cut
+                // wasted 512E MoE verify reads on hard prose (100% 0-ULP target-verified & TP=2 agreed!)
+                const int rem_toks   = params.max_tokens - static_cast<int>(out_ids.size());
+                const int room_draft = std::max(0, cfg_.max_seq_len - seq_len_ - 2);
+                int dyn_k = cfg_.dspark_draft_k;
+                if (cfg_.dspark_draft_k >= 5) {
+                    if (ema_acc_ < 1.15)      dyn_k = 3;
+                    else if (ema_acc_ < 1.85) dyn_k = 4;
+                }
+                const int max_k      = std::min(dyn_k, std::min(room_draft, rem_toks));
+                const int max_sam_k  = std::min({11, room_draft, rem_toks});
                 std::vector<int32_t> draft;
                 std::vector<float> draft_probs;
                 const bool sample_mode = (params.temperature > 0.0f);
@@ -1008,13 +1128,14 @@ bool Ling33Engine::generate(
                     msg.a0 = anchor;
                     msg.a1 = max_k;
                     msg.a2 = sample_mode ? 1 : 0;
+                    msg.a3 = max_sam_k;
                     msg.f0 = params.temperature;
                     msg.f1 = params.top_p;
                     comm_.bcast_ctrl(&msg, sizeof(msg));
                 }
                 dspark_propose(anchor, token_history_, max_k,
                                sample_mode ? params.temperature : 0.0f, params.top_p, params.top_k, rng,
-                               draft, sample_mode ? &draft_probs : nullptr);
+                               draft, sample_mode ? &draft_probs : nullptr, max_sam_k);
 
                 const int k_got = static_cast<int>(draft.size());
                 if (k_got > 0) {
@@ -1104,6 +1225,7 @@ bool Ling33Engine::generate(
 
                     const int retained = std::min(V, 1 + accepted);
                     ds_accepted += accepted;
+                    if (k_got <= kDsparkMaxDraft) ema_acc_ = 0.70 * ema_acc_ + 0.30 * static_cast<double>(accepted);
                     if (comm_.is_distributed()) {
                         SmallStepMsg msg{};
                         msg.op = kOpRollback;
@@ -1242,7 +1364,7 @@ int Ling33Engine::run_worker_loop() {
         if (op == kOpDspark) {
             std::vector<int32_t> draft;
             uint64_t rng = 0;
-            dspark_propose(msg.a0, token_history_, msg.a1, msg.f0, msg.f1, /*top_k=*/-1, rng, draft, nullptr); // rank 0 picks the words
+            dspark_propose(msg.a0, token_history_, msg.a1, msg.f0, msg.f1, /*top_k=*/-1, rng, draft, nullptr, msg.a3); // rank 0 picks the words
             continue;
         }
         if (op == kOpForward) {

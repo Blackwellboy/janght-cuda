@@ -179,7 +179,8 @@ public:
         int draft_k,
         float temperature, float top_p, int top_k, uint64_t& rng_state,
         std::vector<int32_t>& out_draft_toks,
-        std::vector<float>* out_draft_probs = nullptr);
+        std::vector<float>* out_draft_probs = nullptr,
+        int sam_max_k = -1);
 
 private:
     EngineConfig     cfg_;
@@ -198,6 +199,9 @@ private:
     int                  live_last_logits_len_ = -1;
 
     cudaStream_t     stream_ = nullptr;
+    uint8_t*         d_prefill_arena_ = nullptr;
+    size_t           prefill_arena_bytes_ = 0;
+    double           ema_acc_ = 3.5;
     kernels::Mxfp8Workspace    mxfp8_ws_;
     kernels::MoeScratch        moe_sc_;
     kernels::KdaPrefillScratch kda_sc_;
@@ -217,7 +221,7 @@ private:
     void save_checkpoint_current(const float* last_logits_opt);
 
     bool forward_chunk_impl(const int32_t* d_toks, int n, int pos0, int logit_rows,
-                            bool record_rollback, bool capture_safe);
+                            bool record_rollback, bool capture_safe, bool exact_full_logits = true);
 };
 
 } // namespace ling33

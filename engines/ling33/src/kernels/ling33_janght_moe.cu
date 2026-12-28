@@ -3162,7 +3162,21 @@ void dispatch_pf_mxfp8_jangh(
 
 } // namespace
 
-bool MoeScratch::alloc(int max_m, int moe_loc) {
+size_t MoeScratch::pf_arena_bytes(int max_m, int moe_loc) {
+    auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+    const size_t mp        = static_cast<size_t>(max_m) * kTopK;
+    const size_t mid_sz    = a256(mp * moe_loc * sizeof(__nv_bfloat16));
+    const size_t gu_fp8_sz = 2ULL * mp * kHidden;
+    const size_t dn_x_sz   = (mp * moe_loc + 4095ULL) & ~4095ULL;
+    const size_t dn_out_sz = (max_m <= 256)
+        ? (mp * kHidden * sizeof(__nv_bfloat16) + 4096ULL)
+        : (mp * kHidden + mp * (kHidden >> 5) + 4096ULL);
+    const size_t fp8_sz    = a256(std::max(gu_fp8_sz, dn_x_sz + dn_out_sz));
+    const size_t sc_sz     = a256(2ULL * mp * (kHidden >> 5));
+    return mid_sz + fp8_sz + sc_sz;
+}
+
+bool MoeScratch::alloc(int max_m, int moe_loc, uint8_t* ext_pf_arena) {
     destroy();
     max_tokens = max_m;
     max_pairs  = max_m * kTopK;
@@ -3200,22 +3214,37 @@ bool MoeScratch::alloc(int max_m, int moe_loc) {
     if (!ok(cudaMalloc(&d_xd_bias,        kDecRoutes * sizeof(float)))) return false;
     if (!ok(cudaMalloc(&d_slot_bf16,      kDecRoutes * kHidden * sizeof(__nv_bfloat16)))) return false;
 
-    if (!ok(cudaMalloc(&d_mid,            static_cast<size_t>(max_pairs) * moe_loc * sizeof(__nv_bfloat16)))) return false;
-
     const size_t gu_fp8_sz = 2ULL * static_cast<size_t>(max_pairs) * kHidden;
     const size_t dn_x_sz   = (static_cast<size_t>(max_pairs) * moe_loc + 4095ULL) & ~4095ULL;
     const size_t dn_out_sz = (max_m <= 256)
         ? (static_cast<size_t>(max_pairs) * kHidden * sizeof(__nv_bfloat16) + 4096ULL)
         : (static_cast<size_t>(max_pairs) * kHidden + static_cast<size_t>(max_pairs) * (kHidden >> 5) + 4096ULL);
     const size_t fp8_sz    = std::max(gu_fp8_sz, dn_x_sz + dn_out_sz);
-    if (!ok(cudaMalloc(&d_x_fp8,          fp8_sz))) return false;
-    if (!ok(cudaMalloc(&d_x_mxfp8_sc,     2ULL * static_cast<size_t>(max_pairs) * (kHidden >> 5)))) return false;
+    const size_t mid_sz    = static_cast<size_t>(max_pairs) * moe_loc * sizeof(__nv_bfloat16);
+    const size_t sc_sz     = 2ULL * static_cast<size_t>(max_pairs) * (kHidden >> 5);
+
+    if (ext_pf_arena) {
+        owns_pf_arena = false;
+        auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+        uint8_t* p = ext_pf_arena;
+        d_mid        = reinterpret_cast<__nv_bfloat16*>(p); p += a256(mid_sz);
+        d_x_fp8      = p;                                   p += a256(fp8_sz);
+        d_x_mxfp8_sc = p;                                   p += a256(sc_sz);
+        return true;
+    }
+
+    owns_pf_arena = true;
+    if (!ok(cudaMalloc(&d_mid,        mid_sz))) return false;
+    if (!ok(cudaMalloc(&d_x_fp8,      fp8_sz))) return false;
+    if (!ok(cudaMalloc(&d_x_mxfp8_sc, sc_sz)))  return false;
     return true;
 }
 
 void MoeScratch::destroy() {
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    freep(d_x_mxfp8_sc); freep(d_x_fp8); freep(d_mid);
+    auto freea = [&](auto*& p) { if (p) { if (owns_pf_arena) cudaFree(p); p = nullptr; } };
+    freea(d_x_mxfp8_sc); freea(d_x_fp8); freea(d_mid);
+    owns_pf_arena = true;
     freep(d_slot_bf16);
     freep(d_xd_bias); freep(d_xd_sc); freep(d_xd_h2);
     freep(d_xu_bias); freep(d_xu_sc); freep(d_xu_h2);

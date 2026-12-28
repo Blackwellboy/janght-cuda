@@ -234,7 +234,7 @@ void k_csa_indexer_pool_blocks(
         const int slot = pos & 3;
         k_tok_buf [slot * 128 + d] = idx_k_tok[static_cast<size_t>(m) * 128 + d];
         kg_tok_buf[slot * 128 + d] = idx_kg   [static_cast<size_t>(m) * 128 + d];
-        if (j_k_buf && m < 6) {
+        if (j_k_buf && m < 12) {
             const size_t jbase = static_cast<size_t>(m) * 4 * 128;
             for (int s = 0; s < 4; ++s) {
                 j_k_buf [jbase + s * 128 + d] = k_tok_buf [s * 128 + d];
@@ -1346,14 +1346,65 @@ void k_mla_apply_head_gate(
 
 } // namespace
 
-bool MlaScratch::alloc(int max_m, int h, int ctx) {
+size_t MlaScratch::pf_arena_bytes(int max_m, int h, int ctx) {
+    auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+    const int max_blks = (ctx + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+    // Phase A (Indexer): writes d_topk_blk (outside arena), then dead before Phase B!
+    const size_t phase_a = a256(static_cast<size_t>(max_m) * kIdxNumHeads * kIdxHeadDim * 2)
+                         + a256(static_cast<size_t>(max_m) * kIdxHeadDim * 2)
+                         + a256(static_cast<size_t>(max_m) * kIdxHeadDim * 2)
+                         + a256(static_cast<size_t>(max_m) * kIdxNumHeads * 4)
+                         + a256(static_cast<size_t>(max_m) * max_blks * 4)
+                         + a256(16ULL * 1024ULL * 1024ULL * sizeof(__nv_bfloat16));
+    // Phase B (Absorbed FlashMLA): runs after Indexer finishes!
+    const size_t phase_b = a256(static_cast<size_t>(max_m) * h * kQkHeadDim * 2)
+                         + a256(static_cast<size_t>(max_m) * h * kKvLoraRank * 2)
+                         + a256(static_cast<size_t>(max_m) * h * kQkRopeDim * 2)
+                         + a256(static_cast<size_t>(max_m) * h * kKvLoraRank * 2)
+                         + a256(static_cast<size_t>(max_m) * h * kVHeadDim * 2);
+    return std::max(phase_a, phase_b);
+}
+
+bool MlaScratch::alloc(int max_m, int h, int ctx, uint8_t* ext_pf_arena) {
     destroy();
     max_tokens = max_m;
     h_loc      = h;
     max_ctx    = ctx;
     const int max_blks = (max_ctx + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
+    idx_gemm_elems = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch for cuBLAS TC indexer scoring!
+
+    // Small persistent buffers (live across Phase A/B & DSpark)
     if (cudaMalloc(&d_qkvg,      static_cast<size_t>(max_m) * (kQLoraRank + kKvLoraRank + kQkRopeDim + h) * 2) != cudaSuccess) return false;
     if (cudaMalloc(&d_q_norm,    static_cast<size_t>(max_m) * kQLoraRank * 2) != cudaSuccess) return false;
+    if (cudaMalloc(&d_topk_blk,  static_cast<size_t>(max_m) * kIdxBudgetBlocks * 4) != cudaSuccess) return false;
+    if (cudaMalloc(&d_split_m,   16ULL * h * kMlaSplitKMax * 4) != cudaSuccess) return false;
+    if (cudaMalloc(&d_split_l,   16ULL * h * kMlaSplitKMax * 4) != cudaSuccess) return false;
+    if (cudaMalloc(&d_split_o,   16ULL * h * kMlaSplitKMax * kKvLoraRank * 4) != cudaSuccess) return false;
+
+    if (ext_pf_arena) {
+        owns_pf_arena = false;
+        auto a256 = [](size_t n) { return (n + 255ULL) & ~255ULL; };
+        // Phase A (Indexer) starts at ext_pf_arena + 0
+        uint8_t* pa = ext_pf_arena;
+        auto take_a = [&](size_t b) -> void* { void* r = pa; pa += a256(b); return r; };
+        d_idx_q      = static_cast<__nv_bfloat16*>(take_a(static_cast<size_t>(max_m) * kIdxNumHeads * kIdxHeadDim * 2));
+        d_idx_k_tok  = static_cast<__nv_bfloat16*>(take_a(static_cast<size_t>(max_m) * kIdxHeadDim * 2));
+        d_idx_kg     = static_cast<__nv_bfloat16*>(take_a(static_cast<size_t>(max_m) * kIdxHeadDim * 2));
+        d_idx_w      = static_cast<float*>(take_a(static_cast<size_t>(max_m) * kIdxNumHeads * 4));
+        d_idx_scores = static_cast<float*>(take_a(static_cast<size_t>(max_m) * max_blks * 4));
+        d_idx_gemm   = static_cast<__nv_bfloat16*>(take_a(idx_gemm_elems * sizeof(__nv_bfloat16)));
+        // Phase B (FlashMLA) aliases ext_pf_arena + 0 (Indexer dead once d_topk_blk written!)
+        uint8_t* pb = ext_pf_arena;
+        auto take_b = [&](size_t b) -> __nv_bfloat16* { auto* r = reinterpret_cast<__nv_bfloat16*>(pb); pb += a256(b); return r; };
+        d_q_full = take_b(static_cast<size_t>(max_m) * h * kQkHeadDim * 2);
+        d_q_abs  = take_b(static_cast<size_t>(max_m) * h * kKvLoraRank * 2);
+        d_q_rope = take_b(static_cast<size_t>(max_m) * h * kQkRopeDim * 2);
+        d_o_lat  = take_b(static_cast<size_t>(max_m) * h * kKvLoraRank * 2);
+        d_o_proj = take_b(static_cast<size_t>(max_m) * h * kVHeadDim * 2);
+        return true;
+    }
+
+    owns_pf_arena = true;
     if (cudaMalloc(&d_q_full,    static_cast<size_t>(max_m) * h * kQkHeadDim * 2) != cudaSuccess) return false;
     if (cudaMalloc(&d_q_abs,     static_cast<size_t>(max_m) * h * kKvLoraRank * 2) != cudaSuccess) return false;
     if (cudaMalloc(&d_q_rope,    static_cast<size_t>(max_m) * h * kQkRopeDim * 2) != cudaSuccess) return false;
@@ -1364,23 +1415,21 @@ bool MlaScratch::alloc(int max_m, int h, int ctx) {
     if (cudaMalloc(&d_idx_kg,    static_cast<size_t>(max_m) * kIdxHeadDim * 2) != cudaSuccess) return false;
     if (cudaMalloc(&d_idx_w,     static_cast<size_t>(max_m) * kIdxNumHeads * 4) != cudaSuccess) return false;
     if (cudaMalloc(&d_idx_scores,static_cast<size_t>(max_m) * max_blks * 4) != cudaSuccess) return false;
-    idx_gemm_elems = 16ULL * 1024ULL * 1024ULL; // 32 MiB BF16 scratch for cuBLAS TC indexer scoring!
     if (cudaMalloc(&d_idx_gemm,  idx_gemm_elems * sizeof(__nv_bfloat16)) != cudaSuccess) return false;
-    if (cudaMalloc(&d_topk_blk,  static_cast<size_t>(max_m) * kIdxBudgetBlocks * 4) != cudaSuccess) return false;
-    if (cudaMalloc(&d_split_m,   16ULL * h * kMlaSplitKMax * 4) != cudaSuccess) return false;
-    if (cudaMalloc(&d_split_l,   16ULL * h * kMlaSplitKMax * 4) != cudaSuccess) return false;
-    if (cudaMalloc(&d_split_o,   16ULL * h * kMlaSplitKMax * kKvLoraRank * 4) != cudaSuccess) return false;
     return true;
 }
 
 void MlaScratch::destroy() {
     auto freep = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    auto freea = [&](auto*& p) { if (p) { if (owns_pf_arena) cudaFree(p); p = nullptr; } };
     freep(d_split_o); freep(d_split_l); freep(d_split_m);
-    freep(d_topk_blk); freep(d_idx_gemm); freep(d_idx_scores); freep(d_idx_w);
+    freep(d_topk_blk);
+    freea(d_idx_gemm); freea(d_idx_scores); freea(d_idx_w);
     idx_gemm_elems = 0;
-    freep(d_idx_kg); freep(d_idx_k_tok); freep(d_idx_q);
-    freep(d_o_proj); freep(d_o_lat); freep(d_q_rope); freep(d_q_abs);
-    freep(d_q_full); freep(d_q_norm); freep(d_qkvg);
+    freea(d_idx_kg); freea(d_idx_k_tok); freea(d_idx_q);
+    freea(d_o_proj); freea(d_o_lat); freea(d_q_rope); freea(d_q_abs); freea(d_q_full);
+    freep(d_q_norm); freep(d_qkvg);
+    owns_pf_arena = true;
 }
 
 void launch_mla_kv_write_rope(

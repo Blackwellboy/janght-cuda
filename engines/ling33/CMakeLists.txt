@@ -37,6 +37,7 @@ set(LING33_CORE_SRCS
   src/weights/ling33_weights.cpp
   src/kernels/ling33_core_ops.cu
   src/kernels/ling33_mxfp8.cu
+  src/kernels/ling33_spark_i4.cu
   src/kernels/ling33_kda.cu
   src/kernels/ling33_mla_csa.cu
   src/kernels/ling33_janght_moe.cu

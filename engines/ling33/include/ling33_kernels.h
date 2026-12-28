@@ -64,8 +64,10 @@ struct MoeScratch {
     __nv_bfloat16* d_mid        = nullptr; // [max_pairs, moe_loc]
     uint8_t*       d_x_fp8      = nullptr; // Gate+Up: [2, max_pairs, 4096]; Down: x_fp8 + slot_out
     uint8_t*       d_x_mxfp8_sc = nullptr; // [2, max_pairs, 4096/32] UE8M0 scales
+    bool           owns_pf_arena = true;
 
-    bool alloc(int max_m, int moe_loc);
+    static size_t pf_arena_bytes(int max_m, int moe_loc);
+    bool alloc(int max_m, int moe_loc, uint8_t* ext_pf_arena = nullptr);
     void destroy();
     ~MoeScratch() { destroy(); }
 };
@@ -82,8 +84,10 @@ struct KdaPrefillScratch {
     float* d_k_end   = nullptr; // [h_loc, M_pad, 128] FP32
     float* d_g_last  = nullptr; // [h_loc, max_chunks, 128] FP32
     float* d_attn    = nullptr; // [h_loc, max_chunks, 16, 16] FP32
+    bool   owns_arena = true;
 
-    bool alloc(int max_m, int h_loc);
+    static size_t arena_bytes(int max_m, int h_loc);
+    bool alloc(int max_m, int h_loc, uint8_t* ext_arena = nullptr);
     void destroy();
     ~KdaPrefillScratch() { destroy(); }
 };
@@ -113,8 +117,10 @@ struct MlaScratch {
     float*         d_split_m  = nullptr; // [16, h_loc, 32]
     float*         d_split_l  = nullptr; // [16, h_loc, 32]
     float*         d_split_o  = nullptr; // [16, h_loc, 32, 512]
+    bool           owns_pf_arena = true;
 
-    bool alloc(int max_m, int h_loc, int max_ctx);
+    static size_t pf_arena_bytes(int max_m, int h_loc, int max_ctx);
+    bool alloc(int max_m, int h_loc, int max_ctx, uint8_t* ext_pf_arena = nullptr);
     void destroy();
     ~MlaScratch() { destroy(); }
 };
@@ -144,14 +150,15 @@ void launch_add_inplace(
     size_t n, cudaStream_t stream);
 
 // Exact BailingMoeV3Gate: FP32 sigmoid + expert_bias + group_limited_topk (8G/4G/top-8)
-// Uses 64-CTA parallel GEMV for M<=16 (all 48 SMs!) and cuBLAS BF16 TC for M>16!
+// Uses INT8 TC shadow when provided for M<=16, 64-CTA BF16 GEMV otherwise, and cuBLAS BF16 TC for M>16!
 void launch_moe_router(
     cublasHandle_t cublas,
     const __nv_bfloat16* d_x, const uint16_t* d_w, const float* d_bias,
     float* d_router_logits,
     int32_t* d_route_ids, float* d_route_w,
     int M, int E, int top_k, int n_groups, int topk_groups,
-    float routed_scale, cudaStream_t stream);
+    float routed_scale, cudaStream_t stream,
+    const int8_t* d_w_i8 = nullptr, const float* d_s_i8 = nullptr);
 
 // Argmax over sharded vocab logits [M, vocab_loc] -> global (max_val, max_id)
 void launch_argmax_f32_local(
@@ -199,6 +206,61 @@ void launch_q8_lm_head(
     const Q8Linear&      w,
     float*               d_logits,
     int M, cudaStream_t stream);
+
+// ============================================================================
+// 2B. Wave 3 Blackwell Spark INT4-g32 Decode Shadow, 0-ULP Certified LM Head,
+//     Pre-Swizzled INT8 TC MoE Router & Exact Cauchy-Schwarz Markov
+//     (ling33_spark_i4.cu)
+// ============================================================================
+void build_int4_g32_from_mxfp8_gpu(
+    const Mxfp8Linear& src, int row_off, Int4Linear& dst, cudaStream_t stream);
+
+void build_cert_lm_head_i4_gpu(
+    const Q8Linear& w_q8, cudaStream_t stream);
+
+void build_router_i8_shadow_gpu(
+    const uint16_t* d_router_w_bf16, int8_t* d_out_w_i8, float* d_out_s_i8,
+    int E, int K, cudaStream_t stream);
+
+void build_markov_w2_l2_gpu(
+    const uint16_t* d_markov_w2, float* d_out_l2, int vocab_loc, cudaStream_t stream);
+
+// Unified Blackwell m16n8k32.s8.s8 INT4-g32 TC (M = 1..16, 0-ULP M-invariant!)
+// Writes [M, w.N] into d_y[m * out_ld + out_col0] (out_ld==0 -> w.N).
+void launch_int4_g32_linear(
+    const __nv_bfloat16* d_x, const Int4Linear& w,
+    __nv_bfloat16* d_y, int M, cudaStream_t stream,
+    int out_ld = 0, int out_col0 = 0, bool reuse_quantized_x = false);
+
+// KDA-safe fused qkvfgb decode projection (M = 1..16):
+// Uses INT4-g32 for q/k/v/g (and optionally f) and EXACT MXFP8 for b (and f when !f_in_int4)!
+void launch_kda_qkvfgb_decode(
+    Mxfp8Workspace& ws,
+    const __nv_bfloat16* d_x,
+    const KdaLayerWeights& kda,
+    __nv_bfloat16* d_y,
+    int M, int dim_loc, int h_loc, cudaStream_t stream);
+
+// 100% 0-ULP Certified INT4-g32 Shortlist LM Head (greedy M = 1..16, bit-identical argmax to Q8-g32!)
+// Writes exact Q8 logits for all argmax candidates (and approx INT4 logits for pruned rows).
+void launch_q8_lm_head_certified_greedy(
+    const __nv_bfloat16* d_x,
+    const Q8Linear&      w,
+    float*               d_logits,
+    int M, cudaStream_t stream);
+
+// Fast INT4-g32 TC LM Head for DSpark proposal (B = 5; verified 0-ULP by target!)
+void launch_i4_lm_head_approx(
+    const __nv_bfloat16* d_x,
+    const Q8Linear&      w,
+    float*               d_logits,
+    int M, cudaStream_t stream);
+
+// Pre-swizzled INT8 TC MoE router logits (M = 1..16, E in {128, 512})
+void launch_moe_router_logits_i8(
+    const __nv_bfloat16* d_x,
+    const int8_t* d_w_i8, const float* d_s_i8,
+    float* d_router_logits, int M, int E, cudaStream_t stream);
 
 // BF16 batched GEMM wrapper via cuBLASLt (used for absorbed MLA w_kc/w_vc & small exact projections)
 void launch_bf16_gemm(
@@ -375,7 +437,8 @@ void launch_dspark_markov_argmax_fused(
     int32_t*             d_part_id,     // [192]
     int32_t*             d_next_tok,    // [1] device ptr (used if d_out_pair == nullptr)
     int vocab_loc, int vocab_start, cudaStream_t stream,
-    void*                d_out_pair = nullptr);
+    void*                d_out_pair = nullptr,
+    const float*         d_markov_w2_l2 = nullptr);
 
 // DSparkConfidenceHead: sigmoid(dot(pre_norm_h, conf_proj[:4096]) + dot(markov_emb, conf_proj[4096:]) + conf_bias)
 void launch_dspark_confidence(

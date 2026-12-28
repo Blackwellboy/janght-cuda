@@ -12,18 +12,40 @@ namespace ling33 {
 // ============================================================================
 // Runtime Quantized Shadow Views (MXFP8 Block-32, Certified INT8-g32, INT4-g32)
 // ============================================================================
+struct Int4Linear {
+    uint32_t* w_i4 = nullptr;  // Pre-swizzled [N/8, K_blk/4, 32, 4] low 4 bits
+    uint32_t* w_hi = nullptr;  // bits==5: [N/8, K_blk/4, 32] u32 (bit4); bits==6: [N/8, K_blk/4, 32, 2] u32 (bit4,bit5)
+    uint8_t*  s_i4 = nullptr;  // Pre-swizzled [N/8, K_blk/4, 32] FP8 E4M3 scales (shifted x32/64/128)
+    int N = 0;
+    int K = 0;
+    int bits = 4;              // 4 ([-7..7]), 5 ([-15..15]), or 6 ([-31..31])
+    bool valid() const noexcept {
+        return w_i4 != nullptr && s_i4 != nullptr && (bits == 4 || w_hi != nullptr) && N > 0 && K > 0;
+    }
+};
+
 struct Mxfp8Linear {
-    uint8_t* data   = nullptr; // [N, K] FP8 E4M3
-    uint8_t* scales = nullptr; // [N, K/32] UE8M0
+    uint8_t*   data   = nullptr; // [N, K] FP8 E4M3
+    uint8_t*   scales = nullptr; // [N, K/32] UE8M0 (+ 128x4 swizzled scales)
+    Int4Linear i4{};             // Optional pre-swizzled INT4-g32 decode shadow (M <= 16)
     int N = 0;
     int K = 0;
 };
 
 struct Q8Linear {
-    int8_t*  q  = nullptr;     // [N, K] INT8 symmetric per-32
-    uint16_t* s = nullptr;     // [N, K/32] FP16 scale
+    int8_t*   q  = nullptr;    // [N, K] INT8 symmetric per-32
+    uint16_t* s  = nullptr;    // [N, K/32] FP16 scale
+    // Optional 0-ULP Certified INT4-g32 Shortlist LM Head shadow (bit-identical argmax to Q8!)
+    uint32_t* cert_w_i4     = nullptr; // Pre-swizzled [N/8, K_blk/4, 32, 4]
+    uint16_t* cert_s_i4     = nullptr; // Pre-swizzled [N/8, K_blk/4, 32] FP16 scales
+    uint16_t* cert_err_l2_8 = nullptr; // [N, 8] FP16 8-chunk weight error L2
+    uint16_t* cert_w_l2_8   = nullptr; // [N, 8] FP16 8-chunk weight L2
     int N = 0;
     int K = 0;
+    bool has_cert_i4() const noexcept {
+        return cert_w_i4 != nullptr && cert_s_i4 != nullptr &&
+               cert_err_l2_8 != nullptr && cert_w_l2_8 != nullptr;
+    }
 };
 
 struct Q4Linear {
@@ -58,8 +80,15 @@ struct MoeProjWeights {
 struct KdaLayerWeights {
     // Fused input projection [q_loc | k_loc | v_loc | f_loc | g_loc | b_loc]
     // K = 4096, N = 5*dim_loc + h_loc  (TP=1: 41024, TP=2: 20512)
-    uint16_t* qkvfgb_bf16 = nullptr;
+    uint16_t*   qkvfgb_bf16 = nullptr;
     Mxfp8Linear qkvfgb_fp8{};
+    // KDA-Safe INT4-g32 decode shadows:
+    //   - If f_in_int4==false (exact KDA decay gate): qkv_i4 = [0..3*dim_loc), g_i4 = [4*dim_loc..5*dim_loc),
+    //     while f [3*dim_loc..4*dim_loc) & b [5*dim_loc..5*dim_loc+h_loc) run in EXACT MXFP8!
+    //   - If f_in_int4==true: qkv_i4 = [0..5*dim_loc), g_i4 empty, only b runs in exact MXFP8!
+    Int4Linear  qkv_i4{};
+    Int4Linear  g_i4{};
+    bool        f_in_int4 = false;
 
     // Depthwise Conv1d weights [dim_loc, 4] BF16 (dim_loc = 8192/TP)
     uint16_t* q_conv_w    = nullptr;
@@ -131,6 +160,8 @@ struct LayerWeights {
     // Routed MoE (layers 4..71)
     uint16_t*      router_w    = nullptr; // [512, 4096] BF16 (FP32 GEMV in router)
     float*         router_bias = nullptr; // [512] FP32 (expert_bias)
+    int8_t*        router_w_i8 = nullptr; // Optional pre-swizzled [512/8, 128, 32, 8] INT8 TC shadow
+    float*         router_s_i8 = nullptr; // Optional [512] FP32 per-row scale
     MoeProjWeights exp_gate{};            // [512, moe_loc, 4096]
     MoeProjWeights exp_up{};              // [512, moe_loc, 4096]
     MoeProjWeights exp_down{};            // [512, 4096, moe_loc]
@@ -158,6 +189,8 @@ struct DsparkLayerWeights {
     // 128E top-4 JANGT MoE + 1 Shared Expert
     uint16_t*      router_w    = nullptr; // [128, 4096] BF16
     float*         router_bias = nullptr; // [128] FP32
+    int8_t*        router_w_i8 = nullptr; // Optional pre-swizzled [128/8, 128, 32, 8] INT8 TC shadow
+    float*         router_s_i8 = nullptr; // Optional [128] FP32 per-row scale
     MoeProjWeights exp_gate{};            // [128, moe_loc, 4096]
     MoeProjWeights exp_up{};              // [128, moe_loc, 4096]
     MoeProjWeights exp_down{};            // [128, 4096, moe_loc]
@@ -176,6 +209,7 @@ struct DsparkWeights {
     uint16_t* final_norm    = nullptr; // [4096] BF16
     uint16_t* markov_w1     = nullptr; // [157184, 256] BF16 (replicated)
     uint16_t* markov_w2     = nullptr; // [vocab_loc, 256] BF16 (sharded along vocab)
+    float*    markov_w2_l2  = nullptr; // [vocab_loc] FP32 row L2 norm for exact Cauchy-Schwarz pruning!
     uint16_t* conf_proj     = nullptr; // [4352] BF16 (row 0 of [1, 4352])
     float     conf_bias     = 0.0f;    // scalar bias
     DsparkLayerWeights layers[kDsparkLayers]{};
@@ -197,8 +231,10 @@ struct ModelWeights {
     // Device slabs
     void*  d_pack_slab   = nullptr;
     size_t pack_bytes    = 0;
-    void*  d_shadow_slab = nullptr;
+    void*  d_shadow_slab = nullptr; // Optional KDA-safe INT4-g32 decode shadow slab
     size_t shadow_bytes  = 0;
+    void*  d_cert_slab   = nullptr; // 0-ULP Certified LM Head + INT8 Router + Markov L2 slab
+    size_t cert_bytes    = 0;
 
     // Embeddings, Final Norm, LM Head
     uint16_t* embed_tokens = nullptr; // [157184, 4096] BF16
@@ -213,8 +249,13 @@ struct ModelWeights {
     bool load_pack(const std::string& pack_dir, int tp_rank, int tp_world,
                    bool quiet, std::string* err = nullptr);
 
-    // Build MXFP8 linear shadows + INT8-g32 LM Head on GPU (reclaiming temp BF16 if requested)
+    // Build optional GPU runtime shadows (Certified 0-ULP INT4 LM Head, exact Markov L2,
+    // INT8 TC MoE router, and KDA-safe INT4-g32 decode shadow with unanimous TP=2 UMA guard)
     bool build_runtime_shadows(bool reclaim_bf16_linears, std::string* err = nullptr);
+    bool build_runtime_shadows_consensus(int decode_bits, size_t max_shadow_bytes,
+                                         bool allow_router_i8, bool allow_cert_lm,
+                                         bool kda_f_int4, std::string* err = nullptr);
+    void free_dense_int4_shadows();
 
     void destroy();
     ~ModelWeights() { destroy(); }

@@ -177,11 +177,11 @@ __device__ __forceinline__ uint4 ld_cs_u4_core(const uint4* p) {
 }
 
 // Ultra-Bandwidth Multi-CTA Router Logits (M <= 16):
-//   - 128 threads (4 warps x 2 experts/warp = 8 experts/CTA -> 64 CTAs, 6 CTAs/SM!)
+//   - 64 threads (2 warps x 2 experts/warp = 4 experts/CTA -> 128 CTAs on E=512, 0 tail stall!)
 //   - Weight-reusing across M <= 16 tokens in registers (2x..6x less router DRAM on DSpark verify!)
 //   - ld.global.cs streaming weight loads + EXACT same K-order as M == 1 -> 0-ULP parity!
 template <int MT>
-__global__ __launch_bounds__(128, 6)
+__global__ __launch_bounds__(64, 12)
 void k_moe_router_logits_mcta(
     const __nv_bfloat16* __restrict__ x_in,
     const uint16_t*      __restrict__ w_in,
@@ -190,7 +190,7 @@ void k_moe_router_logits_mcta(
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int e0   = blockIdx.x * 8 + warp * 2;
+    const int e0   = blockIdx.x * 4 + warp * 2;
     const int m0   = blockIdx.y * MT;
     if (e0 >= E || m0 >= M) return;
     const bool has_e1 = (e0 + 1 < E);
@@ -704,6 +704,169 @@ void k_dspark_markov_argmax_part(
     }
 }
 
+// Exact Cauchy-Schwarz Pruned VanillaMarkov + Argmax (100% bitwise identical to full BF16 Markov,
+// cuts 5-slot markov_w2 DRAM reads 67x from 402 MB -> 6 MB via warp __ballot_sync pruning!)
+__global__ __launch_bounds__(256, 1)
+void k_dspark_markov_seed(
+    const float*    __restrict__ base_logits,
+    const int32_t*  __restrict__ prev_tok,
+    const uint16_t* __restrict__ w1,
+    const uint16_t* __restrict__ w2,
+    float*          __restrict__ part_val, // [192] = lb, [193] = emb_l2
+    int vocab_loc)
+{
+    __shared__ alignas(16) float s_emb[kDsparkMarkovRank];
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t pt = prev_tok[0];
+    if (pt < 0 || pt >= kVocab) pt = 0;
+    const __nv_bfloat16* w1_row = reinterpret_cast<const __nv_bfloat16*>(w1) + static_cast<size_t>(pt) * kDsparkMarkovRank;
+    const float ev = __bfloat162float(__ldg(&w1_row[tid]));
+    s_emb[tid] = ev;
+
+    float   best_v = -CUDART_INF_F;
+    int32_t best_i = 0;
+    const int n4 = vocab_loc >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(base_logits);
+    for (int i = tid; i < n4; i += 256) {
+        const float4 f = __ldg(row4 + i);
+        const int32_t base = i << 2;
+        if (f.x > best_v || (f.x == best_v && base + 0 < best_i)) { best_v = f.x; best_i = base + 0; }
+        if (f.y > best_v || (f.y == best_v && base + 1 < best_i)) { best_v = f.y; best_i = base + 1; }
+        if (f.z > best_v || (f.z == best_v && base + 2 < best_i)) { best_v = f.z; best_i = base + 2; }
+        if (f.w > best_v || (f.w == best_v && base + 3 < best_i)) { best_v = f.w; best_i = base + 3; }
+    }
+    for (int i = (n4 << 2) + tid; i < vocab_loc; i += 256) {
+        const float v = __ldg(base_logits + i);
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+    }
+
+    const float emb_sq = block_sum_256(ev * ev);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_v[warp] = best_v; s_i[warp] = best_i; }
+    __syncthreads();
+
+    if (warp == 0) {
+        float   bv = (lane < 8) ? s_v[lane] : -CUDART_INF_F;
+        int32_t bi = (lane < 8) ? s_i[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        const int32_t v_seed = __shfl_sync(0xFFFFFFFFu, bi, 0);
+        const uint4* w2_u4 = reinterpret_cast<const uint4*>(
+            reinterpret_cast<const __nv_bfloat16*>(w2) + static_cast<size_t>(v_seed) * kDsparkMarkovRank);
+        const uint4 wv = __ldg(&w2_u4[lane]);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        const float4 e0 = *reinterpret_cast<const float4*>(s_emb + (lane << 3));
+        const float4 e1 = *reinterpret_cast<const float4*>(s_emb + (lane << 3) + 4);
+        float acc = fmaf(f0.x, e0.x, 0.0f);
+        acc = fmaf(f0.y, e0.y, acc); acc = fmaf(f1.x, e0.z, acc); acc = fmaf(f1.y, e0.w, acc);
+        acc = fmaf(f2.x, e1.x, acc); acc = fmaf(f2.y, e1.y, acc); acc = fmaf(f3.x, e1.z, acc); acc = fmaf(f3.y, e1.w, acc);
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            part_val[192] = __ldg(&base_logits[v_seed]) + acc - 1e-4f;
+            part_val[193] = sqrtf(fmaxf(emb_sq, 0.0f)) * 1.0005f;
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k_dspark_markov_argmax_pruned(
+    const float*    __restrict__ base_logits,
+    const int32_t*  __restrict__ prev_tok,
+    const uint16_t* __restrict__ w1,
+    const uint16_t* __restrict__ w2,
+    const float*    __restrict__ w2_l2,
+    float*          __restrict__ part_val,
+    int32_t*        __restrict__ part_id,
+    int vocab_loc, int vocab_start)
+{
+    __shared__ alignas(16) float s_emb[kDsparkMarkovRank];
+    __shared__ float   s_wv[8];
+    __shared__ int32_t s_wi[8];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int32_t pt = prev_tok[0];
+    if (pt < 0 || pt >= kVocab) pt = 0;
+    const __nv_bfloat16* w1_row = reinterpret_cast<const __nv_bfloat16*>(w1) + static_cast<size_t>(pt) * kDsparkMarkovRank;
+    s_emb[tid] = __bfloat162float(__ldg(&w1_row[tid]));
+    __syncthreads();
+
+    const float lb     = part_val[192];
+    const float emb_l2 = part_val[193];
+    const float4 e0 = *reinterpret_cast<const float4*>(s_emb + (lane << 3));
+    const float4 e1 = *reinterpret_cast<const float4*>(s_emb + (lane << 3) + 4);
+
+    float   best_v = -CUDART_INF_F;
+    int32_t best_i = 0;
+
+    // Each warp scans 32 vocab entries at once; __ballot_sync skips 99.9%+ of markov_w2 DRAM reads!
+    const int v_stride = gridDim.x * 256;
+    for (int v_base = blockIdx.x * 256 + warp * 32; v_base < vocab_loc; v_base += v_stride) {
+        const int v = v_base + lane;
+        const bool pass = (v < vocab_loc) &&
+                          (__ldg(&base_logits[v]) + emb_l2 * __ldg(&w2_l2[v]) >= lb);
+        uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
+        while (mask != 0u) {
+            const int bit = __ffs(mask) - 1;
+            mask &= mask - 1u;
+            const int vh = v_base + bit;
+            const uint4* w2_u4 = reinterpret_cast<const uint4*>(
+                reinterpret_cast<const __nv_bfloat16*>(w2) + static_cast<size_t>(vh) * kDsparkMarkovRank);
+            const uint4 wv = __ldg(&w2_u4[lane]);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+            float acc = fmaf(f0.x, e0.x, 0.0f);
+            acc = fmaf(f0.y, e0.y, acc); acc = fmaf(f1.x, e0.z, acc); acc = fmaf(f1.y, e0.w, acc);
+            acc = fmaf(f2.x, e1.x, acc); acc = fmaf(f2.y, e1.y, acc); acc = fmaf(f3.x, e1.z, acc); acc = fmaf(f3.y, e1.w, acc);
+            acc = warp_sum(acc);
+            if (lane == 0) {
+                const float tot = __ldg(&base_logits[vh]) + acc;
+                if (tot > best_v || (tot == best_v && vh < best_i)) {
+                    best_v = tot;
+                    best_i = vh;
+                }
+            }
+        }
+    }
+    if (lane == 0) { s_wv[warp] = best_v; s_wi[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float   bv = (lane < 8) ? s_wv[lane] : -CUDART_INF_F;
+        int32_t bi = (lane < 8) ? s_wi[lane] : 0;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            part_val[blockIdx.x] = bv;
+            part_id [blockIdx.x] = bi + vocab_start;
+        }
+    }
+}
+
 __global__ __launch_bounds__(256)
 void k_dspark_markov_argmax_reduce(
     const float*   __restrict__ part_val,
@@ -790,15 +953,18 @@ void launch_moe_router(
     float* d_router_logits,
     int32_t* d_route_ids, float* d_route_w,
     int M, int E, int top_k, int n_groups, int topk_groups,
-    float routed_scale, cudaStream_t stream)
+    float routed_scale, cudaStream_t stream,
+    const int8_t* d_w_i8, const float* d_s_i8)
 {
-    if (M <= 16 || cublas == nullptr) {
-        const int gx = (E + 7) / 8;
-        if (M == 1)      k_moe_router_logits_mcta<1><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
-        else if (M == 5) k_moe_router_logits_mcta<5><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
-        else if (M == 6) k_moe_router_logits_mcta<6><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
-        else if (M <= 4) k_moe_router_logits_mcta<4><<<dim3(gx, 1), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
-        else             k_moe_router_logits_mcta<8><<<dim3(gx, (M + 7) / 8), 128, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+    if (M <= 16 && d_w_i8 != nullptr && d_s_i8 != nullptr) {
+        launch_moe_router_logits_i8(d_x, d_w_i8, d_s_i8, d_router_logits, M, E, stream);
+    } else if (M <= 16 || cublas == nullptr) {
+        const int gx = (E + 3) / 4;
+        if (M == 1)      k_moe_router_logits_mcta<1><<<dim3(gx, 1), 64, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else if (M == 5) k_moe_router_logits_mcta<5><<<dim3(gx, 1), 64, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else if (M == 6) k_moe_router_logits_mcta<6><<<dim3(gx, 1), 64, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else if (M <= 4) k_moe_router_logits_mcta<4><<<dim3(gx, 1), 64, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
+        else             k_moe_router_logits_mcta<8><<<dim3(gx, (M + 7) / 8), 64, 0, stream>>>(d_x, d_w, d_router_logits, M, E);
     } else {
         cublasSetStream(cublas, stream);
         const float alpha = 1.0f, beta = 0.0f;
@@ -856,12 +1022,20 @@ void launch_dspark_markov_argmax_fused(
     const uint16_t* d_markov_w1, const uint16_t* d_markov_w2,
     float* d_part_val, int32_t* d_part_id, int32_t* d_next_tok,
     int vocab_loc, int vocab_start, cudaStream_t stream,
-    void* d_out_pair)
+    void* d_out_pair, const float* d_markov_w2_l2)
 {
     constexpr int kParts = 192;
-    k_dspark_markov_argmax_part<<<kParts, 256, 0, stream>>>(
-        d_base_logits, d_prev_tok, d_markov_w1, d_markov_w2,
-        d_part_val, d_part_id, vocab_loc, vocab_start);
+    if (d_markov_w2_l2 != nullptr) {
+        k_dspark_markov_seed<<<1, 256, 0, stream>>>(
+            d_base_logits, d_prev_tok, d_markov_w1, d_markov_w2, d_part_val, vocab_loc);
+        k_dspark_markov_argmax_pruned<<<kParts, 256, 0, stream>>>(
+            d_base_logits, d_prev_tok, d_markov_w1, d_markov_w2, d_markov_w2_l2,
+            d_part_val, d_part_id, vocab_loc, vocab_start);
+    } else {
+        k_dspark_markov_argmax_part<<<kParts, 256, 0, stream>>>(
+            d_base_logits, d_prev_tok, d_markov_w1, d_markov_w2,
+            d_part_val, d_part_id, vocab_loc, vocab_start);
+    }
     k_dspark_markov_argmax_reduce<<<1, 256, 0, stream>>>(
         d_part_val, d_part_id, d_next_tok, d_out_pair, kParts);
 }

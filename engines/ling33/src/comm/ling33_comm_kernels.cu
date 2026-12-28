@@ -665,14 +665,14 @@ struct alignas(8) ArgmaxPair { float v; int32_t i; };
 
 __global__ __launch_bounds__(32)
 void k_ring_argmax_pair_tp2(
-    void*             __restrict__ d_send_dst,
-    const void*       __restrict__ d_recv_peer,
     const ArgmaxPair* __restrict__ d_local_pair,
     int32_t*          __restrict__ d_out_tok,
-    CommRingCtrl*     __restrict__ ctrl,
-    uint32_t slot)
+    CommRingCtrl*     __restrict__ ctrl)
 {
     if (threadIdx.x == 0) {
+        const uint32_t slot = static_cast<uint32_t>(ctrl->dev_seq & 3ULL);
+        void*       d_send_dst  = ctrl->d_send_ptrs[slot];
+        const void* d_recv_peer = ctrl->d_recv_ptrs[slot];
         const uint64_t loc_bits = *reinterpret_cast<const uint64_t*>(d_local_pair);
         asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(d_send_dst), "l"(loc_bits) : "memory");
         __threadfence_system();
@@ -694,7 +694,6 @@ void DirectComm::ring_argmax_reduce_pair_gpu(const void* d_local_pair, int32_t* 
             cudaMemcpyDeviceToDevice, stream));
         return;
     }
-    const uint32_t slot = static_cast<uint32_t>(next_slot_ & 3);
     next_slot_ = (next_slot_ + 1) & 3;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cap);
@@ -702,8 +701,8 @@ void DirectComm::ring_argmax_reduce_pair_gpu(const void* d_local_pair, int32_t* 
 
     if (ring_active_) {
         k_ring_argmax_pair_tp2<<<1, 32, 0, stream>>>(
-            d_send_[slot], d_recv_[slot], static_cast<const ArgmaxPair*>(d_local_pair),
-            d_out_tok, static_cast<CommRingCtrl*>(d_ring_ctrl_), slot);
+            static_cast<const ArgmaxPair*>(d_local_pair),
+            d_out_tok, static_cast<CommRingCtrl*>(d_ring_ctrl_));
         if (capturing) ++capture_ring_ops_;
         else ++ring_expected_seq_;
         return;
