@@ -1012,6 +1012,11 @@ bool load_dflash2_weights(
         }
     }
 
+    if (c.conv_kernel_size > 0 && c.conv_group_size == 0) {
+        if (err) *err = "DFlash2 conv_group_size cannot be zero when convolution is enabled";
+        return false;
+    }
+
     out.q_heads_loc  = c.num_attention_heads / world_size;
     out.kv_heads_loc = c.num_key_value_heads / world_size;
     out.q_out_loc    = out.q_heads_loc * c.head_dim;
