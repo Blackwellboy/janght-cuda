@@ -812,6 +812,14 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         ::close(fd); return;
     }
 
+    const auto* n = req.find("n");
+    if ((path == "/v1/chat/completions" || path == "/v1/completions") &&
+        n && !n->is_null() && (!n->is_number() || n->double_val != 1)) {
+        send_http(fd, 400, "Bad Request", "application/json",
+                  R"({"error":{"type":"invalid_request_error","message":"Only n=1 is supported"}})");
+        ::close(fd); return;
+    }
+
     SamplingParams sp = cfg.sampling;
     sp.max_tokens = -1; // left out: up to the context limit
     std::vector<std::string> stop_strs;

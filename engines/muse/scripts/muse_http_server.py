@@ -1503,6 +1503,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
+        if path in ("/v1/chat/completions", "/v1/completions"):
+            n = body.get("n", 1)
+            if type(n) not in (int, float) or n != 1:
+                self._send_json(400, {"error": {"message": "Only n=1 is supported", "type": "invalid_request_error"}})
+                return
+
         if _tools_disabled(body):
             body.pop("tools", None)
 

@@ -53,6 +53,13 @@ fn openai_finish_reason(
     }
 }
 
+fn check_choice_count(body: &Value) -> Result<(), ApiParamError> {
+    if body.get("n").is_some_and(|n| !n.is_null() && n.as_f64() != Some(1.0)) {
+        return Err(ApiParamError::invalid_param("n", "Only n=1 is supported"));
+    }
+    Ok(())
+}
+
 pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
     state: &Arc<ServerState>,
     body: &[u8],
@@ -70,6 +77,10 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         return;
     };
 
+    if let Err(e) = check_choice_count(&val) {
+        let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+        return;
+    }
     let want_stream = match parse_bool_field(root, "stream", false) {
         Ok(b) => b,
         Err(e) => {
@@ -702,6 +713,10 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         return;
     };
 
+    if let Err(e) = check_choice_count(&val) {
+        let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
+        return;
+    }
     let add_special = match parse_bool_field(root, "add_special_tokens", false) {
         Ok(b) => b,
         Err(e) => {

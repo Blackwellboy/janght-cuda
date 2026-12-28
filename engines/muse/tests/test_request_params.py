@@ -106,6 +106,22 @@ class RequestParams(FrontEndCase):
             with self.subTest(path=path, body="not an object"):
                 self.assertEqual(self.post(path, [body])[0], 400)
 
+    def test_one_choice_per_prompt(self):
+        for path in ("/v1/chat/completions", "/v1/completions"):
+            for stream in (False, True):
+                body = dict(PATHS[path], stream=stream)
+                for n in (2, 0, "1", True, 1.5):
+                    with self.subTest(path=path, stream=stream, n=n):
+                        status, raw = self.post(path, dict(body, n=n))
+                        self.assertEqual(status, 400, raw)
+                        self.assertEqual(json.loads(raw)["error"]["message"], "Only n=1 is supported")
+                for opts in ({}, {"n": 1}, {"n": None}):
+                    status, raw = self.post(path, {**body, **opts})
+                    self.assertEqual(status, 200, raw)
+                    frames = self.events(raw) if stream else [json.loads(raw)]
+                    choice, = [c for f in frames for c in f["choices"] if c["finish_reason"]]
+                    self.assertEqual(choice["index"], 0)
+
     def test_completions_prompt_forms(self):
         text = list(b"hi")
         for prompt, ids in (("hi", text), (["hi"], text), ([5, 6, 7], [5, 6, 7]), ([[5, 6, 7]], [5, 6, 7])):

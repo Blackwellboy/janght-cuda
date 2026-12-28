@@ -1522,6 +1522,11 @@ static ParsedReq parse_openai_req(const std::string& body) {
         else if (k == "temperature")     { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_p")           { r.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_k")           { r.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
+        else if (k == "n") {
+            float n;
+            if (!read_num_in(body, i, 1, 1, n) || n != 1) r.bad_setting = "Only n=1 is supported";
+            skip_jval(body, i);
+        }
         else if (k == "repetition_penalty") { if (!read_num_in(body, i, 0.01, 100, r.sp.repetition_penalty)) r.bad_setting = "repetition_penalty must be a number from 0.01 to 100, or 0 for off"; skip_jval(body, i); }
         else if (k == "presence_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.presence_penalty)) r.bad_setting = "presence_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "frequency_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.frequency_penalty)) r.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }

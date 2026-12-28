@@ -1696,6 +1696,40 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
 }
 
 #[tokio::test]
+async fn test_one_choice_per_prompt() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let eng = open_mock_engine(4, 4096, false, None, None);
+    let drv = EngineDriver::spawn_with_tuning(eng, 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    for (path, mut request) in [
+        ("/v1/chat/completions", json!({"messages":[{"role":"user","content":"hi"}]})),
+        ("/v1/completions", json!({"prompt":"hi"})),
+    ] {
+        request["max_tokens"] = json!(5);
+        for stream in [false, true] {
+            request["stream"] = json!(stream);
+            for n in [json!(2), json!(0), json!("1"), json!(true), json!(1.5)] {
+                let mut req = request.clone();
+                req["n"] = n;
+                let (code, _, body) = post_json(&st, path, &req, "").await;
+                assert_eq!(code, 400, "{path} {req}: {body}");
+                let error: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(error["error"]["message"], "Only n=1 is supported");
+            }
+            for n in [None, Some(json!(1)), Some(Value::Null)] {
+                let mut req = request.clone();
+                if let Some(n) = n { req["n"] = n; }
+                let (code, _, body) = post_json(&st, path, &req, "").await;
+                assert_eq!(code, 200, "{path} {req}: {body}");
+                assert!(body.contains(r#""index":0"#) && !body.contains(r#""index":1"#), "{body}");
+                assert_eq!(body.ends_with("data: [DONE]\n\n"), stream);
+            }
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_head_of_a_single_model_matches_get() {
     let tok = ModelTokenizer::builtin_fallback();
     let eng = open_mock_engine(4, 4096, false, None, None);

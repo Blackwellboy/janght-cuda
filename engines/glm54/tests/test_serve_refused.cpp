@@ -115,6 +115,23 @@ int main() {
     g_rc = 0;
     CHECK(has(post("/v1/chat/completions", "{" + msg + "}"), "\"content\":\"ok\""), "a good request no longer works");
 
+    for (const std::string path : {"/v1/chat/completions", "/v1/completions"}) {
+        for (const std::string stream : {"", R"("stream":true,)"}) {
+            const auto body = (path == "/v1/completions" ? R"("prompt":"hi")" : msg) + "}";
+            for (const char* n : {"2", "0", "\"1\"", "true", "1.5"}) {
+                g_prompt.clear();
+                const auto r = post(path, "{" + stream + "\"n\":" + n + "," + body);
+                CHECK(has(r, "HTTP/1.1 400") && has(r, "Only n=1 is supported") && g_prompt.empty(),
+                      "%s n=%s: %s", path.c_str(), n, r.c_str());
+            }
+            for (const char* opt : {"", R"("n":1,)", R"("n":null,)"}) {
+                const auto r = post(path, "{" + stream + opt + body);
+                CHECK(has(r, "HTTP/1.1 200") && has(r, R"("index":0)") && has(r, R"("finish_reason":"stop")"),
+                      "%s %s: %s", path.c_str(), opt, r.c_str());
+            }
+        }
+    }
+
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
