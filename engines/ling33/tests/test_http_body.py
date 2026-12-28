@@ -42,5 +42,25 @@ def test_http_body():
         assert srv.request("/health")["status"] == "ok"
 
 
+def test_one_choice_per_prompt():
+    for path, body in (("/v1/completions", {"prompt": "hi"}),
+                       ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})):
+        with server(*[[*b"ok", EOS]] * 6) as srv:
+            for stream in (False, True):
+                for n in (2, 0, "1", True, 1.5):
+                    c = http.client.HTTPConnection("localhost", srv.port, timeout=5)
+                    c.request("POST", path, json.dumps(dict(body, n=n, stream=stream)))
+                    r = c.getresponse()
+                    raw = r.read()
+                    c.close()
+                    assert r.status == 400 and json.loads(raw)["error"]["message"] == "Only n=1 is supported", (r.status, raw)
+                for opts in ({}, {"n": 1}, {"n": None}):
+                    r = srv.request(path, dict(body, stream=stream, **opts))
+                    choice, = (r[-1] if isinstance(r, list) else r)["choices"]
+                    assert choice["index"] == 0 and choice["finish_reason"] == "stop", choice
+            assert len(srv.prompts()) == 6
+
+
 if __name__ == "__main__":
     test_http_body()
+    test_one_choice_per_prompt()
