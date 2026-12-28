@@ -167,6 +167,30 @@ static void test_object_required_and_additional() {
     CHECK(!matches_schema(add_sub, R"({"score":10})")); // required id missing
 }
 
+static void test_empty_property_name() {
+    auto schema = std::make_shared<CompiledSchema>();
+    CHECK(CompiledSchema::compile_from_string(R"({
+        "type":"object","properties":{"":{"type":"integer"}},
+        "required":[""],"additionalProperties":false
+    })", *schema));
+
+    CompiledVocab vocab;
+    vocab.build({R"({"":7})", R"({"x":7})", R"(":)", R"(":7})", R"(":"7"})"});
+    JsonSchemaFsm fsm(schema);
+    std::vector<uint64_t> mask;
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 0) && !bit_is_set(mask, 1));
+    CHECK(fsm.feed_string(R"({")"));
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 2) && bit_is_set(mask, 3) && !bit_is_set(mask, 4));
+    CHECK(fsm.feed_string(R"(":7})") && fsm.is_accepting());
+
+    const std::string open = R"({"type":"object","properties":{"":{"type":"integer"}},"required":[""]})";
+    CHECK(matches_schema(open, R"({"label":"items","":7})"));
+    CHECK(!matches_schema(open, R"({"label":"items"})"));
+    CHECK(!matches_schema(open, R"({"":"7"})"));
+}
+
 static void test_enum_const_array_anyof_ref_json_object() {
     // enum + prefix overlap
     const std::string enum_s = R"({"enum":["red","green","blue","a","ab",1,10,true,null]})";
@@ -562,6 +586,7 @@ static void test_muse_channel_and_tokenizer_json() {
 int main() {
     test_primitives();
     test_object_required_and_additional();
+    test_empty_property_name();
     test_enum_const_array_anyof_ref_json_object();
     test_bitmask_parity_and_lru();
     test_muse_channel_and_tokenizer_json();
