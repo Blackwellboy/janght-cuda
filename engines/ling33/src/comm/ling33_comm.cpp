@@ -659,6 +659,15 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         // and pair matching /24 subnets (essential on 4-port mesh DGX Sparks!).
         std::vector<RoceDevInfo> mine = enumerate_active_roce_devs();
         if (mine.size() > 16) mine.resize(16);
+        // Only the worker knows --peer. Send its preferred subnet first so
+        // both ranks use the same order before limiting the number of rails.
+        struct in_addr ia{};
+        if (rank_ == 1 && ::inet_pton(AF_INET, cfg.peer_ip.c_str(), &ia) == 1) {
+            const uint32_t pref = ntohl(ia.s_addr) & 0xFFFFFF00u;
+            std::stable_partition(mine.begin(), mine.end(), [pref](const RoceDevInfo& d) {
+                return d.ipv4_net24 == pref;
+            });
+        }
         uint32_t my_cnt = static_cast<uint32_t>(mine.size());
         uint32_t peer_cnt = 0;
         if (rank_ == 0) {
@@ -674,34 +683,19 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             if (!peer.empty() && !recv_exact(impl_->tcp_fd, peer.data(), peer.size() * sizeof(RoceDevInfo))) return false;
             if (my_cnt > 0 && !send_exact(impl_->tcp_fd, mine.data(), my_cnt * sizeof(RoceDevInfo))) return false;
         }
-        // Parse optional peer_ip /24 subnet to prioritize its rail first
-        uint32_t pref_net24 = 0u;
-        if (!cfg.peer_ip.empty()) {
-            struct in_addr ia{};
-            if (::inet_pton(AF_INET, cfg.peer_ip.c_str(), &ia) == 1) {
-                pref_net24 = ntohl(ia.s_addr) & 0xFFFFFF00u;
-            }
-        }
-        struct MatchedRail { uint32_t net24; std::string dev; };
-        std::vector<MatchedRail> matched;
-        for (const auto& l : mine) {
-            if (l.ipv4_net24 == 0u) continue;
-            for (const auto& p : peer) {
-                if (p.ipv4_net24 == l.ipv4_net24 && p.ipv4_addr != l.ipv4_addr) {
-                    matched.push_back({l.ipv4_net24, std::string(l.dev_name)});
+        // Walk the worker list on both ranks and pair each server port at most once.
+        const auto& worker = rank_ == 1 ? mine : peer;
+        auto& server = rank_ == 0 ? mine : peer;
+        for (const auto& w : worker) {
+            if (w.ipv4_net24 == 0u) continue;
+            for (auto& s : server) {
+                if (s.ipv4_net24 == w.ipv4_net24 && s.ipv4_addr != w.ipv4_addr) {
+                    req_devs.emplace_back(rank_ == 0 ? s.dev_name : w.dev_name);
+                    s.ipv4_net24 = 0; // already paired
                     break;
                 }
             }
-        }
-        std::sort(matched.begin(), matched.end(), [pref_net24](const MatchedRail& a, const MatchedRail& b) {
-            const bool pa = (pref_net24 != 0u && a.net24 == pref_net24);
-            const bool pb = (pref_net24 != 0u && b.net24 == pref_net24);
-            if (pa != pb) return pa;
-            return a.net24 < b.net24;
-        });
-        for (const auto& m : matched) {
             if (req_devs.size() >= kMaxRails) break;
-            req_devs.push_back(m.dev);
         }
         if (req_devs.empty()) {
             for (const auto& l : mine) {
