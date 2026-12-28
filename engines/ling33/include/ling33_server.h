@@ -34,6 +34,7 @@ public:
         std::string tool_calls_raw;
         std::vector<std::string> call_ids{};
         std::string result_id{};
+        bool split = false;  // the server's own reply: a </think> in content is text
     };
     std::string format_chat(
         const std::vector<ChatMessage>& messages,
