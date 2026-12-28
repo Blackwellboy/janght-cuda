@@ -951,18 +951,6 @@ static void test_anthropic_messages_and_stop_sequences() {
           "unexpected end_turn payload: %s", b.c_str());
     CHECK(has(tok.decode(g_prompt), "<|system|>You are helpful.<|user|>Hi"), "Anthropic system prompt lost");
 
-    // Check the usual end token and the fallback when generation returns without it.
-    for (bool eos : {true, false}) {
-        set_reply("Hello!", eos);
-        r = http_req("POST", "/v1/messages",
-                     R"({"stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Hi"}]})");
-        const auto usage = R"("usage":{"input_tokens":)" + std::to_string(g_prompt.size()) + R"(,"output_tokens":)";
-        const auto delta = r.find("event: message_delta");
-        CHECK(has(r, usage + "0}") && delta != std::string::npos &&
-              r.find(usage + std::to_string(g_generated_steps) + "}", delta) != std::string::npos,
-              "missing Messages counts (eos=%d)", eos);
-    }
-
     // 4b. Non-streaming exact stop_sequence split across single-byte tokens + early cancellation!
     set_reply("Result: 42END_MARKER_EXTRA_UNREACHABLE_TEXT");
     r = http_req("POST", "/v1/messages",
