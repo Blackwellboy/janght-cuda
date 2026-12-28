@@ -511,7 +511,8 @@ void k_q8_lm_head_small_m(
 struct LtAlgoKey {
     cublasLtHandle_t lt;
     int N, K;
-    bool operator==(const LtAlgoKey& o) const noexcept { return lt == o.lt && N == o.N && K == o.K; }
+    bool replicated;
+    bool operator==(const LtAlgoKey& o) const noexcept { return lt == o.lt && replicated == o.replicated && N == o.N && K == o.K; }
 };
 struct LtAlgoKeyHash {
     size_t operator()(const LtAlgoKey& k) const noexcept {
@@ -532,7 +533,7 @@ static bool run_cublaslt_mxfp8(
     const uint8_t* w_fp8, const uint8_t* w_sc_swz,
     __nv_bfloat16* y_out,
     int M_lt, int N, int K,
-    cudaStream_t stream)
+    cudaStream_t stream, bool replicated)
 {
     if (!ws.cublaslt || !ws.d_ws) return false;
     cublasLtMatmulDesc_t opDesc = nullptr;
@@ -552,7 +553,7 @@ static bool run_cublaslt_mxfp8(
     cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8F_E4M3, K, M_lt, K);
     cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_16BF,    N, M_lt, N);
 
-    LtAlgoKey key{ws.cublaslt, N, K};
+    LtAlgoKey key{ws.cublaslt, N, K, replicated};
     LtAlgoEntry entry{};
     bool found = false;
     {
@@ -583,7 +584,8 @@ static bool run_cublaslt_mxfp8(
         if (entry.valid) {
             entry.algo = heurs[0].algo;
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-            const bool can_tune = (ret > 1 && M_lt >= 256 &&
+            // Rank-local timings can select different reductions for the same shared rows.
+            const bool can_tune = (!replicated && ret > 1 && M_lt >= 256 &&
                                    cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                                    cap_st == cudaStreamCaptureStatusNone);
             if (can_tune) {
@@ -619,7 +621,7 @@ static bool run_cublaslt_mxfp8(
                 if (ev1) cudaEventDestroy(ev1);
             }
         }
-        if (!entry.valid || M_lt >= 256) {
+        if (replicated || !entry.valid || M_lt >= 256) {
             std::lock_guard<std::mutex> lk(g_lt_mu);
             g_lt_cache[key] = entry;
         }
@@ -767,7 +769,7 @@ void launch_mxfp8_linear(
 
         const uint8_t* w_sc_swz = w.scales + mxfp8_raw_sc_bytes(N, K);
         // Note: if M != M_pad16, d_y is sized for max_chunk (aligned to 64), safe for M_pad16!
-        if (run_cublaslt_mxfp8(ws, ws.d_act_fp8, ws.d_act_sc, w.data, w_sc_swz, d_y, M_pad16, N, K, stream)) {
+        if (run_cublaslt_mxfp8(ws, ws.d_act_fp8, ws.d_act_sc, w.data, w_sc_swz, d_y, M_pad16, N, K, stream, w.replicated)) {
             return;
         }
     }

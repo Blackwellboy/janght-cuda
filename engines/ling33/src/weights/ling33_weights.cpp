@@ -340,9 +340,11 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
             lw.kda.o_norm_w = static_cast<uint16_t*>(ptr_of(dp + ".kda.o_norm"));
         } else {
             if (!bind_mxfp8(lw.mla.qkvg_fp8,     dp + ".mla.qkvg",  qkvg_n,                    kHidden)) return false;
+            lw.mla.qkvg_fp8.replicated = world > 1;
             if (!bind_mxfp8(lw.mla.q_b_fp8,      dp + ".mla.q_b",   h_loc * kQkHeadDim,        kQLoraRank)) return false;
             if (!bind_mxfp8(lw.mla.dense_fp8,    dp + ".mla.dense", kHidden,                   h_loc * kVHeadDim)) return false;
             if (!bind_mxfp8(lw.mla.idx_wq_b_fp8, dp + ".idx.wq_b",  kIdxNumHeads * kIdxHeadDim, kQLoraRank)) return false;
+            lw.mla.idx_wq_b_fp8.replicated = world > 1;
             lw.mla.q_a_norm         = static_cast<uint16_t*>(ptr_of(dp + ".mla.q_a_norm"));
             lw.mla.kv_a_norm        = static_cast<uint16_t*>(ptr_of(dp + ".mla.kv_a_norm"));
             lw.mla.w_kc             = static_cast<uint16_t*>(ptr_of(dp + ".mla.w_kc"));
@@ -371,6 +373,7 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
 
     if (hdr.has_dspark) {
         if (!bind_mxfp8(dspark.target_proj_fp8, "ds.target_proj", kHidden, 3 * kHidden)) return false;
+        dspark.target_proj_fp8.replicated = world > 1;
         dspark.target_norm = static_cast<uint16_t*>(ptr_of("ds.target_norm"));
         dspark.final_norm  = static_cast<uint16_t*>(ptr_of("ds.final_norm"));
         dspark.markov_w1   = static_cast<uint16_t*>(ptr_of("ds.markov_w1"));
@@ -389,6 +392,7 @@ bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, b
             dl.input_norm     = static_cast<uint16_t*>(ptr_of(dp + ".input_norm"));
             dl.post_attn_norm = static_cast<uint16_t*>(ptr_of(dp + ".post_attn_norm"));
             if (!bind_mxfp8(dl.qkvg_fp8,  dp + ".mla.qkvg",  qkvg_n,             kHidden)) return false;
+            dl.qkvg_fp8.replicated = world > 1;
             if (!bind_mxfp8(dl.q_b_fp8,   dp + ".mla.q_b",   h_loc * kQkHeadDim, kQLoraRank)) return false;
             if (!bind_mxfp8(dl.dense_fp8, dp + ".mla.dense", kHidden,            h_loc * kVHeadDim)) return false;
             if (!bind_mxfp8(dl.sh_gu_fp8, dp + ".sh.gu",     2 * moe_loc,        kHidden)) return false;

@@ -30,6 +30,7 @@ struct Mxfp8Linear {
     Int4Linear i4{};             // Optional pre-swizzled INT4-g32 decode shadow (M <= 16)
     int N = 0;
     int K = 0;
+    bool replicated = false; // Some or all output rows must agree across ranks.
 };
 
 struct Q8Linear {
