@@ -317,6 +317,7 @@ fn compile_node(
                     props.push((k.clone(), vnode, quoted));
                 }
             }
+            let declared = props.len();
             let mut required_mask: u64 = 0;
             if let Some(req_arr) = obj.get("required").and_then(|v| v.as_array()) {
                 for r in req_arr {
@@ -347,6 +348,12 @@ fn compile_node(
                 }
                 Some(_) => AdditionalProps::True,
             };
+            // Keys added only to track "required" still follow additionalProperties.
+            if let AdditionalProps::Schema(id) = additional {
+                for (_, value_node, _) in &mut props[declared..] {
+                    *value_node = id;
+                }
+            }
             let id = nodes.len() as u32;
             nodes.push(SchemaNode::Object {
                 props,
