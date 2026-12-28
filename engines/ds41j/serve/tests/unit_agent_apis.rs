@@ -530,6 +530,35 @@ fn test_json_fsm_never_ends_after_a_comma() {
 }
 
 #[test]
+fn test_local_ref_with_escaped_definition_names() {
+    let mut schema = json!({"$defs": {"a/b": {"type": "integer"}}, "$ref": "#/$defs/a~1b"});
+    assert!(JsonFsm::new(CompiledSchema::compile(&schema).unwrap()).validates_full("7"));
+
+    // The escaped pointer must win even when its spelling is also a literal name.
+    let req = json!({"text": {"format": {"type": "json_schema", "name": "counts", "schema": {
+        "$defs": {"a/b": {"type": "integer"}, "a~1b": {"type": "string"}},
+        "definitions": {"unit~name": {"type": "boolean"}},
+        "type": "object",
+        "properties": {
+            "count": {"$ref": "#/$defs/a~1b"},
+            "label": {"$ref": "#/$defs/a~01b"},
+            "ok": {"$ref": "#/definitions/unit~0name"}
+        },
+        "required": ["count", "label", "ok"], "additionalProperties": false
+    }}}});
+    let fsm = JsonFsm::new(parse_response_format(req.as_object().unwrap()).unwrap().unwrap());
+    assert!(fsm.validates_full(r#"{"count":7,"label":"boxes","ok":true}"#));
+    assert!(!fsm.validates_full(r#"{"count":"7","label":"boxes","ok":true}"#));
+    assert!(!fsm.validates_full(r#"{"count":7,"label":8,"ok":true}"#));
+
+    // Keep accepting the old literal spelling where it is unambiguous.
+    schema["$ref"] = json!("#/$defs/a/b");
+    assert!(JsonFsm::new(CompiledSchema::compile(&schema).unwrap()).validates_full("7"));
+    schema["$ref"] = json!("#/$defs/missing~1key");
+    assert!(CompiledSchema::compile(&schema).is_err());
+}
+
+#[test]
 fn test_recursive_schema_is_compiled_once_and_enforced_at_any_depth() {
     // An expression tree: each of the 12 kinds of node has two children of the same type.
     let kinds: Vec<Value> = (0..12)

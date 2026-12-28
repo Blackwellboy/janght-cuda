@@ -90,7 +90,7 @@ impl CompiledSchema {
         let root = compile_node(schema, &defs, &mut refs, &mut nodes, 0)?;
         // Each `$ref` target is compiled once: a recursive schema becomes a cycle, not a tree.
         while let Some((target, id)) = refs.todo.pop() {
-            let node = compile_node(&defs[&target], &defs, &mut refs, &mut nodes, 0)?;
+            let node = compile_node(defs[&target], &defs, &mut refs, &mut nodes, 0)?;
             nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
         }
         flatten_unions(&mut nodes)?;
@@ -135,13 +135,19 @@ fn flatten_unions(nodes: &mut [SchemaNode]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_defs(root: &Value) -> HashMap<String, Value> {
+fn collect_defs(root: &Value) -> HashMap<String, &Value> {
     let mut defs = HashMap::new();
     if let Some(obj) = root.as_object() {
         for key in ["$defs", "definitions"] {
             if let Some(m) = obj.get(key).and_then(|v| v.as_object()) {
                 for (k, v) in m {
-                    defs.insert(format!("#/{key}/{k}"), v.clone());
+                    // Escape each JSON Pointer token before joining it to the path.
+                    let token = k.replace('~', "~0").replace('/', "~1");
+                    defs.insert(format!("#/{key}/{token}"), v);
+                    if token != *k {
+                        // Preserve literal references unless a standard pointer takes precedence.
+                        defs.entry(format!("#/{key}/{k}")).or_insert(v);
+                    }
                 }
             }
         }
@@ -158,7 +164,7 @@ struct Refs {
 
 fn compile_node(
     val: &Value,
-    defs: &HashMap<String, Value>,
+    defs: &HashMap<String, &Value>,
     refs: &mut Refs,
     nodes: &mut Vec<SchemaNode>,
     depth: usize,
