@@ -878,6 +878,11 @@ static void test_stateful_responses_api() {
           has(rs, "event: response.output_text.done") &&
           has(rs, "event: response.completed"),
           "missing Responses SSE events: %s", rs.c_str());
+    // The client indexes output from response.created before adding the first streamed item.
+    const auto events = http_body(rs);
+    CHECK(has(events.substr(0, events.find("\n\n")), "\"output\":[]") &&
+          has(events, "\"type\":\"response.output_item.added\",\"output_index\":0,"),
+          "the first output slot must be empty until output_item.added");
     CHECK(joined_delta(rs, "delta") == "Streamed reply!", "streamed delta mismatch: %s", joined_delta(rs, "delta").c_str());
     std::string ids = extract_jstr_field(rs, "id");
     std::string gs = http_req("GET", "/v1/responses/" + ids);

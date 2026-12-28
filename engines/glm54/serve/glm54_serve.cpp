@@ -2555,11 +2555,14 @@ static std::string build_responses_json(
             << json_escape(reasoning) << "\"}]}";
         first_item = false;
     }
-    if (!first_item) oss << ",";
-    oss << "{\"id\":\"msg_" << json_escape(rid)
-        << "\",\"type\":\"message\",\"status\":\"" << status
-        << "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
-        << json_escape(content) << "\",\"annotations\":[]}]}";
+    // response.created precedes output_item.added, which owns the message slot.
+    if (status != "in_progress") {
+        if (!first_item) oss << ",";
+        oss << "{\"id\":\"msg_" << json_escape(rid)
+            << "\",\"type\":\"message\",\"status\":\"" << status
+            << "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
+            << json_escape(content) << "\",\"annotations\":[]}]}";
+    }
     for (size_t k = 0; k < tool_calls.size(); ++k) {
         oss << "," << function_call_item(rid, k, tool_calls[k].first, tool_calls[k].second);
     }
