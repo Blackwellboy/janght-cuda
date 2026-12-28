@@ -1506,13 +1506,14 @@ int main(int argc, char** argv) {
         if (fs::exists(dest) && !fs::is_regular_file(dest)) die("Cannot replace " + dest.string());
         if (entry.path().filename() != first) files.push_back(entry.path());
     }
-    // A rename is atomic for one file only. Keep the first requested rank
-    // out of sight while replacing the other ranks and tokenizer.
+    // A rename is atomic for one file only. Without the first requested rank,
+    // the engine can't load a mix of old and new files. Delete it: a copy kept
+    // aside would stay behind, at full size, if the packer is killed.
     const fs::path previous = fs::path(target) / first;
-    if (!files.empty() && fs::exists(previous)) {
+    if (!files.empty()) {
         std::error_code ec;
-        fs::rename(previous, staging / "previous", ec);
-        if (ec) die("Cannot set aside " + previous.string() + ": " + ec.message());
+        fs::remove(previous, ec);
+        if (ec) die("Cannot remove " + previous.string() + ": " + ec.message());
     }
     files.push_back(staging / first);
     for (const auto& path : files) {

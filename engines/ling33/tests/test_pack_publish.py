@@ -104,12 +104,14 @@ extern "C" int rename(const char* src, const char* dst) noexcept {
                 model(src, 2)
                 settings.write_text('{"temperature": 0.75}')
                 subprocess.run(cmd, check=True)
+                old = (out / "rank0.ling33").read_bytes()
                 model(src, 3)
                 settings.write_text('{"temperature": 0.25}')
                 env = dict(os.environ, TEST_PACK_DIR=str(out), TEST_STOP_AFTER=str(n))
                 result = subprocess.run(cmd, env=env)
                 assert result.returncode == -signal.SIGKILL, result.returncode
                 assert not (out / "rank0.ling33").exists(), (tp, n)
+                assert all(p.read_bytes() != old for p in out.rglob("*") if p.is_file()), "old rank left behind"
                 subprocess.run(cmd, check=True)
                 assert all((out / name).read_bytes() == data for name, data in expected.items())
 
