@@ -281,6 +281,21 @@ int main() {
     ::close(reader);
     t = ask_short(port, 5);
     CHECK(t >= 0 && t < 2, "a client that left mid-stream still holds the engine (%.1f s)", t);
+    // The same without streaming, once it has read the first bytes of the answer.
+    const int half = ask_long(R"({"prompt":"aaaa","max_tokens":2000})");
+    ::shutdown(half, SHUT_WR);
+    CHECK(::recv(half, chunk, sizeof(chunk), 0) > 0, "nothing sent before disconnect");
+    ::usleep(300000);
+    ::close(half);
+    t = ask_short(port, 5);
+    CHECK(t >= 0 && t < 2, "a half-closed client that left still holds the engine (%.1f s)", t);
+    // One that stays gets a whole answer, although its first bytes came one by one.
+    const int stays = ask_long(R"({"prompt":"aaaa","max_tokens":350})");
+    ::shutdown(stays, SHUT_WR);
+    received.clear();
+    for (ssize_t n; (n = ::recv(stays, chunk, sizeof(chunk), 0)) > 0;) received.append(chunk, n);
+    ::close(stays);
+    CHECK(received.rfind("HTTP/1.1 200 OK\r\n", 0) == 0 && has(received, "\"completion_tokens\":350"), "slow answer: %s", received.c_str());
     ::kill(pid, SIGKILL); ::waitpid(pid, nullptr, 0);
     g_client_timeout_sec = 2;
     pid = start_long(200000, 0);
