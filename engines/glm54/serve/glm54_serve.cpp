@@ -43,6 +43,7 @@
 #include <queue>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -59,11 +60,15 @@ static void sig_handler(int) { g_stop.store(true); }
 
 static int g_client_timeout_sec = 30; // no bytes read or accepted by the client for this long
 
-static bool client_gone(int fd) {
-    char c;
-    const ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+// FIN by itself just ends the request. With no events requested, poll
+// reports only an error or hangup, even when EOF stays readable.
+static bool client_gone(int fd, int wait_ms = 0) {
+    pollfd p{fd, 0, 0};
+    return ::poll(&p, 1, wait_ms) > 0;
 }
+
+static bool send_all(int fd, const void* data, size_t n);
+static constexpr std::string_view kHttpVersion = "HTTP/1.1 ";
 
 // Optional constrained-generation hook so unit tests that include glm54_serve.cpp
 // without libglm54 can either install a custom mock or rely on glm54_engine_generate,
@@ -84,14 +89,50 @@ static int invoke_engine_generate(
     glm54_logit_mask_cb_t mask_cb,
     void* mask_ctx,
     glm54_gen_stats_t* out_stats,
-    int client_fd)
+    int client_fd,
+    int* line_sent = nullptr) // bytes of kHttpVersion sent early. Null for streams, whose headers have already been sent
 {
     // Stop writing when the client has left or the server is going down
-    struct Watch { glm54_token_cb_t cb; void* ctx; int fd; } watch{cb, user_ctx, client_fd};
+    struct Watch {
+        glm54_token_cb_t cb;
+        void* ctx;
+        int fd;
+        int* line_sent;
+        int probes = 0;
+        std::chrono::steady_clock::time_point first{};
+
+        bool gone(int reset_wait_ms = 0) {
+            pollfd p{fd, POLLRDHUP, 0};
+            if (::poll(&p, 1, 0) <= 0) return false;
+            if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+
+            // FIN alone means the request is over. Only a write can show that
+            // the peer has closed, and it may read some of them before it does.
+            // So write now, then after 1, 2, 4... seconds. For JSON send one byte
+            // of the version each time, since generation can still fail and
+            // change the status. SSE allows comments.
+            const auto now = std::chrono::steady_clock::now();
+            if (probes == 0) first = now;
+            else if (now - first < std::chrono::seconds(1LL << std::min(probes - 1, 30))) return false;
+            const char* bytes = ":\n\n";
+            size_t n = 3;
+            if (line_sent) {
+                if (*line_sent >= static_cast<int>(kHttpVersion.size())) return false;
+                bytes = kHttpVersion.data() + (*line_sent)++;
+                n = 1;
+            }
+            ++probes;
+            if (!send_all(fd, bytes, n)) return true;
+
+            // A reset takes a round trip. Wait only before starting the engine.
+            return client_gone(fd, reset_wait_ms);
+        }
+    } watch{cb, user_ctx, client_fd, line_sent};
+    if (watch.gone(50) || g_stop.load()) return -1; // left while waiting for its turn
     cb = [](int32_t tid, int fin, void* u) -> int {
         auto* w = static_cast<Watch*>(u);
         const int rc = w->cb(tid, fin, w->ctx);
-        return (rc != 0 || g_stop.load() || client_gone(w->fd)) ? 1 : 0;
+        return (rc != 0 || g_stop.load() || (!fin && w->gone())) ? 1 : 0;
     };
     user_ctx = &watch;
     if (mask_cb == nullptr) {
@@ -2319,9 +2360,9 @@ static std::string take_plain_text(std::string& held, bool last, const ParsedReq
     return out;
 }
 
-static void send_json(int fd, int code, const char* status, const std::string& body) {
+static void send_json(int fd, int code, const char* status, const std::string& body, int line_sent = 0) {
     std::ostringstream oss;
-    oss << "HTTP/1.1 " << code << " " << status << "\r\n"
+    oss << kHttpVersion.substr(static_cast<size_t>(line_sent)) << code << " " << status << "\r\n"
         << "Content-Type: application/json\r\n"
         << "Access-Control-Allow-Origin: *\r\n"
         << "Content-Length: " << body.size() << "\r\n"
@@ -2367,6 +2408,7 @@ struct NonStreamResult {
     std::string matched_stop;
     bool hit_stop = false;
     bool ended_with_eos = false;
+    int line_sent = 0;
     glm54_gen_stats_t stats{};
     int rc = 0;
 };
@@ -2400,7 +2442,7 @@ static NonStreamResult run_non_streaming(
             return 0;
         };
         res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
-                                        cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd);
+                                        cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd, &res.line_sent);
         if (res.rc < 0) return res;
         res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
         std::string raw = tok.decode(sctx.out_ids, true);
@@ -2461,7 +2503,7 @@ static NonStreamResult run_non_streaming(
     };
 
     res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
-                                    cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd);
+                                    cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd, &res.line_sent);
     if (res.rc < 0) return res;
     if (sctx.in_think && !sctx.think_buf.empty()) {
         sctx.reasoning += sctx.think_buf;
@@ -2947,7 +2989,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(res.rc, prompt_ids.size(), rr.base.sp.max_tokens));
+                          engine_error_json(res.rc, prompt_ids.size(), rr.base.sp.max_tokens), res.line_sent);
                 ::close(cfd);
                 return;
             }
@@ -2968,7 +3010,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 entry.created_at = created_at;
                 default_response_store().put(std::move(entry));
             }
-            send_json(cfd, 200, "OK", resp_json);
+            send_json(cfd, 200, "OK", resp_json, res.line_sent);
         }
         ::close(cfd);
         return;
@@ -3215,7 +3257,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
+                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens), res.line_sent);
                 ::close(cfd);
                 return;
             }
@@ -3255,7 +3297,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             else oss << "null";
             oss << ",\"usage\":{\"input_tokens\":" << res.stats.prompt_tokens
                 << ",\"output_tokens\":" << res.stats.generated_tokens << "}}";
-            send_json(cfd, 200, "OK", oss.str());
+            send_json(cfd, 200, "OK", oss.str(), res.line_sent);
         }
         ::close(cfd);
         return;
@@ -3475,7 +3517,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 is_chat && !pr.text_only ? &pr : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
-                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));
+                          engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens), res.line_sent);
                 ::close(cfd);
                 return;
             }
@@ -3500,7 +3542,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     << res.stats.prompt_tokens << ",\"completion_tokens\":" << res.stats.generated_tokens
                     << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens)
                     << ",\"cached_tokens\":" << res.stats.cached_tokens << "}}";
-                send_json(cfd, 200, "OK", oss.str());
+                send_json(cfd, 200, "OK", oss.str(), res.line_sent);
             } else {
                 std::ostringstream oss;
                 const char* fr = res.hit_stop ? "stop"
@@ -3511,7 +3553,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     << "\",\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":" << res.stats.prompt_tokens
                     << ",\"completion_tokens\":" << res.stats.generated_tokens
                     << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens) << "}}";
-                send_json(cfd, 200, "OK", oss.str());
+                send_json(cfd, 200, "OK", oss.str(), res.line_sent);
             }
         }
         ::close(cfd);

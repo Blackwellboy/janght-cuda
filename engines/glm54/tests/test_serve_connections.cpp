@@ -63,17 +63,23 @@ static void load_tokenizer() {
     g_reply = tok.encode(s);
     if (eos) g_reply.push_back(glm54::kEosTokenIds[0]);
 }
-[[maybe_unused]] static std::string post(const std::string& path, const std::string& body) {
+static std::string half_closed_post(const std::string& path, const std::string& body, bool left = false) {
     int sv[2];
     ::socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    std::thread th([&] { handle_client(sv[0], nullptr, tok, eng_mu, "m"); });
     const std::string r = "POST " + path + " HTTP/1.1\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     ::send(sv[1], r.data(), r.size(), 0);
+    ::shutdown(sv[1], SHUT_WR);
+    std::thread th([&] { handle_client(sv[0], nullptr, tok, eng_mu, "m"); });
     std::string out;
     char buf[4096];
-    for (ssize_t n; (n = ::recv(sv[1], buf, sizeof(buf), 0)) > 0;) out.append(buf, static_cast<size_t>(n));
-    th.join();
+    if (left) {
+        // After FIN the server sees a reset only one round trip after its first write.
+        if (::recv(sv[1], buf, sizeof(buf), 0) > 0) ::usleep(20000);
+    } else {
+        for (ssize_t n; (n = ::recv(sv[1], buf, sizeof(buf), 0)) > 0;) out.append(buf, static_cast<size_t>(n));
+    }
     ::close(sv[1]);
+    th.join();
     return out;
 }
 [[maybe_unused]] static bool has(const std::string& s, const std::string& w) { return s.find(w) != std::string::npos; }
@@ -126,6 +132,18 @@ static double ask_short(int port, int limit) {
 
 int main() {
     load_tokenizer();
+    // The status is unknown when we first see EOF.
+    for (int rc : {-2, -1}) {
+        g_rc = rc;
+        const auto r = half_closed_post("/v1/completions", R"({"prompt":"a"})");
+        CHECK(r.rfind(rc == -2 ? "HTTP/1.1 400 " : "HTTP/1.1 500 ", 0) == 0 && has(r, "\"error\""), "bad status after FIN");
+    }
+    g_rc = 0;
+    for (const auto* body : {R"({"prompt":"a"})", R"({"prompt":"a","stream":true})"}) {
+        g_prompt.clear();
+        half_closed_post("/v1/completions", body, true);
+        CHECK(g_prompt.empty(), "started generation for a departed client: %s", body);
+    }
     // A free port: bind to 0, read the number, let the server have it.
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
@@ -172,6 +190,29 @@ int main() {
         if (waited >= 40) { ::kill(pid, SIGKILL); ::waitpid(pid, &st, 0); }
     };
     CHECK(healthy(port), "server did not start");
+    // A complete request followed by FIN can still read the entire answer.
+    for (const std::string path : {"/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
+        for (bool stream : {false, true}) {
+            std::string b = stream ? R"({"stream":true,)" : "{";
+            b += R"("enable_thinking":false,)";
+            if (has(path, "responses")) b += R"("input":"a","max_output_tokens":3})";
+            else if (path == "/v1/completions") b += R"("prompt":"a","max_tokens":3})";
+            else b += R"("messages":[{"role":"user","content":"a"}],"max_tokens":3})";
+            const auto request = "POST " + path + " HTTP/1.1\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b;
+            const int c = dial(port);
+            ::send(c, request.data(), request.size(), MSG_NOSIGNAL);
+            ::shutdown(c, SHUT_WR);
+            char buf[4096];
+            std::string out;
+            for (ssize_t n; (n = ::recv(c, buf, sizeof(buf), 0)) > 0;) out.append(buf, n);
+            ::close(c);
+            const char* field = has(path, "chat") ? "content" : has(path, "responses") ? (stream ? "delta" : "output_text") : "text";
+            const char* done = has(path, "messages") ? "event: message_stop" :
+                               has(path, "responses") ? "event: response.incomplete" : "data: [DONE]";
+            CHECK(out.rfind("HTTP/1.1 200 OK", 0) == 0 && joined(out, field) == "aaa" && (!stream || has(out, done)),
+                  "%s stream=%d after shutdown: %s", path.c_str(), stream, out.c_str());
+        }
+    }
     const int idle = dial(port); // connects and says nothing, like a browser's spare connection
     ::usleep(100000);
     CHECK(healthy(port), "/health not answered while another client is idle");
@@ -231,6 +272,30 @@ int main() {
     ::close(left);
     double t = ask_short(port, 5);
     CHECK(t >= 0 && t < 2, "a client that left still holds the engine (%.1f s)", t);
+    const int reader = ask_long(R"({"stream":true,"prompt":"aaaa","max_tokens":2000})");
+    ::shutdown(reader, SHUT_WR);
+    char chunk[4096];
+    std::string received;
+    for (ssize_t n; !has(received, "data: ") && (n = ::recv(reader, chunk, sizeof(chunk), 0)) > 0;) received.append(chunk, n);
+    CHECK(has(received, "data: "), "no stream before disconnect");
+    ::close(reader);
+    t = ask_short(port, 5);
+    CHECK(t >= 0 && t < 2, "a client that left mid-stream still holds the engine (%.1f s)", t);
+    // The same without streaming, once it has read the first bytes of the answer.
+    const int half = ask_long(R"({"prompt":"aaaa","max_tokens":2000})");
+    ::shutdown(half, SHUT_WR);
+    CHECK(::recv(half, chunk, sizeof(chunk), 0) > 0, "nothing sent before disconnect");
+    ::usleep(300000);
+    ::close(half);
+    t = ask_short(port, 5);
+    CHECK(t >= 0 && t < 2, "a half-closed client that left still holds the engine (%.1f s)", t);
+    // One that stays gets a whole answer, although its first bytes came one by one.
+    const int stays = ask_long(R"({"prompt":"aaaa","max_tokens":350})");
+    ::shutdown(stays, SHUT_WR);
+    received.clear();
+    for (ssize_t n; (n = ::recv(stays, chunk, sizeof(chunk), 0)) > 0;) received.append(chunk, n);
+    ::close(stays);
+    CHECK(received.rfind("HTTP/1.1 200 OK\r\n", 0) == 0 && has(received, "\"completion_tokens\":350"), "slow answer: %s", received.c_str());
     ::kill(pid, SIGKILL); ::waitpid(pid, nullptr, 0);
     g_client_timeout_sec = 2;
     pid = start_long(200000, 0);
