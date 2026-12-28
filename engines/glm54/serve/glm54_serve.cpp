@@ -725,17 +725,30 @@ public:
         return !piece_to_id_.empty();
     }
 
+    // Byte ranges [begin, end) of a rendered prompt that came from a user message or a tool result.
+    using TextSpans = std::vector<std::pair<size_t, size_t>>;
+
     // Strict O(N) encoding via flat SpecialTokenTrie (no O(N^2) special-token scan!)
-    std::vector<int32_t> encode(const std::string& text) const {
+    // Special tokens are not looked for inside `plain` (sorted, no overlaps): a marker typed there stays text.
+    std::vector<int32_t> encode(const std::string& text, const TextSpans* plain = nullptr) const {
         std::vector<int32_t> ids;
         const size_t n = text.size();
         const char* data = text.data();
         size_t pos = 0;
         size_t plain_start = 0;
+        size_t span = 0;
         while (pos < n) {
+            size_t limit = n;
+            if (plain) {
+                while (span < plain->size() && (*plain)[span].second <= pos) ++span;
+                if (span < plain->size()) {
+                    limit = std::min(limit, (*plain)[span].first);
+                    if (limit <= pos) { pos = (*plain)[span].second; continue; }
+                }
+            }
             int32_t sp_id = -1;
             size_t sp_len = 0;
-            if (special_trie_.match_longest(data + pos, n - pos, sp_id, sp_len)) {
+            if (special_trie_.match_longest(data + pos, limit - pos, sp_id, sp_len)) {
                 if (pos > plain_start) {
                     encode_plain(text.substr(plain_start, pos - plain_start), ids);
                 }
@@ -2033,10 +2046,21 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
     return r;
 }
 
+// Text from a user or a tool. Markers typed in it must stay text, see HfBpeTokenizer::encode.
+static void append_plain(std::string& out, const std::string& text, HfBpeTokenizer::TextSpans* plain) {
+    if (plain && !text.empty()) plain->emplace_back(out.size(), out.size() + text.size());
+    out += text;
+}
+
 // Order a consecutive result group only when every result maps to a unique
 // call on the preceding turn. The template allows a subset of the calls.
-static void append_results(std::string& out, const std::vector<ChatMsg>& msgs, size_t first, size_t end) {
-    auto emit = [&](const ChatMsg& m) { out += "<tool_response>" + m.content + "</tool_response>"; };
+static void append_results(std::string& out, const std::vector<ChatMsg>& msgs, size_t first, size_t end,
+                           HfBpeTokenizer::TextSpans* plain) {
+    auto emit = [&](const ChatMsg& m) {
+        out += "<tool_response>";
+        append_plain(out, m.content, plain);
+        out += "</tool_response>";
+    };
     out += "<|observation|>";
     if (end - first > 1 && first && msgs[first - 1].role == "assistant") {
         const auto& ids = msgs[first - 1].call_ids;
@@ -2078,7 +2102,7 @@ static void append_stripped(std::string& out, const std::string& text, size_t be
     out.append(text, begin, end - begin);
 }
 
-static std::string format_glm54_chat(const ParsedReq& req) {
+static std::string format_glm54_chat(const ParsedReq& req, HfBpeTokenizer::TextSpans* plain = nullptr) {
     std::string out = "[gMASK]<sop>";
     std::string eff = "Max";
     if (req.reasoning_effort == "low") eff = "Low";
@@ -2104,7 +2128,7 @@ static std::string format_glm54_chat(const ParsedReq& req) {
     for (size_t i = 0; i < req.messages.size(); ++i) {
         const auto& m = req.messages[i];
         if      (m.role == "system" || m.role == "developer") out += "<|system|>" + m.content;
-        else if (m.role == "user")      out += "<|user|>" + m.content;
+        else if (m.role == "user")      { out += "<|user|>"; append_plain(out, m.content, plain); }
         else if (m.role == "assistant") {
             // The template includes the thinking span even on turns with no reasoning.
             out += "<|assistant|>";
@@ -2125,7 +2149,7 @@ static std::string format_glm54_chat(const ParsedReq& req) {
         else if (m.role == "tool") {
             const size_t first = i;
             while (i + 1 < req.messages.size() && req.messages[i + 1].role == "tool") ++i;
-            append_results(out, req.messages, first, i + 1);
+            append_results(out, req.messages, first, i + 1, plain);
         }
     }
     out += req.enable_thinking ? "<|assistant|><think>" : "<|assistant|><think></think>";
@@ -2663,8 +2687,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     }
     if (method == "POST" && path == "/tokenize") {
         ParsedReq pr = parse_openai_req(body);
-        std::string txt = !pr.prompt.empty() ? pr.prompt : format_glm54_chat(pr);
-        auto ids = tok.encode(txt);
+        HfBpeTokenizer::TextSpans plain;
+        std::string txt = !pr.prompt.empty() ? pr.prompt : format_glm54_chat(pr, &plain);
+        auto ids = tok.encode(txt, &plain);
         std::ostringstream oss;
         oss << "{\"tokens\":[";
         for (size_t k = 0; k < ids.size(); ++k) oss << (k ? "," : "") << ids[k];
@@ -2774,8 +2799,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             prompt_req.messages.push_back(m);
         }
 
-        std::string full_prompt = format_glm54_chat(prompt_req);
-        std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
+        HfBpeTokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+        std::string full_prompt = format_glm54_chat(prompt_req, &plain);
+        std::vector<int32_t> prompt_ids = tok.encode(full_prompt, &plain);
         if (prompt_ids.empty()) {
             send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"empty input\"}}");
             ::close(cfd);
@@ -3027,8 +3053,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             ::close(cfd);
             return;
         }
-        std::string full_prompt = format_glm54_chat(pr);
-        std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
+        HfBpeTokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+        std::string full_prompt = format_glm54_chat(pr, &plain);
+        std::vector<int32_t> prompt_ids = tok.encode(full_prompt, &plain);
         if (prompt_ids.empty()) {
             send_json(cfd, 400, "Bad Request",
                       "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"empty messages\"}}");
@@ -3339,8 +3366,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
         }
 
-        std::string full_prompt = is_chat ? format_glm54_chat(pr) : pr.prompt;
-        std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
+        HfBpeTokenizer::TextSpans plain;  // user messages and tool results: typed markers stay text
+        std::string full_prompt = is_chat ? format_glm54_chat(pr, &plain) : pr.prompt;
+        std::vector<int32_t> prompt_ids = tok.encode(full_prompt, &plain);
         if (prompt_ids.empty()) {
             send_json(cfd, 400, "Bad Request", "{\"error\":\"empty prompt\"}");
             ::close(cfd);
