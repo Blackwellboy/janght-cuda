@@ -523,12 +523,6 @@ public:
     static constexpr size_t kMaxBytes   = 32ULL * 1024ULL * 1024ULL;
 
     void put(StoredResponse entry) {
-        // A token limit can split a character. Save the same text that JSON replay would use.
-        if (!entry.clean_messages.empty()) {
-            auto& reply = entry.clean_messages.back();
-            reply.content = valid_utf8(reply.content);
-            reply.reasoning_content = valid_utf8(reply.reasoning_content);
-        }
         size_t bytes = entry.id.size() + entry.response_json.size() + entry.instructions.size() + 256;
         for (const auto& m : entry.clean_messages) {
             bytes += m.role.size() + m.content.size() + m.reasoning_content.size() +
