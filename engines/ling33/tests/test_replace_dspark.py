@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import struct
 import subprocess
 import tempfile
@@ -229,6 +230,22 @@ def test_replace_dspark():
                 ds.write_bytes(good)
                 subprocess.run(cmd, check=True, capture_output=True)
                 assert path.read_bytes() == expected
+
+            if tp == 2:
+                # Run the README upgrade on both TP=2 ranks and compare with a fresh pack.
+                (tmp / "packs").mkdir()
+                (tmp / "packs/ling33_janght30_tp2").symlink_to(out)
+                source = tmp / "models/Ling-3.3-flash-dspark"
+                source.mkdir(parents=True)
+                (source / "draft_model.safetensors").write_bytes(prequantized)
+                readme = (ROOT / "README.md").read_text().replace("\\\n", " ")
+                for line in readme.splitlines():
+                    if line.startswith("./build/ling33_pack --replace-dspark "):
+                        args = [arg.replace("~/", f"{tmp}/") for arg in shlex.split(line)[1:]]
+                        subprocess.run([exe, *args], check=True)
+                for rank in (0, 1):
+                    name = f"rank{rank}.ling33"
+                    assert (out / name).read_bytes() == (packed / name).read_bytes()
 
 
 if __name__ == "__main__":
