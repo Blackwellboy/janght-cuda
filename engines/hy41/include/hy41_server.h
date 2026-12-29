@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -201,7 +202,10 @@ public:
 
     template <typename SendFn>
     bool emit_terminal(const std::string& sse_chunk, SendFn&& send_fn) {
-        return send_fn(sse_chunk);
+        if constexpr (std::is_invocable_v<SendFn, const std::string&, bool>)
+            return send_fn(sse_chunk, true);
+        else
+            return send_fn(sse_chunk);
     }
 
     uint64_t emitted_count() const noexcept { return emitted_; }
