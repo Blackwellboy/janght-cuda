@@ -62,6 +62,23 @@ PLAIN = (
 )
 
 
+def test_chat_thinking_field():
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    result = {"role": "tool", "tool_call_id": "a", "content": "Found"}
+    with Server([EOS]) as s:
+        for answer, follow in (({"content": "OK"}, NEXT), ({"content": None, "tool_calls": CALLS[:1]}, result)):
+            for fields in (dict(reasoning_content="plan"), dict(thinking="plan"),
+                           dict(reasoning_content=None, thinking="plan"),
+                           dict(reasoning_content="plan", thinking="other"),
+                           dict(reasoning_content="", thinking="other")):
+                assistant = dict(answer, role="assistant", **fields)
+                s.post("/v1/chat/completions", dict(messages=[ASK, assistant, follow], tools=[tool]))
+            expected, alias, null, both, empty = s.prompts()[-5:]
+            assert "<think:opensource>plan</think:opensource>" in expected
+            assert alias == null == both == expected
+            assert empty == expected.replace(">plan<", "><")
+
+
 def test_tool_history():
     plain = [ASK, {"role": "assistant", "content": "OK"}, NEXT]
     continued = FULL + "OK" + PLAIN.split("OK", 1)[1]
