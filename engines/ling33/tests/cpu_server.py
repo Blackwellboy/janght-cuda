@@ -39,13 +39,13 @@ class Server:
     def __init__(self, path, port):
         self.path, self.port = path, port
 
-    def request(self, route, body=None):
+    def request(self, route, body=None, *, expected_status=200):
         c = http.client.HTTPConnection("localhost", self.port, timeout=5)
         try:
             c.request("GET" if body is None else "POST", route, None if body is None else json.dumps(body))
             r = c.getresponse()
             raw = r.read()
-            assert r.status == 200, (r.status, raw)
+            assert r.status == expected_status, (r.status, raw)
             if r.getheader("Content-Type") == "text/event-stream":
                 return [json.loads(s[6:]) for s in raw.splitlines()
                         if s.startswith(b"data: ") and s != b"data: [DONE]"]

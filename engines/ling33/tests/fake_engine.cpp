@@ -4,9 +4,17 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <thread>
+
+// Keep the wall clock fixed so two test servers can reply in the same second.
+extern "C" std::time_t time(std::time_t* out) noexcept {
+    constexpr std::time_t now = 1700000000;
+    if (out) *out = now;
+    return now;
+}
 
 namespace ling33 {
 namespace comm { DirectComm::~DirectComm() = default; }
