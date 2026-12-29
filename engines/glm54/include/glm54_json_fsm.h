@@ -884,12 +884,63 @@ struct BranchState {
 // ============================================================================
 // Byte-Level JSON Schema FSM State
 // ============================================================================
+// Formatting belongs to the byte stream, even when a token crosses a
+// quote or a number ends on the first space. Count CRLF as one break.
+struct JsonWhitespace {
+    unsigned length = 0, lines = 0, indent = 0, depth = 0;
+    bool quoted = false, escaped = false, cr = false;
+
+    bool advance(uint8_t c) {
+        if (quoted) {
+            if (!escaped && c == '"') quoted = false;
+            escaped = !escaped && c == '\\';
+        } else if (detail::is_json_ws(c)) {
+            const bool new_line = c == '\r' || (c == '\n' && !cr);
+            if (length == 256) return false;
+            // After a blank line only the next line's indentation may follow.
+            if (lines == 2 && !(cr && c == '\n') && (new_line || indent++ == 8 * depth)) return false;
+            ++length;
+            lines += new_line;
+            cr = c == '\r';
+        } else {
+            restart();
+            quoted = c == '"';
+            if (c == '{' || c == '[') ++depth;
+            if (c == '}' || c == ']') --depth;
+        }
+        return true;
+    }
+
+    void restart() {
+        length = lines = indent = 0;
+        cr = false;
+    }
+
+    // The cache holds a mask starting with a fresh run. Only the leading
+    // whitespace of an allowed token can extend the current run.
+    void filter(std::vector<uint64_t>& bits, const std::vector<std::string>& tokens) const {
+        if (!length) return;
+        for (size_t w = 0; w < bits.size(); ++w) {
+            for (uint64_t set = bits[w]; set; set &= set - 1) {
+                unsigned b = __builtin_ctzll(set);
+                auto run = *this;
+                for (uint8_t c : tokens[64 * w + b]) {
+                    if (!detail::is_json_ws(c)) break;
+                    if (!run.advance(c)) {
+                        bits[w] &= ~(1ULL << b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
 class FsmState {
 public:
+    JsonWhitespace whitespace;
     static constexpr size_t  kMaxDepth    = 32;
     static constexpr size_t  kMaxBranches = 64;
-    static constexpr uint8_t kMaxLeadWs   = 8;
-    static constexpr uint8_t kMaxTrailWs  = 2;
 
     static FsmState initial(const CompiledSchema& schema, bool start_in_think = false) {
         FsmState st;
@@ -1032,6 +1083,8 @@ public:
 
         FsmState out;
         if (branches_.empty()) return out;
+        out.whitespace = whitespace;
+        if (!out.whitespace.advance(c)) return out;
 
         std::vector<BranchState> next_branches;
         next_branches.reserve(branches_.size() + 4);
@@ -1418,10 +1471,7 @@ private:
         switch (f.kind) {
             case Frame::kValueStart: {
                 if (detail::is_json_ws(c)) {
-                    if (f.aux1 < kMaxLeadWs) {
-                        ++f.aux1;
-                        out.push_back(std::move(br));
-                    }
+                    out.push_back(std::move(br));
                     return;
                 }
                 uint32_t sid = f.schema_id;
@@ -1430,8 +1480,7 @@ private:
                 return;
             }
             case Frame::kRootDone: {
-                if (detail::is_json_ws(c) && f.aux1 < kMaxTrailWs) {
-                    ++f.aux1;
+                if (detail::is_json_ws(c)) {
                     out.push_back(std::move(br));
                 }
                 return;
@@ -1977,7 +2026,13 @@ public:
         const BitmaskCacheKey key{schema_->schema_id(), h1, h2};
 
         std::shared_ptr<const std::vector<uint64_t>> cached;
-        if (cache_.get(key, cached)) return cached;
+        auto filtered = [&](std::shared_ptr<const std::vector<uint64_t>> raw) {
+            if (!state_.whitespace.length) return raw;
+            auto copy = std::make_shared<std::vector<uint64_t>>(*raw);
+            state_.whitespace.filter(*copy, vocab_.token_bytes);
+            return std::shared_ptr<const std::vector<uint64_t>>(copy);
+        };
+        if (cache_.get(key, cached)) return filtered(cached);
 
         auto bits = std::make_shared<std::vector<uint64_t>>(vocab_.bitset_words, 0ULL);
         if (state_.in_thinking()) {
@@ -1993,11 +2048,13 @@ public:
                     }
                 }
             } else {
+                FsmState start = state_;
+                if (start.whitespace.length) start.whitespace.restart();
                 // First-byte pruning: test each byte 0..255 once, then only walk surviving buckets!
                 for (int b = 0; b < 256; ++b) {
                     const auto& bucket = vocab_.tokens_by_first_byte[b];
                     if (bucket.empty()) continue;
-                    FsmState s1 = state_.advance_byte(*schema_, static_cast<uint8_t>(b));
+                    FsmState s1 = start.advance_byte(*schema_, static_cast<uint8_t>(b));
                     if (s1.is_dead()) continue;
                     for (uint32_t tid : bucket) {
                         const std::string& tb = vocab_.token_bytes[tid];
@@ -2020,7 +2077,7 @@ public:
         }
 
         cache_.put(key, bits);
-        return bits;
+        return filtered(bits);
     }
 
     // Fill caller's flat uint64_t bitset buffer (sized `(vocab_size + 63) / 64`) for C API callback!
