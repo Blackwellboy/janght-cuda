@@ -298,6 +298,8 @@ enum ParserMode {
 pub struct StreamingDsmlParser {
     parse_tools: bool,
     named_tool: Option<String>,
+    single_call: bool,
+    streaming: bool,
     skipped_invoke: Option<String>,
     mode: ParserMode,
     buf: String,
@@ -320,6 +322,8 @@ impl StreamingDsmlParser {
         Self {
             parse_tools,
             named_tool: None,
+            single_call: false,
+            streaming: false,
             skipped_invoke: None,
             mode: if thinking_prefilled {
                 ParserMode::Thinking
@@ -352,6 +356,16 @@ impl StreamingDsmlParser {
         parser
     }
 
+    pub(crate) fn limit_to_one(&mut self, streaming: bool) {
+        self.single_call = true;
+        self.streaming = streaming;
+    }
+
+    /// A stream has already sent a call that the model never closes. A whole reply leaves it out.
+    fn limit_reached(&self) -> bool {
+        self.single_call && if self.streaming { self.next_tool_index > 0 } else { !self.closed_calls.is_empty() }
+    }
+
     pub fn completed_tool_calls(&self) -> usize {
         self.closed_calls.len()
     }
@@ -363,7 +377,7 @@ impl StreamingDsmlParser {
     pub(crate) fn unfinished_call<'a>(&self, raw: &'a str) -> &'a str {
         // A cut inside the opening or closing tag of the block itself leaves nothing worth showing.
         self.unfinished_from
-            .filter(|_| self.truncated_tool_call())
+            .filter(|_| self.truncated_tool_call() && !(self.single_call && !self.closed_calls.is_empty()))
             .map(|at| raw[at..].trim())
             .filter(|rest| rest.contains(DSML_INVOKE_PREFIX))
             .unwrap_or("")
@@ -582,7 +596,10 @@ impl StreamingDsmlParser {
                             Ok(Some((name, end_off))) => {
                                 let idx = self.next_tool_index;
                                 self.mode = ParserMode::InInvoke { index: idx, has_param: false };
-                                if self.named_tool.as_ref().is_some_and(|chosen| chosen != &name) {
+                                // Decide before ToolStart, across all call blocks in this reply.
+                                if self.limit_reached()
+                                    || self.named_tool.as_ref().is_some_and(|chosen| chosen != &name)
+                                {
                                     self.skipped_invoke = Some(self.buf.drain(..end_off).collect());
                                     continue;
                                 }
@@ -647,7 +664,10 @@ impl StreamingDsmlParser {
                         });
                         out.push(StreamEvent::ToolEnd { index });
                         if let Some(text) = self.skipped_invoke.take() {
-                            self.emit_prose(&text, events);
+                            // Do not replay extra calls as text in the next turn.
+                            if !self.limit_reached() {
+                                self.emit_prose(&text, events);
+                            }
                         } else {
                             self.closed_calls.push(index);
                         }

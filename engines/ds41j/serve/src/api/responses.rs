@@ -428,6 +428,9 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let resp_id = format!("resp_ds41_{:032x}", rand::random::<u128>());
 
     let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
+    if root.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
+        parser.limit_to_one(want_stream);
+    }
     if !want_stream {
         match collect_generation(
             state,

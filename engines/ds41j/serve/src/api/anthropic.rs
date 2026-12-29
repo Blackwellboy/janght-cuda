@@ -511,6 +511,9 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     let model = state.anthropic_model_name();
 
     let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
+    if root.get("tool_choice").and_then(|c| c.get("disable_parallel_tool_use")) == Some(&Value::Bool(true)) {
+        parser.limit_to_one(want_stream);
+    }
     if !want_stream {
         match collect_generation(
             state,

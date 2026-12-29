@@ -1999,6 +1999,144 @@ async fn test_queued_disconnect_skips_submit() {
 }
 
 #[tokio::test]
+async fn test_one_call_per_reply_when_parallel_tools_are_off() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let invoke = |name: &str, path: &str| format!(
+        r#"<｜DSML｜ invoke name="{name}"><｜DSML｜ parameter name="path" string="true">{path}</｜DSML｜ parameter></｜DSML｜ invoke>"#
+    );
+    let reply = format!("Checking.</think>Opening.\n<｜DSML｜ calls>{}{}</｜DSML｜ calls> Next.\n<｜DSML｜ calls>{}</｜DSML｜ calls> Done.",
+                        invoke("list", "folder"), invoke("read", "note"), invoke("read", "extra"));
+    let backend = ScriptedBackend::new(tok.encode_with_specials(&reply), true);
+    // Keep this byte-token reply within the queue even if the engine finishes before the reader runs.
+    backend.inner.lock().unwrap().tokens_per_step = 4;
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let user = json!([{"role":"user","content":"Check the files"}]);
+    let schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
+    let names = ["list", "read"];
+    let chat = names.map(|name| json!({"type":"function","function":{"name":name,"parameters":schema}}));
+    let flat = names.map(|name| json!({"type":"function","name":name,"parameters":schema}));
+    let messages = names.map(|name| json!({"name":name,"input_schema":schema}));
+    let mut wrong = Vec::new();
+    for (path, base, choice) in [
+        ("/v1/chat/completions", json!({"messages":user,"tools":chat}), json!({"type":"function","function":{"name":"read"}})),
+        ("/v1/responses", json!({"input":user,"tools":flat}), json!({"type":"function","name":"read"})),
+        ("/v1/messages", json!({"messages":user,"max_tokens":1024,"tools":messages}), json!({"type":"tool","name":"read"})),
+    ] {
+        for (mode, expected) in [
+            ("default", &["list", "read", "read"][..]),
+            ("parallel", &["list", "read", "read"]),
+            ("null", &["list", "read", "read"]),
+            ("single", &["list"]),
+            ("named", &["read"]),
+            ("unlisted", &["list"]),
+        ] {
+            let mut req = base.clone();
+            if mode == "unlisted" {
+                req["tools"].as_array_mut().unwrap().remove(0);
+            }
+            if mode == "named" {
+                req["tool_choice"] = choice.clone();
+            }
+            let single = matches!(mode, "single" | "named" | "unlisted");
+            if mode != "default" {
+                if path == "/v1/messages" {
+                    if mode != "named" {
+                        req["tool_choice"] = json!({"type":"auto"});
+                    }
+                    req["tool_choice"]["disable_parallel_tool_use"] = json!((mode != "null").then_some(single));
+                } else {
+                    req["parallel_tool_calls"] = json!((mode != "null").then_some(!single));
+                }
+            }
+            for stream in [false, true] {
+                req["stream"] = json!(stream);
+                let (code, _, body) = post_json(&st, path, &req, "").await;
+                assert_eq!(code, 200, "{body}");
+                let frames: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: "))
+                    .filter(|d| *d != "[DONE]").map(|d| serde_json::from_str(d).unwrap()).collect();
+                let result: Value = if stream {
+                    frames.last().unwrap()["response"].clone()
+                } else {
+                    serde_json::from_str(&body).unwrap()
+                };
+                let actual: Vec<_> = if stream {
+                    frames.iter().filter_map(|f| match path {
+                        "/v1/chat/completions" => f["choices"][0]["delta"]["tool_calls"][0]["function"]["name"].as_str(),
+                        "/v1/messages" => f["content_block"]["name"].as_str(),
+                        _ if f["type"] == "response.output_item.added" => f["item"]["name"].as_str(),
+                        _ => None,
+                    }).collect()
+                } else {
+                    let calls = match path {
+                        "/v1/chat/completions" => &result["choices"][0]["message"]["tool_calls"],
+                        "/v1/messages" => &result["content"],
+                        _ => &result["output"],
+                    };
+                    calls.as_array().unwrap().iter().filter_map(|c| c["function"]["name"].as_str().or(c["name"].as_str())).collect()
+                };
+                if actual != expected {
+                    wrong.push((path, stream, mode));
+                    continue;
+                }
+                if path == "/v1/responses" {
+                    let calls: Vec<_> = result["output"].as_array().unwrap().iter()
+                        .filter(|c| c["type"] == "function_call").map(|c| c["name"].as_str().unwrap()).collect();
+                    assert_eq!(calls, expected);
+                    let id = result["id"].as_str().unwrap();
+                    let (code, _, saved) = get_path(&st, &format!("{path}/{id}"), "").await;
+                    assert_eq!(code, 200);
+                    assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), result);
+                    let stored = st.response_store.get(id).unwrap();
+                    let turn = stored.clean_messages.last().unwrap();
+                    assert_eq!(turn.tool_calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), expected);
+                    let janght_serve::template::ContentBlock::Text(text) = &turn.blocks[0] else {
+                        panic!("missing answer text");
+                    };
+                    assert!(text.ends_with("Done."));
+                    if single {
+                        let first = if mode == "named" { "note" } else { "folder" };
+                        assert_eq!(turn.tool_calls[0].arguments, json!({"path":first}));
+                        assert!(!saved.contains("extra") && !text.contains("extra"));
+                    }
+                }
+            }
+        }
+    }
+    drv.shutdown();
+    assert!(wrong.is_empty(), "unexpected calls (path, stream, mode): {wrong:?}");
+}
+
+#[tokio::test]
+async fn test_one_call_per_stream_when_the_first_is_never_closed() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let reply = r#"</think><｜DSML｜ calls><｜DSML｜ invoke name="list"><｜DSML｜ parameter name="path" string="true">Ω</｜DSML｜ parameter><｜DSML｜ invoke name="read"><｜DSML｜ parameter name="path" string="true">Ж</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    let backend = ScriptedBackend::new(tok.encode_with_specials(reply), true);
+    backend.inner.lock().unwrap().tokens_per_step = 4;
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let user = json!([{"role":"user","content":"Check"}]);
+    for (path, mut req) in [
+        ("/v1/chat/completions", json!({"messages":user,"parallel_tool_calls":false,"tools":[
+            {"type":"function","function":{"name":"list"}},{"type":"function","function":{"name":"read"}}]})),
+        ("/v1/responses", json!({"input":user,"parallel_tool_calls":false,"tools":[
+            {"type":"function","name":"list"},{"type":"function","name":"read"}]})),
+        ("/v1/messages", json!({"messages":user,"max_tokens":512,
+            "tool_choice":{"type":"auto","disable_parallel_tool_use":true},"tools":[
+            {"name":"list","input_schema":{"type":"object"}},{"name":"read","input_schema":{"type":"object"}}]})),
+    ] {
+        // The stream has sent the start of the first call. A whole reply returns the only finished one.
+        for (stream, sent, dropped) in [(true, "Ω", "Ж"), (false, "Ж", "Ω")] {
+            req["stream"] = json!(stream);
+            let (code, _, body) = post_json(&st, path, &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            assert!(body.contains(sent) && !body.contains(dropped), "{path} stream={stream}: {body}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_assistant_prefill_keeps_the_start_of_the_continuation() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = ScriptedBackend::new(Vec::new(), true);
