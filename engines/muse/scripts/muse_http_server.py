@@ -2300,7 +2300,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     {
                         "id": msg_item_id,
                         "type": "message",
-                        "status": "completed" if status != "in_progress" else "in_progress",
+                        "status": status,
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": full_text, "annotations": []}],
                     }
@@ -2510,6 +2510,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         full_text = "".join(text_parts)
         full_reason = "".join(reason_parts)
 
+        is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
+        status = "incomplete" if is_incomplete else "completed"
+
         def finish_reason_item() -> None:
             self._write_sse(
                 {"type": "response.output_item.done", "output_index": reason_output_index, "item": reasoning_item(full_reason)},
@@ -2546,7 +2549,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     "item": {
                         "id": msg_item_id,
                         "type": "message",
-                        "status": "completed",
+                        "status": status,
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": full_text, "annotations": []}],
                     },
@@ -2568,8 +2571,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             ):
                 self._write_sse({"type": event, **fields}, event=event)
 
-        is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
-        status = "incomplete" if is_incomplete else "completed"
         resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_output_index)
         if store_flag:
             self.state.response_store.put(

@@ -657,6 +657,37 @@ class TestLastToken(AgentApiTestCase):
                             reason = delta["stop_reason"]
                         self.assertEqual(reason, normal if end and not ignore else cut)
 
+    def test_response_message_at_limit(self):
+        path = "/v1/responses"
+        reply = chat_tokens("answer")
+
+        def tokens(payload, check_reader=None):
+            sent = reply[:min(room - 1, payload["max_tokens"])]
+            yield from (("token", t) for t in sent)
+            yield "stats", {"completion_tokens": len(sent), "context_full": len(sent) == room - 1}
+
+        self.front.muse_state.backend.stream_tokens = tokens
+        # Room includes the one position the engine leaves free.
+        for room, limit, text, status in ((5, 512, "ans", "incomplete"), (20, 4, "ans", "incomplete"),
+                                          (9, 512, "answer", "completed"), (20, 512, "answer", "completed")):
+            for stream in (False, True):
+                with self.subTest(room=room, limit=limit, stream=stream):
+                    body = dict(input="Reply", max_output_tokens=limit, stream=stream)
+                    code, raw = self.request("POST", path, body)
+                    self.assertEqual(code, 200)
+                    events = self.sse_events(raw) if stream else []
+                    obj = events[-1][1]["response"] if stream else json.loads(raw)
+                    self.assertEqual(obj["status"], status)
+                    self.assertEqual(obj["incomplete_details"], {"reason": "max_output_tokens"}
+                                     if status == "incomplete" else None)
+                    self.assertEqual(obj["output_text"], text)
+                    self.assertEqual(obj["output"][0]["status"], status)
+                    if stream:
+                        self.assertEqual(events[-1][0], "response." + status)
+                        self.assertEqual([v["item"] for k, v in events if k == "response.output_item.done"],
+                                         obj["output"])
+                    self.assertEqual(json.loads(self.request("GET", path + "/" + obj["id"])[1]), obj)
+
 
 class TestDefaultReasoningEffort(AgentApiTestCase):
     def test_server_default_applies_to_every_api(self):
