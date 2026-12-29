@@ -84,15 +84,50 @@ STR, NUL, INT = {"type": "string"}, {"type": "null"}, {"type": "integer"}
 
 class OptionalToolArgs(FrontEndCase):
     def call(self, schema, raw):
+        return self.lookup({"type": "object", "properties": {"x": schema}}, {"x": raw})["x"]
+
+    def lookup(self, params, values):
+        fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
         self.TOKENS = [
             *b" to=lookup", SPECIAL["<|message|>"],
-            *(f'<atem:function_calls><atem:invoke name="lookup"><atem:parameter name="x">{raw}'
-              "</atem:parameter></atem:invoke></atem:function_calls>").encode(),
+            *f'<atem:function_calls><atem:invoke name="lookup">{fields}</atem:invoke></atem:function_calls>'.encode(),
             SPECIAL["<|eot|>"]]
         tool = {"type": "function", "function": {
-            "name": "lookup", "parameters": {"type": "object", "properties": {"x": schema}}}}
+            "name": "lookup", "parameters": params}}
         _, out = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
-        return json.loads(json.loads(out)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])["x"]
+        return json.loads(json.loads(out)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+
+    def test_string_enum_and_map_values(self):
+        values = {"code": "12345", "label": "true", "count": "7"}
+        choices = {"enum": ["12345", "true", "other"]}
+        for params in (
+            {"type": "object", "properties": {"code": choices, "label": choices, "count": INT}},
+            {"type": "object", "properties": {"count": INT}, "additionalProperties": STR},
+        ):
+            with self.subTest(params=params):
+                self.assertEqual(self.lookup(params, values), dict(values, count=7))
+
+    def test_untyped_map_and_mixed_enum(self):
+        params = {"type": "object", "properties": {"code": {"enum": [12345, "other"]}, "flag": {}},
+                  "additionalProperties": STR}
+        self.assertEqual(self.lookup(params, {"code": "12345", "flag": "true"}), {"code": 12345, "flag": True})
+        for extra in (True, False):
+            self.assertEqual(self.lookup({"additionalProperties": extra}, {"flag": "true"}), {"flag": True})
+        params = {"patternProperties": {"^count": INT}, "additionalProperties": STR}
+        self.assertEqual(self.lookup(params, {"count": "7"}), {"count": 7})
+
+    def test_free_keys_behind_references(self):
+        labels = {"type": "object", "properties": {"count": INT}, "additionalProperties": STR}
+        values = {"code": "12345", "count": "7"}
+        params = {"$ref": "#/$defs/Labels", "$defs": {"Labels": labels}}
+        self.assertEqual(self.lookup(params, values), {"code": "12345", "count": 7})
+        # The nearest rule decides, also in the middle of a chain of references.
+        for rule in ({"patternProperties": {"^code": INT}}, {"additionalProperties": INT}):
+            near = {"$ref": "#/$defs/Labels", **rule}
+            for params in ({**near, "$defs": {"Labels": labels}},
+                           {"$ref": "#/$defs/Near", "$defs": {"Near": near, "Labels": labels}}):
+                with self.subTest(params=params):
+                    self.assertEqual(self.lookup(params, values), {"code": 12345, "count": 7})
 
     def test_optional_string_stays_a_string(self):
         for schema in ({"anyOf": [STR, NUL]}, {"oneOf": [NUL, STR]}, {"type": ["string", "null"]}, STR):

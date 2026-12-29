@@ -84,6 +84,9 @@ def _schema_types(schema: Any) -> set:
     """JSON types a parameter schema allows, also for `"type": [..]` and `anyOf` / `oneOf` (optional fields)."""
     if not isinstance(schema, dict):
         return set()
+    choices = schema.get("enum")
+    if isinstance(choices, list) and choices and all(isinstance(v, str) for v in choices):
+        return {"string"}
     t = schema.get("type")
     types = {t} if isinstance(t, str) else set(t) if isinstance(t, list) else set()
     for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
@@ -145,8 +148,8 @@ def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any
     return val
 
 
-def _tool_schema(schema: Any, root: Dict[str, Any]) -> Dict[str, Any]:
-    """Follow local references relative to the tool's original parameters."""
+def _tool_schema(schema: Any, root: Dict[str, Any], stop: Tuple[str, ...] = ("properties",)) -> Dict[str, Any]:
+    """Follow local references relative to the tool's original parameters, up to a schema with a key from `stop`."""
     for _ in range(64):  # bound cycles and long chains
         if not isinstance(schema, dict):
             return {}
@@ -154,7 +157,7 @@ def _tool_schema(schema: Any, root: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(ref, str) or not ref.startswith("#/"):
             return schema
         # A schema that names its own types next to the reference is used as it is.
-        if "properties" in schema or _schema_types(schema) - {"object"}:
+        if any(key in schema for key in stop) or _schema_types(schema) - {"object"}:
             return schema
         schema = root
         for part in ref[2:].split("/"):
@@ -176,11 +179,14 @@ def parse_atem_calls(
         root = (tool_schemas or {}).get(fn_name, {})
         props = _tool_schema(root, root).get("properties")
         props = {k: _tool_schema(v, root) for k, v in props.items()} if isinstance(props, dict) else {}
+        # Type of the keys without their own entry. A pattern may give such a key another type.
+        params = _tool_schema(root, root, ("patternProperties", "additionalProperties"))
+        extra = None if "patternProperties" in params else _tool_schema(params.get("additionalProperties"), root)
         args: Dict[str, Any] = {}
         for pm in _RE_PARAM.finditer(inner):
             pname = html.unescape(pm.group(1))
             pval = pm.group(2)
-            args[pname] = _coerce_atem_value(pval, props.get(pname))
+            args[pname] = _coerce_atem_value(pval, props.get(pname, extra))
         calls.append({"name": fn_name, "arguments": args, "span": m.span()})
     if not calls and fallback_name and body.strip():
         # Graceful fallback if model emitted raw JSON body under `to=<fn>`
