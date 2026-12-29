@@ -82,11 +82,21 @@ def test_client_that_stops_reading(timeout=2):
     Server.binary = cpu_server.compile_cpp(cpu_server.TMP / "serve_fast", fast, cpu_server.ROOT / "src/server/hy41_tokenizer.cpp",
                                            cpu_server.ROOT / "tests/fake_engine.cpp", f"-I{src.parent}")
     try:
-        with Server([*b"x" * 60000, EOS], [*b"ok", EOS]) as s, send_only(s.port, dict(ASK, stream=True, max_tokens=60000)):
-            time.sleep(0.5)
-            start = time.time()
-            assert s.post("/v1/chat/completions", ASK)["usage"]["completion_tokens"] == 3
-            assert time.time() - start < timeout + 5
+        with Server([*b"x" * 60000, EOS], [*b"ok", EOS]) as s, send_only(
+            s.port, dict(ASK, stream=True, max_tokens=60000)
+        ) as stalled:
+            # Headers are sent under the engine lock. Wait for this stream
+            # to have its turn, then leave the response unread.
+            stalled.settimeout(30)
+            assert stalled.recv(1, socket.MSG_PEEK)
+            # SO_SNDTIMEO applies to each send. Several can time out with
+            # partial writes before one makes no progress and frees the engine.
+            status, raw = s.request("/v1/chat/completions", ASK, timeout=5 * timeout + 30)
+            assert status == 200 and json.loads(raw)["usage"]["completion_tokens"] == 3
+            # Check that the first response really did stall and was cut off.
+            with stalled.makefile("rb") as stream:
+                data = stream.read()
+            assert b"data: " in data and b"data: [DONE]" not in data
     finally:
         Server.binary = old
         del os.environ["HY41_SSE_PACE_MS"]

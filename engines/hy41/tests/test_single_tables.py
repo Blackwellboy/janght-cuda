@@ -32,14 +32,16 @@ with tempfile.TemporaryDirectory() as tmp:
                    env=dict(os.environ, HY41_ENGRAM_RAM="0"))
         if missing is None:
             assert r.returncode == 0, r.stderr
+            return "WITHOUT all four Engram tables" in r.stderr.splitlines()[-1]
         else:
             assert r.returncode == 1 and missing in r.stderr, f"missing {missing}, exit {r.returncode}"
 
-    start()  # no automatic tables
+    assert start()  # no automatic tables: the last line says so
+    assert not start(folder, "off")
     for layer in (1, 11, 21, 31):
         (folder / f"engram_L{layer}.bin").write_bytes(bytes(16 * 61 * 192))
-    start(folder)
-    start()
+    assert not start(folder)
+    assert not start()
     for table in folder.glob("engram_L*.bin"):
         moved = table.with_suffix(".away")
         table.rename(moved)

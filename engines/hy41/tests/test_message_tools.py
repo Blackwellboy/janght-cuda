@@ -83,6 +83,7 @@ def test_blocks_and_choices():
     for reply, mode, expected in [
             (BOTH, {"type": "auto"}, [lookup, ping]),
             (PING, named, [ping]),
+            (BOTH, named, [ping]),
             ("Before." + BOTH + " After." + PING, {"type": "any"},
              [("text", "Before."), lookup, ping, ("text", " After."), ping]),
             (BOTH, {"type": "auto", "disable_parallel_tool_use": True}, [lookup]),

@@ -51,3 +51,33 @@ fn pack_serving_never_silently_uses_byte_ids() {
     assert!(parse(&["--worker"]).unwrap().tokenizer.is_none());
     assert!(parse(&["--allow-scaffold"]).unwrap().tokenizer.is_none());
 }
+
+#[test]
+fn sentence_markers_match_the_engine() {
+    use janght_serve::template::{EncodedPrompt, BOS_TOKEN, EOS_TOKEN};
+
+    let load = |bos, eos| {
+        let json = serde_json::json!({
+            "added_tokens": [
+                {"id": bos, "content": BOS_TOKEN, "special": true},
+                {"id": eos, "content": EOS_TOKEN, "special": true}
+            ],
+            "model": {
+                "type": "BPE", "vocab": {"a": 2, "b": 3, "ab": 4}, "merges": [["a", "b"]]
+            }
+        });
+        ModelTokenizer::from_json_bytes(json.to_string().as_bytes())
+    };
+
+    let mut turn = EncodedPrompt::new();
+    turn.push_special(BOS_TOKEN);
+    turn.push_literal("ab");
+    turn.push_special(EOS_TOKEN);
+    assert_eq!(load(0, 1).unwrap().encode_prompt(&turn).unwrap(), [0, 4, 1]);
+    for (bos, eos, marker) in [(5, 1, BOS_TOKEN), (0, 5, EOS_TOKEN)] {
+        match load(bos, eos) {
+            Ok(tok) => panic!("accepted wrong turn IDs {:?}", tok.encode_prompt(&turn)),
+            Err(msg) => assert!(msg.contains(marker), "{msg}"),
+        }
+    }
+}

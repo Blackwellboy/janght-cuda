@@ -90,7 +90,7 @@ impl CompiledSchema {
         let root = compile_node(schema, &defs, &mut refs, &mut nodes, 0)?;
         // Each `$ref` target is compiled once: a recursive schema becomes a cycle, not a tree.
         while let Some((target, id)) = refs.todo.pop() {
-            let node = compile_node(&defs[&target], &defs, &mut refs, &mut nodes, 0)?;
+            let node = compile_node(defs[&target], &defs, &mut refs, &mut nodes, 0)?;
             nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
         }
         flatten_unions(&mut nodes)?;
@@ -135,13 +135,19 @@ fn flatten_unions(nodes: &mut [SchemaNode]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_defs(root: &Value) -> HashMap<String, Value> {
+fn collect_defs(root: &Value) -> HashMap<String, &Value> {
     let mut defs = HashMap::new();
     if let Some(obj) = root.as_object() {
         for key in ["$defs", "definitions"] {
             if let Some(m) = obj.get(key).and_then(|v| v.as_object()) {
                 for (k, v) in m {
-                    defs.insert(format!("#/{key}/{k}"), v.clone());
+                    // Escape each JSON Pointer token before joining it to the path.
+                    let token = k.replace('~', "~0").replace('/', "~1");
+                    defs.insert(format!("#/{key}/{token}"), v);
+                    if token != *k {
+                        // Preserve literal references unless a standard pointer takes precedence.
+                        defs.entry(format!("#/{key}/{k}")).or_insert(v);
+                    }
                 }
             }
         }
@@ -156,9 +162,33 @@ struct Refs {
     todo: Vec<(String, u32)>,
 }
 
+/// Types an enum item can have, as bits in the order of the names below.
+fn declared_types(declared: Option<&Value>) -> u8 {
+    const NAMES: [&str; 7] = ["null", "boolean", "string", "number", "integer", "array", "object"];
+    let bit = |t: &Value| NAMES.iter().position(|n| t.as_str() == Some(n)).map_or(u8::MAX, |i| 1 << i);
+    let bits = match declared {
+        Some(Value::Array(types)) => types.iter().fold(0, |bits, t| bits | bit(t)),
+        Some(t) => bit(t),
+        None => 0,
+    };
+    if bits == 0 { u8::MAX } else { bits }
+}
+
+fn type_bits(item: &Value) -> u8 {
+    match item {
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::String(_) => 4,
+        Value::Number(n) if n.as_f64().is_some_and(|n| n.fract() == 0.0) => 8 | 16,
+        Value::Number(_) => 8,
+        Value::Array(_) => 32,
+        Value::Object(_) => 64,
+    }
+}
+
 fn compile_node(
     val: &Value,
-    defs: &HashMap<String, Value>,
+    defs: &HashMap<String, &Value>,
     refs: &mut Refs,
     nodes: &mut Vec<SchemaNode>,
     depth: usize,
@@ -201,11 +231,21 @@ fn compile_node(
             return Err("json_schema enum must not be empty".to_string());
         }
         let mut lits = Vec::with_capacity(arr.len());
+        // A schema whose type matches no choice still gets an answer from the list.
+        let mut types = declared_types(obj.get("type"));
+        if !arr.iter().any(|item| type_bits(item) & types != 0) {
+            types = u8::MAX;
+        }
         for item in arr {
+            if type_bits(item) & types == 0 {
+                continue;
+            }
             let lit =
                 serde_json::to_vec(item).map_err(|e| format!("invalid enum item in schema: {e}"))?;
             lits.push(lit);
         }
+        lits.sort_unstable();
+        lits.dedup();
         let id = nodes.len() as u32;
         nodes.push(SchemaNode::Enum(lits));
         return Ok(id);
@@ -317,6 +357,7 @@ fn compile_node(
                     props.push((k.clone(), vnode, quoted));
                 }
             }
+            let declared = props.len();
             let mut required_mask: u64 = 0;
             if let Some(req_arr) = obj.get("required").and_then(|v| v.as_array()) {
                 for r in req_arr {
@@ -347,6 +388,12 @@ fn compile_node(
                 }
                 Some(_) => AdditionalProps::True,
             };
+            // Keys added only to track "required" still follow additionalProperties.
+            if let AdditionalProps::Schema(id) = additional {
+                for (_, value_node, _) in &mut props[declared..] {
+                    *value_node = id;
+                }
+            }
             let id = nodes.len() as u32;
             nodes.push(SchemaNode::Object {
                 props,
@@ -424,7 +471,14 @@ enum Frame {
         is_int: bool,
         stage: NumStage,
     },
-    /// Matching an exact byte literal (`lit_kind`: 0=true, 1=false, 2=null, 3=enum item).
+    /// Remaining sorted enum literals with the same prefix of length pos.
+    EnumPrefix {
+        node_id: u32,
+        start: usize,
+        end: usize,
+        pos: usize,
+    },
+    /// Matching a boolean or null literal.
     Literal {
         node_id: u32,
         lit_idx: u16,
@@ -490,7 +544,6 @@ fn literal_bytes<'a>(schema: &'a CompiledSchema, node_id: u32, lit_idx: u16) -> 
     match &schema.nodes[node_id as usize] {
         SchemaNode::Boolean => if lit_idx == 0 { b"true" } else { b"false" },
         SchemaNode::Null => b"null",
-        SchemaNode::Enum(v) => v[lit_idx as usize].as_slice(),
         SchemaNode::Any => match lit_idx {
             0 => b"true",
             1 => b"false",
@@ -514,6 +567,37 @@ fn push_unique(out: &mut Vec<Branch>, b: Branch) {
     }
     if !out.contains(&b) {
         out.push(b);
+    }
+}
+
+// Keep shared prefixes in one branch so large enums don't exhaust the union budget.
+fn step_enum(
+    br: &Branch,
+    node_id: u32,
+    lits: &[Vec<u8>],
+    offset: usize,
+    pos: usize,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    let mut start = lits.partition_point(|lit| lit[pos] < b);
+    let end = lits.partition_point(|lit| lit[pos] <= b);
+    // An exact match sorts first. Longer matches may still follow, e.g. 1 and 10.
+    if start < end && lits[start].len() == pos + 1 {
+        let mut next = br.clone();
+        complete_value(&mut next.stack);
+        push_unique(out, next);
+        start += 1;
+    }
+    if start < end {
+        let mut next = br.clone();
+        *next.stack.last_mut().unwrap() = Frame::EnumPrefix {
+            node_id,
+            start: offset + start,
+            end: offset + end,
+            pos: pos + 1,
+        };
+        push_unique(out, next);
     }
 }
 
@@ -664,6 +748,11 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 let mut ended = br.clone();
                 complete_value(&mut ended.stack);
                 step_branch(schema, &ended, b, out);
+            }
+        }
+        Frame::EnumPrefix { node_id, start, end, pos } => {
+            if let SchemaNode::Enum(lits) = &schema.nodes[*node_id as usize] {
+                step_enum(br, *node_id, &lits[*start..*end], *start, *pos, b, out);
             }
         }
         Frame::Literal {
@@ -1150,23 +1239,7 @@ fn step_value_start(
                 push_unique(out, next);
             }
         }
-        SchemaNode::Enum(lits) => {
-            for (idx, lit) in lits.iter().enumerate() {
-                if !lit.is_empty() && lit[0] == b {
-                    let mut next = br.clone();
-                    if lit.len() == 1 {
-                        complete_value(&mut next.stack);
-                    } else {
-                        *next.stack.last_mut().unwrap() = Frame::Literal {
-                            node_id,
-                            lit_idx: idx as u16,
-                            pos: 1,
-                        };
-                    }
-                    push_unique(out, next);
-                }
-            }
-        }
+        SchemaNode::Enum(lits) => step_enum(br, node_id, lits, 0, 0, b, out),
         SchemaNode::AnyOf(subs) => {
             // One level deep: `flatten_unions` left no `AnyOf` among them.
             for &sub_id in subs {
@@ -1289,6 +1362,13 @@ impl JsonFsm {
                     Frame::Number { is_int, stage } => {
                         fnv1a_u64(&mut h, 3);
                         fnv1a_u64(&mut h, ((*is_int as u64) << 8) | (*stage as u64));
+                    }
+                    Frame::EnumPrefix { node_id, start, end, pos } => {
+                        fnv1a_u64(&mut h, 11);
+                        fnv1a_u64(&mut h, *node_id as u64);
+                        fnv1a_u64(&mut h, *start as u64);
+                        fnv1a_u64(&mut h, *end as u64);
+                        fnv1a_u64(&mut h, *pos as u64);
                     }
                     Frame::Literal {
                         node_id,

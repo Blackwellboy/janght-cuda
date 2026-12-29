@@ -32,9 +32,10 @@ with tempfile.TemporaryDirectory() as t:
     assert r.returncode == 0, r.stderr
     warned = "no tokenizer.json" in r.stderr
     print("ok  " if warned else "FAIL", "a missing tokenizer is mentioned")
-    (m / "tokenizer.json").write_text('{"model": {}}')
+    previous = '{"model":{"type":"BPE","vocab":{"x":1,"y":0},"merges":[]}}'
+    (m / "tokenizer.json").write_text(previous)
     out, r = pack("whole")
-    assert r.returncode == 0 and (out / "tokenizer.json").read_text() == '{"model": {}}' and (out / "config.json").exists(), r.stderr
+    assert r.returncode == 0 and (out / "tokenizer.json").read_text() == previous and (out / "config.json").exists(), r.stderr
     print("ok   finished pack has its tokenizer")
     # Repeat in the same folder after switching to a download with no vocabulary.
     (m / "tokenizer.json").unlink()
@@ -47,15 +48,33 @@ with tempfile.TemporaryDirectory() as t:
     r = sp.run(again, capture_output=True, text=True)
     assert r.returncode != 0 and "tokenizer.json" in r.stderr and "SUCCESS" not in r.stderr, "stale tokenizer accepted"
     assert rank.stat().st_size == before
-    assert (out / "tokenizer.json").read_text() == '{"model": {}}'
-    (m / "tokenizer.json").write_text('{"model": {"vocab": {"x": 0}}}')
+    assert (out / "tokenizer.json").read_text() == previous
+    (m / "tokenizer.json").write_text('{"model":{"type":"BPE","vocab":{"x":0,"y":1},"merges":[]}}')
+    (m / "a.safetensors").write_bytes(struct.pack("<Q", len(h)) + h + b"\x80\x3f" * HIDDEN)
+    # Repack both ranks while the old vocabulary is readable but cannot be replaced.
+    again[again.index("--tp") + 1] = "2"
+    vocab = out / "tokenizer.json"
+    vocab.chmod(0o444)
+    if not os.access(vocab, os.W_OK):
+        r = sp.run(again, capture_output=True)
+        assert r.returncode and b"tokenizer.json" in r.stderr
+        assert vocab.read_text() == previous
+        for i in range(2):
+            with (out / f"rank{i}.hy41").open("rb") as f:
+                assert f.read(8) != b"JANGHY41"
+    vocab.chmod(0o644)
     assert sp.run(again, capture_output=True).returncode == 0
+    for i in range(2):
+        with (out / f"rank{i}.hy41").open("rb") as f:
+            assert f.read(8) == b"JANGHY41"
     assert (out / "tokenizer.json").read_bytes() == (m / "tokenizer.json").read_bytes()
     bad = []
     for name in ("tokenizer.json", "config.json"):
         out, r = pack("full-" + name, name)
         ok = r.returncode != 0 and "SUCCESS" not in r.stderr and name in r.stderr
         print("ok  " if ok else "FAIL", f"{name} on a full disk is an error")
+        with (out / "rank0.hy41").open("rb") as f:
+            assert f.read(8) != b"JANGHY41", name
         bad += [] if ok else [name]
     assert warned and not bad
 print("PASS")
