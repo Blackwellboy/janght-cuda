@@ -1,5 +1,6 @@
 """Tool declarations and schema-aware arguments on the chat route."""
 import hashlib
+from itertools import product
 import json
 from cpu_server import EOS, server
 from test_chat_tool_tokens import OPEN, CLOSE, THINK_END, ROUTE
@@ -50,8 +51,11 @@ def test_referenced_parameters():
     tool = {"type": "function", "function": dict(FN, parameters=params)}
     args = {"id": "123", "n": 3, "label": "true", "bins": "[1,2]"}
     reply = [*b"plan", THINK_END, *call(args), EOS]
-    with server(reply, [EOS], reply, [EOS]) as s:
-        for stream in (False, True):
+    # Adding a local field must keep the shared ID as text and the count numeric.
+    extended = dict(params, properties={"label": {"type": "string"}})
+    with server(*([reply, [EOS]] * 4)) as s:
+        for stream, schema in product((False, True), (params, extended)):
+            tool["function"]["parameters"] = schema
             body = dict(messages=[USER], tools=[tool], stream=stream, max_tokens=512)
             r = s.request(ROUTE, body)
             parts = [e["choices"][0]["delta"] for e in r] if stream else [r["choices"][0]["message"]]
