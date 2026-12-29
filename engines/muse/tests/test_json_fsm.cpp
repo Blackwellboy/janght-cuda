@@ -167,6 +167,30 @@ static void test_object_required_and_additional() {
     CHECK(!matches_schema(add_sub, R"({"score":10})")); // required id missing
 }
 
+static void test_empty_property_name() {
+    auto schema = std::make_shared<CompiledSchema>();
+    CHECK(CompiledSchema::compile_from_string(R"({
+        "type":"object","properties":{"":{"type":"integer"}},
+        "required":[""],"additionalProperties":false
+    })", *schema));
+
+    CompiledVocab vocab;
+    vocab.build({R"({"":7})", R"({"x":7})", R"(":)", R"(":7})", R"(":"7"})"});
+    JsonSchemaFsm fsm(schema);
+    std::vector<uint64_t> mask;
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 0) && !bit_is_set(mask, 1));
+    CHECK(fsm.feed_string(R"({")"));
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 2) && bit_is_set(mask, 3) && !bit_is_set(mask, 4));
+    CHECK(fsm.feed_string(R"(":7})") && fsm.is_accepting());
+
+    const std::string open = R"({"type":"object","properties":{"":{"type":"integer"}},"required":[""]})";
+    CHECK(matches_schema(open, R"({"label":"items","":7})"));
+    CHECK(!matches_schema(open, R"({"label":"items"})"));
+    CHECK(!matches_schema(open, R"({"":"7"})"));
+}
+
 static void test_enum_const_array_anyof_ref_json_object() {
     // enum + prefix overlap
     const std::string enum_s = R"({"enum":["red","green","blue","a","ab",1,10,true,null]})";
@@ -318,9 +342,37 @@ static CompiledVocab make_test_vocab(SpecialTokenIds& out_sids) {
     out_sids.eot     = static_cast<int32_t>(toks.size()); toks.push_back(""); sp.push_back(1); // 147 <|eot|>
     out_sids.eos     = static_cast<int32_t>(toks.size()); toks.push_back(""); sp.push_back(1); // 148 <|end_of_text|>
 
+    toks.push_back("\",\n  \"age\":"); sp.push_back(0);   // 149
+    toks.push_back("end\"\r\n,\t"); sp.push_back(0);      // 150
+    toks.push_back("\\\"\n"); sp.push_back(0);            // 151, escaped quote
+    toks.push_back("\",\n  \"extra\":"); sp.push_back(0); // 152, unknown key
+
     CompiledVocab vocab;
     vocab.build(std::move(toks), std::move(sp), out_sids);
     return vocab;
+}
+
+static void test_quoted_property() {
+    auto schema = std::make_shared<CompiledSchema>();
+    CHECK(CompiledSchema::compile_from_string(R"({
+        "type":"object","additionalProperties":false,
+        "properties":{"size \"in\"":{"type":"integer"},"size":{"type":"string"}},
+        "required":["size \"in\""]
+    })", *schema));
+
+    CompiledVocab vocab;
+    vocab.build({R"({"size \)", R"("in\"":)", R"({"size \"in\"":)", R"(12})", R"("large"})"});
+    JsonSchemaFsm fsm(schema);
+    std::vector<uint64_t> mask;
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 2)); // One token through the colon
+    CHECK(fsm.feed_string(vocab.token_bytes(0)));
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 1)); // Split just before the escaped quote
+    CHECK(fsm.feed_string(vocab.token_bytes(1)));
+    vocab.compute_allowed_bitset(fsm, {}, nullptr, mask);
+    CHECK(bit_is_set(mask, 3) && !bit_is_set(mask, 4));
+    CHECK(fsm.feed_string(vocab.token_bytes(3)) && fsm.is_accepting());
 }
 
 static void test_bitmask_parity_and_lru() {
@@ -480,7 +532,12 @@ static void test_muse_channel_and_tokenizer_json() {
     // Emit valid JSON tokens
     gen.push_back(128); // `{"name":"`
     gen.push_back(131); // `hello`
-    gen.push_back(129); // `","age":`
+    sess.next_mask(gen, mask);
+    CHECK(bit_is_set(mask, 149));
+    CHECK(bit_is_set(mask, 150));
+    CHECK(!bit_is_set(mask, 151));
+    CHECK(!bit_is_set(mask, 152));
+    gen.push_back(149); // close the string and start the next field on a new line
     gen.push_back(130); // `42}`
     sess.next_mask(gen, mask);
     CHECK(sess.fsm().is_accepting());
@@ -562,7 +619,9 @@ static void test_muse_channel_and_tokenizer_json() {
 int main() {
     test_primitives();
     test_object_required_and_additional();
+    test_empty_property_name();
     test_enum_const_array_anyof_ref_json_object();
+    test_quoted_property();
     test_bitmask_parity_and_lru();
     test_muse_channel_and_tokenizer_json();
     std::printf(g_fail ? "%d checks failed\n" : "ALL JSON FSM TESTS PASSED\n", g_fail);

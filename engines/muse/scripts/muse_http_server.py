@@ -1016,6 +1016,16 @@ class _ReaderGone(Exception):
     pass
 
 
+class _BackendHTTPError(str):
+    """Keep the HTTP details for JSON replies and the existing text for streams."""
+
+    def __new__(cls, status: int, body: str):
+        error = super().__new__(cls, f"Backend HTTP {status}: {body}")
+        error.status = status
+        error.body = body
+        return error
+
+
 class MuseBackendClient:
     def __init__(self, host: str, port: int) -> None:
         self.host = host
@@ -1077,7 +1087,7 @@ class MuseBackendClient:
                 err_txt = resp.read().decode("utf-8", errors="replace")
                 self._dec_prefill()
                 waiting_first = False
-                yield ("error", f"Backend HTTP {resp.status}: {err_txt}")
+                yield ("error", _BackendHTTPError(resp.status, err_txt))
                 return
 
             while True:
@@ -1336,6 +1346,19 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _send_backend_error(self, message: str, *, anthropic: bool = False) -> None:
+        status, kind = 502, "api_error" if anthropic else "server_error"
+        if isinstance(message, _BackendHTTPError) and message.status == 400:
+            try:
+                body = json.loads(message.body)
+            except ValueError:
+                body = None
+            detail = body.get("error") if isinstance(body, dict) else None
+            if isinstance(detail, str) and detail.startswith("invalid response_format:"):
+                status, kind, message = 400, "invalid_request_error", detail
+        error = {"type": kind, "message": message}
+        self._send_json(status, {"type": "error", "error": error} if anthropic else {"error": error})
+
     def _new_sse_pacer(self) -> SmoothSsePacer:
         return SmoothSsePacer(self.state.sse_pace_ms, self.state.backend.get_active_prefills)
 
@@ -1359,6 +1382,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        # Without a final chunk, EOF on shutdown looks like a finished reply.
+        if self.request_version == "HTTP/1.1":
+            self.send_header("Transfer-Encoding", "chunked")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self._send_cors_headers()
@@ -1373,7 +1399,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 out += f"data: {data_obj}\n\n"
             else:
                 out += f"data: {json.dumps(data_obj, ensure_ascii=False, separators=(',', ':'))}\n\n"
-            self.wfile.write(out.encode("utf-8"))
+            data = out.encode("utf-8")
+            if self.request_version == "HTTP/1.1":
+                data = b"%x\r\n%s\r\n" % (len(data), data)
+                if data_obj == "[DONE]" or event in ("message_stop", "response.completed", "response.incomplete", "error"):
+                    data += b"0\r\n\r\n"
+            self.wfile.write(data)
             self.wfile.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1522,7 +1553,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 # or the first byte of the status line. Only a lost reader resets.
                 try:
                     if not self.connection.recv(1, socket.MSG_PEEK):
-                        self.wfile.write(b":\n\n" if self._streaming else b"H")
+                        probe = b":\n\n" if self.request_version != "HTTP/1.1" else b"3\r\n:\n\n\r\n"
+                        self.wfile.write(probe if self._streaming else b"H")
                         self._sent_prefix = True
                 except OSError:
                     raise _ReaderGone from None
@@ -1652,7 +1684,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -1937,7 +1969,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -2229,7 +2261,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -2479,7 +2511,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"type": "error", "error": {"type": "api_error", "message": val}})
+                    self._send_backend_error(val, anthropic=True)
                     return
                 if kind == "stats":
                     stats = val

@@ -137,6 +137,29 @@ struct JsonValue {
     bool is_array()  const noexcept { return type == Type::Array; }
     bool is_object() const noexcept { return type == Type::Object; }
 
+    // Types an enum item can have, as bits in the order of the names below.
+    static unsigned declared_types(const JsonValue* declared) {
+        static const char* const names[] = {"null", "boolean", "string", "number", "integer", "array", "object"};
+        if (!declared) return ~0u;
+        unsigned bits = 0;
+        auto add = [&](const JsonValue& t) {
+            size_t i = 0;
+            while (i < 7 && !(t.is_string() && t.str_val == names[i])) ++i;
+            bits |= i < 7 ? 1u << i : ~0u;
+        };
+        if (declared->is_array()) std::for_each(declared->arr_val.begin(), declared->arr_val.end(), add);
+        else add(*declared);
+        return bits ? bits : ~0u;
+    }
+
+    unsigned type_bits() const {
+        if (is_null())   return 1;
+        if (is_bool())   return 2;
+        if (is_string()) return 4;
+        if (is_number()) return std::trunc(num_val) == num_val ? 8 | 16 : 8;
+        return is_array() ? 32 : 64;
+    }
+
     const JsonValue* find(const std::string& key) const noexcept {
         if (type != Type::Object) return nullptr;
         for (const auto& kv : obj_val) {
@@ -564,7 +587,10 @@ struct ByteTrie {
     std::vector<Node> nodes;
     std::vector<Edge> edges;
 
-    bool empty() const noexcept { return nodes.size() <= 1 && edges.empty(); }
+    bool empty() const noexcept {
+        // An empty property name terminates at the root without any edges.
+        return nodes.empty() || (edges.empty() && nodes.front().terminal_id < 0);
+    }
 
     int32_t step(int32_t node_idx, uint8_t ch) const noexcept {
         if (node_idx < 0 || static_cast<size_t>(node_idx) >= nodes.size()) return -1;
@@ -923,11 +949,15 @@ private:
             return id;
         }
 
-        int32_t compile_enum_values(const std::vector<JsonValue>& vals) {
+        int32_t compile_enum_values(const std::vector<JsonValue>& vals, unsigned types = ~0u) {
             int32_t id = alloc_node(NodeKind::Enum);
             std::vector<std::pair<std::string, int16_t>> entries;
             entries.reserve(vals.size());
+            // A schema whose type matches no choice still gets an answer from the list.
+            if (std::none_of(vals.begin(), vals.end(),
+                             [&](const JsonValue& v) { return v.type_bits() & types; })) types = ~0u;
             for (size_t i = 0; i < vals.size(); ++i) {
+                if (!(vals[i].type_bits() & types)) continue;
                 entries.emplace_back(vals[i].dump_canonical(), static_cast<int16_t>(std::min<size_t>(i, 32766)));
             }
             out->nodes[static_cast<size_t>(id)].lit_trie = ByteTrie::build(entries);
@@ -974,7 +1004,7 @@ private:
 
             // 3. enum (exact literal set)
             if (const JsonValue* ev = s.find("enum"); ev && ev->is_array()) {
-                return compile_enum_values(ev->arr_val);
+                return compile_enum_values(ev->arr_val, JsonValue::declared_types(s.find("type")));
             }
 
             // 4. anyOf / oneOf
@@ -1456,7 +1486,9 @@ private:
 
             case FramePhase::ObjKeyStrict: {
                 if (f.aux < 0 || static_cast<size_t>(f.aux) >= node.key_trie.nodes.size()) return;
-                if (ch == '"') {
+                // The trie stores escaped names, so a quote can be part of the key.
+                const int32_t nxt = node.key_trie.step(f.aux, ch);
+                if (ch == '"' && nxt < 0) {
                     const int16_t pid = node.key_trie.nodes[static_cast<size_t>(f.aux)].terminal_id;
                     if (pid >= 0 && ((f.seen_mask >> static_cast<unsigned>(pid)) & 1ULL) == 0ULL) {
                         Branch nb = br;
@@ -1467,7 +1499,6 @@ private:
                     }
                     return;
                 }
-                const int32_t nxt = node.key_trie.step(f.aux, ch);
                 if (nxt >= 0) {
                     const uint64_t reach = node.key_trie.nodes[static_cast<size_t>(nxt)].reachable_mask;
                     if ((reach & ~f.seen_mask) != 0ULL) {
@@ -2393,7 +2424,9 @@ private:
             bool has_quote_or_bs = false;
             for (unsigned char c : tb) {
                 if (c < 0x20u) { has_ctrl = true; break; }
-                if (c == '"' || c == '\\') has_quote_or_bs = true;
+                // A quote can end the string before a newline. Let the
+                // parser check the rest, including escapes and field names.
+                if (c == '"' || c == '\\') { has_quote_or_bs = true; break; }
             }
             if (!has_ctrl) {
                 if (!has_quote_or_bs) {

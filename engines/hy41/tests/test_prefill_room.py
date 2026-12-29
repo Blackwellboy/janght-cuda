@@ -28,14 +28,16 @@ MAIN = r'''
 #include <string>
 constexpr size_t GiB = 1ULL << 30;
 static size_t gpu_free, available; static int integrated; static uint32_t vote, peer = 1; static int allocs, fail_at, live; static size_t arena;
+static bool finish_vote, peer_jang;
+struct FirstCopy {};
 cudaError_t fake_malloc(void** p, size_t n) {
     if (allocs == 0) arena = n;
     if (++allocs == fail_at) return cudaError_t(2);
-    ++live; *p = std::malloc(1); return cudaSuccess;
+    static uint8_t buffers[3]; *p = &buffers[live++]; return cudaSuccess;
 }
-cudaError_t cudaFree(void* p) { if (p) --live; std::free(p); return cudaSuccess; }
+cudaError_t cudaFree(void* p) { if (p) --live; return cudaSuccess; }
 cudaError_t cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
-cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
+cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { throw FirstCopy{}; }
 cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = gpu_free; *t = 128 * GiB; return cudaSuccess; }
 cudaError_t cudaDeviceGetAttribute(int* v, int, int) { *v = integrated; return cudaSuccess; }
 extern "C" FILE* __real_fopen(const char*, const char*);
@@ -49,24 +51,31 @@ extern "C" FILE* __wrap_fopen(const char* name, const char* mode) {
 namespace hy41::kernels { size_t mxfp8_swz_scale_bytes(int N, int K) noexcept { return ((N + 127ULL) & ~127ULL) * (((K >> 5) + 3ULL) & ~3ULL); } }
 namespace hy41::comm {
 DirectComm::~DirectComm() {}
-// The exchange needs a GPU, so with two yes votes end here
+// RAM tests simulate a failed exchange after two yes votes. Format tests finish it.
 bool DirectComm::allgather_small(const void* mine, void* all, size_t) {
     vote = *static_cast<const uint32_t*>(mine);
     static_cast<uint32_t*>(all)[0] = vote; static_cast<uint32_t*>(all)[1] = peer;
-    return !(vote && peer);
+    return finish_vote || !(vote && peer);
 }
 }
-static uint32_t votes(size_t free_gib, size_t available_gib, int unified, size_t spare_gib = 14) {
+static uint32_t votes(size_t free_gib, size_t available_gib, int unified, size_t spare_gib = 14, bool jang = false) {
     static uint8_t w; std::string err;
     hy41::ModelWeights m; hy41::comm::DirectComm c;
     auto& a = m.layers[0].attn.qkvl_mx; a.w_fp8 = a.sc_raw = &w; a.N = a.K = 32;
     for (int i = 0; i < hy41::kNumLayers; ++i) {  // the real shapes, half on each Spark
         auto& L = m.layers[i];
         L.is_moe = i > 0; L.attn.is_dsa = hy41::is_dsa_layer(i); L.attn.heads_loc = hy41::num_heads_for_layer(i) / 2;
+        if (i && jang) L.moe.exp_gu_kind = L.moe.exp_dn_kind = hy41::kExpAffine4G64;
         L.dense.inter_loc = hy41::kDenseInter / 2; L.moe.inter_loc = hy41::kMoeInter / 2;
     }
     m.dp_spare_bytes = spare_gib * GiB; m.tp_world_ = 2; gpu_free = free_gib * GiB; available = available_gib * GiB; integrated = unified; vote = 9; allocs = live = 0;
-    const bool ok = m.build_dp_prefill_weights(c, &err);
+    bool ok;
+    try {
+        ok = m.build_dp_prefill_weights(c, &err);
+    } catch (FirstCopy&) {
+        return jang == peer_jang ? vote : 8;
+    }
+    if (finish_vote && vote && peer && (jang == peer_jang || err.find("pack") == std::string::npos)) return 8;
     if (live != 0 || m.d_dp_arena_ || ok != !(vote && peer)) return 8;  // memory kept, or a no vote that stops the start
     return vote;
 }
@@ -85,6 +94,15 @@ int main() {
         check(votes(20, 20, 1) == 0, "an allocation that fails is a no vote, the start goes on and nothing stays allocated");
     fail_at = 0; peer = 0;
     check(votes(20, 20, 1) == 1, "another Spark without room: this one frees its memory and goes on");
+    const auto nv = votes(20, 20, 1);
+    const auto jang = votes(20, 20, 1, 14, true);
+    check(nv == 1 && jang == 2, "the vote distinguishes NVFP4 from JANG");
+    finish_vote = true;
+    for (bool other : {false, true}) {
+        peer_jang = other; peer = other ? jang : nv;
+        check(votes(20, 20, 1) == nv, "NVFP4 copies only with another NVFP4 rank");
+        check(votes(20, 20, 1, 14, true) == jang, "JANG copies only with another JANG rank");
+    }
     std::printf("the weights take %.2f GiB\n", arena / double(GiB));
     return bad != 0;
 }

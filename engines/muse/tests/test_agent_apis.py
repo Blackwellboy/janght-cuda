@@ -64,6 +64,7 @@ def chat_tokens(text: str):
 class AgentApiTestCase(unittest.TestCase):
     TOKENS = []
     FINISH = True
+    BACKEND_ERROR = None
 
     def setUp(self):
         case = self
@@ -79,6 +80,15 @@ class AgentApiTestCase(unittest.TestCase):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 case.payload = payload
                 case.payloads.append(payload)
+                if case.BACKEND_ERROR:
+                    status, message = case.BACKEND_ERROR
+                    data = json.dumps({"error": message}).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 self.send_response(200)
                 self.end_headers()
                 try:
@@ -253,6 +263,38 @@ class TestResponseStore(unittest.TestCase):
             t.join()
         self.assertEqual(errs, [])
         self.assertLessEqual(len(store), 64)
+
+
+class TestSchemaError(AgentApiTestCase):
+    def test_invalid_response_format(self):
+        schema = {"type": "object", "properties": {"count": {"$ref": "#/$defs/missing"}}}
+        fmt = {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}}
+        chat = {"messages": [{"role": "user", "content": "Count"}], "response_format": fmt}
+        responses = {"input": "Count", "text": {"format": {"type": "json_schema", **fmt["json_schema"]}}}
+        message = "invalid response_format: unresolved $ref: #/$defs/missing"
+        completions = {"prompt": "Count", "response_format": fmt}
+        for route, body in [("chat/completions", chat), ("responses", responses),
+                            ("completions", completions), ("messages", chat)]:
+            with self.subTest(route=route):
+                self.BACKEND_ERROR = (400, message)
+                status, raw = self.request("POST", "/v1/" + route, body)
+                self.assertEqual(self.payload["response_format"]["json_schema"]["schema"], schema)
+                self.assertEqual(status, 400, raw)
+                self.assertEqual(json.loads(raw)["error"], {"message": message, "type": "invalid_request_error"})
+                if route == "messages":
+                    self.assertEqual(json.loads(raw)["type"], "error")
+
+        # Streaming has already sent the status line when the backend replies.
+        status, raw = self.request("POST", "/v1/chat/completions", dict(chat, stream=True))
+        self.assertEqual(status, 200)
+        self.assertIn(message, self.sse_events(raw)[-1][1]["error"]["message"])
+
+        for error in [(500, message), (400, "prompt_tokens must be a non-empty int array")]:
+            with self.subTest(error=error):
+                self.BACKEND_ERROR = error
+                status, raw = self.request("POST", "/v1/chat/completions", chat)
+                self.assertEqual(status, 502, raw)
+                self.assertEqual(json.loads(raw)["error"]["type"], "server_error")
 
 
 class TestStatefulResponsesApi(AgentApiTestCase):

@@ -4,7 +4,7 @@
 //! Guarantees exact parity between full buffered parsing and arbitrary 1-byte/random-split
 //! live SSE streaming across all normal and truncated/malformed DSML cases.
 
-use crate::template::{DSML_TOKEN, THINK_CLOSE};
+use crate::template::{ToolChoiceMode, DSML_TOKEN, THINK_CLOSE};
 
 pub const DSML_CALLS_OPEN: &str = "<｜DSML｜ calls>";
 pub const DSML_CALLS_CLOSE: &str = "</｜DSML｜ calls>";
@@ -297,6 +297,8 @@ enum ParserMode {
 /// and non-streaming outputs are mathematically guaranteed 100% identical.
 pub struct StreamingDsmlParser {
     parse_tools: bool,
+    named_tool: Option<String>,
+    skipped_invoke: Option<String>,
     mode: ParserMode,
     buf: String,
     reasoning_started: bool,
@@ -317,6 +319,8 @@ impl StreamingDsmlParser {
     pub fn new(thinking_prefilled: bool, parse_tools: bool) -> Self {
         Self {
             parse_tools,
+            named_tool: None,
+            skipped_invoke: None,
             mode: if thinking_prefilled {
                 ParserMode::Thinking
             } else {
@@ -335,8 +339,11 @@ impl StreamingDsmlParser {
         }
     }
 
-    pub(crate) fn for_prompt(encoded: &crate::template::EncodeOutcome) -> Self {
+    pub(crate) fn for_prompt(encoded: &crate::template::EncodeOutcome, choice: ToolChoiceMode) -> Self {
         let mut parser = Self::new(encoded.output_starts_in_thinking, encoded.tools_active);
+        if let ToolChoiceMode::Specific(name) = choice {
+            parser.named_tool = Some(name);
+        }
         // Whitespace after an assistant prefix belongs inside the same sentence or code block.
         if encoded.continuing_assistant {
             parser.reasoning_started = encoded.output_starts_in_thinking;
@@ -453,8 +460,27 @@ impl StreamingDsmlParser {
         });
     }
 
-    fn advance(&mut self, eof: bool, out: &mut Vec<StreamEvent>) {
+    fn consume_invoke(&mut self, bytes: usize) {
+        if let Some(text) = &mut self.skipped_invoke {
+            text.push_str(&self.buf[..bytes]);
+        }
+        self.buf.drain(..bytes);
+    }
+
+    fn advance(&mut self, eof: bool, events: &mut Vec<StreamEvent>) {
+        // Parse unselected invokes normally so nested markup cannot start another call.
+        // Discard their argument and end events until we return to the list.
+        let mut ignored = Vec::new();
         loop {
+            if matches!(self.mode, ParserMode::InCalls) {
+                self.skipped_invoke = None;
+            }
+            let out = if self.skipped_invoke.is_some() {
+                ignored.clear();
+                &mut ignored
+            } else {
+                &mut *events
+            };
             match std::mem::replace(&mut self.mode, ParserMode::Prose) {
                 ParserMode::Thinking => {
                     if let Some(pos) = self.buf.find(THINK_CLOSE) {
@@ -554,18 +580,19 @@ impl StreamingDsmlParser {
                     if self.buf.starts_with(DSML_INVOKE_PREFIX) {
                         match parse_invoke_header(&self.buf) {
                             Ok(Some((name, end_off))) => {
-                                self.buf.drain(..end_off);
                                 let idx = self.next_tool_index;
+                                self.mode = ParserMode::InInvoke { index: idx, has_param: false };
+                                if self.named_tool.as_ref().is_some_and(|chosen| chosen != &name) {
+                                    self.skipped_invoke = Some(self.buf.drain(..end_off).collect());
+                                    continue;
+                                }
+                                self.buf.drain(..end_off);
                                 self.next_tool_index += 1;
                                 out.push(StreamEvent::ToolStart { index: idx, name });
                                 out.push(StreamEvent::ToolArgsDelta {
                                     index: idx,
                                     json_delta: "{".to_string(),
                                 });
-                                self.mode = ParserMode::InInvoke {
-                                    index: idx,
-                                    has_param: false,
-                                };
                                 continue;
                             }
                             Ok(None) => {
@@ -602,7 +629,7 @@ impl StreamingDsmlParser {
                 ParserMode::InInvoke { index, has_param } => {
                     let ws_len = self.buf.len() - self.buf.trim_start().len();
                     if ws_len > 0 {
-                        self.buf.drain(..ws_len);
+                        self.consume_invoke(ws_len);
                     }
                     if self.buf.is_empty() {
                         if eof {
@@ -613,13 +640,17 @@ impl StreamingDsmlParser {
                         break;
                     }
                     if self.buf.starts_with(DSML_INVOKE_CLOSE) {
-                        self.buf.drain(..DSML_INVOKE_CLOSE.len());
+                        self.consume_invoke(DSML_INVOKE_CLOSE.len());
                         out.push(StreamEvent::ToolArgsDelta {
                             index,
                             json_delta: "}".to_string(),
                         });
                         out.push(StreamEvent::ToolEnd { index });
-                        self.closed_calls.push(index);
+                        if let Some(text) = self.skipped_invoke.take() {
+                            self.emit_prose(&text, events);
+                        } else {
+                            self.closed_calls.push(index);
+                        }
                         self.unfinished_from = Some(self.pushed - self.buf.len());
                         self.mode = if std::mem::take(&mut self.suspect_value) {
                             ParserMode::DiscardAfterCall
@@ -644,7 +675,7 @@ impl StreamingDsmlParser {
                     if self.buf.starts_with(DSML_PARAM_PREFIX) {
                         match parse_param_header(&self.buf) {
                             Ok(Some((pname, is_str, end_off))) => {
-                                self.buf.drain(..end_off);
+                                self.consume_invoke(end_off);
                                 Self::emit_param_prefix(index, has_param, &pname, is_str, out);
                                 if is_str {
                                     self.mode = ParserMode::InParamString {
@@ -702,7 +733,7 @@ impl StreamingDsmlParser {
                         ValueEnd::Close(pos) => {
                             self.suspect_value |= scan.unbalanced();
                             let body = self.buf[..pos].to_string();
-                            self.buf.drain(..pos + DSML_PARAM_CLOSE.len());
+                            self.consume_invoke(pos + DSML_PARAM_CLOSE.len());
                             let mut esc = String::with_capacity(body.len() + 1);
                             escape_json_str_body(&body, &mut esc);
                             esc.push('"');
@@ -745,7 +776,7 @@ impl StreamingDsmlParser {
                     let emit_len = scan.take_text();
                     if emit_len > 0 {
                         let chunk = self.buf[..emit_len].to_string();
-                        self.buf.drain(..emit_len);
+                        self.consume_invoke(emit_len);
                         let mut esc = String::with_capacity(chunk.len());
                         escape_json_str_body(&chunk, &mut esc);
                         out.push(StreamEvent::ToolArgsDelta {
@@ -767,7 +798,7 @@ impl StreamingDsmlParser {
                         ValueEnd::Close(pos) => {
                             self.suspect_value |= scan.unbalanced();
                             raw_buf.push_str(&self.buf[..pos]);
-                            self.buf.drain(..pos + DSML_PARAM_CLOSE.len());
+                            self.consume_invoke(pos + DSML_PARAM_CLOSE.len());
                             let trimmed = raw_buf.trim();
                             let compact = match serde_json::from_str::<serde_json::Value>(trimmed) {
                                 Ok(v) => serde_json::to_string(&v).unwrap_or_else(|_| "null".to_string()),
@@ -807,7 +838,7 @@ impl StreamingDsmlParser {
                     let move_len = scan.take_text();
                     if move_len > 0 {
                         raw_buf.push_str(&self.buf[..move_len]);
-                        self.buf.drain(..move_len);
+                        self.consume_invoke(move_len);
                     }
                     self.mode = ParserMode::InParamRaw {
                         index,
