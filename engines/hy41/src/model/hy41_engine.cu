@@ -2788,10 +2788,15 @@ bool Hy41Engine::generate(
     int32_t next_tok = 0;
     // The model sometimes quotes the end of a tool call in its thought and stops there, with no answer yet.
     bool in_thought = params.thought_end >= 0;
-    auto end_thought = [&](int32_t tok) {
-        if (in_thought && tok == kEosTokId) tok = params.thought_end;
+    auto stands = [&](int32_t tok) { // false: an end inside the thought
+        if (in_thought && tok == kEosTokId) return false;
         if (tok == params.thought_end) in_thought = false;
-        return tok;
+        return true;
+    };
+    auto end_thought = [&](int32_t tok) {
+        if (stands(tok)) return tok;
+        in_thought = false;
+        return params.thought_end;
     };
 
     // 2. Chunked Prefill
@@ -2813,9 +2818,9 @@ bool Hy41Engine::generate(
         if (has_pen) penalties.apply(logits_host.data(), kVocab);
         if (has_mask) apply_logit_mask(logits_host.data());
         sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
-        if (has_pen) penalties.note(next_tok);
     }
     next_tok = end_thought(next_tok);
+    if (has_pen) penalties.note(next_tok);
     const auto t_pf1 = std::chrono::steady_clock::now();
 
     auto is_stop = [&](int32_t tok) {
@@ -2853,9 +2858,9 @@ bool Hy41Engine::generate(
                 if (has_pen) penalties.apply(logits_host.data(), kVocab);
                 if (has_mask) apply_logit_mask(logits_host.data());
                 sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
-                if (has_pen) penalties.note(next_tok);
             }
             next_tok = end_thought(next_tok);
+            if (has_pen) penalties.note(next_tok);
             out_ids.push_back(next_tok);
             if ((on_token && !on_token(next_tok)) || is_stop(next_tok)) break;
         } else {
@@ -2904,10 +2909,10 @@ bool Hy41Engine::generate(
             int accepted = 0;
             int32_t bonus_tok = 0;
             if (!need_logits) {
-                while (accepted < actual_k && tgt_greedy[accepted] == draft_toks[accepted]) {
+                while (accepted < actual_k && tgt_greedy[accepted] == draft_toks[accepted] && stands(draft_toks[accepted])) {
                     ++accepted;
                 }
-                bonus_tok = tgt_greedy[accepted];
+                bonus_tok = end_thought(tgt_greedy[accepted]);
             } else {
                 // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h).
                 // A copied word has no draft odds: the model draws its own word as in plain sampling, and the copy stands while the two agree.
@@ -2924,17 +2929,14 @@ bool Hy41Engine::generate(
                         if (!accept_draft(p_tgt.data(), draft_probs.data() + static_cast<size_t>(accepted) * kVocab, kVocab,
                                           draft_toks[accepted], rng, bonus_tok)) break;
                     }
+                    if (!stands(draft_toks[accepted])) { bonus_tok = draft_toks[accepted]; break; }
                     if (has_pen) penalties.note(draft_toks[accepted]);
                     if (has_mask) out_ids.push_back(draft_toks[accepted]);
                 }
+                bonus_tok = end_thought(bonus_tok);
                 if (has_pen) penalties.note(bonus_tok);
                 if (has_mask) out_ids.resize(out_ids.size() - accepted); // emitted below
             }
-            for (int j = 0; in_thought && j < accepted; ++j) {
-                if (draft_toks[j] == kEosTokId) { accepted = j; bonus_tok = kEosTokId; } // take it back from the KV cache too
-                else end_thought(draft_toks[j]);
-            }
-            bonus_tok = end_thought(bonus_tok);
 
             if (used_sam) {
                 if (accepted < 4) sam_min_match = std::min(14, sam_min_match + 2);
