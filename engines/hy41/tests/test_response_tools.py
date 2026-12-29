@@ -179,6 +179,18 @@ def test_string_labels():
                 check(request(s, dict(ASK, input="Set x1.", tools=[tool]), False), [("set_labels", {"x1": 3})])
 
 
+def test_fields_along_a_reference():
+    # A field that a referenced object declares is not an extra one, also when both objects have properties.
+    base = {"type": "object", "properties": {"count": {"type": "integer"}}, "additionalProperties": {"type": "string"}}
+    params = {"$ref": "#/$defs/Base", "properties": {"label": {"type": "string"}}, "$defs": {"Base": base}}
+    tool = {"type": "function", "name": "set_labels", "parameters": params}
+    args = {"label": "12", "count": 7, "other": "true"}
+    plain = "<tool_calls><tool_call>set_labels<label>12</label><count>7</count></tool_call></tool_calls>"
+    for text, expected in ((BEGIN + call("set_labels", args) + END, args), (plain, {"label": "12", "count": 7})):
+        with Server([*text.encode(), EOS]) as s:
+            check(request(s, dict(ASK, input="Set them.", tools=[tool]), False), [("set_labels", expected)])
+
+
 def check_string_labels(params):
     tool = {"type": "function", "name": "set_labels", "parameters": params}
     ask = dict(ASK, input="Set the labels on record 7.", tools=[tool])

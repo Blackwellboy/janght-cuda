@@ -177,10 +177,11 @@ struct ChatTools {
 
     // A function can reference its entire argument object. Nested references
     // are still relative to the original parameters, even after several hops.
-    static const Value* parameter_properties(const Value* root) {
+    static const Value* declared_property(const Value* root, const std::string& key) {
         const auto* schema = root;
         for (int depth = 0; schema && depth < 64; ++depth) {
-            if (const auto* props = schema->find("properties")) return props;
+            const auto* props = schema->find("properties");
+            if (const auto* p = props ? props->find(key) : nullptr) return p;
             const auto* ref = schema->find("$ref");
             if (!ref) break;
             schema = json_fsm::CompiledSchema::resolve_ref(*root, ref->str_val);
@@ -206,10 +207,9 @@ struct ChatTools {
     static std::string arg_json(const Value* params, const std::string& key, const std::string& raw) {
         Value v;
         if (json_fsm::parse_json(raw, v) && !v.is_string()) {
-            const auto* props = parameter_properties(params);
             Types types;
             std::unordered_set<const Value*> visited;
-            const auto* p = props ? props->find(key) : nullptr;
+            const auto* p = declared_property(params, key);
             if (!p) p = additional_properties(params);
             if (p) {
                 schema_types(*p, *params, types, visited);
@@ -395,13 +395,12 @@ struct ChatTools {
         if (!s.empty() && s[0] == '{') return json_fsm::parse_json(std::string(s), v) && object(&v);
 
         const auto* params = fn->second.find("parameters");
-        const auto* props = parameter_properties(params);
         std::unordered_set<std::string> seen;
         const auto key_at = [&](std::string_view t) -> std::string {      // the argument that a <k> here opens
             const auto gt = t.find('>');
-            if (!props || t.empty() || t[0] != '<' || gt == t.npos) return {};
+            if (t.empty() || t[0] != '<' || gt == t.npos) return {};
             std::string key(t.substr(1, gt - 1));
-            return props->find(key) && !seen.count(key) ? key : std::string();
+            return declared_property(params, key) && !seen.count(key) ? key : std::string();
         };
         std::string args = "{";
         for (; !s.empty(); trim(s)) {
@@ -425,7 +424,7 @@ struct ChatTools {
                 stop = s.find(k1);
                 if (s.substr(0, k0.size()) != k0 || stop == s.npos) return false;
                 key = std::string(s.substr(k0.size(), stop - k0.size()));
-                if (!props || !props->find(key) || !seen.insert(key).second) return false;
+                if (!declared_property(params, key) || !seen.insert(key).second) return false;
                 s.remove_prefix(stop + k1.size());
                 trim(s);
                 stop = s.find(v1);
