@@ -8,10 +8,10 @@
 // Features:
 //   - Full JSON Schema subset:
 //       * type: object, array, string, integer, number, boolean, null, and type arrays
-//       * properties, required (64-bit required_mask / seen_mask), additionalProperties
+//       * properties, required, additionalProperties
 //       * enum, const, items (with optional minItems/maxItems), anyOf / oneOf, $defs/$ref
 //       * plain json_object mode (any valid JSON object)
-//   - Deterministic NFA-frontier byte-by-byte FSM with zero heap allocations per branch
+//   - Deterministic byte-by-byte FSM with inline field masks through 64 keys
 //   - 256-slot FNV-1a Bitmask LRU: (schema_id, state_hash) -> bitset[(V+63)/64]
 //   - Fast token bitmask computation via plain-string precomputed bitset + first-byte buckets
 //   - Lazy HuggingFace tokenizer.json vocabulary & ByteLevel/Metaspace/ByteFallback decoder
@@ -716,6 +716,11 @@ struct SchemaNode {
     bool     allow_additional = true;
     int32_t  additional_schema= 0;
     ByteTrie key_trie;
+    // Declared and required names without a place among the first 64.
+    struct LateKey { size_t bit; int32_t value_schema; };
+    std::unordered_map<std::string, LateKey> late_keys;
+    std::vector<uint64_t> required_high;
+    size_t max_late_bytes = 0;
 
     // Array fields
     int32_t  item_schema = 0;
@@ -886,6 +891,37 @@ private:
             return -1;
         }
 
+        // Fields past the 64th used to be skipped. If one has an unsupported type,
+        // keep the rule for extra fields without leaving partial nodes or $ref entries.
+        int32_t compile_late_property(const JsonValue& s, int depth, int32_t fallback) {
+            const size_t start = out->nodes.size();
+            Compiler late{root_doc, out, ref_cache, nullptr};
+            const int32_t pid = late.compile_node(s, depth);
+            if (pid < 0) {
+                out->nodes.resize(start);
+                return fallback;
+            }
+            ref_cache = std::move(late.ref_cache);
+            return pid;
+        }
+
+        void remember_keys(int32_t id, const JsonValue& s, const std::unordered_map<std::string, int16_t>& first,
+                           const std::unordered_map<std::string, int32_t>& later, int32_t fallback) {
+            auto& n = out->nodes[id];
+            auto remember = [&](const std::string& name, bool required) {
+                if (first.count(name)) return;
+                auto it = later.find(name);
+                SchemaNode::LateKey key{n.late_keys.size(), it == later.end() ? fallback : it->second};
+                size_t i = n.late_keys.emplace(name, key).first->second.bit;
+                n.max_late_bytes = std::max(n.max_late_bytes, 6 * name.size());
+                if (i / 64 >= n.required_high.size()) n.required_high.resize(i / 64 + 1);
+                if (required) n.required_high[i / 64] |= 1ULL << (i % 64);
+            };
+            for (const auto& kv : later) remember(kv.first, false);
+            if (const auto* r = s.find("required"); r && r->is_array())
+                for (const auto& k : r->arr_val) if (k.is_string()) remember(k.str_val, true);
+        }
+
         int32_t compile_array(const JsonValue& s, int depth) {
             int32_t id = alloc_node(NodeKind::Array);
             int32_t item_id = out->any_json_id;
@@ -928,13 +964,15 @@ private:
             std::vector<std::string> prop_names;
             std::vector<int32_t> prop_schemas;
             std::unordered_map<std::string, int16_t> name_to_idx;
+            std::unordered_map<std::string, int32_t> later;
 
             if (const JsonValue* props = s.find("properties"); props && props->is_object()) {
                 for (const auto& kv : props->obj_val) {
                     if (prop_names.size() >= 64) {
-                        // Properties beyond 64 fall back to additionalProperties handling
-                        allow_add = true;
-                        break;
+                        allow_add = true; // As before, wide objects also take other names.
+                        if (!name_to_idx.count(kv.first))
+                            later.emplace(kv.first, compile_late_property(kv.second, depth + 1, add_schema));
+                        continue;
                     }
                     int32_t pid = compile_node(kv.second, depth + 1);
                     if (pid < 0) return -1;
@@ -974,6 +1012,9 @@ private:
                 all_mask |= (1ULL << static_cast<unsigned>(i));
                 trie_entries.emplace_back(prop_names[i], static_cast<int16_t>(i));
             }
+
+            if (allow_add && prop_names.size() == 64)
+                remember_keys(id, s, name_to_idx, later, add_schema);
 
             SchemaNode& node = out->nodes[static_cast<size_t>(id)];
             node.prop_schemas      = std::move(prop_schemas);
@@ -1139,11 +1180,11 @@ enum class FramePhase : uint8_t {
 };
 
 struct Frame {
-    int32_t    node_id   = 0;
-    FramePhase phase     = FramePhase::ValueStart;
-    uint8_t    sub_kind  = 0; // Num: 0=integer, 1=number; Lit: 0=node lit_trie, 1="true", 2="false", 3="null"
-    int16_t    aux       = 0; // trie node, prop_idx, literal pos, or array item count
-    uint64_t   seen_mask = 0ULL;
+    int32_t    node_id;
+    FramePhase phase;
+    uint8_t    sub_kind; // Num: 0=integer, 1=number; Lit: 0=node lit_trie, 1="true", 2="false", 3="null"
+    int16_t    aux; // trie node, prop_idx, literal pos, or array item count
+    uint64_t   seen_mask;
 
     // Escape paths can take the key trie beyond 16 bits. While matching
     // keys the literal kind is unused, so keep the high bits there.
@@ -1170,28 +1211,145 @@ struct Frame {
 };
 static_assert(sizeof(Frame) == 16, "Frame must be 16 bytes with zero padding");
 
+// Only wide objects need storage outside the compact frame array.
+struct WideObject {
+    std::vector<uint64_t> seen;
+    std::string key;
+    int32_t value_schema = -1;
+
+    bool operator==(const WideObject& o) const {
+        return seen == o.seen && key == o.key && value_schema == o.value_schema;
+    }
+    bool operator<(const WideObject& o) const {
+        if (value_schema != o.value_schema) return value_schema < o.value_schema;
+        return seen != o.seen ? seen < o.seen : key < o.key;
+    }
+
+    bool complete(const SchemaNode& node) const {
+        for (size_t i = 0; i < seen.size(); ++i)
+            if (node.required_high[i] & ~seen[i]) return false;
+        return true;
+    }
+
+    bool key_byte(const SchemaNode& node, uint8_t ch, bool closing) {
+        // One byte beyond the longest escaped name distinguishes a longer key.
+        if (!closing) {
+            if (key.size() <= node.max_late_bytes) key.push_back(static_cast<char>(ch));
+            return true;
+        }
+        std::string name;
+        name.swap(key);
+        if (name.size() > node.max_late_bytes) return true;
+        if (name.find('\\') != std::string::npos) {
+            JsonValue decoded;
+            if (!JsonValue::parse('"' + name + '"', decoded)) return true;
+            name = std::move(decoded.str_val);
+        }
+        auto it = node.late_keys.find(name);
+        if (it == node.late_keys.end()) return true;
+        value_schema = it->second.value_schema;
+        uint64_t& word = seen[it->second.bit / 64];
+        const uint64_t bit = 1ULL << (it->second.bit % 64);
+        if (word & bit) return false;
+        word |= bit;
+        return true;
+    }
+};
+
 struct Branch {
     static constexpr int kMaxDepth = 32;
     uint8_t depth = 0;
     Frame   frames[kMaxDepth];
+    std::vector<WideObject> wide;
+
+    // Only active frames are initialized. Each push writes a complete Frame.
+    Branch() = default;
+    Branch(const Branch& b) : depth(b.depth), wide(b.wide) {
+        std::copy_n(b.frames, depth, frames);
+    }
+    Branch& operator=(const Branch& b) {
+        if (this != &b) {
+            depth = b.depth;
+            wide = b.wide;
+            std::copy_n(b.frames, depth, frames);
+        }
+        return *this;
+    }
 
     bool operator==(const Branch& o) const noexcept {
         if (depth != o.depth) return false;
         for (uint8_t i = 0; i < depth; ++i) {
             if (!(frames[i] == o.frames[i])) return false;
         }
-        return true;
+        return wide == o.wide;
     }
     bool operator<(const Branch& o) const noexcept {
         if (depth != o.depth) return depth < o.depth;
         for (uint8_t i = 0; i < depth; ++i) {
             if (!(frames[i] == o.frames[i])) return frames[i] < o.frames[i];
         }
-        return false;
+        return wide < o.wide;
+    }
+};
+
+// Formatting belongs to the byte stream, even when a token crosses a
+// quote or a number ends on the first space. Count CRLF as one break.
+struct JsonWhitespace {
+    unsigned length = 0, lines = 0, indent = 0, depth = 0;
+    bool quoted = false, escaped = false, cr = false;
+
+    static bool is_space(uint8_t c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    bool advance(uint8_t c) {
+        if (quoted) {
+            if (!escaped && c == '"') quoted = false;
+            escaped = !escaped && c == '\\';
+        } else if (is_space(c)) {
+            const bool new_line = c == '\r' || (c == '\n' && !cr);
+            if (length == 256) return false;
+            // After a blank line only the next line's indentation may follow.
+            if (lines == 2 && !(cr && c == '\n') && (new_line || indent++ == 8 * depth)) return false;
+            ++length;
+            lines += new_line;
+            cr = c == '\r';
+        } else {
+            restart();
+            quoted = c == '"';
+            if (c == '{' || c == '[') ++depth;
+            if (c == '}' || c == ']') --depth;
+        }
+        return true;
+    }
+
+    void restart() {
+        length = lines = indent = 0;
+        cr = false;
+    }
+
+    // The cache holds a mask starting with a fresh run. Only the leading
+    // whitespace of an allowed token can extend the current run.
+    void filter(std::vector<uint64_t>& bits, const std::vector<std::string>& tokens) const {
+        if (!length) return;
+        for (size_t w = 0; w < bits.size(); ++w) {
+            for (uint64_t set = bits[w]; set; set &= set - 1) {
+                unsigned b = __builtin_ctzll(set);
+                auto run = *this;
+                for (uint8_t c : tokens[64 * w + b]) {
+                    if (!is_space(c)) break;
+                    if (!run.advance(c)) {
+                        bits[w] &= ~(1ULL << b);
+                        break;
+                    }
+                }
+            }
+        }
     }
 };
 
 struct FsmState {
+    JsonWhitespace whitespace;
     static constexpr size_t kMaxBranches = 64;
     std::vector<Branch> branches;
 
@@ -1214,6 +1372,13 @@ struct FsmState {
             if (br.depth > 0) {
                 h = fnv1a_bytes(br.frames, static_cast<size_t>(br.depth) * sizeof(Frame), h);
             }
+            for (const auto& w : br.wide) {
+                h = fnv1a_u64(w.seen.size(), h);
+                h = fnv1a_bytes(w.seen.data(), w.seen.size() * sizeof(uint64_t), h);
+                h = fnv1a_u64(w.value_schema, h);
+                h = fnv1a_u64(w.key.size(), h);
+                h = fnv1a_bytes(w.key.data(), w.key.size(), h);
+            }
         }
         return h;
     }
@@ -1226,6 +1391,7 @@ public:
         : schema_(std::move(schema)) { reset(); }
 
     void reset() {
+        state_.whitespace = {};
         state_.branches.clear();
         if (!schema_ || schema_->nodes.empty()) return;
         Branch b;
@@ -1270,7 +1436,8 @@ public:
 
     // Advance internal FSM state by a byte span; returns false if rejected.
     bool feed_bytes(const char* data, size_t len) {
-        FsmState cur = state_;
+        // A failed feed already discards the state. Avoid copying every open object.
+        FsmState cur = std::move(state_);
         FsmState nxt;
         for (size_t i = 0; i < len; ++i) {
             nxt.branches.clear();
@@ -1279,7 +1446,7 @@ public:
                 state_.branches.clear();
                 return false;
             }
-            cur.branches.swap(nxt.branches);
+            std::swap(cur, nxt);
         }
         state_ = std::move(cur);
         return true;
@@ -1300,7 +1467,7 @@ public:
             nxt.branches.clear();
             step_state_byte(cur, static_cast<uint8_t>(data[i]), nxt);
             if (nxt.empty()) return false;
-            cur.branches.swap(nxt.branches);
+            std::swap(cur, nxt);
         }
         return true;
     }
@@ -1308,8 +1475,20 @@ public:
     void step_state_byte(const FsmState& in, uint8_t ch, FsmState& out) const {
         out.branches.clear();
         if (!schema_ || in.empty()) return;
+        out.whitespace = in.whitespace;
+        if (!out.whitespace.advance(ch)) return;
         for (const auto& br : in.branches) {
+            const size_t start = out.branches.size();
             step_branch(br, ch, out.branches, 0);
+            if (br.wide.empty() || out.branches.size() == start) continue;
+            const auto& f = br.frames[br.depth - 1];
+            if (f.phase < FramePhase::ObjKeyFree || f.phase > FramePhase::ObjKeyFreeU4) continue;
+            const auto& node = schema_->nodes[f.node_id];
+            // A free-key byte produces at most one successor. Keep the raw prefix
+            // only after the normal string decoder has accepted the byte.
+            if (!node.late_keys.empty() &&
+                !out.branches.back().wide.back().key_byte(node, ch, f.phase == FramePhase::ObjKeyFree && ch == '"'))
+                out.branches.pop_back();
         }
         out.canonicalize();
     }
@@ -1383,6 +1562,10 @@ private:
             case NodeKind::AnyJson:
                 if (ch == '{') {
                     Branch nb = br;
+                    if (!node.late_keys.empty()) {
+                        nb.wide.emplace_back();
+                        nb.wide.back().seen.resize(node.required_high.size());
+                    }
                     nb.frames[top] = Frame{node_id, FramePhase::ObjOpen, 0, 0, 0ULL};
                     push_branch(out, nb);
                 } else if (ch == '[') {
@@ -1440,6 +1623,10 @@ private:
             case NodeKind::Object:
                 if (ch == '{') {
                     Branch nb = br;
+                    if (!node.late_keys.empty()) {
+                        nb.wide.emplace_back();
+                        nb.wide.back().seen.resize(node.required_high.size());
+                    }
                     nb.frames[top] = Frame{node_id, FramePhase::ObjOpen, 0, 0, 0ULL};
                     push_branch(out, nb);
                 }
@@ -1500,7 +1687,9 @@ private:
                 const uint64_t all_mask = is_any ? 0ULL : node.all_props_mask;
                 if (ch == '}') {
                     if ((f.seen_mask & req_mask) == req_mask) {
+                        if (!node.late_keys.empty() && !br.wide.back().complete(node)) return;
                         Branch nb = br;
+                        if (!node.late_keys.empty()) nb.wide.pop_back();
                         nb.depth = static_cast<uint8_t>(nb.depth - 1);
                         push_branch(out, nb);
                     }
@@ -1570,6 +1759,7 @@ private:
                     nb.frames[top].sub_kind = 0;
                     nb.frames[top].aux   = matched_pid;
                     if (matched_pid >= 0 && matched_pid < 64) {
+                        if (f.seen_mask & (1ULL << static_cast<unsigned>(matched_pid))) return;
                         nb.frames[top].seen_mask |= (1ULL << static_cast<unsigned>(matched_pid));
                     }
                     push_branch(out, nb);
@@ -1625,6 +1815,10 @@ private:
                         }
                     }
                     Branch nb = br;
+                    if (!node.late_keys.empty() && nb.wide.back().value_schema >= 0) {
+                        val_schema = nb.wide.back().value_schema;
+                        nb.wide.back().value_schema = -1;
+                    }
                     nb.frames[top].phase = FramePhase::ObjAfterVal;
                     nb.frames[top].aux   = 0;
                     nb.frames[nb.depth]  = Frame{val_schema, FramePhase::ValueStart, 0, 0, 0ULL};
@@ -1642,7 +1836,9 @@ private:
                 const uint64_t all_mask = is_any ? 0ULL : node.all_props_mask;
                 if (ch == '}') {
                     if ((f.seen_mask & req_mask) == req_mask) {
+                        if (!node.late_keys.empty() && !br.wide.back().complete(node)) return;
                         Branch nb = br;
+                        if (!node.late_keys.empty()) nb.wide.pop_back();
                         nb.depth = static_cast<uint8_t>(nb.depth - 1);
                         push_branch(out, nb);
                     }
@@ -1664,7 +1860,7 @@ private:
                 const bool is_any = (node.kind == NodeKind::AnyJson);
                 const int32_t min_i = is_any ? 0 : node.min_items;
                 const int32_t max_i = is_any ? -1 : node.max_items;
-                const int32_t item_s = is_any ? schema_->any_json_id : node.item_schema;
+                const int32_t item_s = node.item_schema;
                 if (ch == ']') {
                     if (min_i <= 0) {
                         Branch nb = br;
@@ -1693,7 +1889,7 @@ private:
                 const bool is_any = (node.kind == NodeKind::AnyJson);
                 const int32_t min_i = is_any ? 0 : node.min_items;
                 const int32_t max_i = is_any ? -1 : node.max_items;
-                const int32_t item_s = is_any ? schema_->any_json_id : node.item_schema;
+                const int32_t item_s = node.item_schema;
                 if (max_i >= 0 && f.aux >= max_i) return;
                 if (br.depth >= Branch::kMaxDepth) return;
                 Branch nb = br;
@@ -2112,6 +2308,7 @@ public:
         const uint64_t st_hash = fsm.state_hash();
 
         if (cache && cache->get(eff_schema_id, st_hash, out_bitset)) {
+            fsm.state().whitespace.filter(out_bitset, tokens_);
             return;
         }
 
@@ -2129,7 +2326,8 @@ public:
             }
         } else {
             // Fast Path B: step first byte once (<=256 steps), only inspect matching buckets!
-            const FsmState& cur = fsm.state();
+            FsmState cur = fsm.state();
+            if (cur.whitespace.length) cur.whitespace.restart();
             FsmState after_b;
             for (int b = 0; b < 256; ++b) {
                 const auto& bucket = first_byte_buckets_[static_cast<size_t>(b)];
@@ -2156,6 +2354,7 @@ public:
         if (cache) {
             cache->put(eff_schema_id, st_hash, out_bitset);
         }
+        fsm.state().whitespace.filter(out_bitset, tokens_);
     }
 
     // Fast targeted loader for HuggingFace `tokenizer.json` (lazy-loaded on first constrained request).
