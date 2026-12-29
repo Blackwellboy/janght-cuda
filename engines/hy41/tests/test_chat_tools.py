@@ -157,6 +157,9 @@ def replies():
     yield "parallel off", BOTH, {"parallel_tool_calls": False}, "", [("lookup", ARGS)], []
     yield "required", "plain", {"tool_choice": "required"}, "plain", [], []
     yield "named", "plain", {"tool_choice": named}, "plain", [], []
+    yield "named in a group", BOTH, {"tool_choice": named}, "", [("ping", {})], hidden
+    other = BEGIN + call("lookup", ARGS) + END
+    yield "only the other tool", other, {"tool_choice": named}, other, [], []
     yield "unknown", BEGIN + call("other", {}) + END, {}, "", [("other", {})], []
     yield "hidden only", "plain", {}, "plain", [], hidden
     broken = "<tool_call:opensource>lookup<arg_key:opensource>n"
