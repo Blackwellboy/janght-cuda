@@ -2181,7 +2181,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         resp_id = f"resp_{uuid.uuid4().hex[:24]}"
         msg_item_id = f"msg_{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        max_output_tokens = int(body.get("max_output_tokens") or body.get("max_tokens") or 4096)
 
         text_cfg = body.get("text") if isinstance(body.get("text"), dict) else None
         text_fmt = text_cfg.get("format") if isinstance(text_cfg, dict) and isinstance(text_cfg.get("format"), dict) else None
@@ -2210,7 +2209,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
 
         payload = self._build_backend_payload(
-            prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
+            prompt_ids, body, default_max=4096, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
                                    allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
@@ -2269,7 +2268,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 "error": None,
                 "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
                 "instructions": instructions,
-                "max_output_tokens": max_output_tokens,
+                "max_output_tokens": payload["max_tokens"],
                 "model": model_id,
                 "output": output_items if status != "in_progress" else [],
                 "output_text": full_text,
