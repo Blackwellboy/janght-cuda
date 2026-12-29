@@ -59,13 +59,6 @@ int main() {
             CHECK(has(r, R"("prompt_tokens":8,"completion_tokens":0,"total_tokens":8)") &&
                   has(r, "data: [DONE]\n\n") == stream, "wrong counts or stream ending");
         }
-        for (auto echo : {"", R"("echo":false,)", R"("echo":true,)"}) {
-            auto r = post(text, start + echo + R"("prompt":"Say \"ok\" ","stop":"k"})");
-            CHECK(joined(r, "text") == (has(echo, "true") ? "Say \"ok\" o" : "o"),
-                  "wrong echo during generation: %s", r.c_str());
-            CHECK(has(r, R"("finish_reason":"stop")") && has(r, "data: [DONE]") == stream, "wrong finish");
-            if (!stream) CHECK(has(r, R"("prompt_tokens":9,"completion_tokens":2,"total_tokens":11)"), "wrong counts");
-        }
         auto one = post(text, start + R"("prompt":"hello","max_tokens":0,"max_completion_tokens":1})");
         CHECK(joined(one, "text") == "o" && g_sp.max_tokens == 1, "one token after zero");
         const std::string must = "You MUST call at least one tool";

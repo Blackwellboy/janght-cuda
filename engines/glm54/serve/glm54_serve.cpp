@@ -3395,17 +3395,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
                 StopSequenceMatcher stop_matcher;
-
-                std::string text_chunk(const std::string& piece) const {
-                    return "data: {\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"model\":\"" +
-                           json_escape(model) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
-                           json_escape(piece) + "\",\"finish_reason\":null}]}\n\n";
-                }
             } sctx{&pacer, &prefill_guard, &tok, &pr, cid, model_name, pr.text_only, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
-            if (!is_chat && pr.echo && !pacer.send_immediate(sctx.text_chunk(pr.prompt))) {
-                ::close(cfd);
-                return;
-            }
             sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -3492,9 +3482,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         std::string out_piece = ctx->stop_matcher.active()
                             ? ctx->stop_matcher.push(piece, fin != 0) : piece;
                         did_stop = ctx->stop_matcher.hit();
-                        if (!out_piece.empty() && !ctx->pacer->send_event(ctx->text_chunk(out_piece), false)) {
-                            ctx->client_gone = true;
-                            return 1;
+                        if (!out_piece.empty()) {
+                            std::string ev = "data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
+                                             json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
+                                             json_escape(out_piece) + "\",\"finish_reason\":null}]}\n\n";
+                            if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
                         }
                     }
                 }
@@ -3557,7 +3549,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
                            ? "length" : "stop");
                 oss << "{\"id\":\"" << cid << "\",\"object\":\"text_completion\",\"model\":\"" << json_escape(model_name)
-                    << "\",\"choices\":[{\"index\":0,\"text\":\"" << (pr.echo ? json_escape(pr.prompt) : "") << json_escape(res.content)
+                    << "\",\"choices\":[{\"index\":0,\"text\":\"" << json_escape(res.content)
                     << "\",\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":" << res.stats.prompt_tokens
                     << ",\"completion_tokens\":" << res.stats.generated_tokens
                     << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens) << "}}";
