@@ -33,18 +33,37 @@ if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
 fi
 shift
 
+# After a crash or a reboot the saved number can belong to another program. Only the same start time is our server.
+start_time() {
+    sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20 || true
+}
+
+save_pid() {
+    echo "$1" > "$STATE_DIR/server.pid"
+    echo "$1 $(start_time "$1")" > "$STATE_DIR/server.start"
+}
+
+saved_pid() {
+    local pid saved
+    pid="$(cat "$STATE_DIR/server.pid" 2>/dev/null)" || return 0
+    saved="$(cat "$STATE_DIR/server.start" 2>/dev/null || true)"
+    # An older ling33spark only writes server.pid. Then there is nothing to compare.
+    if [[ "${saved%% *}" == "$pid" && "$saved" != "$pid $(start_time "$pid")" ]]; then return 0; fi
+    echo "$pid"
+}
+
 stop_cluster() {
-    if [[ -f "$STATE_DIR/server.pid" ]]; then
-        local pid
-        pid="$(cat "$STATE_DIR/server.pid")"
+    local pid
+    pid="$(saved_pid)"
+    if [[ -n "$pid" ]]; then
         kill "$pid" 2>/dev/null || true
         for _ in $(seq 1 30); do
             kill -0 "$pid" 2>/dev/null || break
             sleep 0.2
         done
-        kill -9 "$pid" 2>/dev/null || true
-        rm -f "$STATE_DIR/server.pid"
+        if [[ "$(saved_pid)" == "$pid" ]]; then kill -9 "$pid" 2>/dev/null || true; fi
     fi
+    rm -f "$STATE_DIR/server.pid" "$STATE_DIR/server.start"
     if [[ -f "$STATE_DIR/peer_host" ]]; then
         local ph
         ph="$(cat "$STATE_DIR/peer_host")"
@@ -69,7 +88,7 @@ listener() {
 own_listener() {
     local pid fd
     [[ -n "$1" && -s "$STATE_DIR/server.pid" ]] || return 1
-    pid="$(cat "$STATE_DIR/server.pid")"
+    pid="$(saved_pid)"
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
     for fd in /proc/"$pid"/fd/*; do
         if [[ -S "$fd" && "$(readlink "$fd")" == "socket:[$1]" ]]; then return 0; fi
@@ -177,8 +196,7 @@ if [[ "$TP" == 2 && ( -z "$PEER_HOST" || -z "$PEER_IP" ) ]]; then
     exit 1
 fi
 if [[ "$cmd" == start ]]; then
-    pid=""
-    if [[ -f "$STATE_DIR/server.pid" ]]; then pid="$(cat "$STATE_DIR/server.pid")"; fi
+    pid="$(saved_pid)"
     if [[ -f "$STATE_DIR/peer_host" ]] || { [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; }; then
         echo "[ling33spark] already started; use restart, or stop before changing packs" >&2
         exit 1
@@ -249,7 +267,7 @@ if [[ "$TP" -eq 2 ]]; then
         --ib-devs "$IB_DEVS" --max-ctx "$MAX_CTX" --draft-k "$DRAFT_K" \
         --model-name "$MODEL_NAME" "${EXTRA_SERVE[@]}" \
         > "$STATE_DIR/rank0.log" 2>&1 &
-    echo $! > "$STATE_DIR/server.pid"
+    save_pid $!
     sleep 0.5
     ssh -o BatchMode=yes "$PEER_HOST" \
         "CUDA_LD=\$(ls -d /usr/local/cuda-13.*/targets/sbsa-linux/lib 2>/dev/null | sort -V | tail -n1 || true); nohup env LD_LIBRARY_PATH=\"\${CUDA_LD:+\${CUDA_LD}:}\${LD_LIBRARY_PATH:-}\" '$BIN_DIR/ling33_worker' --pack '$PACK_DIR' --tp 2 --rank 1 --peer '$PEER_IP' --port '$COMM_PORT' --ib-devs '$PEER_IB_DEVS' --max-ctx '$MAX_CTX' ${EXTRA_WORKER[*]:-} > '$STATE_DIR/rank1.log' 2>&1 </dev/null &"
@@ -259,7 +277,7 @@ else
         --max-ctx "$MAX_CTX" --draft-k "$DRAFT_K" \
         --model-name "$MODEL_NAME" "${EXTRA_SERVE[@]}" \
         > "$STATE_DIR/rank0.log" 2>&1 &
-    echo $! > "$STATE_DIR/server.pid"
+    save_pid $!
 fi
 
 echo "[ling33spark] waiting for health on 127.0.0.1:${PORT}..."

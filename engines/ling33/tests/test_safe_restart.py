@@ -29,6 +29,7 @@ with tempfile.TemporaryDirectory() as tmp:
         f = root / cmd
         f.write_text("#!/bin/sh\n" + script + "\n")
         f.chmod(0o755)
+    serve = (root / "ling33_serve").read_text()
     # Owns its port and answers /health until it is stopped.
     (state / "healthy.py").write_text("""import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -99,6 +100,32 @@ HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Healthy).
         assert (state/"args").read_text() == f"--pack\na pack\n--port\n{port}\n"
         assert not pid.exists()
         assert run("stop").returncode == 0
+
+        # After a reboot the saved number can belong to another program. It must live, and a start must work.
+        (root/"sleep").unlink()
+        (root/"curl").unlink()
+        (root/"ling33_serve").write_text(serve)
+        assert run("start", "--pack", "a pack", "--port", port).returncode == 0
+        assert run("start", "--pack", "a pack", "--port", port).returncode, "the running server was not found"
+        server = int(pid.read_text())
+        # An older ling33spark leaves the record of an earlier start behind.
+        record = (state/"server.start").read_text()
+        (state/"server.start").write_text("1 1\n")
+        assert run("start", "--pack", "a pack", "--port", port).returncode, "the running server was not found"
+        os.kill(server, 9)
+        other_program = subprocess.Popen(["sleep", "90"])
+        try:
+            pid.write_text(str(other_program.pid))
+            (state/"server.start").write_text(record.replace(str(server), str(other_program.pid)))
+            assert run("start", "--pack", "a pack", "--port", port).returncode == 0
+            assert run("stop").returncode == 0 and not pid.exists()
+            pid.write_text(str(other_program.pid))
+            (state/"server.start").write_text(f"{other_program.pid} 1\n")
+            assert run("stop").returncode == 0
+            assert other_program.poll() is None, "stop ended another program"
+        finally:
+            other_program.kill()
+            other_program.wait()
     finally:
         if old.poll() is None:
             old.kill()
