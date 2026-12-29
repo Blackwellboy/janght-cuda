@@ -40,6 +40,22 @@ def test_stream_usage():
             assert counts == ([whole["usage"]] if include else []), opts
 
 
+def test_null_response_format_keeps_responses_text_format():
+    body = {"input": "Give JSON", "text": {"format": {"type": "json_object"}}}
+    cases = [body, dict(body, response_format=None), dict(body, response_format={"type": "text"}),
+             {"input": "Hi", "response_format": None},
+             dict(body, response_format=None, text={"format": {"type": "json_schema", "schema": {"$ref": "#/missing"}}})]
+    with server(*[[*b"{}", EOS]] * (2 * len(cases))) as s:
+        for stream in (False, True):
+            for request in cases:
+                s.request("/v1/responses", dict(request, stream=stream))
+        masks = [set(map(int, line.split())) for line in (s.path / "first_bytes").read_text().splitlines()]
+    allowed = masks[0]
+    assert ord("{") in allowed and ord("a") not in allowed
+    assert masks == [allowed, allowed, set(), set(), set()] * 2
+
+
 if __name__ == "__main__":
+    test_null_response_format_keeps_responses_text_format()
     test_defaults()
     test_stream_usage()

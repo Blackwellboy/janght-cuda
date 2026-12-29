@@ -39,6 +39,14 @@ bool Ling33Engine::generate(const std::vector<int32_t>& prompt, const SamplingPa
     log << std::endl;
     std::ofstream(cfg_.pack_dir + "/sampling", std::ios::app)
         << sp.temperature << ' ' << sp.top_p << ' ' << sp.top_k << ' ' << sp.max_tokens << std::endl;
+    std::ofstream first(cfg_.pack_dir + "/first_bytes", std::ios::app);
+    if (sp.logit_mask_fn) {
+        std::vector<uint64_t> bits;
+        sp.logit_mask_fn({}, bits);
+        for (int i = 0; i < 256; ++i)
+            if ((bits.at(i / 64) >> (i % 64)) & 1) first << i << ' ';
+    }
+    first << std::endl;
     static std::ifstream replies(cfg_.pack_dir + "/replies");
     std::string line;
     if (!std::getline(replies, line)) std::abort();
