@@ -1320,6 +1320,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        # Without a final chunk, EOF on shutdown looks like a finished reply.
+        if self.request_version == "HTTP/1.1":
+            self.send_header("Transfer-Encoding", "chunked")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self._send_cors_headers()
@@ -1334,7 +1337,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 out += f"data: {data_obj}\n\n"
             else:
                 out += f"data: {json.dumps(data_obj, ensure_ascii=False, separators=(',', ':'))}\n\n"
-            self.wfile.write(out.encode("utf-8"))
+            data = out.encode("utf-8")
+            if self.request_version == "HTTP/1.1":
+                data = b"%x\r\n%s\r\n" % (len(data), data)
+                if data_obj == "[DONE]" or event in ("message_stop", "response.completed", "response.incomplete", "error"):
+                    data += b"0\r\n\r\n"
+            self.wfile.write(data)
             self.wfile.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1483,7 +1491,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 # or the first byte of the status line. Only a lost reader resets.
                 try:
                     if not self.connection.recv(1, socket.MSG_PEEK):
-                        self.wfile.write(b":\n\n" if self._streaming else b"H")
+                        probe = b":\n\n" if self.request_version != "HTTP/1.1" else b"3\r\n:\n\n\r\n"
+                        self.wfile.write(probe if self._streaming else b"H")
                         self._sent_prefix = True
                 except OSError:
                     raise _ReaderGone from None
