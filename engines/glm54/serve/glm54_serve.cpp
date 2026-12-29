@@ -1706,6 +1706,7 @@ struct ParsedResponsesReq {
     ParsedReq base{};
     std::string instructions;
     std::string previous_response_id;
+    std::string output_limit;
     bool store = true;
 };
 
@@ -1743,8 +1744,9 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
         else if (k == "frequency_penalty")  { if (!read_num_in(body, i, -2, 2, rr.base.sp.frequency_penalty)) rr.base.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "seed")                { rr.base.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
         else if (k == "max_output_tokens" || k == "max_tokens") {
-            rr.base.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
+            const size_t start = i;
             skip_jval(body, i);
+            rr.output_limit = body.substr(start, i - start);
         } else if (k == "stop" || k == "stop_sequences") {
             parse_stop_field(body, i, rr.base.stop_sequences);
         } else if (k == "reasoning" && i < body.size() && body[i] == '{') {
@@ -2530,6 +2532,7 @@ static std::string build_responses_json(
     const std::string& model_name,
     const std::string& instructions,
     const std::string& prev_id,
+    const std::string& output_limit,
     const std::string& status,
     const std::string& reasoning,
     const std::string& content,
@@ -2546,6 +2549,9 @@ static std::string build_responses_json(
     oss << ",\"previous_response_id\":";
     if (prev_id.empty()) oss << "null";
     else oss << "\"" << json_escape(prev_id) << "\"";
+    if (!output_limit.empty() && output_limit.front() != '0' &&
+        output_limit.find_first_not_of("0123456789") == std::string::npos)
+        oss << ",\"max_output_tokens\":" << output_limit;
     if (status == "incomplete") oss << R"(,"incomplete_details":{"reason":"max_output_tokens"})";
     oss << ",\"output\":[";
     bool first_item = true;
@@ -2599,7 +2605,8 @@ static int read_chunks(const std::string& req, size_t& at, std::string& body) {
     }
 }
 
-static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& tok, std::mutex& eng_mu, const std::string& model_name) {
+static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& tok, std::mutex& eng_mu,
+                          const std::string& model_name, const glm54_config_t& cfg = {}) {
     std::string req;
     char buf[8192];
     size_t header_end = std::string::npos;
@@ -2782,6 +2789,24 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             return;
         }
 
+        if (!rr.output_limit.empty()) {
+            // The engine requires prompt + budget < max_ctx. Keep its refusal if even one token won't fit.
+            const int ctx = std::max(2048, static_cast<int>(cfg.max_ctx_len ? cfg.max_ctx_len : 16384u));
+            const int room = ctx - static_cast<int>(prompt_ids.size());
+            const double requested = std::max(1.0, std::strtod(rr.output_limit.c_str(), nullptr));
+            int budget = std::max(1, room - 1);
+            const char* tree = std::getenv("GLM54_DF2_BTREE");
+            if (requested > budget && budget > 4 && cfg.dflash2_pack_path &&
+                rr.base.sp.temperature <= 0 && tree && std::atoi(tree)) {
+                // With the optional branch, a capped budget B needs at most
+                // B + min(depth, B - 3) rows after the first token is emitted.
+                const char* depth = std::getenv("GLM54_DF2_BDEPTH");
+                const int extra = depth && *depth ? std::clamp(std::atoi(depth), 1, 7) : 4;
+                budget = std::max(room - extra, (room + 3) / 2);
+            }
+            rr.base.sp.max_tokens = static_cast<int>(std::min<double>(requested, budget));
+        }
+
         const std::string rid = make_unique_id("resp_glm54_");
         const int64_t created_at = unix_now_sec();
         const std::string eff_model = rr.base.model.empty() ? model_name : rr.base.model;
@@ -2801,7 +2826,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
 
             std::string created_resp = build_responses_json(
-                rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
+                rid, created_at, eff_model, rr.instructions, rr.previous_response_id, rr.output_limit,
                 "in_progress", "", "", {}, glm54_gen_stats_t{});
             std::string init_evs =
                 "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n";
@@ -2941,7 +2966,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                                       static_cast<int>(st.generated_tokens) >= rr.base.sp.max_tokens);
                 const std::string status = cut_len ? "incomplete" : "completed";
                 std::string final_json = build_responses_json(
-                    rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
+                    rid, created_at, eff_model, rr.instructions, rr.previous_response_id, rr.output_limit,
                     status, sctx.full_reasoning, clean_content, tcs, st);
 
                 if (rr.store) {
@@ -2997,7 +3022,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                                   static_cast<int>(res.stats.generated_tokens) >= rr.base.sp.max_tokens);
             const std::string status = cut_len ? "incomplete" : "completed";
             std::string resp_json = build_responses_json(
-                rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
+                rid, created_at, eff_model, rr.instructions, rr.previous_response_id, rr.output_limit,
                 status, res.reasoning, res.content, res.tool_calls, res.stats);
 
             if (rr.store) {
@@ -3684,10 +3709,10 @@ int main(int argc, char** argv) {
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         active_conns.fetch_add(1, std::memory_order_relaxed);
-        std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns, &conns_mu, &conns]() {
+        std::thread([cfd, eng, &tok, &eng_mu, &cfg, &model_name, &active_conns, &conns_mu, &conns]() {
             const int fd2 = ::dup(cfd);
             { std::lock_guard<std::mutex> lk(conns_mu); conns.push_back(fd2); }
-            handle_client(cfd, eng, tok, eng_mu, model_name);
+            handle_client(cfd, eng, tok, eng_mu, model_name, cfg);
             {
                 std::lock_guard<std::mutex> lk(conns_mu);
                 conns.erase(std::find(conns.begin(), conns.end(), fd2));
