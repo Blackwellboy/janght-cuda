@@ -94,6 +94,20 @@ class BackendLost(FrontEndCase):
                 last = self.events(self.post(path, {**body, "stream": True})[1])[-1]
                 self.assertIn("error", last)
 
+    def test_long_prompt(self):
+        def refuse(payload, check_reader=None):
+            yield "error", "Prompt has 4100 tokens, the maximum context length is 4096 (--max-ctx)"
+
+        self.front.muse_state.backend.stream_tokens = refuse
+        for path, body in PATHS.items():
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    code, raw = self.post(path, dict(body, stream=stream))
+                    self.assertEqual(code, 200 if stream else 400)
+                    error = (self.events(raw)[-1] if stream else json.loads(raw))["error"]
+                    self.assertEqual(error["type"], "invalid_request_error")
+                    self.assertEqual(error["code"], "context_length_exceeded")
+
     def test_backend_dies_mid_answer(self):
         self.FINISH = False
         self.check_error()
