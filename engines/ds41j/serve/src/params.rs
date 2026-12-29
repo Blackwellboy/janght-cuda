@@ -1199,7 +1199,7 @@ pub fn parse_chat_conversation(
             // Text that starts with its own thought keeps it there, or a client that sends the thought
             // in "thinking" too would get it into the prompt twice.
             let tagged = matches!(blocks.first(), Some(ContentBlock::Text(t))
-                if t.starts_with("<think>") && t.contains("</think>"));
+                if t.trim_start().starts_with("<think>") && t.contains("</think>"));
             if let Some(rc) = obj
                 .get("reasoning_content")
                 .filter(|v| !v.is_null())
