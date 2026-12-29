@@ -134,6 +134,24 @@ def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any
     return val
 
 
+def _tool_schema(schema: Any, root: Dict[str, Any]) -> Dict[str, Any]:
+    """Follow local references relative to the tool's original parameters."""
+    for _ in range(64):  # bound cycles and long chains
+        if not isinstance(schema, dict):
+            return {}
+        ref = schema.get("$ref")
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            return schema
+        if "properties" in schema or ("type" in schema and schema.get("type") != "object"):
+            return schema
+        schema = root
+        for part in ref[2:].split("/"):
+            if not isinstance(schema, dict):
+                return {}
+            schema = schema.get(part.replace("~1", "/").replace("~0", "~"))
+    return {}
+
+
 def parse_atem_calls(
     body: str,
     fallback_name: str = "",
@@ -143,9 +161,9 @@ def parse_atem_calls(
     for m in _RE_INVOKE.finditer(body):
         fn_name = html.unescape(m.group(1)).strip() or fallback_name
         inner = m.group(2)
-        props = {}
-        if tool_schemas and fn_name in tool_schemas:
-            props = tool_schemas[fn_name].get("properties", {}) or {}
+        root = (tool_schemas or {}).get(fn_name, {})
+        props = _tool_schema(root, root).get("properties")
+        props = {k: _tool_schema(v, root) for k, v in props.items()} if isinstance(props, dict) else {}
         args: Dict[str, Any] = {}
         for pm in _RE_PARAM.finditer(inner):
             pname = html.unescape(pm.group(1))
