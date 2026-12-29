@@ -29,6 +29,7 @@ struct ChatTools {
     std::unordered_map<std::string, Value> offered;
     std::string signatures, response_functions, response_choice;
     bool parallel = true;
+    bool restrict_names = false;
 
     bool active() const { return !offered.empty(); }
 
@@ -64,6 +65,7 @@ struct ChatTools {
             else if (mode.str_val != "auto") return "Expected tool_choice none, auto, required or a named function";
         }
 
+        restrict_names = !named.empty() || !allowed.empty();
         Value list;
         if (!raw.empty() && (!json_fsm::parse_json(raw, list) || !(list.is_array() || list.is_null())))
             return "tools must be an array";
@@ -118,6 +120,7 @@ struct ChatTools {
         } else if (!kind.empty() && kind != "auto" && kind != "any") {
             return "Expected tool_choice auto, any, tool or none";
         }
+        restrict_names = !named.empty();
         if (!json_fsm::parse_json(raw, list)) return "Invalid tools";
         for (const auto& tool : list.arr_val) {
             const auto* name = tool.find("name");
@@ -185,6 +188,21 @@ struct ChatTools {
         return nullptr;
     }
 
+    // A map can declare one type for all keys outside properties.
+    // With patterns we cannot tell which keys are additional, so the first
+    // object on the way that has either one decides.
+    static const Value* additional_properties(const Value* root) {
+        const auto* schema = root;
+        for (int depth = 0; schema && depth < 64; ++depth) {
+            if (schema->find("patternProperties")) break;
+            if (const auto* extra = schema->find("additionalProperties")) return extra;
+            const auto* ref = schema->find("$ref");
+            if (!ref) break;
+            schema = json_fsm::CompiledSchema::resolve_ref(*root, ref->str_val);
+        }
+        return nullptr;
+    }
+
     static std::string arg_json(const Value* params, const std::string& key, const std::string& raw) {
         Value v;
         if (json_fsm::parse_json(raw, v) && !v.is_string()) {
@@ -192,9 +210,7 @@ struct ChatTools {
             Types types;
             std::unordered_set<const Value*> visited;
             const auto* p = props ? props->find(key) : nullptr;
-            // A map can declare one type for all keys outside properties.
-            // With patterns we cannot tell which keys are additional.
-            if (!p && params && !params->find("patternProperties")) p = params->find("additionalProperties");
+            if (!p) p = additional_properties(params);
             if (p) {
                 schema_types(*p, *params, types, visited);
                 if (types.empty() && p->find("$ref")) types.insert("string");
@@ -346,6 +362,8 @@ struct ChatTools {
                 args += "\"" + json_fsm::json_escape_str(key) + "\":" + arg_json(params, key, value);
             }
             if (!eat(last)) return;
+            // Read past an unselected call so a later selected one still reaches the client.
+            if (restrict_names && fn == offered.end()) continue;
             calls.push_back({name, args + "}"});
         }
     }

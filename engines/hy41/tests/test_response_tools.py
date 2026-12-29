@@ -96,6 +96,7 @@ def test_items_and_choice():
             ("Before." + BOTH + " After." + PING, {"tool_choice": "auto"}, ["Before.", lookup, ping, " After.", ping]),
             (BOTH, {"parallel_tool_calls": False}, [lookup]),
             (PING, {"tool_choice": NAMED, "tools": BUILTINS + TOOLS}, [ping]),
+            (BOTH, {"tool_choice": NAMED}, [ping]),
             ("plain", {"tool_choice": "required"}, ["plain"]),
             ("plain", {"tool_choice": NAMED}, ["plain"]),
             ("A" + NOT_A_CALL + "B", {}, ["A" + NOT_A_CALL + "B"]),
@@ -134,7 +135,7 @@ def test_same_functions_as_chat():
 
 
 def test_allowed_tools():
-    with Server([*PING.encode(), EOS]) as s:
+    with Server([*BOTH.encode(), EOS]) as s:
         for stream in (False, True):
             for mode in ("auto", "required"):
                 choice = {"type": "allowed_tools", "mode": mode, "tools": [NAMED, BUILTINS[0]]}
@@ -165,6 +166,20 @@ def test_string_labels():
     # Only the record number has a fixed key. All label values are strings.
     params = {"type": "object", "properties": {"record": {"type": "integer"}},
               "additionalProperties": {"type": "string"}}
+    check_string_labels(params)
+    check_string_labels({"$ref": "#/$defs/Labels", "$defs": {"Labels": params}})
+    # A pattern next to the reference may cover the key, so its type isn't known.
+    # The same holds for an object in the middle of a chain of references.
+    for rule in ({"patternProperties": {"^x": {"type": "integer"}}}, {"additionalProperties": {"type": "integer"}}):
+        near = {"$ref": "#/$defs/Labels", **rule}
+        for schema in ({**near, "$defs": {"Labels": params}},
+                       {"$ref": "#/$defs/Near", "$defs": {"Near": near, "Labels": params}}):
+            tool = {"type": "function", "name": "set_labels", "parameters": schema}
+            with Server([*(BEGIN + call("set_labels", {"x1": 3}) + END).encode(), EOS]) as s:
+                check(request(s, dict(ASK, input="Set x1.", tools=[tool]), False), [("set_labels", {"x1": 3})])
+
+
+def check_string_labels(params):
     tool = {"type": "function", "name": "set_labels", "parameters": params}
     ask = dict(ASK, input="Set the labels on record 7.", tools=[tool])
     args = {"record": 7, "code": "123", "ready": "false", "note": "null", "bins": "[1,2]"}

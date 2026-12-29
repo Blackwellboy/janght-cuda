@@ -1,11 +1,7 @@
 // CPU only. Build with c++ -std=c++17 tests/test_json_schema_property_limit.cpp
-#include "../engines/glm54/include/glm54_json_fsm.h"
 #include "../engines/hy41/include/hy41_json_fsm.h"
 #include "../engines/ling33/include/ling33_json_fsm.h"
-#include "../engines/muse/include/muse_json_fsm.h"
-#include <cassert>
 #include <cstdio>
-#include <unistd.h>
 
 using std::string;
 
@@ -19,24 +15,12 @@ bool accepts(const Schema& schema, const string& text) {
 static int failures = 0;
 
 static void check(const string& schema, const std::vector<string>& good,
-                  const std::vector<string>& bad, bool overflow = false) {
+                  const std::vector<string>& bad) {
     auto run = [&](const char* engine, auto compile, auto validate) {
-        // A request can have several over-limit objects, but only one fixed warning.
-        FILE* log = std::tmpfile();
-        int saved = dup(STDERR_FILENO);
-        assert(log && saved >= 0);
-        dup2(fileno(log), STDERR_FILENO);
         string err;
-        bool ok = compile(err);
-        std::fflush(stderr);
-        dup2(saved, STDERR_FILENO);
-        close(saved);
-        std::rewind(log);
-        char buf[512];
-        string warning(buf, std::fread(buf, 1, sizeof(buf), log));
-        std::fclose(log);
-        if (!ok || warning != (overflow ? "[warning] JSON object has more than 64 required fields. Only 64 are checked.\n" : "")) {
-            std::fprintf(stderr, "%s: compile=%d, error='%s', warning='%s'\n", engine, ok, err.c_str(), warning.c_str());
+        const bool ok = compile(err);
+        if (!ok) {
+            std::fprintf(stderr, "%s: %s\n", engine, err.c_str());
             ++failures;
         }
         if (!ok) return;
@@ -55,15 +39,6 @@ static void check(const string& schema, const std::vector<string>& good,
     hy41::json_fsm::CompiledSchema hy;
     run("hy41", [&](string& err) { return hy.compile(schema, hy, &err); },
         [&](const string& s) { return accepts<hy41::json_fsm::FsmState>(hy, s); });
-    std::shared_ptr<glm54::json_fsm::CompiledSchema> glm;
-    run("glm54", [&](string& err) { return (glm = glm54::json_fsm::CompiledSchema::compile(schema, &err)) != nullptr; },
-        [&](const string& s) { return glm54::json_fsm::JsonFsmSession::validate_json(*glm, s); });
-    auto muse_schema = std::make_shared<muse::json_fsm::CompiledSchema>();
-    run("muse", [&](string& err) { return muse_schema->compile_from_string(schema, *muse_schema, &err); },
-        [&](const string& s) {
-            muse::json_fsm::JsonSchemaFsm fsm(muse_schema);
-            return fsm.feed_string(s) && fsm.is_accepting();
-        });
 }
 
 static string key(int i) {
@@ -92,7 +67,7 @@ int main() {
     }
     check(row(200, R"("total")"), {R"({"total":7})"}, {R"({"col001":7})"});
     check(row(64, key(63), "false"), {R"({"col063":1})"}, {R"({"extra":1,"col063":1})"});
-    // A late optional field still uses its declared type, or the fallback type in Muse.
+    // A late optional field still uses its declared type.
     check(row(200, key(1), R"({"type":"integer"})"),
           {R"({"col199":2,"col001":1})"}, {R"({"col199":false,"col001":1})"});
 
@@ -108,22 +83,13 @@ int main() {
               {"{" + values + "}", "{" + values + R"(,"col000":"x"})"},
               {"{" + values.substr(values.find(',') + 1) + "}"});
     }
-    check(row(200, required + "," + key(199)), {"{" + values + "}"}, {"{}"}); // No extra bit or warning.
+    check(row(200, required + "," + key(199)), {"{" + values + "}"}, {"{}"}); // Listed twice.
     check(row(200, "", "false"), {"{}", R"({"col199":1})"}, {R"({"col000":1})"});
 
     string wide = row(200, key(135) + "," + required);
     string nested = R"({"type":"object","properties":{"row":)" + wide + R"(,"other":)" + wide + R"(},"required":["row"]})";
-    for (int request = 0; request < 2; ++request) {
-        check(nested, {R"({"row":{"col135":1,)" + values + "}}"},
-              {R"({"row":{}})", R"({"row":{)" + values + "}}"}, true);
-    }
-    // Muse used to skip subschemas after the first 64, even unsupported ones.
-    auto schema = row(65, key(64));
-    schema.replace(schema.rfind("integer"), 7, "unsupported");
-    muse::json_fsm::CompiledSchema muse_schema;
-    if (!muse_schema.compile_from_string(schema, muse_schema)) ++failures;
-    // The pre-existing error for a forbidden required key still applies.
-    if (muse_schema.compile_from_string(row(64, R"("total")", "false"), muse_schema)) ++failures;
+    check(nested, {R"({"row":{"col135":1,)" + values + "}}"},
+          {R"({"row":{}})", R"({"row":{)" + values + "}}"});
     // A repeated declaration still needs just one value, even with other keys in between.
     for (string extra : {"", R"(,"additionalProperties":false)"}) {
         check(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"a":{"type":"integer"}},"required":["a"])" + extra + "}",

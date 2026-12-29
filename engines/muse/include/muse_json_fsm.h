@@ -137,6 +137,29 @@ struct JsonValue {
     bool is_array()  const noexcept { return type == Type::Array; }
     bool is_object() const noexcept { return type == Type::Object; }
 
+    // Types an enum item can have, as bits in the order of the names below.
+    static unsigned declared_types(const JsonValue* declared) {
+        static const char* const names[] = {"null", "boolean", "string", "number", "integer", "array", "object"};
+        if (!declared) return ~0u;
+        unsigned bits = 0;
+        auto add = [&](const JsonValue& t) {
+            size_t i = 0;
+            while (i < 7 && !(t.is_string() && t.str_val == names[i])) ++i;
+            bits |= i < 7 ? 1u << i : ~0u;
+        };
+        if (declared->is_array()) std::for_each(declared->arr_val.begin(), declared->arr_val.end(), add);
+        else add(*declared);
+        return bits ? bits : ~0u;
+    }
+
+    unsigned type_bits() const {
+        if (is_null())   return 1;
+        if (is_bool())   return 2;
+        if (is_string()) return 4;
+        if (is_number()) return std::trunc(num_val) == num_val ? 8 | 16 : 8;
+        return is_array() ? 32 : 64;
+    }
+
     const JsonValue* find(const std::string& key) const noexcept {
         if (type != Type::Object) return nullptr;
         for (const auto& kv : obj_val) {
@@ -564,7 +587,10 @@ struct ByteTrie {
     std::vector<Node> nodes;
     std::vector<Edge> edges;
 
-    bool empty() const noexcept { return nodes.size() <= 1 && edges.empty(); }
+    bool empty() const noexcept {
+        // An empty property name terminates at the root without any edges.
+        return nodes.empty() || (edges.empty() && nodes.front().terminal_id < 0);
+    }
 
     int32_t step(int32_t node_idx, uint8_t ch) const noexcept {
         if (node_idx < 0 || static_cast<size_t>(node_idx) >= nodes.size()) return -1;
@@ -579,7 +605,7 @@ struct ByteTrie {
     }
 
     // Build flat sorted trie from (byte_string, id) pairs.
-    static ByteTrie build(const std::vector<std::pair<std::string, int16_t>>& entries) {
+    static ByteTrie build(const std::vector<std::pair<std::string, int16_t>>& entries, bool keys = false, bool open = false) {
         struct BuildNode {
             std::map<uint8_t, int32_t> kids;
             int16_t  terminal_id    = -1;
@@ -592,17 +618,53 @@ struct ByteTrie {
             const uint64_t bit = (id >= 0 && id < 64) ? (1ULL << static_cast<unsigned>(id)) : 0ULL;
             int32_t cur = 0;
             bn[0].reachable_mask |= bit;
-            for (unsigned char uc : s) {
-                auto it = bn[static_cast<size_t>(cur)].kids.find(uc);
-                if (it == bn[static_cast<size_t>(cur)].kids.end()) {
-                    int32_t nxt = static_cast<int32_t>(bn.size());
-                    bn[static_cast<size_t>(cur)].kids.emplace(uc, nxt);
-                    bn.emplace_back();
-                    cur = nxt;
-                } else {
-                    cur = it->second;
+            auto step = [&](int32_t from, uint8_t b, int32_t join = 0) {
+                auto result = bn[from].kids.emplace(b, join ? join : static_cast<int32_t>(bn.size()));
+                const int32_t nxt = result.first->second;
+                if (result.second && !join) bn.emplace_back();
+                bn[nxt].reachable_mask |= bit;
+                return nxt;
+            };
+            if (!keys) {
+                for (unsigned char b : s) cur = step(cur, b);
+            } else {
+                // Rejoin all spellings after each character so mixed raw and
+                // escaped names need only linear space, even across token splits.
+                const auto& name = s;
+                for (size_t i = 0; i < name.size();) {
+                    const size_t start = i;
+                    uint32_t cp = static_cast<uint8_t>(name[i++]);
+                    if (cp >= 0xc0) {
+                        const int more = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+                        cp &= 0x7f >> (more + 1);
+                        for (int j = 0; j < more && i < name.size(); ++j)
+                            cp = (cp << 6) | (name[i++] & 63);
+                    }
+                    const auto from = cur;
+                    for (unsigned char b : json_escape_inner(name.substr(start, i - start)))
+                        cur = step(cur, b);
+
+                    // In a closed object the plain spelling is always available. With
+                    // more allowed, a model may pick needless escapes for part of a name.
+                    if (!open) continue;
+                    auto u = step(from, '\\');
+                    if (cp == '/') step(u, '/', cur);
+                    auto unit = [&](uint32_t value, bool last) {
+                        u = step(u, 'u');
+                        for (int shift = 12; shift >= 0; shift -= 4) {
+                            const auto digit = (value >> shift) & 15;
+                            const auto prev = u;
+                            u = step(prev, "0123456789abcdef"[digit], last && !shift ? cur : 0);
+                            if (digit >= 10) step(prev, 'A' + digit - 10, u);
+                        }
+                    };
+                    if (cp >= 0x10000) {
+                        unit(0xd800 + ((cp - 0x10000) >> 10), false);
+                        u = step(u, '\\');
+                        cp = 0xdc00 + (cp & 1023);
+                    }
+                    unit(cp, true);
                 }
-                bn[static_cast<size_t>(cur)].reachable_mask |= bit;
             }
             if (bn[static_cast<size_t>(cur)].terminal_id < 0) {
                 bn[static_cast<size_t>(cur)].terminal_id = id;
@@ -713,9 +775,6 @@ struct CompiledSchema {
         int32_t rid = comp.compile_node(schema_json, 0);
         if (rid < 0) return false;
         out.root_id = rid;
-        if (comp.required_overflow) {
-            std::fputs("[warning] JSON object has more than 64 required fields. Only 64 are checked.\n", stderr);
-        }
         return true;
     }
 
@@ -779,8 +838,6 @@ private:
         CompiledSchema*  out;
         std::unordered_map<std::string, int32_t> ref_cache;
         std::string* err;
-
-        bool required_overflow = false;
 
         static constexpr int kMaxCompileDepth = 64;
 
@@ -852,21 +909,6 @@ private:
             return id;
         }
 
-        // These subschemas used to be skipped. If one is unsupported, keep the
-        // additionalProperties fallback without leaving partial nodes or $ref entries.
-        int32_t compile_late_property(const JsonValue& s, int depth, int32_t fallback) {
-            const size_t start = out->nodes.size();
-            Compiler late{root_doc, out, ref_cache, nullptr};
-            int32_t pid = late.compile_node(s, depth);
-            if (pid < 0) {
-                out->nodes.resize(start);
-                return fallback;
-            }
-            ref_cache = std::move(late.ref_cache);
-            required_overflow |= late.required_overflow;
-            return pid;
-        }
-
         int32_t compile_object(const JsonValue& s, int depth) {
             int32_t id = alloc_node(NodeKind::Object);
 
@@ -883,49 +925,45 @@ private:
                 }
             }
 
-            const JsonValue* props = s.find("properties");
-            const size_t count = props && props->is_object() ? props->obj_val.size() : 0;
-            // As before, untracked names in wide objects use additionalProperties.
-            if (count > 64) allow_add = true;
-
             std::vector<std::string> prop_names;
             std::vector<int32_t> prop_schemas;
             std::unordered_map<std::string, int16_t> name_to_idx;
 
-            // Reserve slots before optional keys can fill the trie. A required key
-            // may have no entry in properties, in which case it uses add_schema.
-            uint64_t req_mask = 0ULL;
-            if (const JsonValue* req = s.find("required"); req && req->is_array()) {
-                for (const auto& r : req->arr_val) {
-                    if (!r.is_string() || name_to_idx.count(r.str_val)) continue;
-                    if (!allow_add && (!props || !props->find(r.str_val))) {
-                        if (err) *err = "required property '" + r.str_val + "' not in properties with additionalProperties=false";
-                        return -1;
-                    }
-                    if (prop_names.size() == 64) {
-                        required_overflow = true;
+            if (const JsonValue* props = s.find("properties"); props && props->is_object()) {
+                for (const auto& kv : props->obj_val) {
+                    if (prop_names.size() >= 64) {
+                        // Properties beyond 64 fall back to additionalProperties handling
+                        allow_add = true;
                         break;
                     }
-                    req_mask |= 1ULL << prop_names.size();
-                    name_to_idx[r.str_val] = static_cast<int16_t>(prop_names.size());
-                    prop_names.push_back(r.str_val);
-                    prop_schemas.push_back(add_schema);
+                    int32_t pid = compile_node(kv.second, depth + 1);
+                    if (pid < 0) return -1;
+                    int16_t idx = static_cast<int16_t>(prop_names.size());
+                    name_to_idx[kv.first] = idx;
+                    prop_names.push_back(kv.first);
+                    prop_schemas.push_back(pid);
                 }
             }
 
-            for (size_t i = 0; i < count; ++i) {
-                const auto& kv = props->obj_val[i];
-                auto it = name_to_idx.find(kv.first);
-                // Compile the original 64 in order, including any shared $ref targets.
-                if (i >= 64 && it == name_to_idx.end()) continue;
-                int32_t pid = i < 64 ? compile_node(kv.second, depth + 1)
-                                     : compile_late_property(kv.second, depth + 1, add_schema);
-                if (pid < 0) return -1;
-                if (it != name_to_idx.end()) {
-                    prop_schemas[it->second] = pid;
-                } else if (prop_names.size() < 64) {
-                    prop_names.push_back(kv.first);
-                    prop_schemas.push_back(pid);
+            uint64_t req_mask = 0ULL;
+            if (const JsonValue* req = s.find("required"); req && req->is_array()) {
+                for (const auto& r : req->arr_val) {
+                    if (!r.is_string()) continue;
+                    auto it = name_to_idx.find(r.str_val);
+                    if (it != name_to_idx.end()) {
+                        req_mask |= (1ULL << static_cast<unsigned>(it->second));
+                    } else if (allow_add && prop_names.size() < 64) {
+                        // Required key not declared in properties: synthesize entry with add_schema
+                        int16_t idx = static_cast<int16_t>(prop_names.size());
+                        name_to_idx[r.str_val] = idx;
+                        prop_names.push_back(r.str_val);
+                        prop_schemas.push_back(add_schema);
+                        req_mask |= (1ULL << static_cast<unsigned>(idx));
+                    } else if (!allow_add) {
+                        // Unsatisfiable required key under additionalProperties: false
+                        if (err) *err = "required property '" + r.str_val + "' not in properties with additionalProperties=false";
+                        return -1;
+                    }
                 }
             }
 
@@ -934,7 +972,7 @@ private:
             trie_entries.reserve(prop_names.size());
             for (size_t i = 0; i < prop_names.size(); ++i) {
                 all_mask |= (1ULL << static_cast<unsigned>(i));
-                trie_entries.emplace_back(json_escape_inner(prop_names[i]), static_cast<int16_t>(i));
+                trie_entries.emplace_back(prop_names[i], static_cast<int16_t>(i));
             }
 
             SchemaNode& node = out->nodes[static_cast<size_t>(id)];
@@ -943,15 +981,19 @@ private:
             node.all_props_mask    = all_mask;
             node.allow_additional  = allow_add;
             node.additional_schema = add_schema;
-            node.key_trie          = ByteTrie::build(trie_entries);
+            node.key_trie          = ByteTrie::build(trie_entries, true, allow_add);
             return id;
         }
 
-        int32_t compile_enum_values(const std::vector<JsonValue>& vals) {
+        int32_t compile_enum_values(const std::vector<JsonValue>& vals, unsigned types = ~0u) {
             int32_t id = alloc_node(NodeKind::Enum);
             std::vector<std::pair<std::string, int16_t>> entries;
             entries.reserve(vals.size());
+            // A schema whose type matches no choice still gets an answer from the list.
+            if (std::none_of(vals.begin(), vals.end(),
+                             [&](const JsonValue& v) { return v.type_bits() & types; })) types = ~0u;
             for (size_t i = 0; i < vals.size(); ++i) {
+                if (!(vals[i].type_bits() & types)) continue;
                 entries.emplace_back(vals[i].dump_canonical(), static_cast<int16_t>(std::min<size_t>(i, 32766)));
             }
             out->nodes[static_cast<size_t>(id)].lit_trie = ByteTrie::build(entries);
@@ -998,7 +1040,7 @@ private:
 
             // 3. enum (exact literal set)
             if (const JsonValue* ev = s.find("enum"); ev && ev->is_array()) {
-                return compile_enum_values(ev->arr_val);
+                return compile_enum_values(ev->arr_val, JsonValue::declared_types(s.find("type")));
             }
 
             // 4. anyOf / oneOf
@@ -1102,6 +1144,17 @@ struct Frame {
     uint8_t    sub_kind  = 0; // Num: 0=integer, 1=number; Lit: 0=node lit_trie, 1="true", 2="false", 3="null"
     int16_t    aux       = 0; // trie node, prop_idx, literal pos, or array item count
     uint64_t   seen_mask = 0ULL;
+
+    // Escape paths can take the key trie beyond 16 bits. While matching
+    // keys the literal kind is unused, so keep the high bits there.
+    int32_t key_pos() const noexcept {
+        if (sub_kind == 255 && aux == -1) return -1;
+        return (static_cast<int32_t>(sub_kind) << 16) | static_cast<uint16_t>(aux);
+    }
+    void set_key_pos(int32_t pos) noexcept {
+        sub_kind = static_cast<uint8_t>(static_cast<uint32_t>(pos) >> 16);
+        aux = static_cast<int16_t>(pos);
+    }
 
     bool operator==(const Frame& o) const noexcept {
         return node_id == o.node_id && phase == o.phase && sub_kind == o.sub_kind &&
@@ -1457,7 +1510,7 @@ private:
                     if (!allow_add && (all_mask & ~f.seen_mask) == 0ULL) return;
                     Branch nb = br;
                     nb.frames[top].phase = allow_add ? FramePhase::ObjKeyFree : FramePhase::ObjKeyStrict;
-                    nb.frames[top].aux   = (!is_any && !node.key_trie.empty()) ? 0 : -1;
+                    nb.frames[top].set_key_pos(!is_any && !node.key_trie.empty() ? 0 : -1);
                     push_branch(out, nb);
                 }
                 return;
@@ -1472,31 +1525,32 @@ private:
                     if (!allow_add && (all_mask & ~f.seen_mask) == 0ULL) return;
                     Branch nb = br;
                     nb.frames[top].phase = allow_add ? FramePhase::ObjKeyFree : FramePhase::ObjKeyStrict;
-                    nb.frames[top].aux   = (!is_any && !node.key_trie.empty()) ? 0 : -1;
+                    nb.frames[top].set_key_pos(!is_any && !node.key_trie.empty() ? 0 : -1);
                     push_branch(out, nb);
                 }
                 return;
             }
 
             case FramePhase::ObjKeyStrict: {
-                if (f.aux < 0 || static_cast<size_t>(f.aux) >= node.key_trie.nodes.size()) return;
-                if (ch == '"') {
-                    const int16_t pid = node.key_trie.nodes[static_cast<size_t>(f.aux)].terminal_id;
+                if (static_cast<size_t>(f.key_pos()) >= node.key_trie.nodes.size()) return;
+                // The trie stores escaped names, so a quote can be part of the key.
+                const int32_t nxt = node.key_trie.step(f.key_pos(), ch);
+                if (ch == '"' && nxt < 0) {
+                    const int16_t pid = node.key_trie.nodes[static_cast<size_t>(f.key_pos())].terminal_id;
                     if (pid >= 0 && ((f.seen_mask >> static_cast<unsigned>(pid)) & 1ULL) == 0ULL) {
                         Branch nb = br;
                         nb.frames[top].phase = FramePhase::ObjAfterKey;
-                        nb.frames[top].aux   = pid;
+                        nb.frames[top].set_key_pos(pid);
                         nb.frames[top].seen_mask |= (1ULL << static_cast<unsigned>(pid));
                         push_branch(out, nb);
                     }
                     return;
                 }
-                const int32_t nxt = node.key_trie.step(f.aux, ch);
                 if (nxt >= 0) {
                     const uint64_t reach = node.key_trie.nodes[static_cast<size_t>(nxt)].reachable_mask;
                     if ((reach & ~f.seen_mask) != 0ULL) {
                         Branch nb = br;
-                        nb.frames[top].aux = static_cast<int16_t>(nxt);
+                        nb.frames[top].set_key_pos(nxt);
                         push_branch(out, nb);
                     }
                 }
@@ -1507,12 +1561,13 @@ private:
                 if (ch < 0x20u) return;
                 if (ch == '"') {
                     int16_t matched_pid = -1;
-                    if (node.kind == NodeKind::Object && f.aux >= 0 &&
-                        static_cast<size_t>(f.aux) < node.key_trie.nodes.size()) {
-                        matched_pid = node.key_trie.nodes[static_cast<size_t>(f.aux)].terminal_id;
+                    if (node.kind == NodeKind::Object &&
+                        static_cast<size_t>(f.key_pos()) < node.key_trie.nodes.size()) {
+                        matched_pid = node.key_trie.nodes[static_cast<size_t>(f.key_pos())].terminal_id;
                     }
                     Branch nb = br;
                     nb.frames[top].phase = FramePhase::ObjAfterKey;
+                    nb.frames[top].sub_kind = 0;
                     nb.frames[top].aux   = matched_pid;
                     if (matched_pid >= 0 && matched_pid < 64) {
                         nb.frames[top].seen_mask |= (1ULL << static_cast<unsigned>(matched_pid));
@@ -1520,21 +1575,9 @@ private:
                     push_branch(out, nb);
                     return;
                 }
-                if (ch == '\\') {
-                    Branch nb = br;
-                    nb.frames[top].phase = FramePhase::ObjKeyFreeEsc;
-                    if (node.kind == NodeKind::Object && f.aux >= 0) {
-                        nb.frames[top].aux = static_cast<int16_t>(node.key_trie.step(f.aux, ch));
-                    } else {
-                        nb.frames[top].aux = -1;
-                    }
-                    push_branch(out, nb);
-                    return;
-                }
                 Branch nb = br;
-                if (node.kind == NodeKind::Object && f.aux >= 0) {
-                    nb.frames[top].aux = static_cast<int16_t>(node.key_trie.step(f.aux, ch));
-                }
+                if (ch == '\\') nb.frames[top].phase = FramePhase::ObjKeyFreeEsc;
+                nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                 push_branch(out, nb);
                 return;
             }
@@ -1544,14 +1587,12 @@ private:
                     ch == 'f' || ch == 'n' || ch == 'r' || ch == 't') {
                     Branch nb = br;
                     nb.frames[top].phase = FramePhase::ObjKeyFree;
-                    if (node.kind == NodeKind::Object && f.aux >= 0) {
-                        nb.frames[top].aux = static_cast<int16_t>(node.key_trie.step(f.aux, ch));
-                    }
+                    nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                     push_branch(out, nb);
                 } else if (ch == 'u') {
                     Branch nb = br;
                     nb.frames[top].phase = FramePhase::ObjKeyFreeU1;
-                    nb.frames[top].aux = -1;
+                    nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                     push_branch(out, nb);
                 }
                 return;
@@ -1562,6 +1603,7 @@ private:
             case FramePhase::ObjKeyFreeU4: {
                 if (!is_hex(ch)) return;
                 Branch nb = br;
+                nb.frames[top].set_key_pos(node.key_trie.step(f.key_pos(), ch));
                 if (f.phase == FramePhase::ObjKeyFreeU1) nb.frames[top].phase = FramePhase::ObjKeyFreeU2;
                 else if (f.phase == FramePhase::ObjKeyFreeU2) nb.frames[top].phase = FramePhase::ObjKeyFreeU3;
                 else if (f.phase == FramePhase::ObjKeyFreeU3) nb.frames[top].phase = FramePhase::ObjKeyFreeU4;
@@ -2417,7 +2459,9 @@ private:
             bool has_quote_or_bs = false;
             for (unsigned char c : tb) {
                 if (c < 0x20u) { has_ctrl = true; break; }
-                if (c == '"' || c == '\\') has_quote_or_bs = true;
+                // A quote can end the string before a newline. Let the
+                // parser check the rest, including escapes and field names.
+                if (c == '"' || c == '\\') { has_quote_or_bs = true; break; }
             }
             if (!has_ctrl) {
                 if (!has_quote_or_bs) {

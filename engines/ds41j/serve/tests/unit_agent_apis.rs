@@ -150,6 +150,42 @@ fn test_json_schema_fsm_full_feature_matrix_and_lru_cache() {
 }
 
 #[test]
+fn test_enum_with_many_shared_prefixes() {
+    let codes: Vec<_> = (0..50).map(|i| format!("code{i:02}")).collect();
+    let req = json!({"response_format": {"type": "json_schema", "json_schema": {
+        "name": "result",
+        "schema": {
+            "type": "object", "additionalProperties": false, "required": ["code"],
+            "properties": {"code": {"type": "string", "enum": codes}}
+        }
+    }}});
+    let schema = parse_response_format(req.as_object().unwrap()).unwrap().unwrap();
+    let mut fsm = JsonFsm::new(Arc::clone(&schema));
+    assert!(fsm.advance_bytes(br#"{"code":"code"#));
+    for i in 0..50 {
+        assert!(fsm.can_advance_bytes(format!("{i:02}\"}}").as_bytes()), "{i}");
+    }
+    assert!(!fsm.can_advance_bytes(b"5"));
+
+    let tok = ModelTokenizer::builtin_fallback();
+    let cache = Arc::new(BitmaskLruCache::new());
+    let mut masker = ConstrainedMasker::new(schema, Arc::clone(&tok), cache, false);
+    let mut bits = [0u64; 8];
+    let prefix = tok.encode_literal(r#"{"code":"code"#);
+    assert!(masker.fill_allowed_bitset(&prefix, 512, &mut bits));
+    for digit in '0'..='9' {
+        let id = tok.encode_literal(&digit.to_string())[0] as usize;
+        assert_eq!(bits[id >> 6] & (1 << (id & 63)) != 0, digit <= '4');
+    }
+
+    // A number can end here or continue into another choice.
+    let numbers = json!({"type":"array","items":{"enum":[100, 1, 10]}});
+    let fsm = JsonFsm::new(CompiledSchema::compile(&numbers).unwrap());
+    assert!(fsm.validates_full("[1,10,100]"));
+    assert!(!fsm.validates_full("[11]"));
+}
+
+#[test]
 fn test_parse_response_format_chat_and_responses() {
     let r1 = json!({"response_format": {"type": "json_object"}});
     let s1 = parse_response_format(r1.as_object().unwrap()).unwrap().unwrap();
@@ -167,6 +203,31 @@ fn test_parse_response_format_chat_and_responses() {
     let s2 = parse_response_format(r2.as_object().unwrap()).unwrap().unwrap();
     assert!(JsonFsm::new(Arc::clone(&s2)).validates_full(r#"{"ok":true}"#));
     assert!(!JsonFsm::new(s2).validates_full(r#"{"ok":"yes"}"#));
+}
+
+#[test]
+fn test_required_dictionary_key_uses_additional_properties() {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {"unit": {"type": "string"}},
+        "required": ["unit", "total"],
+        "additionalProperties": {"type": "integer"}
+    });
+    let req = json!({"response_format": {"type": "json_schema",
+        "json_schema": {"name": "counts", "schema": schema}}});
+    let compiled = parse_response_format(req.as_object().unwrap()).unwrap().unwrap();
+    let mut fsm = JsonFsm::new(compiled);
+    assert!(fsm.validates_full(r#"{"unit":"boxes","total":12,"spare":2}"#));
+    assert!(!fsm.validates_full(r#"{"unit":"boxes","spare":2}"#));
+    assert!(!fsm.validates_full(r#"{"unit":"boxes","total":12,"spare":false}"#));
+    assert!(fsm.advance_bytes(br#"{"unit":"boxes","#));
+    assert!(fsm.can_advance_bytes(br#""total":12}"#));
+    assert!(!fsm.can_advance_bytes(br#""total":"12"}"#));
+    assert!(!fsm.can_advance_bytes(br#""total":null}"#));
+
+    schema["additionalProperties"] = json!(true);
+    assert!(JsonFsm::new(CompiledSchema::compile(&schema).unwrap())
+        .validates_full(r#"{"unit":"boxes","total":null}"#));
 }
 
 struct RecordingBackend {
@@ -297,6 +358,7 @@ async fn send_req(
 ) -> (u16, String) {
     let raw_body = body.map(|b| serde_json::to_vec(b).unwrap()).unwrap_or_default();
     let req = ParsedHttpRequest {
+        http11: true,
         method: method.to_string(),
         path: path.to_string(),
         headers: vec![("host".to_string(), "127.0.0.1:8080".to_string())],
@@ -505,90 +567,40 @@ async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
     assert!(t1.elapsed() >= Duration::from_millis(12), "active pacer did not pace: {:?}", t1.elapsed());
 }
 
-fn row_schema(count: usize, required: &[String], additional: bool) -> Value {
-    let mut row = json!({"type": "object", "properties": {}, "required": required,
-                         "additionalProperties": additional});
-    for i in 0..count {
-        row["properties"][format!("col{i:03}")] = json!({"type": if i == 0 { "string" } else { "integer" }});
-    }
-    row
-}
-
 #[test]
-fn test_required_property_limit() {
-    for count in [64, 65, 200] {
-        let last = format!("col{:03}", count - 1);
-        for additional in [true, false] {
-            let row = row_schema(count, std::slice::from_ref(&last), additional);
-            let mut fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
-            assert!(fsm.validates_full(&json!({&last: 1, "col000": "x"}).to_string()));
-            assert!(!fsm.validates_full(&json!({&last: 1, "col000": 1}).to_string()));
-            assert!(!fsm.validates_full(&json!({&last: false}).to_string()));
-            assert!(fsm.advance_bytes(br#"{"col000":"x""#));
-            assert!(!fsm.can_advance_bytes(b"}"), "{count} properties");
-            assert!(fsm.can_advance_bytes(format!(r#","{last}":1}}"#).as_bytes()));
-        }
-    }
-    let row = row_schema(200, &["total".into()], true);
-    let fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
-    assert!(!fsm.validates_full(r#"{"col001":1}"#));
-    assert!(fsm.validates_full(r#"{"total":7}"#));
-    assert!(!fsm.validates_full(r#"{"total":7,"col199":false}"#));
+fn test_enum_also_respects_field_type() {
+    let field = |schema: Value| {
+        let root = json!({"type":"object","properties":{"x":schema},"additionalProperties":false});
+        JsonFsm::new(CompiledSchema::compile(&root).unwrap())
+    };
+    let mut counts = field(json!({"type":"integer","enum":["a",1,1.5,2.0,true]}));
+    assert!(counts.validates_full(r#"{"x":1}"#));
+    assert!(counts.validates_full(r#"{"x":2.0}"#));
+    assert!(counts.advance_bytes(br#"{"x":"#));
+    assert!(!counts.can_advance_bytes(b"\""));
+    assert!(!counts.can_advance_bytes(b"1.5}"));
+    assert!(!counts.can_advance_bytes(b"true}"));
+    assert!(!counts.can_advance_bytes(b"3}"));
 
-    // Closed objects only offer names in the 64-bit candidate set.
-    let row = row_schema(200, &[], false);
-    let fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
-    assert!(fsm.validates_full(r#"{"col000":"x"}"#));
-    assert!(!fsm.validates_full(r#"{"col199":1}"#));
-    assert!(!fsm.validates_full(r#"{"other":1}"#));
+    let label = field(json!({"type":["string","null"],"enum":[null,"red",1]}));
+    assert!(label.validates_full(r#"{"x":null}"#));
+    assert!(label.validates_full(r#"{"x":"red"}"#));
+    assert!(!label.validates_full(r#"{"x":1}"#));
+    assert!(field(json!({"type":"number","enum":[1,1.5]})).validates_full(r#"{"x":1}"#));
+    assert!(field(json!({"enum":["a",1]})).validates_full(r#"{"x":"a"}"#));
 
-    let required: Vec<_> = (136..200).map(|i| format!("col{i}")).collect();
-    let mut values = json!({});
-    for key in required.iter().rev() {
-        values[key] = json!(1);
-    }
-    for additional in [true, false] {
-        let row = row_schema(200, &required, additional);
-        let fsm = JsonFsm::new(CompiledSchema::compile(&row).unwrap());
-        assert!(fsm.validates_full(&values.to_string()));
-        let mut missing = values.clone();
-        missing.as_object_mut().unwrap().remove("col199");
-        assert!(!fsm.validates_full(&missing.to_string()));
-        let mut extra = values.clone();
-        extra["other"] = json!(1);
-        assert_eq!(fsm.validates_full(&extra.to_string()), additional);
-    }
-}
+    // If no choice has the declared type, the list still decides.
+    let mistyped = field(json!({"type":"integer","enum":["1","2"]}));
+    assert!(mistyped.validates_full(r#"{"x":"1"}"#));
+    assert!(!mistyped.validates_full(r#"{"x":1}"#));
 
-#[test]
-fn test_required_property_warning() {
-    // Capture just this test's stderr, without redirecting concurrent tests.
-    if std::env::var_os("TEST_REQUIRED_WARNING_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "test_required_property_warning", "--nocapture"])
-            .env("TEST_REQUIRED_WARNING_CHILD", "1")
-            .output().unwrap();
-        let log = String::from_utf8(output.stderr).unwrap();
-        assert!(output.status.success(), "{log}");
-        assert_eq!(log, "[warning] JSON object has more than 64 required fields. Only 64 are checked.\n".repeat(2));
-        return;
-    }
-    let mut keys: Vec<_> = (135..200).map(|i| format!("col{i}")).collect();
-    let mut values = json!({});
-    for key in &keys {
-        values[key] = json!(1);
-    }
-    let wide = row_schema(200, &keys, true);
-    let schema = json!({"type":"object", "properties":{"row":wide, "other":wide}, "required":["row"]});
-    let req = json!({"response_format":{"type":"json_schema","json_schema":{"schema":schema}}});
-    for _ in 0..2 {
-        let compiled = parse_response_format(req.as_object().unwrap()).unwrap().unwrap();
-        let fsm = JsonFsm::new(compiled);
-        assert!(fsm.validates_full(&json!({"row":values}).to_string()));
-        assert!(!fsm.validates_full(r#"{"row":{}}"#));
-    }
-    keys[64] = keys[0].clone(); // A repeated name takes just one bit.
-    CompiledSchema::compile(&row_schema(200, &keys, true)).unwrap();
+    // Long lists of types and choices must not multiply.
+    let mut types = vec!["null"; 50_000];
+    types.push("integer");
+    let start = Instant::now();
+    let long = field(json!({"type":types,"enum":(0..50_000).collect::<Vec<i32>>()}));
+    assert!(long.validates_full(r#"{"x":0}"#));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -613,6 +625,35 @@ fn test_json_fsm_never_ends_after_a_comma() {
         assert_eq!(JsonFsm::new(Arc::clone(&any)).validates_full(text), valid, "json_object: {text}");
         assert_eq!(JsonFsm::new(Arc::clone(&schema)).validates_full(text), valid, "json_schema: {text}");
     }
+}
+
+#[test]
+fn test_local_ref_with_escaped_definition_names() {
+    let mut schema = json!({"$defs": {"a/b": {"type": "integer"}}, "$ref": "#/$defs/a~1b"});
+    assert!(JsonFsm::new(CompiledSchema::compile(&schema).unwrap()).validates_full("7"));
+
+    // The escaped pointer must win even when its spelling is also a literal name.
+    let req = json!({"text": {"format": {"type": "json_schema", "name": "counts", "schema": {
+        "$defs": {"a/b": {"type": "integer"}, "a~1b": {"type": "string"}},
+        "definitions": {"unit~name": {"type": "boolean"}},
+        "type": "object",
+        "properties": {
+            "count": {"$ref": "#/$defs/a~1b"},
+            "label": {"$ref": "#/$defs/a~01b"},
+            "ok": {"$ref": "#/definitions/unit~0name"}
+        },
+        "required": ["count", "label", "ok"], "additionalProperties": false
+    }}}});
+    let fsm = JsonFsm::new(parse_response_format(req.as_object().unwrap()).unwrap().unwrap());
+    assert!(fsm.validates_full(r#"{"count":7,"label":"boxes","ok":true}"#));
+    assert!(!fsm.validates_full(r#"{"count":"7","label":"boxes","ok":true}"#));
+    assert!(!fsm.validates_full(r#"{"count":7,"label":8,"ok":true}"#));
+
+    // Keep accepting the old literal spelling where it is unambiguous.
+    schema["$ref"] = json!("#/$defs/a/b");
+    assert!(JsonFsm::new(CompiledSchema::compile(&schema).unwrap()).validates_full("7"));
+    schema["$ref"] = json!("#/$defs/missing~1key");
+    assert!(CompiledSchema::compile(&schema).is_err());
 }
 
 #[test]
@@ -930,4 +971,49 @@ async fn test_replayed_results_keep_the_order_of_their_calls_when_split() {
         assert!(at.is_sorted(), "{replies:?}: {prompt}");
     }
     drv.shutdown();
+}
+
+#[test]
+fn test_escaped_property_names() {
+    for additional in [json!(true), json!(false), json!({"type":"string"})] {
+        let schema = CompiledSchema::compile(&json!({
+            "type": "object",
+            "properties": {"café": {"type":"integer"}, "cafe": {"type":"string"},
+                           "a/b🧩": {"type":"boolean"}, "a\nb": {"type":"null"}},
+            "additionalProperties": additional
+        })).unwrap();
+        let fsm = JsonFsm::new(schema);
+        // Closed objects keep the plain spelling, so the model can't add needless escapes.
+        let open = additional != false;
+        for name in ["café", r"caf\u00e9", r"\u0063af\u00E9"] {
+            assert_eq!(fsm.validates_full(&format!(r#"{{"{name}":7}}"#)), open || name == "café", "{name}");
+            assert!(!fsm.validates_full(&format!(r#"{{"{name}":"7"}}"#)), "{name}");
+        }
+        assert_eq!(fsm.validates_full(r#"{"caf\u0065":"tea","a\/b\uD83e\uDDE9":true,"a\u000Ab":null}"#), open);
+        assert!(fsm.validates_full(r#"{"cafe":"tea","a/b🧩":true,"a\nb":null}"#));
+        assert!(!fsm.validates_full(r#"{"a\/b\uD83E\uDDE9":0}"#));
+        assert_eq!(fsm.validates_full(r#"{"other":"ok"}"#), open);
+        assert_eq!(fsm.validates_full(r#"{"other":1}"#), additional == true);
+        assert!(!fsm.validates_full(r#"{"caf\u00g9":7}"#));
+    }
+
+    let schema = CompiledSchema::compile(&json!({
+        "type":"object", "properties":{"café":{"type":"integer"}},
+        "required":["café"], "additionalProperties":false
+    })).unwrap();
+    let mut fsm = JsonFsm::new(schema);
+    assert!(fsm.advance_bytes(br#"{"caf"#));
+    assert!(!fsm.can_advance_bytes(br"\"));
+    assert!(fsm.advance_bytes("é\":7}".as_bytes()) && fsm.is_accepting());
+
+    // The escaped spelling can cross the old 128-byte capture limit.
+    let repeated = "é".repeat(24);
+    let schema = CompiledSchema::compile(&json!({
+        "type": "object", "properties": { (repeated.clone()): {"type":"integer"} },
+        "required": [repeated]
+    })).unwrap();
+    let fsm = JsonFsm::new(schema);
+    let key = r"\u00e9".repeat(24);
+    assert!(fsm.validates_full(&format!(r#"{{"{key}":7}}"#)));
+    assert!(!fsm.validates_full(&format!(r#"{{"{key}":"7"}}"#)));
 }

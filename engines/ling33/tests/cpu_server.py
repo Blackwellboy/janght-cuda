@@ -17,18 +17,21 @@ _tmp = tempfile.TemporaryDirectory()
 TMP = Path(_tmp.name)
 
 
+def compile_cpp(exe, *sources):
+    for name, decl in {"cuda_runtime": "using cudaStream_t = void*;",
+                       "cuda_bf16": "struct __nv_bfloat16 {};",
+                       "cuda_fp16": "", "cublas_v2": "using cublasHandle_t = void*;",
+                       "cublasLt": "using cublasLtHandle_t = void*;"}.items():
+        (TMP / (name + ".h")).write_text("#pragma once\n" + decl + "\n")
+    subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-pthread", "-DLING33_WITH_CUDA=1",
+                    "-I", TMP, "-I", ROOT / "include", *sources, "-o", exe], check=True)
+
+
 def build():
     exe = TMP / "serve"
     if not exe.exists():
-        for name, decl in {"cuda_runtime": "using cudaStream_t = void*;",
-                           "cuda_bf16": "struct __nv_bfloat16 {};",
-                           "cuda_fp16": "", "cublas_v2": "using cublasHandle_t = void*;",
-                           "cublasLt": "using cublasLtHandle_t = void*;"}.items():
-            (TMP / (name + ".h")).write_text("#pragma once\n" + decl + "\n")
-        subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-pthread", "-DLING33_WITH_CUDA=1",
-                        "-I", TMP, "-I", ROOT / "include", ROOT / "src/server/ling33_server.cpp",
-                        ROOT / "src/server/ling33_tokenizer.cpp", ROOT / "tests/fake_engine.cpp",
-                        "-o", exe], check=True)
+        compile_cpp(exe, ROOT / "src/server/ling33_server.cpp",
+                    ROOT / "src/server/ling33_tokenizer.cpp", ROOT / "tests/fake_engine.cpp")
     return exe
 
 
@@ -84,6 +87,7 @@ def server(*replies, merges=(), generation=None, separate_tokenizer=False):
         proc = subprocess.Popen([build(), "--pack", path, *args, "--host", host, "--port", str(port), "--sse-pace-ms", "0"])
         try:
             srv = Server(path, port)
+            srv.proc = proc
             for _ in range(100):
                 try:
                     srv.request("/health")

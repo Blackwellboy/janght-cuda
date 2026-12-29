@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -211,8 +212,35 @@ public:
         std::vector<float>* out_draft_probs = nullptr); // [drafts, kVocab], what each draft was drawn from
 
 private:
+    // Agree as soon as the local pack is loaded, before any optional
+    // prefill paths or draft workspaces. Standalone pack readers stay local.
+    struct RankWeights : ModelWeights {
+        Hy41Engine& engine;
+
+        bool load(const std::string& path, int rank, int world, std::string* err) {
+            if (!ModelWeights::load(path, rank, world, err)) return false;
+            if (world == 1) return true;
+
+            bool& enabled = engine.cfg_.enable_dfly2;
+            const uint32_t unavailable = !dfly.present || !enabled;
+            uint32_t missing[comm::kMaxWorld]{};
+            if (!engine.comm_.allgather_small(&unavailable, missing, sizeof(unavailable))) {
+                if (err) *err = "DFly2 availability check failed";
+                return false;
+            }
+            for (int r = 0; r < world; ++r) {
+                if (!missing[r]) continue;
+                if (rank == 0 && enabled)
+                    std::fprintf(stderr, "[hy41_engine] DFly2 unavailable on rank %d, continuing without drafting\n", r);
+                enabled = false;
+                break;
+            }
+            return true;
+        }
+    };
+
     EngineConfig           cfg_;
-    ModelWeights           weights_;
+    RankWeights            weights_{{}, *this};
     comm::DirectComm       comm_;
     engram::EngramProvider engram_;
     SeqState               state_;

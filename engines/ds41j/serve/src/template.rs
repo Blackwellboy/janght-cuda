@@ -594,15 +594,10 @@ pub fn encode_messages_1214_with_opts(
                 if idx > 0 {
                     out.push_special(SYSTEM_TOKEN);
                 }
-                let has_sys_text = msg.blocks.iter().any(|b| match b {
-                    ContentBlock::Text(t) => !t.is_empty(),
-                    _ => true,
-                });
                 append_blocks(&mut out, &msg.blocks, false);
                 if idx == 0 && tools_active {
-                    if has_sys_text {
-                        out.push_literal("\n\n");
-                    }
+                    // The separator belongs to the tools section, even with a synthetic system message.
+                    out.push_literal("\n\n");
                     append_tools_section(&mut out, tools, tool_choice)?;
                 }
             }

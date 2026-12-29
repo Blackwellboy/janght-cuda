@@ -12,7 +12,7 @@ use crate::ffi::{
     JANGHT_STOP_CANCELLED, JANGHT_STOP_EOS,
 };
 use crate::http::{
-    write_json_response, write_sse_frame, write_sse_headers, PeerDisconnectCheck,
+    write_json_response, ParsedHttpRequest, PeerDisconnectCheck,
     PEER_CHECK_INTERVAL,
 };
 use crate::params::{
@@ -247,10 +247,10 @@ pub async fn handle_count_tokens<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectCheck>(
     state: &Arc<ServerState>,
-    body: &[u8],
+    req: &ParsedHttpRequest,
     stream: &mut S,
 ) {
-    let val = match parse_json_strict(body) {
+    let val = match parse_json_strict(&req.body) {
         Ok(v) => v,
         Err(e) => {
             let _ = write_json_response(
@@ -510,7 +510,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     let msg_id = format!("msg_ds41_{req_id}");
     let model = state.anthropic_model_name();
 
-    let mut parser = StreamingDsmlParser::for_prompt(&encoded);
+    let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
     if !want_stream {
         match collect_generation(
             state,
@@ -606,7 +606,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     }
 
     // Live Anthropic SSE streaming
-    if write_sse_headers(stream).await.is_err() {
+    if req.write_sse_headers(stream).await.is_err() {
         state.driver.cancel(req_id);
         return;
     }
@@ -618,14 +618,14 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
                 sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
             }
             let frame = format!("event: {}\ndata: {}\n\n", $ev, $payload);
-            if write_sse_frame(stream, frame.as_bytes()).await.is_err() {
+            if req.write_sse_frame(stream, frame.as_bytes(), $ev == "message_stop").await.is_err() {
                 state.driver.cancel(req_id);
                 return;
             }
         }};
     }
 
-    let start_usage = anthropic_usage(
+    let mut usage = anthropic_usage(
         prompt_len,
         cached_tokens,
         0,
@@ -644,7 +644,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
                 "content": [],
                 "stop_reason": Value::Null,
                 "stop_sequence": Value::Null,
-                "usage": start_usage,
+                "usage": usage,
             }
         })
     );
@@ -876,7 +876,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
             "event: error\ndata: {}\n\n",
             anthropic_error_json("api_error", &err.message())
         );
-        let _ = write_sse_frame(stream, frame.as_bytes()).await;
+        let _ = req.write_sse_frame(stream, frame.as_bytes(), true).await;
         return;
     }
 
@@ -929,12 +929,13 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     if let Some(seq) = stop_seq {
         delta_obj.insert("stop_sequence".to_string(), json!(seq));
     }
+    usage["output_tokens"] = json!(completion_tokens);
     send_anth!(
         "message_delta",
         json!({
             "type": "message_delta",
             "delta": Value::Object(delta_obj),
-            "usage": { "output_tokens": completion_tokens },
+            "usage": usage,
         })
     );
     send_anth!("message_stop", json!({"type": "message_stop"}));

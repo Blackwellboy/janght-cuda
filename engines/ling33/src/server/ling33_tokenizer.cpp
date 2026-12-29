@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <queue>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -376,10 +377,28 @@ bool Tokenizer::load(const std::string& model_or_pack_dir, std::string* err) {
         special_trie_[cur].token_id = id;
     };
 
+    // JSON keys can be sorted, and merge rules can contain tokens named "vocab".
+    // Look up direct members, skipping the contents of each preceding value.
+    auto member = [&](size_t pos, const char* name) -> size_t {
+        if (pos == std::string::npos) return pos;
+        skip_ws(s, pos);
+        if (pos >= s.size() || s[pos++] != '{') return std::string::npos;
+        std::string key;
+        while (parse_jstr(s, pos, key)) {
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != ':') break;
+            skip_ws(s, pos);
+            if (key == name && pos < s.size()) return pos;
+            if (!skip_jval(s, pos)) break;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != ',') break;
+        }
+        return std::string::npos;
+    };
+
     // 1. Parse added_tokens
-    if (size_t ap = s.find("\"added_tokens\""); ap != std::string::npos) {
-        size_t i = s.find('[', ap);
-        if (i != std::string::npos) {
+    if (size_t i = member(0, "added_tokens"); i != std::string::npos) {
+        if (s[i] == '[') {
             ++i;
             while (i < s.size()) {
                 skip_ws(s, i);
@@ -420,11 +439,12 @@ bool Tokenizer::load(const std::string& model_or_pack_dir, std::string* err) {
     }
 
     // 2. Parse model.vocab
-    size_t mp = s.find("\"model\"");
-    size_t vp = (mp != std::string::npos) ? s.find("\"vocab\"", mp) : std::string::npos;
-    if (vp == std::string::npos) { if (err) *err = "Missing model.vocab"; return false; }
-    size_t i = s.find('{', vp);
-    if (i == std::string::npos) return false;
+    const size_t mp = member(0, "model");
+    size_t i = member(mp, "vocab");
+    if (i == std::string::npos || s[i] != '{') {
+        if (err) *err = "tokenizer.json missing model.vocab";
+        return false;
+    }
     ++i;
     while (i < s.size()) {
         skip_ws(s, i);
@@ -446,10 +466,8 @@ bool Tokenizer::load(const std::string& model_or_pack_dir, std::string* err) {
     }
 
     // 3. Parse model.merges (handles both ["a","b"] and "a b")
-    size_t mgp = s.find("\"merges\"", i);
-    if (mgp != std::string::npos) {
-        size_t j = s.find('[', mgp);
-        if (j != std::string::npos) {
+    if (size_t j = member(mp, "merges"); j != std::string::npos) {
+        if (s[j] == '[') {
             ++j; int rank = 0;
             merge_ranks_.reserve(200000);
             while (j < s.size()) {
@@ -501,6 +519,53 @@ void Tokenizer::bpe_encode_chunk(const std::string& chunk, std::vector<int32_t>&
             auto it = piece_to_id_.find(bl.byte_to_utf8[b]);
             if (it != piece_to_id_.end()) syms.push_back(it->second);
         }
+        auto merged_id = [&](int32_t left, int32_t right) -> int32_t {
+            std::string key;
+            for (unsigned char b : id_to_piece_[left]) key += bl.byte_to_utf8[b];
+            for (unsigned char b : id_to_piece_[right]) key += bl.byte_to_utf8[b];
+            auto it = piece_to_id_.find(key);
+            return it == piece_to_id_.end() ? -1 : it->second;
+        };
+
+        // Keep the simple scan for short words. A paragraph without spaces
+        // can be one piece, so update just the two neighbours after a merge.
+        if (syms.size() > 32) {
+            const size_t n = syms.size();
+            std::vector<size_t> prev(n), next(n);
+            using Pair = std::pair<int, size_t>; // rank, then leftmost position
+            std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> pairs;
+            auto rank = [&](size_t k) {
+                if (k >= n || syms[k] < 0 || next[k] >= n) return INT_MAX;
+                auto it = merge_ranks_.find(hash_pair(syms[k], syms[next[k]]));
+                return it == merge_ranks_.end() ? INT_MAX : it->second;
+            };
+            auto enqueue = [&](size_t k) {
+                int r = rank(k);
+                if (r != INT_MAX) pairs.emplace(r, k);
+            };
+            for (size_t k = 0; k < n; ++k) {
+                prev[k] = k ? k - 1 : n;
+                next[k] = k + 1;
+                enqueue(k);
+            }
+            while (!pairs.empty()) {
+                auto [r, k] = pairs.top();
+                pairs.pop();
+                if (rank(k) != r) continue; // changed or removed since insertion
+                const size_t right = next[k];
+                int32_t id = merged_id(syms[k], syms[right]);
+                if (id < 0) break;
+                syms[k] = id;
+                syms[right] = -1;
+                next[k] = next[right];
+                if (next[k] < n) prev[next[k]] = k;
+                enqueue(prev[k]);
+                enqueue(k);
+            }
+            for (int32_t id : syms) if (id >= 0) out.push_back(id);
+            continue;
+        }
+
         while (syms.size() > 1) {
             int best_rank = INT_MAX;
             size_t best_pos = std::string::npos;
@@ -512,13 +577,9 @@ void Tokenizer::bpe_encode_chunk(const std::string& chunk, std::vector<int32_t>&
                 }
             }
             if (best_pos == std::string::npos) break;
-            // Re-encode merged raw piece to byte-level string to look up merged ID
-            std::string merged_raw = id_to_piece_[syms[best_pos]] + id_to_piece_[syms[best_pos + 1]];
-            std::string bl_str;
-            for (unsigned char b : merged_raw) bl_str += bl.byte_to_utf8[b];
-            auto mit = piece_to_id_.find(bl_str);
-            if (mit == piece_to_id_.end()) break;
-            syms[best_pos] = mit->second;
+            int32_t id = merged_id(syms[best_pos], syms[best_pos + 1]);
+            if (id < 0) break;
+            syms[best_pos] = id;
             syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_pos + 1));
         }
         out.insert(out.end(), syms.begin(), syms.end());
@@ -577,7 +638,8 @@ std::string Tokenizer::format_chat(
     const std::vector<ChatMessage>& messages,
     const std::string& tools_json,
     bool add_generation_prompt,
-    bool enable_thinking) const
+    bool enable_thinking,
+    bool preserve_thinking) const
 {
     std::string out = "<role>SYSTEM</role>";
     size_t start_idx = 0;
@@ -606,6 +668,21 @@ std::string Tokenizer::format_chat(
     }
     out += "<|role_end|>";
 
+    size_t keep_from = 0;
+    if (!preserve_thinking) {
+        // A tool result wrapped in a user message still belongs to the same query.
+        const std::string end = "</tool_response>";
+        keep_from = messages.size();
+        for (size_t i = messages.size(); i > 0; --i) {
+            const auto& m = messages[i - 1];
+            if (m.role != "user") continue;
+            if (m.content.rfind("<tool_response>", 0) == 0 && m.content.size() >= end.size() &&
+                m.content.compare(m.content.size() - end.size(), end.size(), end) == 0) continue;
+            keep_from = i;
+            break;
+        }
+    }
+
     for (size_t i = start_idx; i < messages.size(); ++i) {
         const auto& m = messages[i];
         if (m.role == "user") {
@@ -620,6 +697,7 @@ std::string Tokenizer::format_chat(
                 content.erase(0, content.rfind("</think>") + 8);
                 content.erase(0, content.find_first_not_of('\n'));
             }
+            if (i < keep_from) reasoning.clear();
             if (!reasoning.empty()) {
                 reasoning.erase(0, reasoning.find_first_not_of('\n'));
                 reasoning.erase(reasoning.find_last_not_of('\n') + 1);

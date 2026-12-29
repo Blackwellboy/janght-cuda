@@ -51,5 +51,37 @@ def test_history():
                                    "<role>HUMAN</role>look<|role_end|><role>ASSISTANT</role>\n<think>")
 
 
+def test_parallel_calls_with_reasoning():
+    # A replayed Responses turn can include opaque reasoning between calls.
+    items = inputs()[2][1]["input"]
+    items[4]["output"] = [{"type": "input_text", "text": "next result"}]
+    items[5]["output"] = [{"type": "input_text", "text": "cloudy"}, {"type": "input_text", "text": " today"}]
+    replay = [*items[:3], {"type": "reasoning", "summary": [], "encrypted_content": "opaque"}, *items[3:]]
+    with server(*([[EOS]] * 4)) as s:
+        for stream in (False, True):
+            for history in (items, replay):
+                s.request("/v1/responses", {"input": history, "stream": stream})
+            plain, actual = s.prompts()[-2:]
+            assert actual.index("cloudy today") < actual.index("next result"), actual
+            assert actual == plain, actual
+
+
+def test_developer_matches_system():
+    with server(*([[EOS]] * 12)) as s:
+        for stream in (False, True):
+            for role in ("system", "developer"):
+                messages = [{"role": role, "content": "Keep it short."}, HISTORY[0]]
+                s.request("/v1/chat/completions", dict(messages=messages, tools=TOOLS, stream=stream))
+                messages[0]["content"] = [{"type": "input_text", "text": "Keep it short."}]
+                reply = s.request("/v1/responses", dict(input=messages, instructions="Use metric units.", stream=stream))
+                saved = reply[-1]["response"] if stream else reply
+                s.request("/v1/responses", dict(input="Once more.", previous_response_id=saved["id"], stream=stream))
+            system, developer = s.prompts()[-6:-3], s.prompts()[-3:]
+            assert all("<role>SYSTEM</role>Keep it short." in p for p in system)
+            assert developer == system, developer
+
+
 if __name__ == "__main__":
     test_history()
+    test_parallel_calls_with_reasoning()
+    test_developer_matches_system()

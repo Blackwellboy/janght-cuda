@@ -454,9 +454,6 @@ public:
         uint32_t rid = sc->compile_node(root, root, ref_cache, 0, err);
         if (rid == kInvalidId) return nullptr;
         sc->root_id_ = rid;
-        if (sc->required_overflow_) {
-            std::fputs("[warning] JSON object has more than 64 required fields. Only 64 are checked.\n", stderr);
-        }
         return sc;
     }
 
@@ -466,7 +463,6 @@ public:
     size_t num_nodes()   const noexcept { return nodes_.size(); }
 
 private:
-    bool required_overflow_ = false;
     static constexpr uint32_t kInvalidId = std::numeric_limits<uint32_t>::max();
 
     void init_builtins() {
@@ -554,7 +550,7 @@ private:
             }
         }
 
-        std::unordered_map<std::string, bool> required;
+        std::unordered_map<std::string, size_t> name_to_idx;
         if (const auto* props = v.find("properties")) {
             if (props->kind == detail::JsonValue::kObject) {
                 for (const auto& kv : props->obj) {
@@ -564,22 +560,25 @@ private:
                     pe.name = kv.first;
                     pe.escaped_key = detail::json_quote_escape(kv.first);
                     pe.schema_id = sub;
-                    required[kv.first] = false;
+                    name_to_idx[kv.first] = n.props.size();
                     n.props.push_back(std::move(pe));
                 }
             }
         }
 
+        std::vector<std::string> req_names;
         if (const auto* req = v.find("required")) {
             if (req->kind == detail::JsonValue::kArray) {
                 for (const auto& r : req->arr) {
                     if (r.kind == detail::JsonValue::kString) {
-                        if (required.insert_or_assign(r.sval, true).second) {
+                        req_names.push_back(r.sval);
+                        if (name_to_idx.find(r.sval) == name_to_idx.end()) {
                             // Required property not listed in "properties": allow any (or additional_schema_id)
                             SchemaNode::PropEntry pe;
                             pe.name = r.sval;
                             pe.escaped_key = detail::json_quote_escape(r.sval);
                             pe.schema_id = n.allow_additional ? n.additional_schema_id : kAnyId;
+                            name_to_idx[r.sval] = n.props.size();
                             n.props.push_back(std::move(pe));
                         }
                     }
@@ -596,20 +595,20 @@ private:
                       [](const auto& a, const auto& b) { return a.name < b.name; });
         }
 
-        // Keep the lookup order above. Only the bit positions put required keys first.
-        size_t bit = 0;
-        for (bool needed : {true, false}) {
-            for (auto& p : n.props) {
-                if (required.at(p.name) != needed) continue;
-                if (bit == 64) {
-                    if (needed) required_overflow_ = true;
+        n.all_props_mask = 0;
+        n.required_mask = 0;
+        for (size_t i = 0; i < n.props.size(); ++i) {
+            if (i < 64) {
+                n.props[i].bit_index = static_cast<uint8_t>(i);
+                n.all_props_mask |= (1ULL << i);
+            }
+        }
+        for (const auto& rn : req_names) {
+            for (size_t i = 0; i < n.props.size() && i < 64; ++i) {
+                if (n.props[i].name == rn) {
+                    n.required_mask |= (1ULL << i);
                     break;
                 }
-                p.bit_index = static_cast<uint8_t>(bit);
-                n.all_props_mask |= 1ULL << bit;
-                // A repeated name is sorted next to its first copy, and lookups only find that one.
-                if (needed && (&p == n.props.data() || (&p)[-1].name != p.name)) n.required_mask |= 1ULL << bit;
-                ++bit;
             }
         }
 

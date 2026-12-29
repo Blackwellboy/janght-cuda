@@ -574,19 +574,19 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
             }
         }
         ("POST", "/v1/chat/completions") => {
-            openai::handle_chat_completions(state, &req.body, stream).await;
+            openai::handle_chat_completions(state, req, stream).await;
         }
         ("POST", "/v1/completions") => {
-            openai::handle_completions(state, &req.body, stream).await;
+            openai::handle_completions(state, req, stream).await;
         }
         ("POST", "/tokenize") => {
             openai::handle_tokenize(state, &req.body, stream).await;
         }
         ("POST", "/v1/responses") => {
-            responses::handle_responses(state, &req.body, stream).await;
+            responses::handle_responses(state, req, stream).await;
         }
         ("POST", "/v1/messages") | ("POST", "/anthropic/v1/messages") => {
-            anthropic::handle_messages(state, &req.body, stream).await;
+            anthropic::handle_messages(state, req, stream).await;
         }
         ("POST", "/v1/messages/count_tokens") | ("POST", "/anthropic/v1/messages/count_tokens") => {
             anthropic::handle_count_tokens(state, &req.body, stream).await;

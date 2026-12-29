@@ -18,6 +18,7 @@ using namespace ling33;
 thread_local int t_rank = 0;
 thread_local size_t t_free = 100ULL << 30;              // what cudaMemGetInfo says
 thread_local int t_unified = 0;                         // 1 = a Spark, whose /proc/meminfo says 100 GiB in this test
+static std::atomic<int> g_read{0}, g_longest_read{0};     // words read in a row, without a word for the other chats
 thread_local int t_reads = 0;                           // how often more than one token was read at once
 thread_local std::vector<uint64_t>* t_drafts = nullptr; // what the drafter could see at each proposal
 
@@ -133,6 +134,7 @@ void MlaScratch::destroy() {}
 // Words 0-1 of a row hold the token, words 4-7 a hash of everything read so far.
 void launch_embed_lookup(const uint16_t*, const int32_t* t, B* o, int M, int H, S) {
     t_reads += M > 1;
+    if (t_rank == 0) g_longest_read = std::max(g_longest_read.load(), g_read = M > 16 ? g_read + M : 0);
     for (int m = 0; m < M; ++m) { std::memset(o + m * H, 0, H * 2); std::memcpy(o + m * H, t + m, 4); }
 }
 void launch_rmsnorm(const B* i, const uint16_t*, B* o, int M, int D, float, S) { std::memcpy(o, i, static_cast<size_t>(M) * D * 2); }
@@ -374,6 +376,47 @@ static void saved_chats() {
     }
 }
 
+// With little free memory, a new chat doesn't push out the others for nothing.
+static void crowded_chats() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    constexpr size_t GiB = 1ULL << 30;
+    for (int world : {1, 2}) {
+        std::thread second([&] {
+            if (world == 1) return;
+            t_rank = 1; // this Spark has plenty, so the first one's smaller figure must count on both
+            Ling33Engine e;
+            e.init(config(1, 2, 256, 8));
+            e.run_worker_loop();
+        });
+        t_free = 5 * GiB;
+        Ling33Engine e;
+        e.init(config(0, world, 256, 8));
+        auto cached = [&](int n, int seed) {
+            std::vector<int32_t> out;
+            SamplingParams sp;
+            sp.temperature = 0.0f; sp.max_tokens = 4; sp.use_dspark = false;
+            StepTiming t;
+            e.generate(words(n, seed), sp, out, &t);
+            return t.cached_tokens > 0;
+        };
+        cached(200, 70);
+        cached(200, 71);
+        check(cached(200, 70) && cached(200, 71), "with 5 GiB free, two chats stay saved");
+        t_free = 4 * GiB + (3ULL << 20);
+        cached(7000, 72);
+        check(!cached(7000, 72), "a chat that doesn't fit isn't saved");
+        check(cached(200, 70) && cached(200, 71), "and the saved ones stay");
+        t_free = GiB;
+        cached(200, 73);
+        t_free = 5 * GiB;
+        check(!cached(200, 70) && !cached(200, 71), "when memory runs out, saved chats are given back");
+        t_free = 100 * GiB;
+        e.stop_workers();
+        second.join();
+    }
+}
+
 // Nothing that was read before is read again: a whole prompt, or the system prompt of another chat.
 static void prompt_reuse() {
     std::vector<uint64_t> drafts;
@@ -598,17 +641,98 @@ static void joined_chat() {
     }
 }
 
+// LING33_MAX_BATCH set on one Spark only: both must start with the same number of chats.
+static void uneven_batch() {
+    for (auto [head, peer] : {std::pair{1, 0}, {0, 1}, {3, 5}}) {
+        auto cfg = [&, h = head, p = peer](int rank) {
+            auto c = config(rank, 2, 256, 0);
+            c.max_batch = rank ? p : h;
+            return c;
+        };
+        int peer_slots = -1;
+        std::thread second([&] {
+            t_rank = 1;
+            Ling33Engine e;
+            if (e.init(cfg(1))) peer_slots = e.max_batch_size();
+        });
+        Ling33Engine e;
+        const bool up = e.init(cfg(0));
+        second.join();
+        check(up && peer_slots == e.max_batch_size() && peer_slots == (head && peer ? std::min(head, peer) : 1), "both Sparks keep the smaller number of chats");
+    }
+}
+
+// While long prompts are read, the other chats go on. They are read into small slots, or into the big one.
+static void read_pause() {
+    auto run = [](Ling33Engine& e, const std::vector<int32_t>& prompt, int limit, std::function<bool(int32_t)> on_token = nullptr) {
+        std::vector<int32_t> out;
+        SamplingParams sp;
+        sp.temperature = 0.0f; sp.max_tokens = limit; sp.use_dspark = false;
+        e.generate(prompt, sp, out, nullptr, std::move(on_token));
+        return out;
+    };
+    const auto first = words(300, 80), writer = words(200, 81);
+    auto prompt = words(3000, 82), prompt2 = words(1500, 83);
+    prompt[1499] = kEosTokId; // the end of a system prompt, which is read and saved by itself
+    Ling33Engine alone;
+    alone.init(config(0, 1));
+    const auto want_first = run(alone, first, 30), want_writer = run(alone, writer, 900), want = run(alone, prompt, 40), want2 = run(alone, prompt2, 40);
+    for (int world : {1, 2})
+        for (int slot_words : {8192, 1024}) {
+            auto cfg = [&](int rank) {
+                auto c = config(rank, world, 4096, 3);
+                c.max_batch = 4; c.batch_slot_ctx = slot_words;
+                return c;
+            };
+            std::thread second([&] {
+                if (world == 1) return;
+                t_rank = 1;
+                Ling33Engine e;
+                e.init(cfg(1));
+                e.run_worker_loop();
+            });
+            Ling33Engine e;
+            check(e.init(cfg(0)) && e.max_batch_size() == 4, "four chats fit");
+            g_read = g_longest_read = 0;
+            std::thread writes, reads, reads2;
+            std::vector<int32_t> got_writer, got, got2;
+            const auto got_first = run(e, first, 30, [&](int32_t) {
+                if (!writes.joinable()) writes = std::thread([&] {
+                    got_writer = run(e, writer, 900, [&](int32_t) {
+                        if (!reads.joinable()) { // both wait at the same time, and are read one after the other
+                            reads = std::thread([&] { got = run(e, prompt, 40); });
+                            reads2 = std::thread([&] { got2 = run(e, prompt2, 40); });
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        }
+                        return true;
+                    });
+                });
+                return true;
+            });
+            writes.join();
+            reads.join();
+            reads2.join();
+            check(g_longest_read <= 2048, "the others wait for 2,048 words at most");
+            check(got_first == want_first && got_writer == want_writer && got == want && got2 == want2, "all chats write what they write alone");
+            e.stop_workers();
+            second.join();
+        }
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
     else if (name == "full-slot") full_slot();
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
+    else if (name == "crowded-chats") crowded_chats();
     else if (name == "copy") copy();
     else if (name == "prompt-reuse") prompt_reuse();
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
     else if (name == "joined-chat") joined_chat();
+    else if (name == "uneven-batch") uneven_batch();
+    else if (name == "read-pause") read_pause();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

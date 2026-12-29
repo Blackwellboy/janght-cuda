@@ -90,13 +90,10 @@ impl CompiledSchema {
         let root = compile_node(schema, &defs, &mut refs, &mut nodes, 0)?;
         // Each `$ref` target is compiled once: a recursive schema becomes a cycle, not a tree.
         while let Some((target, id)) = refs.todo.pop() {
-            let node = compile_node(&defs[&target], &defs, &mut refs, &mut nodes, 0)?;
+            let node = compile_node(defs[&target], &defs, &mut refs, &mut nodes, 0)?;
             nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
         }
         flatten_unions(&mut nodes)?;
-        if refs.required_overflow {
-            eprintln!("[warning] JSON object has more than 64 required fields. Only 64 are checked.");
-        }
         let canon = serde_json::to_vec(schema).unwrap_or_default();
         let fingerprint = fnv1a_bytes(&canon);
         Ok(Arc::new(Self {
@@ -138,13 +135,19 @@ fn flatten_unions(nodes: &mut [SchemaNode]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_defs(root: &Value) -> HashMap<String, Value> {
+fn collect_defs(root: &Value) -> HashMap<String, &Value> {
     let mut defs = HashMap::new();
     if let Some(obj) = root.as_object() {
         for key in ["$defs", "definitions"] {
             if let Some(m) = obj.get(key).and_then(|v| v.as_object()) {
                 for (k, v) in m {
-                    defs.insert(format!("#/{key}/{k}"), v.clone());
+                    // Escape each JSON Pointer token before joining it to the path.
+                    let token = k.replace('~', "~0").replace('/', "~1");
+                    defs.insert(format!("#/{key}/{token}"), v);
+                    if token != *k {
+                        // Preserve literal references unless a standard pointer takes precedence.
+                        defs.entry(format!("#/{key}/{k}")).or_insert(v);
+                    }
                 }
             }
         }
@@ -157,12 +160,35 @@ fn collect_defs(root: &Value) -> HashMap<String, Value> {
 struct Refs {
     ids: HashMap<String, u32>,
     todo: Vec<(String, u32)>,
-    required_overflow: bool,
+}
+
+/// Types an enum item can have, as bits in the order of the names below.
+fn declared_types(declared: Option<&Value>) -> u8 {
+    const NAMES: [&str; 7] = ["null", "boolean", "string", "number", "integer", "array", "object"];
+    let bit = |t: &Value| NAMES.iter().position(|n| t.as_str() == Some(n)).map_or(u8::MAX, |i| 1 << i);
+    let bits = match declared {
+        Some(Value::Array(types)) => types.iter().fold(0, |bits, t| bits | bit(t)),
+        Some(t) => bit(t),
+        None => 0,
+    };
+    if bits == 0 { u8::MAX } else { bits }
+}
+
+fn type_bits(item: &Value) -> u8 {
+    match item {
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::String(_) => 4,
+        Value::Number(n) if n.as_f64().is_some_and(|n| n.fract() == 0.0) => 8 | 16,
+        Value::Number(_) => 8,
+        Value::Array(_) => 32,
+        Value::Object(_) => 64,
+    }
 }
 
 fn compile_node(
     val: &Value,
-    defs: &HashMap<String, Value>,
+    defs: &HashMap<String, &Value>,
     refs: &mut Refs,
     nodes: &mut Vec<SchemaNode>,
     depth: usize,
@@ -205,11 +231,21 @@ fn compile_node(
             return Err("json_schema enum must not be empty".to_string());
         }
         let mut lits = Vec::with_capacity(arr.len());
+        // A schema whose type matches no choice still gets an answer from the list.
+        let mut types = declared_types(obj.get("type"));
+        if !arr.iter().any(|item| type_bits(item) & types != 0) {
+            types = u8::MAX;
+        }
         for item in arr {
+            if type_bits(item) & types == 0 {
+                continue;
+            }
             let lit =
                 serde_json::to_vec(item).map_err(|e| format!("invalid enum item in schema: {e}"))?;
             lits.push(lit);
         }
+        lits.sort_unstable();
+        lits.dedup();
         let id = nodes.len() as u32;
         nodes.push(SchemaNode::Enum(lits));
         return Ok(id);
@@ -311,32 +347,37 @@ fn compile_node(
         }
         "object" => {
             let mut props = Vec::new();
-            let mut required = HashMap::new();
+            let mut name_to_idx: HashMap<String, usize> = HashMap::new();
             if let Some(pm) = obj.get("properties").and_then(|v| v.as_object()) {
                 for (k, v) in pm {
                     let vnode = compile_node(v, defs, refs, nodes, depth + 1)?;
                     let quoted = serde_json::to_vec(k).unwrap_or_else(|_| format!("\"{k}\"").into_bytes());
-                    required.insert(k.as_str(), false);
+                    let idx = props.len();
+                    name_to_idx.insert(k.clone(), idx);
                     props.push((k.clone(), vnode, quoted));
                 }
             }
+            let declared = props.len();
             let mut required_mask: u64 = 0;
             if let Some(req_arr) = obj.get("required").and_then(|v| v.as_array()) {
-                for name in req_arr.iter().filter_map(Value::as_str) {
-                    match required.insert(name, true) {
-                        Some(true) => continue,
-                        Some(false) => {}
-                        None => {
-                            // Required property not listed in properties.
+                for r in req_arr {
+                    if let Some(name) = r.as_str() {
+                        if let Some(&idx) = name_to_idx.get(name) {
+                            if idx < 64 {
+                                required_mask |= 1u64 << idx;
+                            }
+                        } else {
+                            // Required property not listed in `properties`: synthesize Any entry
+                            let idx = props.len();
                             let quoted = serde_json::to_vec(name)
                                 .unwrap_or_else(|_| format!("\"{name}\"").into_bytes());
+                            name_to_idx.insert(name.to_string(), idx);
                             props.push((name.to_string(), 0, quoted));
+                            if idx < 64 {
+                                required_mask |= 1u64 << idx;
+                            }
                         }
                     }
-                    if required_mask == u64::MAX {
-                        refs.required_overflow = true;
-                    }
-                    required_mask = (required_mask << 1) | 1;
                 }
             }
             let additional = match obj.get("additionalProperties") {
@@ -347,9 +388,13 @@ fn compile_node(
                 }
                 Some(_) => AdditionalProps::True,
             };
+            // Keys added only to track "required" still follow additionalProperties.
+            if let AdditionalProps::Schema(id) = additional {
+                for (_, value_node, _) in &mut props[declared..] {
+                    *value_node = id;
+                }
+            }
             let id = nodes.len() as u32;
-            // Both the fixed-key candidate mask and the free-key decoder use this order.
-            props.sort_by_key(|(name, _, _)| !required[name.as_str()]);
             nodes.push(SchemaNode::Object {
                 props,
                 required_mask,
@@ -426,7 +471,14 @@ enum Frame {
         is_int: bool,
         stage: NumStage,
     },
-    /// Matching an exact byte literal (`lit_kind`: 0=true, 1=false, 2=null, 3=enum item).
+    /// Remaining sorted enum literals with the same prefix of length pos.
+    EnumPrefix {
+        node_id: u32,
+        start: usize,
+        end: usize,
+        pos: usize,
+    },
+    /// Matching a boolean or null literal.
     Literal {
         node_id: u32,
         lit_idx: u16,
@@ -454,7 +506,7 @@ enum Frame {
         seen_mask: u64,
         escaped: bool,
         unicode_rem: u8,
-        /// Captured raw key bytes (including leading `"`, up to 128B) to match known `properties`.
+        limit: usize, // longest possible JSON spelling of a declared name
         buf: Vec<u8>,
     },
     /// Waiting for `:` after an object property key, then pushing `Value(val_node)`.
@@ -492,7 +544,6 @@ fn literal_bytes<'a>(schema: &'a CompiledSchema, node_id: u32, lit_idx: u16) -> 
     match &schema.nodes[node_id as usize] {
         SchemaNode::Boolean => if lit_idx == 0 { b"true" } else { b"false" },
         SchemaNode::Null => b"null",
-        SchemaNode::Enum(v) => v[lit_idx as usize].as_slice(),
         SchemaNode::Any => match lit_idx {
             0 => b"true",
             1 => b"false",
@@ -516,6 +567,37 @@ fn push_unique(out: &mut Vec<Branch>, b: Branch) {
     }
     if !out.contains(&b) {
         out.push(b);
+    }
+}
+
+// Keep shared prefixes in one branch so large enums don't exhaust the union budget.
+fn step_enum(
+    br: &Branch,
+    node_id: u32,
+    lits: &[Vec<u8>],
+    offset: usize,
+    pos: usize,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    let mut start = lits.partition_point(|lit| lit[pos] < b);
+    let end = lits.partition_point(|lit| lit[pos] <= b);
+    // An exact match sorts first. Longer matches may still follow, e.g. 1 and 10.
+    if start < end && lits[start].len() == pos + 1 {
+        let mut next = br.clone();
+        complete_value(&mut next.stack);
+        push_unique(out, next);
+        start += 1;
+    }
+    if start < end {
+        let mut next = br.clone();
+        *next.stack.last_mut().unwrap() = Frame::EnumPrefix {
+            node_id,
+            start: offset + start,
+            end: offset + end,
+            pos: pos + 1,
+        };
+        push_unique(out, next);
     }
 }
 
@@ -668,6 +750,11 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 step_branch(schema, &ended, b, out);
             }
         }
+        Frame::EnumPrefix { node_id, start, end, pos } => {
+            if let SchemaNode::Enum(lits) = &schema.nodes[*node_id as usize] {
+                step_enum(br, *node_id, &lits[*start..*end], *start, *pos, b, out);
+            }
+        }
         Frame::Literal {
             node_id,
             lit_idx,
@@ -770,6 +857,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                             seen_mask: *seen_mask,
                             escaped: false,
                             unicode_rem: 0,
+                            limit: props.iter().map(|p| 6 * p.0.len() + 2).max().unwrap_or(0),
                             buf: vec![b'"'],
                         };
                         push_unique(out, next);
@@ -823,74 +911,43 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 push_unique(out, next);
             }
         }
-        Frame::ObjectFreeKey {
-            node_id,
-            seen_mask,
-            escaped,
-            unicode_rem,
-            buf,
-        } => {
+        Frame::ObjectFreeKey { node_id, seen_mask, .. } => {
             let mut next = br.clone();
-            let mut new_buf = buf.clone();
-            if new_buf.len() < 128 {
-                new_buf.push(b);
+            let Frame::ObjectFreeKey { escaped, unicode_rem, limit, buf, .. } =
+                next.stack.last_mut().unwrap() else { unreachable!() };
+            if buf.len() < *limit {
+                buf.push(b);
             }
             if *unicode_rem > 0 {
                 if !is_hex(b) {
                     return;
                 }
-                *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                    node_id: *node_id,
-                    seen_mask: *seen_mask,
-                    escaped: false,
-                    unicode_rem: unicode_rem - 1,
-                    buf: new_buf,
-                };
-                push_unique(out, next);
+                *unicode_rem -= 1;
             } else if *escaped {
+                *escaped = false;
                 match b {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                        *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                            node_id: *node_id,
-                            seen_mask: *seen_mask,
-                            escaped: false,
-                            unicode_rem: 0,
-                            buf: new_buf,
-                        };
-                        push_unique(out, next);
-                    }
-                    b'u' => {
-                        *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                            node_id: *node_id,
-                            seen_mask: *seen_mask,
-                            escaped: false,
-                            unicode_rem: 4,
-                            buf: new_buf,
-                        };
-                        push_unique(out, next);
-                    }
-                    _ => {}
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => *unicode_rem = 4,
+                    _ => return,
                 }
             } else if b == b'"' {
                 let (mut new_seen, mut val_node) = (*seen_mask, 0u32);
-                if let SchemaNode::Object {
-                    props, additional, ..
-                } = &schema.nodes[*node_id as usize]
-                {
-                    let mut matched = false;
-                    for (idx, (_, vn, q)) in props.iter().enumerate() {
-                        if *q == new_buf {
+                if let SchemaNode::Object { props, additional, .. } = &schema.nodes[*node_id as usize] {
+                    if let AdditionalProps::Schema(sn) = additional {
+                        val_node = *sn;
+                    }
+                    let decoded = if buf.contains(&b'\\') {
+                        serde_json::from_slice::<String>(buf).ok()
+                    } else {
+                        None
+                    };
+                    for (idx, (name, vn, quoted)) in props.iter().enumerate() {
+                        if quoted == buf || decoded.as_ref() == Some(name) {
                             if idx < 64 {
                                 new_seen |= 1u64 << idx;
                             }
                             val_node = *vn;
-                            matched = true;
                             break;
-                        }
-                    }
-                    if !matched {
-                        if let AdditionalProps::Schema(sn) = additional {
-                            val_node = *sn;
                         }
                     }
                 }
@@ -899,26 +956,12 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                     seen_mask: new_seen,
                     val_node,
                 };
-                push_unique(out, next);
             } else if b == b'\\' {
-                *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                    node_id: *node_id,
-                    seen_mask: *seen_mask,
-                    escaped: true,
-                    unicode_rem: 0,
-                    buf: new_buf,
-                };
-                push_unique(out, next);
-            } else if b >= 0x20 {
-                *next.stack.last_mut().unwrap() = Frame::ObjectFreeKey {
-                    node_id: *node_id,
-                    seen_mask: *seen_mask,
-                    escaped: false,
-                    unicode_rem: 0,
-                    buf: new_buf,
-                };
-                push_unique(out, next);
+                *escaped = true;
+            } else if b < 0x20 {
+                return;
             }
+            push_unique(out, next);
         }
         Frame::ObjectColon {
             node_id,
@@ -1152,23 +1195,7 @@ fn step_value_start(
                 push_unique(out, next);
             }
         }
-        SchemaNode::Enum(lits) => {
-            for (idx, lit) in lits.iter().enumerate() {
-                if !lit.is_empty() && lit[0] == b {
-                    let mut next = br.clone();
-                    if lit.len() == 1 {
-                        complete_value(&mut next.stack);
-                    } else {
-                        *next.stack.last_mut().unwrap() = Frame::Literal {
-                            node_id,
-                            lit_idx: idx as u16,
-                            pos: 1,
-                        };
-                    }
-                    push_unique(out, next);
-                }
-            }
-        }
+        SchemaNode::Enum(lits) => step_enum(br, node_id, lits, 0, 0, b, out),
         SchemaNode::AnyOf(subs) => {
             // One level deep: `flatten_unions` left no `AnyOf` among them.
             for &sub_id in subs {
@@ -1292,6 +1319,13 @@ impl JsonFsm {
                         fnv1a_u64(&mut h, 3);
                         fnv1a_u64(&mut h, ((*is_int as u64) << 8) | (*stage as u64));
                     }
+                    Frame::EnumPrefix { node_id, start, end, pos } => {
+                        fnv1a_u64(&mut h, 11);
+                        fnv1a_u64(&mut h, *node_id as u64);
+                        fnv1a_u64(&mut h, *start as u64);
+                        fnv1a_u64(&mut h, *end as u64);
+                        fnv1a_u64(&mut h, *pos as u64);
+                    }
                     Frame::Literal {
                         node_id,
                         lit_idx,
@@ -1333,6 +1367,7 @@ impl JsonFsm {
                         escaped,
                         unicode_rem,
                         buf,
+                        ..
                     } => {
                         fnv1a_u64(&mut h, 7);
                         fnv1a_u64(&mut h, *node_id as u64);
@@ -1478,6 +1513,44 @@ impl BitmaskLruCache {
             any_allowed = true;
         }
 
+        // Many tokens start with the same byte or a space. Remember
+        // which bytes fail and which leave the entire branch set unchanged.
+        #[derive(Clone, Copy)]
+        enum Step { Reject, Unchanged, Advance }
+        let mut steps = [None; 256];
+        let mut next = Vec::new();
+        let free_key = matches!(fsm.branches.as_slice(), [br] if matches!(
+            br.stack.last(), Some(Frame::ObjectFreeKey { escaped: false, unicode_rem: 0, .. })
+        ));
+        let mut allows = |bytes: &[u8]| {
+            // Open keys collect their bytes, but plain text can neither
+            // close a key nor start an escape. Actual generation still feeds every byte.
+            if free_key && bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                return true;
+            }
+            for (i, &b) in bytes.iter().enumerate() {
+                let step = steps[b as usize].get_or_insert_with(|| {
+                    next.clear();
+                    for br in &fsm.branches {
+                        step_branch(&fsm.schema, br, b, &mut next);
+                    }
+                    if next.is_empty() {
+                        Step::Reject
+                    } else if next == fsm.branches {
+                        Step::Unchanged
+                    } else {
+                        Step::Advance
+                    }
+                });
+                match step {
+                    Step::Reject => return false,
+                    Step::Unchanged => continue,
+                    Step::Advance => return fsm.can_advance_bytes(&bytes[i..]),
+                }
+            }
+            true
+        };
+
         for id in 0..vocab_size {
             let Some((bytes, is_special)) = tok.token_bytes(id as i32) else {
                 continue;
@@ -1485,7 +1558,7 @@ impl BitmaskLruCache {
             if is_special || bytes.is_empty() {
                 continue;
             }
-            if fsm.can_advance_bytes(bytes) {
+            if allows(bytes) {
                 bits[id >> 6] |= 1u64 << (id & 63);
                 any_allowed = true;
             }

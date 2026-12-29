@@ -8,7 +8,7 @@
 //
 // Supported JSON Schema constructs:
 //  - type: object, array, string, integer, number, boolean, null, and type arrays
-//  - properties, required (64-bit required_mask / seen_mask),
+//  - properties, required,
 //    additionalProperties (false, true, or subschema)
 //  - enum (exact string / scalar literals), const
 //  - items, minItems, maxItems
@@ -130,6 +130,29 @@ struct JsonValue {
     bool is_string() const noexcept { return type == Type::String; }
     bool is_array()  const noexcept { return type == Type::Array; }
     bool is_object() const noexcept { return type == Type::Object; }
+
+    // Types an enum item can have, as bits in the order of the names below.
+    static unsigned declared_types(const JsonValue* declared) {
+        static const char* const names[] = {"null", "boolean", "string", "number", "integer", "array", "object"};
+        if (!declared) return ~0u;
+        unsigned bits = 0;
+        auto add = [&](const JsonValue& t) {
+            size_t i = 0;
+            while (i < 7 && !(t.is_string() && t.str_val == names[i])) ++i;
+            bits |= i < 7 ? 1u << i : ~0u;
+        };
+        if (declared->is_array()) std::for_each(declared->arr_val.begin(), declared->arr_val.end(), add);
+        else add(*declared);
+        return bits ? bits : ~0u;
+    }
+
+    unsigned type_bits() const {
+        if (is_null())   return 1;
+        if (is_bool())   return 2;
+        if (is_string()) return 4;
+        if (is_number()) return std::trunc(double_val) == double_val ? 8 | 16 : 8;
+        return is_array() ? 32 : 64;
+    }
 
     const JsonValue* find(const std::string& key) const noexcept {
         if (type != Type::Object) return nullptr;
@@ -457,6 +480,9 @@ struct SchemaNode {
     // For Object
     std::vector<ObjectPropSpec> properties;
     uint64_t required_mask = 0;
+    std::vector<uint32_t> required_high;
+    // For closed objects only, higher property indices reachable at each trie prefix.
+    std::vector<std::vector<uint32_t>> subtree_high;
     uint64_t all_props_mask = 0;
     bool     additional_props_allowed = true;
     uint32_t additional_props_node = 0;
@@ -514,9 +540,6 @@ public:
         }
         sc.root_node = root_id;
         if (!sc.flatten_unions(err)) return false;
-        if (sc.required_overflow_) {
-            std::fputs("[warning] JSON object has more than 64 required fields. Only 64 are checked.\n", stderr);
-        }
         out = std::move(sc);
         return true;
     }
@@ -542,8 +565,6 @@ public:
     }
 
 private:
-    bool required_overflow_ = false;
-
     static void build_lit_trie(const std::vector<std::string>& literals,
                                std::vector<LitTrieNode>& out_nodes,
                                std::vector<CompactEdge>& out_edges) {
@@ -584,7 +605,7 @@ private:
         }
     }
 
-    static void build_key_trie(const std::vector<ObjectPropSpec>& props,
+    static void build_key_trie(const std::vector<ObjectPropSpec>& props, bool open,
                                std::vector<KeyTrieNode>& out_nodes,
                                std::vector<CompactEdge>& out_edges) {
         out_nodes.clear();
@@ -604,21 +625,58 @@ private:
             uint32_t cur = 0;
             bn[cur].mask |= bit;
             bn[cur].over64 = bn[cur].over64 || o64;
-            for (unsigned char ch : props[p].escaped_key) {
-                uint8_t b = static_cast<uint8_t>(ch);
+            auto step = [&](uint32_t from, uint8_t b, uint32_t join = 0) {
                 uint32_t nxt = 0;
-                bool found = false;
-                for (const auto& e : bn[cur].edges) {
-                    if (e.byte == b) { nxt = e.next; found = true; break; }
+                for (const auto& e : bn[from].edges) {
+                    if (e.byte == b) { nxt = e.next; break; }
                 }
-                if (!found) {
-                    nxt = static_cast<uint32_t>(bn.size());
-                    bn[cur].edges.push_back(CompactEdge{b, nxt});
-                    bn.emplace_back();
+                if (!nxt) {
+                    nxt = join ? join : static_cast<uint32_t>(bn.size());
+                    bn[from].edges.push_back(CompactEdge{b, nxt});
+                    if (!join) bn.emplace_back();
                 }
-                cur = nxt;
-                bn[cur].mask |= bit;
-                bn[cur].over64 = bn[cur].over64 || o64;
+                bn[nxt].mask |= bit;
+                bn[nxt].over64 = bn[nxt].over64 || o64;
+                return nxt;
+            };
+            // Rejoin all spellings after each character so mixed raw and
+            // escaped names need only linear space, even across token splits.
+            const auto& name = props[p].name;
+            for (size_t i = 0, encoded = 0; i < name.size();) {
+                const size_t start = i;
+                uint32_t cp = static_cast<uint8_t>(name[i++]);
+                if (cp >= 0xc0) {
+                    const int more = cp < 0xe0 ? 1 : cp < 0xf0 ? 2 : 3;
+                    cp &= 0x7f >> (more + 1);
+                    for (int j = 0; j < more && i < name.size(); ++j)
+                        cp = (cp << 6) | (name[i++] & 63);
+                }
+                const auto from = cur;
+                const auto& key = props[p].escaped_key;
+                const size_t width = key[encoded] == '\\' ? (key[encoded + 1] == 'u' ? 6 : 2) : i - start;
+                for (size_t k = 0; k < width; ++k)
+                    cur = step(cur, static_cast<uint8_t>(key[encoded++]));
+
+                // In a closed object the plain spelling is always available. With
+                // more allowed, a model may pick needless escapes for part of a name.
+                if (!open) continue;
+                auto u = step(from, '\\');
+                if (cp == '/') step(u, '/', cur);
+                auto unit = [&](uint32_t value, bool last) {
+                    u = step(u, 'u');
+                    for (int shift = 12; shift >= 0; shift -= 4) {
+                        const auto digit = (value >> shift) & 15;
+                        const auto prev = u;
+                        u = step(prev, "0123456789abcdef"[digit], last && !shift ? cur : 0);
+                        if (digit >= 10) step(prev, 'A' + digit - 10, u);
+                    }
+                };
+                if (cp >= 0x10000) {
+                    unit(0xd800 + ((cp - 0x10000) >> 10), false);
+                    u = step(u, '\\');
+                    cp = 0xdc00 + (cp & 1023);
+                }
+                unit(cp, true);
             }
             if (bn[cur].prop_idx < 0) bn[cur].prop_idx = static_cast<int32_t>(p);
         }
@@ -678,6 +736,7 @@ private:
         }
     }
 
+public:
     static const JsonValue* resolve_ref(const JsonValue& root, const std::string& ref) {
         // Supports local JSON Pointer refs like "#/$defs/Foo" or "#/definitions/Bar"
         if (ref.size() < 2 || ref[0] != '#' || ref[1] != '/') return nullptr;
@@ -704,6 +763,7 @@ private:
         return cur;
     }
 
+private:
     bool compile_single_type(const std::string& tname, const JsonValue& schema,
                              const JsonValue& root,
                              std::unordered_map<std::string, uint32_t>& ref_cache,
@@ -785,7 +845,6 @@ private:
             auto optional = std::stable_partition(props.begin(), props.end(),
                 [&](const ObjectPropSpec& p) { return required.at(p.name); });
             const size_t count = optional - props.begin();
-            if (count > 64) required_overflow_ = true;
             const uint64_t req_mask = count >= 64 ? ~0ULL : (1ULL << count) - 1;
 
             uint64_t all_mask = 0ULL;
@@ -798,8 +857,33 @@ private:
             dst.all_props_mask = all_mask;
             dst.additional_props_allowed = addl_allowed;
             dst.additional_props_node = addl_node;
-            build_key_trie(dst.properties, dst.key_trie, dst.key_edges);
+            build_key_trie(dst.properties, addl_allowed, dst.key_trie, dst.key_edges);
             out_id = my_id;
+            if (dst.properties.size() > 64) {
+                // Use final property order. The trie keeps the first declaration of a name.
+                std::unordered_map<std::string, size_t> indices;
+                if (!addl_allowed) dst.subtree_high.resize(dst.key_trie.size());
+                for (size_t i = 0; i < dst.properties.size(); ++i) {
+                    const auto& prop = dst.properties[i];
+                    if (!indices.emplace(prop.name, i).second || i < 64 || addl_allowed) continue;
+                    int32_t u = 0;
+                    dst.subtree_high[u].push_back(i);
+                    for (uint8_t c : prop.escaped_key) {
+                        const auto& n = dst.key_trie[u];
+                        u = find_edge(dst.key_edges, n.edge_begin, n.edge_count, c);
+                        dst.subtree_high[u].push_back(i);
+                    }
+                }
+                if (const auto* req = schema.find("required"); req && req->is_array()) {
+                    dst.required_mask = 0;
+                    for (const auto& r : req->arr_val) {
+                        if (!r.is_string()) continue;
+                        size_t i = indices.at(r.str_val);
+                        if (i < 64) dst.required_mask |= 1ULL << i;
+                        else dst.required_high.push_back(i);
+                    }
+                }
+            }
             return true;
         }
         if (err) *err = "unsupported JSON Schema type: " + tname;
@@ -893,7 +977,13 @@ private:
         if (const JsonValue* ev = schema.find("enum"); ev && ev->is_array()) {
             std::vector<std::string> lits;
             lits.reserve(ev->arr_val.size());
-            for (const auto& item : ev->arr_val) lits.push_back(item.to_json_literal());
+            unsigned types = JsonValue::declared_types(schema.find("type"));
+            // A schema whose type matches no choice still gets an answer from the list.
+            if (std::none_of(ev->arr_val.begin(), ev->arr_val.end(),
+                             [&](const auto& item) { return item.type_bits() & types; })) types = ~0u;
+            for (const auto& item : ev->arr_val) {
+                if (item.type_bits() & types) lits.push_back(item.to_json_literal());
+            }
             SchemaNode n;
             n.kind = NodeKind::LiteralSet;
             build_lit_trie(lits, n.lit_trie, n.lit_edges);
@@ -1003,9 +1093,26 @@ struct Frame {
     uint32_t node_id       = 0;
     uint8_t  substate      = kSubStart;
     uint8_t  utf8_rem      = 0;
-    int16_t  active_prop   = -1;
+    int32_t  active_prop   = -1;
     int32_t  key_trie_node = 0; // also used for LiteralSet trie node
     uint64_t seen_mask     = 0; // Object: properties so far. Array: number of items so far, up to counted_items()
+
+    // No allocation for the first 64 fields. Only a completed key adds a bit.
+    std::vector<uint64_t> seen_high;
+
+    bool seen(size_t i) const noexcept {
+        if (i < 64) return seen_mask & (1ULL << i);
+        return i / 64 <= seen_high.size() && (seen_high[i / 64 - 1] & (1ULL << (i % 64)));
+    }
+    bool mark(size_t i) {
+        if (seen(i)) return false;
+        if (i < 64) seen_mask |= 1ULL << i;
+        else {
+            if (seen_high.size() < i / 64) seen_high.resize(i / 64);
+            seen_high[i / 64 - 1] |= 1ULL << (i % 64);
+        }
+        return true;
+    }
 
     bool operator==(const Frame& o) const noexcept {
         return node_id == o.node_id &&
@@ -1013,7 +1120,7 @@ struct Frame {
                utf8_rem == o.utf8_rem &&
                active_prop == o.active_prop &&
                key_trie_node == o.key_trie_node &&
-               seen_mask == o.seen_mask;
+               seen_mask == o.seen_mask && seen_high == o.seen_high;
     }
     bool operator<(const Frame& o) const noexcept {
         if (node_id != o.node_id) return node_id < o.node_id;
@@ -1021,7 +1128,8 @@ struct Frame {
         if (utf8_rem != o.utf8_rem) return utf8_rem < o.utf8_rem;
         if (active_prop != o.active_prop) return active_prop < o.active_prop;
         if (key_trie_node != o.key_trie_node) return key_trie_node < o.key_trie_node;
-        return seen_mask < o.seen_mask;
+        if (seen_mask != o.seen_mask) return seen_mask < o.seen_mask;
+        return seen_high < o.seen_high;
     }
 };
 
@@ -1032,8 +1140,61 @@ struct FsmThread {
     bool operator<(const FsmThread& o) const noexcept { return frames < o.frames; }
 };
 
+// Formatting belongs to the byte stream, even when a token crosses a
+// quote or a number ends on the first space. Count CRLF as one break.
+struct JsonWhitespace {
+    unsigned length = 0, lines = 0, indent = 0, depth = 0;
+    bool quoted = false, escaped = false, cr = false;
+
+    bool advance(uint8_t c) {
+        if (quoted) {
+            if (!escaped && c == '"') quoted = false;
+            escaped = !escaped && c == '\\';
+        } else if (detail::is_json_ws(c)) {
+            const bool new_line = c == '\r' || (c == '\n' && !cr);
+            if (length == 256) return false;
+            // After a blank line only the next line's indentation may follow.
+            if (lines == 2 && !(cr && c == '\n') && (new_line || indent++ == 8 * depth)) return false;
+            ++length;
+            lines += new_line;
+            cr = c == '\r';
+        } else {
+            restart();
+            quoted = c == '"';
+            if (c == '{' || c == '[') ++depth;
+            if (c == '}' || c == ']') --depth;
+        }
+        return true;
+    }
+
+    void restart() {
+        length = lines = indent = 0;
+        cr = false;
+    }
+
+    // The cache holds a mask starting with a fresh run. Only the leading
+    // whitespace of an allowed token can extend the current run.
+    void filter(std::vector<uint64_t>& bits, const std::vector<std::string>& tokens) const {
+        if (!length) return;
+        for (size_t w = 0; w < bits.size(); ++w) {
+            for (uint64_t set = bits[w]; set; set &= set - 1) {
+                unsigned b = __builtin_ctzll(set);
+                auto run = *this;
+                for (uint8_t c : tokens[64 * w + b]) {
+                    if (!detail::is_json_ws(c)) break;
+                    if (!run.advance(c)) {
+                        bits[w] &= ~(1ULL << b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
 class FsmState {
 public:
+    JsonWhitespace whitespace;
     static constexpr size_t kMaxNestDepth = 32;
     static constexpr size_t kMaxThreads   = 64;
 
@@ -1076,10 +1237,15 @@ public:
 
     bool advance_byte(const CompiledSchema& schema, uint8_t b) {
         if (threads.empty()) return false;
+        if (!whitespace.advance(b)) {
+            threads.clear();
+            return false;
+        }
         std::vector<FsmThread> next;
         next.reserve(threads.size() + 2);
-        for (const auto& th : threads) {
-            dispatch_byte(schema, th, b, next, 0);
+        // Consume each old thread instead of copying its field masks per byte.
+        for (auto& th : threads) {
+            dispatch_byte(schema, std::move(th), b, next, 0);
             if (next.size() >= kMaxThreads) break;
         }
         threads.swap(next);
@@ -1101,11 +1267,12 @@ public:
             for (const auto& f : th.frames) {
                 uint64_t p1 = (static_cast<uint64_t>(f.node_id) << 32) |
                               (static_cast<uint64_t>(f.substate) << 24) |
-                              (static_cast<uint64_t>(f.utf8_rem) << 16) |
-                              static_cast<uint16_t>(f.active_prop);
+                              (static_cast<uint64_t>(f.utf8_rem) << 16);
                 h = fnv1a_u64(p1, h);
-                h = fnv1a_u64(static_cast<uint64_t>(static_cast<uint32_t>(f.key_trie_node)), h);
+                h = fnv1a_u64((uint64_t(uint32_t(f.active_prop)) << 32) | uint32_t(f.key_trie_node), h);
                 h = fnv1a_u64(f.seen_mask, h);
+                h = fnv1a_u64(f.seen_high.size(), h);
+                for (uint64_t word : f.seen_high) h = fnv1a_u64(word, h);
             }
         }
         return h;
@@ -1118,11 +1285,12 @@ public:
             for (const auto& f : th.frames) {
                 uint64_t p1 = (static_cast<uint64_t>(f.node_id) << 32) ^
                               (static_cast<uint64_t>(f.substate) << 16) ^
-                              (static_cast<uint64_t>(f.utf8_rem) << 8) ^
-                              static_cast<uint16_t>(f.active_prop);
+                              (static_cast<uint64_t>(f.utf8_rem) << 8);
                 h = fnv1a_u64_alt(p1, h);
-                h = fnv1a_u64_alt(static_cast<uint64_t>(static_cast<uint32_t>(f.key_trie_node)), h);
+                h = fnv1a_u64_alt((uint64_t(uint32_t(f.active_prop)) << 32) | uint32_t(f.key_trie_node), h);
                 h = fnv1a_u64_alt(f.seen_mask, h);
+                h = fnv1a_u64_alt(f.seen_high.size(), h);
+                for (uint64_t word : f.seen_high) h = fnv1a_u64_alt(word, h);
             }
         }
         return h;
@@ -1220,17 +1388,16 @@ private:
         return 0;
     }
 
-    static void dispatch_byte(const CompiledSchema& schema, const FsmThread& in_th,
+    static void dispatch_byte(const CompiledSchema& schema, FsmThread th,
                               uint8_t b, std::vector<FsmThread>& out, int rec_depth) {
         if (out.size() >= kMaxThreads || rec_depth > 48) return;
 
         // Empty stack == RootDone: only trailing whitespace allowed
-        if (in_th.frames.empty()) {
-            if (detail::is_json_ws(b)) out.push_back(in_th);
+        if (th.frames.empty()) {
+            if (detail::is_json_ws(b)) out.push_back(std::move(th));
             return;
         }
 
-        FsmThread th = in_th;
         Frame& f = th.frames.back();
         const SchemaNode& nd = schema.nodes[f.node_id];
 
@@ -1418,13 +1585,21 @@ private:
             }
 
             case NodeKind::Object: {
-                auto can_add_more_props = [&]() noexcept -> bool {
-                    if (nd.additional_props_allowed) return true;
-                    if (((~f.seen_mask) & nd.all_props_mask) != 0ULL) return true;
-                    return nd.properties.size() > 64;
+                auto available = [&](size_t u) {
+                    const auto& n = nd.key_trie[u];
+                    if (n.subtree_mask & ~f.seen_mask) return true;
+                    if (n.has_over64) {
+                        for (auto i : nd.subtree_high[u]) if (!f.seen(i)) return true;
+                    }
+                    return false;
+                };
+                auto can_add_more_props = [&]() {
+                    return nd.additional_props_allowed || (!nd.key_trie.empty() && available(0));
                 };
                 auto all_required_seen = [&]() noexcept -> bool {
-                    return (f.seen_mask & nd.required_mask) == nd.required_mask;
+                    if ((f.seen_mask & nd.required_mask) != nd.required_mask) return false;
+                    for (auto i : nd.required_high) if (!f.seen(i)) return false;
+                    return true;
                 };
 
                 if (f.substate == kSubStart) {
@@ -1455,18 +1630,15 @@ private:
                         // Check trie edge first (handles escaped '\"' inside declared property names)
                         int32_t nxt = CompiledSchema::find_edge(nd.key_edges, kn.edge_begin, kn.edge_count, b);
                         if (nxt >= 0) {
-                            const auto& cn = nd.key_trie[nxt];
-                            if (cn.has_over64 || (cn.subtree_mask & ~f.seen_mask) != 0ULL) {
+                            if (available(nxt)) {
                                 f.key_trie_node = nxt;
                                 out.push_back(std::move(th));
                             }
                             return;
                         }
                         if (b == '"') {
-                            if (kn.prop_idx >= 0 &&
-                                (kn.prop_idx >= 64 || (f.seen_mask & (1ULL << kn.prop_idx)) == 0ULL)) {
-                                f.active_prop = static_cast<int16_t>(kn.prop_idx);
-                                if (kn.prop_idx < 64) f.seen_mask |= (1ULL << kn.prop_idx);
+                            if (kn.prop_idx >= 0 && f.mark(kn.prop_idx)) {
+                                f.active_prop = kn.prop_idx;
                                 f.substate = kSubObjColon;
                                 f.key_trie_node = 0;
                                 out.push_back(std::move(th));
@@ -1484,9 +1656,8 @@ private:
                         if (f.key_trie_node >= 0 && static_cast<size_t>(f.key_trie_node) < nd.key_trie.size()) {
                             int32_t pidx = nd.key_trie[f.key_trie_node].prop_idx;
                             if (pidx >= 0) {
-                                if (pidx < 64 && (f.seen_mask & (1ULL << pidx)) != 0ULL) return; // no duplicate declared key
-                                f.active_prop = static_cast<int16_t>(pidx);
-                                if (pidx < 64) f.seen_mask |= (1ULL << pidx);
+                                if (!f.mark(pidx)) return;
+                                f.active_prop = pidx;
                             } else {
                                 f.active_prop = -1;
                             }
@@ -1818,6 +1989,7 @@ public:
         const uint64_t h1 = state_.state_hash();
         const uint64_t h2 = state_.state_hash2();
         if (cache_ && cache_->get(schema_.schema_id(), h1, h2, allowed_bitset)) {
+            state_.whitespace.filter(allowed_bitset, vocab_.token_bytes);
             return;
         }
 
@@ -1843,6 +2015,7 @@ public:
                     const auto& bucket = vocab_.by_first_byte[b0];
                     if (bucket.empty()) continue;
                     FsmState after_b0 = state_;
+                    if (after_b0.whitespace.length) after_b0.whitespace.restart();
                     if (!after_b0.advance_byte(schema_, static_cast<uint8_t>(b0))) continue;
                     for (int32_t tid : bucket) {
                         const std::string& bs = vocab_.token_bytes[tid];
@@ -1865,6 +2038,7 @@ public:
         if (cache_) {
             cache_->put(schema_.schema_id(), h1, h2, allowed_bitset);
         }
+        state_.whitespace.filter(allowed_bitset, vocab_.token_bytes);
     }
 
     // Ready-to-pass callback for SamplingParams::logit_mask_fn
