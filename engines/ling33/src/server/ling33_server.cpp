@@ -656,6 +656,14 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
     if (const auto* calls = m.find("tool_calls"))
         for (const auto& call : calls->arr_val) append_call(msg, call);
     if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
+    if (!messages && role == "assistant") {
+        // Text that starts with its own thought goes first, or the thought would be in the prompt twice.
+        const bool tagged = msg.content.rfind("<think>", 0) == 0 && msg.content.find("</think>") != std::string::npos;
+        if (const auto* rc = m.find("reasoning_content"); !tagged && (!rc || rc->is_null())) {
+            const auto* thought = m.find("thinking");
+            msg.reasoning_content = field(m, thought && !thought->is_null() ? "thinking" : "reasoning");
+        }
+    }
     if (messages && body && body->is_array()) {
         bool result = false;
         for (const auto& part : body->arr_val) {

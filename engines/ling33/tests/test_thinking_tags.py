@@ -90,6 +90,29 @@ def test_closing_token_in_argument():
             assert [json.loads(tc["function"]["arguments"]) for tc in calls] == [{"city": "A</think>B"}]
 
 
+def test_chat_history_thinking_names():
+    user = {"role": "user", "content": "Forecast?"}
+    reply = [*b"check", THINK_END, *weather("A"), EOS]
+    with server(reply, *([[EOS]] * 8)) as srv:
+        result = srv.request(ROUTE, dict(messages=[user], tools=TOOLS))
+        answer = result["choices"][0]["message"]
+        call, = answer["tool_calls"]
+        tool = {"role": "tool", "tool_call_id": call["id"], "content": "sunny"}
+        thought = answer.pop("reasoning_content")
+        for fields in (dict(reasoning_content=thought), dict(thinking=thought), dict(reasoning=thought),
+                       dict(reasoning_content=None, thinking=thought),
+                       # The same thought twice goes into the prompt once.
+                       dict(reasoning=thought, content=f"<think>{thought}</think>"),
+                       dict(thinking=thought, content=f"<think>{thought}</think>"),
+                       dict(reasoning_content=thought, thinking="other", reasoning="other"),
+                       dict(reasoning_content="", thinking="other")):
+            srv.request(ROUTE, dict(messages=[user, dict(answer, **fields), tool], tools=TOOLS))
+        _, expected, *others, empty = srv.prompts()
+        assert "<think>check</think>" in expected
+        assert all(prompt == expected for prompt in others)
+        assert empty == expected.replace("<think>check</think>", "<think></think>")
+
+
 def test_quoted_tag_in_a_saved_reply():
     """The next question must see the reply as it was, not as thinking."""
     said = [*b"Use ", THINK_END, *b" here, ", THINK_END, *b" too."]
@@ -143,6 +166,7 @@ if __name__ == "__main__":
     test_thinking_tags()
     test_closing_token_in_the_answer()
     test_closing_token_in_argument()
+    test_chat_history_thinking_names()
     test_quoted_tag_in_a_saved_reply()
     test_stop_string_in_a_quoted_tag()
     test_tag_in_argument()
