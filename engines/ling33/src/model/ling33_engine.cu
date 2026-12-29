@@ -595,6 +595,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                 int32_t slot_ids[16]{};
                 int32_t step_toks[16]{};
                 int32_t greedy_toks[16]{};
+                bool commit_dspark = false;
                 bool any_logits = false;
                 for (int b = 0; b < B; ++b) {
                     active[b]->batched_ever = true;
@@ -602,7 +603,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     step_toks[b] = active[b]->last_tok;
                     if (active[b]->need_host_logits) any_logits = true;
                     if (active[b]->slot == 0) {
-                        // Invalidate solo live-prefix match because slot 0 moved without DSpark taps
+                        commit_dspark = active[b]->use_ds;
                         live_last_logits_len_ = -1;
                     }
                 }
@@ -613,6 +614,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     SmallStepMsg msg{};
                     msg.op = kOpForwardBatch;
                     msg.a0 = B;
+                    msg.a2 = commit_dspark;
                     msg.a3 = (any_logits ? 1 : 0) | 2;
                     for (int b = 0; b < B; ++b) {
                         msg.toks[b]     = step_toks[b];
@@ -620,7 +622,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     }
                     comm_.bcast_ctrl(&msg, sizeof(msg));
                 }
-                forward_batch_step(slot_ids, step_toks, B, any_logits ? batch_logits.data() : nullptr, greedy_toks);
+                forward_batch_step(slot_ids, step_toks, B, any_logits ? batch_logits.data() : nullptr, greedy_toks, commit_dspark);
 
                 std::vector<std::shared_ptr<BatchJob>> still_active;
                 still_active.reserve(active.size());
@@ -962,7 +964,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                 if (active.empty()) continue;
 
                 // 3A. Solo slot-0 DSpark+SAM fast path (when active==1 && no pending arrivals!)
-                if (active.size() == 1 && active[0]->slot == 0 && !active[0]->batched_ever &&
+                if (active.size() == 1 && active[0]->slot == 0 &&
+                    (!active[0]->batched_ever || active[0]->use_ds) &&
                     sched_->pending_count.load() == 0) {
                     auto& j = *active[0];
                     const int32_t anchor = j.last_tok;
@@ -1920,6 +1923,12 @@ bool Ling33Engine::forward_batch_impl(int B, bool capture_safe, bool exact_full_
                 reinterpret_cast<const __nv_bfloat16*>(next_norm_w),
                 ws_->d_norm, B, kHidden, kRmsNormEps, stream_);
         }
+        // Graphs are shared by different slot orders. Save the batch here and
+        // pick slot zero's row after replay, when the current order is known.
+        if (dspark_ws_ && (L == 55 || L == 63 || L == 71)) {
+            auto* dst = L == 55 ? ws_->d_tap55 : (L == 63 ? ws_->d_tap63 : ws_->d_tap71);
+            cudaMemcpyAsync(dst, ws_->d_x, static_cast<size_t>(B) * kHidden * 2, cudaMemcpyDeviceToDevice, stream_);
+        }
     }
 
     if (!exact_full_logits && weights_.lm_head_q8.has_cert_i4()) {
@@ -1935,7 +1944,7 @@ bool Ling33Engine::forward_batch_impl(int B, bool capture_safe, bool exact_full_
 
 bool Ling33Engine::forward_batch_step(
     const int32_t* slot_ids, const int32_t* tokens, int B,
-    float* out_logits_host, int32_t* out_greedy_toks)
+    float* out_logits_host, int32_t* out_greedy_toks, bool commit_dspark)
 {
     if (B <= 0 || B > max_batch_size_) return false;
     // Slot 0 may have read text on its own before this step. Both ranks must continue from there.
@@ -2003,6 +2012,10 @@ bool Ling33Engine::forward_batch_step(
         if (slot_ids[b] == 0) {
             seq_len_ += 1;
             token_history_.push_back(tokens[b]);
+            if (commit_dspark) {
+                const size_t off = static_cast<size_t>(b) * kHidden;
+                dspark_commit_taps(ws_->d_tap55 + off, ws_->d_tap63 + off, ws_->d_tap71 + off, 1);
+            }
         }
     }
 
@@ -2671,7 +2684,7 @@ int Ling33Engine::run_worker_loop() {
             std::vector<float> dummy_log;
             if (want_log) dummy_log.resize(static_cast<size_t>(B) * kVocab);
             int32_t dummy_g[16]{};
-            forward_batch_step(slots, toks, B, want_log ? dummy_log.data() : nullptr, want_g ? dummy_g : nullptr);
+            forward_batch_step(slots, toks, B, want_log ? dummy_log.data() : nullptr, want_g ? dummy_g : nullptr, msg.a2 != 0);
             continue;
         }
         if (op == kOpRollback) {

@@ -15,6 +15,8 @@
 
 using namespace ling33;
 
+static std::vector<uint64_t>* g_taps = nullptr;
+static std::atomic<bool> g_shared{false}, g_resumed{false};
 thread_local int t_rank = 0;
 thread_local size_t t_free = 100ULL << 30;              // what cudaMemGetInfo says
 thread_local int t_unified = 0;                         // 1 = a Spark, whose /proc/meminfo says 100 GiB in this test
@@ -187,6 +189,7 @@ void launch_mla_kv_write_rope(const B* q, const uint16_t*, const uint16_t*, B*, 
     for (int m = M; m-- > 0;) std::memcpy(kv + static_cast<size_t>(ring ? (p + m) % ring : p + m) * w, q + static_cast<size_t>(m) * stride, 16);
 }
 void launch_mla_kv_write_rope_batched(const B* q, const uint16_t*, const uint16_t*, B*, const MlaBatchTable* tbl, const BatchDecodeMeta* bm, int Bn, int h, S) {
+    if (t_rank == 0 && Bn > 1) g_shared = true;
     const int stride = kQLoraRank + kKvLoraRank + kQkRopeDim + h, w = kKvLoraRank + kQkRopeDim;
     for (int b = 0; b < Bn; ++b) {
         std::memcpy(tbl->kv_cache[bm->slot[b]] + static_cast<size_t>(bm->pos[b]) * w, q + static_cast<size_t>(b) * stride, 16);
@@ -200,6 +203,7 @@ void launch_flash_mla_absorbed(const B*, const B*, const B* kv, const int32_t*, 
     if (win) { // the drafter: note what its memory holds
         uint64_t v = static_cast<uint64_t>(p);
         for (int i = std::max(0, p - win + M); i < p; ++i) v = mix(v, get(kv + static_cast<size_t>(i % win) * w + 4));
+        if (t_rank == 0 && g_shared) g_resumed = true;
         if (t_drafts) t_drafts->push_back(v);
         return;
     }
@@ -240,6 +244,8 @@ void launch_argmax_f32_local(const float* lg, float* mv, int32_t* mi, int M, int
     }
 }
 void launch_dspark_target_fuse_norm(Mxfp8Workspace&, const B* a, const B*, const B*, const Mxfp8Linear&, const uint16_t*, const uint16_t*, B*, B* o, int M, S) {
+    if (t_rank == 0 && g_taps)
+        for (int m = 0; m < M; ++m) g_taps->push_back(get(a + m * kHidden + 4));
     std::memcpy(o, a, static_cast<size_t>(M) * kHidden * 2);
 }
 void launch_dspark_markov_add(float* lg, const int32_t* prev, const uint16_t*, const uint16_t*, int, int n, S) { bump(lg, n, easy_next(*prev), 30.0f); }
@@ -595,23 +601,28 @@ static void drafter_memory() {
 }
 
 // A second chat joins one that started alone. The first then gets another turn.
-static void joined_chat() {
+// With top_k 1 a sampled reply has the same words whatever random numbers it draws.
+static void joined_chat(bool draft = false, float temperature = 0.0f) {
     auto cfg = [](int rank, int world, int batch) {
         auto c = config(rank, world, 256, 3);
         c.max_batch = batch;
         return c;
     };
-    auto run = [](Ling33Engine& e, const std::vector<int32_t>& prompt, int limit, std::function<bool(int32_t)> on_token = nullptr) {
+    auto run = [draft, temperature](Ling33Engine& e, const std::vector<int32_t>& prompt, int limit, std::function<bool(int32_t)> on_token = nullptr) {
         std::vector<int32_t> out;
         SamplingParams sp;
-        sp.temperature = 0.0f; sp.max_tokens = limit; sp.use_dspark = false;
+        sp.temperature = temperature; sp.top_k = 1; sp.max_tokens = limit; sp.use_dspark = draft && limit == 400;
         e.generate(prompt, sp, out, nullptr, std::move(on_token));
         return out;
     };
     Ling33Engine alone;
     alone.init(cfg(0, 1, 1));
     const auto first = words(300, 70), other = words(200, 71);
-    const auto want = run(alone, first, 400), want_other = run(alone, other, 60);
+    std::vector<uint64_t> expected, got_taps;
+    if (draft) g_taps = &expected;
+    const auto want = run(alone, first, 400);
+    g_taps = nullptr;
+    const auto want_other = run(alone, other, 60);
     auto next = first;
     next.insert(next.end(), want.begin(), want.end());
     for (int w : words(30, 72)) next.push_back(w);
@@ -626,6 +637,10 @@ static void joined_chat() {
         });
         Ling33Engine e;
         check(e.init(cfg(0, world, 2)) && e.max_batch_size() == 2, "two chats fit");
+        got_taps.clear();
+        if (draft) g_taps = &got_taps;
+        g_shared = false;
+        g_resumed = false;
         std::thread joins;
         std::vector<int32_t> got_other;
         const auto got = run(e, first, 400, [&](int32_t) {
@@ -633,6 +648,15 @@ static void joined_chat() {
             return true;
         });
         joins.join();
+        if (draft) {
+            g_taps = nullptr;
+            const size_t n = first.size() + got.size() - 1;
+            check(got_taps.size() >= n && expected.size() >= n &&
+                  std::equal(expected.begin(), expected.begin() + n, got_taps.begin()), "draft inputs match solo at every committed position");
+            check(g_shared, "the chats shared a batch");
+            check(g_resumed, "the long reply resumes drafting when alone");
+            check(e.dspark_len() >= int(first.size() + got.size()) - 1, "all committed rows reached the draft ring");
+        }
         check(got == want, "the first chat goes on as if alone");
         check(got_other == want_other, "so does the one that joins");
         check(run(e, next, 40) == want_next, "and the next turn");
@@ -792,6 +816,8 @@ int main(int argc, char** argv) {
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
     else if (name == "joined-chat") joined_chat();
+    else if (name == "resume-draft") joined_chat(true);
+    else if (name == "resume-draft-sampled") joined_chat(true, 0.6f);
     else if (name == "uneven-batch") uneven_batch();
     else if (name == "read-pause") read_pause();
     else if (name == "cancel-prefill") cancel_prefill();
