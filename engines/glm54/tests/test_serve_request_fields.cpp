@@ -125,9 +125,19 @@ int main() {
             CHECK(has(r, "event: response.incomplete\n") && has(r, R"("type":"response.incomplete")") &&
                   !has(r, "response.completed"), "length cut announced as completed");
         }
+        const auto room = 16384 - g_prompt.size();
+        for (size_t extra : {size_t{0}, room - 3}) {
+            r = post("/v1/responses", start + R"("max_output_tokens":4294967296,"input":"go)" +
+                     std::string(extra, 'x') + R"("})");
+            CHECK(g_sp.max_tokens == int(room - extra - 1), "wrong budget: %d", g_sp.max_tokens);
+            CHECK(has(r, extra ? R"("output_text":"ab")" : R"("output_text":"abc")"), "wrong answer");
+            CHECK(has(r, extra ? R"("status":"incomplete")" : R"("status":"completed")"), "wrong status");
+            const std::string echo = R"("max_output_tokens":4294967296)";
+            CHECK(has(r, echo) && (!stream || r.find(echo) != r.rfind(echo)), "lost requested limit");
+        }
         for (auto tail : {R"("input":"go","max_output_tokens":4})", R"("input":"go","stop":"b","max_output_tokens":2})"}) {
             r = post("/v1/responses", start + tail);
-            CHECK(has(r, R"("status":"completed")") && !has(r, "max_output_tokens"), "normal stop called incomplete");
+            CHECK(has(r, R"("status":"completed")") && !has(r, R"("reason":"max_output_tokens")"), "normal stop called incomplete");
             if (stream) CHECK(has(r, "event: response.completed\n"), "normal stop missing completion event");
         }
     }

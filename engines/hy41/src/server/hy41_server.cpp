@@ -1012,10 +1012,7 @@ static void handle_client(int cfd, ServerState& st) {
     }
 
     SamplingParams sp;
-    if (is_resp) {
-        sp.max_tokens = static_cast<int>(extract_json_num(body, "max_output_tokens",
-                                                          extract_json_num(body, "max_tokens", 512)));
-    } else {
+    if (!is_resp) {
         sp.max_tokens = static_cast<int>(extract_json_num(body, "max_completion_tokens",
                                                           extract_json_num(body, "max_tokens", 512)));
     }
@@ -1183,6 +1180,18 @@ static void handle_client(int cfd, ServerState& st) {
         return;
     }
 
+    std::string output_limit;
+    if (is_resp) {
+        // Bound the request before converting to int. Prefill can always return the first token.
+        if (!extract_json_raw(body, "max_output_tokens", output_limit) || output_limit == "null")
+            extract_json_raw(body, "max_tokens", output_limit);
+        char* end = nullptr;
+        const double requested = std::strtod(output_limit.c_str(), &end);
+        const int room = std::max(1, st.engine.max_seq_len() - static_cast<int>(prompt_ids.size()));
+        sp.max_tokens = end == output_limit.c_str() ? 512
+            : static_cast<int>(std::min<double>(room, std::max(1.0, requested)));
+    }
+
     const uint64_t req_num = st.req_counter.fetch_add(1, std::memory_order_relaxed);
     const std::string rid = is_resp ? new_response_id() : "hy41-" + std::to_string(req_num);
     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
@@ -1279,6 +1288,10 @@ static void handle_client(int cfd, ServerState& st) {
         options = ",\"tools\":[" + tools.response_functions + "],\"tool_choice\":" + tools.response_choice +
                   ",\"parallel_tool_calls\":" + (tools.parallel ? "true" : "false");
     }
+    // Echo the requested integer, even when the cache limits generation.
+    if (!output_limit.empty() && output_limit.front() != '0' &&
+        output_limit.find_first_not_of("0123456789") == std::string::npos)
+        options += ",\"max_output_tokens\":" + output_limit;
     auto tool_response = [&](std::string& text, bool cut, bool stopped) {
         finish_tools(text, cut || stopped);
         ChatMessage assistant{"assistant", text, "", "", ""};
@@ -1367,7 +1380,7 @@ static void handle_client(int cfd, ServerState& st) {
             std::string ev = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"" + rid +
                              "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) +
                              ",\"status\":\"in_progress\",\"model\":\"" + json_escape(st.cfg.served_name) +
-                             "\",\"output\":[]}}\n\n"
+                             "\",\"output\":[]" + options + "}}\n\n"
                              "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
                              "\"item\":{\"id\":\"msg_" + rid + "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n"
                              "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" + rid +
@@ -1552,7 +1565,7 @@ static void handle_client(int cfd, ServerState& st) {
         } else if (is_resp) {
             const std::string resp_json = build_responses_json(
                 rid, created_at, st.cfg.served_name, resp_instructions, prev_resp_id,
-                resp_acc_text, cut, tm);
+                resp_acc_text, cut, tm, nullptr, options);
             if (resp_store) {
                 resp_clean_msgs.push_back(ChatMessage{"assistant", resp_acc_text, "", "", ""});
                 st.response_store.put(StoredResponse{
@@ -1651,7 +1664,7 @@ static void handle_client(int cfd, ServerState& st) {
         } else if (is_resp) {
             const std::string resp_json = build_responses_json(
                 rid, created_at, st.cfg.served_name, resp_instructions, prev_resp_id,
-                parsed.content, cut, tm);
+                parsed.content, cut, tm, nullptr, options);
             if (resp_store) {
                 resp_clean_msgs.push_back(ChatMessage{"assistant", parsed.content, "", "", ""});
                 st.response_store.put(StoredResponse{

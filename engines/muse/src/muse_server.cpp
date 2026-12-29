@@ -536,7 +536,8 @@ int main(int argc, char** argv) {
             }
             auto stop_ids = field_int_array("stop_token_ids");
             muse::SamplingParams sp;
-            sp.max_tokens  = std::max(1, static_cast<int>(field_num("max_tokens", 1024)));
+            // Bound before narrowing. generate() applies the smaller cache limit and reports context_full.
+            sp.max_tokens  = static_cast<int>(std::min<double>(INT32_MAX, std::max(1.0, field_num("max_tokens", 1024))));
             sp.temperature = static_cast<float>(field_num("temperature", 0.0));
             sp.top_k       = static_cast<int>(field_num("top_k", 64));
             sp.top_p       = static_cast<float>(field_num("top_p", 0.95));
