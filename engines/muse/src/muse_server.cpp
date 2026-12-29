@@ -626,6 +626,7 @@ int main(int argc, char** argv) {
             bool ok = false;
 
             if (stream_sse) {
+                const bool include_prefill = field_bool("include_prefill", false);
                 const std::string sse_hdr =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
@@ -642,7 +643,13 @@ int main(int argc, char** argv) {
                         advance();
                         if (!client_alive) return false;
                         char line[96];
-                        std::snprintf(line, sizeof(line), "data: {\"t\":%d}\n\n", tok);
+                        // A front-end stop string can end the stream before the final stats.
+                        if (include_prefill && res.tokens.size() == 1) {
+                            std::snprintf(line, sizeof(line), "data: {\"t\":%d,\"cached_tokens\":%d,\"ttft_ms\":%g}\n\n",
+                                          tok, res.cached_tokens, res.ttft_ms);
+                        } else {
+                            std::snprintf(line, sizeof(line), "data: {\"t\":%d}\n\n", tok);
+                        }
                         if (!send_str(cfd, line)) {
                             client_alive = false;
                             return false;

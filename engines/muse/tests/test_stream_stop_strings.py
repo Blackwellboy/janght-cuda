@@ -46,10 +46,13 @@ class FrontEndCase(unittest.TestCase):
                 case.payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 self.send_response(200)
                 self.end_headers()
-                for t in case.TOKENS:
-                    self.wfile.write(b'data: {"t":%d}\n\n' % t)
+                for i, t in enumerate(case.TOKENS):
+                    event = {"t": t}
+                    if i == 0 and case.payload.get("include_prefill"):
+                        event["cached_tokens"] = 1
+                    self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
                 if case.FINISH:
-                    self.wfile.write(b'data: {"done":true}\n\ndata: [DONE]\n\n')
+                    self.wfile.write(b'data: {"done":true,"cached_tokens":1}\n\ndata: [DONE]\n\n')
 
         self.backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         self.front = ThreadingHTTPServer(("127.0.0.1", 0), front.MuseHTTPHandler)
@@ -106,6 +109,29 @@ class StopStrings(FrontEndCase):
         for path in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
             with self.subTest(path=path):
                 self.assertEqual(self.stream(path, "Answer: 4\n\nUser: next", ["\n\nUser:"]), "Answer: 4")
+
+    def test_cached_prompt_with_and_without_a_stop(self):
+        self.TOKENS = chat_tokens("OKSTOPmore")
+        for chat in (True, False):
+            for stream in (False, True):
+                for stop in ("STOP", "absent"):
+                    with self.subTest(chat=chat, stream=stream, stop=stop):
+                        body = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+                        body["stop" if chat else "stop_sequences"] = [stop]
+                        if chat and stream:
+                            body["stream_options"] = {"include_usage": True}
+                        code, raw = self.post("/v1/chat/completions" if chat else "/v1/messages", body)
+                        self.assertEqual(code, 200)
+                        usage = (next(e["usage"] for e in self.events(raw) if "usage" in e)
+                                 if stream else json.loads(raw)["usage"])
+                        prompt = len(self.payload["prompt_tokens"])
+                        count = 1 + len("OKSTOP") if stop == "STOP" else len(self.TOKENS)
+                        if chat:
+                            self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 1)
+                            self.assertEqual(usage["total_tokens"], prompt + count)
+                        else:
+                            self.assertEqual(usage, {"input_tokens": prompt - 1, "cache_read_input_tokens": 1,
+                                                     "output_tokens": count})
 
     def test_near_misses_and_the_end_of_the_text_are_kept(self):
         for path in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
