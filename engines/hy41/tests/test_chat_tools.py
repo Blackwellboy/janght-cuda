@@ -100,7 +100,11 @@ def test_choice_and_no_tools():
             assert c["message"]["tool_calls"][0]["function"] == {"name": "ping", "arguments": "{}"}
             assert ("lookup" in s.prompts()[-1]) == (mode != named)
             assert ("You MUST call" in s.prompts()[-1]) == (mode != "auto")
-            assert ("You may call" in s.prompts()[-1]) == (mode == "auto")
+            if mode == "auto":
+                auto = s.prompts()[-1]
+            elif mode == "required": # said last: the saved chat before it can be reused
+                chat = auto.rpartition("<｜hy_start:opensource｜>assistant")[0]
+                assert s.prompts()[-1].startswith(chat)
             assert events(s, b)[-1]["finish_reason"] == "tool_calls"
         n = len(s.prompts())
         for bad in (dict(plain, tool_choice="required"), dict(plain, tools=TOOLS[:1], tool_choice=named),
