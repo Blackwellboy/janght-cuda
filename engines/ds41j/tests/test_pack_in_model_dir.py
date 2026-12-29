@@ -1,6 +1,7 @@
 """Linux CPU test. Packing into the model's own folder must leave its tokenizer and config alone,
 and a failed copy of them must not end as a finished pack."""
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess as sp
@@ -44,6 +45,7 @@ with tempfile.TemporaryDirectory() as folder:
     (out / "tokenizer.json").symlink_to("/dev/full")
     run = sp.run([packer, "--model", model, "--out", out, "--tp", "1"], text=True, capture_output=True)
     assert run.returncode and "DONE" not in run.stdout and "tokenizer.json" in run.stderr, run.stdout + run.stderr
+    assert (out / "rank0.ds41j").read_bytes()[:8] != b"DS41JHT1"
     # An empty file is copied as it is.
     (model / "generation_config.json").write_text("")
     run = sp.run([packer, "--model", model, "--out", tmp / "empty", "--tp", "1"], text=True, capture_output=True)
@@ -70,6 +72,15 @@ with tempfile.TemporaryDirectory() as folder:
         assert (out / "tokenizer.json").read_text() == old
         assert all(path.read_bytes() == data for path, data in saved.items())
     tokenizer.write_text(new)
+    # An old, readable vocabulary can remain in place if the copy fails.
+    vocab = out / "tokenizer.json"
+    vocab.chmod(0o444)
+    if not os.access(vocab, os.W_OK):
+        run = sp.run(cmd, capture_output=True)
+        assert run.returncode and b"tokenizer.json" in run.stderr
+        assert vocab.read_text() == old
+        assert all(path.read_bytes()[:8] != b"DS41JHT1" for path in saved)
+    vocab.chmod(0o644)
     sp.run(cmd, capture_output=True, check=True)
     assert (out / "tokenizer.json").read_text() == new
     assert all(path.read_bytes() != data for path, data in saved.items())

@@ -271,11 +271,29 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
     im->id_to_tok.resize(kVocab);
     im->id_is_special.resize(kVocab, false);
 
+    // JSON keys can be sorted, and merge rules can contain tokens named "vocab".
+    // Look up direct members, skipping the contents of each preceding value.
+    auto member = [&](size_t pos, const char* name) -> size_t {
+        if (pos == std::string::npos) return pos;
+        skip_ws(s, pos);
+        if (pos >= s.size() || s[pos++] != '{') return std::string::npos;
+        std::string key;
+        while (parse_jstr(s, pos, key)) {
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != ':') break;
+            skip_ws(s, pos);
+            if (key == name && pos < s.size()) return pos;
+            if (!skip_jval(s, pos)) break;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != ',') break;
+        }
+        return std::string::npos;
+    };
+
     // 1. Parse added_tokens
     std::vector<std::pair<std::string, int32_t>> added_tokens;
-    if (size_t ap = s.find("\"added_tokens\""); ap != std::string::npos) {
-        size_t i = s.find('[', ap);
-        if (i != std::string::npos) {
+    if (size_t i = member(0, "added_tokens"); i != std::string::npos) {
+        if (s[i] == '[') {
             ++i;
             while (i < s.size()) {
                 skip_ws(s, i);
@@ -323,18 +341,16 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
     im->special_trie.build(added_tokens);
 
     // 2. Parse model.vocab
-    size_t mp = s.find("\"model\"");
+    const size_t mp = member(0, "model");
     if (mp == std::string::npos) {
         if (err) *err = "tokenizer.json missing model section";
         return false;
     }
-    size_t vp = s.find("\"vocab\"", mp);
-    if (vp == std::string::npos) {
+    size_t i = member(mp, "vocab");
+    if (i == std::string::npos || s[i] != '{') {
         if (err) *err = "tokenizer.json missing model.vocab";
         return false;
     }
-    size_t i = s.find('{', vp);
-    if (i == std::string::npos) return false;
     ++i;
     while (i < s.size()) {
         skip_ws(s, i);
@@ -358,10 +374,8 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
     }
 
     // 3. Parse model.merges (supports BOTH ["a", "b"] array pairs AND "a b" strings!)
-    size_t mgp = s.find("\"merges\"", i);
-    if (mgp != std::string::npos) {
-        size_t j = s.find('[', mgp);
-        if (j != std::string::npos) {
+    if (size_t j = member(mp, "merges"); j != std::string::npos) {
+        if (s[j] == '[') {
             ++j;
             int rank = 0;
             im->merge_rank.reserve(150000);

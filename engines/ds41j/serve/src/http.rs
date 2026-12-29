@@ -50,6 +50,7 @@ impl Drop for HttpConnGuard {
 
 #[derive(Debug, Clone)]
 pub struct ParsedHttpRequest {
+    pub http11: bool,
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
@@ -255,6 +256,7 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    let http11 = parsed.version == Some(1);
     let method = parsed
         .method
         .ok_or(HttpReadError::BadRequest("missing HTTP method"))?
@@ -363,6 +365,7 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     Ok(ParsedHttpRequest {
+        http11,
         method,
         path,
         headers,
@@ -577,24 +580,31 @@ pub async fn write_not_found<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::
     write_all_deadline(stream, RESP, WRITE_TIMEOUT).await
 }
 
-pub async fn write_sse_headers<S: AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<()> {
-    const HDR: &[u8] = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "X-Accel-Buffering: no\r\n",
-        "Access-Control-Allow-Origin: *\r\n",
-        "Connection: close\r\n\r\n"
-    )
-    .as_bytes();
-    write_all_deadline(stream, HDR, WRITE_TIMEOUT).await
-}
+// A close during shutdown must not look like a complete event stream.
+// HTTP/1.1 clients can check for a last chunk even if the handler disappears.
+impl ParsedHttpRequest {
+    pub async fn write_sse_headers<S: AsyncWrite + Unpin>(&self, stream: &mut S) -> std::io::Result<()> {
+        let framing = if self.http11 { "Transfer-Encoding: chunked\r\n" } else { "" };
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
+             X-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\n{framing}Connection: close\r\n\r\n"
+        );
+        write_all_deadline(stream, hdr.as_bytes(), WRITE_TIMEOUT).await
+    }
 
-pub async fn write_sse_frame<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    frame: &[u8],
-) -> std::io::Result<()> {
-    write_all_deadline(stream, frame, WRITE_TIMEOUT).await
+    pub async fn write_sse_frame<S: AsyncWrite + Unpin>(
+        &self, stream: &mut S, frame: &[u8], last: bool,
+    ) -> std::io::Result<()> {
+        if !self.http11 {
+            return write_all_deadline(stream, frame, WRITE_TIMEOUT).await;
+        }
+        let mut buf = Vec::with_capacity(frame.len() + 32);
+        use std::io::Write;
+        write!(&mut buf, "{:x}\r\n", frame.len())?;
+        buf.extend_from_slice(frame);
+        buf.extend_from_slice(if last { b"\r\n0\r\n\r\n" } else { b"\r\n" });
+        write_all_deadline(stream, &buf, WRITE_TIMEOUT).await
+    }
 }
 
 pub async fn write_simple_error<S: AsyncWrite + Unpin>(

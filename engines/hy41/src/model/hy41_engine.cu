@@ -735,6 +735,11 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
                  cfg_.rank, cfg_.world_size, weights_.gpu_bytes() / double(1ULL << 30),
                  max_seq, free_b / double(1ULL << 30), tot_b / double(1ULL << 30),
                  has_dfly2() ? "ON" : "OFF");
+    const int* owner = ws_->eng_owner;
+    if (cfg_.rank == 0 && cfg_.enable_engram && std::find(owner, owner + kNumEngramLayers, -2) != owner + kNumEngramLayers) {
+        std::fprintf(stderr, "[hy41_engine] WARNING: running WITHOUT all four Engram tables (engram_L*.bin). Replies are much worse and tool calls "
+                             "often fail. Pass their folder with --engram-dir, or use --no-engram to run without them on purpose.\n");
+    }
     return true;
 }
 
