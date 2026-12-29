@@ -286,7 +286,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let model = state.openai_model_name();
     let cmpl_id = format!("chatcmpl-ds41-{req_id}");
 
-    let mut parser = StreamingDsmlParser::for_prompt(&encoded);
+    let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
     if !want_stream {
         match collect_generation(
             state,

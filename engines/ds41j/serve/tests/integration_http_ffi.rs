@@ -1251,6 +1251,76 @@ fn test_request_ids_are_not_reused_after_a_restart() {
 }
 
 #[tokio::test]
+async fn test_named_tool_skips_other_calls_in_the_same_block() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let other = r#"<｜DSML｜ invoke name="list"><｜DSML｜ parameter name="path" string="true">folder</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+    let read = r#"<｜DSML｜ invoke name="read"><｜DSML｜ parameter name="path" string="true">note</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+    let together = tok.encode_with_specials(&format!(
+        "Checking.</think>Opening the note.\n<｜DSML｜ calls>\n{other}\n{read}\n</｜DSML｜ calls>"
+    ));
+    let alone = tok.encode_with_specials(&format!("</think><｜DSML｜ calls>{other}</｜DSML｜ calls>"));
+    let backend = ScriptedBackend::new(Vec::new(), true);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let messages = json!([{"role":"user","content":"Read the note"}]);
+    let schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
+    let names = ["list", "read"];
+    let chat_tools = names.map(|name| json!({"type":"function","function":{"name":name,"parameters":schema}}));
+    let flat = names.map(|name| json!({"type":"function","name":name,"parameters":schema}));
+    let tools = names.map(|name| json!({"name":name,"input_schema":schema}));
+    let chat = json!({"messages":messages, "tools":chat_tools,
+                      "tool_choice":{"type":"function","function":{"name":"read"}}});
+    let responses = json!({"input":messages, "tools":flat, "tool_choice":{"type":"function","name":"read"}});
+    let anthropic = json!({"messages":messages, "tools":tools, "max_tokens":512,
+                           "tool_choice":{"type":"tool","name":"read"}});
+    let mut wrong = Vec::new();
+    for (path, mut req) in [("/v1/chat/completions", chat), ("/v1/responses", responses), ("/v1/messages", anthropic)] {
+        for named in [true, false] {
+            if !named {
+                req.as_object_mut().unwrap().remove("tool_choice");
+            }
+            for stream in [false, true] {
+                req["stream"] = json!(stream);
+                backend.inner.lock().unwrap().planned_tokens = together.clone();
+                let (code, _, body) = post_json(&st, path, &req, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert!(body.contains(r#""name":"read""#), "{path} stream={stream}");
+                if body.contains(r#""name":"list""#) == named {
+                    wrong.push((path, stream, named));
+                    continue;
+                }
+                if named && stream && path == "/v1/chat/completions" {
+                    let mut args = String::new();
+                    for data in body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+                        let frame: Value = serde_json::from_str(data).unwrap();
+                        let call = &frame["choices"][0]["delta"]["tool_calls"][0];
+                        if !call.is_null() {
+                            assert_eq!(call["index"], 0);
+                            args.push_str(call["function"]["arguments"].as_str().unwrap());
+                        }
+                    }
+                    assert_eq!(args, r#"{"path":"note"}"#);
+                }
+                if named {
+                    backend.inner.lock().unwrap().planned_tokens = alone.clone();
+                    let (code, _, text) = post_json(&st, path, &req, "").await;
+                    assert_eq!(code, 200);
+                    assert!(!text.contains(r#""name":"list""#) && text.contains("folder"), "{path} stream={stream}");
+                    let end = match path {
+                        "/v1/chat/completions" => r#""finish_reason":"stop""#,
+                        "/v1/messages" => r#""stop_reason":"end_turn""#,
+                        _ => r#""status":"completed""#,
+                    };
+                    assert!(text.contains(end), "{path} stream={stream}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected calls (path, stream, named): {wrong:?}");
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_streamed_responses_only_replay_closed_calls() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = ScriptedBackend::new(Vec::new(), false);
