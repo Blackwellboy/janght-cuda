@@ -58,10 +58,21 @@ from transformers import AutoTokenizer  # noqa: E402
 
 MAX_REQUEST_BYTES = 32 << 20  # as in janght-serve
 
+
+def _atem_body(end: str) -> str:
+    # Consume a parameter as a whole, including literal end tags in its
+    # value. An unfinished parameter cannot fall back to ordinary text
+    # inside a match, which would turn it into a call without arguments.
+    value = r'[^<]*(?:<(?!/atem:parameter>)[^<]*)*'
+    param = rf'<atem:parameter\s+name="[^"]+"[^>]*>{value}</atem:parameter>'
+    other = rf'<(?!atem:parameter\b|/{end}>)'
+    return rf'[^<]*(?:(?:{param}|{other})[^<]*)*'
+
+
 _RE_INVOKE = re.compile(
-    r'<atem:invoke\s+name="([^"]+)"[^>]*>(.*?)</atem:invoke>',
-    re.DOTALL,
+    r'<atem:invoke\s+name="([^"]+)"[^>]*>(' + _atem_body("atem:invoke") + r')</atem:invoke>'
 )
+_RE_INLINE = re.compile(_atem_body("atem:function_calls") + r'</atem:function_calls>')
 _RE_PARAM = re.compile(
     r'<atem:parameter\s+name="([^"]+)"[^>]*>(.*?)</atem:parameter>',
     re.DOTALL,
@@ -327,11 +338,12 @@ class MuseChannelParser:
                 break
             if start:
                 events.append(("text", chunk[:start]))
-            end = chunk.find(closing, start + len(opening))
-            if end < 0:
+            body = start + len(opening)
+            block = _RE_INLINE.match(chunk, body) if closing in chunk else None
+            if not block:
                 self._inline_atem_buf = chunk[start:]
                 break
-            end += len(closing)
+            end = block.end()
             events.extend(self._calls_and_rest(chunk[start:end], ""))
             chunk = chunk[end:]
         return events
