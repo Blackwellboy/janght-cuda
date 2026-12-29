@@ -1468,6 +1468,10 @@ async fn test_streamed_messages_around_a_tool_call_have_distinct_ids() {
     let output = &response["output"];
     assert_eq!(output[1]["content"][0]["text"], "Looking it up.");
     assert_eq!(output[2]["type"], "function_call");
+    let done = events.iter().find(|e| e["type"] == "response.function_call_arguments.done").unwrap();
+    assert_eq!(done["name"], "stock");
+    assert_eq!(done["item_id"], output[2]["id"]);
+    assert_eq!(done["arguments"], output[2]["arguments"]);
     assert_eq!(output[3]["content"][0]["text"], "One moment.");
     assert_ne!(output[1]["id"], output[3]["id"]);
     for i in [1, 3] {
