@@ -80,7 +80,7 @@ _RE_PARAM = re.compile(
 _RE_TO_HDR = re.compile(r"(?:^|\s)to=([^\s<]+)")
 
 
-def _schema_types(schema: Any) -> set:
+def _schema_types(schema: Any, root: Optional[Dict[str, Any]] = None, seen: Optional[set] = None) -> set:
     """JSON types a parameter schema allows, also for `"type": [..]` and `anyOf` / `oneOf` (optional fields)."""
     if not isinstance(schema, dict):
         return set()
@@ -89,14 +89,26 @@ def _schema_types(schema: Any) -> set:
         return {"string"}
     t = schema.get("type")
     types = {t} if isinstance(t, str) else set(t) if isinstance(t, list) else set()
+    seen = set() if seen is None else seen
     for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
-        types |= _schema_types(sub) or {"any"}
+        ref = sub.get("$ref") if root and isinstance(sub, dict) else None
+        if isinstance(ref, str):
+            target = _tool_schema(sub, root)
+            if target is not sub:  # a choice with a type of its own is used as it is
+                if ref in seen:  # its types are already in the union
+                    continue
+                seen.add(ref)
+                sub = target
+        sub_types = _schema_types(sub, root, seen)
+        if not sub_types and isinstance(sub, dict) and (sub.get("anyOf") or sub.get("oneOf")):
+            continue  # all its references were counted elsewhere in this union
+        types |= sub_types or {"any"}
     return types
 
 
-def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any:
+def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None, root: Optional[Dict[str, Any]] = None) -> Any:
     val = raw
-    types = _schema_types(schema)
+    types = _schema_types(schema, root)
     if "null" in types and raw.strip() == "null":
         return None
     types.discard("null")
@@ -212,7 +224,7 @@ def parse_atem_calls(
         for pm in _RE_PARAM.finditer(inner):
             pname = html.unescape(pm.group(1))
             pval = pm.group(2)
-            args[pname] = _coerce_atem_value(pval, props.get(pname, extra))
+            args[pname] = _coerce_atem_value(pval, props.get(pname, extra), root)
         calls.append({"name": fn_name, "arguments": args, "span": m.span()})
     if not calls and fallback_name and body.strip():
         # Graceful fallback if model emitted raw JSON body under `to=<fn>`

@@ -569,6 +569,40 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         values["area"] = "123"
         self.check_tool_arguments(values, params, dict(values, count=3))
 
+    def test_optional_referenced_tool_arguments(self):
+        code, null = {"$ref": "#/$defs/Code"}, {"type": "null"}
+        params = {"type": "object", "$defs": {
+            "Code": {"type": "string", "enum": ["123", "true"]},
+            "Place": {"type": "object", "properties": {"zip": {"type": "string"}}},
+            "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, code]}},
+            "properties": {
+                "code": {"anyOf": [code, null]}, "label": {"oneOf": [null, code]}, "none": {"anyOf": [code, null]},
+                "place": {"anyOf": [{"$ref": "#/$defs/Place"}, null]}, "loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, null]},
+                "missing": {"anyOf": [{"$ref": "#/$defs/Missing"}, null]},
+                "typed": {"anyOf": [{"type": "null", "$ref": "#/$defs/Code"}, {"type": "string", "$ref": "#/$defs/Code"}]},
+                "count": {"type": "integer"}}}
+        values = {"code": "123", "label": "true", "none": "null", "place": '{"zip": "123"}',
+                  "loop": "123", "missing": "5", "typed": "123", "count": "7"}
+        self.check_tool_arguments(values, params, dict(values, none=None, place={"zip": "123"}, missing=5, count=7))
+
+    def test_shared_tool_argument_choices(self):
+        def ref(name):
+            return {"$ref": "#/$defs/" + name}
+
+        null = {"type": "null"}
+        params = {"type": "object", "$defs": {
+            "Code": {"enum": ["123", "true"]}, "Tag": {"enum": ["on", "off"]},
+            "All": {"anyOf": [ref("Code"), ref("Tag"), {"enum": ["old"]}]},
+            "Current": {"oneOf": [ref("Code"), ref("Tag")]},
+            "A": {"anyOf": [ref("B"), ref("Code")]}, "B": {"anyOf": [ref("A")]}},
+            "properties": {
+                "code": {"anyOf": [ref("All"), ref("Current"), null]},
+                "other": {"anyOf": [ref("Current"), ref("All"), null]},
+                "loop": {"anyOf": [ref("A"), null]},
+                "free": {"anyOf": [ref("Code"), {}]}}}
+        values = {"code": "123", "other": "123", "loop": "true", "free": "7"}
+        self.check_tool_arguments(values, params, dict(values, free=7))
+
     def check_tool_arguments(self, values, params, expected):
         tool = {"type": "function", "name": "lookup", "parameters": params}
         fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
