@@ -108,6 +108,38 @@ class RequestParams(FrontEndCase):
             with self.subTest(path=path, body="not an object"):
                 self.assertEqual(self.post(path, [body])[0], 400)
 
+    def test_wrong_requests_get_a_400(self):
+        nan = float("nan")
+        every = [(k, v) for k in ("max_tokens", "max_completion_tokens", "max_output_tokens") for v in (1.5, True, -5, "many", [9])]
+        every += [("temperature", v) for v in (-1, nan, float("inf"), True, [1])]
+        every += [("top_p", 1.5), ("top_p", -0.1), ("top_p", nan), ("min_p", 2), ("top_k", 1.5), ("top_k", -2)]
+        every += [("stop", [5]), ("stop", 5), ("stop", {}), ("stop_sequences", 5), ("stop_sequences", ["a", None]), ("stream", "false")]
+        messages = [("messages", "hi"), ("messages", ["hi"]), ("messages", {"role": "user"}), ("tools", "get"), ("tools", ["get"]),
+                    ("messages", [{"role": "user", "content": ["hi"]}])]
+        for path, body in {**PATHS, "/v1/responses": {"input": "hi"}}.items():
+            for key, value in every + (messages if path == "/v1/messages" else []):
+                for stream in (False, True):
+                    with self.subTest(path=path, stream=stream, key=key, value=value):
+                        status, raw = self.post(path, {**body, "stream": stream, key: value})
+                        self.assertEqual(status, 400, raw)
+                        self.assertIn(key, json.loads(raw)["error"]["message"])
+
+        for body in ({}, {"prompt": None}, {"prompt": {"text": "hi"}}, {"prompt": 5}):
+            self.assertEqual(self.post("/v1/completions", body)[0], 400)
+
+    def test_good_values_are_kept(self):
+        for path, body in {**PATHS, "/v1/responses": {"input": "hi"}}.items():
+            for key, value, used in (("max_tokens", 16.0, 16), ("max_tokens", "16", 16), ("temperature", 0, 0), ("temperature", 3, 3),
+                                     ("top_p", 0, 0), ("top_p", 1, 1), ("top_k", -1, -1), ("top_k", 0, 0), ("seed", -1, -1)):
+                with self.subTest(path=path, key=key, value=value):
+                    self.assertEqual(self.post(path, {**body, key: value})[0], 200)
+                    self.assertEqual(self.payload[key], used)
+        # One stop string is one stop string, not a list of letters.
+        self.TOKENS = [SPECIAL["<|message|>"], *b"one END two", SPECIAL["<|eot|>"]]
+        for stops in ("END", ["END"]):
+            status, raw = self.post("/v1/messages", {**CHAT, "stop_sequences": stops})
+            self.assertEqual((status, json.loads(raw)["content"][0]["text"]), (200, "one "), raw)
+
     def test_one_choice_per_prompt(self):
         for path in ("/v1/chat/completions", "/v1/completions"):
             for stream in (False, True):
