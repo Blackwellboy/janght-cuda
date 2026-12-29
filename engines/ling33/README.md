@@ -76,9 +76,12 @@ cmake --build build -j
   --dspark ~/models/Ling-3.3-flash-dspark/draft_model.safetensors \
   --out ~/packs/ling33_janght30_tp2 --tp 2
 
-# Or atomically replace/upgrade only the DSpark tail in an existing pack:
-./build/ling33_pack --replace-dspark ~/models/Ling-3.3-flash-dspark/draft_model.safetensors \
-  --out ~/packs/ling33_janght30_tp2 --tp 2
+# Or replace only the DSpark tail in an existing pack, one rank file at a time
+# (stop the server first, then copy the updated rank1.ling33 to the second Spark):
+./build/ling33_pack --replace-dspark ~/packs/ling33_janght30_tp2/rank0.ling33 \
+  --dspark ~/models/Ling-3.3-flash-dspark/draft_model.safetensors
+./build/ling33_pack --replace-dspark ~/packs/ling33_janght30_tp2/rank1.ling33 \
+  --dspark ~/models/Ling-3.3-flash-dspark/draft_model.safetensors
 ```
 
 ### 3. Serve (`1×` or `2×` DGX Spark)

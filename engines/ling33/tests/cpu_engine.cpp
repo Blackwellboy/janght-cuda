@@ -374,6 +374,47 @@ static void saved_chats() {
     }
 }
 
+// With little free memory, a new chat doesn't push out the others for nothing.
+static void crowded_chats() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    constexpr size_t GiB = 1ULL << 30;
+    for (int world : {1, 2}) {
+        std::thread second([&] {
+            if (world == 1) return;
+            t_rank = 1; // this Spark has plenty, so the first one's smaller figure must count on both
+            Ling33Engine e;
+            e.init(config(1, 2, 256, 8));
+            e.run_worker_loop();
+        });
+        t_free = 5 * GiB;
+        Ling33Engine e;
+        e.init(config(0, world, 256, 8));
+        auto cached = [&](int n, int seed) {
+            std::vector<int32_t> out;
+            SamplingParams sp;
+            sp.temperature = 0.0f; sp.max_tokens = 4; sp.use_dspark = false;
+            StepTiming t;
+            e.generate(words(n, seed), sp, out, &t);
+            return t.cached_tokens > 0;
+        };
+        cached(200, 70);
+        cached(200, 71);
+        check(cached(200, 70) && cached(200, 71), "with 5 GiB free, two chats stay saved");
+        t_free = 4 * GiB + (3ULL << 20);
+        cached(7000, 72);
+        check(!cached(7000, 72), "a chat that doesn't fit isn't saved");
+        check(cached(200, 70) && cached(200, 71), "and the saved ones stay");
+        t_free = GiB;
+        cached(200, 73);
+        t_free = 5 * GiB;
+        check(!cached(200, 70) && !cached(200, 71), "when memory runs out, saved chats are given back");
+        t_free = 100 * GiB;
+        e.stop_workers();
+        second.join();
+    }
+}
+
 // Nothing that was read before is read again: a whole prompt, or the system prompt of another chat.
 static void prompt_reuse() {
     std::vector<uint64_t> drafts;
@@ -598,17 +639,40 @@ static void joined_chat() {
     }
 }
 
+// LING33_MAX_BATCH set on one Spark only: both must start with the same number of chats.
+static void uneven_batch() {
+    for (auto [head, peer] : {std::pair{1, 0}, {0, 1}, {3, 5}}) {
+        auto cfg = [&, h = head, p = peer](int rank) {
+            auto c = config(rank, 2, 256, 0);
+            c.max_batch = rank ? p : h;
+            return c;
+        };
+        int peer_slots = -1;
+        std::thread second([&] {
+            t_rank = 1;
+            Ling33Engine e;
+            if (e.init(cfg(1))) peer_slots = e.max_batch_size();
+        });
+        Ling33Engine e;
+        const bool up = e.init(cfg(0));
+        second.join();
+        check(up && peer_slots == e.max_batch_size() && peer_slots == (head && peer ? std::min(head, peer) : 1), "both Sparks keep the smaller number of chats");
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
     else if (name == "full-slot") full_slot();
     else if (name == "long-read") long_read();
     else if (name == "saved-chats") saved_chats();
+    else if (name == "crowded-chats") crowded_chats();
     else if (name == "copy") copy();
     else if (name == "prompt-reuse") prompt_reuse();
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
     else if (name == "joined-chat") joined_chat();
+    else if (name == "uneven-batch") uneven_batch();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

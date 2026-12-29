@@ -314,6 +314,12 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
         }
         if (req_batch <= 0) req_batch = (cfg_.world_size >= 2) ? 8 : 4;
         req_batch = std::max(1, std::min(req_batch, 8));
+        if (cfg_.world_size > 1) {
+            // LING33_MAX_BATCH can be set on one Spark only: take the smaller number, or the ranks wait for different messages.
+            int32_t mine_b = req_batch, peer_b = mine_b;
+            comm_.exchange_small(&mine_b, &peer_b, sizeof(mine_b));
+            req_batch = std::max(1, std::min(mine_b, peer_b));
+        }
 
         batch_slot_ctx_ = std::min(cfg_.max_seq_len, std::max(1024, cfg_.batch_slot_ctx));
         const int b_blks = (batch_slot_ctx_ + kIdxCompressRatio - 1) / kIdxCompressRatio + 4;
@@ -1204,9 +1210,15 @@ void Ling33Engine::save_checkpoint_current(const float* last_logits_opt) {
         comm_.exchange_small(&mine, &peer, sizeof(mine));
         return static_cast<size_t>(std::min(mine, peer));
     };
-    size_t free_b = shared_free();
+    size_t free_b = shared_free(), saved_b = 0;
+    for (const auto& ck : checkpoints_) saved_b += ck.bytes;
+    // Only drop chats for this one if it then fits, and only down to 4 GiB if 6 GiB is out of reach.
+    // If it can't fit, drop chats only to get 4 GiB free again.
+    const size_t most = free_b + saved_b;
+    const bool fits   = most >= total + (4ULL << 30);
+    const size_t need = !fits ? (4ULL << 30) : total + (most >= total + (6ULL << 30) ? (6ULL << 30) : (4ULL << 30));
     while (!checkpoints_.empty() &&
-           (static_cast<int>(checkpoints_.size()) >= cfg_.prefix_slots || free_b < total + (6ULL << 30))) {
+           ((fits && static_cast<int>(checkpoints_.size()) >= cfg_.prefix_slots) || free_b < need)) {
         auto victim = std::min_element(checkpoints_.begin(), checkpoints_.end(),
                                        [](const auto& a, const auto& b) { return a.lru_stamp < b.lru_stamp; });
         if (victim->d_blob) cudaFree(victim->d_blob);

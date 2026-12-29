@@ -131,6 +131,29 @@ struct JsonValue {
     bool is_array()  const noexcept { return type == Type::Array; }
     bool is_object() const noexcept { return type == Type::Object; }
 
+    // Types an enum item can have, as bits in the order of the names below.
+    static unsigned declared_types(const JsonValue* declared) {
+        static const char* const names[] = {"null", "boolean", "string", "number", "integer", "array", "object"};
+        if (!declared) return ~0u;
+        unsigned bits = 0;
+        auto add = [&](const JsonValue& t) {
+            size_t i = 0;
+            while (i < 7 && !(t.is_string() && t.str_val == names[i])) ++i;
+            bits |= i < 7 ? 1u << i : ~0u;
+        };
+        if (declared->is_array()) std::for_each(declared->arr_val.begin(), declared->arr_val.end(), add);
+        else add(*declared);
+        return bits ? bits : ~0u;
+    }
+
+    unsigned type_bits() const {
+        if (is_null())   return 1;
+        if (is_bool())   return 2;
+        if (is_string()) return 4;
+        if (is_number()) return std::trunc(double_val) == double_val ? 8 | 16 : 8;
+        return is_array() ? 32 : 64;
+    }
+
     const JsonValue* find(const std::string& key) const noexcept {
         if (type != Type::Object) return nullptr;
         for (const auto& kv : obj_val) {
@@ -924,7 +947,13 @@ private:
         if (const JsonValue* ev = schema.find("enum"); ev && ev->is_array()) {
             std::vector<std::string> lits;
             lits.reserve(ev->arr_val.size());
-            for (const auto& item : ev->arr_val) lits.push_back(item.to_json_literal());
+            unsigned types = JsonValue::declared_types(schema.find("type"));
+            // A schema whose type matches no choice still gets an answer from the list.
+            if (std::none_of(ev->arr_val.begin(), ev->arr_val.end(),
+                             [&](const auto& item) { return item.type_bits() & types; })) types = ~0u;
+            for (const auto& item : ev->arr_val) {
+                if (item.type_bits() & types) lits.push_back(item.to_json_literal());
+            }
             SchemaNode n;
             n.kind = NodeKind::LiteralSet;
             build_lit_trie(lits, n.lit_trie, n.lit_edges);

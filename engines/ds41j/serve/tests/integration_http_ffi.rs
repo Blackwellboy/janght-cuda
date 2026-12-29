@@ -86,6 +86,12 @@ fn write_test_glp_gguf(path: &std::path::Path, ver: u32, hook: &str, alpha: f32,
 }
 
 async fn dispatch_raw(state: &Arc<ServerState>, raw_http: &[u8]) -> (u16, String, String) {
+    let (status, hdr, wire) = dispatch_wire(state, raw_http).await;
+    let body = response_body(&hdr, &wire).expect("early EOF in HTTP response");
+    (status, hdr, body)
+}
+
+async fn dispatch_wire(state: &Arc<ServerState>, raw_http: &[u8]) -> (u16, String, String) {
     let (mut client, mut server) = UnixStream::pair().unwrap();
     let st = Arc::clone(state);
     let srv_task = tokio::spawn(async move {
@@ -117,6 +123,22 @@ async fn dispatch_raw(state: &Arc<ServerState>, raw_http: &[u8]) -> (u16, String
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     (status, hdr.to_string(), body.to_string())
+}
+
+fn response_body(hdr: &str, mut wire: &str) -> Option<String> {
+    if !hdr.contains("Transfer-Encoding: chunked") {
+        return Some(wire.to_string());
+    }
+    let mut out = String::new();
+    loop {
+        let (size, rest) = wire.split_once("\r\n")?;
+        let n = usize::from_str_radix(size, 16).ok()?;
+        out.push_str(rest.get(..n)?);
+        wire = rest.get(n..)?.strip_prefix("\r\n")?;
+        if n == 0 {
+            return wire.is_empty().then_some(out);
+        }
+    }
 }
 
 async fn post_json(state: &Arc<ServerState>, path: &str, body: &Value, extra_hdrs: &str) -> (u16, String, String) {
@@ -853,6 +875,58 @@ async fn test_live_sse_openai_and_anthropic_tools_empty_eos_stops_and_errors() {
 }
 
 #[tokio::test]
+async fn test_messages_delta_usage_matches_whole_reply() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(tok.encode_literal("OK"), true);
+    let drv = EngineDriver::spawn_with_tuning(backend, 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    for cache in [false, true] {
+        let mut req = json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 32});
+        if cache {
+            req["system"] = json!([{"type": "text", "text": "Be brief", "cache_control": {"type": "ephemeral"}}]);
+        }
+        let (code, _, body) = post_json(&st, "/v1/messages", &req, "").await;
+        assert_eq!(code, 200);
+        let whole: Value = serde_json::from_str(&body).unwrap();
+        assert!(whole["usage"]["input_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(whole["usage"]["cache_creation_input_tokens"].is_u64(), cache);
+        req["stream"] = json!(true);
+        let (code, _, stream) = post_json(&st, "/v1/messages", &req, "").await;
+        assert_eq!(code, 200);
+        let events: Vec<Value> = stream.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert_eq!(events[0]["message"]["usage"]["input_tokens"], whole["usage"]["input_tokens"]);
+        let delta = &events[events.len() - 2];
+        assert_eq!(delta["type"], "message_delta");
+        assert_eq!(delta["usage"], whole["usage"]);
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_eof_after_a_delta_is_not_a_complete_reply() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(tok.encode_literal("hello there"), true);
+    let drv = EngineDriver::spawn_with_tuning(backend, 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let body = r#"{"prompt":"hi","stream":true,"max_tokens":16}"#;
+    let req = format!("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let (code, hdr, wire) = dispatch_wire(&st, req.as_bytes()).await;
+    assert_eq!(code, 200);
+    let complete = response_body(&hdr, &wire).unwrap();
+    assert!(complete.ends_with("data: [DONE]\n\n"));
+
+    // Drop the socket after the first complete event, as at shutdown.
+    let delimiter = if hdr.contains("Transfer-Encoding: chunked") { "\n\n\r\n" } else { "\n\n" };
+    let first = wire.split_inclusive(delimiter).next().unwrap();
+    assert!(first.contains("\"finish_reason\":null"));
+    assert!(response_body(&hdr, first).is_none(), "accepted a partial answer");
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_non_streaming_disconnect_reaps_slot_promptly() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = ScriptedBackend::new(tok.encode_literal("hello"), true);
@@ -1174,6 +1248,76 @@ fn test_request_ids_are_not_reused_after_a_restart() {
     let after = first_id();
     assert!(after > before + 100_000, "call ids of an old chat come back: {before} then {after}");
     assert!(after < 1 << 53, "must stay exact in JavaScript numbers");
+}
+
+#[tokio::test]
+async fn test_named_tool_skips_other_calls_in_the_same_block() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let other = r#"<｜DSML｜ invoke name="list"><｜DSML｜ parameter name="path" string="true">folder</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+    let read = r#"<｜DSML｜ invoke name="read"><｜DSML｜ parameter name="path" string="true">note</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+    let together = tok.encode_with_specials(&format!(
+        "Checking.</think>Opening the note.\n<｜DSML｜ calls>\n{other}\n{read}\n</｜DSML｜ calls>"
+    ));
+    let alone = tok.encode_with_specials(&format!("</think><｜DSML｜ calls>{other}</｜DSML｜ calls>"));
+    let backend = ScriptedBackend::new(Vec::new(), true);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let messages = json!([{"role":"user","content":"Read the note"}]);
+    let schema = json!({"type":"object","properties":{"path":{"type":"string"}}});
+    let names = ["list", "read"];
+    let chat_tools = names.map(|name| json!({"type":"function","function":{"name":name,"parameters":schema}}));
+    let flat = names.map(|name| json!({"type":"function","name":name,"parameters":schema}));
+    let tools = names.map(|name| json!({"name":name,"input_schema":schema}));
+    let chat = json!({"messages":messages, "tools":chat_tools,
+                      "tool_choice":{"type":"function","function":{"name":"read"}}});
+    let responses = json!({"input":messages, "tools":flat, "tool_choice":{"type":"function","name":"read"}});
+    let anthropic = json!({"messages":messages, "tools":tools, "max_tokens":512,
+                           "tool_choice":{"type":"tool","name":"read"}});
+    let mut wrong = Vec::new();
+    for (path, mut req) in [("/v1/chat/completions", chat), ("/v1/responses", responses), ("/v1/messages", anthropic)] {
+        for named in [true, false] {
+            if !named {
+                req.as_object_mut().unwrap().remove("tool_choice");
+            }
+            for stream in [false, true] {
+                req["stream"] = json!(stream);
+                backend.inner.lock().unwrap().planned_tokens = together.clone();
+                let (code, _, body) = post_json(&st, path, &req, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert!(body.contains(r#""name":"read""#), "{path} stream={stream}");
+                if body.contains(r#""name":"list""#) == named {
+                    wrong.push((path, stream, named));
+                    continue;
+                }
+                if named && stream && path == "/v1/chat/completions" {
+                    let mut args = String::new();
+                    for data in body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]") {
+                        let frame: Value = serde_json::from_str(data).unwrap();
+                        let call = &frame["choices"][0]["delta"]["tool_calls"][0];
+                        if !call.is_null() {
+                            assert_eq!(call["index"], 0);
+                            args.push_str(call["function"]["arguments"].as_str().unwrap());
+                        }
+                    }
+                    assert_eq!(args, r#"{"path":"note"}"#);
+                }
+                if named {
+                    backend.inner.lock().unwrap().planned_tokens = alone.clone();
+                    let (code, _, text) = post_json(&st, path, &req, "").await;
+                    assert_eq!(code, 200);
+                    assert!(!text.contains(r#""name":"list""#) && text.contains("folder"), "{path} stream={stream}");
+                    let end = match path {
+                        "/v1/chat/completions" => r#""finish_reason":"stop""#,
+                        "/v1/messages" => r#""stop_reason":"end_turn""#,
+                        _ => r#""status":"completed""#,
+                    };
+                    assert!(text.contains(end), "{path} stream={stream}");
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "unexpected calls (path, stream, named): {wrong:?}");
+    drv.shutdown();
 }
 
 #[tokio::test]

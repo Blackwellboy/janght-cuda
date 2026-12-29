@@ -151,13 +151,13 @@ def parse_atem_calls(
             pname = html.unescape(pm.group(1))
             pval = pm.group(2)
             args[pname] = _coerce_atem_value(pval, props.get(pname))
-        calls.append({"name": fn_name, "arguments": args})
+        calls.append({"name": fn_name, "arguments": args, "span": m.span()})
     if not calls and fallback_name and body.strip():
         # Graceful fallback if model emitted raw JSON body under `to=<fn>`
         try:
             parsed = json.loads(body.strip())
             if isinstance(parsed, dict):
-                calls.append({"name": fallback_name, "arguments": parsed})
+                calls.append({"name": fallback_name, "arguments": parsed, "span": (0, len(body))})
         except Exception:
             pass
     return calls
@@ -207,6 +207,16 @@ def _tools_disabled(body: Dict[str, Any]) -> bool:
     return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
 
 
+def _named_tool(body: Dict[str, Any]) -> Optional[str]:
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
+        # Chat nests the name in function. Responses and Messages put it on the choice.
+        fn = choice.get("function", choice)
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            return fn["name"]
+    return None
+
+
 class MuseChannelParser:
     """
     Zero-latency token-ID-driven state machine for Muse-Glimmer output streams.
@@ -224,8 +234,10 @@ class MuseChannelParser:
         tool_schemas: Optional[Dict[str, Dict[str, Any]]] = None,
         *,
         allow_tools: bool = True,
+        named_tool: Optional[str] = None,
     ) -> None:
         self._allow_tools = allow_tools
+        self._named_tool = named_tool
         self._tok = tokenizer
         self._id_start = special_ids.get("start")
         self._id_message = special_ids.get("message")
@@ -287,10 +299,16 @@ class MuseChannelParser:
     def _calls_and_rest(self, raw: str, recipient: str) -> List[Tuple[str, Any]]:
         """The finished calls, then a call that never ended (cut off by the token limit, say) as text."""
         events: List[Tuple[str, Any]] = []
+        end = 0
         for tc in parse_atem_calls(raw, recipient, self._tool_schemas):
+            start, end = tc["span"]
+            if self._named_tool is not None and tc["name"] != self._named_tool:
+                # Keep the unwanted invocation as text, including in a mixed list.
+                events.append(("text", raw[start:end]))
+                continue
             call = {"id": f"call_{uuid.uuid4().hex[:12]}", "name": tc["name"], "arguments": tc["arguments"]}
             events.append(("tool_call", call))
-        rest = _RE_INVOKE.split(raw)[-1] if events else raw
+        rest = raw[end:]
         if rest.strip() and (not events or "<atem:invoke" in rest):
             events.append(("text", rest))
         return events
@@ -977,6 +995,16 @@ class _ReaderGone(Exception):
     pass
 
 
+class _BackendHTTPError(str):
+    """Keep the HTTP details for JSON replies and the existing text for streams."""
+
+    def __new__(cls, status: int, body: str):
+        error = super().__new__(cls, f"Backend HTTP {status}: {body}")
+        error.status = status
+        error.body = body
+        return error
+
+
 class MuseBackendClient:
     def __init__(self, host: str, port: int) -> None:
         self.host = host
@@ -1038,7 +1066,7 @@ class MuseBackendClient:
                 err_txt = resp.read().decode("utf-8", errors="replace")
                 self._dec_prefill()
                 waiting_first = False
-                yield ("error", f"Backend HTTP {resp.status}: {err_txt}")
+                yield ("error", _BackendHTTPError(resp.status, err_txt))
                 return
 
             while True:
@@ -1297,6 +1325,19 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _send_backend_error(self, message: str, *, anthropic: bool = False) -> None:
+        status, kind = 502, "api_error" if anthropic else "server_error"
+        if isinstance(message, _BackendHTTPError) and message.status == 400:
+            try:
+                body = json.loads(message.body)
+            except ValueError:
+                body = None
+            detail = body.get("error") if isinstance(body, dict) else None
+            if isinstance(detail, str) and detail.startswith("invalid response_format:"):
+                status, kind, message = 400, "invalid_request_error", detail
+        error = {"type": kind, "message": message}
+        self._send_json(status, {"type": "error", "error": error} if anthropic else {"error": error})
+
     def _new_sse_pacer(self) -> SmoothSsePacer:
         return SmoothSsePacer(self.state.sse_pace_ms, self.state.backend.get_active_prefills)
 
@@ -1316,9 +1357,13 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _begin_sse(self) -> None:
+        self._streaming = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        # Without a final chunk, EOF on shutdown looks like a finished reply.
+        if self.request_version == "HTTP/1.1":
+            self.send_header("Transfer-Encoding", "chunked")
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self._send_cors_headers()
@@ -1333,7 +1378,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 out += f"data: {data_obj}\n\n"
             else:
                 out += f"data: {json.dumps(data_obj, ensure_ascii=False, separators=(',', ':'))}\n\n"
-            self.wfile.write(out.encode("utf-8"))
+            data = out.encode("utf-8")
+            if self.request_version == "HTTP/1.1":
+                data = b"%x\r\n%s\r\n" % (len(data), data)
+                if data_obj == "[DONE]" or event in ("message_stop", "response.completed", "response.incomplete", "error"):
+                    data += b"0\r\n\r\n"
+            self.wfile.write(data)
             self.wfile.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1457,6 +1507,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "not_found"}})
 
+    _streaming = False
     _sent_prefix = False
 
     def _check_reader(self, backend=None) -> None:
@@ -1477,11 +1528,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             if flags & (select.POLLERR | select.POLLHUP):
                 raise _ReaderGone
             if flags & select.POLLIN:
-                # FIN also means shutdown(SHUT_WR). Probe with the first byte of
-                # the eventual status line. Only a lost reader resets the socket.
+                # FIN also means shutdown(SHUT_WR). Probe once with an SSE comment
+                # or the first byte of the status line. Only a lost reader resets.
                 try:
                     if not self.connection.recv(1, socket.MSG_PEEK):
-                        self.wfile.write(b"H")
+                        probe = b":\n\n" if self.request_version != "HTTP/1.1" else b"3\r\n:\n\n\r\n"
+                        self.wfile.write(probe if self._streaming else b"H")
                         self._sent_prefix = True
                 except OSError:
                     raise _ReaderGone from None
@@ -1511,6 +1563,19 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         if _tools_disabled(body):
             body.pop("tools", None)
+        elif path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+            name = _named_tool(body)
+            if name is not None:
+                tools = body.get("tools", [])
+                selected = []
+                for tool in tools if isinstance(tools, list) else []:
+                    if not isinstance(tool, dict) or (path == "/v1/responses" and tool.get("type") != "function"):
+                        continue
+                    fn = tool.get("function", tool)
+                    if isinstance(fn, dict) and fn.get("name") == name:
+                        selected.append(tool)
+                # Without a match the model gets no tools and answers with text.
+                body["tools"] = selected
 
         if path == "/v1/chat/completions":
             self._handle_openai_chat(body)
@@ -1598,7 +1663,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, response_format=resp_fmt, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body))
+                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
 
         if not stream:
             content_parts: List[str] = []
@@ -1611,7 +1676,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -1774,7 +1839,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stopped_by_seq = stop_filter.matched_stop is not None
             return not stopped_by_seq
 
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         client_ok = True
         for kind, val in gen:
             if kind == "error":
@@ -1896,7 +1961,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -1954,7 +2019,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         stop_filter = StopStringFilter(stops)
         pacer = self._new_sse_pacer()
         stopped_by_seq = False
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
@@ -2077,7 +2142,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body))
+                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
 
         def function_call_item(tc: Dict[str, Any]) -> Dict[str, Any]:
             return {
@@ -2187,7 +2252,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"error": {"message": val, "type": "server_error"}})
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -2299,7 +2364,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     tool_calls.append(ev_val)
             return True
 
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         client_ok = True
         for kind, val in gen:
             if kind == "error":
@@ -2414,7 +2479,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body))
+                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
 
         if not stream:
             parts: List[Tuple[str, Any]] = []
@@ -2436,7 +2501,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_json(502, {"type": "error", "error": {"type": "api_error", "message": val}})
+                    self._send_backend_error(val, anthropic=True)
                     return
                 if kind == "stats":
                     stats = val
@@ -2596,7 +2661,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             stopped_by_seq = matched_stop is not None
             return not stopped_by_seq
 
-        gen = self.state.backend.stream_tokens(payload)
+        gen = self.state.backend.stream_tokens(payload, self._check_reader)
         client_ok = True
         for kind, val in gen:
             if kind == "error":

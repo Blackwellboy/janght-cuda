@@ -1,6 +1,8 @@
 """When the engine fails, the client must hear of it, not get an empty or half answer that looks finished."""
+import http.client
 import json
 import os
+import time
 
 from cpu_server import EOS, THINK_END, Server, run
 
@@ -30,6 +32,42 @@ def test_before_the_first_token():
 
 def test_in_the_middle():
     check(4)
+
+
+def test_shutdown_mid_reply():
+    for path in PATHS:
+        for stream in False, True:
+            with Server([THINK_END, *b"answer" * 30, EOS], delay_ms=15) as s:
+                c = http.client.HTTPConnection("localhost", s.port, timeout=5)
+                try:
+                    c.request("POST", path, json.dumps(dict(ASK, stream=stream)))
+                    if stream:
+                        r = c.getresponse()
+                        # Wait for actual answer text, past any opening events.
+                        while True:
+                            line = r.readline()
+                            assert line, path
+                            if b'"a"' in line:
+                                break
+                    else:
+                        for _ in range(200):
+                            if s.prompts_file.stat().st_size:
+                                break
+                            time.sleep(.01)
+                        assert s.prompts_file.stat().st_size
+                    s.proc.terminate()
+                    if stream:
+                        tail = r.read()
+                        assert b"event: error\ndata: " in tail and b"server_shutdown" in tail, (path, tail)
+                        for end in (b"[DONE]", b"message_stop", b"response.completed", b"response.incomplete"):
+                            assert end not in tail, (path, tail)
+                    else:
+                        r = c.getresponse()
+                        assert r.status == 503 and json.loads(r.read())["error"]["code"] == "server_shutdown", path
+                    assert s.proc.wait(timeout=5) == 0
+                finally:
+                    c.close()
+
 
 if __name__ == "__main__":
     run(globals())

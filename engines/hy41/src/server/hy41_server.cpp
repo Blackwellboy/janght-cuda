@@ -158,6 +158,7 @@ static const char* http_status_text(int status) noexcept {
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
         default:  return "OK";
     }
 }
@@ -1209,15 +1210,23 @@ static void handle_client(int cfd, ServerState& st) {
     // Track active/queued prefill for the Smooth SSE Token Pacer (HY41_SSE_PACE_MS)
     PrefillGuard pf_guard(st.active_prefills);
     std::lock_guard<std::mutex> lk(st.eng_mu);
-    if (g_stop.load() || (!stream && client_gone(cfd))) return; // left while waiting for its turn
+    static const std::string kShutdown =
+        R"({"type":"error","error":{"type":"api_error","code":"server_shutdown","message":"Server is shutting down. Please retry."}})";
+    if (g_stop.load()) {
+        send_http(cfd, 503, "application/json", kShutdown);
+        return;
+    }
+    if (!stream && client_gone(cfd)) return; // left while waiting for its turn
     struct FdGuard {
         std::atomic<int>& f;
         ~FdGuard() { f.store(-1); }
     } fg{st.eng_fd};
     st.eng_fd.store(cfd);
-    bool cancelled = false;
+    bool interrupted = false, cancelled = false;
     sp.cancel_prefill = [&] {
-        cancelled = g_stop.load() || (stream ? stream_client_gone(cfd) : client_gone(cfd));
+        interrupted = g_stop.load();
+        if (interrupted) return true;
+        cancelled = stream ? stream_client_gone(cfd) : client_gone(cfd);
         return cancelled;
     };
 
@@ -1280,6 +1289,18 @@ static void handle_client(int cfd, ServerState& st) {
     static const std::string kEngineError =
         "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"engine_error\",\"message\":\"The engine failed, see the server log\"}}";
     bool engine_ok = true;
+    // generate() can succeed even when our callback stops it. Keep a real
+    // end token, token limit or stop sequence distinct from a shutdown.
+    auto generate = [&](auto on_token) {
+        return st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) {
+            pf_guard.mark_done();
+            if (!on_token(tid)) return false;
+            if (tid == kEosTokId || (sp.max_tokens > 0 && static_cast<int>(out_ids.size()) >= sp.max_tokens))
+                return true;
+            interrupted = g_stop.load();
+            return !interrupted;
+        });
+    };
 
     if (stream) {
         send_sse_headers(cfd);
@@ -1405,10 +1426,8 @@ static void handle_client(int cfd, ServerState& st) {
             return emit_piece(finished, is_think_piece);
         };
 
-        engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
-            // Token 0 arrived: prefill is complete!
-            pf_guard.mark_done();
-            if (g_stop.load() || stream_lost) return false;
+        engine_ok = generate([&](int32_t tid) -> bool {
+            if (stream_lost) return false;
             // Responses sends no reasoning deltas. On EOF, confirm with an SSE comment
             // so a client that closed only its writing side can still read the answer.
             if (is_resp && in_think && out_ids.size() % 8 == 1 && client_gone(cfd) &&
@@ -1459,6 +1478,10 @@ static void handle_client(int cfd, ServerState& st) {
         });
         pf_guard.mark_done();
         if (stream_lost || cancelled) return; // Do not save a partial answer for the next turn.
+        if (interrupted) {
+            pacer.emit_terminal("event: error\ndata: " + kShutdown + "\n\n", raw_send);
+            return;
+        }
 
         if (!stop_filter.triggered) {
             std::string tail;
@@ -1495,8 +1518,8 @@ static void handle_client(int cfd, ServerState& st) {
             const std::string stop_seq_json = stopped_by_seq ? ("\"" + json_escape(stop_filter.matched) + "\"") : "null";
             std::string end_ev = (message_tools ? blocks.data : block_stop()) +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
-                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json + "},\"usage\":{\"output_tokens\":" +
-                                 std::to_string(out_ids.size()) + "}}\n\n"
+                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json + "},\"usage\":{\"input_tokens\":" +
+                                 std::to_string(prompt_ids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
         } else if (response_tools) {
@@ -1544,9 +1567,8 @@ static void handle_client(int cfd, ServerState& st) {
         // reply for a tag would split quoted text, even with thinking off.
         ParsedOutput parsed;
         bool in_think = thinking;
-        engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
-            pf_guard.mark_done();
-            if (g_stop.load() || client_gone(cfd)) return false;
+        engine_ok = generate([&](int32_t tid) -> bool {
+            if (client_gone(cfd)) return false;
             if (tid == kEosTokId) return true;
             const auto piece = st.tok.decode_token(tid);
             if (!in_think) return stop_filter.feed(piece, parsed.content);
@@ -1561,6 +1583,10 @@ static void handle_client(int cfd, ServerState& st) {
         stop_filter.flush(parsed.content);
         pf_guard.mark_done();
         if (cancelled) return;
+        if (interrupted) {
+            send_http(cfd, 503, "application/json", kShutdown);
+            return;
+        }
         if (!engine_ok) {
             send_http(cfd, 500, "application/json", kEngineError);
             return;
@@ -1697,7 +1723,11 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
     // If that takes over 2 s, the reply may be stuck in send() to a client that stopped reading: end that connection.
     for (int w = 0; !state.eng_mu.try_lock(); ++w) {
         const int fd = w >= 200 ? state.eng_fd.load() : -1;
-        if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+        if (fd >= 0) {
+            // A slow prefill still needs its socket to report the interruption.
+            pollfd p{fd, POLLOUT, 0};
+            if (::poll(&p, 1, 0) == 0) ::shutdown(fd, SHUT_RDWR);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     state.eng_mu.unlock();

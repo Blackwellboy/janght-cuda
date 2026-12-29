@@ -29,6 +29,7 @@ struct ChatTools {
     std::unordered_map<std::string, Value> offered;
     std::string signatures, response_functions, response_choice;
     bool parallel = true;
+    bool restrict_names = false;
 
     bool active() const { return !offered.empty(); }
 
@@ -64,6 +65,7 @@ struct ChatTools {
             else if (mode.str_val != "auto") return "Expected tool_choice none, auto, required or a named function";
         }
 
+        restrict_names = !named.empty() || !allowed.empty();
         Value list;
         if (!raw.empty() && (!json_fsm::parse_json(raw, list) || !(list.is_array() || list.is_null())))
             return "tools must be an array";
@@ -118,6 +120,7 @@ struct ChatTools {
         } else if (!kind.empty() && kind != "auto" && kind != "any") {
             return "Expected tool_choice auto, any, tool or none";
         }
+        restrict_names = !named.empty();
         if (!json_fsm::parse_json(raw, list)) return "Invalid tools";
         for (const auto& tool : list.arr_val) {
             const auto* name = tool.find("name");
@@ -346,6 +349,8 @@ struct ChatTools {
                 args += "\"" + json_fsm::json_escape_str(key) + "\":" + arg_json(params, key, value);
             }
             if (!eat(last)) return;
+            // Read past an unselected call so a later selected one still reaches the client.
+            if (restrict_names && fn == offered.end()) continue;
             calls.push_back({name, args + "}"});
         }
     }

@@ -32,9 +32,12 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -60,6 +63,7 @@ struct StoredResponse {
     std::string status = "completed";
     int prompt_tokens = 0;
     int completion_tokens = 0;
+    size_t bytes = 0;
 };
 
 static bool client_gone(int fd) {
@@ -137,8 +141,48 @@ static bool resolve_enable_thinking(const JsonValue& req, bool default_on) {
 }
 
 static std::mutex g_engine_mu;
+// A saved response includes a copy of the conversation so far. Bound both
+// the number of conversations and their approximate size, as in hy41.
 static std::mutex g_resp_mu;
-static std::unordered_map<std::string, StoredResponse> g_responses;
+static std::list<std::shared_ptr<const StoredResponse>> g_responses;
+static size_t g_response_bytes = 0;
+
+static void save_response(const std::string& id, StoredResponse r) {
+    r.id = id;
+    constexpr size_t max_bytes = 32 * 1024 * 1024;
+    r.bytes = sizeof(r) + r.id.size() + r.model.size() + r.serialized.size() +
+              r.output_text.size() + r.reasoning_text.size() + r.status.size() +
+              r.history.capacity() * sizeof(Tokenizer::ChatMessage);
+    for (const auto& m : r.history) {
+        r.bytes += m.role.size() + m.content.size() + m.reasoning_content.size() +
+                   m.tool_calls_raw.size() + m.result_id.size() + m.call_ids.capacity() * sizeof(std::string);
+        for (const auto& id : m.call_ids) r.bytes += id.size();
+    }
+    if (r.bytes > max_bytes) return;
+    std::lock_guard<std::mutex> lk(g_resp_mu);
+    while (g_responses.size() >= 256 || g_response_bytes + r.bytes > max_bytes) {
+        g_response_bytes -= g_responses.back()->bytes;
+        g_responses.pop_back();
+    }
+    g_response_bytes += r.bytes;
+    g_responses.push_front(std::make_shared<StoredResponse>(std::move(r)));
+}
+
+// Hold the entry, not the store lock, while sending it to a client.
+static std::shared_ptr<const StoredResponse> find_response(const std::string& id, bool erase = false) {
+    std::lock_guard<std::mutex> lk(g_resp_mu);
+    auto it = std::find_if(g_responses.begin(), g_responses.end(), [&](const auto& r) { return r->id == id; });
+    if (it == g_responses.end()) return {};
+    auto response = *it;
+    if (erase) {
+        g_response_bytes -= response->bytes;
+        g_responses.erase(it);
+    } else {
+        g_responses.splice(g_responses.begin(), g_responses, it);
+    }
+    return response;
+}
+
 static std::atomic<uint64_t> g_id_seq{1};
 
 static std::string gen_id(const char* pfx) {
@@ -171,12 +215,31 @@ static void send_http(int fd, int code, const char* status, const char* ctype, c
     if (!head_only && !body.empty()) send_all(fd, body.data(), body.size());
 }
 
-static void send_sse_headers(int fd) {
-    const char* hdr =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-    send_all(fd, hdr, std::strlen(hdr));
-}
+// EOF alone cannot tell a complete stream from a shutdown mid-reply.
+// On HTTP/1.1 only the last event carries the terminating zero chunk.
+struct SseWriter {
+    int fd;
+    bool chunked = false;
+
+    void start() const {
+        std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                          "Access-Control-Allow-Origin: *\r\nConnection: close\r\n";
+        if (chunked) hdr += "Transfer-Encoding: chunked\r\n";
+        hdr += "\r\n";
+        send_all(fd, hdr.data(), hdr.size());
+    }
+
+    bool send(std::string_view data, bool last = false) const {
+        if (!chunked) return send_all(fd, data.data(), data.size());
+        if (data.empty() && !last) return true; // an empty chunk would end the stream
+        char size[32];
+        std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
+        std::string chunk;
+        chunk.reserve(data.size() + sizeof(size));
+        chunk.append(size).append(data).append(last ? "\r\n0\r\n\r\n" : "\r\n");
+        return send_all(fd, chunk.data(), chunk.size());
+    }
+};
 
 struct ParsedToolCall {
     std::string id;
@@ -187,6 +250,7 @@ struct ParsedToolCall {
 struct LingTools {
     using Value = JsonValue;
     std::unordered_map<std::string, Value> params;
+    std::unordered_set<std::string> selected;
     bool parallel = true;
 
     // As in glm54_serve, use the schema to recover types, not to validate
@@ -295,7 +359,6 @@ static void parse_think_and_tools(
                 if (auto* nm = jv.find("name"); nm && nm->is_string()) tc.name = nm->str_val;
                 if (auto* ag = jv.find("arguments")) tc.arguments_json = ag->is_string() ? ag->str_val : ag->to_json_literal();
                 else tc.arguments_json = "{}";
-                if (!tc.name.empty()) out_tools.push_back(std::move(tc));
             }
         } else {
             size_t nl = inner.find_first_of("\r\n<");
@@ -327,14 +390,18 @@ static void parse_think_and_tools(
             }
             args.push_back('}');
             tc.arguments_json = args;
-            if (!tc.name.empty()) out_tools.push_back(std::move(tc));
         }
+        if (tc.name.empty()) continue;
+        if (spec && !spec->selected.empty() && !spec->selected.count(tc.name))
+            out_content.append(rest, s, pos - s);
+        else
+            out_tools.push_back(std::move(tc));
     }
     // Trim leading newlines on content after </think>
     while (!out_content.empty() && (out_content[0] == '\n' || out_content[0] == '\r')) out_content.erase(0, 1);
 }
 
-static bool read_http_request(int fd, std::string& method, std::string& path, std::string& body, int& err_code) {
+static bool read_http_request(int fd, std::string& method, std::string& path, std::string& body, int& err_code, bool& http11) {
     err_code = 0;
     std::string raw;
     char buf[8192];
@@ -352,6 +419,7 @@ static bool read_http_request(int fd, std::string& method, std::string& path, st
     size_t sp1 = hdrs.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? hdrs.find(' ', sp1 + 1) : std::string::npos;
     if (sp1 == std::string::npos || sp2 == std::string::npos) { err_code = 400; return false; }
+    http11 = hdrs.compare(sp2 + 1, 8, "HTTP/1.1") == 0;
     method = hdrs.substr(0, sp1);
     path   = hdrs.substr(sp1 + 1, sp2 - sp1 - 1);
     if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
@@ -526,6 +594,7 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
         return;
     }
     ChatMessage msg{role.empty() ? "user" : role, extract_msg_text(body), field(m, "reasoning_content"), ""};
+    if (msg.role == "developer") msg.role = "system";
     if (const auto* calls = m.find("tool_calls"))
         for (const auto& call : calls->arr_val) append_call(msg, call);
     if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
@@ -620,7 +689,7 @@ static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, 
     return cs;
 }
 
-// For Messages with functions, start blocks lazily. A tool-only reply
+// For Messages, start blocks lazily. A tool-only reply
 // needs no text placeholder, even when it follows a thinking block.
 struct MessageBlocks {
     const std::string& rid;
@@ -641,11 +710,14 @@ struct MessageBlocks {
         output += block;
         ++index;
     }
-    void delta(const std::string& text, bool thinking) {
-        if (text.empty()) return;
-        if (!sent) event("start", thinking ?
+    void start_text(bool thinking) {
+        event("start", thinking ?
             ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}" :
             ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}");
+    }
+    void delta(const std::string& text, bool thinking) {
+        if (text.empty()) return;
+        if (!sent) start_text(thinking);
         event("delta", std::string(thinking ? ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" :
                                              ",\"delta\":{\"type\":\"text_delta\",\"text\":\"") +
                        json_escape_str(text) + "\"}");
@@ -754,7 +826,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 {
     std::string method, path, body;
     int err_code = 0;
-    if (!read_http_request(fd, method, path, body, err_code)) {
+    SseWriter sse{fd};
+    if (!read_http_request(fd, method, path, body, err_code, sse.chunked)) {
         if (err_code == 413) send_http(fd, 413, "Payload Too Large", "application/json", "{\"error\":\"payload exceeds 32 MiB limit\"}");
         else if (err_code == 400) send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"malformed HTTP request\"}");
         ::close(fd);
@@ -778,18 +851,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     // GET / DELETE /v1/responses/{id}
     if (path.rfind("/v1/responses/", 0) == 0 && (method == "GET" || method == "DELETE")) {
         std::string rid = path.substr(14);
-        std::lock_guard<std::mutex> lk(g_resp_mu);
-        auto it = g_responses.find(rid);
-        if (it == g_responses.end()) {
+        auto saved = find_response(rid, method == "DELETE");
+        if (!saved) {
             send_http(fd, 404, "Not Found", "application/json", "{\"error\":\"response not found\"}");
             ::close(fd); return;
         }
         if (method == "DELETE") {
-            g_responses.erase(it);
             send_http(fd, 200, "OK", "application/json", "{\"id\":\"" + json_escape_str(rid) + "\",\"deleted\":true}");
             ::close(fd); return;
         }
-        const auto& r = it->second;
+        const auto& r = *saved;
         if (!r.serialized.empty()) {
             send_http(fd, 200, "OK", "application/json", r.serialized);
             ::close(fd); return;
@@ -888,10 +959,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (piece.empty()) return true;
             const std::string ev = "data: " + head + json_escape_str(valid_utf8(piece)) +
                                    "\",\"index\":0,\"finish_reason\":null}]}\n\n";
-            return send_all(fd, ev.data(), ev.size());
+            return sse.send(ev);
         };
         if (stream) {
-            send_sse_headers(fd);
+            sse.start();
             if (!release_to(0)) { ::close(fd); return; } // echo is outside stop matching
         }
         StepTiming tm{};
@@ -926,7 +997,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                            ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
         if (stream) {
             resp = "data: " + resp + "\n\ndata: [DONE]\n\n";
-            send_all(fd, resp.data(), resp.size());
+            sse.send(resp, true);
         } else send_http(fd, 200, "OK", "application/json", resp);
         ::close(fd); return;
     }
@@ -940,20 +1011,20 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     if (is_responses) {
         if (auto* prev = req.find("previous_response_id"); prev && prev->is_string() && !prev->str_val.empty()) {
-            std::lock_guard<std::mutex> lk(g_resp_mu);
-            auto it = g_responses.find(prev->str_val);
-            if (it == g_responses.end()) {
+            auto saved = find_response(prev->str_val);
+            if (!saved) {
                 send_http(fd, 404, "Not Found", "application/json",
                           "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"response_not_found\",\"message\":\"previous_response_id not found\"}}");
                 ::close(fd); return;
             }
-            history_msgs = it->second.history;
+            history_msgs = saved->history;
         }
         if (auto* inp = req.find("input")) {
             if (inp->is_string()) history_msgs.push_back({"user", inp->str_val, "", ""});
             else if (inp->is_array()) {
                 for (const auto& it : inp->arr_val) {
-                    if (it.is_object()) append_history(history_msgs, it, false);
+                    // A replayed reasoning item is not a user turn between parallel calls.
+                    if (it.is_object() && field(it, "type") != "reasoning") append_history(history_msgs, it, false);
                 }
             }
         }
@@ -977,7 +1048,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         ::close(fd); return;
     }
 
-    const bool allow_tools = !is_tool_choice_none(req);
+    bool allow_tools = !is_tool_choice_none(req);
     LingTools spec;
     if (const auto* p = req.find("parallel_tool_calls"); p && p->is_bool()) spec.parallel = p->bool_val;
     std::string tools_json;
@@ -989,15 +1060,39 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         const auto* selected = choice ? choice->find("function") : nullptr;
         const auto name = selected ? field(*selected, "name") : (choice ? field(*choice, "name") : "");
+        if (!name.empty() && (field(*choice, "type") == "function" || field(*choice, "type") == "tool"))
+            spec.selected.insert(name);
         const auto* allowed = choice && field(*choice, "type") == "allowed_tools" ? choice->find("tools") : nullptr;
+        // Chat wraps the list in allowed_tools. Responses puts it on the choice itself.
+        if (!allowed && choice && field(*choice, "type") == "allowed_tools") {
+            if (const auto* nested = choice->find("allowed_tools")) allowed = nested->find("tools");
+        }
+        if (allowed && allowed->is_array() && !is_anthropic) {
+            auto function_name = [](const JsonValue& tool) -> std::string {
+                if (const auto type = field(tool, "type"); !type.empty() && type != "function") return {};
+                const auto* fn = tool.find("function");
+                return field(fn ? *fn : tool, "name");
+            };
+            std::unordered_set<std::string> names;
+            for (const auto& item : allowed->arr_val) names.insert(function_name(item));
+            // Keep the prompt, the Responses tools field and the reply parser in sync.
+            for (auto& [key, list] : req.obj_val) if (key == "tools") {
+                auto& tools = list.arr_val;
+                tools.erase(std::remove_if(tools.begin(), tools.end(), [&](const auto& tool) {
+                    const auto n = function_name(tool);
+                    if (n.empty() || !names.count(n)) return true;
+                    spec.selected.insert(n);
+                    return false;
+                }), tools.end());
+            }
+            allow_tools = !spec.selected.empty();
+        }
         if (const auto* tv = req.find("tools")) for (const auto& tool : tv->arr_val) {
             if (is_anthropic || (is_responses && !tool.find("function"))) {
                 // Convert flat declarations to the template's chat form.
                 if (is_anthropic ? !tool.find("input_schema") : field(tool, "type") != "function") continue;
                 const auto n = field(tool, "name");
                 if (n.empty() || (!name.empty() && name != n)) continue;
-                if (allowed && std::none_of(allowed->arr_val.begin(), allowed->arr_val.end(),
-                    [&](const auto& item) { return field(item, "name") == n; })) continue;
                 auto fn = tool;
                 auto& fields = fn.obj_val;
                 fields.erase(std::remove_if(fields.begin(), fields.end(),
@@ -1070,7 +1165,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     auto ends_thinking = [&](int32_t id) {
         return id == kThinkCloseId && (chat_tools ? thinking : content_start == std::string::npos);
     };
-    auto read_chat_call = [&](int32_t id) {
+    auto read_chat_call = [&](int32_t id, std::string& text) {
         if (!chat_tools) return false;
         if (id == kThinkOpenId || ends_thinking(id)) {
             thinking = id == kThinkOpenId;
@@ -1087,8 +1182,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         if (id == kToolCallCloseId) {
             std::string reasoning, content;
-            if (spec.parallel || tools.empty())
+            if (spec.parallel || tools.empty()) {
                 parse_think_and_tools(pending_call, 0, true, reasoning, content, tools, &spec);
+                if (!spec.selected.empty()) text += content; // an unselected call stays visible as text
+            }
             pending_call.clear();
         }
         return true;
@@ -1099,11 +1196,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     auto generate_items = [&](auto& items) {
         auto flush = [&]() {
             if (!stream || items.events.empty()) return true;
-            const bool ok = send_all(fd, items.events.data(), items.events.size());
+            const bool ok = sse.send(items.events);
             items.events.clear();
             return ok;
         };
-        if (stream) send_sse_headers(fd);
+        if (stream) sse.start();
         if (!flush()) return false;
         std::string span, utf8;
         size_t released = 0, quiet = 0;
@@ -1125,7 +1222,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
                 const auto count = tools.size();
                 const bool quoted = id == kThinkCloseId && !ends_thinking(id);
-                if (read_chat_call(id)) {
+                if (read_chat_call(id, span)) {
                     if (tools.size() != count) items.tool(tools.back());
                 } else if (quoted || !tok.is_special(id)) {
                     const auto safe = append_piece(span, tok.decode_token(id), stop_strs, matched_stop, released, stream);
@@ -1164,9 +1261,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const auto count = std::to_string(out_ids.size());
         if (stream) {
             const auto end = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" + stop +
-                "},\"usage\":{\"output_tokens\":" + count + "}}\n\n"
+                "},\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                ",\"output_tokens\":" + count + "}}\n\n"
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-            send_all(fd, end.data(), end.size());
+            sse.send(end, true);
         } else {
             send_http(fd, 200, "OK", "application/json", head + count + "},\"content\":[" + blocks.output + "]," + stop + "}");
         }
@@ -1203,33 +1301,32 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (parse_json("[" + items.output + "]", output))
                 for (const auto& item : output.arr_val) append_history(saved.history, item, false);
             for (size_t i = earlier; i < saved.history.size(); ++i) saved.history[i].split = true;
-            std::lock_guard<std::mutex> lk(g_resp_mu);
-            g_responses[req_id] = std::move(saved);
+            save_response(req_id, std::move(saved));
         }
         if (stream) {
             items.event(status, "\"response\":" + response);
-            send_all(fd, items.events.data(), items.events.size());
+            sse.send(items.events, true);
         } else send_http(fd, 200, "OK", "application/json", response);
         ::close(fd); return;
     }
 
     if (stream) {
-        send_sse_headers(fd);
+        MessageBlocks blocks(req_id, stream);
+        sse.start();
         if (is_responses) {
-            if (!send_all(fd, items.events.data(), items.events.size())) { ::close(fd); return; }
+            if (!sse.send(items.events)) { ::close(fd); return; }
             items.events.clear();
         }
         if (is_anthropic) {
             std::string ev = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" + req_id +
                              "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + json_escape_str(cfg.model_name) +
-                             "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0}}}\n\n"
-                             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
-            if (!send_all(fd, ev.data(), ev.size())) { ::close(fd); return; }
+                             "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0}}}\n\n";
+            if (!sse.send(ev)) { ::close(fd); return; }
         } else if (!is_responses) {
             const std::string role = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                 std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
                 "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
-            if (!send_all(fd, role.data(), role.size())) { ::close(fd); return; }
+            if (!sse.send(role)) { ::close(fd); return; }
         }
         auto last_send = std::chrono::steady_clock::now();
         std::string utf8_buf;
@@ -1237,7 +1334,6 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         auto flush_delta = [&](const std::string& txt, bool is_reason) -> bool {
             if (txt.empty()) return true;
             if (is_responses && is_reason) return true; // never leak reasoning into output_text.delta
-            if (is_anthropic && is_reason) return true;
             if (cfg.sse_pace_ms > 0) {
                 auto now = std::chrono::steady_clock::now();
                 auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send).count();
@@ -1246,8 +1342,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             }
             std::string chunk;
             if (is_anthropic) {
-                chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
-                        json_escape_str(txt) + "\"}}\n\n";
+                blocks.delta(txt, is_reason);
+                chunk.swap(blocks.events);
             } else if (is_responses) {
                 items.delta(txt);
                 chunk.swap(items.events);
@@ -1258,7 +1354,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                         "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + json_escape_str(txt) +
                         "\"},\"finish_reason\":null}]}\n\n";
             }
-            if (!send_all(fd, chunk.data(), chunk.size())) { aborted_disconnect = true; return false; }
+            if (!sse.send(chunk)) { aborted_disconnect = true; return false; }
             return true;
         };
 
@@ -1279,13 +1375,14 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
                 const bool ended = ends_thinking(id);
-                if (read_chat_call(id)) {
-                    if (tok_seen % 8 == 1 && !send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
+                if (read_chat_call(id, full_raw)) {
+                    if (tok_seen % 8 == 1 && !sse.send(":\n\n")) { aborted_disconnect = true; return false; }
                     return matched_stop.empty();
                 }
                 if (tok.is_special(id) && id != kThinkCloseId) return true;
                 if (ended) {
                     if (released != full_raw.size() && !release_to(full_raw.size())) return false;
+                    if (is_anthropic) blocks.close_text();
                     close_thinking();
                     utf8_buf.clear();
                     released = full_raw.size();
@@ -1293,7 +1390,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 }
                 // Probe dropped client every 8 tokens during silent /v1/responses thinking (PR #174)
                 if ((is_responses || is_anthropic) && content_start == std::string::npos && (tok_seen % 8 == 1)) {
-                    if (!send_all(fd, ":\n\n", 3)) { aborted_disconnect = true; return false; }
+                    if (!sse.send(":\n\n")) { aborted_disconnect = true; return false; }
                 }
                 size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released, true);
                 return release_to(safe) && matched_stop.empty();
@@ -1310,11 +1407,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (is_anthropic) {
             std::string sr = cut_by_len ? "max_tokens" : (matched_stop.empty() ? "end_turn" : "stop_sequence");
             std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
-            std::string end_ev = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            if (content_start == std::string::npos) blocks.close_text();
+            // Whole replies include a text block even if the limit fell inside thinking.
+            if (!blocks.sent) blocks.start_text(false);
+            blocks.event("stop");
+            std::string end_ev = blocks.events +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + sr +
-                                 "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
+                                 "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
+                                 ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-            send_all(fd, end_ev.data(), end_ev.size());
+            sse.send(end_ev, true);
         } else if (is_responses) {
             std::string rc, ct; std::vector<ParsedToolCall> tcs;
             parse_think_and_tools(full_raw, content_start, allow_tools, rc, ct, tcs);
@@ -1330,11 +1432,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 sr.serialized = response;
                 sr.history = std::move(history_msgs);
                 sr.history.push_back({"assistant", ct, rc, "", {}, "", true});
-                std::lock_guard<std::mutex> lk(g_resp_mu);
-                g_responses[req_id] = std::move(sr);
+                save_response(req_id, std::move(sr));
             }
             items.event(st_str, "\"response\":" + response);
-            send_all(fd, items.events.data(), items.events.size());
+            sse.send(items.events, true);
         } else {
             for (size_t i = 0; i < tools.size(); ++i) {
                 const auto& tc = tools[i];
@@ -1344,7 +1445,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                     ",\"id\":\"" + tc.id + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
                     json_escape_str(tc.name) + "\",\"arguments\":\"" + json_escape_str(tc.arguments_json) +
                     "\"}}]},\"finish_reason\":null}]}\n\n";
-                if (!send_all(fd, ev.data(), ev.size())) { ::close(fd); return; }
+                if (!sse.send(ev)) { ::close(fd); return; }
             }
             const char* fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
             std::string end_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
@@ -1358,7 +1459,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                           ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}";
             }
             end_ev += "}\n\ndata: [DONE]\n\n";
-            send_all(fd, end_ev.data(), end_ev.size());
+            sse.send(end_ev, true);
         }
     } else {
         {
@@ -1369,7 +1470,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
                 const bool ended = ends_thinking(id);
-                if (read_chat_call(id)) return matched_stop.empty();
+                if (read_chat_call(id, full_raw)) return matched_stop.empty();
                 if (ended) {
                     close_thinking();
                     span_start = full_raw.size();
@@ -1386,7 +1487,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
-        parse_think_and_tools(full_raw, content_start, allow_tools && !chat_tools, reasoning, content, tools);
+        parse_think_and_tools(full_raw, content_start, allow_tools && !chat_tools && spec.selected.empty(), reasoning, content, tools);
 
         if (is_responses) {
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
@@ -1394,14 +1495,13 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             const int64_t now_ts = std::time(nullptr);
             if (store_resp) {
                 StoredResponse sr;
-                sr.id = req_id; sr.model = cfg.model_name; sr.created_at = now_ts;
+                sr.model = cfg.model_name; sr.created_at = now_ts;
                 sr.history = history_msgs;
                 sr.history.push_back({"assistant", content, reasoning, "", {}, "", true});
                 sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
                 sr.prompt_tokens = static_cast<int>(pids.size());
                 sr.completion_tokens = static_cast<int>(out_ids.size());
-                std::lock_guard<std::mutex> lk(g_resp_mu);
-                g_responses[req_id] = std::move(sr);
+                save_response(req_id, std::move(sr));
             }
 
             std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"status\":\"" + st_str + "\"" + inc_j +
