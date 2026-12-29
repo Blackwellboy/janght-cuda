@@ -1032,11 +1032,12 @@ static void handle_client(int cfd, ServerState& st) {
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);
 
-    std::string kwargs, keep;
+    std::string kwargs;
     std::optional<bool> preserved_thinking;
-    if (extract_json_raw(body, "chat_template_kwargs", kwargs) &&
-        extract_json_raw(kwargs, "preserved_thinking", keep) && (keep == "true" || keep == "false"))
-        preserved_thinking = (keep == "true");
+    extract_json_raw(body, "chat_template_kwargs", kwargs);
+    // Anything but true or false returns the default, so it gives two different answers.
+    const bool keep = extract_json_bool(kwargs, "preserved_thinking", true);
+    if (keep == extract_json_bool(kwargs, "preserved_thinking", false)) preserved_thinking = keep;
 
     std::string reasoning_effort = "high";
     if (!extract_json_string(body, "reasoning_effort", reasoning_effort)) {

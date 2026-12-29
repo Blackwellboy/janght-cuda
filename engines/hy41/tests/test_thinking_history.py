@@ -1,4 +1,6 @@
 """Replay an ordinary answer on the CPU server, with and without tools available."""
+import json
+
 from cpu_server import EOS, THINK_END, Server, run
 
 
@@ -21,7 +23,8 @@ def check_history(path, tool):
             expected = reply if tools else [THINK_END, *b"OK", EOS]
             assert after[:len(before) + len(expected)] == before + expected, tools
             for keep in (False, True, None):
-                s.post(path, dict(ask, reasoning_effort="high", chat_template_kwargs={"preserved_thinking": keep}))
+                body = dict(ask, reasoning_effort="high", chat_template_kwargs={"preserved_thinking": keep})
+                s.post(path, json.dumps(body).replace("}", "\t}").encode())  # any JSON whitespace may follow the value
                 retain = bool(tools) if keep is None else keep
                 expected = reply if retain else [THINK_END, *b"OK", EOS]
                 ids = list(map(int, s.prompts_file.read_text().splitlines()[-1].split()))
