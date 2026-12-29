@@ -1196,10 +1196,14 @@ pub fn parse_chat_conversation(
                     blocks.push(ContentBlock::Text(text.to_string()));
                 }
             }
+            // Text that starts with its own thought keeps it there, or a client that sends the thought
+            // in "thinking" too would get it into the prompt twice.
+            let tagged = matches!(blocks.first(), Some(ContentBlock::Text(t))
+                if t.starts_with("<think>") && t.contains("</think>"));
             if let Some(rc) = obj
                 .get("reasoning_content")
                 .filter(|v| !v.is_null())
-                .or_else(|| obj.get("thinking").filter(|v| v.is_string()))
+                .or_else(|| obj.get("thinking").filter(|v| v.is_string() && !tagged))
                 .or_else(|| obj.get("reasoning"))
                 .and_then(|v| v.as_str())
             {

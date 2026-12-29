@@ -367,12 +367,18 @@ async fn test_chat_thinking_on_a_tool_call() {
         let (code, body) = send_req(&st, "POST", "/v1/chat/completions", Some(&req)).await;
         assert_eq!(code, 200, "{body}");
     }
+    // The same thought twice goes into the prompt once.
+    req["messages"][1]["reasoning_content"] = Value::Null;
+    req["messages"][1]["content"] = json!("<think>Check stock.</think>");
+    let (code, body) = send_req(&st, "POST", "/v1/chat/completions", Some(&req)).await;
+    assert_eq!(code, 200, "{body}");
     drv.shutdown();
     let prompts = backend.prompts.lock().unwrap();
     assert!(tok.decode(&prompts[0]).contains("<think>Check stock.</think>"));
     assert_eq!(prompts[1], prompts[0]);
     assert!(tok.decode(&prompts[2]).contains("<think>Use count.</think>"));
     assert!(!tok.decode(&prompts[3]).contains("Check stock."));
+    assert_eq!(tok.decode(&prompts[4]).matches("Check stock.").count(), 1);
 }
 
 #[tokio::test]
