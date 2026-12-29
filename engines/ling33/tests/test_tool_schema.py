@@ -62,6 +62,14 @@ def test_referenced_parameters():
             s.request(ROUTE, dict(body, messages=history, stream=False))
             assert "<arg_value>[1,2]</arg_value>" in s.prompts()[-1]
 
+    # A pattern next to the reference may cover the key, so its type isn't known.
+    tool["function"]["parameters"] = dict(params, patternProperties={"^x": {"type": "integer"}})
+    args = {"x1": 3}
+    with server([*b"plan", THINK_END, *call(args), EOS]) as s:
+        r = s.request(ROUTE, dict(messages=[USER], tools=[tool], max_tokens=512))
+        tc, = r["choices"][0]["message"]["tool_calls"]
+        assert json.loads(tc["function"]["arguments"]) == args, tc
+
 
 if __name__ == "__main__":
     test_tool_types()

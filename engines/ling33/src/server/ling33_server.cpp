@@ -291,7 +291,7 @@ struct LingTools {
             const auto* schema = params;
             for (int depth = 0; schema && depth < 64; ++depth) {
                 const auto* ref = schema->find("$ref");
-                if (!ref || schema->find("properties") || schema->find("additionalProperties")) break;
+                if (!ref || schema->find("properties") || schema->find("additionalProperties") || schema->find("patternProperties")) break;
                 schema = json_fsm::CompiledSchema::resolve_ref(*params, ref->str_val);
             }
             const auto* props = schema ? schema->find("properties") : nullptr;
