@@ -93,10 +93,12 @@ def _schema_types(schema: Any, root: Optional[Dict[str, Any]] = None, seen: Opti
     for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
         ref = sub.get("$ref") if root and isinstance(sub, dict) else None
         if isinstance(ref, str):
-            if ref in seen:  # its types are already in the union
-                continue
-            seen.add(ref)
-            sub = _tool_schema(sub, root)
+            target = _tool_schema(sub, root)
+            if target is not sub:  # a choice with a type of its own is used as it is
+                if ref in seen:  # its types are already in the union
+                    continue
+                seen.add(ref)
+                sub = target
         types |= _schema_types(sub, root, seen) or {"any"}
     return types
 

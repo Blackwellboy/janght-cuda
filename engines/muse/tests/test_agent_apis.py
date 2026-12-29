@@ -578,9 +578,11 @@ class TestStatefulResponsesApi(AgentApiTestCase):
             "properties": {
                 "code": {"anyOf": [code, null]}, "label": {"oneOf": [null, code]}, "none": {"anyOf": [code, null]},
                 "place": {"anyOf": [{"$ref": "#/$defs/Place"}, null]}, "loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, null]},
-                "missing": {"anyOf": [{"$ref": "#/$defs/Missing"}, null]}, "count": {"type": "integer"}}}
+                "missing": {"anyOf": [{"$ref": "#/$defs/Missing"}, null]},
+                "typed": {"anyOf": [{"type": "null", "$ref": "#/$defs/Code"}, {"type": "string", "$ref": "#/$defs/Code"}]},
+                "count": {"type": "integer"}}}
         values = {"code": "123", "label": "true", "none": "null", "place": '{"zip": "123"}',
-                  "loop": "123", "missing": "5", "count": "7"}
+                  "loop": "123", "missing": "5", "typed": "123", "count": "7"}
         self.check_tool_arguments(values, params, dict(values, none=None, place={"zip": "123"}, missing=5, count=7))
 
     def check_tool_arguments(self, values, params, expected):
