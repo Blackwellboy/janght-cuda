@@ -8,7 +8,7 @@
 //
 // Supported JSON Schema constructs:
 //  - type: object, array, string, integer, number, boolean, null, and type arrays
-//  - properties, required (64-bit required_mask / seen_mask),
+//  - properties, required,
 //    additionalProperties (false, true, or subschema)
 //  - enum (exact string / scalar literals), const
 //  - items, minItems, maxItems
@@ -480,6 +480,9 @@ struct SchemaNode {
     // For Object
     std::vector<ObjectPropSpec> properties;
     uint64_t required_mask = 0;
+    std::vector<uint32_t> required_high;
+    // For closed objects only, higher property indices reachable at each trie prefix.
+    std::vector<std::vector<uint32_t>> subtree_high;
     uint64_t all_props_mask = 0;
     bool     additional_props_allowed = true;
     uint32_t additional_props_node = 0;
@@ -802,12 +805,13 @@ private:
             const uint32_t my_id = add_node(std::move(obj));
 
             std::vector<ObjectPropSpec> props;
-            std::unordered_map<std::string, size_t> prop_index;
+            std::unordered_map<std::string, bool> required;
             if (const JsonValue* pv = schema.find("properties"); pv && pv->is_object()) {
                 for (const auto& kv : pv->obj_val) {
                     uint32_t val_id = any_node;
                     if (!compile_node(kv.second, root, ref_cache, depth + 1, val_id, err)) return false;
-                    prop_index[kv.first] = props.size();
+                    // The key trie uses the first declaration. Give each name only one bit.
+                    if (!required.emplace(kv.first, false).second) continue;
                     props.push_back(ObjectPropSpec{kv.first, json_escape_str(kv.first), val_id});
                 }
             }
@@ -824,25 +828,24 @@ private:
                 }
             }
 
-            uint64_t req_mask = 0ULL;
             if (const JsonValue* rv = schema.find("required"); rv && rv->is_array()) {
                 for (const auto& elem : rv->arr_val) {
                     if (!elem.is_string()) continue;
-                    auto it = prop_index.find(elem.str_val);
-                    size_t pidx = 0;
-                    if (it != prop_index.end()) {
-                        pidx = it->second;
-                    } else if (addl_allowed) {
-                        pidx = props.size();
-                        prop_index[elem.str_val] = pidx;
+                    if (!required.insert_or_assign(elem.str_val, true).second) continue;
+                    if (addl_allowed) {
                         props.push_back(ObjectPropSpec{elem.str_val, json_escape_str(elem.str_val), addl_node});
                     } else {
                         if (err) *err = "required property '" + elem.str_val + "' forbidden by additionalProperties:false";
                         return false;
                     }
-                    if (pidx < 64) req_mask |= (1ULL << pidx);
                 }
             }
+
+            // Trie terminals and subtree masks both use the final property index.
+            auto optional = std::stable_partition(props.begin(), props.end(),
+                [&](const ObjectPropSpec& p) { return required.at(p.name); });
+            const size_t count = optional - props.begin();
+            const uint64_t req_mask = count >= 64 ? ~0ULL : (1ULL << count) - 1;
 
             uint64_t all_mask = 0ULL;
             if (props.size() >= 64) all_mask = ~0ULL;
@@ -856,6 +859,31 @@ private:
             dst.additional_props_node = addl_node;
             build_key_trie(dst.properties, addl_allowed, dst.key_trie, dst.key_edges);
             out_id = my_id;
+            if (dst.properties.size() > 64) {
+                // Use final property order. The trie keeps the first declaration of a name.
+                std::unordered_map<std::string, size_t> indices;
+                if (!addl_allowed) dst.subtree_high.resize(dst.key_trie.size());
+                for (size_t i = 0; i < dst.properties.size(); ++i) {
+                    const auto& prop = dst.properties[i];
+                    if (!indices.emplace(prop.name, i).second || i < 64 || addl_allowed) continue;
+                    int32_t u = 0;
+                    dst.subtree_high[u].push_back(i);
+                    for (uint8_t c : prop.escaped_key) {
+                        const auto& n = dst.key_trie[u];
+                        u = find_edge(dst.key_edges, n.edge_begin, n.edge_count, c);
+                        dst.subtree_high[u].push_back(i);
+                    }
+                }
+                if (const auto* req = schema.find("required"); req && req->is_array()) {
+                    dst.required_mask = 0;
+                    for (const auto& r : req->arr_val) {
+                        if (!r.is_string()) continue;
+                        size_t i = indices.at(r.str_val);
+                        if (i < 64) dst.required_mask |= 1ULL << i;
+                        else dst.required_high.push_back(i);
+                    }
+                }
+            }
             return true;
         }
         if (err) *err = "unsupported JSON Schema type: " + tname;
@@ -1065,9 +1093,26 @@ struct Frame {
     uint32_t node_id       = 0;
     uint8_t  substate      = kSubStart;
     uint8_t  utf8_rem      = 0;
-    int16_t  active_prop   = -1;
+    int32_t  active_prop   = -1;
     int32_t  key_trie_node = 0; // also used for LiteralSet trie node
     uint64_t seen_mask     = 0; // Object: properties so far. Array: number of items so far, up to counted_items()
+
+    // No allocation for the first 64 fields. Only a completed key adds a bit.
+    std::vector<uint64_t> seen_high;
+
+    bool seen(size_t i) const noexcept {
+        if (i < 64) return seen_mask & (1ULL << i);
+        return i / 64 <= seen_high.size() && (seen_high[i / 64 - 1] & (1ULL << (i % 64)));
+    }
+    bool mark(size_t i) {
+        if (seen(i)) return false;
+        if (i < 64) seen_mask |= 1ULL << i;
+        else {
+            if (seen_high.size() < i / 64) seen_high.resize(i / 64);
+            seen_high[i / 64 - 1] |= 1ULL << (i % 64);
+        }
+        return true;
+    }
 
     bool operator==(const Frame& o) const noexcept {
         return node_id == o.node_id &&
@@ -1075,7 +1120,7 @@ struct Frame {
                utf8_rem == o.utf8_rem &&
                active_prop == o.active_prop &&
                key_trie_node == o.key_trie_node &&
-               seen_mask == o.seen_mask;
+               seen_mask == o.seen_mask && seen_high == o.seen_high;
     }
     bool operator<(const Frame& o) const noexcept {
         if (node_id != o.node_id) return node_id < o.node_id;
@@ -1083,7 +1128,8 @@ struct Frame {
         if (utf8_rem != o.utf8_rem) return utf8_rem < o.utf8_rem;
         if (active_prop != o.active_prop) return active_prop < o.active_prop;
         if (key_trie_node != o.key_trie_node) return key_trie_node < o.key_trie_node;
-        return seen_mask < o.seen_mask;
+        if (seen_mask != o.seen_mask) return seen_mask < o.seen_mask;
+        return seen_high < o.seen_high;
     }
 };
 
@@ -1197,8 +1243,9 @@ public:
         }
         std::vector<FsmThread> next;
         next.reserve(threads.size() + 2);
-        for (const auto& th : threads) {
-            dispatch_byte(schema, th, b, next, 0);
+        // Consume each old thread instead of copying its field masks per byte.
+        for (auto& th : threads) {
+            dispatch_byte(schema, std::move(th), b, next, 0);
             if (next.size() >= kMaxThreads) break;
         }
         threads.swap(next);
@@ -1220,11 +1267,12 @@ public:
             for (const auto& f : th.frames) {
                 uint64_t p1 = (static_cast<uint64_t>(f.node_id) << 32) |
                               (static_cast<uint64_t>(f.substate) << 24) |
-                              (static_cast<uint64_t>(f.utf8_rem) << 16) |
-                              static_cast<uint16_t>(f.active_prop);
+                              (static_cast<uint64_t>(f.utf8_rem) << 16);
                 h = fnv1a_u64(p1, h);
-                h = fnv1a_u64(static_cast<uint64_t>(static_cast<uint32_t>(f.key_trie_node)), h);
+                h = fnv1a_u64((uint64_t(uint32_t(f.active_prop)) << 32) | uint32_t(f.key_trie_node), h);
                 h = fnv1a_u64(f.seen_mask, h);
+                h = fnv1a_u64(f.seen_high.size(), h);
+                for (uint64_t word : f.seen_high) h = fnv1a_u64(word, h);
             }
         }
         return h;
@@ -1237,11 +1285,12 @@ public:
             for (const auto& f : th.frames) {
                 uint64_t p1 = (static_cast<uint64_t>(f.node_id) << 32) ^
                               (static_cast<uint64_t>(f.substate) << 16) ^
-                              (static_cast<uint64_t>(f.utf8_rem) << 8) ^
-                              static_cast<uint16_t>(f.active_prop);
+                              (static_cast<uint64_t>(f.utf8_rem) << 8);
                 h = fnv1a_u64_alt(p1, h);
-                h = fnv1a_u64_alt(static_cast<uint64_t>(static_cast<uint32_t>(f.key_trie_node)), h);
+                h = fnv1a_u64_alt((uint64_t(uint32_t(f.active_prop)) << 32) | uint32_t(f.key_trie_node), h);
                 h = fnv1a_u64_alt(f.seen_mask, h);
+                h = fnv1a_u64_alt(f.seen_high.size(), h);
+                for (uint64_t word : f.seen_high) h = fnv1a_u64_alt(word, h);
             }
         }
         return h;
@@ -1339,17 +1388,16 @@ private:
         return 0;
     }
 
-    static void dispatch_byte(const CompiledSchema& schema, const FsmThread& in_th,
+    static void dispatch_byte(const CompiledSchema& schema, FsmThread th,
                               uint8_t b, std::vector<FsmThread>& out, int rec_depth) {
         if (out.size() >= kMaxThreads || rec_depth > 48) return;
 
         // Empty stack == RootDone: only trailing whitespace allowed
-        if (in_th.frames.empty()) {
-            if (detail::is_json_ws(b)) out.push_back(in_th);
+        if (th.frames.empty()) {
+            if (detail::is_json_ws(b)) out.push_back(std::move(th));
             return;
         }
 
-        FsmThread th = in_th;
         Frame& f = th.frames.back();
         const SchemaNode& nd = schema.nodes[f.node_id];
 
@@ -1537,13 +1585,21 @@ private:
             }
 
             case NodeKind::Object: {
-                auto can_add_more_props = [&]() noexcept -> bool {
-                    if (nd.additional_props_allowed) return true;
-                    if (((~f.seen_mask) & nd.all_props_mask) != 0ULL) return true;
-                    return nd.properties.size() > 64;
+                auto available = [&](size_t u) {
+                    const auto& n = nd.key_trie[u];
+                    if (n.subtree_mask & ~f.seen_mask) return true;
+                    if (n.has_over64) {
+                        for (auto i : nd.subtree_high[u]) if (!f.seen(i)) return true;
+                    }
+                    return false;
+                };
+                auto can_add_more_props = [&]() {
+                    return nd.additional_props_allowed || (!nd.key_trie.empty() && available(0));
                 };
                 auto all_required_seen = [&]() noexcept -> bool {
-                    return (f.seen_mask & nd.required_mask) == nd.required_mask;
+                    if ((f.seen_mask & nd.required_mask) != nd.required_mask) return false;
+                    for (auto i : nd.required_high) if (!f.seen(i)) return false;
+                    return true;
                 };
 
                 if (f.substate == kSubStart) {
@@ -1574,18 +1630,15 @@ private:
                         // Check trie edge first (handles escaped '\"' inside declared property names)
                         int32_t nxt = CompiledSchema::find_edge(nd.key_edges, kn.edge_begin, kn.edge_count, b);
                         if (nxt >= 0) {
-                            const auto& cn = nd.key_trie[nxt];
-                            if (cn.has_over64 || (cn.subtree_mask & ~f.seen_mask) != 0ULL) {
+                            if (available(nxt)) {
                                 f.key_trie_node = nxt;
                                 out.push_back(std::move(th));
                             }
                             return;
                         }
                         if (b == '"') {
-                            if (kn.prop_idx >= 0 &&
-                                (kn.prop_idx >= 64 || (f.seen_mask & (1ULL << kn.prop_idx)) == 0ULL)) {
-                                f.active_prop = static_cast<int16_t>(kn.prop_idx);
-                                if (kn.prop_idx < 64) f.seen_mask |= (1ULL << kn.prop_idx);
+                            if (kn.prop_idx >= 0 && f.mark(kn.prop_idx)) {
+                                f.active_prop = kn.prop_idx;
                                 f.substate = kSubObjColon;
                                 f.key_trie_node = 0;
                                 out.push_back(std::move(th));
@@ -1603,9 +1656,8 @@ private:
                         if (f.key_trie_node >= 0 && static_cast<size_t>(f.key_trie_node) < nd.key_trie.size()) {
                             int32_t pidx = nd.key_trie[f.key_trie_node].prop_idx;
                             if (pidx >= 0) {
-                                if (pidx < 64 && (f.seen_mask & (1ULL << pidx)) != 0ULL) return; // no duplicate declared key
-                                f.active_prop = static_cast<int16_t>(pidx);
-                                if (pidx < 64) f.seen_mask |= (1ULL << pidx);
+                                if (!f.mark(pidx)) return;
+                                f.active_prop = pidx;
                             } else {
                                 f.active_prop = -1;
                             }
