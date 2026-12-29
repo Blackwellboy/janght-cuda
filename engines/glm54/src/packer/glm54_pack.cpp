@@ -1105,6 +1105,10 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
             if (!tmp.empty()) ::unlink(tmp.c_str());
         }
     } first;
+    // One fixed name, so a run that was killed leaves at most one hidden file.
+    // The next run removes it before it needs the space.
+    const std::string hidden = out_dir + "/.dflash2_rank0.tmp";
+    if (r_lo == 0) ::unlink(hidden.c_str());
     auto finish = [](int fd, const PackHeader& hdr) {
         return ::fsync(fd) == 0 && pwrite_all(fd, &hdr, sizeof(hdr), 0) && ::fsync(fd) == 0;
     };
@@ -1217,13 +1221,7 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
         // possible and always withhold its header until the other ranks finish.
         if (r == 0 && r_hi > 1) {
             first.path = opath;
-            std::string tmp = out_dir + "/.dflash2-XXXXXX";
-            int fd_tmp = ::mkstemp(tmp.data());
-            if (fd_tmp >= 0) {
-                ::close(fd_tmp);
-                if (::rename(opath.c_str(), tmp.c_str()) == 0) first.tmp = tmp;
-                else ::unlink(tmp.c_str());
-            }
+            if (::rename(opath.c_str(), hidden.c_str()) == 0) first.tmp = hidden;
         }
         PackHeader hdr{};
         std::memcpy(hdr.magic, kPackMagic, 8);

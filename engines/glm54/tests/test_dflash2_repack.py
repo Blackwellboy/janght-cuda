@@ -81,8 +81,13 @@ extern "C" int __wrap_open(const char* path, int flags, ...) {
             run = sp.run(cmd, env=dict(os.environ, STOP_BEFORE_RANK=str(target)))
             assert run.returncode == -signal.SIGKILL
             assert not ranks[0].exists(), "launcher would select an incomplete draft"
+            # Stopped again before rank 0 is written: the space of the first try is free by then.
+            run = sp.run(cmd, env=dict(os.environ, STOP_BEFORE_RANK=str(ranks[0])))
+            assert run.returncode == -signal.SIGKILL
+            assert not list(out.glob(".*")), "the hidden file of the killed run is still there"
             sp.run(cmd, check=True)
             assert [p.read_bytes() for p in ranks] == expected
+            assert sorted(out.iterdir()) == ranks
 
         # The files can still be writable in a directory that forbids renames.
         out.chmod(0o555)
