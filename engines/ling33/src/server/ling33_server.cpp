@@ -593,6 +593,12 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
     if (const auto* calls = m.find("tool_calls"))
         for (const auto& call : calls->arr_val) append_call(msg, call);
     if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
+    if (!messages && role == "assistant") {
+        if (const auto* rc = m.find("reasoning_content"); !rc || rc->is_null()) {
+            const auto* thought = m.find("thinking");
+            msg.reasoning_content = field(m, thought && !thought->is_null() ? "thinking" : "reasoning");
+        }
+    }
     if (messages && body && body->is_array()) {
         bool result = false;
         for (const auto& part : body->arr_val) {
