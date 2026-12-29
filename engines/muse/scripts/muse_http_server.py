@@ -322,9 +322,12 @@ class MuseChannelParser:
         *,
         allow_tools: bool = True,
         restrict_names: bool = False,
+        parallel_tool_calls: bool = True,
     ) -> None:
         self._allow_tools = allow_tools
         self._restrict_names = restrict_names
+        self._parallel_tool_calls = parallel_tool_calls
+        self._sent_tool_call = False
         self._tok = tokenizer
         self._id_start = special_ids.get("start")
         self._id_message = special_ids.get("message")
@@ -395,10 +398,13 @@ class MuseChannelParser:
                 # Keep the unwanted invocation as text, including in a mixed list.
                 events.append(("text", raw[start:end]))
                 continue
+            if self._sent_tool_call and not self._parallel_tool_calls:
+                continue
+            self._sent_tool_call = True
             call = {"id": f"call_{uuid.uuid4().hex[:12]}", "name": tc["name"], "arguments": tc["arguments"]}
             events.append(("tool_call", call))
         rest = raw[end:]
-        if rest.strip() and (not events or "<atem:invoke" in rest):
+        if rest.strip() and (not end or "<atem:invoke" in rest):
             events.append(("text", rest))
         return events
 
@@ -1795,7 +1801,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, response_format=resp_fmt, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
+                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names,
+                                   parallel_tool_calls=body.get("parallel_tool_calls") is not False)
 
         if not stream:
             content_parts: List[str] = []
@@ -2284,7 +2291,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
+                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names,
+                                   parallel_tool_calls=body.get("parallel_tool_calls") is not False)
 
         def function_call_item(tc: Dict[str, Any]) -> Dict[str, Any]:
             return {
@@ -2624,8 +2632,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         payload = self._build_backend_payload(
             prompt_ids, body, default_max=4096, allow_tool_calls=bool(tool_schemas)
         )
+        choice = body.get("tool_choice")
+        single = isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
+                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names,
+                                   parallel_tool_calls=not single)
 
         if not stream:
             parts: List[Tuple[str, Any]] = []

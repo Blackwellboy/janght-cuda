@@ -78,6 +78,40 @@ class TestToolChoice(AgentApiTestCase):
                             self.assertEqual(self.names(raw, stream), set())
                             self.assertIn("note", raw)
 
+    def test_parallel_calls_off(self):
+        messages = [{"role": "user", "content": "Read the note and check its date."}]
+        schema = {"type": "object", "properties": {"key": {"type": "string"}}}
+        functions = [dict(name=n, parameters=schema) for n in ("read", "date")]
+        chat = dict(messages=messages, tools=[dict(type="function", function=f) for f in functions])
+        responses = dict(input=messages, tools=[dict(type="function", **f) for f in functions])
+        anthropic = dict(messages=messages, tools=[dict(name=f["name"], input_schema=schema) for f in functions])
+        # Two calls in one block, then the same function again in a new message.
+        calls = (b'<atem:function_calls><atem:invoke name="read"><atem:parameter name="key">note</atem:parameter>'
+                 b'</atem:invoke><atem:invoke name="date"></atem:invoke></atem:function_calls>')
+        msg, end, start, done = [SPECIAL[f"<|{k}|>"] for k in ("message", "eom", "start", "eot")]
+        self.TOKENS = [msg, *calls, end, start, *b"assistant to=read", msg, *b'{"key":"again"}', done]
+        for route, body in [("chat/completions", chat), ("responses", responses), ("messages", anthropic)]:
+            for stream in (False, True):
+                for parallel in (False, True, None):
+                    with self.subTest(route=route, stream=stream, parallel=parallel):
+                        request = dict(body, stream=stream)
+                        if route == "messages":
+                            disable = None if parallel is None else not parallel
+                            request["tool_choice"] = dict(type="auto", disable_parallel_tool_use=disable)
+                        else:
+                            request["parallel_tool_calls"] = parallel
+                        status, raw = self.request("POST", "/v1/" + route, request)
+                        self.assertEqual(status, 200, raw)
+                        expected = {"read"} if parallel is False else {"read", "date"}
+                        self.assertEqual(self.names(raw, stream), expected)
+                        self.assertIn("note", raw)
+                        self.assertEqual("again" in raw, parallel is not False)
+                        if route == "responses":
+                            reply = self.sse_events(raw)[-1][1]["response"] if stream else json.loads(raw)
+                            status, saved = self.request("GET", "/v1/responses/" + reply["id"])
+                            self.assertEqual(status, 200)
+                            self.assertEqual(self.names(saved, False), expected)
+
     def test_named_tool(self):
         messages = [{"role": "user", "content": "Read the note"}]
         schema = {"type": "object", "properties": {"key": {"type": "string"}}}
