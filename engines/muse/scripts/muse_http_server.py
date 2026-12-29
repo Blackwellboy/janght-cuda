@@ -99,7 +99,10 @@ def _schema_types(schema: Any, root: Optional[Dict[str, Any]] = None, seen: Opti
                     continue
                 seen.add(ref)
                 sub = target
-        types |= _schema_types(sub, root, seen) or {"any"}
+        sub_types = _schema_types(sub, root, seen)
+        if not sub_types and isinstance(sub, dict) and (sub.get("anyOf") or sub.get("oneOf")):
+            continue  # all its references were counted elsewhere in this union
+        types |= sub_types or {"any"}
     return types
 
 

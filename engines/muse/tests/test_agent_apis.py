@@ -585,6 +585,24 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                   "loop": "123", "missing": "5", "typed": "123", "count": "7"}
         self.check_tool_arguments(values, params, dict(values, none=None, place={"zip": "123"}, missing=5, count=7))
 
+    def test_shared_tool_argument_choices(self):
+        def ref(name):
+            return {"$ref": "#/$defs/" + name}
+
+        null = {"type": "null"}
+        params = {"type": "object", "$defs": {
+            "Code": {"enum": ["123", "true"]}, "Tag": {"enum": ["on", "off"]},
+            "All": {"anyOf": [ref("Code"), ref("Tag"), {"enum": ["old"]}]},
+            "Current": {"oneOf": [ref("Code"), ref("Tag")]},
+            "A": {"anyOf": [ref("B"), ref("Code")]}, "B": {"anyOf": [ref("A")]}},
+            "properties": {
+                "code": {"anyOf": [ref("All"), ref("Current"), null]},
+                "other": {"anyOf": [ref("Current"), ref("All"), null]},
+                "loop": {"anyOf": [ref("A"), null]},
+                "free": {"anyOf": [ref("Code"), {}]}}}
+        values = {"code": "123", "other": "123", "loop": "true", "free": "7"}
+        self.check_tool_arguments(values, params, dict(values, free=7))
+
     def check_tool_arguments(self, values, params, expected):
         tool = {"type": "function", "name": "lookup", "parameters": params}
         fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
