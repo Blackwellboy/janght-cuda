@@ -1085,8 +1085,6 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
         if itype not in (None, "message"):
             continue  # e.g. a `reasoning` item sent back from an earlier output: not something the user said
         role = str(item.get("role") or "user")
-        if role == "developer":
-            role = "system"
         messages.append({"role": role, "content": _responses_text(item.get("content"))})
         join_reasoning()
     return messages
@@ -1276,6 +1274,9 @@ class MuseFrontendState:
         self.sse_pace_ms = _parse_sse_pace_ms()
         self.tok_lock = threading.Lock()
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
+        # Older packs come with a chat template that silently drops developer messages.
+        template = getattr(self.tokenizer, "chat_template", None)
+        self.developer_role = "developer" if not template or "developer" in str(template) else "system"
         self.special_ids: Dict[str, Optional[int]] = {
             "bos": self._find_tok("<|begin_of_text|>", self.tokenizer.bos_token_id),
             "eos": self._find_tok("<|end_of_text|>", self.tokenizer.eos_token_id),
@@ -1301,7 +1302,10 @@ class MuseFrontendState:
         reasoning_effort: Optional[str] = None,
         response_format: Optional[Dict[str, Any]] = None,
     ) -> List[int]:
-        norm_msgs = _normalize_openai_messages(messages)
+        norm_msgs = [
+            {**m, "role": self.developer_role} if m.get("role") == "developer" else m
+            for m in _normalize_openai_messages(messages)
+        ]
         effort = reasoning_effort or self.default_effort
         if effort not in ("low", "medium", "high", "xhigh"):
             effort = self.default_effort

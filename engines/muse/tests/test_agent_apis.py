@@ -30,6 +30,7 @@ SPECIAL = {
 
 class RecordingByteTokenizer:
     bos_token_id, eos_token_id, unk_token_id = 1000, 1001, None
+    chat_template = None
     last_messages = None
     last_kwargs = None
 
@@ -300,6 +301,39 @@ class TestSchemaError(AgentApiTestCase):
 
 
 class TestStatefulResponsesApi(AgentApiTestCase):
+    def test_developer_after_instructions(self):
+        self.TOKENS = chat_tokens("OK")
+        instructions = {"role": "system", "content": "Be brief."}
+        developer = {"role": "developer", "content": "Answer in Chinese."}
+        user = {"role": "user", "content": "Hello"}
+        # Muse renders a distinct developer header after the initial instructions.
+        status, _ = self.request("POST", "/v1/chat/completions", {"messages": [instructions, developer, user]})
+        self.assertEqual(status, 200)
+        chat_ids = self.payload["prompt_tokens"]
+        status, raw = self.request("POST", "/v1/responses", {
+            "instructions": instructions["content"], "input": [developer, user]})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.payload["prompt_tokens"], chat_ids)
+
+        status, _ = self.request("POST", "/v1/responses", {
+            "previous_response_id": json.loads(raw)["id"], "instructions": "Be precise.", "input": "Again"})
+        self.assertEqual(status, 200)
+        self.assertEqual(RecordingByteTokenizer.last_messages[1], developer)
+
+    def test_template_without_developer_role(self):
+        self.addCleanup(setattr, RecordingByteTokenizer, "chat_template", None)
+        for template, role in (("{% if role == 'system' %}", "system"), ("{% if role == 'developer' %}", "developer")):
+            RecordingByteTokenizer.chat_template = template
+            state = front.MuseFrontendState("", "muse", "127.0.0.1", 1, "", "low", 0.0)
+            for route, field in (("chat", "messages"), ("responses", "input")):
+                with self.subTest(role=role, route=route):
+                    messages = [{"role": "system", "content": "Be brief."},
+                                {"role": "developer", "content": "Answer in Chinese."}, {"role": "user", "content": "Hi"}]
+                    if field == "input":
+                        messages = front._responses_input_to_messages(messages)
+                    state.render_chat_prompt(messages)
+                    self.assertEqual([m["role"] for m in RecordingByteTokenizer.last_messages], ["system", role, "user"])
+
     def test_post_chain_get_delete_and_404(self):
         # Turn 1
         self.TOKENS = chat_tokens("Hello Alice!")
