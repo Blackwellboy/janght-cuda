@@ -1175,6 +1175,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     LingTools spec;
     if (const auto* p = req.find("parallel_tool_calls"); p && p->is_bool()) spec.parallel = p->bool_val;
     std::string tools_json;
+    bool must_call = false;
     if (allow_tools) {
         const auto* choice = req.find("tool_choice");
         if (is_anthropic && choice) {
@@ -1185,12 +1186,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const auto name = selected ? field(*selected, "name") : (choice ? field(*choice, "name") : "");
         if (!name.empty() && (field(*choice, "type") == "function" || field(*choice, "type") == "tool"))
             spec.selected.insert(name);
+        must_call = !spec.selected.empty();
+        if (choice) must_call |= choice->str_val == "required" || (is_anthropic && field(*choice, "type") == "any");
         const auto* allowed = choice && field(*choice, "type") == "allowed_tools" ? choice->find("tools") : nullptr;
         // Chat wraps the list in allowed_tools. Responses puts it on the choice itself.
         if (!allowed && choice && field(*choice, "type") == "allowed_tools") {
             if (const auto* nested = choice->find("allowed_tools")) allowed = nested->find("tools");
         }
         if (allowed && allowed->is_array() && !is_anthropic) {
+            const auto* nested = choice->find("allowed_tools");
+            must_call = field(nested ? *nested : *choice, "mode") == "required";
             auto function_name = [](const JsonValue& tool) -> std::string {
                 if (const auto type = field(tool, "type"); !type.empty() && type != "function") return {};
                 const auto* fn = tool.find("function");
@@ -1240,6 +1245,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             tools_json += argument_json(tool);
         }
     }
+
+    // The template has no word for a required call. Said last, so that the saved chat before it can be reused.
+    if (must_call && !tools_json.empty())
+        msgs.push_back({"system", "You MUST call at least one tool in your next response.", "", ""});
 
     const auto* kwargs = req.find("chat_template_kwargs");
     const auto* keep = kwargs ? kwargs->find("preserve_thinking") : nullptr;

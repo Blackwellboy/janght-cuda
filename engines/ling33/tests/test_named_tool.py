@@ -46,5 +46,30 @@ def test_named_tool():
                 assert names(route, got, stream) == ["clock", "clock", "weather"]
 
 
+def test_required_call():
+    line = "<role>SYSTEM</role>You MUST call at least one tool in your next response.<|role_end|>"
+    end = "<role>ASSISTANT</role>"
+    reply = [THINK_END, *weather("Oslo"), EOS]
+    with server(*([reply] * 30)) as srv:
+        for route, base in ROUTES.items():
+            messages = route == "messages"
+            named = {"type": "function", "name": "weather", "function": {"name": "weather"}}
+            subset = {"mode": "required", "tools": [{"type": "function", "name": "weather", "function": {"name": "weather"}}]}
+            required = [{"type": "any"}, {"type": "tool", "name": "weather"}] if messages else [
+                "required", named, dict(type="allowed_tools", **({"allowed_tools": subset} if "chat" in route else subset))]
+            for stream in (False, True):
+                srv.request("/v1/" + route, dict(base, stream=stream))
+                chat, answer = srv.prompts()[-1].rsplit(end, 1)
+                assert line not in chat
+                for choice in required:
+                    got = srv.request("/v1/" + route, dict(base, tool_choice=choice, stream=stream))
+                    assert names(route, got, stream) == ["weather"]
+                    # Said last: the saved chat before it can be reused.
+                    assert srv.prompts()[-1] == chat + line + end + answer, (route, choice)
+                srv.request("/v1/" + route, dict(base, tool_choice={"type": "auto"} if messages else "auto", stream=stream))
+                assert srv.prompts()[-1] == chat + end + answer
+
+
 if __name__ == "__main__":
     test_named_tool()
+    test_required_call()
