@@ -2,7 +2,7 @@
 
 use crate::api::{
     collect_generation, map_openai_submit_error, unix_timestamp_secs, GenError, ServerState,
-    SsePacer, StoredResponse,
+    ReasoningTokens, SsePacer, StoredResponse,
 };
 use crate::driver::compute_wait_step_cap;
 use crate::dsml::{
@@ -478,15 +478,6 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "arguments": tc.arguments_json,
                     }));
                 }
-                let reasoning_tokens = if parsed.reasoning.is_empty() {
-                    0
-                } else {
-                    state
-                        .tokenizer
-                        .encode_literal(&parsed.reasoning)
-                        .len()
-                        .min(gen.completion_tokens)
-                };
                 let resp = json!({
                     "id": resp_id,
                     "object": "response",
@@ -501,7 +492,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "input_tokens": prompt_len,
                         "input_tokens_details": { "cached_tokens": cached_tokens },
                         "output_tokens": gen.completion_tokens,
-                        "output_tokens_details": { "reasoning_tokens": reasoning_tokens },
+                        "output_tokens_details": { "reasoning_tokens": gen.reasoning_tokens },
                         "total_tokens": prompt_len + gen.completion_tokens,
                     }
                 });
@@ -580,6 +571,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let mut full_reasoning = String::new();
 
     let mut completion_tokens = 0usize;
+    let mut reasoning = ReasoningTokens::new(encoded.output_starts_in_thinking);
     let mut finish_reason_code: u8 = 0;
     let mut steps_seen = 0usize;
     let mut finished = false;
@@ -898,6 +890,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     let is_eos = ev.stop_reason == JANGHT_STOP_EOS || ev.token_id == eos_id;
                     completion_tokens += 1;
                     if !is_eos {
+                        reasoning.push(&state.tokenizer, ev.token_id);
                         token_delta.clear();
                         decoder.push_token(
                             &state.tokenizer,
@@ -978,15 +971,6 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     close_message!(status);
     close_fc!();
 
-    let reasoning_tokens = if full_reasoning.is_empty() {
-        0
-    } else {
-        state
-            .tokenizer
-            .encode_literal(&full_reasoning)
-            .len()
-            .min(completion_tokens)
-    };
     let final_ev_name = if status == "completed" {
         "response.completed"
     } else {
@@ -1006,7 +990,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             "input_tokens": prompt_len,
             "input_tokens_details": { "cached_tokens": cached_tokens },
             "output_tokens": completion_tokens,
-            "output_tokens_details": { "reasoning_tokens": reasoning_tokens },
+            "output_tokens_details": { "reasoning_tokens": reasoning.count },
             "total_tokens": prompt_len + completion_tokens,
         }
     });

@@ -2010,3 +2010,46 @@ async fn test_assistant_prefill_keeps_the_start_of_the_continuation() {
     assert_eq!(msg["content"], "Done.");
     drv.shutdown();
 }
+
+#[tokio::test]
+async fn test_responses_counts_generated_reasoning_ids() {
+    // "abc" can be generated as three tokens even though the encoder prefers one.
+    let tok = ModelTokenizer::from_json_bytes(json!({
+        "added_tokens": [{"id": 0, "content": "<｜begin▁of▁sentence｜>"},
+                         {"id": 1, "content": "<｜end▁of▁sentence｜>"},
+                         {"id": 9, "content": "</think>"}],
+        "model": {"type": "BPE", "vocab": {"a": 2, "b": 3, "c": 4, "ab": 5, "abc": 6,
+                                           "</th": 7, "ink>": 8, "c</th": 10},
+                  "merges": [["a", "b"], ["ab", "c"]]}
+    }).to_string().as_bytes()).unwrap();
+    assert_eq!(tok.encode_literal("abc"), vec![6]);
+
+    for (ids, cut, expected) in [
+        (vec![2, 3, 4, 9, 6], false, 3),
+        (vec![6, 9, 6], false, 1),
+        (vec![2, 3, 4, 7, 8, 6], false, 3), // split closing tag
+        (vec![2, 3, 10, 8, 6], false, 3),   // the last thought token starts the tag
+        (vec![2, 3, 4], true, 3),
+    ] {
+        let backend = ScriptedBackend::new(ids.clone(), !cut);
+        backend.inner.lock().unwrap().tokens_per_step = 4;
+        let drv = EngineDriver::spawn_with_tuning(backend, 0, 0);
+        let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+        for stream in [false, true] {
+            let req = json!({"input": "abc", "stream": stream, "max_output_tokens": if cut { 3 } else { 16 }});
+            let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            let reply: Value = if stream {
+                let last = body.lines().rev().find_map(|l| l.strip_prefix("data: ")).unwrap();
+                serde_json::from_str::<Value>(last).unwrap()["response"].take()
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            assert_eq!(reply["output"][0]["summary"][0]["text"], "abc");
+            assert_eq!(reply["usage"]["output_tokens"], ids.len() + usize::from(!cut));
+            assert_eq!(reply["usage"]["output_tokens_details"]["reasoning_tokens"], expected,
+                       "ids={ids:?}, stream={stream}");
+        }
+        drv.shutdown();
+    }
+}
