@@ -37,6 +37,7 @@ bool Ling33Engine::generate(const std::vector<int32_t>& prompt, const SamplingPa
     std::ofstream log(cfg_.pack_dir + "/prompts", std::ios::app);
     for (auto id : prompt) log << id << ' ';
     log << std::endl;
+    std::ofstream(cfg_.pack_dir + "/seeds", std::ios::app) << sp.seed << std::endl;
     std::ofstream(cfg_.pack_dir + "/sampling", std::ios::app)
         << sp.temperature << ' ' << sp.top_p << ' ' << sp.top_k << ' ' << sp.max_tokens << std::endl;
     static std::ifstream replies(cfg_.pack_dir + "/replies");
