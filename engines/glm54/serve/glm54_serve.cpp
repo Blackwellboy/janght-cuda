@@ -1407,6 +1407,7 @@ struct ParsedReq {
     bool clear_thinking = false;
     bool stream = false;
     bool echo = false;
+    bool single_call = false;
     bool enable_thinking = true;
     ResponseFormatSpec response_format{};
     glm54_sample_params_t sp{};
@@ -1487,6 +1488,10 @@ static void read_tool_choice(const std::string& body, size_t& i, ParsedReq& r, b
     skip_jval(body, i);
     json_fsm::detail::JsonValue choice;
     if (!json_fsm::detail::JsonParser(body.substr(start, i - start)).parse(choice)) return;
+    if (messages) {
+        const auto* single = choice.find("disable_parallel_tool_use");
+        if (single && single->kind == json_fsm::detail::JsonValue::kBool) r.single_call = single->bval;
+    }
     const auto* type = choice.find("type");
     if (!type) return;
     if (messages && type->sval == "none") r.text_only = true;
@@ -1558,6 +1563,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
             if (i == beg) ++i;
         }
         else if (k == "echo")            { r.echo = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "parallel_tool_calls") { r.single_call = body.compare(i, 5, "false") == 0; skip_jval(body, i); }
         else if (k == "stream")          { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking") { r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "temperature")     { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
@@ -1732,6 +1738,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
         else if (k == "instructions")         parse_jstr(body, i, rr.instructions);
         else if (k == "previous_response_id") parse_jstr(body, i, rr.previous_response_id);
         else if (k == "store")               { rr.store = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
+        else if (k == "parallel_tool_calls") { rr.base.single_call = body.compare(i, 5, "false") == 0; skip_jval(body, i); }
         else if (k == "stream")              { rr.base.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking")     { rr.base.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "reasoning_effort")    { parse_jstr(body, i, rr.base.reasoning_effort); rr.base.enable_thinking = (rr.base.reasoning_effort != "none"); }
@@ -2299,9 +2306,12 @@ static void split_reasoning_and_tools(
             pos = end_tc + 12;
             continue;
         }
-        args += "}";
-        if (call_offsets) call_offsets->push_back(content.size());
-        tool_calls.push_back({fname, args});
+        // Consume extra calls without putting them back into the answer or the next prompt.
+        if (!req.single_call || tool_calls.empty()) {
+            args += "}";
+            if (call_offsets) call_offsets->push_back(content.size());
+            tool_calls.push_back({fname, args});
+        }
         pos = end_tc + 12;
     }
 }
@@ -3183,6 +3193,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     ctx->held.erase(0, consumed);
                     if (end == std::string::npos) break;
                     for (const auto& tc : ready_tcs) {
+                        if (ctx->req->single_call && ctx->n_tools) break;
                         if (ctx->text_block_open) {
                             std::string close_ev =
                                 "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":" +
@@ -3457,6 +3468,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->req, reasoning, c_part, tcs);
                             ctx->held.erase(0, end + kClose.size());
                             for (const auto& tc : tcs) {
+                                if (ctx->req->single_call && ctx->n_tools) break;
                                 if (!calls.empty()) calls += ",";
                                 calls += "{\"index\":" + std::to_string(ctx->n_tools) + "," + tool_call_fields(ctx->cid, ctx->n_tools, tc);
                                 ++ctx->n_tools;

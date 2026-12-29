@@ -371,6 +371,69 @@ int main() {
                      "<tool_response>AAA</tool_response>"), "stored history (stream %s) was: %s", stream, p.c_str());
     }
 
+    // The limit is per reply, even across text. A call to an unknown tool counts like any other.
+    for (const std::string path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+        const bool chat = has(path, "chat"), messages = has(path, "messages");
+        const std::string tools = chat ?
+            R"("tools":[{"type":"function","function":{"name":"list"}},{"type":"function","function":{"name":"read"}}],)" :
+            messages ? R"("tools":[{"name":"list","input_schema":{"type":"object"}},{"name":"read","input_schema":{"type":"object"}}],)" :
+            R"("tools":[{"type":"function","name":"list"},{"type":"function","name":"read"}],)";
+        const std::string end = chat || messages ? R"("messages":[{"role":"user","content":"Check the files"}]})" :
+                                                  R"("input":"Check the files"})";
+        for (bool stream : {false, true}) {
+            for (const std::string mode : {"default", "parallel", "null", "single", "named", "unlisted"}) {
+                const bool named = mode == "named", unlisted = mode == "unlisted";
+                const bool single = named || unlisted || mode == "single";
+                std::string opts;
+                if (messages && mode != "default") {
+                    opts = named ? R"("tool_choice":{"type":"tool","name":"read",)" : R"("tool_choice":{"type":"auto",)";
+                    opts += R"("disable_parallel_tool_use":)";
+                    opts += mode == "null" ? "null}," : single ? "true}," : "false},";
+                } else if (mode != "default") {
+                    if (named) opts = chat ? R"("tool_choice":{"type":"function","function":{"name":"read"}},)" :
+                                             R"("tool_choice":{"type":"function","name":"read"},)";
+                    opts += R"("parallel_tool_calls":)";
+                    opts += mode == "null" ? "null," : single ? "false," : "true,";
+                }
+                const std::string first = unlisted ? "other" : "list";
+                reply(std::string(chat ? "plan</think>" : "") + "Start.<tool_call>" + first +
+                      "<arg_key>path</arg_key><arg_value>folder</arg_value></tool_call>"
+                      "<tool_call>read<arg_key>path</arg_key><arg_value>note</arg_value></tool_call>Between."
+                      "<tool_call>read<arg_key>path</arg_key><arg_value>extra</arg_value></tool_call>" +
+                      "Done.");
+                const auto wire = post(path, (stream ? R"({"stream":true,)" : "{") + opts + tools + end);
+                const auto label = path + " " + mode + (stream ? " stream" : " whole");
+                const std::string want = !single ? "listreadread" : named ? "read" : unlisted ? "other" : "list";
+                CHECK(has(wire, "200 OK"), "%s refused", label.c_str());
+                if (stream && !chat && !messages) {
+                    for (const std::string kind : {"output_item.added", "output_item.done", "completed"}) {
+                        std::string names;
+                        const auto event = "event: response." + kind + "\n";
+                        for (size_t i = 0; (i = wire.find(event, i)) != std::string::npos; ++i)
+                            names += joined(wire.substr(i, wire.find("\n\n", i) - i), "name");
+                        CHECK(names == want, "%s wrong calls in %s", label.c_str(), kind.c_str());
+                    }
+                } else {
+                    CHECK(joined(wire, "name") == want, "%s returned the wrong calls", label.c_str());
+                }
+                CHECK(has(wire, "extra") == !single, "%s repeated a call", label.c_str());
+                const auto text = joined(wire, chat ? "content" : messages ? "text" : "output_text");
+                CHECK(has(text, "Start.") && has(text, "Between.Done."), "%s lost surrounding text", label.c_str());
+                if (chat || messages) continue;
+                const auto start = wire.find("\"id\":\"resp_") + 6;
+                const auto id = wire.substr(start, wire.find('"', start) - start);
+                const auto get = send_raw("GET /v1/responses/" + id + " HTTP/1.1\r\n\r\n", 4096);
+                CHECK(has(get, "200 OK") && has(wire, get.substr(get.find("\r\n\r\n") + 4)) && joined(get, "name") == want,
+                      "%s GET disagrees", label.c_str());
+                reply("OK");
+                p = prompt("{\"previous_response_id\":\"" + id + R"(","input":[{"type":"function_call_output","call_id":"call_)" +
+                           id + R"(_0","output":"OK"}]})", "/v1/responses");
+                CHECK(has(p, "extra") == !single && has(p, named ? "note" : "folder") &&
+                      has(p, "Between.") && has(p, "Done."), "%s saved the wrong turn", label.c_str());
+            }
+        }
+    }
+
     for (const char* path : {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}) {
         const std::string text = R"("messages":[{"role":"user","content":"x"}],"prompt":"x","input":"x")";
         post(path, "{\"repetition_penalty\":1.25,\"presence_penalty\":0.5,\"frequency_penalty\":-2," + text + "}");
