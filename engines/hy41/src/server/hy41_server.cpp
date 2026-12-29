@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1026,6 +1027,25 @@ static void handle_client(int cfd, ServerState& st) {
         float n;
         if (!read_num_in(body, n_pos, 1, 1, n) || n != 1) return refuse("Only n=1 is supported");
     }
+
+    // A wrong value is refused, not replaced by the default in silence. null means the default.
+    auto bad_number = [&](const char* key, double lo, double hi, bool whole) {
+        size_t p = 0;
+        float unused;
+        if (!find_json_key(body, key, p) || body.compare(p, 4, "null") == 0) return false;
+        if (read_num_in(body, p, lo, hi, unused)) {
+            const double v = std::strtod(body.c_str() + p, nullptr);
+            if (!whole || v == std::floor(v)) return false;
+        }
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), hi < 1e9 ? "%s must be a%s number from %g to %g" : "%s must be a%s number of at least %g",
+                      key, whole ? " whole" : "", lo, hi);
+        refuse(msg);
+        return true;
+    };
+    if (bad_number("temperature", 0, 1e18, false) || bad_number("top_p", 0, 1, false) || bad_number("top_k", -1, 1e18, true) ||
+        bad_number("max_tokens", -1, 1e18, true) || bad_number("max_completion_tokens", -1, 1e18, true) ||
+        (is_resp && bad_number("max_output_tokens", -1, 1e18, true))) return;
 
     SamplingParams sp;
     if (!is_resp) {
