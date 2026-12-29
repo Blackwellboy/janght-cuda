@@ -162,6 +162,30 @@ struct Refs {
     todo: Vec<(String, u32)>,
 }
 
+/// Types an enum item can have, as bits in the order of the names below.
+fn declared_types(declared: Option<&Value>) -> u8 {
+    const NAMES: [&str; 7] = ["null", "boolean", "string", "number", "integer", "array", "object"];
+    let bit = |t: &Value| NAMES.iter().position(|n| t.as_str() == Some(n)).map_or(u8::MAX, |i| 1 << i);
+    let bits = match declared {
+        Some(Value::Array(types)) => types.iter().fold(0, |bits, t| bits | bit(t)),
+        Some(t) => bit(t),
+        None => 0,
+    };
+    if bits == 0 { u8::MAX } else { bits }
+}
+
+fn type_bits(item: &Value) -> u8 {
+    match item {
+        Value::Null => 1,
+        Value::Bool(_) => 2,
+        Value::String(_) => 4,
+        Value::Number(n) if n.as_f64().is_some_and(|n| n.fract() == 0.0) => 8 | 16,
+        Value::Number(_) => 8,
+        Value::Array(_) => 32,
+        Value::Object(_) => 64,
+    }
+}
+
 fn compile_node(
     val: &Value,
     defs: &HashMap<String, &Value>,
@@ -207,7 +231,15 @@ fn compile_node(
             return Err("json_schema enum must not be empty".to_string());
         }
         let mut lits = Vec::with_capacity(arr.len());
+        // A schema whose type matches no choice still gets an answer from the list.
+        let mut types = declared_types(obj.get("type"));
+        if !arr.iter().any(|item| type_bits(item) & types != 0) {
+            types = u8::MAX;
+        }
         for item in arr {
+            if type_bits(item) & types == 0 {
+                continue;
+            }
             let lit =
                 serde_json::to_vec(item).map_err(|e| format!("invalid enum item in schema: {e}"))?;
             lits.push(lit);
