@@ -93,7 +93,7 @@ def test_closing_token_in_argument():
 def test_chat_history_thinking_names():
     user = {"role": "user", "content": "Forecast?"}
     reply = [*b"check", THINK_END, *weather("A"), EOS]
-    with server(reply, *([[EOS]] * 8)) as srv:
+    with server(reply, *([[EOS]] * 9)) as srv:
         result = srv.request(ROUTE, dict(messages=[user], tools=TOOLS))
         answer = result["choices"][0]["message"]
         call, = answer["tool_calls"]
@@ -104,6 +104,7 @@ def test_chat_history_thinking_names():
                        # The same thought twice goes into the prompt once.
                        dict(reasoning=thought, content=f"<think>{thought}</think>"),
                        dict(thinking=thought, content=f"<think>{thought}</think>"),
+                       dict(thinking=thought, content=f"\n <think>{thought}</think>"),
                        dict(reasoning_content=thought, thinking="other", reasoning="other"),
                        dict(reasoning_content="", thinking="other")):
             srv.request(ROUTE, dict(messages=[user, dict(answer, **fields), tool], tools=TOOLS))

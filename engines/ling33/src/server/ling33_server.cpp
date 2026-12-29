@@ -658,7 +658,8 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
     if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
     if (!messages && role == "assistant") {
         // Text that starts with its own thought goes first, or the thought would be in the prompt twice.
-        const bool tagged = msg.content.rfind("<think>", 0) == 0 && msg.content.find("</think>") != std::string::npos;
+        const size_t open = msg.content.find_first_not_of(" \t\r\n");
+        const bool tagged = msg.content.find("</think>") != std::string::npos && msg.content.compare(open, 7, "<think>") == 0;
         if (const auto* rc = m.find("reasoning_content"); !tagged && (!rc || rc->is_null())) {
             const auto* thought = m.find("thinking");
             msg.reasoning_content = field(m, thought && !thought->is_null() ? "thinking" : "reasoning");
