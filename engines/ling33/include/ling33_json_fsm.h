@@ -1094,8 +1094,61 @@ struct FsmThread {
     bool operator<(const FsmThread& o) const noexcept { return frames < o.frames; }
 };
 
+// Formatting belongs to the byte stream, even when a token crosses a
+// quote or a number ends on the first space. Count CRLF as one break.
+struct JsonWhitespace {
+    unsigned length = 0, lines = 0, indent = 0, depth = 0;
+    bool quoted = false, escaped = false, cr = false;
+
+    bool advance(uint8_t c) {
+        if (quoted) {
+            if (!escaped && c == '"') quoted = false;
+            escaped = !escaped && c == '\\';
+        } else if (detail::is_json_ws(c)) {
+            const bool new_line = c == '\r' || (c == '\n' && !cr);
+            if (length == 256) return false;
+            // After a blank line only the next line's indentation may follow.
+            if (lines == 2 && !(cr && c == '\n') && (new_line || indent++ == 8 * depth)) return false;
+            ++length;
+            lines += new_line;
+            cr = c == '\r';
+        } else {
+            restart();
+            quoted = c == '"';
+            if (c == '{' || c == '[') ++depth;
+            if (c == '}' || c == ']') --depth;
+        }
+        return true;
+    }
+
+    void restart() {
+        length = lines = indent = 0;
+        cr = false;
+    }
+
+    // The cache holds a mask starting with a fresh run. Only the leading
+    // whitespace of an allowed token can extend the current run.
+    void filter(std::vector<uint64_t>& bits, const std::vector<std::string>& tokens) const {
+        if (!length) return;
+        for (size_t w = 0; w < bits.size(); ++w) {
+            for (uint64_t set = bits[w]; set; set &= set - 1) {
+                unsigned b = __builtin_ctzll(set);
+                auto run = *this;
+                for (uint8_t c : tokens[64 * w + b]) {
+                    if (!detail::is_json_ws(c)) break;
+                    if (!run.advance(c)) {
+                        bits[w] &= ~(1ULL << b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
 class FsmState {
 public:
+    JsonWhitespace whitespace;
     static constexpr size_t kMaxNestDepth = 32;
     static constexpr size_t kMaxThreads   = 64;
 
@@ -1138,6 +1191,10 @@ public:
 
     bool advance_byte(const CompiledSchema& schema, uint8_t b) {
         if (threads.empty()) return false;
+        if (!whitespace.advance(b)) {
+            threads.clear();
+            return false;
+        }
         std::vector<FsmThread> next;
         next.reserve(threads.size() + 2);
         for (const auto& th : threads) {
@@ -1880,6 +1937,7 @@ public:
         const uint64_t h1 = state_.state_hash();
         const uint64_t h2 = state_.state_hash2();
         if (cache_ && cache_->get(schema_.schema_id(), h1, h2, allowed_bitset)) {
+            state_.whitespace.filter(allowed_bitset, vocab_.token_bytes);
             return;
         }
 
@@ -1905,6 +1963,7 @@ public:
                     const auto& bucket = vocab_.by_first_byte[b0];
                     if (bucket.empty()) continue;
                     FsmState after_b0 = state_;
+                    if (after_b0.whitespace.length) after_b0.whitespace.restart();
                     if (!after_b0.advance_byte(schema_, static_cast<uint8_t>(b0))) continue;
                     for (int32_t tid : bucket) {
                         const std::string& bs = vocab_.token_bytes[tid];
@@ -1927,6 +1986,7 @@ public:
         if (cache_) {
             cache_->put(schema_.schema_id(), h1, h2, allowed_bitset);
         }
+        state_.whitespace.filter(allowed_bitset, vocab_.token_bytes);
     }
 
     // Ready-to-pass callback for SamplingParams::logit_mask_fn
