@@ -261,13 +261,7 @@ struct LingTools {
         if (!visited.insert(&s).second) return;
         if (visited.size() > 64) { types.insert("string"); return; }
         if (const auto* ref = s.find("$ref")) {
-            const auto& path = ref->str_val;
-            const Value* at = path.compare(0, 2, "#/") == 0 ? &root : nullptr;
-            for (size_t i = 1; at && i < path.size();) {
-                const auto end = std::min(path.find('/', i + 1), path.size());
-                at = at->find(path.substr(i + 1, end - i - 1));
-                i = end;
-            }
+            const auto* at = json_fsm::CompiledSchema::resolve_ref(root, ref->str_val);
             if (at) schema_types(*at, root, types, visited);
             else types.insert("string");
             return;
@@ -292,12 +286,20 @@ struct LingTools {
         const std::string raw = json_fsm::valid_utf8(text);
         Value v;
         if (json_fsm::parse_json(raw, v) && !v.is_string()) {
-            const auto* props = params ? params->find("properties") : nullptr;
+            // A tool can reference its whole parameter object. Keep params as
+            // the root for references inside that object, too.
+            const auto* schema = params;
+            for (int depth = 0; schema && depth < 64; ++depth) {
+                const auto* ref = schema->find("$ref");
+                if (!ref || schema->find("properties") || schema->find("additionalProperties")) break;
+                schema = json_fsm::CompiledSchema::resolve_ref(*params, ref->str_val);
+            }
+            const auto* props = schema ? schema->find("properties") : nullptr;
             Types types;
             std::unordered_set<const Value*> visited;
             const auto* p = props ? props->find(key) : nullptr;
             // Pattern rules may also cover a key outside properties.
-            if (!p && params && !params->find("patternProperties")) p = params->find("additionalProperties");
+            if (!p && schema && !schema->find("patternProperties")) p = schema->find("additionalProperties");
             if (p) {
                 schema_types(*p, *params, types, visited);
                 if (types.empty() && p->find("$ref")) types.insert("string");
