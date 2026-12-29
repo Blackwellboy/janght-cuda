@@ -44,6 +44,7 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict, deque
+from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
@@ -126,6 +127,14 @@ def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None, root: 
         try:
             return int(stripped)
         except ValueError:
+            # JSON integers can also be written as 3.0 or 1e3. Avoid rounding through float.
+            try:
+                n = Decimal(stripped)
+            except InvalidOperation:
+                return val
+            # Bound exponent expansion even when Python's integer string limit is disabled.
+            if n.is_finite() and n.adjusted() < 640 and n == n.to_integral_value():
+                return int(n)
             return val
     if expected_type == "number":
         try:

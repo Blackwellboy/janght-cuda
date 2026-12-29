@@ -585,6 +585,16 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                   "loop": "123", "missing": "5", "typed": "123", "count": "7"}
         self.check_tool_arguments(values, params, dict(values, none=None, place={"zip": "123"}, missing=5, count=7))
 
+    def test_optional_integer_tool_arguments(self):
+        count, null = {"$ref": "#/$defs/Count"}, {"type": "null"}
+        params = {"type": "object", "$defs": {"Count": {"type": "integer"}}, "properties": {
+            "units": {"anyOf": [count, null]}, "size": {"oneOf": [null, count]},
+            "boxes": {"anyOf": [count, null]}, "spares": {"anyOf": [count, null]},
+            "code": {"type": "string"}, "fraction": {"type": "integer"}}}
+        values = {"units": "3.0", "size": "1e3", "boxes": "7", "spares": "null",
+                  "code": "3.0", "fraction": "1.5"}
+        self.check_tool_arguments(values, params, dict(values, units=3, size=1000, boxes=7, spares=None))
+
     def test_shared_tool_argument_choices(self):
         def ref(name):
             return {"$ref": "#/$defs/" + name}
