@@ -252,7 +252,14 @@ static std::string take_utf8(std::string& buf, bool last) {
         const unsigned char c = static_cast<unsigned char>(buf[i]);
         const size_t len = (c < 0x80) ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c < 0xF5) ? 4 : 0;
         size_t k = 1;
-        while (k < len && i + k < buf.size() && (static_cast<unsigned char>(buf[i + k]) & 0xC0) == 0x80) ++k;
+        while (k < len && i + k < buf.size()) {
+            const auto d = static_cast<unsigned char>(buf[i + k]);
+            if ((d & 0xC0) != 0x80) break;
+            // Reject overlong encodings, surrogates and values above U+10FFFF.
+            if (k == 1 && ((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) ||
+                           (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90))) break;
+            ++k;
+        }
         if (k < len && i + k == buf.size() && !last) break;
         if (len != 0 && k == len) out.append(buf, i, len);
         else out += "\xEF\xBF\xBD";
@@ -2691,7 +2698,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 }
             }
         }
-        send_json(cfd, 200, "OK", "{\"text\":\"" + json_escape(tok.decode(ids, false)) + "\"}");
+        std::string raw = tok.decode(ids, false);
+        send_json(cfd, 200, "OK", "{\"text\":\"" + json_escape(take_utf8(raw, true)) + "\"}");
         ::close(cfd);
         return;
     }

@@ -125,6 +125,23 @@ int main() {
         out = post("/v1/completions", b);
         CHECK(valid(out) && joined(out, "text") == "\u4f60\uFFFD", "cut reply: %s", joined(out, "text").c_str());
     }
+    // A slice of the token list can end partway through the next character.
+    out = post("/detokenize", R"({"tokens":[65,240,159,153,130,66,240,159]})");
+    CHECK(joined(out, "text") == "A\U0001F642B\uFFFD", "detokenize returned a partial character");
+
+    // Overlong sequences, surrogates and values above U+10FFFF are invalid
+    // even with the right number of continuation bytes. Keep their valid neighbours.
+    for (const std::string bytes : {"\xE0\x9F\xBF", "\xED\xA0\x80", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80"}) {
+        std::string expected = "\uD7FF";
+        for (size_t i = 0; i < bytes.size(); ++i) expected += "\uFFFD";
+        expected += "\U0010FFFF";
+        reply("\uD7FF" + bytes + "\U0010FFFF");
+        for (const char* b : {R"({"prompt":"hi"})", R"({"prompt":"hi","stream":true})"}) {
+            out = post("/v1/completions", b);
+            CHECK(joined(out, "text") == expected, "invalid UTF-8 in completion for %s", b);
+        }
+    }
+
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
