@@ -67,22 +67,26 @@ def test_chat_thinking_field():
     result = {"role": "tool", "tool_call_id": "a", "content": "Found"}
     with Server([EOS]) as s:
         for answer, follow in (({"content": "OK"}, NEXT), ({"content": None, "tool_calls": CALLS[:1]}, result)):
-            for fields in (dict(reasoning_content="plan"), dict(thinking="plan"),
+            for fields in (dict(reasoning_content="plan"), dict(thinking="plan"), dict(reasoning="plan"),
                            dict(reasoning_content=None, thinking="plan"),
-                           dict(reasoning_content="plan", thinking="other"),
-                           dict(reasoning_content="", thinking="other")):
+                           dict(reasoning_content=None, thinking="", reasoning="plan"),
+                           dict(reasoning_content="plan", thinking="other", reasoning="other"),
+                           dict(reasoning_content="", thinking="other", reasoning="other")):
                 assistant = dict(answer, role="assistant", **fields)
                 s.post("/v1/chat/completions", dict(messages=[ASK, assistant, follow], tools=[tool]))
-            expected, alias, null, both, empty = s.prompts()[-5:]
+            expected, *same, empty = s.prompts()[-7:]
             assert "<think:opensource>plan</think:opensource>" in expected
-            assert alias == null == both == expected
+            assert all(prompt == expected for prompt in same)
             assert empty == expected.replace(">plan<", "><")
             for tag in ("think", "think:opensource"):
                 # The same thought twice goes into the prompt once.
-                assistant = dict(answer, role="assistant", thinking="plan",
-                                 content=f"<{tag}>plan</{tag}>" + (answer["content"] or ""))
-                for blank in ("", "\n "):
-                    turn = dict(assistant, content=blank + assistant["content"])
+                for name, blank in (("thinking", ""), ("thinking", "\n "), ("reasoning", ""), ("reasoning", "\n ")):
+                    turn = dict(answer, role="assistant", content=f"{blank}<{tag}>plan</{tag}>" + (answer["content"] or ""))
+                    turn[name] = "plan"
+                    s.post("/v1/chat/completions", dict(messages=[ASK, turn, follow], tools=[tool]))
+                    assert s.prompts()[-1].count("plan") == 1
+                    # An empty pair holds no thought, so the field counts.
+                    turn["content"] = turn["content"].replace(">plan<", "><")
                     s.post("/v1/chat/completions", dict(messages=[ASK, turn, follow], tools=[tool]))
                     assert s.prompts()[-1].count("plan") == 1
             for text in ("<thinker>visible</thinker>", "<thinking>visible</thinking>", "<think>open"):

@@ -338,9 +338,13 @@ static bool has_unknown_role(const std::vector<ChatMessage>& msgs) {
 static bool starts_with_thought(const std::string& text) {
     const size_t open = text.find_first_not_of(" \t\r\n");
     if (open == std::string::npos) return false;
-    for (const std::string tag : {"think>", "think:opensource>"})
-        if (text.compare(open, tag.size() + 1, "<" + tag) == 0 && text.find("</" + tag, open) != std::string::npos)
+    for (const std::string tag : {"think>", "think:opensource>"}) {
+        const size_t end = text.find("</" + tag, open);
+        // An empty pair holds no thought.
+        if (text.compare(open, tag.size() + 1, "<" + tag) == 0 && end != std::string::npos &&
+            text.find_first_not_of(" \t\r\n", open + tag.size() + 1) != end)
             return true;
+    }
     return false;
 }
 
@@ -353,9 +357,12 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
         extract_json_string(body, "role", m.role, obj);
         extract_json_text(body, "content", m.content, obj, "", m.role == "tool");
         // Text that starts with its own thought keeps it there, or a client that sends the thought in "thinking"
-        // too would get it into the prompt twice.
-        if (!extract_json_string(body, "reasoning_content", m.reasoning_content, obj) && m.role == "assistant" && !starts_with_thought(m.content))
+        // or "reasoning" too would get it into the prompt twice.
+        const bool given = extract_json_string(body, "reasoning_content", m.reasoning_content, obj);
+        if (!given && m.role == "assistant" && !starts_with_thought(m.content)) {
             extract_json_string(body, "thinking", m.reasoning_content, obj);
+            if (m.reasoning_content.empty()) extract_json_string(body, "reasoning", m.reasoning_content, obj);
+        }
         if (m.role == "tool" && !extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
             extract_json_string(body, "id", m.tool_call_id, obj);
         size_t calls = obj;
@@ -386,10 +393,7 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
             });
             if (msgs.size() != before && m.content.empty()) return;
         }
-        if (m.role == "assistant") {
-            extract_json_string(body, "reasoning", reasoning, obj);
-            if (!reasoning.empty()) m.reasoning_content = std::move(reasoning);
-        }
+        if (!given && !reasoning.empty()) m.reasoning_content = std::move(reasoning);
         if (m.role == "developer") m.role = "system"; // OpenAI's newer name for it
         if (!m.role.empty()) msgs.push_back(std::move(m));
     });
