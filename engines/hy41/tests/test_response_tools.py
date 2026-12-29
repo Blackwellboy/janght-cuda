@@ -289,8 +289,9 @@ def test_saved_thinking_at_context_limit():
         s.post(PATH, ask)
         assert "<think:opensource>check the stock</think:opensource>In stock." in s.prompts()[-1]
         # The thought (15 tokens) only stays if the answer keeps its room, a quarter of the context at most.
-        for limit, room, kept in ((100, 114, False), (100, 115, True), (1, 14, False), (1, 15, True),
-                                  (None, 526, False), (None, 527, True), (2000, 526, False), (2000, 527, True)):
+        # The engine stops 16 tokens before the end, so an answer of n tokens needs room for n + 15.
+        for limit, room, kept in ((100, 129, False), (100, 130, True), (1, 14, False), (1, 15, True),
+                                  (None, 541, False), (None, 542, True), (2000, 541, False), (2000, 542, True)):
             more = dict(ask, input="Why" + "?" * (2048 - short["usage"]["input_tokens"] - room))
             result = s.post(PATH, dict(more, max_output_tokens=limit) if limit else more)
             assert result["usage"]["input_tokens"] == 2048 - room + (15 if kept else 0), (limit, room)

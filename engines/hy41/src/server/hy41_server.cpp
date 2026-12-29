@@ -1195,8 +1195,9 @@ static void handle_client(int cfd, ServerState& st) {
         if (limited) requested = std::max(1.0, limit);
     }
     // The client never saw the saved thinking, so it must not take the room of the answer: what it may use, up to
-    // a quarter of the context. A prompt that fills the context can still return one token.
-    if (is_resp && prompt_ids.size() + (requested > 1 ? std::min<double>(requested, st.engine.max_seq_len() / 4) : 0) > st.engine.max_seq_len()) {
+    // a quarter of the context. The engine stops 16 tokens before the end, but one token always fits.
+    const double answer = requested > 1 ? 15 + std::min<double>(requested, st.engine.max_seq_len() / 4) : 0;
+    if (is_resp && prompt_ids.size() + answer > st.engine.max_seq_len()) {
         for (auto& m : prompt_msgs) m.reasoning_content.clear();
         prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
         prompt_ids = st.tok.encode(prompt_str, false);
