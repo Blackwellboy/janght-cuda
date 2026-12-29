@@ -657,11 +657,18 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
         for (const auto& call : calls->arr_val) append_call(msg, call);
     if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
     if (!messages && role == "assistant") {
-        // Text that starts with its own thought goes first, or the thought would be in the prompt twice.
-        const bool tagged = msg.content.rfind("<think>", 0) == 0 && msg.content.find("</think>") != std::string::npos;
-        if (const auto* rc = m.find("reasoning_content"); !tagged && (!rc || rc->is_null())) {
+        if (const auto* rc = m.find("reasoning_content"); !rc || rc->is_null()) {
             const auto* thought = m.find("thinking");
             msg.reasoning_content = field(m, thought && !thought->is_null() ? "thinking" : "reasoning");
+            // A client can send the thought at the start of the text too. Take it from there, or it would be
+            // in the prompt twice. A later </think> is part of the answer.
+            const size_t open = msg.content.find_first_not_of(" \t\r\n"), close = msg.content.find("</think>");
+            if (!msg.reasoning_content.empty() && close != std::string::npos && msg.content.compare(open, 7, "<think>") == 0) {
+                msg.reasoning_content = msg.content.substr(open + 7, close - open - 7);
+                msg.content.erase(0, close + 8);
+                msg.content.erase(0, msg.content.find_first_not_of('\n'));
+                msg.split = true;
+            }
         }
     }
     if (messages && body && body->is_array()) {

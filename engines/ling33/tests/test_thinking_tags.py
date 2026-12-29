@@ -93,7 +93,7 @@ def test_closing_token_in_argument():
 def test_chat_history_thinking_names():
     user = {"role": "user", "content": "Forecast?"}
     reply = [*b"check", THINK_END, *weather("A"), EOS]
-    with server(reply, *([[EOS]] * 8)) as srv:
+    with server(reply, *([[EOS]] * 9)) as srv:
         result = srv.request(ROUTE, dict(messages=[user], tools=TOOLS))
         answer = result["choices"][0]["message"]
         call, = answer["tool_calls"]
@@ -104,6 +104,7 @@ def test_chat_history_thinking_names():
                        # The same thought twice goes into the prompt once.
                        dict(reasoning=thought, content=f"<think>{thought}</think>"),
                        dict(thinking=thought, content=f"<think>{thought}</think>"),
+                       dict(thinking=thought, content=f"\n <think>{thought}</think>"),
                        dict(reasoning_content=thought, thinking="other", reasoning="other"),
                        dict(reasoning_content="", thinking="other")):
             srv.request(ROUTE, dict(messages=[user, dict(answer, **fields), tool], tools=TOOLS))
@@ -111,6 +112,18 @@ def test_chat_history_thinking_names():
         assert "<think>check</think>" in expected
         assert all(prompt == expected for prompt in others)
         assert empty == expected.replace("<think>check</think>", "<think></think>")
+
+
+def test_thought_sent_twice_keeps_the_whole_answer():
+    said = "Use </think> here, </think> too."
+    with server(*([[EOS]] * 9)) as srv:
+        for thought in ("check", ""):
+            for blank in ("", "\n "):
+                for name in ("thinking", "reasoning"):
+                    answer = {"role": "assistant", "content": f"{blank}<think>{thought}</think>\n{said}", name: "check"}
+                    srv.request(ROUTE, dict(messages=[{"role": "user", "content": "How?"}, answer,
+                                                      {"role": "user", "content": "And now?"}]))
+                    assert f"<think>{thought}</think>{said}<" in srv.prompts()[-1]
 
 
 def test_quoted_tag_in_a_saved_reply():
@@ -167,6 +180,7 @@ if __name__ == "__main__":
     test_closing_token_in_the_answer()
     test_closing_token_in_argument()
     test_chat_history_thinking_names()
+    test_thought_sent_twice_keeps_the_whole_answer()
     test_quoted_tag_in_a_saved_reply()
     test_stop_string_in_a_quoted_tag()
     test_tag_in_argument()
