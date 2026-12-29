@@ -77,6 +77,12 @@ def test_chat_thinking_field():
             assert "<think:opensource>plan</think:opensource>" in expected
             assert alias == null == both == expected
             assert empty == expected.replace(">plan<", "><")
+            for tag in ("think", "think:opensource"):
+                # The same thought twice goes into the prompt once.
+                assistant = dict(answer, role="assistant", thinking="plan",
+                                 content=f"<{tag}>plan</{tag}>" + (answer["content"] or ""))
+                s.post("/v1/chat/completions", dict(messages=[ASK, assistant, follow], tools=[tool]))
+                assert s.prompts()[-1].count("plan") == 1
 
 
 def test_tool_history():

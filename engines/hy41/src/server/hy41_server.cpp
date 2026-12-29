@@ -342,7 +342,10 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
         ChatMessage m;
         extract_json_string(body, "role", m.role, obj);
         extract_json_text(body, "content", m.content, obj, "", m.role == "tool");
-        if (!extract_json_string(body, "reasoning_content", m.reasoning_content, obj) && m.role == "assistant")
+        // Text that starts with its own thought (<think> or <think:opensource>) keeps it there, or a client
+        // that sends the thought in "thinking" too would get it into the prompt twice.
+        const bool tagged = m.content.rfind("<think", 0) == 0 && m.content.find("</think") != std::string::npos;
+        if (!extract_json_string(body, "reasoning_content", m.reasoning_content, obj) && m.role == "assistant" && !tagged)
             extract_json_string(body, "thinking", m.reasoning_content, obj);
         if (m.role == "tool" && !extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
             extract_json_string(body, "id", m.tool_call_id, obj);
