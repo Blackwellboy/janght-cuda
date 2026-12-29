@@ -336,7 +336,8 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
         ChatMessage m;
         extract_json_string(body, "role", m.role, obj);
         extract_json_text(body, "content", m.content, obj, "", m.role == "tool");
-        extract_json_string(body, "reasoning_content", m.reasoning_content, obj);
+        if (!extract_json_string(body, "reasoning_content", m.reasoning_content, obj) && m.role == "assistant")
+            extract_json_string(body, "thinking", m.reasoning_content, obj);
         if (m.role == "tool" && !extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
             extract_json_string(body, "id", m.tool_call_id, obj);
         size_t calls = obj;
