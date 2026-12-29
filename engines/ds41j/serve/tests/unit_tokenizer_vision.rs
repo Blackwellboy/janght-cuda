@@ -433,3 +433,26 @@ fn test_vision_pil_bicubic_psnr_parity() {
     eprintln!("[vision] Pillow BICUBIC pad parity PSNR = {psnr:.2} dB (MSE = {mse:.6})");
     assert!(psnr > 45.0, "expected PSNR > 45 dB vs Pillow, got {psnr:.2} dB");
 }
+
+#[test]
+fn test_png_patches_match_pillow_across_sharp_edges() {
+    let _turn = PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let data = B64.encode(make_test_png_bytes(320, 240));
+    let img = prepare_image_1214(&RawImageSource::DataUrl(format!("data:image/png;base64,{data}"))).unwrap();
+    assert_eq!((img.vit_w, img.vit_h, img.span_len), (45, 34, 194));
+
+    // RGB samples from ImageOps.pad(image, (630, 476), BICUBIC, (127, 127, 127)).
+    // The blue channel at (395, 18) needs clipping between the two filter passes.
+    for (x, y, rgb) in [
+        (395, 18, [174, 187, 18]),
+        (148, 77, [36, 235, 84]),
+        (541, 332, [95, 163, 168]),
+        (112, 412, [142, 66, 235]),
+        (0, 0, [127; 3]),
+    ] {
+        let patch = (y / 14 * img.vit_w as usize + x / 14) * 588;
+        let offset = patch + (y % 14) * 14 + x % 14;
+        let actual = [0, 1, 2].map(|c| ((img.patches_f32[offset + c * 196] + 1.0) * 127.5).round() as u8);
+        assert_eq!(actual, rgb, "pixel ({x}, {y})");
+    }
+}
