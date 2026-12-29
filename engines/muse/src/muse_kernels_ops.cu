@@ -1866,47 +1866,52 @@ __global__ void __launch_bounds__(256, 2) k_sample_shard_rows(
     }
     if (!need_pkt || !pkt_out) return;
 
-    // Pass 2: sum_exp(scaled) + extract top-64 raw logits per shard via 8-pass iterative max or per-thread top-1!
-    // Super fast exact top-64: each of 256 threads keeps its top-2 raw logits (512 candidates), then warp/block picks top-64!
+    // Pass 2: sum_exp(scaled) + exact top-64 raw logits. Each thread queues the 4 best words of its own slice;
+    // if more of them are needed (rare), it reads its slice again.
     float sum_e = 0.0f;
-    float t0 = -1e30f, t1 = -1e30f;
-    int   i0 = -1,     i1 = -1;
-    for (int i = threadIdx.x; i < vocab_loc; i += blockDim.x) {
-        const float lv = lr[i];
-        sum_e += expf((lv - row_max_raw) * inv_t);
-        const int gid = map_vocab_gid(i, vocab_off, b16_ws, b16_rank);
-        if (lv > t0) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
-        else if (lv > t1) { t1 = lv; i1 = gid; }
-    }
+    float q0, q1, q2, q3;
+    int   n0, n1, n2, n3;
+    auto next_best4 = [&](float after_v, int after_n, bool sum) { // the 4 best words that come after (after_v, after_n)
+        q0 = q1 = q2 = q3 = -1e30f;
+        n0 = n1 = n2 = n3 = -1;
+        for (int i = threadIdx.x; i < vocab_loc; i += blockDim.x) {
+            const float lv = lr[i];
+            if (sum) sum_e += expf((lv - row_max_raw) * inv_t);
+            if (!(lv > q3) || lv > after_v || (lv == after_v && i <= after_n)) continue;
+            if (lv > q1) {
+                q3 = q2; n3 = n2; q2 = q1; n2 = n1;
+                if (lv > q0) { q1 = q0; n1 = n0; q0 = lv; n0 = i; }
+                else         { q1 = lv; n1 = i; }
+            } else if (lv > q2) { q3 = q2; n3 = n2; q2 = lv; n2 = i; }
+            else                { q3 = lv; n3 = i; }
+        }
+    };
+    next_best4(INFINITY, -1, true);
     const float tot_sum_e = block_sum_256(sum_e);
 
-    __shared__ float c_val[512];
-    __shared__ int   c_id[512];
-    c_val[threadIdx.x]       = t0; c_id[threadIdx.x]       = i0;
-    c_val[threadIdx.x + 256] = t1; c_id[threadIdx.x + 256] = i1;
-    __syncthreads();
-
-    // 64 parallel block-reductions over 512 elements (ultra-fast, <10 us, guaranteed exact top-64!)
+    // 64 block reductions over the first word of each thread's queue
     for (int k = 0; k < 64; ++k) {
-        float bv = c_val[threadIdx.x];
-        int   bi = threadIdx.x;
-        if (c_val[threadIdx.x + 256] > bv) { bv = c_val[threadIdx.x + 256]; bi = threadIdx.x + 256; }
-        s_val[threadIdx.x] = bv;
-        s_id[threadIdx.x]  = bi;
+        s_val[threadIdx.x] = q0;
+        s_id[threadIdx.x]  = (n0 >= 0) ? map_vocab_gid(n0, vocab_off, b16_ws, b16_rank) : -1;
         __syncthreads();
         for (int st = 128; st > 0; st >>= 1) {
             if (threadIdx.x < st) {
                 float va = s_val[threadIdx.x], vb = s_val[threadIdx.x + st];
-                int   pa = s_id[threadIdx.x],  pb = s_id[threadIdx.x + st];
-                if (vb > va || (vb == va && c_id[pb] < c_id[pa])) { s_val[threadIdx.x] = vb; s_id[threadIdx.x] = pb; }
+                int   ia = s_id[threadIdx.x],  ib = s_id[threadIdx.x + st];
+                if (vb > va || (vb == va && ib < ia)) { s_val[threadIdx.x] = vb; s_id[threadIdx.x] = ib; }
             }
             __syncthreads();
         }
+        const int won = s_id[0];
         if (threadIdx.x == 0) {
-            int pos = s_id[0];
-            pkt_out[row].top_vals[k] = c_val[pos];
-            pkt_out[row].top_ids[k]  = c_id[pos];
-            c_val[pos] = -1e30f;
+            pkt_out[row].top_vals[k] = s_val[0];
+            pkt_out[row].top_ids[k]  = won;
+        }
+        if (n0 >= 0 && won == map_vocab_gid(n0, vocab_off, b16_ws, b16_rank)) {
+            const float last_v = q0;
+            const int   last_n = n0;
+            q0 = q1; n0 = n1; q1 = q2; n1 = n2; q2 = q3; n2 = n3; q3 = -1e30f; n3 = -1;
+            if (n0 < 0) next_best4(last_v, last_n, false);
         }
         __syncthreads();
     }
