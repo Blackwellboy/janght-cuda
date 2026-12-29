@@ -424,6 +424,9 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let resp_id = format!("resp_ds41_{req_id}");
 
     let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
+    if root.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
+        parser.limit_to_one();
+    }
     if !want_stream {
         match collect_generation(
             state,
