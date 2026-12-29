@@ -669,9 +669,11 @@ static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::v
     if (auto* v = j.find("top_p");       v && v->is_number()) sp.top_p = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("top_k");       v && v->is_int())    sp.top_k = static_cast<int>(v->int_val);
     if (auto* v = j.find("seed");        v && v->is_int())    sp.seed  = static_cast<uint64_t>(v->int_val);
-    if (auto* v = j.find("max_tokens");  v && v->is_int())    sp.max_tokens = static_cast<int>(v->int_val);
-    if (auto* v = j.find("max_completion_tokens"); v && v->is_int()) sp.max_tokens = static_cast<int>(v->int_val);
-    if (auto* v = j.find("max_output_tokens");     v && v->is_int()) sp.max_tokens = static_cast<int>(v->int_val);
+    // Keep large limits from wrapping before the prompt's remaining space is known.
+    for (const char* key : {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
+        if (auto* v = j.find(key); v && v->is_int())
+            sp.max_tokens = static_cast<int>(std::clamp<int64_t>(v->int_val, -1, INT32_MAX));
+    }
     if (auto* v = j.find("repetition_penalty"); v && v->is_number()) sp.repetition_penalty = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("presence_penalty");   v && v->is_number()) sp.presence_penalty   = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("frequency_penalty");  v && v->is_number()) sp.frequency_penalty  = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
