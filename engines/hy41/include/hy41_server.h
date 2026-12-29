@@ -258,7 +258,7 @@ public:
         const std::string& reasoning_effort = "high",
         const std::string& tools_json = "",
         bool add_generation_prompt = true,
-        std::optional<bool> preserved_thinking = std::nullopt) const;
+        std::optional<bool> preserved_thinking = std::nullopt, bool require_tool = false) const;
 
     // Parse <think:opensource>...</think:opensource> and <tool_calls:opensource>...</tool_calls:opensource>
     // `thinking`: the prompt already opened the think block, so text with no closing tag is all reasoning.

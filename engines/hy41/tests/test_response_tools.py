@@ -117,6 +117,7 @@ def test_items_and_choice():
                 assert "web_search" not in prompt and '"strict"' not in prompt
                 if opts.get("tool_choice") == NAMED:
                     assert '"ping"' in prompt and '"lookup"' not in prompt
+                assert ("You MUST call" in prompt) == ("<tools>" in prompt and opts.get("tool_choice") in ("required", NAMED))
                 if opts.get("tools") == BUILTINS or "text" in opts or opts.get("tool_choice") == "none":
                     assert "<tools>" not in prompt
     with Server([EOS]) as s:
@@ -143,7 +144,7 @@ def test_allowed_tools():
                 check(reply, [("ping", {})])
                 assert reply["tool_choice"] == choice
                 assert [(t["type"], t["name"]) for t in reply["tools"]] == [("function", "ping")]
-                request(s, dict(ASK, tools=[PING_FN]), stream)
+                request(s, dict(ASK, tools=[PING_FN], tool_choice=mode), stream)
                 assert s.prompts()[-2] == s.prompts()[-1]
 
 

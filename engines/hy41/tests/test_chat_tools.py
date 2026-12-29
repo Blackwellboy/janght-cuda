@@ -99,6 +99,8 @@ def test_choice_and_no_tools():
             assert c["finish_reason"] == "tool_calls"
             assert c["message"]["tool_calls"][0]["function"] == {"name": "ping", "arguments": "{}"}
             assert ("lookup" in s.prompts()[-1]) == (mode != named)
+            assert ("You MUST call" in s.prompts()[-1]) == (mode != "auto")
+            assert ("You may call" in s.prompts()[-1]) == (mode == "auto")
             assert events(s, b)[-1]["finish_reason"] == "tool_calls"
         n = len(s.prompts())
         for bad in (dict(plain, tool_choice="required"), dict(plain, tools=TOOLS[:1], tool_choice=named),
@@ -233,6 +235,18 @@ def check_reply(s, body, stream, text, expected):
         assert (c["message"]["content"] or "") == text
         calls = c["message"].get("tool_calls", [])
     assert [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == expected
+
+
+def test_allowed_tools():
+    ping = {"type": "function", "function": {"name": "ping"}}
+    for stream in (False, True):
+        with Server([THINK_END, *b"OK", EOS], [THINK_END, *BOTH.encode(), EOS]) as s:
+            for mode, text, calls in (("auto", "OK", []), ("required", "", [("ping", {})])):
+                choice = {"type": "allowed_tools", "allowed_tools": {"mode": mode, "tools": [ping]}}
+                check_reply(s, dict(BODY, tool_choice=choice), stream, text, calls)
+                prompt = s.prompts()[-1]
+                assert '"ping"' in prompt and '"lookup"' not in prompt
+                assert ("You MUST call" in prompt) == (mode == "required")
 
 
 def test_referenced_parameters():
