@@ -1954,10 +1954,17 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         dec = IncrementalTextDecoder(self.state.tokenizer)
         stats: Dict[str, Any] = {}
         tok_count = 0
+        # The backend sends usage after the last token, including the end marker.
+        ended_on_eos = False
+        stopped_by_seq = False
+
+        def finish_reason() -> str:
+            if ended_on_eos or stopped_by_seq:
+                return "stop"
+            return "length" if tok_count >= max_tokens or stats.get("context_full") else "stop"
 
         if not stream:
             pieces: List[str] = []
-            stopped_by_seq = False
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
@@ -1966,9 +1973,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 if kind == "stats":
                     stats = val
                     continue
-                if val in eos_set:
+                if ended_on_eos:
                     break
                 tok_count += 1
+                if val in eos_set:
+                    ended_on_eos = not payload["ignore_eos"]
+                    continue
                 delta = dec.push(val)
                 if delta:
                     pieces.append(delta)
@@ -2002,7 +2012,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                             "text": full_text,
                             "index": 0,
                             "logprobs": None,
-                            "finish_reason": "length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop",
+                            "finish_reason": finish_reason(),
                         }
                     ],
                     "usage": {
@@ -2018,7 +2028,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         self._begin_sse()
         stop_filter = StopStringFilter(stops)
         pacer = self._new_sse_pacer()
-        stopped_by_seq = False
         gen = self.state.backend.stream_tokens(payload, self._check_reader)
         for kind, val in gen:
             if kind == "error":
@@ -2029,9 +2038,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             if kind == "stats":
                 stats = val
                 continue
-            if val in eos_set:
+            if ended_on_eos:
                 break
             tok_count += 1
+            if val in eos_set:
+                ended_on_eos = not payload["ignore_eos"]
+                continue
             delta = dec.push(val)
             if delta:
                 to_send, hit_stop = stop_filter.push(delta)
@@ -2077,7 +2089,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 "object": "text_completion",
                 "created": created,
                 "model": model_id,
-                "choices": [{"text": "", "index": 0, "finish_reason": "length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop"}],
+                "choices": [{"text": "", "index": 0, "finish_reason": finish_reason()}],
             }
         )
         self._write_sse("[DONE]")
