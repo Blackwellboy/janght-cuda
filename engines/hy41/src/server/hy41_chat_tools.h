@@ -177,11 +177,27 @@ struct ChatTools {
 
     // A function can reference its entire argument object. Nested references
     // are still relative to the original parameters, even after several hops.
-    static const Value* parameter_schema(const Value* root) {
+    static const Value* parameter_properties(const Value* root) {
         const auto* schema = root;
         for (int depth = 0; schema && depth < 64; ++depth) {
+            if (const auto* props = schema->find("properties")) return props;
             const auto* ref = schema->find("$ref");
-            if (!ref || schema->find("properties")) return schema;
+            if (!ref) break;
+            schema = json_fsm::CompiledSchema::resolve_ref(*root, ref->str_val);
+        }
+        return nullptr;
+    }
+
+    // A map can declare one type for all keys outside properties.
+    // With patterns we cannot tell which keys are additional, so the first
+    // object on the way that has either one decides.
+    static const Value* additional_properties(const Value* root) {
+        const auto* schema = root;
+        for (int depth = 0; schema && depth < 64; ++depth) {
+            if (schema->find("patternProperties")) break;
+            if (const auto* extra = schema->find("additionalProperties")) return extra;
+            const auto* ref = schema->find("$ref");
+            if (!ref) break;
             schema = json_fsm::CompiledSchema::resolve_ref(*root, ref->str_val);
         }
         return nullptr;
@@ -190,15 +206,11 @@ struct ChatTools {
     static std::string arg_json(const Value* params, const std::string& key, const std::string& raw) {
         Value v;
         if (json_fsm::parse_json(raw, v) && !v.is_string()) {
-            const auto* schema = parameter_schema(params);
-            const auto* props = schema ? schema->find("properties") : nullptr;
+            const auto* props = parameter_properties(params);
             Types types;
             std::unordered_set<const Value*> visited;
             const auto* p = props ? props->find(key) : nullptr;
-            // A map can declare one type for all keys outside properties.
-            // With patterns we cannot tell which keys are additional.
-            const auto* map = params && (params->find("additionalProperties") || params->find("patternProperties")) ? params : schema;
-            if (!p && map && !map->find("patternProperties")) p = map->find("additionalProperties");
+            if (!p) p = additional_properties(params);
             if (p) {
                 schema_types(*p, *params, types, visited);
                 if (types.empty() && p->find("$ref")) types.insert("string");
@@ -383,8 +395,7 @@ struct ChatTools {
         if (!s.empty() && s[0] == '{') return json_fsm::parse_json(std::string(s), v) && object(&v);
 
         const auto* params = fn->second.find("parameters");
-        const auto* schema = parameter_schema(params);
-        const auto* props = schema ? schema->find("properties") : nullptr;
+        const auto* props = parameter_properties(params);
         std::unordered_set<std::string> seen;
         const auto key_at = [&](std::string_view t) -> std::string {      // the argument that a <k> here opens
             const auto gt = t.find('>');
