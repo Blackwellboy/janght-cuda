@@ -39,25 +39,31 @@ int main() {
             result("hy41", h.advance_bytes(hy, answer.data(), answer.size()) && (prefix || h.is_accepting(hy)));
             result("muse", m.feed_string(answer) && (prefix || m.is_accepting()));
         };
+        // Closed objects keep the plain spelling, so the model can't add needless escapes.
+        const bool open = extra != "false";
         for (std::string name : {"café", R"(caf\u00e9)", R"(\u0063af\u00E9)"}) {
-            check("{\"" + name + "\":7}", true);
+            check("{\"" + name + "\":7}", open || name == "café");
             check("{\"" + name + "\":\"7\"}", false);
         }
         if (required) {
             check(R"({"cafe":"tea"})", false);
-            check(R"({"cafe":"tea","caf\u00e9":4})", true);
+            check(R"({"cafe":"tea","caf\u00e9":4})", open);
+            check(R"({"cafe":"tea","café":4})", true);
             return;
         }
-        check("{\"" + prefix + R"(\u0078":7})", true);
+        check("{\"" + prefix + R"(\u0078":7})", open);
+        check("{\"" + prefix + R"(x":7})", true);
+        check(R"({"cafe":"tea","a/b🧩":true,"a\nb":null})", true);
         check("{\"" + prefix + R"(\u0078":"7"})", false);
-        check(R"({"caf\u0065":"tea","a\/b\uD83e\uDDE9":true,"a\u000Ab":null})", true);
+        check(R"({"caf\u0065":"tea","a\/b\uD83e\uDDE9":true,"a\u000Ab":null})", open);
         check(R"({"a\/b\uD83E\uDDE9":0})", false);
-        check(R"({"other":"ok"})", extra != "false");
+        check(R"({"other":"ok"})", open);
         check(R"({"other":1})", extra == "true");
         check(R"({"caf\u00g9":7})", false);
         // A token can stop halfway through an escape. Keep only possible continuations.
-        check(R"({"caf\u00)", true, true);
-        check(R"({"caf\u00f)", extra != "false", true);
+        check(R"({"caf\u00)", open, true);
+        check(R"({"caf\)", open, true);
+        check(R"({"caf\u00f)", open, true);
     };
     for (const char* extra : {"true", "false", R"({"type":"string"})"}) {
         run(extra, false);

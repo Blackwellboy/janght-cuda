@@ -563,7 +563,7 @@ private:
         }
     }
 
-    static void build_key_trie(const std::vector<ObjectPropSpec>& props,
+    static void build_key_trie(const std::vector<ObjectPropSpec>& props, bool open,
                                std::vector<KeyTrieNode>& out_nodes,
                                std::vector<CompactEdge>& out_edges) {
         out_nodes.clear();
@@ -615,6 +615,9 @@ private:
                 for (size_t k = 0; k < width; ++k)
                     cur = step(cur, static_cast<uint8_t>(key[encoded++]));
 
+                // In a closed object the plain spelling is always available. With
+                // more allowed, a model may pick needless escapes for part of a name.
+                if (!open) continue;
                 auto u = step(from, '\\');
                 if (cp == '/') step(u, '/', cur);
                 auto unit = [&](uint32_t value, bool last) {
@@ -812,7 +815,7 @@ private:
             dst.all_props_mask = all_mask;
             dst.additional_props_allowed = addl_allowed;
             dst.additional_props_node = addl_node;
-            build_key_trie(dst.properties, dst.key_trie, dst.key_edges);
+            build_key_trie(dst.properties, addl_allowed, dst.key_trie, dst.key_edges);
             out_id = my_id;
             return true;
         }

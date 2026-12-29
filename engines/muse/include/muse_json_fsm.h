@@ -579,7 +579,7 @@ struct ByteTrie {
     }
 
     // Build flat sorted trie from (byte_string, id) pairs.
-    static ByteTrie build(const std::vector<std::pair<std::string, int16_t>>& entries, bool keys = false) {
+    static ByteTrie build(const std::vector<std::pair<std::string, int16_t>>& entries, bool keys = false, bool open = false) {
         struct BuildNode {
             std::map<uint8_t, int32_t> kids;
             int16_t  terminal_id    = -1;
@@ -618,6 +618,9 @@ struct ByteTrie {
                     for (unsigned char b : json_escape_inner(name.substr(start, i - start)))
                         cur = step(cur, b);
 
+                    // In a closed object the plain spelling is always available. With
+                    // more allowed, a model may pick needless escapes for part of a name.
+                    if (!open) continue;
                     auto u = step(from, '\\');
                     if (cp == '/') step(u, '/', cur);
                     auto unit = [&](uint32_t value, bool last) {
@@ -952,7 +955,7 @@ private:
             node.all_props_mask    = all_mask;
             node.allow_additional  = allow_add;
             node.additional_schema = add_schema;
-            node.key_trie          = ByteTrie::build(trie_entries, true);
+            node.key_trie          = ByteTrie::build(trie_entries, true, allow_add);
             return id;
         }
 

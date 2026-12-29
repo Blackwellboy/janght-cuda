@@ -856,13 +856,16 @@ fn test_escaped_property_names() {
             "additionalProperties": additional
         })).unwrap();
         let fsm = JsonFsm::new(schema);
+        // Closed objects keep the plain spelling, so the model can't add needless escapes.
+        let open = additional != false;
         for name in ["café", r"caf\u00e9", r"\u0063af\u00E9"] {
-            assert!(fsm.validates_full(&format!(r#"{{"{name}":7}}"#)), "{name}");
+            assert_eq!(fsm.validates_full(&format!(r#"{{"{name}":7}}"#)), open || name == "café", "{name}");
             assert!(!fsm.validates_full(&format!(r#"{{"{name}":"7"}}"#)), "{name}");
         }
-        assert!(fsm.validates_full(r#"{"caf\u0065":"tea","a\/b\uD83e\uDDE9":true,"a\u000Ab":null}"#));
+        assert_eq!(fsm.validates_full(r#"{"caf\u0065":"tea","a\/b\uD83e\uDDE9":true,"a\u000Ab":null}"#), open);
+        assert!(fsm.validates_full(r#"{"cafe":"tea","a/b🧩":true,"a\nb":null}"#));
         assert!(!fsm.validates_full(r#"{"a\/b\uD83E\uDDE9":0}"#));
-        assert_eq!(fsm.validates_full(r#"{"other":"ok"}"#), additional != false);
+        assert_eq!(fsm.validates_full(r#"{"other":"ok"}"#), open);
         assert_eq!(fsm.validates_full(r#"{"other":1}"#), additional == true);
         assert!(!fsm.validates_full(r#"{"caf\u00g9":7}"#));
     }
@@ -872,9 +875,9 @@ fn test_escaped_property_names() {
         "required":["café"], "additionalProperties":false
     })).unwrap();
     let mut fsm = JsonFsm::new(schema);
-    assert!(fsm.advance_bytes(br#"{"caf\u00"#));
-    assert!(!fsm.can_advance_bytes(b"f"));
-    assert!(fsm.advance_bytes(br#"e9":7}"#) && fsm.is_accepting());
+    assert!(fsm.advance_bytes(br#"{"caf"#));
+    assert!(!fsm.can_advance_bytes(br"\"));
+    assert!(fsm.advance_bytes("é\":7}".as_bytes()) && fsm.is_accepting());
 
     // The escaped spelling can cross the old 128-byte capture limit.
     let repeated = "é".repeat(24);
