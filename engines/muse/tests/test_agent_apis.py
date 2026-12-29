@@ -417,6 +417,31 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         self.assertEqual(st_del2, 404)
         self.assertEqual(json.loads(raw_del2)["error"]["code"], "response_not_found")
 
+    def test_response_limit_matches_backend(self):
+        self.TOKENS = chat_tokens("ok")
+        for fields, limit in (
+            ({"max_completion_tokens": 64}, 64),
+            ({"max_output_tokens": None, "max_completion_tokens": 32, "max_tokens": 16}, 32),
+            ({"max_output_tokens": 48, "max_completion_tokens": 32, "max_tokens": 16}, 48),
+            ({"max_completion_tokens": None, "max_tokens": 16}, 16),
+            ({}, 4096),
+        ):
+            for stream in (False, True):
+                with self.subTest(fields=fields, stream=stream):
+                    status, raw = self.request("POST", "/v1/responses", dict(input="Hi", stream=stream, **fields))
+                    self.assertEqual(status, 200)
+                    self.assertEqual(self.payload["max_tokens"], limit)
+                    if stream:
+                        events = self.sse_events(raw)
+                        self.assertEqual((events[0][0], events[-1][0]), ("response.created", "response.completed"))
+                        replies = [event["response"] for _, event in events if "response" in event]
+                    else:
+                        replies = [json.loads(raw)]
+                    status, saved = self.request("GET", "/v1/responses/" + replies[-1]["id"])
+                    self.assertEqual(status, 200)
+                    replies.append(json.loads(saved))
+                    self.assertEqual([r["max_output_tokens"] for r in replies], [limit] * len(replies))
+
     def test_responses_input_accepts_earlier_output_items(self):
         self.TOKENS = chat_tokens("ok")
         call = {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "weather", "arguments": '{"city":"Paris"}'}
