@@ -180,6 +180,7 @@ if __name__ == "__main__":
     test_closing_token_in_the_answer()
     test_closing_token_in_argument()
     test_chat_history_thinking_names()
+    test_thought_sent_twice_keeps_the_whole_answer()
     test_quoted_tag_in_a_saved_reply()
     test_stop_string_in_a_quoted_tag()
     test_tag_in_argument()
