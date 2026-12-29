@@ -250,7 +250,7 @@ private:
     void reset_slot(int slot);
     bool prefill_slot(int slot, const int32_t* tokens, int n, float* out_logits_host, int32_t* out_greedy_tok);
     bool forward_batch_step(const int32_t* slot_ids, const int32_t* tokens, int B,
-                            float* out_logits_host, int32_t* out_greedy_toks);
+                            float* out_logits_host, int32_t* out_greedy_toks, bool commit_dspark = false);
     bool forward_batch_impl(int B, bool capture_safe, bool exact_full_logits);
     bool generate_solo(
         const std::vector<int32_t>& prompt_ids,
