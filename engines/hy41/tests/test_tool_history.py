@@ -81,8 +81,16 @@ def test_chat_thinking_field():
                 # The same thought twice goes into the prompt once.
                 assistant = dict(answer, role="assistant", thinking="plan",
                                  content=f"<{tag}>plan</{tag}>" + (answer["content"] or ""))
-                s.post("/v1/chat/completions", dict(messages=[ASK, assistant, follow], tools=[tool]))
-                assert s.prompts()[-1].count("plan") == 1
+                for blank in ("", "\n "):
+                    turn = dict(assistant, content=blank + assistant["content"])
+                    s.post("/v1/chat/completions", dict(messages=[ASK, turn, follow], tools=[tool]))
+                    assert s.prompts()[-1].count("plan") == 1
+            for text in ("<thinker>visible</thinker>", "<thinking>visible</thinking>", "<think>open"):
+                # Other text, even with a similar tag, doesn't replace the thought.
+                turn = dict(answer, role="assistant", thinking="plan", content=text)
+                s.post("/v1/chat/completions", dict(messages=[ASK, turn, follow], tools=[tool]))
+                assert s.prompts()[-1] == expected.replace("</think:opensource>OK", "</think:opensource>").replace(
+                    "plan</think:opensource>", "plan</think:opensource>" + text)
 
 
 def test_tool_history():
