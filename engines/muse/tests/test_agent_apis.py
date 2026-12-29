@@ -360,6 +360,29 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         msgs = RecordingByteTokenizer.last_messages
         self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "assistant", "tool"])
         self.assertEqual([m["content"] for m in msgs], ["Weather?", "Let me look.", None, "sunny"])
+        self.assertEqual(msgs[1].get("reasoning_content"), "hm")
+        thought = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "plan"}]}
+        replay = front._responses_input_to_messages([thought, call])
+        self.assertEqual(replay, [dict(msgs[2], reasoning_content="plan")])
+
+    def test_responses_replay_thinking(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        think = [*b" to=self", msg, *b"check units", eom, start, *b"assistant"]
+        user = {"role": "user", "content": "How far?"}
+        follow = {"role": "user", "content": "Explain"}
+        for stream in (False, True):
+            self.TOKENS = think + [*b" to=user", msg, *b"Two.", eot]
+            code, raw = self.request("POST", "/v1/responses", dict(input=[user], stream=stream))
+            self.assertEqual(code, 200)
+            reply = self.sse_events(raw)[-1][1]["response"] if stream else json.loads(raw)
+            self.TOKENS = chat_tokens("OK")
+            for request in (dict(previous_response_id=reply["id"], input=[follow]),
+                            dict(input=[user, *reply["output"], follow])):
+                with self.subTest(stream=stream, saved="previous_response_id" in request):
+                    code, _ = self.request("POST", "/v1/responses", request)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(RecordingByteTokenizer.last_messages, [
+                        user, {"role": "assistant", "content": "Two.", "reasoning_content": "check units"}, follow])
 
     def test_streaming_responses_and_text_format_forwarding(self):
         schema = {
