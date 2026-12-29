@@ -620,11 +620,9 @@ std::string Hy41Tokenizer::apply_chat_template(
         s += r_mode + "reasoning_effort:" + effort + hy_end;
     }
 
-    bool history = false;
     size_t after_user = 0;
     for (size_t i = 0; i < messages.size(); ++i) {
         if (messages[i].role == "user") after_user = i + 1;
-        if (messages[i].role == "tool" || !messages[i].tool_calls_json.empty()) history = true;
     }
     std::vector<std::string> ids;
     for (size_t idx = 0; idx < messages.size(); ++idx) {
@@ -646,7 +644,7 @@ std::string Hy41Tokenizer::apply_chat_template(
         } else if (m.role == "assistant") {
             s += hy_start + "assistant" + hy_mid;
             if (effort != "no_think" && !m.reasoning_content.empty() &&
-                (!history || !tools_json.empty() || idx >= after_user)) {
+                (!tools_json.empty() || idx >= after_user)) {
                 s += think_b + m.reasoning_content + think_e + m.content;
             } else {
                 s += think_b + think_e + m.content;
