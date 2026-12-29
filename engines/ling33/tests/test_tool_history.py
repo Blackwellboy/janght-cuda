@@ -51,5 +51,21 @@ def test_history():
                                    "<role>HUMAN</role>look<|role_end|><role>ASSISTANT</role>\n<think>")
 
 
+def test_parallel_calls_with_reasoning():
+    # A replayed Responses turn can include opaque reasoning between calls.
+    items = inputs()[2][1]["input"]
+    items[4]["output"] = [{"type": "input_text", "text": "next result"}]
+    items[5]["output"] = [{"type": "input_text", "text": "cloudy"}, {"type": "input_text", "text": " today"}]
+    replay = [*items[:3], {"type": "reasoning", "summary": [], "encrypted_content": "opaque"}, *items[3:]]
+    with server(*([[EOS]] * 4)) as s:
+        for stream in (False, True):
+            for history in (items, replay):
+                s.request("/v1/responses", {"input": history, "stream": stream})
+            plain, actual = s.prompts()[-2:]
+            assert actual.index("cloudy today") < actual.index("next result"), actual
+            assert actual == plain, actual
+
+
 if __name__ == "__main__":
     test_history()
+    test_parallel_calls_with_reasoning()

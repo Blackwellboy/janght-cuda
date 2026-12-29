@@ -1782,7 +1782,8 @@ static __host__ __device__ __forceinline__ float philox_gumbel(uint64_t seed, ui
         k1 += 0xBB67AE85u;
     }
     // Map uniform u32 -> open interval (0, 1) -> Gumbel -log(-log(u))
-    const float u = (static_cast<float>(c0 >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    // The largest draw rounds up to 1, whose noise is infinite and would beat every logit: stay just below 1
+    const float u = fminf((static_cast<float>(c0 >> 8) + 0.5f) * (1.0f / 16777216.0f), 0.99999994f);
     return -logf(-logf(u));
 }
 

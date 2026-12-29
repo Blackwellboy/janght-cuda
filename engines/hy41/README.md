@@ -119,7 +119,7 @@ Distribute `rank{r}.hy41` to each Spark (plus `tokenizer.json` on Rank 0), and p
 ./engines/hy41/scripts/hy41spark start \
   --tp 4 \
   --pack ~/models/hy41_tp4 \
-  --engram-dir ~/models/hy41_engram_tp4 \
+  --engram-dir ~/models/hy41_engram \
   --hosts rk1,rk2,rk3,rk4 \
   --peers 10.10.100.1,10.10.100.2,10.10.100.3,10.10.100.4 \
   --port 8000
@@ -128,7 +128,7 @@ Distribute `rank{r}.hy41` to each Spark (plus `tokenizer.json` on Rank 0), and p
 ./engines/hy41/scripts/hy41spark start \
   --tp 2 \
   --pack ~/models/hy41_tp2 \
-  --engram-dir ~/models/hy41_engram_tp2 \
+  --engram-dir ~/models/hy41_engram \
   --hosts rk1,rk2 \
   --peers 10.10.100.1,10.10.100.2 \
   --port 8000
@@ -139,7 +139,7 @@ Distribute `rank{r}.hy41` to each Spark (plus `tokenizer.json` on Rank 0), and p
 ```bash
 # Full verification suite (AR, DFly2.1, 0-ULP parity, 4K-32K Cold Prefill & Replay, 32K NIAH)
 ./engines/hy41/scripts/hy41spark bench \
-  --tp 4 --pack ~/models/hy41_tp4 --engram-dir ~/models/hy41_engram_tp4 --all
+  --tp 4 --pack ~/models/hy41_tp4 --engram-dir ~/models/hy41_engram --all
 
 # Stop all ranks cleanly
 ./engines/hy41/scripts/hy41spark stop --tp 4
