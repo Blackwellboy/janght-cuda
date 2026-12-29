@@ -1449,7 +1449,7 @@ async fn test_streamed_messages_around_a_tool_call_have_distinct_ids() {
     ));
     let drv = EngineDriver::spawn_with_tuning(ScriptedBackend::new(tokens, true), 0, 0);
     let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
-    let req = json!({
+    let mut req = json!({
         "input": "Any lamps left?", "stream": true,
         "tools": [{"type": "function", "name": "stock", "parameters": {"type": "object"}}]
     });
@@ -1473,6 +1473,17 @@ async fn test_streamed_messages_around_a_tool_call_have_distinct_ids() {
     let (code, _, stored) = get_path(&st, &path, "").await;
     assert_eq!(code, 200);
     assert_eq!(&serde_json::from_str::<Value>(&stored).unwrap()["output"], output);
+    // A client requesting the whole response should see the same sequence.
+    req["stream"] = json!(false);
+    let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+    assert_eq!(code, 200, "{body}");
+    let whole: Value = serde_json::from_str(&body).unwrap();
+    let items = &whole["output"];
+    assert_eq!(items[1]["content"], output[1]["content"]);
+    assert_eq!(items[2]["type"], "function_call");
+    assert_eq!(items[2]["arguments"], output[2]["arguments"]);
+    assert_eq!(items[3]["content"], output[3]["content"]);
+    assert_ne!(items[1]["id"], items[3]["id"]);
     drv.shutdown();
 }
 

@@ -455,20 +455,35 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "summary": [{"type": "summary_text", "text": parsed.reasoning}],
                     }));
                 }
-                if !parsed.content.is_empty() || parsed.tool_calls.is_empty() {
-                    output.push(json!({
-                        "id": format!("msg_ds41_{req_id}"),
+                let message = |text: &str, calls: usize| {
+                    let id = if calls == 0 {
+                        format!("msg_ds41_{req_id}")
+                    } else {
+                        format!("msg_ds41_{req_id}_{calls}")
+                    };
+                    json!({
+                        "id": id,
                         "type": "message",
                         "status": if parsed.truncated_tool_call && !cut_in_text { "completed" } else { status },
                         "role": "assistant",
-                        "content": [{
-                            "type": "output_text",
-                            "text": parsed.content,
-                            "annotations": [],
-                        }],
-                    }));
+                        "content": [{"type": "output_text", "text": text, "annotations": []}],
+                    })
+                };
+                // Preserve the single text fallback for a cut call or an empty reply.
+                if cut_in_text || parsed.segments.is_empty() {
+                    output.push(message(&parsed.content, 0));
                 }
-                for (idx, tc) in parsed.tool_calls.iter().enumerate() {
+                let mut idx = 0;
+                for segment in &parsed.segments {
+                    let tc = match segment {
+                        crate::dsml::OrderedSegment::Text(text) => {
+                            if !cut_in_text {
+                                output.push(message(text, idx));
+                            }
+                            continue;
+                        }
+                        crate::dsml::OrderedSegment::ToolCall(tc) => tc,
+                    };
                     output.push(json!({
                         "id": format!("fc_ds41_{req_id}_{idx}"),
                         "type": "function_call",
@@ -477,6 +492,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         "name": tc.name,
                         "arguments": tc.arguments_json,
                     }));
+                    idx += 1;
                 }
                 let reasoning_tokens = if parsed.reasoning.is_empty() {
                     0
