@@ -1364,6 +1364,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[hy41_pack] WARNING: no tokenizer.json in %s: hy41_serve will need --tokenizer\n", model_dir.c_str());
             continue;
         }
+        // Packing in place or through a link must never truncate the source.
+        struct stat a{}, b{};
+        if (::stat((model_dir + "/" + fname).c_str(), &a) == 0 && ::stat(dst.c_str(), &b) == 0 &&
+            a.st_dev == b.st_dev && a.st_ino == b.st_ino) continue;
         int fd = ::open(dst.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
         const bool ok = fd >= 0 && pwrite_exact(fd, src.data(), src.size(), 0);
         const int why = errno;
