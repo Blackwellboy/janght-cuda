@@ -837,7 +837,7 @@ struct ResponseItems {
     const std::string& rid;
     bool stream;
     size_t index = 0, sequence = 0, sent = 0;
-    std::string output, events;
+    std::string output, events, reasoning;
 
     void event(const std::string& type, const std::string& fields) {
         if (!stream) return;
@@ -871,7 +871,11 @@ struct ResponseItems {
     }
 
     void text(const std::string& text, bool thinking, bool cut) {
-        if (thinking || text.empty()) return;
+        if (thinking) {
+            reasoning += text;
+            return;
+        }
+        if (text.empty()) return;
         if (stream) delta(text.substr(sent));
         finish_text(text, cut);
     }
@@ -1206,6 +1210,15 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     const bool preserve_thinking = !keep || !keep->is_bool() || keep->bool_val;
     std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking);
     auto pids = tok.encode(prompt_str);
+    // A continuation that fit without the hidden tool thoughts must still fit.
+    if (is_responses && static_cast<int>(pids.size()) >= engine.max_seq_len()) {
+        bool retry = false;
+        for (auto& m : msgs) if (m.saved_tool_thought) {
+            m.reasoning_content.clear();
+            retry = true;
+        }
+        if (retry) pids = tok.encode(tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking));
+    }
     if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;
@@ -1387,12 +1400,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             StoredResponse saved;
             saved.serialized = response;
             saved.history = std::move(history_msgs);
-            // Replay the very same items that a client could send back.
+            // The public items omit the thought that belongs to this assistant turn.
             JsonValue output;
             const size_t earlier = saved.history.size();
             if (parse_json("[" + items.output + "]", output))
                 for (const auto& item : output.arr_val) append_history(saved.history, item, false);
             for (size_t i = earlier; i < saved.history.size(); ++i) saved.history[i].split = true;
+            if (earlier < saved.history.size() && !items.reasoning.empty()) {
+                saved.history[earlier].reasoning_content = std::move(items.reasoning);
+                saved.history[earlier].saved_tool_thought = true;
+            }
             save_response(req_id, std::move(saved));
         }
         if (stream) {
