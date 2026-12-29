@@ -1446,18 +1446,32 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _send_backend_error(self, message: str, *, anthropic: bool = False) -> None:
-        status, kind = 502, "api_error" if anthropic else "server_error"
+    def _send_backend_error(self, message: str, *, stream: bool = False) -> None:
+        path = urllib.parse.urlsplit(self.path).path
+        anthropic = path == "/v1/messages"
+        status, kind, code = 502, "api_error" if anthropic else "server_error", None
         if isinstance(message, _BackendHTTPError) and message.status == 400:
             try:
                 body = json.loads(message.body)
             except ValueError:
                 body = None
             detail = body.get("error") if isinstance(body, dict) else None
-            if isinstance(detail, str) and detail.startswith("invalid response_format:"):
+            if not stream and isinstance(detail, str) and detail.startswith("invalid response_format:"):
                 status, kind, message = 400, "invalid_request_error", detail
-        error = {"type": kind, "message": message}
-        self._send_json(status, {"type": "error", "error": error} if anthropic else {"error": error})
+        # The token server sends only a string. Match the engine's prompt refusal exactly.
+        elif re.fullmatch(r"Prompt has \d+ tokens, the maximum context length is \d+ \(--max-ctx\)", message):
+            status, kind, code = 400, "invalid_request_error", "context_length_exceeded"
+        error = {"message": message, "type": kind}
+        if code:
+            error["code"] = code
+
+        if not stream:
+            self._send_json(status, {"type": "error", "error": error} if anthropic else {"error": error})
+        elif anthropic or path == "/v1/responses":
+            self._write_sse({"type": "error", "error": error}, event="error")
+        else:
+            self._write_sse({"error": error})
+            self._write_sse("[DONE]")
 
     def _new_sse_pacer(self) -> SmoothSsePacer:
         return SmoothSsePacer(self.state.sse_pace_ms, self.state.backend.get_active_prefills)
@@ -1952,8 +1966,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
-                self._write_sse({"error": {"message": val, "type": "server_error"}})
-                self._write_sse("[DONE]")
+                self._send_backend_error(val, stream=True)
                 return
             if kind == "stats":
                 stats = val
@@ -2140,8 +2153,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
-                self._write_sse({"error": {"message": val}})
-                self._write_sse("[DONE]")
+                self._send_backend_error(val, stream=True)
                 return
             if kind == "stats":
                 stats = val
@@ -2492,7 +2504,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
-                self._write_sse({"type": "error", "error": {"message": val, "type": "server_error"}}, event="error")
+                self._send_backend_error(val, stream=True)
                 return
             if kind == "stats":
                 stats = val
@@ -2626,7 +2638,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             gen = self.state.backend.stream_tokens(payload, self._check_reader)
             for kind, val in gen:
                 if kind == "error":
-                    self._send_backend_error(val, anthropic=True)
+                    self._send_backend_error(val)
                     return
                 if kind == "stats":
                     stats = val
@@ -2791,7 +2803,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
-                self._write_sse({"type": "error", "error": {"type": "api_error", "message": val}}, event="error")
+                self._send_backend_error(val, stream=True)
                 return
             if kind == "stats":
                 stats = val

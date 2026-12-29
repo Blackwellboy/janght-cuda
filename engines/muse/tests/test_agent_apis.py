@@ -599,6 +599,43 @@ class TestStatefulResponsesApi(AgentApiTestCase):
             self.assertEqual(seen, set(places.items()))
 
 
+class TestContextError(AgentApiTestCase):
+    def test_context_error(self):
+        path = "/v1/responses"
+        self.TOKENS = chat_tokens("first")
+        first = json.loads(self.request("POST", path, {"input": "Hello"})[1])
+        follow = dict(input="x", previous_response_id=first["id"])
+        self.request("POST", path, follow)
+        overhead = len(self.payload["prompt_tokens"]) - 1
+
+        def tokens(payload, check_reader=None):
+            n = len(payload["prompt_tokens"])
+            if n + 2 > 4096:
+                yield "error", f"Prompt has {n} tokens, the maximum context length is 4096 (--max-ctx)"
+            else:
+                yield "token", SPECIAL["<|message|>"]
+                yield "stats", {"context_full": True, "completion_tokens": 1}
+
+        self.front.muse_state.backend.stream_tokens = tokens
+        for n in (4094, 4095, 4096, 4097):
+            for stream in (False, True):
+                with self.subTest(tokens=n, stream=stream):
+                    body = dict(follow, input="x" * (n - overhead), stream=stream)
+                    code, raw = self.request("POST", path, body)
+                    obj = self.sse_events(raw)[-1][1] if stream else json.loads(raw)
+                    if n == 4094:
+                        self.assertEqual(code, 200)
+                        self.assertEqual((obj["response"] if stream else obj)["status"], "incomplete")
+                    else:
+                        self.assertEqual(code, 200 if stream else 400)
+                        if stream:
+                            self.assertEqual(obj["type"], "error")
+                        self.assertEqual(obj["error"]["type"], "invalid_request_error")
+                        self.assertEqual(obj["error"]["code"], "context_length_exceeded")
+                        self.assertIn(f"Prompt has {n} tokens", obj["error"]["message"])
+        self.assertEqual(json.loads(self.request("GET", path + "/" + first["id"])[1]), first)
+
+
 class TestLastToken(AgentApiTestCase):
     def test_text_completions_read_past_end_markers(self):
         for end in (SPECIAL["<|eot|>"], SPECIAL["<|end_of_text|>"]):
