@@ -203,6 +203,8 @@ int main() {
                             R"("thinking":"plan","content":"answer")",
                             R"("content":"answer","reasoning":"plan","reasoning_content":null)",
                             R"("thinking":"other","reasoning_content":"plan","reasoning":"other","content":"answer")",
+                            R"("reasoning":"plan","content":"<think>plan</think>answer")",
+                            R"("content":"<think>plan</think>answer","thinking":"plan")",
                             R"("content":"<think>plan</think>answer")"}) {
         p = prompt(std::string(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant",)") +
                    msg + R"(},{"role":"user","content":"more"}]})");

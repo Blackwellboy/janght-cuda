@@ -1646,15 +1646,16 @@ static ParsedReq parse_openai_req(const std::string& body) {
                         }
                     }
                 }
-                // Without a separate thought, only a leading <think> marks thoughts.
+                // Without reasoning_content, a leading <think> marks thoughts. It goes before the other two names,
+                // so a client that sends the same thought twice doesn't get it into the prompt twice.
                 // A later tag can be part of the answer and stays visible.
                 if (cm.role == "assistant" && !cm.reasoning_parsed) {
                     const size_t close = cm.content.find("</think>");
-                    if (!thinking.empty()) cm.reasoning = std::move(thinking);
-                    else if (!reasoning.empty()) cm.reasoning = std::move(reasoning);
-                    else if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
+                    if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
                         cm.reasoning = cm.content.substr(7, close - 7);
                         cm.content.erase(0, close + 8);
+                    } else {
+                        cm.reasoning = thinking.empty() ? std::move(reasoning) : std::move(thinking);
                     }
                     cm.reasoning_parsed = true;
                 }
