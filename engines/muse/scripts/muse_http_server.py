@@ -151,13 +151,13 @@ def parse_atem_calls(
             pname = html.unescape(pm.group(1))
             pval = pm.group(2)
             args[pname] = _coerce_atem_value(pval, props.get(pname))
-        calls.append({"name": fn_name, "arguments": args})
+        calls.append({"name": fn_name, "arguments": args, "span": m.span()})
     if not calls and fallback_name and body.strip():
         # Graceful fallback if model emitted raw JSON body under `to=<fn>`
         try:
             parsed = json.loads(body.strip())
             if isinstance(parsed, dict):
-                calls.append({"name": fallback_name, "arguments": parsed})
+                calls.append({"name": fallback_name, "arguments": parsed, "span": (0, len(body))})
         except Exception:
             pass
     return calls
@@ -207,6 +207,16 @@ def _tools_disabled(body: Dict[str, Any]) -> bool:
     return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
 
 
+def _named_tool(body: Dict[str, Any]) -> Optional[str]:
+    choice = body.get("tool_choice")
+    if isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
+        # Chat nests the name in function. Responses and Messages put it on the choice.
+        fn = choice.get("function", choice)
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            return fn["name"]
+    return None
+
+
 class MuseChannelParser:
     """
     Zero-latency token-ID-driven state machine for Muse-Glimmer output streams.
@@ -224,8 +234,10 @@ class MuseChannelParser:
         tool_schemas: Optional[Dict[str, Dict[str, Any]]] = None,
         *,
         allow_tools: bool = True,
+        named_tool: Optional[str] = None,
     ) -> None:
         self._allow_tools = allow_tools
+        self._named_tool = named_tool
         self._tok = tokenizer
         self._id_start = special_ids.get("start")
         self._id_message = special_ids.get("message")
@@ -287,10 +299,16 @@ class MuseChannelParser:
     def _calls_and_rest(self, raw: str, recipient: str) -> List[Tuple[str, Any]]:
         """The finished calls, then a call that never ended (cut off by the token limit, say) as text."""
         events: List[Tuple[str, Any]] = []
+        end = 0
         for tc in parse_atem_calls(raw, recipient, self._tool_schemas):
+            start, end = tc["span"]
+            if self._named_tool is not None and tc["name"] != self._named_tool:
+                # Keep the unwanted invocation as text, including in a mixed list.
+                events.append(("text", raw[start:end]))
+                continue
             call = {"id": f"call_{uuid.uuid4().hex[:12]}", "name": tc["name"], "arguments": tc["arguments"]}
             events.append(("tool_call", call))
-        rest = _RE_INVOKE.split(raw)[-1] if events else raw
+        rest = raw[end:]
         if rest.strip() and (not events or "<atem:invoke" in rest):
             events.append(("text", rest))
         return events
@@ -1545,6 +1563,19 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         if _tools_disabled(body):
             body.pop("tools", None)
+        elif path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+            name = _named_tool(body)
+            if name is not None:
+                tools = body.get("tools", [])
+                selected = []
+                for tool in tools if isinstance(tools, list) else []:
+                    if not isinstance(tool, dict) or (path == "/v1/responses" and tool.get("type") != "function"):
+                        continue
+                    fn = tool.get("function", tool)
+                    if isinstance(fn, dict) and fn.get("name") == name:
+                        selected.append(tool)
+                # Without a match the model gets no tools and answers with text.
+                body["tools"] = selected
 
         if path == "/v1/chat/completions":
             self._handle_openai_chat(body)
@@ -1632,7 +1663,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, response_format=resp_fmt, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body))
+                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
 
         if not stream:
             content_parts: List[str] = []
@@ -2111,7 +2142,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body))
+                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
 
         def function_call_item(tc: Dict[str, Any]) -> Dict[str, Any]:
             return {
@@ -2448,7 +2479,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body))
+                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
 
         if not stream:
             parts: List[Tuple[str, Any]] = []
