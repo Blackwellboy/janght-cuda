@@ -430,7 +430,8 @@ fn compile_node(
 
 /// Parse OpenAI Chat Completions `response_format` or OpenAI Responses `text.format`.
 pub fn parse_response_format(root: &Map<String, Value>) -> Result<Option<Arc<CompiledSchema>>, String> {
-    let fmt_val = root.get("response_format").or_else(|| {
+    let primary = root.get("response_format");
+    let fmt_val = primary.filter(|v| !v.is_null()).or_else(|| {
         root.get("text")
             .and_then(|t| t.as_object())
             .and_then(|tm| tm.get("format"))
@@ -438,6 +439,14 @@ pub fn parse_response_format(root: &Map<String, Value>) -> Result<Option<Arc<Com
     let Some(val) = fmt_val else {
         return Ok(None);
     };
+    // An explicit null used to hide even unsupported formats. Keep those requests accepted.
+    match parse_format(val) {
+        Err(_) if primary.is_some_and(Value::is_null) => Ok(None),
+        result => result,
+    }
+}
+
+fn parse_format(val: &Value) -> Result<Option<Arc<CompiledSchema>>, String> {
     if val.is_null() {
         return Ok(None);
     }

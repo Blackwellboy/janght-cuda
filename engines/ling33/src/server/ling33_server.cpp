@@ -735,7 +735,9 @@ static size_t append_piece(std::string& text, const std::string& piece,
 // Compile JSON Schema FSM (if response_format / text.format requests json_object or json_schema)
 static std::shared_ptr<CompiledSchema> maybe_compile_schema(const JsonValue& j, std::string* err) {
     const JsonValue* rf = j.find("response_format");
-    if (!rf) {
+    if (!rf || rf->is_null()) {
+        // An explicit null used to hide even unsupported formats. Keep those requests accepted.
+        if (rf) err = nullptr;
         if (auto* tx = j.find("text"); tx && tx->is_object()) rf = tx->find("format");
     }
     if (!rf || !rf->is_object()) return nullptr;

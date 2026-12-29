@@ -1049,3 +1049,33 @@ fn test_escaped_property_names() {
     assert!(fsm.validates_full(&format!(r#"{{"{key}":7}}"#)));
     assert!(!fsm.validates_full(&format!(r#"{{"{key}":"7"}}"#)));
 }
+
+#[tokio::test]
+async fn test_null_response_format_keeps_responses_text_format() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "{}");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let mut masks = Vec::new();
+    for stream in [false, true] {
+        let req = json!({"input":"Give JSON", "stream":stream, "reasoning":{"effort":"none"},
+                         "text":{"format":{"type":"json_object"}}});
+        let mut with_null = req.clone();
+        with_null["response_format"] = Value::Null;
+        let mut plain = req.clone();
+        plain["response_format"] = json!({"type":"text"});
+        let no_format = json!({"input":"Hi", "stream":stream, "response_format":null});
+        let mut unsupported = no_format.clone();
+        unsupported["text"] = json!({"format":{"type":"json_schema", "schema":{"$ref":"#/missing"}}});
+        for body in [req, with_null, plain, no_format, unsupported] {
+            assert_eq!(send_req(&st, "POST", "/v1/responses", Some(&body)).await.0, 200);
+            masks.push(backend.first_bytes.lock().unwrap().pop());
+        }
+    }
+    drv.shutdown();
+    let first = masks[0].as_ref().unwrap();
+    assert!(first.contains(&b'{') && !first.contains(&b'a'));
+    for group in masks.chunks_exact(5) {
+        assert_eq!(group, [Some(first.clone()), Some(first.clone()), None, None, None]);
+    }
+}
