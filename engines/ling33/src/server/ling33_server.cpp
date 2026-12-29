@@ -35,6 +35,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -190,6 +191,14 @@ static std::string gen_id(const char* pfx) {
     std::snprintf(buf, sizeof(buf), "%s-%llu-%lld", pfx,
                   static_cast<unsigned long long>(g_id_seq.fetch_add(1)),
                   static_cast<long long>(std::time(nullptr)));
+    return buf;
+}
+
+// A saved id can come back to a different server with the same clock and request count.
+static std::string new_response_id() {
+    std::random_device rd;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "resp-%08x%08x%08x%08x", rd(), rd(), rd(), rd());
     return buf;
 }
 
@@ -1188,7 +1197,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         };
     }
 
-    const std::string req_id = gen_id(is_anthropic ? "msg" : (is_responses ? "resp" : "chatcmpl"));
+    const std::string req_id = is_responses ? new_response_id() : gen_id(is_anthropic ? "msg" : "chatcmpl");
     std::string full_raw;
     size_t content_start = enable_thinking ? std::string::npos : 0;
     auto close_thinking = [&] {
