@@ -856,7 +856,7 @@ fn test_parallel_tool_results_follow_the_order_of_their_calls() {
     assert!(openai([("x", "31C"), ("p", "18C")]).contains("31C</tool_result>\n\n<tool_result>18C"));
 
     // Anthropic: blocks of one user message. Text around the results stays where it is.
-    let text = chat(json!({"messages": [
+    let mut history = json!({"messages": [
         {"role": "user", "content": "Paris and Cairo?"},
         {"role": "assistant", "content": [
             {"type": "tool_use", "id": "p", "name": "weather", "input": {"city": "Paris"}},
@@ -865,8 +865,22 @@ fn test_parallel_tool_results_follow_the_order_of_their_calls() {
             {"type": "tool_result", "tool_use_id": "c", "content": "31C"},
             {"type": "tool_result", "tool_use_id": "p", "content": [{"type": "text", "text": "18C"}]},
             {"type": "text", "text": "Which is warmer?"}]}
-    ]}));
+    ]});
+    let text = chat(history.clone());
     assert!(text.contains(&format!("{want}\n\nWhich is warmer?")), "{text}");
+
+    // One user message per finished tool is still the same turn.
+    let rest = history["messages"][2]["content"].as_array_mut().unwrap().split_off(1);
+    history["messages"].as_array_mut().unwrap().push(json!({"role": "user", "content": rest}));
+    assert_eq!(chat(history.clone()), text);
+    history["messages"][2]["content"][0]["tool_use_id"] = json!("unknown");
+    assert!(chat(history.clone()).contains("31C</tool_result>\n\n<tool_result>18C"));
+    // An unknown ID in a later message doesn't stop the sorting inside this one.
+    history["messages"][2]["content"] = json!([
+        {"type": "tool_result", "tool_use_id": "c", "content": "31C"},
+        {"type": "tool_result", "tool_use_id": "p", "content": "18C"}]);
+    history["messages"][3]["content"] = json!([{"type": "tool_result", "tool_use_id": "unknown", "content": "5C"}]);
+    assert!(chat(history).contains("18C</tool_result>\n\n<tool_result>31C</tool_result>\n\n<tool_result>5C"));
 
     // Responses: calls and outputs are separate items.
     let text = responses(json!({"input": [
