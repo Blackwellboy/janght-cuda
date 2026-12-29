@@ -181,6 +181,30 @@ int main() {
         CHECK(has(p, "<|user|>HELLO<|assistant|><think>") && !has(p, "</think>"), "%s turned thinking off: %s", f, p.c_str());
     }
 
+    const std::string off = R"("chat_template_kwargs":{"reasoning_effort":"none"})";
+    for (bool stream : {false, true}) {
+        const std::string start = stream ? R"({"stream":true,)" : "{";
+        const std::string ask = R"(,"messages":[{"role":"user","content":"Say ok"}]})";
+        for (const auto& fields : {off, off + R"(,"reasoning_effort":null)",
+                                   std::string(R"("reasoning_effort":"none","enable_thinking":true)")}) {
+            const auto answer = post("/v1/chat/completions", start + fields + ask);
+            CHECK(has(tok.decode(g_prompt), "<|assistant|><think></think>") &&
+                  joined(answer, "content") == "ok" && !has(answer, "reasoning_content"),
+                  "expected visible answer for %s, stream=%d", fields.c_str(), stream);
+        }
+        for (const char* fields : {R"("reasoning":{"effort":"none"},"enable_thinking":true)",
+                                   R"("enable_thinking":true,"reasoning":{"effort":"none"})"}) {
+            const auto answer = post("/v1/responses", start + fields + R"(,"input":"Say ok"})");
+            CHECK(has(tok.decode(g_prompt), "<|assistant|><think></think>") &&
+                  has(answer, R"("output_text":"ok")"), "expected visible response for %s, stream=%d", fields, stream);
+        }
+        const std::string high_effort = R"("reasoning_effort":"high")";
+        for (const auto& fields : {off + "," + high_effort, high_effort + "," + off}) {
+            p = prompt(start + fields + ask);
+            CHECK(has(p, "Reasoning Effort: High") && !has(p, "</think>"), "top-level effort lost");
+        }
+    }
+
     for (const char* body : {R"({"prompt":"Once upon","max_tokens":7})",
                              R"({"prompt":[ "Once upon" ],"max_tokens":7})",
                              R"({"prompt":[{"text":"Once"},{"text":" upon"}],"max_tokens":7})"}) {
