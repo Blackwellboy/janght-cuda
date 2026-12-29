@@ -8,6 +8,8 @@ struct Counters {
     long kv_rows_outside = 0;        // KV rows written past the end of the cache
     long kv_rows_of_other_text = 0;  // KV rows read by attention that belong to another position or word
     long copies_outside = 0;         // cudaMemcpy past the end of a block
+    long int4_inputs_outside = 0;    // inputs of the drafter's INT4 layers that do not fit into their scratch
+    long int4_rows = 0;              // most rows one of those layers had
     long broadcasts = 0;             // Engram broadcasts this rank took part in
 };
 extern Counters count;
