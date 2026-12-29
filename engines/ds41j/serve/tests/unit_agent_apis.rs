@@ -972,3 +972,48 @@ async fn test_replayed_results_keep_the_order_of_their_calls_when_split() {
     }
     drv.shutdown();
 }
+
+#[test]
+fn test_escaped_property_names() {
+    for additional in [json!(true), json!(false), json!({"type":"string"})] {
+        let schema = CompiledSchema::compile(&json!({
+            "type": "object",
+            "properties": {"café": {"type":"integer"}, "cafe": {"type":"string"},
+                           "a/b🧩": {"type":"boolean"}, "a\nb": {"type":"null"}},
+            "additionalProperties": additional
+        })).unwrap();
+        let fsm = JsonFsm::new(schema);
+        // Closed objects keep the plain spelling, so the model can't add needless escapes.
+        let open = additional != false;
+        for name in ["café", r"caf\u00e9", r"\u0063af\u00E9"] {
+            assert_eq!(fsm.validates_full(&format!(r#"{{"{name}":7}}"#)), open || name == "café", "{name}");
+            assert!(!fsm.validates_full(&format!(r#"{{"{name}":"7"}}"#)), "{name}");
+        }
+        assert_eq!(fsm.validates_full(r#"{"caf\u0065":"tea","a\/b\uD83e\uDDE9":true,"a\u000Ab":null}"#), open);
+        assert!(fsm.validates_full(r#"{"cafe":"tea","a/b🧩":true,"a\nb":null}"#));
+        assert!(!fsm.validates_full(r#"{"a\/b\uD83E\uDDE9":0}"#));
+        assert_eq!(fsm.validates_full(r#"{"other":"ok"}"#), open);
+        assert_eq!(fsm.validates_full(r#"{"other":1}"#), additional == true);
+        assert!(!fsm.validates_full(r#"{"caf\u00g9":7}"#));
+    }
+
+    let schema = CompiledSchema::compile(&json!({
+        "type":"object", "properties":{"café":{"type":"integer"}},
+        "required":["café"], "additionalProperties":false
+    })).unwrap();
+    let mut fsm = JsonFsm::new(schema);
+    assert!(fsm.advance_bytes(br#"{"caf"#));
+    assert!(!fsm.can_advance_bytes(br"\"));
+    assert!(fsm.advance_bytes("é\":7}".as_bytes()) && fsm.is_accepting());
+
+    // The escaped spelling can cross the old 128-byte capture limit.
+    let repeated = "é".repeat(24);
+    let schema = CompiledSchema::compile(&json!({
+        "type": "object", "properties": { (repeated.clone()): {"type":"integer"} },
+        "required": [repeated]
+    })).unwrap();
+    let fsm = JsonFsm::new(schema);
+    let key = r"\u00e9".repeat(24);
+    assert!(fsm.validates_full(&format!(r#"{{"{key}":7}}"#)));
+    assert!(!fsm.validates_full(&format!(r#"{{"{key}":"7"}}"#)));
+}
