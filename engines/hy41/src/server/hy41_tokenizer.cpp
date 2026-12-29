@@ -583,7 +583,8 @@ std::string Hy41Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     const std::string& reasoning_effort,
     const std::string& tools_json,
-    bool add_generation_prompt) const
+    bool add_generation_prompt,
+    std::optional<bool> preserved_thinking) const
 {
     const std::string hy_start  = "<\xef\xbd\x9chy_start:opensource\xef\xbd\x9c>";
     const std::string hy_mid    = "<\xef\xbd\x9chy_middle:opensource\xef\xbd\x9c>";
@@ -620,6 +621,7 @@ std::string Hy41Tokenizer::apply_chat_template(
         s += r_mode + "reasoning_effort:" + effort + hy_end;
     }
 
+    const bool keep_history = preserved_thinking.value_or(!tools_json.empty());
     size_t after_user = 0;
     for (size_t i = 0; i < messages.size(); ++i) {
         if (messages[i].role == "user") after_user = i + 1;
@@ -644,7 +646,7 @@ std::string Hy41Tokenizer::apply_chat_template(
         } else if (m.role == "assistant") {
             s += hy_start + "assistant" + hy_mid;
             if (effort != "no_think" && !m.reasoning_content.empty() &&
-                (!tools_json.empty() || idx >= after_user)) {
+                (keep_history || idx >= after_user)) {
                 s += think_b + m.reasoning_content + think_e + m.content;
             } else {
                 s += think_b + think_e + m.content;

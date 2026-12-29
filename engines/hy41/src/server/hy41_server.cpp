@@ -1040,19 +1040,25 @@ static void handle_client(int cfd, ServerState& st) {
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);
 
+    std::string kwargs;
+    std::optional<bool> preserved_thinking;
+    extract_json_raw(body, "chat_template_kwargs", kwargs);
+    // Anything but true or false returns the default, so it gives two different answers.
+    const bool keep = extract_json_bool(kwargs, "preserved_thinking", true);
+    if (keep == extract_json_bool(kwargs, "preserved_thinking", false)) preserved_thinking = keep;
+
     std::string reasoning_effort = "high";
     if (!extract_json_string(body, "reasoning_effort", reasoning_effort)) {
         // An empty options object (or null) supplies no override.
         std::string r_raw, eff, flag;
         if (extract_json_raw(body, "reasoning", r_raw) && extract_json_string(r_raw, "effort", eff)) {
             reasoning_effort = (eff == "none" || eff == "no_think") ? "no_think" : "high";
-        } else if (extract_json_raw(body, "chat_template_kwargs", r_raw) &&
-                   ((extract_json_raw(r_raw, "enable_thinking", flag) && flag != "null") ||
-                    extract_json_string(r_raw, "reasoning_effort", eff))) {
-            if (!extract_json_bool(r_raw, "enable_thinking", true)) {
+        } else if ((extract_json_raw(kwargs, "enable_thinking", flag) && flag != "null") ||
+                   extract_json_string(kwargs, "reasoning_effort", eff)) {
+            if (!extract_json_bool(kwargs, "enable_thinking", true)) {
                 reasoning_effort = "no_think";
             } else {
-                extract_json_string(r_raw, "reasoning_effort", reasoning_effort); // the template's own name for it
+                extract_json_string(kwargs, "reasoning_effort", reasoning_effort); // the template's own name for it
             }
         } else if (extract_json_raw(body, "thinking", r_raw)) {
             std::string ttype;
@@ -1156,7 +1162,7 @@ static void handle_client(int cfd, ServerState& st) {
             prompt_msgs.push_back(ChatMessage{"system", resp_instructions, "", "", ""});
         }
         prompt_msgs.insert(prompt_msgs.end(), resp_clean_msgs.begin(), resp_clean_msgs.end());
-        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true);
+        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
     } else {
         auto msgs = extract_messages(body);
         if (has_unknown_role(msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
@@ -1165,7 +1171,7 @@ static void handle_client(int cfd, ServerState& st) {
         if (is_anth && extract_json_text(body, "system", sys_top, 0, "\n") && !sys_top.empty()) {
             msgs.insert(msgs.begin(), ChatMessage{"system", sys_top, "", "", ""});
         }
-        prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true);
+        prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
     }
 
     auto prompt_ids = st.tok.encode(prompt_str, false);
