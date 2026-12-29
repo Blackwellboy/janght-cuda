@@ -8,7 +8,7 @@
 //  - Exact TP=2 (1152/1152) and TP=4 (640/640/512/512 H128-aligned) sharding
 //    including +1 trailing lookahead halo u32 word on JANGT down_proj so 12-bit
 //    trellis state at every slice boundary is 0-ULP bit-exact!
-//  - Packs DSpark (dspark/dspark.safetensors), Vision (affine6 -> Rank 0),
+//  - Packs DSpark (dspark/), Vision (affine6 -> Rank 0),
 //    and Engram hash metadata (engram/engram_aux.safetensors).
 //  - Keeps the 203 GB Engram embedding tables untouched on disk!
 //
@@ -538,8 +538,40 @@ int main(int argc, char** argv) {
     }
 
     bool has_dspark = (all_tensors.count("mtp.0.main_proj.weight") > 0);
-    std::string dspark_path = model_dir + "/dspark/dspark.safetensors";
-    if (!has_dspark && ::access(dspark_path.c_str(), R_OK) == 0) {
+    const std::string dspark_dir = model_dir + "/dspark/";
+    const std::string dspark_index = dspark_dir + "model.safetensors.index.json";
+    const std::string dspark_path = dspark_dir + "dspark.safetensors";
+    if (!has_dspark && ::access(dspark_index.c_str(), F_OK) == 0) {
+        // A preserved draft may span several files. Only use the indexed copy of each tensor.
+        auto index = parse_json_str(read_text_file(dspark_index));
+        const auto& weights = index.obj["weight_map"].obj;
+        if (!weights.count("mtp.0.main_proj.weight")) {
+            std::fprintf(stderr, "Missing mtp.0.main_proj.weight in %s\n", dspark_index.c_str());
+            return 1;
+        }
+        std::map<std::string, std::vector<std::string>> shards;
+        for (const auto& kv : weights) {
+            if (kv.first.rfind("mtp.", 0) == 0) shards[kv.second.str].push_back(kv.first);
+        }
+        for (const auto& sh : shards) {
+            std::unordered_map<std::string, StTensorMeta> tensors;
+            const auto path = dspark_dir + sh.first;
+            if (sh.first.empty() || ::access(path.c_str(), R_OK) != 0) {
+                std::fprintf(stderr, "Cannot read indexed DSpark shard %s\n", path.c_str());
+                return 1;
+            }
+            scan_safetensors(path, tensors);
+            for (const auto& name : sh.second) {
+                auto it = tensors.find(name);
+                if (it == tensors.end()) {
+                    std::fprintf(stderr, "Missing DSpark tensor %s in %s\n", name.c_str(), sh.first.c_str());
+                    return 1;
+                }
+                all_tensors[name] = std::move(it->second);
+            }
+        }
+        has_dspark = true;
+    } else if (!has_dspark && ::access(dspark_path.c_str(), R_OK) == 0) {
         std::printf("[ds41j_pack] Including DSpark drafter: %s\n", dspark_path.c_str());
         scan_safetensors(dspark_path, all_tensors);
         has_dspark = true;
@@ -592,7 +624,8 @@ int main(int argc, char** argv) {
     std::map<std::string, std::vector<std::string>> by_file;
     for (const auto& kv : all_tensors) {
         if (kv.first.find(".engram.embed.") != std::string::npos) continue;
-        if (is_native_mxfp4) {
+        // A preserved DSpark can still be native after the main model was converted.
+        if (is_native_mxfp4 || (kv.first.rfind("mtp.", 0) == 0 && kv.second.dtype == TensorDType::U8)) {
             std::string pfx, wtag, kind;
             int eid = -1;
             if (parse_native_expert_key(kv.first, pfx, eid, wtag, kind)) {
@@ -671,7 +704,8 @@ int main(int argc, char** argv) {
             std::string canon_name = tname;
             StTensorMeta eff_tm = tm;
             const std::vector<uint8_t>* eff_raw = &raw_buf;
-            if (is_native_mxfp4 && ends_with(tname, ".scale") && tm.shape.size() == 2) {
+            if ((is_native_mxfp4 || sec == PackSection::DsparkMtp) && ends_with(tname, ".scale") &&
+                tm.dtype == TensorDType::U8 && tm.shape.size() == 2) {
                 const std::string pfx = tname.substr(0, tname.size() - 6);
                 auto wit = all_tensors.find(pfx + ".weight");
                 if (wit != all_tensors.end() && wit->second.shape.size() == 2 &&
@@ -754,12 +788,20 @@ int main(int argc, char** argv) {
             const std::string canon     = g.pfx + ".ffn.experts." + proj_name + "." + suff;
             const PackSection sec       = (g.pfx.rfind("mtp.", 0) == 0) ? PackSection::DsparkMtp : PackSection::MoeExperts;
 
+            if (g.keys[0].empty()) die("Missing expert 0 in group %s", canon.c_str());
             const auto& tm0 = all_tensors.at(g.keys[0]);
+            if (tm0.shape.size() != 2 || (is_down ? tm0.shape[1] * (is_weight ? 2 : 32) : tm0.shape[0]) != kMoeInterSize)
+                die("Unexpected expert dimensions on %s", g.keys[0].c_str());
             const uint64_t full_N = tm0.shape[0];
             const uint64_t full_C = tm0.shape[1];
-            const uint64_t out_N  = is_down ? full_N : static_cast<uint64_t>(i_len);
-            const uint64_t out_C  = is_down ? (full_C / static_cast<uint64_t>(tp)) : full_C;
-            const size_t exp_rank_bytes = static_cast<size_t>(out_N * out_C);
+            // The loader uses the backbone's intermediate slice for the draft too.
+            struct Slice { uint64_t start, rows, cols; };
+            auto slice_for = [&](int rank) -> Slice {
+                int start = rank * i_len, len = i_len;
+                if (!balanced_inter) moe_inter_slice(rank, tp, start, len);
+                if (is_down) return {full_C * start / kMoeInterSize, full_N, full_C * len / kMoeInterSize};
+                return {static_cast<uint64_t>(start), static_cast<uint64_t>(len), full_C};
+            };
 
             std::vector<uint64_t> start_offs(writers.size());
             for (size_t wi = 0; wi < writers.size(); ++wi) start_offs[wi] = writers[wi].cur_off;
@@ -767,7 +809,7 @@ int main(int argc, char** argv) {
             for (int e = 0; e < g.E; ++e) {
                 if (g.keys[e].empty()) die("Missing expert %d in group %s", e, canon.c_str());
                 const auto& tme = all_tensors.at(g.keys[e]);
-                if (tme.shape[0] != full_N || tme.shape[1] != full_C) {
+                if (tme.shape != tm0.shape || tme.nbytes != full_N * full_C) {
                     die("Expert shape mismatch on %s", g.keys[e].c_str());
                 }
                 raw_buf.resize(tme.nbytes);
@@ -779,16 +821,18 @@ int main(int argc, char** argv) {
                     got += static_cast<size_t>(r);
                 }
                 for (auto& rw : writers) {
+                    const auto slice = slice_for(rw.rank);
+                    const size_t exp_rank_bytes = slice.rows * slice.cols;
                     if (!is_down) {
-                        // Row-sharded [2304 -> i_len, full_C]
-                        const size_t row_off = static_cast<size_t>(rw.rank) * static_cast<size_t>(i_len);
+                        const size_t row_off = slice.start;
                         write_all(rw.fd, raw_buf.data() + row_off * static_cast<size_t>(full_C), exp_rank_bytes);
                     } else if (tp == 1) {
                         write_all(rw.fd, raw_buf.data(), exp_rank_bytes);
                     } else {
                         // Col-sharded [5120, full_C -> out_C]
                         sharded_buf.resize(exp_rank_bytes);
-                        const size_t c_off = static_cast<size_t>(rw.rank) * static_cast<size_t>(out_C);
+                        const size_t c_off = slice.start;
+                        const size_t out_C = slice.cols;
                         for (uint64_t r = 0; r < full_N; ++r) {
                             std::memcpy(sharded_buf.data() + r * static_cast<size_t>(out_C),
                                         raw_buf.data() + r * static_cast<size_t>(full_C) + c_off,
@@ -811,8 +855,9 @@ int main(int argc, char** argv) {
                 pe.ndim    = 3u;
                 pe.flags   = 0u;
                 pe.shape[0] = static_cast<uint64_t>(g.E);
-                pe.shape[1] = out_N;
-                pe.shape[2] = out_C;
+                const auto slice = slice_for(rw.rank);
+                pe.shape[1] = slice.rows;
+                pe.shape[2] = slice.cols;
                 pe.offset   = start_offs[wi];
                 pe.nbytes   = total_nb;
                 rw.entries.push_back(pe);
