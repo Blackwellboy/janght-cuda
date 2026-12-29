@@ -1101,7 +1101,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     }
 
     // Build messages list for /v1/chat/completions, /v1/responses, /v1/messages
-    const bool is_anthropic = (path == "/v1/messages");
+    const bool count_tokens = path == "/v1/messages/count_tokens";
+    const bool is_anthropic = count_tokens || path == "/v1/messages";
     const bool is_responses = (path == "/v1/responses");
     const bool store_resp   = !(req.find("store") && req.find("store")->is_bool() && !req.find("store")->bool_val);
     std::vector<Tokenizer::ChatMessage> msgs;
@@ -1221,6 +1222,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     const bool preserve_thinking = !keep || !keep->is_bool() || keep->bool_val;
     std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking);
     auto pids = tok.encode(prompt_str);
+    if (count_tokens) {
+        send_http(fd, 200, "OK", "application/json",
+                  "{\"input_tokens\":" + std::to_string(pids.size()) + "}");
+        ::close(fd); return;
+    }
     // The saved tool thoughts must not take the room of the answer: what it may use, up to a quarter of the context.
     const int quarter = engine.max_seq_len() / 4;
     const int answer = std::max(1, sp.max_tokens < 0 ? quarter : std::min(sp.max_tokens, quarter));
