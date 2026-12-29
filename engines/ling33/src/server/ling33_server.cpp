@@ -68,20 +68,6 @@ struct StoredResponse {
     size_t bytes = 0;
 };
 
-static bool client_gone(int fd) {
-    struct pollfd pfd{fd, POLLIN | POLLHUP | POLLERR, 0};
-    int r = ::poll(&pfd, 1, 0);
-    if (r <= 0) return false;
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
-    if (pfd.revents & POLLIN) {
-        char ch = 0;
-        ssize_t n = ::recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (n == 0) return true;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
-    }
-    return false;
-}
-
 // Keep whole UTF-8 code points across streaming chunks (PR #163 parity)
 static size_t finished_utf8_size(const std::string& buf) {
     size_t n = buf.size();
@@ -213,7 +199,7 @@ static bool send_all(int fd, const void* data, size_t len) {
     return true;
 }
 
-static void send_http(int fd, int code, const char* status, const char* ctype, const std::string& body, bool head_only = false) {
+static void send_http(int fd, int code, const char* status, const char* ctype, const std::string& body, bool head_only = false, size_t sent = 0) {
     char hdr[512];
     int n = std::snprintf(hdr, sizeof(hdr),
                           "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
@@ -221,7 +207,7 @@ static void send_http(int fd, int code, const char* status, const char* ctype, c
                           "Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n"
                           "Connection: close\r\n\r\n",
                           code, status, ctype, body.size());
-    send_all(fd, hdr, static_cast<size_t>(n));
+    send_all(fd, hdr + sent, static_cast<size_t>(n) - sent);
     if (!head_only && !body.empty()) send_all(fd, body.data(), body.size());
 }
 
@@ -986,6 +972,27 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     parse_common_sampling(req, sp, stop_strs);
     const bool stream = (req.find("stream") && req.find("stream")->is_bool() && req.find("stream")->bool_val);
 
+    bool aborted_disconnect = false, probed = false;
+    // EOF can also mean shutdown(SHUT_WR). Probe once with real response
+    // bytes and let a later piece see the reset. Never wait for an ACK.
+    sp.cancel_prefill = [&] {
+        pollfd p{fd, static_cast<short>(probed ? 0 : POLLIN | POLLOUT), 0};
+        if (::poll(&p, 1, 0) <= 0) return false;
+        if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) aborted_disconnect = true;
+        else if ((p.revents & POLLIN) && (p.revents & POLLOUT)) {
+            char c;
+            if (::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+                probed = true;
+                aborted_disconnect = !(stream ? sse.send(":\n\n") : send_all(fd, "H", 1));
+            }
+        }
+        return aborted_disconnect;
+    };
+    auto send_json = [&](const std::string& body) {
+        // A non-streaming probe already sent the H of HTTP/1.1.
+        send_http(fd, 200, "OK", "application/json", body, false, probed ? 1 : 0);
+    };
+
     std::string schema_err;
     auto schema = maybe_compile_schema(req, &schema_err);
     if (!schema_err.empty()) {
@@ -1049,26 +1056,26 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (!release_to(0)) { ::close(fd); return; } // echo is outside stop matching
         }
         StepTiming tm{};
-        bool disconnected = false;
         {
             std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
             if (engine.max_batch_size() <= 1) lk.lock();
-            if (client_gone(fd)) { ::close(fd); return; }
+            if (sp.cancel_prefill()) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
-                if (client_gone(fd)) { disconnected = true; return false; }
+                if (sp.cancel_prefill()) return false;
                 if ((stream || !stop_strs.empty()) && !tok.is_special(id)) {
                     const size_t safe = append_piece(generated, tok.decode_token(id), stop_strs, stop, released, stream);
-                    if (stream && !release_to(safe)) disconnected = true;
+                    if (stream && !release_to(safe)) aborted_disconnect = true;
                 }
-                return !disconnected && stop.empty();
+                return !aborted_disconnect && stop.empty();
             });
         }
+        if (aborted_disconnect) { ::close(fd); return; }
         const bool cut = stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
                          static_cast<int>(out_ids.size()) >= sp.max_tokens;
         std::string txt;
         if (stream) {
             // A possible stop prefix at the end was ordinary text after all.
-            if (disconnected || !release_to(generated.size())) { ::close(fd); return; }
+            if (!release_to(generated.size())) { ::close(fd); return; }
         } else {
             txt = (echo ? prompt : "") + (stop_strs.empty() ? tok.decode(out_ids, true) : generated);
             txt.resize(finished_utf8_size(txt));
@@ -1081,7 +1088,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (stream) {
             resp = "data: " + resp + "\n\ndata: [DONE]\n\n";
             sse.send(resp, true);
-        } else send_http(fd, 200, "OK", "application/json", resp);
+        } else send_json(resp);
         ::close(fd); return;
     }
 
@@ -1238,7 +1245,6 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         return matched_stop.empty() && (out_ids.empty() || !is_stop_token(out_ids.back())) &&
                static_cast<int>(out_ids.size()) >= sp.max_tokens;
     };
-    bool aborted_disconnect = false;
 
     // The tokenizer marks the delimiters special. Capture a complete call
     // before filtering special tokens or streaming its arguments as text.
@@ -1306,9 +1312,9 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         {
             std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
             if (engine.max_batch_size() <= 1) lk.lock();
-            if (client_gone(fd)) return false;
+            if (sp.cancel_prefill()) return false;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
-                if (client_gone(fd)) { aborted_disconnect = true; return false; }
+                if (sp.cancel_prefill()) return false;
                 if (is_stop_token(id)) return true;
                 if (ends_thinking(id) || opens_thinking(id) ||
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
@@ -1358,7 +1364,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             sse.send(end, true);
         } else {
-            send_http(fd, 200, "OK", "application/json", head + count + "},\"content\":[" + blocks.output + "]," + stop + "}");
+            send_json(head + count + "},\"content\":[" + blocks.output + "]," + stop + "}");
         }
         ::close(fd); return;
     }
@@ -1398,7 +1404,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (stream) {
             items.event(status, "\"response\":" + response);
             sse.send(items.events, true);
-        } else send_http(fd, 200, "OK", "application/json", response);
+        } else send_json(response);
         ::close(fd); return;
     }
 
@@ -1460,11 +1466,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         {
             std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
             if (engine.max_batch_size() <= 1) lk.lock();
-            if (client_gone(fd)) { ::close(fd); return; }
+            if (sp.cancel_prefill()) { ::close(fd); return; }
             size_t tok_seen = 0;
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
                 ++tok_seen;
-                if (client_gone(fd)) { aborted_disconnect = true; return false; }
+                if (sp.cancel_prefill()) return false;
                 if (is_stop_token(id)) return true;
                 const bool ended = ends_thinking(id);
                 if (read_chat_call(id, full_raw)) {
@@ -1557,9 +1563,9 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         {
             std::unique_lock<std::mutex> lk(g_engine_mu, std::defer_lock);
             if (engine.max_batch_size() <= 1) lk.lock();
-            if (client_gone(fd)) { ::close(fd); return; }
+            if (sp.cancel_prefill()) { ::close(fd); return; }
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) -> bool {
-                if (client_gone(fd)) { aborted_disconnect = true; return false; }
+                if (sp.cancel_prefill()) return false;
                 if (is_stop_token(id)) return true;
                 const bool ended = ends_thinking(id);
                 if (read_chat_call(id, full_raw)) return matched_stop.empty();
@@ -1602,7 +1608,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                json_escape_str(content) + "\"}]}],\"usage\":{\"input_tokens\":" +
                                std::to_string(pids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) +
                                ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
-            send_http(fd, 200, "OK", "application/json", resp);
+            send_json(resp);
         } else if (is_anthropic) {
             std::string stop_r = !tools.empty() ? "tool_use" : (cut_by_len ? "max_tokens" : (!matched_stop.empty() ? "stop_sequence" : "end_turn"));
             std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
@@ -1624,7 +1630,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                ",\"stop_reason\":\"" + stop_r + "\",\"stop_sequence\":" + ss_j +
                                ",\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
                                ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}";
-            send_http(fd, 200, "OK", "application/json", resp);
+            send_json(resp);
         } else {
             std::string fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
             std::string msg_j = "{\"role\":\"assistant\",\"content\":\"" + json_escape_str(content) + "\"";
@@ -1645,7 +1651,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
                                ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
                                ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
-            send_http(fd, 200, "OK", "application/json", resp);
+            send_json(resp);
         }
     }
     ::close(fd);

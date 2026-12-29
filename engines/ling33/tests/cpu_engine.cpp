@@ -719,6 +719,67 @@ static void read_pause() {
         }
 }
 
+static void cancel_prefill() {
+    auto prompt = words(1200, 91);
+    prompt[700] = kEosTokId; // cancel inside the separately saved system prompt
+    Ling33Engine clean;
+    clean.init(config(0, 1));
+    const auto want = ask(clean, prompt, 0, false);
+    for (int world : {1, 2}) for (int mode : {0, 1, 2}) {
+        auto cfg = [&](int rank) {
+            auto c = config(rank, world, 256, 3);
+            c.max_batch = mode ? 2 : 1;
+            c.batch_slot_ctx = 4096;
+            return c;
+        };
+        std::thread worker([&] {
+            if (world == 1) return;
+            t_rank = 1;
+            Ling33Engine peer;
+            peer.init(cfg(1));
+            peer.run_worker_loop();
+        });
+        Ling33Engine e;
+        e.init(cfg(0));
+        auto retry = [&] {
+            SamplingParams sp;
+            sp.max_tokens = 40; sp.use_dspark = false;
+            std::vector<int32_t> out;
+            g_read = 0;
+            sp.cancel_prefill = [] { return g_read.load() >= 256; };
+            int sent = 0;
+            bool ok = e.generate(prompt, sp, out, nullptr, [&](int32_t) { ++sent; return true; });
+            check(!ok && out.empty() && !sent, "stop before sampling or streaming");
+            StepTiming t;
+            sp.cancel_prefill = [] { return false; };
+            ok = e.generate(prompt, sp, out, &t);
+            check(ok && t.cached_tokens == 256 && out == want, "reuse only the piece read, release slot and resume");
+        };
+        if (mode < 2) { // solo or scheduler slot zero
+            retry();
+            SamplingParams sp;
+            sp.max_tokens = 1;
+            sp.cancel_prefill = [] { return g_read.load() >= 100; };
+            g_read = 0;
+            std::vector<int32_t> out;
+            check(!e.generate(words(100, 92), sp, out, nullptr) && out.empty(), "check the final piece before sampling");
+        }
+        else {
+            SamplingParams writer;
+            writer.max_tokens = 900; writer.use_dspark = false;
+            std::vector<int32_t> out;
+            bool tried = false;
+            e.generate(words(100, 90), writer, out, nullptr, [&](int32_t) {
+                if (!tried) { tried = true; retry(); } // keep the big slot busy
+                return true;
+            });
+            check(tried && out.size() == 900, "the other chat continues");
+        }
+        e.stop_workers();
+        worker.join();
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string name = argc > 1 ? argv[1] : "";
     if (name == "two-sparks") two_sparks();
@@ -733,6 +794,7 @@ int main(int argc, char** argv) {
     else if (name == "joined-chat") joined_chat();
     else if (name == "uneven-batch") uneven_batch();
     else if (name == "read-pause") read_pause();
+    else if (name == "cancel-prefill") cancel_prefill();
     else check(false, "no such check");
     return g_bad ? 1 : 0;
 }

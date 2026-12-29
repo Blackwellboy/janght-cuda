@@ -650,10 +650,28 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
             // several reads in a row, they get about 15% of that time.
             int words_read = 0; // since the others last wrote
             std::chrono::steady_clock::duration read_time{};
-            auto read_in_pieces = [&](int beg, int end, auto&& read) {
+            // Slot zero has token_history_. Keep the same proof of a live prefix
+            // for interrupted secondary slots, only until their next admission.
+            std::array<std::vector<int32_t>, 16> partial;
+            auto read_in_pieces = [&](BatchJob& j, int beg, int end, auto&& read) {
                 constexpr int kPiece = 2048;
-                while (beg < end) {
-                    const int n = active.empty() ? end - beg : std::min(end - beg, kPiece);
+                for (;;) {
+                    // Only rank zero decides, between complete commands. After migration
+                    // the caller is already draining tokens and signals via cancelled.
+                    const bool watch = !j.moved_prompt && j.params.cancel_prefill;
+                    if (j.cancelled.load() || (watch && j.params.cancel_prefill())) {
+                        if (j.slot == 0) slot_seq_len_[0] = seq_len_;
+                        else partial[j.slot].assign(j.prompt_ids.begin(), j.prompt_ids.begin() + beg);
+                        if (!j.moved_prompt) {
+                            j.t_dec_start = std::chrono::steady_clock::now();
+                            j.pf_ms = std::chrono::duration<double, std::milli>(j.t_dec_start - j.t_start).count();
+                        }
+                        finish_job(j, false, slot_busy);
+                        return false;
+                    }
+                    if (beg == end) return true;
+                    int n = active.empty() ? end - beg : std::min(end - beg, kPiece);
+                    if (watch) n = std::min(n, cfg_.prefill_chunk);
                     if (!active.empty() && words_read + n > kPiece) {
                         const auto t = std::chrono::steady_clock::now();
                         do step_active();
@@ -796,7 +814,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                             const bool want_logits = j->need_host_logits || save_prompt;
                             auto read_to_s0 = [&](int end, bool with_logits) {
                                 const int beg = seq_len_, n = end - beg, rows = (end == plen) ? 1 : 0;
-                                const bool do_commit = j->use_ds || can_save;
+                                const bool do_commit = j->use_ds || can_save || j->params.cancel_prefill;
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{};
                                     msg.op = kOpForward; msg.a0 = n; msg.a1 = rows; msg.a2 = 0;
@@ -814,14 +832,16 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                             const auto sys_it = std::find(j->prompt_ids.begin(), j->prompt_ids.end(), kEosTokId);
                             const int sys_end = (sys_it == j->prompt_ids.end()) ? 0 : static_cast<int>(sys_it - j->prompt_ids.begin()) + 1;
                             if (can_save && sys_end - matched >= 512 && plen - sys_end >= 1) {
-                                read_in_pieces(seq_len_, sys_end, [&](int, int end) { read_to_s0(end, false); });
+                                if (!read_in_pieces(*j, seq_len_, sys_end, [&](int, int end) { read_to_s0(end, false); })) continue;
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
                                     comm_.bcast_ctrl(&msg, sizeof(msg));
                                 }
                                 save_checkpoint_current(nullptr);
                             }
-                            if (to_pf > 0) read_in_pieces(seq_len_, plen, [&](int, int end) { read_to_s0(end, want_logits && end == plen); });
+                            if (!read_in_pieces(*j, seq_len_, plen, [&](int, int end) {
+                                read_to_s0(end, want_logits && end == plen);
+                            })) continue;
                             j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
                             if (save_prompt) {
                                 if (comm_.is_distributed()) {
@@ -836,7 +856,13 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                             // Secondary slot s in 1..max_batch-1: check prefix checkpoint first!
                             int ckpt_idx = -1, ckpt_match = 0;
                             ckpt_idx = find_best_checkpoint(j->prompt_ids, ckpt_match);
-                            if (ckpt_idx >= 0 && ckpt_match > 0 && ckpt_match <= slot_max_ctx_[s] &&
+                            const auto saved = std::move(partial[s]);
+                            partial[s].clear();
+                            if (!saved.empty() && saved.size() == static_cast<size_t>(slot_seq_len_[s]) &&
+                                slot_seq_len_[s] < plen && slot_seq_len_[s] >= ckpt_match &&
+                                std::equal(saved.begin(), saved.end(), j->prompt_ids.begin())) {
+                                matched = slot_seq_len_[s]; // both ranks still hold this exact prefix
+                            } else if (ckpt_idx >= 0 && ckpt_match > 0 && ckpt_match <= slot_max_ctx_[s] &&
                                 (ckpt_match < plen || !checkpoints_[ckpt_idx].last_logits_host.empty())) {
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{}; msg.op = kOpSlotRestore; msg.a0 = ckpt_idx; msg.a1 = s;
@@ -878,7 +904,6 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                                 reset_slot(s);
                                 matched = 0;
                             }
-                            const int to_pf = plen - matched;
                             auto read_to_slot = [&](int beg, int end) {
                                 const int n = end - beg;
                                 const bool last = end == plen;
@@ -894,7 +919,7 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                                 }
                                 prefill_slot(s, toks, n, with_logits ? logits_one.data() : nullptr, last ? &first_tok : nullptr);
                             };
-                            if (to_pf > 0) read_in_pieces(matched, plen, read_to_slot);
+                            if (!read_in_pieces(*j, matched, plen, read_to_slot)) continue;
                             j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
                         }
 
@@ -1741,7 +1766,7 @@ bool Ling33Engine::prefill_slot(int slot, const int32_t* tokens, int n, float* o
     while (off < n) {
         const int cur = std::min(n - off, cfg_.prefill_chunk);
         const bool is_last = (off + cur == n);
-        const int cur_lr = is_last ? 1 : 0;
+        const int cur_lr = is_last && (out_logits_host || out_greedy_tok) ? 1 : 0;
         cudaMemcpyAsync(ws_->d_tok_ids, tokens + off, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         const int pos0 = slot_seq_len_[slot];
         forward_chunk_impl(ws_->d_tok_ids, cur, pos0, cur_lr, false, false, out_logits_host != nullptr, slot);
@@ -2233,7 +2258,7 @@ bool Ling33Engine::generate_solo(
 
     auto read_to = [&](int end, bool with_logits) {
         const int beg = seq_len_, n = end - beg, rows = end == prompt_len ? 1 : 0;
-        const bool do_commit = use_ds || can_save; // keep DSpark ring valid when checkpoints may be saved
+        const bool do_commit = use_ds || can_save || params.cancel_prefill; // a partial read can also be reused
         if (comm_.is_distributed()) {
             SmallStepMsg msg{};
             msg.op = kOpForward;
@@ -2252,18 +2277,27 @@ bool Ling33Engine::generate_solo(
         }
     };
 
+    auto read_pieces = [&](int end, bool with_logits) {
+        while (seq_len_ < end) {
+            if (params.cancel_prefill && params.cancel_prefill()) return false;
+            const int next = params.cancel_prefill ? seq_len_ + std::min(end - seq_len_, cfg_.prefill_chunk) : end;
+            read_to(next, with_logits && next == end);
+        }
+        return !params.cancel_prefill || !params.cancel_prefill();
+    };
+
     // Save a long system prompt (with its tools) by itself, so a new chat that starts with it skips that part.
     const auto sys_it = std::find(prompt_ids.begin(), prompt_ids.end(), kEosTokId);
     const int sys_end = sys_it == prompt_ids.end() ? 0 : static_cast<int>(sys_it - prompt_ids.begin()) + 1;
     if (can_save && sys_end - matched >= 512 && prompt_len - sys_end >= 1) {
-        read_to(sys_end, false);
+        if (!read_pieces(sys_end, false)) return false;
         if (comm_.is_distributed()) {
             SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
             comm_.bcast_ctrl(&msg, sizeof(msg));
         }
         save_checkpoint_current(nullptr);
     }
-    if (to_prefill > 0) read_to(prompt_len, want_logits);
+    if (!read_pieces(prompt_len, want_logits)) return false;
 
     const auto t_pf_end = std::chrono::steady_clock::now();
     const double pf_ms = std::chrono::duration<double, std::milli>(t_pf_end - t_start).count();

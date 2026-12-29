@@ -57,6 +57,7 @@ bool Ling33Engine::generate(const std::vector<int32_t>& prompt, const SamplingPa
     while (static_cast<int>(out.size()) < sp.max_tokens && ids >> id) {
         if (id < 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(-id));
+            if (out.empty() && sp.cancel_prefill && sp.cancel_prefill()) break;
             continue;
         }
         out.push_back(id);
