@@ -493,6 +493,22 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         values = {"time_ns": "1700000000123456789", "count": "3", "step": "0.25", "scale": "1e-3"}
         expected = {key: json.loads(value) for key, value in values.items()}
         params = {"type": "object", "properties": {key: {"type": "number"} for key in values}}
+        self.check_tool_arguments(values, params, expected)
+
+    def test_referenced_tool_arguments(self):
+        params = {"$ref": "#/$defs/Lookup", "$defs": {
+            "Lookup": {"type": "object", "properties": {
+                "code": {"$ref": "#/$defs/Id"}, "label": {"type": "string"}, "count": {"type": "integer"}}},
+            "Id": {"type": "string"}}}
+        values = {"code": "12345678901234567890", "label": "true", "count": "3"}
+        # The types next to a reference count, too.
+        params["$defs"]["Lookup"]["properties"]["area"] = {
+            "$ref": "#/$defs/Area", "anyOf": [{"type": "string"}, {"type": "null"}]}
+        params["$defs"]["Area"] = {"description": "no type here"}
+        values["area"] = "123"
+        self.check_tool_arguments(values, params, dict(values, count=3))
+
+    def check_tool_arguments(self, values, params, expected):
         tool = {"type": "function", "name": "lookup", "parameters": params}
         fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
         call = f'<atem:function_calls><atem:invoke name="lookup">{fields}</atem:invoke></atem:function_calls>'
