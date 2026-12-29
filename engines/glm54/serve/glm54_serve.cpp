@@ -3391,7 +3391,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 bool is_chat;
                 bool in_think;
                 bool client_gone;
-                std::string partial; // bytes of a character split across tokens
+                std::string partial; // unfinished UTF-8 character or prefix of </think>
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
                 StopSequenceMatcher stop_matcher;
@@ -3410,12 +3410,21 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     if (ctx->is_chat) {
                         std::string r_part, c_part;
                         if (ctx->in_think) {
-                            size_t e = piece.find("</think>");
+                            constexpr std::string_view close = "</think>";
+                            size_t e = piece.find(close);
                             if (e != std::string::npos) {
                                 r_part = piece.substr(0, e);
-                                c_part = piece.substr(e + 8);
+                                c_part = piece.substr(e + close.size());
                                 ctx->in_think = false;
                             } else {
+                                // Only hold a possible closing tag. Put it before any
+                                // unfinished character left by take_utf8.
+                                const size_t at = piece.rfind('<');
+                                if (!fin && at != std::string::npos &&
+                                    std::string_view(piece).substr(at) == close.substr(0, piece.size() - at)) {
+                                    ctx->partial.insert(0, piece, at);
+                                    piece.resize(at);
+                                }
                                 r_part = piece;
                             }
                         } else {

@@ -105,6 +105,24 @@ int main() {
     for (size_t p = 0; (p = out.find("data: ", p)) != std::string::npos; ++p) {
         CHECK(valid(out.substr(p, out.find("\n\n", p) - p)), "event with half a character");
     }
+    // The same closing tag can also arrive as ordinary tokens.
+    reply(text, false);
+    const std::string closing = "</think>";
+    g_reply.insert(g_reply.end(), closing.begin(), closing.end());
+    const auto answer = tok.encode("Checking.<tool_call>read<arg_key>path</arg_key><arg_value>abc</arg_value></tool_call>");
+    g_reply.insert(g_reply.end(), answer.begin(), answer.end());
+    g_reply.push_back(glm54::kEosTokenIds[0]);
+    const std::string ask = R"("messages":[{"role":"user","content":"Read abc"}],)"
+                            R"("tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]})";
+    for (const std::string start : {"{", R"({"stream":true,)"}) {
+        out = post("/v1/chat/completions", start + ask);
+        CHECK(joined(out, "reasoning_content") == text && joined(out, "content") == "Checking.", "split thinking tag");
+        CHECK(joined(out, "name") == "read" && joined(out, "arguments") == R"({"path":"abc"})", "lost call after thinking");
+    }
+    reply("plan</thi");
+    out = post("/v1/chat/completions", body);
+    CHECK(joined(out, "reasoning_content") == "plan</thi", "lost partial closing tag at end of reply");
+
     reply(text);
     out = post("/v1/completions", R"({"stream":true,"prompt":"a"})");
     CHECK(valid(out) && joined(out, "text") == text, "completion stream changed");
