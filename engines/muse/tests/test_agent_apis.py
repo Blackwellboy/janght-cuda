@@ -65,6 +65,7 @@ class AgentApiTestCase(unittest.TestCase):
     TOKENS = []
     FINISH = True
     BACKEND_ERROR = None
+    STATS = {}
 
     def setUp(self):
         case = self
@@ -95,7 +96,8 @@ class AgentApiTestCase(unittest.TestCase):
                     for t in case.TOKENS:
                         self.wfile.write(b'data: {"t":%d}\n\n' % t)
                     if case.FINISH:
-                        self.wfile.write(b'data: {"done":true}\n\ndata: [DONE]\n\n')
+                        done = json.dumps({"done": True, **case.STATS}).encode()
+                        self.wfile.write(b"data: " + done + b"\n\ndata: [DONE]\n\n")
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
@@ -572,6 +574,30 @@ class TestStatefulResponsesApi(AgentApiTestCase):
 
 
 class TestLastToken(AgentApiTestCase):
+    def test_text_completions_read_past_end_markers(self):
+        for end in (SPECIAL["<|eot|>"], SPECIAL["<|end_of_text|>"]):
+            for ignore, tokens, text, reason in (
+                (False, [*b"ok", end], "ok", "stop"),
+                (True, [*b"ok", end, *b"ay"], "okay", "length"),
+                (True, [*b"ok", end], "ok", "length"),
+            ):
+                self.TOKENS = tokens
+                for limit in (len(tokens), 100):
+                    self.STATS = dict(completion_tokens=len(tokens), cached_tokens=1, context_full=limit > len(tokens))
+                    for stream in (False, True):
+                        with self.subTest(end=end, ignore=ignore, limit=limit, stream=stream, text=text):
+                            body = dict(prompt="hi", stream=stream, max_tokens=limit, ignore_eos=ignore)
+                            code, raw = self.request("POST", "/v1/completions", body)
+                            self.assertEqual(code, 200)
+                            frames = [v for _, v in self.sse_events(raw)] if stream else [json.loads(raw)]
+                            choices = [v["choices"][0] for v in frames]
+                            self.assertEqual("".join(c["text"] for c in choices), text)
+                            self.assertEqual(choices[-1]["finish_reason"], reason)
+                            if not stream:
+                                usage = frames[0]["usage"]
+                                self.assertEqual(usage["completion_tokens"], len(tokens))
+                                self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 1)
+
     def test_end_token_at_limit(self):
         messages = [{"role": "user", "content": "Say hello"}]
         reply = [*b" to=self", SPECIAL["<|message|>"], *b"think", SPECIAL["<|eom|>"],
