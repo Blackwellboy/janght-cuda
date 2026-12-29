@@ -1134,7 +1134,7 @@ static void handle_client(int cfd, ServerState& st) {
     std::string resp_instructions;
     std::string prev_resp_id;
     bool resp_store = true;
-    std::vector<ChatMessage> resp_clean_msgs;
+    std::vector<ChatMessage> resp_clean_msgs, prompt_msgs;
 
     std::string prompt_str;
     if (is_comp) {
@@ -1166,7 +1166,6 @@ static void handle_client(int cfd, ServerState& st) {
         if (input_msgs.empty()) return refuse("input has no message, or the request is not valid JSON");
         for (auto& m : input_msgs) resp_clean_msgs.push_back(std::move(m));
 
-        std::vector<ChatMessage> prompt_msgs;
         if (!resp_instructions.empty()) {
             prompt_msgs.push_back(ChatMessage{"system", resp_instructions, "", "", ""});
         }
@@ -1184,6 +1183,24 @@ static void handle_client(int cfd, ServerState& st) {
     }
 
     auto prompt_ids = st.tok.encode(prompt_str, false);
+    std::string output_limit;
+    double requested = 512;
+    bool limited = false;
+    if (is_resp) {
+        if (!extract_json_raw(body, "max_output_tokens", output_limit) || output_limit == "null")
+            extract_json_raw(body, "max_tokens", output_limit);
+        char* end = nullptr;
+        const double limit = std::strtod(output_limit.c_str(), &end);
+        limited = end != output_limit.c_str();
+        if (limited) requested = std::max(1.0, limit);
+    }
+    // The client never saw the saved thinking, so it must not take the room of the answer: what it may use, up to
+    // a quarter of the context. A prompt that fills the context can still return one token.
+    if (is_resp && prompt_ids.size() + (requested > 1 ? std::min<double>(requested, st.engine.max_seq_len() / 4) : 0) > st.engine.max_seq_len()) {
+        for (auto& m : prompt_msgs) m.reasoning_content.clear();
+        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
+        prompt_ids = st.tok.encode(prompt_str, false);
+    }
     if (prompt_ids.empty()) prompt_ids.push_back(kBosTokId);
     if (prompt_ids.size() > static_cast<size_t>(st.engine.max_seq_len())) {
         send_http(cfd, 400, "application/json",
@@ -1192,16 +1209,10 @@ static void handle_client(int cfd, ServerState& st) {
         return;
     }
 
-    std::string output_limit;
     if (is_resp) {
         // Bound the request before converting to int. Prefill can always return the first token.
-        if (!extract_json_raw(body, "max_output_tokens", output_limit) || output_limit == "null")
-            extract_json_raw(body, "max_tokens", output_limit);
-        char* end = nullptr;
-        const double requested = std::strtod(output_limit.c_str(), &end);
         const int room = std::max(1, st.engine.max_seq_len() - static_cast<int>(prompt_ids.size()));
-        sp.max_tokens = end == output_limit.c_str() ? 512
-            : static_cast<int>(std::min<double>(room, std::max(1.0, requested)));
+        sp.max_tokens = limited ? static_cast<int>(std::min<double>(room, requested)) : 512;
     }
 
     const uint64_t req_num = st.req_counter.fetch_add(1, std::memory_order_relaxed);
@@ -1296,6 +1307,7 @@ static void handle_client(int cfd, ServerState& st) {
     const bool response_tools = is_resp && tools.active();
     ResponseItems items{rid, stream};
     int reasoning_tokens = 0;
+    std::string saved_thinking;  // for the next turn only, not in the reply
     std::string options;
     if (response_tools) {
         options = ",\"tools\":[" + tools.response_functions + "],\"tool_choice\":" + tools.response_choice +
@@ -1307,7 +1319,7 @@ static void handle_client(int cfd, ServerState& st) {
         options += ",\"max_output_tokens\":" + output_limit;
     auto tool_response = [&](std::string& text, bool cut, bool stopped) {
         finish_tools(text, cut || stopped);
-        ChatMessage assistant{"assistant", text, "", "", ""};
+        ChatMessage assistant{"assistant", text, saved_thinking, "", ""};
         size_t pos = 0;
         for (const auto& call : calls) {
             items.message(text.substr(pos, call.offset - pos), cut);
@@ -1442,7 +1454,10 @@ static void handle_client(int cfd, ServerState& st) {
                 blocks.data.clear();
                 return ok;
             } else if (is_resp) {
-                if (is_think_piece) return true; // Keep reasoning out of output_text deltas
+                if (is_think_piece) { // Keep reasoning out of output_text deltas
+                    saved_thinking += piece;
+                    return true;
+                }
                 if (response_tools) {
                     const auto text = tools.take_text(piece);
                     resp_acc_text += text;
@@ -1583,7 +1598,7 @@ static void handle_client(int cfd, ServerState& st) {
                 rid, created_at, st.cfg.served_name, resp_instructions, prev_resp_id,
                 resp_acc_text, cut, tm, nullptr, options);
             if (resp_store) {
-                resp_clean_msgs.push_back(ChatMessage{"assistant", resp_acc_text, "", "", ""});
+                resp_clean_msgs.push_back(ChatMessage{"assistant", resp_acc_text, saved_thinking, "", ""});
                 st.response_store.put(StoredResponse{
                     rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
             }
@@ -1677,13 +1692,14 @@ static void handle_client(int cfd, ServerState& st) {
             send_http(cfd, 200, "application/json", resp);
         } else if (response_tools) {
             auto text = tools.take_text(parsed.content);
+            saved_thinking = parsed.reasoning;
             send_http(cfd, 200, "application/json", tool_response(text, cut, stopped_by_seq));
         } else if (is_resp) {
             const std::string resp_json = build_responses_json(
                 rid, created_at, st.cfg.served_name, resp_instructions, prev_resp_id,
                 parsed.content, cut, tm, nullptr, options);
             if (resp_store) {
-                resp_clean_msgs.push_back(ChatMessage{"assistant", parsed.content, "", "", ""});
+                resp_clean_msgs.push_back(ChatMessage{"assistant", parsed.content, parsed.reasoning, "", ""});
                 st.response_store.put(StoredResponse{
                     rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
             }
