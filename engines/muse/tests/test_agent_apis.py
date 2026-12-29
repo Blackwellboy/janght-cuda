@@ -424,6 +424,11 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                 "code": {"$ref": "#/$defs/Id"}, "label": {"type": "string"}, "count": {"type": "integer"}}},
             "Id": {"type": "string"}}}
         values = {"code": "12345678901234567890", "label": "true", "count": "3"}
+        # The types next to a reference count, too.
+        params["$defs"]["Lookup"]["properties"]["area"] = {
+            "$ref": "#/$defs/Area", "anyOf": [{"type": "string"}, {"type": "null"}]}
+        params["$defs"]["Area"] = {"description": "no type here"}
+        values["area"] = "123"
         self.check_tool_arguments(values, params, dict(values, count=3))
 
     def check_tool_arguments(self, values, params, expected):

@@ -142,7 +142,8 @@ def _tool_schema(schema: Any, root: Dict[str, Any]) -> Dict[str, Any]:
         ref = schema.get("$ref")
         if not isinstance(ref, str) or not ref.startswith("#/"):
             return schema
-        if "properties" in schema or ("type" in schema and schema.get("type") != "object"):
+        # A schema that names its own types next to the reference is used as it is.
+        if "properties" in schema or _schema_types(schema) - {"object"}:
             return schema
         schema = root
         for part in ref[2:].split("/"):
