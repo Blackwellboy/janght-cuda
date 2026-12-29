@@ -1159,9 +1159,10 @@ class MuseBackendClient:
     def stream_tokens(
         self, payload: Dict[str, Any], check_reader: Optional[Callable[..., None]] = None
     ) -> Generator[Tuple[str, Any], None, None]:
-        """Yields ("token", int_id) for each token, then ("stats", dict) or ("error", str)."""
+        """Yield optional prefill stats, token IDs and final stats, or an error."""
         req_payload = dict(payload)
         req_payload["stream"] = True
+        req_payload["include_prefill"] = True
         body = json.dumps(req_payload, separators=(",", ":")).encode("utf-8")
 
         conn = http.client.HTTPConnection(self.host, self.port, timeout=3600)
@@ -1204,6 +1205,8 @@ class MuseBackendClient:
                     if waiting_first:
                         self._dec_prefill()
                         waiting_first = False
+                        if "cached_tokens" in ev:
+                            yield ("stats", ev)
                     yield ("token", int(ev["t"]))
                 elif ev.get("done"):
                     if waiting_first:
