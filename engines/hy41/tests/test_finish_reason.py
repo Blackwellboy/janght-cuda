@@ -22,6 +22,23 @@ def test_every_endpoint():
             assert last[0]["delta"]["stop_reason"] == anthropic, limit
 
 
+def test_echo_with_generation():
+    path = "/v1/completions"
+    prompt = 'Say "END" '
+    with Server([*"caféEND".encode(), EOS]) as s:
+        for echo in (False, True):
+            body = dict(prompt=prompt, echo=echo, stop="END")
+            want = (prompt if echo else "") + "café"
+            whole = s.post(path, body)
+            frames = s.stream(path, body)
+            streamed = "".join(f["choices"][0]["text"] for f in frames)
+            assert (whole["choices"][0]["text"], streamed) == (want, want)
+            assert all(f["choices"][0]["index"] == 0 for f in frames)
+            assert frames[-1]["choices"][0]["finish_reason"] == "stop"
+            assert frames[-1]["usage"] == whole["usage"]
+            assert whole["usage"]["completion_tokens"] == len("caféEND".encode())
+
+
 def test_zero_token_completion():
     path = "/v1/completions"
     with Server([*b"ok", EOS]) as s:
