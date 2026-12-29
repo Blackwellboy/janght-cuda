@@ -392,9 +392,16 @@ fn keys_bicubic_weight(x: f64) -> f64 {
     }
 }
 
+// Pillow uses 22 fractional bits for RGB filters and stores each pass as bytes.
+const FILTER_SCALE: i32 = 1 << 22;
+
+fn filter_byte(sum: i32) -> u8 {
+    ((sum + FILTER_SCALE / 2) / FILTER_SCALE).clamp(0, 255) as u8
+}
+
 struct AxisCoeffs {
     bounds: Vec<(usize, usize)>,
-    weights: Vec<f64>,
+    weights: Vec<i32>,
     ksize: usize,
 }
 
@@ -404,7 +411,8 @@ fn precompute_bicubic_axis(src_len: usize, dst_len: usize) -> AxisCoeffs {
     let support = 2.0 * filterscale;
     let ksize = (support.ceil() as usize) * 2 + 1;
     let mut bounds = Vec::with_capacity(dst_len);
-    let mut weights = vec![0.0f64; dst_len * ksize];
+    let mut weights = vec![0i32; dst_len * ksize];
+    let mut kernel = vec![0.0f64; ksize];
 
     for dst_i in 0..dst_len {
         let center = (dst_i as f64 + 0.5) * scale;
@@ -412,7 +420,7 @@ fn precompute_bicubic_axis(src_len: usize, dst_len: usize) -> AxisCoeffs {
         let xmax = ((center + support + 0.5).floor() as isize).min(src_len as isize) as usize;
         let count = xmax.saturating_sub(xmin);
         bounds.push((xmin, count));
-        let row = &mut weights[dst_i * ksize..dst_i * ksize + count];
+        let row = &mut kernel[..count];
         let mut sum = 0.0f64;
         for (j, slot) in row.iter_mut().enumerate() {
             let dist = ((xmin + j) as f64 + 0.5 - center) / filterscale;
@@ -422,8 +430,8 @@ fn precompute_bicubic_axis(src_len: usize, dst_len: usize) -> AxisCoeffs {
         }
         if sum != 0.0 {
             let inv = 1.0 / sum;
-            for slot in row.iter_mut() {
-                *slot *= inv;
+            for (j, &w) in row.iter().enumerate() {
+                weights[dst_i * ksize + j] = (w * inv * FILTER_SCALE as f64).round() as i32;
             }
         }
     }
@@ -445,26 +453,26 @@ pub fn resize_rgb_bicubic_pil(
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
-    // Horizontal pass -> f64 intermediate [src_h, dst_w, 3]
+    // Horizontal pass -> u8 RGB [src_h, dst_w, 3]
     let h_coeffs = precompute_bicubic_axis(src_w, dst_w);
-    let mut tmp = vec![0.0f64; src_h * dst_w * 3];
+    let mut tmp = vec![0u8; src_h * dst_w * 3];
     for y in 0..src_h {
         let srow = &src[y * src_w * 3..(y + 1) * src_w * 3];
         let drow = &mut tmp[y * dst_w * 3..(y + 1) * dst_w * 3];
         for x in 0..dst_w {
             let (xmin, count) = h_coeffs.bounds[x];
             let wslice = &h_coeffs.weights[x * h_coeffs.ksize..x * h_coeffs.ksize + count];
-            let (mut r, mut g, mut b) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
             for (j, &w) in wslice.iter().enumerate() {
                 let off = (xmin + j) * 3;
-                r += srow[off] as f64 * w;
-                g += srow[off + 1] as f64 * w;
-                b += srow[off + 2] as f64 * w;
+                r += srow[off] as i32 * w;
+                g += srow[off + 1] as i32 * w;
+                b += srow[off + 2] as i32 * w;
             }
             let doff = x * 3;
-            drow[doff] = r;
-            drow[doff + 1] = g;
-            drow[doff + 2] = b;
+            drow[doff] = filter_byte(r);
+            drow[doff + 1] = filter_byte(g);
+            drow[doff + 2] = filter_byte(b);
         }
     }
 
@@ -476,17 +484,17 @@ pub fn resize_rgb_bicubic_pil(
         let wslice = &v_coeffs.weights[y * v_coeffs.ksize..y * v_coeffs.ksize + count];
         let drow = &mut dst[y * dst_w * 3..(y + 1) * dst_w * 3];
         for x in 0..dst_w {
-            let (mut r, mut g, mut b) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
             for (j, &w) in wslice.iter().enumerate() {
                 let off = ((ymin + j) * dst_w + x) * 3;
-                r += tmp[off] * w;
-                g += tmp[off + 1] * w;
-                b += tmp[off + 2] * w;
+                r += tmp[off] as i32 * w;
+                g += tmp[off + 1] as i32 * w;
+                b += tmp[off + 2] as i32 * w;
             }
             let doff = x * 3;
-            drow[doff] = r.clamp(0.0, 255.0).round() as u8;
-            drow[doff + 1] = g.clamp(0.0, 255.0).round() as u8;
-            drow[doff + 2] = b.clamp(0.0, 255.0).round() as u8;
+            drow[doff] = filter_byte(r);
+            drow[doff + 1] = filter_byte(g);
+            drow[doff + 2] = filter_byte(b);
         }
     }
     dst
