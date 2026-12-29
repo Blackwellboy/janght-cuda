@@ -233,7 +233,6 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let explicit_instructions = root
         .get("instructions")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let prev_resp = match root.get("previous_response_id") {
         None | Some(Value::Null) => None,
@@ -277,9 +276,11 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     };
     // Combine previous conversation turns (snapshotted clean before prompt/tool injection)
     // with the new input turns, preserving or overriding `instructions`.
+    // An explicit empty string clears the old instructions without adding a system message.
     let effective_instructions = explicit_instructions
         .clone()
-        .or_else(|| prev_resp.as_ref().and_then(|p| p.instructions.clone()));
+        .or_else(|| prev_resp.as_ref().and_then(|p| p.instructions.clone()))
+        .filter(|s| !s.is_empty());
     let messages: Vec<ChatMessage> = if let Some(prev) = &prev_resp {
         let mut combined: Vec<ChatMessage> = Vec::new();
         if let Some(inst) = &effective_instructions {
@@ -292,7 +293,9 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         }
         // The instructions, where there are any, are the first message of either list. Other
         // system and developer messages belong to the conversation.
-        let first = |instructions: &Option<String>| usize::from(instructions.is_some());
+        let first = |instructions: &Option<String>| {
+            usize::from(instructions.as_ref().is_some_and(|s| !s.is_empty()))
+        };
         combined.extend(prev.clean_messages.iter().skip(first(&prev.instructions)).cloned());
         combined.extend(parsed_messages.into_iter().skip(first(&explicit_instructions)));
         combined
