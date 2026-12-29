@@ -414,6 +414,11 @@ bool LoadedRankWeights::load_from_pack(
         return false;
     }
 
+    if (hdr.world_size == 0) {
+        ::close(fd);
+        if (err) *err = "Invalid world_size 0 in " + pack_path;
+        return false;
+    }
     tp = TpLayout::make(static_cast<int>(hdr.rank), static_cast<int>(hdr.world_size));
     flags = hdr.flags;
     std::memcpy(model_hash, hdr.model_hash, 32);
