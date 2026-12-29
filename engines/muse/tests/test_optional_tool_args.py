@@ -129,6 +129,13 @@ class OptionalToolArgs(FrontEndCase):
                 with self.subTest(params=params):
                     self.assertEqual(self.lookup(params, values), {"code": 12345, "count": 7})
 
+    def test_fields_along_a_reference(self):
+        # A field that a referenced object declares is not an extra one, also when both objects have properties.
+        base = {"type": "object", "properties": {"count": INT}, "additionalProperties": STR}
+        params = {"$ref": "#/$defs/Base", "properties": {"label": STR}, "$defs": {"Base": base}}
+        self.assertEqual(self.lookup(params, {"label": "12", "count": "7", "other": "true"}),
+                         {"label": "12", "count": 7, "other": "true"})
+
     def test_optional_string_stays_a_string(self):
         for schema in ({"anyOf": [STR, NUL]}, {"oneOf": [NUL, STR]}, {"type": ["string", "null"]}, STR):
             for raw in ("94107", "true", "1.50", '{"a": 1}', "plain"):

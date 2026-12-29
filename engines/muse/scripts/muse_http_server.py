@@ -148,8 +148,21 @@ def _coerce_atem_value(raw: str, schema: Optional[Dict[str, Any]] = None) -> Any
     return val
 
 
-def _tool_schema(schema: Any, root: Dict[str, Any], stop: Tuple[str, ...] = ("properties",)) -> Dict[str, Any]:
-    """Follow local references relative to the tool's original parameters, up to a schema with a key from `stop`."""
+def _resolve_ref(schema: Dict[str, Any], root: Dict[str, Any]) -> Any:
+    """What a local reference points to, relative to the tool's original parameters. None if there is none."""
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    target: Any = root
+    for part in ref[2:].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part.replace("~1", "/").replace("~0", "~"))
+    return target
+
+
+def _tool_schema(schema: Any, root: Dict[str, Any]) -> Dict[str, Any]:
+    """Follow the references of one field."""
     for _ in range(64):  # bound cycles and long chains
         if not isinstance(schema, dict):
             return {}
@@ -157,14 +170,31 @@ def _tool_schema(schema: Any, root: Dict[str, Any], stop: Tuple[str, ...] = ("pr
         if not isinstance(ref, str) or not ref.startswith("#/"):
             return schema
         # A schema that names its own types next to the reference is used as it is.
-        if any(key in schema for key in stop) or _schema_types(schema) - {"object"}:
+        if "properties" in schema or _schema_types(schema) - {"object"}:
             return schema
-        schema = root
-        for part in ref[2:].split("/"):
-            if not isinstance(schema, dict):
-                return {}
-            schema = schema.get(part.replace("~1", "/").replace("~0", "~"))
+        schema = _resolve_ref(schema, root)
     return {}
+
+
+def _argument_schemas(root: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Schemas of the declared arguments, and the one for all other names."""
+    chain: List[Dict[str, Any]] = []
+    schema: Any = root
+    while isinstance(schema, dict) and len(chain) < 64:
+        chain.append(schema)
+        schema = _resolve_ref(schema, root)
+    props: Dict[str, Any] = {}
+    for schema in chain:
+        own = schema.get("properties")
+        for name, value in own.items() if isinstance(own, dict) else ():
+            props.setdefault(name, _tool_schema(value, root))
+    # The nearest rule for other names decides. A pattern may give such a name another type.
+    for schema in chain:
+        if "patternProperties" in schema:
+            return props, None
+        if "additionalProperties" in schema:
+            return props, _tool_schema(schema["additionalProperties"], root)
+    return props, None
 
 
 def parse_atem_calls(
@@ -177,11 +207,7 @@ def parse_atem_calls(
         fn_name = html.unescape(m.group(1)).strip() or fallback_name
         inner = m.group(2)
         root = (tool_schemas or {}).get(fn_name, {})
-        props = _tool_schema(root, root).get("properties")
-        props = {k: _tool_schema(v, root) for k, v in props.items()} if isinstance(props, dict) else {}
-        # Type of the keys without their own entry. A pattern may give such a key another type.
-        params = _tool_schema(root, root, ("patternProperties", "additionalProperties"))
-        extra = None if "patternProperties" in params else _tool_schema(params.get("additionalProperties"), root)
+        props, extra = _argument_schemas(root)
         args: Dict[str, Any] = {}
         for pm in _RE_PARAM.finditer(inner):
             pname = html.unescape(pm.group(1))
