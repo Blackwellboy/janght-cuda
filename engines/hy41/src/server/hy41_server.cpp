@@ -1037,7 +1037,15 @@ static void handle_client(int cfd, ServerState& st) {
     sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
     sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
     sp.top_k       = static_cast<int>(extract_json_num(body, "top_k", -1));
-    sp.seed        = static_cast<uint64_t>(extract_json_num(body, "seed", 42));
+    // A double loses low bits of integer seeds above 2^53.
+    size_t seed_pos = 0;
+    if (find_json_key(body, "seed", seed_pos)) {
+        const char* start = body.c_str() + seed_pos;
+        char* end = nullptr;
+        const auto value = std::strtoull(start, &end, 10);
+        if (end != start) sp.seed = (*end == '.' || *end == 'e' || *end == 'E')
+            ? static_cast<uint64_t>(std::strtod(start, nullptr)) : value;
+    }
     // null means the default. Below 0.01 a repetition penalty can overflow the scores.
     auto bad_penalty = [&](const char* key, double lo, double hi, float& v) {
         size_t p = 0;
