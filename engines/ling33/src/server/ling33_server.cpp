@@ -590,6 +590,7 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
         return;
     }
     ChatMessage msg{role.empty() ? "user" : role, extract_msg_text(body), field(m, "reasoning_content"), ""};
+    if (msg.role == "developer") msg.role = "system";
     if (const auto* calls = m.find("tool_calls"))
         for (const auto& call : calls->arr_val) append_call(msg, call);
     if (msg.role == "tool") msg.result_id = call_id(m, "tool_call_id");
