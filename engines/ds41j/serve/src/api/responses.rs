@@ -710,6 +710,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     "response.function_call_arguments.done",
                     json!({
                         "type": "response.function_call_arguments.done",
+                        "name": name,
                         "item_id": fc_id,
                         "output_index": out_idx,
                         "arguments": args,
