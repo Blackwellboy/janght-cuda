@@ -200,6 +200,9 @@ int main() {
 
     // Earlier assistant turns have exactly one thinking span, even before a tool call.
     for (const char* msg : {R"("content":"answer","reasoning_content":"plan")",
+                            R"("thinking":"plan","content":"answer")",
+                            R"("content":"answer","reasoning":"plan","reasoning_content":null)",
+                            R"("thinking":"other","reasoning_content":"plan","reasoning":"other","content":"answer")",
                             R"("content":"<think>plan</think>answer")"}) {
         p = prompt(std::string(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant",)") +
                    msg + R"(},{"role":"user","content":"more"}]})");
@@ -223,6 +226,11 @@ int main() {
     for (const auto& body : {"{" + settings + "," + history + "}", "{\"stream\":true," + history + "," + settings + "}"}) {
         p = prompt(body);
         CHECK(p == expected, "template settings: %s", p.c_str());
+    }
+    for (const char* field : {"thinking", "reasoning"}) {
+        auto replay = history;
+        replay.replace(replay.rfind("reasoning_content"), std::strlen("reasoning_content"), field);
+        CHECK(prompt("{" + settings + "," + replay + "}") == expected, "tool history lost %s", field);
     }
     p = prompt("{" + history + R"(,"chat_template_kwargs":{"clear_thinking":false,"reasoning_effort":"high"}})");
     CHECK(has(p, "Reasoning Effort: High") && has(p, "<think>old</think>first") && has(p, "<think>next</think>second"),

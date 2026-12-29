@@ -1598,7 +1598,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
-                std::string calls, id;
+                std::string calls, id, thinking, reasoning;
                 size_t parts = std::string::npos;
                 while (i < body.size()) {
                     skip_ws(body, i);
@@ -1617,6 +1617,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     else if (mk == "id" && i < body.size() && body[i] == '"') parse_jstr(body, i, id);
                     else if (mk == "tool_call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
                     else if (mk == "reasoning_content" && i < body.size() && body[i] == '"') cm.reasoning_parsed = parse_jstr(body, i, cm.reasoning);
+                    else if (mk == "thinking" && i < body.size() && body[i] == '"') parse_jstr(body, i, thinking);
+                    else if (mk == "reasoning" && i < body.size() && body[i] == '"') parse_jstr(body, i, reasoning);
                     else {
                         const size_t at = i;
                         skip_jval(body, i);
@@ -1644,11 +1646,13 @@ static ParsedReq parse_openai_req(const std::string& body) {
                         }
                     }
                 }
-                // Without reasoning_content, only a leading <think> marks thoughts.
+                // Without a separate thought, only a leading <think> marks thoughts.
                 // A later tag can be part of the answer and stays visible.
                 if (cm.role == "assistant" && !cm.reasoning_parsed) {
                     const size_t close = cm.content.find("</think>");
-                    if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
+                    if (!thinking.empty()) cm.reasoning = std::move(thinking);
+                    else if (!reasoning.empty()) cm.reasoning = std::move(reasoning);
+                    else if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
                         cm.reasoning = cm.content.substr(7, close - 7);
                         cm.content.erase(0, close + 8);
                     }
