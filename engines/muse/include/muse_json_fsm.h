@@ -564,7 +564,10 @@ struct ByteTrie {
     std::vector<Node> nodes;
     std::vector<Edge> edges;
 
-    bool empty() const noexcept { return nodes.size() <= 1 && edges.empty(); }
+    bool empty() const noexcept {
+        // An empty property name terminates at the root without any edges.
+        return nodes.empty() || (edges.empty() && nodes.front().terminal_id < 0);
+    }
 
     int32_t step(int32_t node_idx, uint8_t ch) const noexcept {
         if (node_idx < 0 || static_cast<size_t>(node_idx) >= nodes.size()) return -1;
