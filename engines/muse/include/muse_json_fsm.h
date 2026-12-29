@@ -1456,7 +1456,9 @@ private:
 
             case FramePhase::ObjKeyStrict: {
                 if (f.aux < 0 || static_cast<size_t>(f.aux) >= node.key_trie.nodes.size()) return;
-                if (ch == '"') {
+                // The trie stores escaped names, so a quote can be part of the key.
+                const int32_t nxt = node.key_trie.step(f.aux, ch);
+                if (ch == '"' && nxt < 0) {
                     const int16_t pid = node.key_trie.nodes[static_cast<size_t>(f.aux)].terminal_id;
                     if (pid >= 0 && ((f.seen_mask >> static_cast<unsigned>(pid)) & 1ULL) == 0ULL) {
                         Branch nb = br;
@@ -1467,7 +1469,6 @@ private:
                     }
                     return;
                 }
-                const int32_t nxt = node.key_trie.step(f.aux, ch);
                 if (nxt >= 0) {
                     const uint64_t reach = node.key_trie.nodes[static_cast<size_t>(nxt)].reachable_mask;
                     if ((reach & ~f.seen_mask) != 0ULL) {
