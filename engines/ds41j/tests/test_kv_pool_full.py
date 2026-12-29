@@ -231,10 +231,15 @@ int main() {
         check(rc == JANGHT_ERR_BUSY && e.submit_impl({4}, again.data(), again.size(), {}, {}, {}, &cached) == JANGHT_OK &&
               cached == 3000, "and its saved chat is still there");
     }
-    {   // Replies grow into each other.
+    for (bool reuse : {false, true}) {   // Replies grow into each other.
         Engine e(4, 8192);
         e.submit(1, prompt(3500, 21)); e.read(1);
-        e.submit(2, prompt(3500, 22)); e.read(2);
+        auto next = prompt(3500, reuse ? 21 : 22);
+        next.push_back(23);
+        // A hit advances the donor's LRU tick but does not make it a newer request.
+        check(e.submit(2, next) == JANGHT_OK, "the second reply is admitted");
+        check(e.slots_[e.slot_of(2)].prefill_done == (reuse ? 3500 : 0), "expected prefix is used");
+        e.read(2);
         bool alive = true;
         int stopped = 0;
         for (int step = 0; step < 4000 && alive; ++step) {

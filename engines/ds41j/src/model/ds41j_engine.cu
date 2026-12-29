@@ -6012,7 +6012,7 @@ void Engine::stop_if_pool_full(const int* slot_ids, int n, janght_token_event_t*
         int s = -1;
         for (int i = 0; i < n; ++i) {
             const auto& sl = slots_[slot_ids[i]];
-            if (sl.state == SlotState::Decode && (s < 0 || sl.last_used_tick > slots_[s].last_used_tick)) s = slot_ids[i];
+            if (sl.state == SlotState::Decode && (s < 0 || sl.admitted_tick > slots_[s].admitted_tick)) s = slot_ids[i];
         }
         if (s < 0) return;
         for (size_t i = n_out; out && i-- > 0;) {
