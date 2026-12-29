@@ -2071,6 +2071,35 @@ async fn test_one_call_per_reply_when_parallel_tools_are_off() {
 }
 
 #[tokio::test]
+async fn test_one_call_per_stream_when_the_first_is_never_closed() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let reply = r#"</think><｜DSML｜ calls><｜DSML｜ invoke name="list"><｜DSML｜ parameter name="path" string="true">Ω</｜DSML｜ parameter><｜DSML｜ invoke name="read"><｜DSML｜ parameter name="path" string="true">Ж</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    let backend = ScriptedBackend::new(tok.encode_with_specials(reply), true);
+    backend.inner.lock().unwrap().tokens_per_step = 4;
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let user = json!([{"role":"user","content":"Check"}]);
+    for (path, mut req) in [
+        ("/v1/chat/completions", json!({"messages":user,"parallel_tool_calls":false,"tools":[
+            {"type":"function","function":{"name":"list"}},{"type":"function","function":{"name":"read"}}]})),
+        ("/v1/responses", json!({"input":user,"parallel_tool_calls":false,"tools":[
+            {"type":"function","name":"list"},{"type":"function","name":"read"}]})),
+        ("/v1/messages", json!({"messages":user,"max_tokens":512,
+            "tool_choice":{"type":"auto","disable_parallel_tool_use":true},"tools":[
+            {"name":"list","input_schema":{"type":"object"}},{"name":"read","input_schema":{"type":"object"}}]})),
+    ] {
+        // The stream has sent the start of the first call. A whole reply returns the only finished one.
+        for (stream, sent, dropped) in [(true, "Ω", "Ж"), (false, "Ж", "Ω")] {
+            req["stream"] = json!(stream);
+            let (code, _, body) = post_json(&st, path, &req, "").await;
+            assert_eq!(code, 200, "{body}");
+            assert!(body.contains(sent) && !body.contains(dropped), "{path} stream={stream}: {body}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_assistant_prefill_keeps_the_start_of_the_continuation() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = ScriptedBackend::new(Vec::new(), true);
