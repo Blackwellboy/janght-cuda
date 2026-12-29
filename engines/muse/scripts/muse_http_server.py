@@ -940,13 +940,42 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
     if not isinstance(inp, list):
         return []
     messages: List[Dict[str, Any]] = []
-    for item in inp:
+
+    def join_reasoning() -> None:
+        # Only a reasoning item has no content field. Join it to the next answer or call.
+        if len(messages) >= 2 and "content" not in messages[-2] and messages[-1]["role"] == "assistant":
+            answer = messages.pop()
+            messages[-1].update(answer)
+
+    for i, item in enumerate(inp):
         if isinstance(item, str):
             messages.append({"role": "user", "content": item})
             continue
         if not isinstance(item, dict):
             continue
         itype = item.get("type")
+        if itype == "reasoning":
+            after = next((x for x in inp[i + 1 :] if not (isinstance(x, dict) and x.get("type") == "reasoning")), None)
+            after = after if isinstance(after, dict) else {}
+            answer_next = after.get("type") in (None, "message") and after.get("role") == "assistant"
+            # Muse returns the thought in summary, sometimes after the message.
+            for key, kind in (("content", "reasoning_text"), ("summary", "summary_text")):
+                parts = item.get(key)
+                if not isinstance(parts, list):
+                    continue
+                text = "".join(p["text"] for p in parts if isinstance(p, dict)
+                               and p.get("type") == kind and isinstance(p.get("text"), str))
+                if text:
+                    last = messages[-1] if messages else {}
+                    # Muse can think after its answer, so a thought before a call may belong to the answer
+                    # in front. One before another answer never does, nor one behind an answer that has its own.
+                    own = "content" in last and (answer_next or (
+                        "reasoning_content" in last and after.get("type") == "function_call"))
+                    if last.get("role") != "assistant" or own:
+                        last = {"role": "assistant"}
+                        messages.append(last)
+                    last["reasoning_content"] = last.get("reasoning_content", "") + text
+                    break
         if itype == "function_call_output":
             messages.append(
                 {
@@ -979,6 +1008,7 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
                     ],
                 }
             )
+            join_reasoning()
             continue
         if itype not in (None, "message"):
             continue  # e.g. a `reasoning` item sent back from an earlier output: not something the user said
@@ -986,6 +1016,7 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
         if role == "developer":
             role = "system"
         messages.append({"role": role, "content": _responses_text(item.get("content"))})
+        join_reasoning()
     return messages
 
 
@@ -2223,9 +2254,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 },
             }
 
-        def build_clean_messages(full_text: str, tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        def build_clean_messages(full_text: str, full_reason: str, tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             clean: List[Dict[str, Any]] = list(history_msgs) + list(new_msgs)
             amsg: Dict[str, Any] = {"role": "assistant", "content": full_text if (full_text or not tool_calls) else None}
+            if full_reason:
+                amsg["reasoning_content"] = full_reason
             if tool_calls:
                 amsg["tool_calls"] = [
                     {
@@ -2277,7 +2310,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_index)
             if store_flag:
                 self.state.response_store.put(
-                    resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
+                    resp_id, resp_obj, build_clean_messages(full_text, full_reason, tool_calls), instructions, created
                 )
             self._send_json(200, resp_obj)
             return
@@ -2459,7 +2492,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_output_index)
         if store_flag:
             self.state.response_store.put(
-                resp_id, resp_obj, build_clean_messages(full_text, tool_calls), instructions, created
+                resp_id, resp_obj, build_clean_messages(full_text, full_reason, tool_calls), instructions, created
             )
         self._write_sse({"type": f"response.{status}", "response": resp_obj}, event=f"response.{status}")
 
