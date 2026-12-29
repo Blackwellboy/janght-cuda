@@ -5,7 +5,7 @@
 //! Supported JSON Schema features:
 //! - `type`: `"object"`, `"array"`, `"string"`, `"integer"`, `"number"`, `"boolean"`, `"null"`,
 //!   and union type arrays (e.g. `["string", "null"]`).
-//! - `properties`, `required` (exact 64-bit `required_mask` / `seen_mask`),
+//! - `properties`, `required`,
 //!   `additionalProperties` (`false`, `true`, or sub-schema).
 //! - `enum` (string/scalar canonical JSON literals), `const`.
 //! - `items`, `minItems`, `maxItems` for arrays.
@@ -39,6 +39,9 @@ pub enum SchemaNode {
         /// Sorted/ordered `(key, value_node_id, quoted_key_bytes)`.
         props: Vec<(String, u32, Vec<u8>)>,
         required_mask: u64,
+        required_high: Vec<usize>,
+        // Indices sorted by quoted spelling for matching closed keys.
+        key_order: Vec<usize>,
         additional: AdditionalProps,
     },
     Array {
@@ -72,6 +75,8 @@ impl CompiledSchema {
             SchemaNode::Object {
                 props: Vec::new(),
                 required_mask: 0,
+                required_high: Vec::new(),
+                key_order: Vec::new(),
                 additional: AdditionalProps::True,
             },
         ];
@@ -396,6 +401,23 @@ fn compile_node(
             }
             let id = nodes.len() as u32;
             nodes.push(SchemaNode::Object {
+                // Derive indices after any reordering of properties.
+                required_high: if props.len() > 64 {
+                    let names: std::collections::HashSet<_> = obj.get("required")
+                        .and_then(Value::as_array).into_iter().flatten()
+                        .filter_map(Value::as_str).collect();
+                    props.iter().enumerate().skip(64)
+                        .filter_map(|(i, p)| names.contains(p.0.as_str()).then_some(i)).collect()
+                } else {
+                    Vec::new()
+                },
+                key_order: if matches!(additional, AdditionalProps::False) {
+                    let mut order: Vec<_> = (0..props.len()).collect();
+                    order.sort_unstable_by_key(|&i| &props[i].2);
+                    order
+                } else {
+                    Vec::new()
+                },
                 props,
                 required_mask,
                 additional,
@@ -493,12 +515,13 @@ enum Frame {
         after_comma: bool,
     },
     /// Matching a fixed property key (`additionalProperties: false`, opening `"` already consumed).
-    /// `cand_mask` has bit `i` set iff `props[i]` is unvisited and matches all bytes seen so far.
+    /// All matching spellings form a contiguous range in key_order.
     ObjectFixedKey {
         node_id: u32,
         seen_mask: u64,
-        cand_mask: u64,
-        pos: u16, // byte offset inside `quoted_key_bytes` (starts at 1 after `"`)
+        start: usize,
+        end: usize,
+        pos: usize,
     },
     /// Matching an open property key (`additionalProperties != false`, opening `"` already consumed).
     ObjectFreeKey {
@@ -528,6 +551,26 @@ enum Frame {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Branch {
     stack: Vec<Frame>,
+    // Extra words for each open object, with word 1 at the end. The schema
+    // fixes the length of each slice. Narrow objects add nothing to it.
+    high: Vec<u64>,
+}
+
+fn extra_words(fields: usize) -> usize {
+    fields.saturating_sub(1) / 64
+}
+
+fn seen(low: u64, high: &[u64], i: usize) -> bool {
+    let word = if i < 64 { low } else { high[high.len() - i / 64] };
+    word & (1 << (i % 64)) != 0
+}
+
+fn mark_high(high: &mut [u64], i: usize) -> bool {
+    let word = &mut high[high.len() - i / 64];
+    let bit = 1 << (i % 64);
+    let fresh = *word & bit == 0;
+    *word |= bit;
+    fresh
 }
 
 #[inline]
@@ -786,18 +829,23 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 push_unique(out, br.clone());
                 return;
             }
-            let (props, req_mask, additional) = match &schema.nodes[*node_id as usize] {
+            let (props, req_mask, required_high, additional) = match &schema.nodes[*node_id as usize] {
                 SchemaNode::Object {
                     props,
                     required_mask,
+                    required_high,
                     additional,
-                } => (props.as_slice(), *required_mask, additional),
-                SchemaNode::Any => (&[][..], 0u64, &AdditionalProps::True),
+                    ..
+                } => (props.as_slice(), *required_mask, required_high.as_slice(), additional),
+                SchemaNode::Any => (&[][..], 0u64, &[][..], &AdditionalProps::True),
                 _ => return,
             };
             if b == b'}' {
-                if !*after_comma && (*seen_mask & req_mask) == req_mask {
+                if !*after_comma && (*seen_mask & req_mask) == req_mask
+                    && required_high.iter().all(|&i| seen(*seen_mask, &br.high, i))
+                {
                     let mut next = br.clone();
+                    next.high.truncate(br.high.len() - extra_words(props.len()));
                     complete_value(&mut next.stack);
                     push_unique(out, next);
                 }
@@ -814,6 +862,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                                 (1u64 << props.len()) - 1
                             };
                             (*seen_mask & all_mask) != all_mask
+                                || (64..props.len()).any(|i| !seen(*seen_mask, &br.high, i))
                         }
                         AdditionalProps::True | AdditionalProps::Schema(_) => true,
                     };
@@ -833,18 +882,13 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
             if b == b'"' {
                 match additional {
                     AdditionalProps::False => {
-                        let mut cand_mask: u64 = 0;
-                        for (idx, (_, _, q)) in props.iter().enumerate() {
-                            if idx < 64 && (*seen_mask & (1u64 << idx)) == 0 && q.len() >= 2 && q[0] == b'"' {
-                                cand_mask |= 1u64 << idx;
-                            }
-                        }
-                        if cand_mask != 0 {
+                        if !props.is_empty() {
                             let mut next = br.clone();
                             *next.stack.last_mut().unwrap() = Frame::ObjectFixedKey {
                                 node_id: *node_id,
                                 seen_mask: *seen_mask,
-                                cand_mask,
+                                start: 0,
+                                end: props.len(),
                                 pos: 1,
                             };
                             push_unique(out, next);
@@ -868,48 +912,39 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
         Frame::ObjectFixedKey {
             node_id,
             seen_mask,
-            cand_mask,
+            start,
+            end,
             pos,
         } => {
-            let SchemaNode::Object { props, .. } = &schema.nodes[*node_id as usize] else {
+            let SchemaNode::Object { props, key_order, .. } = &schema.nodes[*node_id as usize] else {
                 return;
             };
-            let p = *pos as usize;
-            let mut next_cands: u64 = 0;
-            let mut exact_match: Option<usize> = None;
-            for (idx, (_, _, q)) in props.iter().enumerate() {
-                if idx >= 64 || (*cand_mask & (1u64 << idx)) == 0 {
-                    continue;
+            let keys = &key_order[*start..*end];
+            let lo = keys.partition_point(|&i| props[i].2[*pos] < b);
+            let hi = lo + keys[lo..].partition_point(|&i| props[i].2[*pos] == b);
+            let Some(&i) = keys[lo..hi].iter().find(|&&i| !seen(*seen_mask, &br.high, i)) else {
+                return;
+            };
+            let mut next = br.clone();
+            // A complete quoted key cannot be a prefix of another quoted key.
+            *next.stack.last_mut().unwrap() = if *pos + 1 == props[i].2.len() {
+                let mut low = *seen_mask;
+                if i < 64 {
+                    low |= 1u64 << i;
+                } else {
+                    mark_high(&mut next.high, i);
                 }
-                if p < q.len() && q[p] == b {
-                    if p + 1 == q.len() {
-                        exact_match = Some(idx);
-                    } else {
-                        next_cands |= 1u64 << idx;
-                    }
-                }
-            }
-            if next_cands != 0 {
-                let mut next = br.clone();
-                *next.stack.last_mut().unwrap() = Frame::ObjectFixedKey {
+                Frame::ObjectColon { node_id: *node_id, seen_mask: low, val_node: props[i].1 }
+            } else {
+                Frame::ObjectFixedKey {
                     node_id: *node_id,
                     seen_mask: *seen_mask,
-                    cand_mask: next_cands,
+                    start: start + lo,
+                    end: start + hi,
                     pos: pos + 1,
-                };
-                push_unique(out, next);
-            }
-            if let Some(idx) = exact_match {
-                let mut next = br.clone();
-                let new_seen = *seen_mask | (1u64 << idx);
-                let val_node = props[idx].1;
-                *next.stack.last_mut().unwrap() = Frame::ObjectColon {
-                    node_id: *node_id,
-                    seen_mask: new_seen,
-                    val_node,
-                };
-                push_unique(out, next);
-            }
+                }
+            };
+            push_unique(out, next);
         }
         Frame::ObjectFreeKey { node_id, seen_mask, .. } => {
             let mut next = br.clone();
@@ -944,7 +979,12 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                     for (idx, (name, vn, quoted)) in props.iter().enumerate() {
                         if quoted == buf || decoded.as_ref() == Some(name) {
                             if idx < 64 {
+                                if new_seen & (1u64 << idx) != 0 {
+                                    return;
+                                }
                                 new_seen |= 1u64 << idx;
+                            } else if !mark_high(&mut next.high, idx) {
+                                return;
                             }
                             val_node = *vn;
                             break;
@@ -1126,9 +1166,10 @@ fn step_value_start(
             }
             _ => {}
         },
-        SchemaNode::Object { .. } => {
+        SchemaNode::Object { props, .. } => {
             if b == b'{' {
                 let mut next = br.clone();
+                next.high.resize(br.high.len() + extra_words(props.len()), 0);
                 *next.stack.last_mut().unwrap() = Frame::ObjectNext {
                     node_id,
                     seen_mask: 0,
@@ -1205,21 +1246,83 @@ fn step_value_start(
     }
 }
 
+// Whitespace outside quotes is shared by all schema branches. A token can
+// cross a quote, and CRLF or an escape can span two tokens.
+#[derive(Clone, Copy, Debug, Default)]
+struct Whitespace {
+    length: u16,
+    lines: u8,
+    indent: usize,
+    depth: usize,
+    cr: bool,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl Whitespace {
+    fn advance(&mut self, b: u8) -> bool {
+        if self.quoted {
+            if !self.escaped && b == b'"' {
+                self.quoted = false;
+            }
+            self.escaped = !self.escaped && b == b'\\';
+        } else if is_ws(b) {
+            let new_line = b == b'\r' || (b == b'\n' && !self.cr);
+            if self.length == 256 {
+                return false;
+            }
+            // After a blank line only the next line's indentation may follow.
+            if self.lines == 2 && !(self.cr && b == b'\n') {
+                if new_line || self.indent == 8 * self.depth {
+                    return false;
+                }
+                self.indent += 1;
+            }
+            self.length += 1;
+            self.lines += u8::from(new_line);
+            self.cr = b == b'\r';
+        } else {
+            self.restart();
+            self.quoted = b == b'"';
+            match b {
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn restart(&mut self) {
+        self.length = 0;
+        self.lines = 0;
+        self.indent = 0;
+        self.cr = false;
+    }
+
+    fn allows_prefix(mut self, bytes: &[u8]) -> bool {
+        bytes.iter().take_while(|&&b| is_ws(b)).all(|&b| self.advance(b))
+    }
+}
+
 /// Active JSON Schema FSM runner (holds current NFA branch set).
 #[derive(Clone, Debug)]
 pub struct JsonFsm {
     schema: Arc<CompiledSchema>,
     branches: Vec<Branch>,
+    whitespace: Whitespace,
 }
 
 impl JsonFsm {
     pub fn new(schema: Arc<CompiledSchema>) -> Self {
         let init = Branch {
             stack: vec![Frame::Value(schema.root)],
+            high: Vec::new(),
         };
         Self {
             schema,
             branches: vec![init],
+            whitespace: Whitespace::default(),
         }
     }
 
@@ -1250,7 +1353,7 @@ impl JsonFsm {
         for br in &self.branches {
             step_branch(&self.schema, br, b, &mut next);
         }
-        if next.is_empty() {
+        if next.is_empty() || !self.whitespace.advance(b) {
             return false;
         }
         self.branches = next;
@@ -1259,40 +1362,43 @@ impl JsonFsm {
 
     /// Advance by a slice of bytes; returns false if invalid (atomic: state unchanged on false).
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
-        let mut cur = self.branches.clone();
-        let mut nxt = Vec::new();
-        for &b in bytes {
-            nxt.clear();
-            for br in &cur {
-                step_branch(&self.schema, br, b, &mut nxt);
-            }
-            if nxt.is_empty() {
-                return false;
-            }
-            std::mem::swap(&mut cur, &mut nxt);
-        }
-        self.branches = cur;
+        let Some((branches, whitespace)) = self.probe(bytes) else {
+            return false;
+        };
+        self.branches = branches;
+        self.whitespace = whitespace;
         true
     }
 
     /// Side-effect-free probe checking whether `bytes` is a valid continuation from the current state.
     pub fn can_advance_bytes(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
-            return false;
+        !bytes.is_empty() && self.probe(bytes).is_some()
+    }
+
+    fn probe(&self, bytes: &[u8]) -> Option<(Vec<Branch>, Whitespace)> {
+        let mut whitespace = self.whitespace;
+        let Some((&first, rest)) = bytes.split_first() else {
+            return Some((self.branches.clone(), whitespace));
+        };
+        let mut cur = Vec::new();
+        for br in &self.branches {
+            step_branch(&self.schema, br, first, &mut cur);
         }
-        let mut cur = self.branches.clone();
+        if cur.is_empty() || !whitespace.advance(first) {
+            return None;
+        }
         let mut nxt = Vec::new();
-        for &b in bytes {
+        for &b in rest {
             nxt.clear();
             for br in &cur {
                 step_branch(&self.schema, br, b, &mut nxt);
             }
-            if nxt.is_empty() {
-                return false;
+            if nxt.is_empty() || !whitespace.advance(b) {
+                return None;
             }
             std::mem::swap(&mut cur, &mut nxt);
         }
-        true
+        Some((cur, whitespace))
     }
 
     /// Stable 64-bit FNV-1a hash of `(schema.fingerprint, branches)` for the 256-slot bitmask LRU.
@@ -1302,6 +1408,10 @@ impl JsonFsm {
         fnv1a_u64(&mut h, self.branches.len() as u64);
         for br in &self.branches {
             fnv1a_u64(&mut h, br.stack.len() as u64);
+            fnv1a_u64(&mut h, br.high.len() as u64);
+            for &word in &br.high {
+                fnv1a_u64(&mut h, word);
+            }
             for fr in &br.stack {
                 match fr {
                     Frame::Value(id) => {
@@ -1353,13 +1463,16 @@ impl JsonFsm {
                     Frame::ObjectFixedKey {
                         node_id,
                         seen_mask,
-                        cand_mask,
+                        start,
+                        end,
                         pos,
                     } => {
                         fnv1a_u64(&mut h, 6);
-                        fnv1a_u64(&mut h, ((*node_id as u64) << 16) | (*pos as u64));
+                        fnv1a_u64(&mut h, *node_id as u64);
+                        fnv1a_u64(&mut h, *pos as u64);
                         fnv1a_u64(&mut h, *seen_mask);
-                        fnv1a_u64(&mut h, *cand_mask);
+                        fnv1a_u64(&mut h, *start as u64);
+                        fnv1a_u64(&mut h, *end as u64);
                     }
                     Frame::ObjectFreeKey {
                         node_id,
@@ -1484,6 +1597,28 @@ impl BitmaskLruCache {
         tok: &ModelTokenizer,
         vocab_size: usize,
     ) -> Arc<Vec<u64>> {
+        // Keep the run length out of the cache key. Build the grammar mask
+        // with a fresh run, then only leading whitespace can extend this one.
+        let mut bits = self.grammar_mask(fsm, tok, vocab_size);
+        if fsm.whitespace.length != 0 {
+            for (word, allowed) in Arc::make_mut(&mut bits).iter_mut().enumerate() {
+                let mut set = *allowed;
+                while set != 0 {
+                    let bit = set.trailing_zeros();
+                    let id = (word * 64) as i32 + bit as i32;
+                    if let Some((bytes, false)) = tok.token_bytes(id) {
+                        if !fsm.whitespace.allows_prefix(bytes) {
+                            *allowed &= !(1u64 << bit);
+                        }
+                    }
+                    set &= set - 1;
+                }
+            }
+        }
+        bits
+    }
+
+    fn grammar_mask(&self, fsm: &JsonFsm, tok: &ModelTokenizer, vocab_size: usize) -> Arc<Vec<u64>> {
         let key = fsm.state_hash();
         {
             let mut g = self.inner.lock().unwrap();
@@ -1502,6 +1637,11 @@ impl BitmaskLruCache {
             g.misses += 1;
         }
 
+        let mut start = fsm.clone();
+        if start.whitespace.length != 0 {
+            start.whitespace.restart();
+        }
+        let fsm = &start;
         let words = (vocab_size + 63) / 64;
         let mut bits = vec![0u64; words];
         let eos_id = tok.eos_token_id();
@@ -1555,7 +1695,9 @@ impl BitmaskLruCache {
             let Some((bytes, is_special)) = tok.token_bytes(id as i32) else {
                 continue;
             };
-            if is_special || bytes.is_empty() {
+            // Reject a long prefix before probing branches. A blank can
+            // leave all branches unchanged while still spending the budget.
+            if is_special || bytes.is_empty() || !fsm.whitespace.allows_prefix(bytes) {
                 continue;
             }
             if allows(bytes) {
