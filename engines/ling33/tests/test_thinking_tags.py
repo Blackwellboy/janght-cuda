@@ -114,6 +114,18 @@ def test_chat_history_thinking_names():
         assert empty == expected.replace("<think>check</think>", "<think></think>")
 
 
+def test_thought_sent_twice_keeps_the_whole_answer():
+    said = "Use </think> here, </think> too."
+    with server(*([[EOS]] * 9)) as srv:
+        for thought in ("check", ""):
+            for blank in ("", "\n "):
+                for name in ("thinking", "reasoning"):
+                    answer = {"role": "assistant", "content": f"{blank}<think>{thought}</think>\n{said}", name: "check"}
+                    srv.request(ROUTE, dict(messages=[{"role": "user", "content": "How?"}, answer,
+                                                      {"role": "user", "content": "And now?"}]))
+                    assert f"<think>{thought}</think>{said}<" in srv.prompts()[-1]
+
+
 def test_quoted_tag_in_a_saved_reply():
     """The next question must see the reply as it was, not as thinking."""
     said = [*b"Use ", THINK_END, *b" here, ", THINK_END, *b" too."]
