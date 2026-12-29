@@ -198,6 +198,7 @@ class IncrementalTextDecoder:
 
     def __init__(self, tokenizer: Any) -> None:
         self._tok = tokenizer
+        self.pad_id = getattr(tokenizer, "pad_token_id", None)
         self.reset()
 
     def _delta(self) -> str:
@@ -211,6 +212,9 @@ class IncrementalTextDecoder:
         self._ctx_text = self._tok.decode(self._ids[self._ctx :], skip_special_tokens=False)
 
     def push(self, token_id: int) -> str:
+        # Padding can fall between the bytes of one character.
+        if token_id == self.pad_id:
+            return ""
         self._ids.append(token_id)
         delta = self._delta()
         if not delta or delta.endswith("\ufffd"):
@@ -419,6 +423,8 @@ class MuseChannelParser:
             return []
 
         if self._state == "HEADER":
+            if token_id == self._dec.pad_id:
+                return []
             self._hdr_ids.append(token_id)
             # Fallback if a non-template model or completion emits raw text without `<|message|>`
             if len(self._hdr_ids) > 12:
