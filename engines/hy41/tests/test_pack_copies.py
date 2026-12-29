@@ -58,4 +58,20 @@ with tempfile.TemporaryDirectory() as t:
         print("ok  " if ok else "FAIL", f"{name} on a full disk is an error")
         bad += [] if ok else [name]
     assert warned and not bad
+
+    # Opening an in-place copy with O_TRUNC loses the source if the packer stops.
+    (m / "tokenizer_config.json").write_text("{}")
+    (m / "chat_template.jinja").write_text("{{ messages }}")
+    files = [m / name for name in ("tokenizer.json", "config.json", "tokenizer_config.json", "chat_template.jinja")]
+    for f in files:
+        os.utime(f, (1, 1))
+    linked = t / "linked"
+    linked.mkdir()
+    os.link(m / "tokenizer.json", linked / "tokenizer.json")
+    for dest in (m, linked):
+        r = sp.run([t / "hy41_pack", "--model", m, "--out", dest, "--tp", "2", "--skip-engram"],
+                   capture_output=True)
+        assert r.returncode == 0, r.stderr
+        assert all(f.stat().st_mtime == 1 for f in files), "source rewritten"
+        assert all((dest / f.name).read_bytes() == f.read_bytes() for f in files)
 print("PASS")
