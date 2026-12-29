@@ -207,14 +207,35 @@ def _tools_disabled(body: Dict[str, Any]) -> bool:
     return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
 
 
-def _named_tool(body: Dict[str, Any]) -> Optional[str]:
-    choice = body.get("tool_choice")
-    if isinstance(choice, dict) and choice.get("type") in ("function", "tool"):
-        # Chat nests the name in function. Responses and Messages put it on the choice.
-        fn = choice.get("function", choice)
+def _tool_name(tool: Any) -> Optional[str]:
+    if isinstance(tool, dict):
+        fn = tool.get("function", tool)
         if isinstance(fn, dict) and isinstance(fn.get("name"), str):
             return fn["name"]
     return None
+
+
+def _select_tools(
+    body: Dict[str, Any], tools: Optional[List[Dict[str, Any]]]
+) -> Tuple[Optional[List[Dict[str, Any]]], bool]:
+    """Return the offered functions and whether replies must stick to those names."""
+    choice = body.get("tool_choice")
+    if not isinstance(choice, dict):
+        return tools, False
+    if choice.get("type") in ("function", "tool") and _tool_name(choice):
+        names = {_tool_name(choice)}
+    elif choice.get("type") == "allowed_tools":
+        # Chat nests the list. Responses puts it directly on the choice.
+        subset = choice.get("allowed_tools", choice)
+        if not isinstance(subset, dict) or not isinstance(subset.get("tools"), list):
+            return tools, False
+        names = {_tool_name(t) for t in subset["tools"] if isinstance(t, dict) and t.get("type", "function") == "function"}
+        names.discard(None)
+    else:
+        return tools, False
+    # An empty intersection still permits a text answer.
+    return [t for t in (tools or []) if isinstance(t, dict) and t.get("type", "function") == "function"
+            and _tool_name(t) in names], True
 
 
 class MuseChannelParser:
@@ -234,10 +255,10 @@ class MuseChannelParser:
         tool_schemas: Optional[Dict[str, Dict[str, Any]]] = None,
         *,
         allow_tools: bool = True,
-        named_tool: Optional[str] = None,
+        restrict_names: bool = False,
     ) -> None:
         self._allow_tools = allow_tools
-        self._named_tool = named_tool
+        self._restrict_names = restrict_names
         self._tok = tokenizer
         self._id_start = special_ids.get("start")
         self._id_message = special_ids.get("message")
@@ -302,7 +323,7 @@ class MuseChannelParser:
         end = 0
         for tc in parse_atem_calls(raw, recipient, self._tool_schemas):
             start, end = tc["span"]
-            if self._named_tool is not None and tc["name"] != self._named_tool:
+            if self._restrict_names and tc["name"] not in self._tool_schemas:
                 # Keep the unwanted invocation as text, including in a mixed list.
                 events.append(("text", raw[start:end]))
                 continue
@@ -1563,19 +1584,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         if _tools_disabled(body):
             body.pop("tools", None)
-        elif path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
-            name = _named_tool(body)
-            if name is not None:
-                tools = body.get("tools", [])
-                selected = []
-                for tool in tools if isinstance(tools, list) else []:
-                    if not isinstance(tool, dict) or (path == "/v1/responses" and tool.get("type") != "function"):
-                        continue
-                    fn = tool.get("function", tool)
-                    if isinstance(fn, dict) and fn.get("name") == name:
-                        selected.append(tool)
-                # Without a match the model gets no tools and answers with text.
-                body["tools"] = selected
 
         if path == "/v1/chat/completions":
             self._handle_openai_chat(body)
@@ -1640,7 +1648,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": "max_tokens or max_completion_tokens must be positive", "type": "invalid_request_error"}})
             return
 
-        tools = body.get("tools")
+        tools, restrict_names = _select_tools(body, body.get("tools"))
         tool_schemas = _extract_tool_schemas(tools)
         effort = body.get("reasoning_effort")
         resp_fmt = body.get("response_format")
@@ -1663,7 +1671,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, response_format=resp_fmt, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
+                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
 
         if not stream:
             content_parts: List[str] = []
@@ -2118,6 +2126,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         norm_rf = _normalize_response_format(text_fmt)
 
         oai_tools = _normalize_responses_tools(body.get("tools"))
+        oai_tools, restrict_names = _select_tools(body, oai_tools)
         tool_schemas = _extract_tool_schemas(oai_tools)
 
         effort = body.get("reasoning_effort")
@@ -2142,7 +2151,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=max_output_tokens, response_format=norm_rf, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
+                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
 
         def function_call_item(tc: Dict[str, Any]) -> Dict[str, Any]:
             return {
@@ -2463,6 +2472,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
 
         oai_msgs, oai_tools, effort = _anthropic_to_openai(body)
+        oai_tools, restrict_names = _select_tools(body, oai_tools)
         tool_schemas = _extract_tool_schemas(oai_tools)
         try:
             prompt_ids = self.state.render_chat_prompt(oai_msgs, tools=oai_tools, reasoning_effort=effort)
@@ -2479,7 +2489,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             prompt_ids, body, default_max=4096, allow_tool_calls=bool(tool_schemas)
         )
         parser = MuseChannelParser(self.state.tokenizer, self.state.special_ids, tool_schemas,
-                                   allow_tools=not _tools_disabled(body), named_tool=_named_tool(body))
+                                   allow_tools=not _tools_disabled(body), restrict_names=restrict_names)
 
         if not stream:
             parts: List[Tuple[str, Any]] = []
