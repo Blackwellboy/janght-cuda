@@ -334,6 +334,16 @@ static bool has_unknown_role(const std::vector<ChatMessage>& msgs) {
     return false;
 }
 
+// True for "<think>...</think>" or "<think:opensource>...</think:opensource>" at the start, after any blank space.
+static bool starts_with_thought(const std::string& text) {
+    const size_t open = text.find_first_not_of(" \t\r\n");
+    if (open == std::string::npos) return false;
+    for (const std::string tag : {"think>", "think:opensource>"})
+        if (text.compare(open, tag.size() + 1, "<" + tag) == 0 && text.find("</" + tag, open) != std::string::npos)
+            return true;
+    return false;
+}
+
 static std::vector<ChatMessage> extract_messages(const std::string& body) {
     std::vector<ChatMessage> msgs;
     size_t p = 0;
@@ -342,7 +352,9 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
         ChatMessage m;
         extract_json_string(body, "role", m.role, obj);
         extract_json_text(body, "content", m.content, obj, "", m.role == "tool");
-        if (!extract_json_string(body, "reasoning_content", m.reasoning_content, obj) && m.role == "assistant")
+        // Text that starts with its own thought keeps it there, or a client that sends the thought in "thinking"
+        // too would get it into the prompt twice.
+        if (!extract_json_string(body, "reasoning_content", m.reasoning_content, obj) && m.role == "assistant" && !starts_with_thought(m.content))
             extract_json_string(body, "thinking", m.reasoning_content, obj);
         if (m.role == "tool" && !extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
             extract_json_string(body, "id", m.tool_call_id, obj);
