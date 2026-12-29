@@ -275,6 +275,30 @@ def test_saved_thinking():
                 assert thought not in s.prompts()[-1]
 
 
+def test_saved_reply_cut_inside_character():
+    chat = "/v1/chat/completions"
+    user = dict(role="user", content="Check")
+    follow = dict(role="user", content="Continue")
+    mismatches = []
+    for stream in (False, True):
+        for tools in ([], TOOLS):
+            for prefix in ([*b"check "], [*b"plan", THINK_END, *b"stock "]):
+                reply = [*prefix, *"雪".encode(), EOS]
+                limit = len(prefix) + 2  # only two of the three bytes fit
+                with Server(reply, reply, [EOS]) as s:
+                    first = request(s, dict(input=user["content"], tools=tools, max_output_tokens=limit), stream)
+                    answer = s.post(chat, dict(messages=[user], tools=CHAT_TOOLS if tools else [],
+                                               max_tokens=limit))["choices"][0]["message"]
+                    assert first["status"] == "incomplete" and first["output_text"] == answer["content"]
+                    # Offer tools on continuation so the template keeps the earlier thought.
+                    s.post(PATH, dict(input=follow["content"], previous_response_id=first["id"], tools=TOOLS))
+                    s.post(chat, dict(messages=[user, answer, follow], tools=CHAT_TOOLS))
+                    saved, replayed = s.prompts_file.read_text().splitlines()[-2:]
+                    if saved != replayed:
+                        mismatches.append((stream, bool(tools), THINK_END in prefix))
+    assert not mismatches, mismatches
+
+
 def test_saved_thinking_at_context_limit():
     reply = [*b"check the stock", THINK_END, *b"In stock.", EOS]
     with Server(reply, [EOS], args=("--max-seq", "2048")) as s:
