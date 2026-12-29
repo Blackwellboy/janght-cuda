@@ -733,6 +733,7 @@ private:
         }
     }
 
+public:
     static const JsonValue* resolve_ref(const JsonValue& root, const std::string& ref) {
         // Supports local JSON Pointer refs like "#/$defs/Foo" or "#/definitions/Bar"
         if (ref.size() < 2 || ref[0] != '#' || ref[1] != '/') return nullptr;
@@ -759,6 +760,7 @@ private:
         return cur;
     }
 
+private:
     bool compile_single_type(const std::string& tname, const JsonValue& schema,
                              const JsonValue& root,
                              std::unordered_map<std::string, uint32_t>& ref_cache,
