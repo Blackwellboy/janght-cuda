@@ -206,6 +206,8 @@ fn compile_node(
                 serde_json::to_vec(item).map_err(|e| format!("invalid enum item in schema: {e}"))?;
             lits.push(lit);
         }
+        lits.sort_unstable();
+        lits.dedup();
         let id = nodes.len() as u32;
         nodes.push(SchemaNode::Enum(lits));
         return Ok(id);
@@ -431,7 +433,14 @@ enum Frame {
         is_int: bool,
         stage: NumStage,
     },
-    /// Matching an exact byte literal (`lit_kind`: 0=true, 1=false, 2=null, 3=enum item).
+    /// Remaining sorted enum literals with the same prefix of length pos.
+    EnumPrefix {
+        node_id: u32,
+        start: usize,
+        end: usize,
+        pos: usize,
+    },
+    /// Matching a boolean or null literal.
     Literal {
         node_id: u32,
         lit_idx: u16,
@@ -497,7 +506,6 @@ fn literal_bytes<'a>(schema: &'a CompiledSchema, node_id: u32, lit_idx: u16) -> 
     match &schema.nodes[node_id as usize] {
         SchemaNode::Boolean => if lit_idx == 0 { b"true" } else { b"false" },
         SchemaNode::Null => b"null",
-        SchemaNode::Enum(v) => v[lit_idx as usize].as_slice(),
         SchemaNode::Any => match lit_idx {
             0 => b"true",
             1 => b"false",
@@ -521,6 +529,37 @@ fn push_unique(out: &mut Vec<Branch>, b: Branch) {
     }
     if !out.contains(&b) {
         out.push(b);
+    }
+}
+
+// Keep shared prefixes in one branch so large enums don't exhaust the union budget.
+fn step_enum(
+    br: &Branch,
+    node_id: u32,
+    lits: &[Vec<u8>],
+    offset: usize,
+    pos: usize,
+    b: u8,
+    out: &mut Vec<Branch>,
+) {
+    let mut start = lits.partition_point(|lit| lit[pos] < b);
+    let end = lits.partition_point(|lit| lit[pos] <= b);
+    // An exact match sorts first. Longer matches may still follow, e.g. 1 and 10.
+    if start < end && lits[start].len() == pos + 1 {
+        let mut next = br.clone();
+        complete_value(&mut next.stack);
+        push_unique(out, next);
+        start += 1;
+    }
+    if start < end {
+        let mut next = br.clone();
+        *next.stack.last_mut().unwrap() = Frame::EnumPrefix {
+            node_id,
+            start: offset + start,
+            end: offset + end,
+            pos: pos + 1,
+        };
+        push_unique(out, next);
     }
 }
 
@@ -671,6 +710,11 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 let mut ended = br.clone();
                 complete_value(&mut ended.stack);
                 step_branch(schema, &ended, b, out);
+            }
+        }
+        Frame::EnumPrefix { node_id, start, end, pos } => {
+            if let SchemaNode::Enum(lits) = &schema.nodes[*node_id as usize] {
+                step_enum(br, *node_id, &lits[*start..*end], *start, *pos, b, out);
             }
         }
         Frame::Literal {
@@ -1157,23 +1201,7 @@ fn step_value_start(
                 push_unique(out, next);
             }
         }
-        SchemaNode::Enum(lits) => {
-            for (idx, lit) in lits.iter().enumerate() {
-                if !lit.is_empty() && lit[0] == b {
-                    let mut next = br.clone();
-                    if lit.len() == 1 {
-                        complete_value(&mut next.stack);
-                    } else {
-                        *next.stack.last_mut().unwrap() = Frame::Literal {
-                            node_id,
-                            lit_idx: idx as u16,
-                            pos: 1,
-                        };
-                    }
-                    push_unique(out, next);
-                }
-            }
-        }
+        SchemaNode::Enum(lits) => step_enum(br, node_id, lits, 0, 0, b, out),
         SchemaNode::AnyOf(subs) => {
             // One level deep: `flatten_unions` left no `AnyOf` among them.
             for &sub_id in subs {
@@ -1296,6 +1324,13 @@ impl JsonFsm {
                     Frame::Number { is_int, stage } => {
                         fnv1a_u64(&mut h, 3);
                         fnv1a_u64(&mut h, ((*is_int as u64) << 8) | (*stage as u64));
+                    }
+                    Frame::EnumPrefix { node_id, start, end, pos } => {
+                        fnv1a_u64(&mut h, 11);
+                        fnv1a_u64(&mut h, *node_id as u64);
+                        fnv1a_u64(&mut h, *start as u64);
+                        fnv1a_u64(&mut h, *end as u64);
+                        fnv1a_u64(&mut h, *pos as u64);
                     }
                     Frame::Literal {
                         node_id,
