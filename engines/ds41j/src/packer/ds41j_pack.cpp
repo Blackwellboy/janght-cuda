@@ -833,6 +833,23 @@ int main(int argc, char** argv) {
         for (auto& kv : fd_cache) ::close(kv.second);
     }
 
+    // The server defaults to the tokenizer beside the ranks. Leave the
+    // headers invalid until the new vocabulary and settings are in place.
+    for (const char* aux : {"tokenizer.json", "tokenizer_config.json", "config.json", "generation_config.json"}) {
+        std::string src = model_dir + "/" + aux;
+        const std::string dst = out_dir + "/" + aux;
+        // Packing into the model folder: the file is there already, and opening it for writing would empty it.
+        struct stat a{}, b{};
+        if (::stat(src.c_str(), &a) == 0 && ::stat(dst.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) continue;
+        if (::access(src.c_str(), R_OK) == 0) {
+            std::ifstream in(src, std::ios::binary);
+            std::ofstream out(dst, std::ios::binary);
+            if (in.peek() != std::ifstream::traits_type::eof()) out << in.rdbuf();
+            out.close();
+            if (!out || in.bad()) die("Cannot copy %s to %s", src.c_str(), dst.c_str());
+        }
+    }
+
     // Pad payload end to 4 KiB O_DIRECT boundary and write final PackHeader + TOC
     for (auto& rw : writers) {
         uint64_t aligned_data = (rw.cur_off + kPackPageAlign - 1ULL) & ~(kPackPageAlign - 1ULL);
@@ -876,22 +893,6 @@ int main(int argc, char** argv) {
         if (::fsync(rw.fd) != 0 || ::close(rw.fd) != 0) die("Cannot finish writing %s", rw.path.c_str());
         std::printf("[ds41j_pack] Wrote %s: %u entries, %.2f GiB (O_DIRECT 4KiB aligned)\n",
                     rw.path.c_str(), hdr.num_entries, hdr.total_file_bytes / (1024.0 * 1024.0 * 1024.0));
-    }
-
-    // Copy tokenizer.json and config.json into pack dir so pack dir is self-contained for serving
-    for (const char* aux : {"tokenizer.json", "tokenizer_config.json", "config.json", "generation_config.json"}) {
-        std::string src = model_dir + "/" + aux;
-        const std::string dst = out_dir + "/" + aux;
-        // Packing into the model folder: the file is there already, and opening it for writing would empty it.
-        struct stat a{}, b{};
-        if (::stat(src.c_str(), &a) == 0 && ::stat(dst.c_str(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) continue;
-        if (::access(src.c_str(), R_OK) == 0) {
-            std::ifstream in(src, std::ios::binary);
-            std::ofstream out(dst, std::ios::binary);
-            if (in.peek() != std::ifstream::traits_type::eof()) out << in.rdbuf();
-            out.close();
-            if (!out || in.bad()) die("Cannot copy %s to %s", src.c_str(), dst.c_str());
-        }
     }
 
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

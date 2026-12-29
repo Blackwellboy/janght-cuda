@@ -1350,14 +1350,6 @@ int main(int argc, char** argv) {
     std::vector<std::thread> pool;
     for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
-    for (int r = 0; r < tp; ++r) {
-        if (!failed.load() && !pwrite_exact(out_fds[r], &headers[r], sizeof(PackHeader), 0)) {
-            std::fprintf(stderr, "[hy41_pack] ERROR: header write failed for rank %d\n", r);
-            failed.store(true);
-        }
-        ::close(out_fds[r]);
-    }
-
     if (failed.load()) {
         std::fprintf(stderr, "[hy41_pack] FAILED!\n");
         return 1;
@@ -1380,6 +1372,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[hy41_pack] ERROR: cannot write %s: %s\n", dst.c_str(), std::strerror(why));
             return 1;
         }
+    }
+
+    // A failed or interrupted copy must not pair new ranks with an old tokenizer.
+    for (int r = 0; r < tp; ++r) {
+        if (!pwrite_exact(out_fds[r], &headers[r], sizeof(PackHeader), 0)) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: header write failed for rank %d\n", r);
+            return 1;
+        }
+        ::close(out_fds[r]);
     }
 
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
