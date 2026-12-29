@@ -364,6 +364,18 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         thought = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "plan"}]}
         replay = front._responses_input_to_messages([thought, call])
         self.assertEqual(replay, [dict(msgs[2], reasoning_content="plan")])
+        # Two answers in a row keep their own thoughts, before or after the first answer.
+        first, second = ({"type": "message", "role": "assistant", "content": t} for t in ("One.", "Two."))
+        other = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "check"}]}
+        one, two = ({"role": "assistant", "content": t} for t in ("One.", "Two."))
+        for items, expected in (
+            ([first, other, second], [one, dict(two, reasoning_content="check")]),
+            ([thought, first, other, second], [dict(one, reasoning_content="plan"), dict(two, reasoning_content="check")]),
+            ([thought, first, other, call], [dict(one, reasoning_content="plan"), dict(msgs[2], reasoning_content="check")]),
+            ([first, other, call], [dict(one, reasoning_content="check"), msgs[2]]),
+            ([first, other], [dict(one, reasoning_content="check")]),
+        ):
+            self.assertEqual(front._responses_input_to_messages(items), expected)
 
     def test_responses_replay_thinking(self):
         msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]

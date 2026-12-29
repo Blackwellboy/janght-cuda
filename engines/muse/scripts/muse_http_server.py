@@ -908,7 +908,7 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
             answer = messages.pop()
             messages[-1].update(answer)
 
-    for item in inp:
+    for i, item in enumerate(inp):
         if isinstance(item, str):
             messages.append({"role": "user", "content": item})
             continue
@@ -916,6 +916,9 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
             continue
         itype = item.get("type")
         if itype == "reasoning":
+            after = next((x for x in inp[i + 1 :] if not (isinstance(x, dict) and x.get("type") == "reasoning")), None)
+            after = after if isinstance(after, dict) else {}
+            answer_next = after.get("type") in (None, "message") and after.get("role") == "assistant"
             # Muse returns the thought in summary, sometimes after the message.
             for key, kind in (("content", "reasoning_text"), ("summary", "summary_text")):
                 parts = item.get(key)
@@ -924,9 +927,14 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
                 text = "".join(p["text"] for p in parts if isinstance(p, dict)
                                and p.get("type") == kind and isinstance(p.get("text"), str))
                 if text:
-                    if not messages or messages[-1]["role"] != "assistant":
-                        messages.append({"role": "assistant"})
-                    last = messages[-1]
+                    last = messages[-1] if messages else {}
+                    # Muse can think after its answer, so a thought before a call may belong to the answer
+                    # in front. One before another answer never does, nor one behind an answer that has its own.
+                    own = "content" in last and (answer_next or (
+                        "reasoning_content" in last and after.get("type") == "function_call"))
+                    if last.get("role") != "assistant" or own:
+                        last = {"role": "assistant"}
+                        messages.append(last)
                     last["reasoning_content"] = last.get("reasoning_content", "") + text
                     break
         if itype == "function_call_output":
