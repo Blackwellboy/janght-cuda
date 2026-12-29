@@ -37,6 +37,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -140,15 +141,6 @@ static bool client_gone(int fd) {
     return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
 }
 
-// A stream whose client only closed its writing side can still be read. A client that is really gone
-// answers the SSE comment with a reset.
-static bool stream_client_gone(int fd) {
-    if (!client_gone(fd)) return false;
-    if (!send_all(fd, ":\n\n", 3)) return true;
-    pollfd p{fd, 0, 0};
-    return ::poll(&p, 1, 100) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0;
-}
-
 static const char* http_status_text(int status) noexcept {
     switch (status) {
         case 200: return "OK";
@@ -186,11 +178,25 @@ static void refuse_large_request(int fd) {
     while (std::chrono::steady_clock::now() < end && ::recv(fd, buf, sizeof(buf), 0) > 0) {}
 }
 
-static void send_sse_headers(int fd) {
-    const char* hdr =
+// EOF alone cannot tell a complete stream from a shutdown mid-reply.
+static bool send_sse_headers(int fd, bool http11) {
+    std::string hdr =
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-    send_all(fd, hdr, std::strlen(hdr));
+        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n";
+    if (http11) hdr += "Transfer-Encoding: chunked\r\n";
+    hdr += "\r\n";
+    return send_all(fd, hdr.data(), hdr.size());
+}
+
+static bool send_sse(int fd, bool http11, std::string_view data, bool last = false) {
+    if (!http11) return send_all(fd, data.data(), data.size());
+    if (data.empty()) return true; // An empty chunk would end the stream.
+    char size[32];
+    std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
+    std::string chunk;
+    chunk.reserve(data.size() + sizeof(size));
+    chunk.append(size).append(data).append(last ? "\r\n0\r\n\r\n" : "\r\n");
+    return send_all(fd, chunk.data(), chunk.size());
 }
 
 static void skip_ws(const std::string& s, size_t& i) {
@@ -928,6 +934,7 @@ static void handle_client(int cfd, ServerState& st) {
 
     size_t sp1 = head.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? head.find(' ', sp1 + 1) : std::string::npos;
+    const bool http11 = sp2 != std::string::npos && head.compare(sp2 + 1, 8, "HTTP/1.1") == 0;
     std::string method = (sp1 != std::string::npos) ? head.substr(0, sp1) : "";
     std::string path   = (sp2 != std::string::npos) ? head.substr(sp1 + 1, sp2 - sp1 - 1) : "";
     if (size_t q = path.find('?'); q != std::string::npos) path.resize(q);
@@ -1184,9 +1191,9 @@ static void handle_client(int cfd, ServerState& st) {
             "\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":" + count +
             ",\"completion_tokens\":0,\"total_tokens\":" + count + "}}";
         if (stream) {
-            send_sse_headers(cfd);
+            if (!send_sse_headers(cfd, http11)) return;
             const auto frames = "data: " + reply + "\n\ndata: [DONE]\n\n";
-            send_all(cfd, frames.data(), frames.size());
+            send_sse(cfd, http11, frames, true);
         } else {
             send_http(cfd, 200, "application/json", reply);
         }
@@ -1206,6 +1213,15 @@ static void handle_client(int cfd, ServerState& st) {
             (*fsm_session)(generated, allowed_bitset);
         };
     }
+
+    // A stream whose client only closed its writing side can still be read. A client that is really gone
+    // answers the SSE comment with a reset.
+    auto stream_client_gone = [http11](int fd) {
+        if (!client_gone(fd)) return false;
+        if (!send_sse(fd, http11, ":\n\n")) return true;
+        pollfd p{fd, 0, 0};
+        return ::poll(&p, 1, 100) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0;
+    };
 
     // Track active/queued prefill for the Smooth SSE Token Pacer (HY41_SSE_PACE_MS)
     PrefillGuard pf_guard(st.active_prefills);
@@ -1303,12 +1319,12 @@ static void handle_client(int cfd, ServerState& st) {
     };
 
     if (stream) {
-        send_sse_headers(cfd);
+        if (!send_sse_headers(cfd, http11)) return;
         if (stream_client_gone(cfd)) return; // the same for a stream, which can be asked now
         SsePacer pacer(st.active_prefills, st.sse_pace_ms);
         bool stream_lost = false;
-        auto raw_send = [&](const std::string& chunk) -> bool {
-            if (!stream_lost && !send_all(cfd, chunk.data(), chunk.size())) stream_lost = true;
+        auto raw_send = [&](const std::string& chunk, bool last = false) -> bool {
+            if (!stream_lost && !send_sse(cfd, http11, chunk, last)) stream_lost = true;
             return !stream_lost;
         };
 
