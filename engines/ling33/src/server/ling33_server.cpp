@@ -282,20 +282,24 @@ struct LingTools {
         const std::string raw = json_fsm::valid_utf8(text);
         Value v;
         if (json_fsm::parse_json(raw, v) && !v.is_string()) {
-            // A tool can reference its whole parameter object. Keep params as
-            // the root for references inside that object, too.
+            // A tool can add fields next to a reference. Look for a declared
+            // field along the chain before treating the argument as an extra.
+            const Value* p = nullptr;
+            const Value* extras = nullptr;
             const auto* schema = params;
             for (int depth = 0; schema && depth < 64; ++depth) {
+                if (const auto* props = schema->find("properties")) p = props->find(key);
+                if (p) break;
+                if (!extras && (schema->find("additionalProperties") || schema->find("patternProperties")))
+                    extras = schema;
                 const auto* ref = schema->find("$ref");
-                if (!ref || schema->find("properties") || schema->find("additionalProperties") || schema->find("patternProperties")) break;
+                if (!ref) break;
                 schema = json_fsm::CompiledSchema::resolve_ref(*params, ref->str_val);
             }
-            const auto* props = schema ? schema->find("properties") : nullptr;
+            // The nearest pattern rule may cover an otherwise unknown key.
+            if (!p && extras && !extras->find("patternProperties")) p = extras->find("additionalProperties");
             Types types;
             std::unordered_set<const Value*> visited;
-            const auto* p = props ? props->find(key) : nullptr;
-            // Pattern rules may also cover a key outside properties.
-            if (!p && schema && !schema->find("patternProperties")) p = schema->find("additionalProperties");
             if (p) {
                 schema_types(*p, *params, types, visited);
                 if (types.empty() && p->find("$ref")) types.insert("string");
