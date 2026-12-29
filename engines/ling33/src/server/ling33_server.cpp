@@ -1210,8 +1210,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     const bool preserve_thinking = !keep || !keep->is_bool() || keep->bool_val;
     std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking);
     auto pids = tok.encode(prompt_str);
-    // A continuation that fit without the hidden tool thoughts must still fit.
-    if (is_responses && static_cast<int>(pids.size()) >= engine.max_seq_len()) {
+    // The saved tool thoughts must not take the room of the answer: what it may use, up to a quarter of the context.
+    const int quarter = engine.max_seq_len() / 4;
+    const int answer = std::max(1, sp.max_tokens < 0 ? quarter : std::min(sp.max_tokens, quarter));
+    if (is_responses && static_cast<int>(pids.size()) > engine.max_seq_len() - answer) {
         bool retry = false;
         for (auto& m : msgs) if (m.saved_tool_thought) {
             m.reasoning_content.clear();

@@ -95,7 +95,7 @@ def test_saved_thinking_with_tools():
 
 def test_saved_thinking_near_context_limit():
     reply = [*b"check the stock", THINK_END, *b"Checking.", EOS]
-    with server(reply, [EOS], [EOS]) as s:
+    with server(reply, *[[EOS]] * 6) as s:
         first = s.request(ROUTE, dict(input="Check", tools=TOOLS))
         follow = dict(input="Next", previous_response_id=first["id"])
         short = s.request(ROUTE, dict(follow, chat_template_kwargs={"preserve_thinking": False}))
@@ -104,6 +104,12 @@ def test_saved_thinking_near_context_limit():
         result = s.request(ROUTE, dict(follow, input="Next" + "x" * extra))
         assert result["usage"]["input_tokens"] == 65535
         assert "<think></think>Checking." in s.prompts()[-1]
+        # The thought (15 tokens) only stays if the answer keeps its room, a quarter of the context at most.
+        for limit, room, kept in ((100, 114, False), (100, 115, True), (None, 16384 + 14, False), (None, 16384 + 15, True)):
+            more = dict(follow, input="Next" + "x" * (extra + 1 - room))
+            result = s.request(ROUTE, dict(more, max_output_tokens=limit) if limit else more)
+            assert result["usage"]["input_tokens"] == 65536 - room + (15 if kept else 0)
+            assert ("<think>check the stock</think>Checking." in s.prompts()[-1]) == kept
 
 
 def test_add_string_labels():
