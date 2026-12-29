@@ -288,7 +288,7 @@ pub struct EngineDriver {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Tool-call and response ids are made from the request id and stay in the client's chat history, so a
+/// Tool-call and output item ids are made from the request id and stay in the client's chat history, so a
 /// restarted server must not hand out the same ones again: start from the clock.
 fn first_request_id() -> u64 {
     let secs = std::time::SystemTime::now()

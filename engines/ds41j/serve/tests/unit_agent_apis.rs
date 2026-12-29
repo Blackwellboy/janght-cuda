@@ -499,6 +499,31 @@ async fn test_stateful_responses_chain_get_delete_store_and_404() {
     drv.shutdown();
 }
 
+#[tokio::test]
+async fn saved_response_ids_are_distinct_across_servers() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let path = "/v1/responses";
+    let mut previous = Vec::new();
+    for input in ["Use metres.", "Use feet.", "Use miles."] {
+        let backend = RecordingBackend::new(Arc::clone(&tok), "Check units.</think>OK");
+        let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+        let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+        let (code, body) = send_req(&st, "POST", path, Some(&json!({"input": input}))).await;
+        assert_eq!(code, 200, "{body}");
+        let saved: Value = serde_json::from_str(&body).unwrap();
+        for id in &previous {
+            let follow = json!({"input": "How far?", "previous_response_id": id});
+            let (code, body) = send_req(&st, "POST", path, Some(&follow)).await;
+            assert_eq!(code, 404, "{body}");
+        }
+        let follow = json!({"input": "How far?", "previous_response_id": saved["id"]});
+        assert_eq!(send_req(&st, "POST", path, Some(&follow)).await.0, 200);
+        assert!(tok.decode(&backend.prompts.lock().unwrap()[1]).contains(input));
+        previous.push(saved["id"].clone());
+        drv.shutdown();
+    }
+}
+
 #[test]
 fn test_response_store_lru_bounds() {
     let store = ResponseStore::new();

@@ -421,7 +421,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let cached_tokens = ack.cached_tokens;
     let created_at = unix_timestamp_secs();
     let model = state.openai_model_name();
-    let resp_id = format!("resp_ds41_{req_id}");
+    // Two drivers started in the same second can issue the same request number.
+    let resp_id = format!("resp_ds41_{:032x}", rand::random::<u128>());
 
     let mut parser = StreamingDsmlParser::for_prompt(&encoded, tool_choice);
     if !want_stream {
