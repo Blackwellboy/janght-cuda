@@ -376,10 +376,28 @@ bool Tokenizer::load(const std::string& model_or_pack_dir, std::string* err) {
         special_trie_[cur].token_id = id;
     };
 
+    // JSON keys can be sorted, and merge rules can contain tokens named "vocab".
+    // Look up direct members, skipping the contents of each preceding value.
+    auto member = [&](size_t pos, const char* name) -> size_t {
+        if (pos == std::string::npos) return pos;
+        skip_ws(s, pos);
+        if (pos >= s.size() || s[pos++] != '{') return std::string::npos;
+        std::string key;
+        while (parse_jstr(s, pos, key)) {
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != ':') break;
+            skip_ws(s, pos);
+            if (key == name && pos < s.size()) return pos;
+            if (!skip_jval(s, pos)) break;
+            skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != ',') break;
+        }
+        return std::string::npos;
+    };
+
     // 1. Parse added_tokens
-    if (size_t ap = s.find("\"added_tokens\""); ap != std::string::npos) {
-        size_t i = s.find('[', ap);
-        if (i != std::string::npos) {
+    if (size_t i = member(0, "added_tokens"); i != std::string::npos) {
+        if (s[i] == '[') {
             ++i;
             while (i < s.size()) {
                 skip_ws(s, i);
@@ -420,11 +438,12 @@ bool Tokenizer::load(const std::string& model_or_pack_dir, std::string* err) {
     }
 
     // 2. Parse model.vocab
-    size_t mp = s.find("\"model\"");
-    size_t vp = (mp != std::string::npos) ? s.find("\"vocab\"", mp) : std::string::npos;
-    if (vp == std::string::npos) { if (err) *err = "Missing model.vocab"; return false; }
-    size_t i = s.find('{', vp);
-    if (i == std::string::npos) return false;
+    const size_t mp = member(0, "model");
+    size_t i = member(mp, "vocab");
+    if (i == std::string::npos || s[i] != '{') {
+        if (err) *err = "tokenizer.json missing model.vocab";
+        return false;
+    }
     ++i;
     while (i < s.size()) {
         skip_ws(s, i);
@@ -446,10 +465,8 @@ bool Tokenizer::load(const std::string& model_or_pack_dir, std::string* err) {
     }
 
     // 3. Parse model.merges (handles both ["a","b"] and "a b")
-    size_t mgp = s.find("\"merges\"", i);
-    if (mgp != std::string::npos) {
-        size_t j = s.find('[', mgp);
-        if (j != std::string::npos) {
+    if (size_t j = member(mp, "merges"); j != std::string::npos) {
+        if (s[j] == '[') {
             ++j; int rank = 0;
             merge_ranks_.reserve(200000);
             while (j < s.size()) {
