@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <queue>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -518,6 +519,53 @@ void Tokenizer::bpe_encode_chunk(const std::string& chunk, std::vector<int32_t>&
             auto it = piece_to_id_.find(bl.byte_to_utf8[b]);
             if (it != piece_to_id_.end()) syms.push_back(it->second);
         }
+        auto merged_id = [&](int32_t left, int32_t right) -> int32_t {
+            std::string key;
+            for (unsigned char b : id_to_piece_[left]) key += bl.byte_to_utf8[b];
+            for (unsigned char b : id_to_piece_[right]) key += bl.byte_to_utf8[b];
+            auto it = piece_to_id_.find(key);
+            return it == piece_to_id_.end() ? -1 : it->second;
+        };
+
+        // Keep the simple scan for short words. A paragraph without spaces
+        // can be one piece, so update just the two neighbours after a merge.
+        if (syms.size() > 32) {
+            const size_t n = syms.size();
+            std::vector<size_t> prev(n), next(n);
+            using Pair = std::pair<int, size_t>; // rank, then leftmost position
+            std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> pairs;
+            auto rank = [&](size_t k) {
+                if (k >= n || syms[k] < 0 || next[k] >= n) return INT_MAX;
+                auto it = merge_ranks_.find(hash_pair(syms[k], syms[next[k]]));
+                return it == merge_ranks_.end() ? INT_MAX : it->second;
+            };
+            auto enqueue = [&](size_t k) {
+                int r = rank(k);
+                if (r != INT_MAX) pairs.emplace(r, k);
+            };
+            for (size_t k = 0; k < n; ++k) {
+                prev[k] = k ? k - 1 : n;
+                next[k] = k + 1;
+                enqueue(k);
+            }
+            while (!pairs.empty()) {
+                auto [r, k] = pairs.top();
+                pairs.pop();
+                if (rank(k) != r) continue; // changed or removed since insertion
+                const size_t right = next[k];
+                int32_t id = merged_id(syms[k], syms[right]);
+                if (id < 0) break;
+                syms[k] = id;
+                syms[right] = -1;
+                next[k] = next[right];
+                if (next[k] < n) prev[next[k]] = k;
+                enqueue(prev[k]);
+                enqueue(k);
+            }
+            for (int32_t id : syms) if (id >= 0) out.push_back(id);
+            continue;
+        }
+
         while (syms.size() > 1) {
             int best_rank = INT_MAX;
             size_t best_pos = std::string::npos;
@@ -529,13 +577,9 @@ void Tokenizer::bpe_encode_chunk(const std::string& chunk, std::vector<int32_t>&
                 }
             }
             if (best_pos == std::string::npos) break;
-            // Re-encode merged raw piece to byte-level string to look up merged ID
-            std::string merged_raw = id_to_piece_[syms[best_pos]] + id_to_piece_[syms[best_pos + 1]];
-            std::string bl_str;
-            for (unsigned char b : merged_raw) bl_str += bl.byte_to_utf8[b];
-            auto mit = piece_to_id_.find(bl_str);
-            if (mit == piece_to_id_.end()) break;
-            syms[best_pos] = mit->second;
+            int32_t id = merged_id(syms[best_pos], syms[best_pos + 1]);
+            if (id < 0) break;
+            syms[best_pos] = id;
             syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_pos + 1));
         }
         out.insert(out.end(), syms.begin(), syms.end());
