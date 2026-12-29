@@ -19,6 +19,7 @@ inline int cudaMemcpy(void* p, const void* q, size_t n, int) { memcpy(p,q,n); re
 """
 PROBE = """
 #include "ling33_weights.h"
+#include <cstdlib>
 #include <iostream>
 int main(int argc, char** argv) {
     ling33::ModelWeights model;
@@ -39,7 +40,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    bool ok = model.load_pack(".", std::stoi(argv[1]), std::stoi(argv[2]), true, argc > 3 ? nullptr : &err);
+    bool ok = model.load_pack(".", std::stoi(argv[1]), std::atoi(argv[2]), true, argc > 3 ? nullptr : &err);
     std::cout << err;
     return ok ? 0 : 1;
 }
@@ -79,6 +80,10 @@ def test_missing():
         subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-pthread", "-I", tmp,
                         "-I", ROOT / "include", ROOT / "src/weights/ling33_weights.cpp",
                         tmp / "probe.cpp", "-o", tmp / "probe"], check=True)
+        # The server, worker and benchmark read --tp with atoi.
+        for value in ("0", "two", "-1"):
+            r = subprocess.run(["./probe", "0", value], cwd=tmp, capture_output=True)
+            assert r.returncode == 1 and b"--tp" in r.stdout, (value, r.returncode, r.stdout)
         for tp, rank in [(1, 0), (2, 0), (2, 1)]:
             for missing in ("", "L0.kda.q_conv", "L7.mla.w_kc", "L4.moe.router_w",
                             "with-draft", "ds.markov_w2", "ds.L2.mla.w_vc", "ds.proj_meta"):

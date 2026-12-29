@@ -189,6 +189,10 @@ void ModelWeights::destroy() {
 
 bool ModelWeights::load_pack(const std::string& pack_dir, int rank, int world, bool quiet, std::string* err) {
     destroy();
+    if (world <= 0) {
+        if (err) *err = "--tp must be a positive number (1 or 2)";
+        return false;
+    }
     tp_rank     = rank;
     tp_world    = world;
     h_loc       = kNumHeads / world;
