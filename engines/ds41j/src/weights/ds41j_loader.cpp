@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -201,10 +202,19 @@ bool LoadedRankWeights::load_from_pack(
         name_to_idx[name] = i;
     }
 
+    // Missing metadata is optional. A read failure must not silently switch off Engram.
+    std::string failed_meta;
     auto read_host = [&](const std::string& name, void* dst, size_t nb) -> bool {
         auto it = name_to_idx.find(name);
         if (it == name_to_idx.end() || entries[it->second].nbytes != nb) return false;
-        return ::pread(fd_hdr, dst, nb, static_cast<off_t>(hdr.data_offset + entries[it->second].offset)) == static_cast<ssize_t>(nb);
+        const auto offset = hdr.data_offset + entries[it->second].offset;
+        for (size_t got = 0; got < nb;) {
+            const ssize_t n = ::pread(fd_hdr, static_cast<uint8_t*>(dst) + got, nb - got, static_cast<off_t>(offset + got));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { failed_meta = name; return false; }
+            got += static_cast<size_t>(n);
+        }
+        return true;
     };
     engram_meta.token_map.resize(kVocabSize);
     if (read_host("engram_aux.pad_id", &engram_meta.pad_id, 8) &&
@@ -215,6 +225,10 @@ bool LoadedRankWeights::load_from_pack(
         engram_meta.valid = true;
     }
     ::close(fd_hdr);
+    if (!failed_meta.empty()) {
+        if (err) *err = "Failed to read " + failed_meta + " from " + pack_path;
+        return false;
+    }
 
     // Determine GPU VRAM budget and whether Smart Tiered HostMapped placement is needed
     cudaDeviceProp dev_prop{};
