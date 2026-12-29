@@ -908,29 +908,33 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 };
                 // An added BOS is one of the tokens but not in a text prompt's echo.
                 let bos_hidden = add_special && prompt_text_opt.is_some();
-                let ptxt = prompt_text_opt.unwrap_or_else(|| state.tokenizer.decode(&prompt_ids));
-                let out_text = if echo {
-                    format!("{ptxt}{next_text}")
+                let ptxt = if echo {
+                    prompt_text_opt.unwrap_or_else(|| state.tokenizer.decode(&prompt_ids))
                 } else {
-                    next_text.clone()
+                    String::new()
                 };
+                let out_text = format!("{ptxt}{next_text}");
 
-                let total_tok_slots = prompt_len + usize::from(include_next);
+                // Only echoed prompt tokens belong in the completion's logprobs.
+                // The separate prompt_logprobs field still covers the full input.
+                let echo_len = if echo { prompt_len } else { 0 };
+                let total_tok_slots = echo_len + usize::from(include_next);
                 let mut tok_strs: Vec<String> = Vec::with_capacity(total_tok_slots);
                 let mut text_offsets: Vec<usize> = Vec::with_capacity(total_tok_slots);
                 // Offsets count characters of the text. A character can be split over several
                 // tokens: each of them points at it.
                 let mut cur_off = 0usize;
                 let mut decoder = StreamingUtf8Decoder::new();
-                let mut piece = String::new();
-                for (i, &tid) in prompt_ids.iter().enumerate() {
+                for (i, &tid) in prompt_ids.iter().take(echo_len).enumerate() {
                     text_offsets.push(cur_off);
-                    tok_strs.push(state.tokenizer.decode(&[tid]));
+                    // Keep a slot for each token. A split character belongs to the
+                    // piece that completes it, just as in streamed decoding.
+                    let mut piece = String::new();
+                    decoder.push_token(&state.tokenizer, tid, i + 1 == prompt_len, &mut piece);
                     if i > 0 || !bos_hidden {
-                        piece.clear();
-                        decoder.push_token(&state.tokenizer, tid, false, &mut piece);
                         cur_off += piece.chars().count();
                     }
+                    tok_strs.push(piece);
                 }
                 if include_next {
                     text_offsets.push(ptxt.chars().count());
@@ -938,7 +942,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 }
 
                 let mut tok_lps: Vec<Value> = Vec::with_capacity(total_tok_slots);
-                for &lp in &lps {
+                for &lp in lps.iter().take(echo_len) {
                     if lp.is_finite() {
                         let rounded = format!("{lp:.7}");
                         tok_lps.push(

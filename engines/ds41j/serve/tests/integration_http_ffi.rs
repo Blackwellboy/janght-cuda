@@ -1818,11 +1818,54 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
             (choice, usage)
         }
     };
+    // The byte tokenizer splits the accented letter, ideograph and emoji across slots.
+    for stream in [false, true] {
+        for limit in [0, 1] {
+            let text = "Aé日🦀";
+            let req = json!({"prompt": text, "echo": true, "logprobs": 1, "max_tokens": limit});
+            let (choice, usage) = run(req, stream).await;
+            let lp = &choice["logprobs"];
+            let tokens = lp["tokens"].as_array().unwrap();
+            assert_eq!(tokens[..text.len()], ["A", "", "é", "", "", "日", "", "", "", "🦀"]);
+            let joined: String = tokens.iter().map(|t| t.as_str().unwrap()).collect();
+            assert_eq!(joined, choice["text"].as_str().unwrap());
+            assert_eq!(usage["total_tokens"], text.len() + limit);
+            for key in ["tokens", "text_offset", "token_logprobs"] {
+                assert_eq!(lp[key].as_array().unwrap().len(), text.len() + limit);
+            }
+        }
+        // An ID prompt can end halfway through a character.
+        let first = tok.encode_literal("é")[0];
+        let req = json!({"prompt": [first], "echo": true, "logprobs": 1, "max_tokens": 0});
+        let (choice, _) = run(req, stream).await;
+        assert_eq!(choice["logprobs"]["tokens"], json!(["�"]));
+    }
     let plain = run(json!({}), false).await.0["text"].as_str().unwrap().to_string();
     for stream in [false, true] {
         let echoed = run(json!({"echo": true}), stream).await.0;
         assert_eq!(echoed["text"], format!("Once upon{plain}"), "stream={stream}");
         assert_eq!(run(json!({}), stream).await.0["text"], plain);
+    }
+    // Requesting prompt scores does not echo the prompt by default.
+    for stream in [false, true] {
+        for limit in [1, 0] {
+            let prompt = "A short question";
+            let mut req = json!({"prompt": prompt, "prompt_logprobs": 1, "logprobs": 1, "max_tokens": limit});
+            let (choice, usage) = run(req.clone(), stream).await;
+            req["echo"] = json!(true);
+            let (echoed, echo_usage) = run(req, stream).await;
+            assert_eq!(usage, echo_usage);
+            assert_eq!(usage["completion_tokens"], limit);
+            assert_eq!(echoed["text"], format!("{prompt}{}", choice["text"].as_str().unwrap()));
+            assert_eq!(choice["prompt_logprobs"], echoed["prompt_logprobs"]);
+            let n = prompt.len();
+            assert_eq!(choice["prompt_logprobs"].as_array().unwrap().len(), n);
+            for field in ["tokens", "token_logprobs"] {
+                let all = echoed["logprobs"][field].as_array().unwrap();
+                assert_eq!(choice["logprobs"][field], json!(&all[n..]), "{field}");
+            }
+            assert_eq!(choice["logprobs"]["text_offset"], json!(vec![0; limit]));
+        }
     }
     for mut req in [
         json!({}),
