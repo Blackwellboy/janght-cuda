@@ -1407,6 +1407,9 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             const size_t earlier = saved.history.size();
             if (parse_json("[" + items.output + "]", output))
                 for (const auto& item : output.arr_val) append_history(saved.history, item, false);
+            // A stop or token limit can end the thought before the first public item.
+            if (items.output.empty() && !items.reasoning.empty())
+                saved.history.push_back({"assistant", "", "", ""});
             for (size_t i = earlier; i < saved.history.size(); ++i) saved.history[i].split = true;
             if (earlier < saved.history.size() && !items.reasoning.empty()) {
                 saved.history[earlier].reasoning_content = std::move(items.reasoning);

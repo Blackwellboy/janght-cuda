@@ -93,6 +93,31 @@ def test_saved_thinking_with_tools():
     assert not missing, missing
 
 
+def test_saved_thinking_before_first_item():
+    thought = "check the stock"
+    reply = [*thought.encode(), *b" then add", THINK_END, *call({"id": "123"}), EOS]
+    missing = []
+    for stream in (False, True):
+        for opts, status in (({"max_output_tokens": len(thought)}, "incomplete"), ({"stop": " then"}, "completed")):
+            with server(reply, [EOS], [EOS], [EOS]) as s:
+                r = s.request(ROUTE, dict(input="Check", tools=TOOLS, stream=stream, **opts))
+                first = r[-1]["response"] if stream else r
+                assert first["status"] == status and first["output"] == []
+                assert thought not in json.dumps(r)
+                assert s.request(ROUTE + "/" + first["id"]) == first
+                follow = dict(input="Continue", previous_response_id=first["id"], tools=TOOLS, stream=stream)
+                short = s.request(ROUTE, dict(follow, chat_template_kwargs={"preserve_thinking": False}))
+                assert s.prompts()[-1].count("<role>ASSISTANT</role>") == 1
+                # Dropping a private turn must leave no empty assistant message at the limit.
+                used = (short[-1]["response"] if stream else short)["usage"]["input_tokens"]
+                s.request(ROUTE, dict(follow, input="Continue" + "x" * (65535 - used)))
+                assert thought not in s.prompts()[-1]
+                s.request(ROUTE, follow)
+                if s.prompts()[-1].count(f"<think>{thought}</think>") != 1:
+                    missing.append((stream, opts))
+    assert not missing, missing
+
+
 def test_saved_thinking_near_context_limit():
     reply = [*b"check the stock", THINK_END, *b"Checking.", EOS]
     with server(reply, *[[EOS]] * 6) as s:
@@ -135,4 +160,5 @@ if __name__ == "__main__":
     test_response_calls()
     test_add_string_labels()
     test_saved_thinking_with_tools()
+    test_saved_thinking_before_first_item()
     test_saved_thinking_near_context_limit()

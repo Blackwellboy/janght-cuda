@@ -703,6 +703,8 @@ std::string Tokenizer::format_chat(
                 reasoning.erase(reasoning.find_last_not_of('\n') + 1);
                 content.erase(0, content.find_first_not_of('\n'));
             }
+            // When the thought is omitted, a private-only turn has nothing left to render.
+            if (m.saved_tool_thought && reasoning.empty() && m.content.empty() && m.tool_calls_raw.empty()) continue;
             if (!m.tool_calls_raw.empty()) content.erase(content.find_last_not_of('\n') + 1);
             out += "<role>ASSISTANT</role>\n<think>" + reasoning + "</think>" + content;
             if (!m.tool_calls_raw.empty()) {
