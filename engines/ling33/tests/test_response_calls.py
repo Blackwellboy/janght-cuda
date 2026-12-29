@@ -43,7 +43,10 @@ def test_response_calls():
                        for c in reversed(out[1::2])]
             s.request(ROUTE, dict(body, input=results, previous_response_id=result["id"]))
             s.request(ROUTE, dict(body, input=[USER] + out + results))
-            assert s.prompts()[-2] == s.prompts()[-1]
+            # The first call was inside thinking. Only the saved turn has its text.
+            saved, replayed = s.prompts()[-2:]
+            thought = bytes(call(args)[1:-1]).decode().strip()
+            assert saved == replayed.replace("<think></think>", f"<think>{thought}</think>", 1)
             # The template takes one assistant turn followed by both results.
             assert hashlib.sha256(s.prompts()[-1].encode()).hexdigest() == "6f40db21c24325fba173d20479756b2b1e2bde9259fbe6ed0b0f16e9a906aecf"
             one = s.request(ROUTE, dict(body, parallel_tool_calls=False, tool_choice={
@@ -58,6 +61,80 @@ def test_response_calls():
             assert cut["output"][0]["content"][0]["text"].startswith("<tool_call>")
             s.request(ROUTE, dict(body, tool_choice="none", enable_thinking=False))
             assert "<tools>" not in s.prompts()[-1]
+
+
+def test_saved_thinking_with_tools():
+    reply = [*b"check the stock", THINK_END, *b"Checking.", *call({"id": "123"}), EOS]
+    plain = [*b"check the stock", THINK_END, *b"Checking.", EOS]
+    missing = []
+    for stream in (False, True):
+        with server(reply, [EOS], [EOS], plain, [EOS], [EOS]) as s:
+            for use_tool in (True, False):
+                body = dict(input="Check item 123.", instructions="First rule", tools=TOOLS, stream=stream)
+                r = s.request(ROUTE, body)
+                first = r[-1]["response"] if stream else r
+                assert "check the stock" not in json.dumps(r)
+                assert s.request(ROUTE + "/" + first["id"]) == first
+                follow = dict(body, previous_response_id=first["id"], instructions="New rule", input="Again")
+                if use_tool:
+                    item = first["output"][1]
+                    assert json.loads(item["arguments"]) == {"id": "123"}
+                    follow["input"] = [dict(type="function_call_output", call_id=item["call_id"], output="In stock")]
+                for keep in ({}, {"preserve_thinking": False}):
+                    s.request(ROUTE, dict(follow, chat_template_kwargs=keep))
+                    prompt = s.prompts()[-1]
+                    assert "First rule" not in prompt and "New rule" in prompt
+                    if use_tool:
+                        assert "<tool_call>add" in prompt and "In stock" in prompt
+                    # A tool result continues the current query even if old thoughts are dropped.
+                    thought = "check the stock" if use_tool or not keep else ""
+                    if f"<think>{thought}</think>Checking." not in prompt:
+                        missing.append((stream, use_tool, keep))
+    assert not missing, missing
+
+
+def test_saved_thinking_before_first_item():
+    thought = "check the stock"
+    reply = [*thought.encode(), *b" then add", THINK_END, *call({"id": "123"}), EOS]
+    missing = []
+    for stream in (False, True):
+        for opts, status in (({"max_output_tokens": len(thought)}, "incomplete"), ({"stop": " then"}, "completed")):
+            with server(reply, [EOS], [EOS], [EOS]) as s:
+                r = s.request(ROUTE, dict(input="Check", tools=TOOLS, stream=stream, **opts))
+                first = r[-1]["response"] if stream else r
+                assert first["status"] == status and first["output"] == []
+                assert thought not in json.dumps(r)
+                assert s.request(ROUTE + "/" + first["id"]) == first
+                follow = dict(input="Continue", previous_response_id=first["id"], tools=TOOLS, stream=stream)
+                short = s.request(ROUTE, dict(follow, chat_template_kwargs={"preserve_thinking": False}))
+                assert s.prompts()[-1].count("<role>ASSISTANT</role>") == 1
+                # Dropping a private turn must leave no empty assistant message at the limit.
+                used = (short[-1]["response"] if stream else short)["usage"]["input_tokens"]
+                s.request(ROUTE, dict(follow, input="Continue" + "x" * (65535 - used)))
+                assert thought not in s.prompts()[-1]
+                s.request(ROUTE, follow)
+                if s.prompts()[-1].count(f"<think>{thought}</think>") != 1:
+                    missing.append((stream, opts))
+    assert not missing, missing
+
+
+def test_saved_thinking_near_context_limit():
+    reply = [*b"check the stock", THINK_END, *b"Checking.", EOS]
+    with server(reply, *[[EOS]] * 6) as s:
+        first = s.request(ROUTE, dict(input="Check", tools=TOOLS))
+        follow = dict(input="Next", previous_response_id=first["id"])
+        short = s.request(ROUTE, dict(follow, chat_template_kwargs={"preserve_thinking": False}))
+        # Leave one token for the answer with the byte tokenizer.
+        extra = 65536 - short["usage"]["input_tokens"] - 1
+        result = s.request(ROUTE, dict(follow, input="Next" + "x" * extra))
+        assert result["usage"]["input_tokens"] == 65535
+        assert "<think></think>Checking." in s.prompts()[-1]
+        # The thought (15 tokens) only stays if the answer keeps its room, a quarter of the context at most.
+        for limit, room, kept in ((100, 114, False), (100, 115, True), (None, 16384 + 14, False), (None, 16384 + 15, True)):
+            more = dict(follow, input="Next" + "x" * (extra + 1 - room))
+            result = s.request(ROUTE, dict(more, max_output_tokens=limit) if limit else more)
+            assert result["usage"]["input_tokens"] == 65536 - room + (15 if kept else 0)
+            assert ("<think>check the stock</think>Checking." in s.prompts()[-1]) == kept
 
 
 def test_add_string_labels():
@@ -82,3 +159,6 @@ def test_add_string_labels():
 if __name__ == "__main__":
     test_response_calls()
     test_add_string_labels()
+    test_saved_thinking_with_tools()
+    test_saved_thinking_before_first_item()
+    test_saved_thinking_near_context_limit()
