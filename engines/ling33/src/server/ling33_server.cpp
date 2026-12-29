@@ -1511,7 +1511,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             sse.send(end_ev, true);
         } else if (is_responses) {
             std::string rc, ct; std::vector<ParsedToolCall> tcs;
-            parse_think_and_tools(full_raw, content_start, allow_tools, rc, ct, tcs);
+            parse_think_and_tools(full_raw, content_start, false, rc, ct, tcs);
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
             const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
             items.finish_text(ct, cut_by_len);
@@ -1579,7 +1579,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
         std::string reasoning, content;
-        parse_think_and_tools(full_raw, content_start, allow_tools && !chat_tools && spec.selected.empty(), reasoning, content, tools);
+        // Real calls were read as they came. Without tools, call markup is the model's own text.
+        parse_think_and_tools(full_raw, content_start, false, reasoning, content, tools);
 
         if (is_responses) {
             const std::string st_str = cut_by_len ? "incomplete" : "completed";
