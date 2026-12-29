@@ -236,6 +236,67 @@ def test_follow_up():
             assert tuple(hashlib.sha256(p.encode()).hexdigest() for p in (initial, stored)) == digests
 
 
+def test_saved_thinking():
+    thought = "check the stock"
+    for stream in (False, True):
+        for use_tool in (True, False):
+            text = BEGIN + call("lookup", {"code": "003"}) + END if use_tool else "In stock."
+            reply = [*thought.encode(), THINK_END, *text.encode(), EOS]
+            with Server(reply, reply, [EOS]) as s:
+                first = request(s, dict(input="Check", tools=TOOLS, instructions="First rule"), stream)
+                check(first, [("lookup", {"code": "003"})] if use_tool else [text])
+                assert thought not in json.dumps(first)
+                user = dict(role="user", content="Check")
+                chat = s.post("/v1/chat/completions", dict(messages=[user], tools=CHAT_TOOLS))
+                answer = chat["choices"][0]["message"]
+                follow = dict(role="user", content="Explain")
+                next_input = "Explain"
+                if use_tool:
+                    follow = dict(role="tool", tool_call_id=answer["tool_calls"][0]["id"], content="OK")
+                    call_id = first["output"][0]["call_id"]
+                    next_input = [dict(type="function_call_output", call_id=call_id, output="OK")]
+                ask = dict(input=next_input, previous_response_id=first["id"], tools=TOOLS)
+                for rule in ({}, {"instructions": "New rule"}):
+                    s.post(PATH, dict(ask, **rule))
+                    messages = [dict(role="system", content=rule["instructions"])] if rule else []
+                    messages += [user, answer, follow]
+                    s.post("/v1/chat/completions", dict(messages=messages, tools=CHAT_TOOLS))
+                    saved, replayed = s.prompts()[-2:]
+                    assert saved == replayed
+                    assert saved.count(thought) == 1
+                # A result still belongs to the current question, even when older thoughts are dropped.
+                for opts in ({"tools": []}, {"chat_template_kwargs": {"preserved_thinking": False}}):
+                    s.post(PATH, dict(ask, **opts))
+                    assert s.prompts()[-1].count(thought) == int(use_tool)
+                keep = {"preserved_thinking": True}
+                s.post(PATH, dict(ask, tools=[], chat_template_kwargs=keep))
+                assert s.prompts()[-1].count(thought) == 1
+                s.post(PATH, dict(ask, reasoning={"effort": "none"}, chat_template_kwargs=keep))
+                assert thought not in s.prompts()[-1]
+
+
+def test_saved_thinking_at_context_limit():
+    reply = [*b"check the stock", THINK_END, *b"In stock.", EOS]
+    with Server(reply, [EOS], args=("--max-seq", "2048")) as s:
+        first = s.post(PATH, dict(input="Check"))
+        ask = dict(input="Why", tools=TOOLS, previous_response_id=first["id"])
+        short = s.post(PATH, dict(ask, chat_template_kwargs={"preserved_thinking": False}))
+        # Each added byte takes one token. Hy4.1 accepts a prompt exactly at the limit.
+        full = dict(ask, input="Why" + "?" * (2048 - short["usage"]["input_tokens"]))
+        assert s.post(PATH, full)["usage"]["input_tokens"] == 2048
+        assert "<think:opensource></think:opensource>In stock." in s.prompts()[-1]
+        assert s.request(PATH, dict(full, input=full["input"] + "?"))[0] == 400
+        s.post(PATH, ask)
+        assert "<think:opensource>check the stock</think:opensource>In stock." in s.prompts()[-1]
+        # The thought (15 tokens) only stays if the answer keeps its room, a quarter of the context at most.
+        # The engine stops 16 tokens before the end, so an answer of n tokens needs room for n + 15.
+        for limit, room, kept in ((100, 129, False), (100, 130, True), (1, 14, False), (1, 15, True),
+                                  (None, 541, False), (None, 542, True), (2000, 541, False), (2000, 542, True)):
+            more = dict(ask, input="Why" + "?" * (2048 - short["usage"]["input_tokens"] - room))
+            result = s.post(PATH, dict(more, max_output_tokens=limit) if limit else more)
+            assert result["usage"]["input_tokens"] == 2048 - room + (15 if kept else 0), (limit, room)
+
+
 def test_two_clients():
     # Same bytes, different schemas. Neither client can borrow the other's
     # argument type, call ID or stored turn, whichever is admitted first.
