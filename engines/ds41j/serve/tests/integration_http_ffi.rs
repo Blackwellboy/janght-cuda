@@ -1751,6 +1751,32 @@ async fn test_head_probes_and_echo_logprobs_max_tokens_zero() {
 }
 
 #[tokio::test]
+async fn test_scoring_a_full_prompt_needs_no_output_slot() {
+    let eng = open_mock_engine(1, 32, false, None, None);
+    let drv = EngineDriver::spawn_with_tuning(eng, 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), ModelTokenizer::builtin_fallback(), false, false, None, None);
+    // The fallback tokenizer uses one token per byte.
+    for (len, limit, expected) in [(31, 1, 200), (32, 0, 200), (32, 1, 400), (33, 0, 400)] {
+        let prompt = "a".repeat(len);
+        let req = json!({"prompt": prompt, "echo": true, "logprobs": 1, "max_tokens": limit});
+        let (code, _, body) = post_json(&st, "/v1/completions", &req, "").await;
+        assert_eq!(code, expected, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        if expected == 400 {
+            assert_eq!(v["error"]["code"], "context_length_exceeded");
+        } else {
+            assert_eq!(v["usage"]["completion_tokens"], limit);
+            assert_eq!(v["usage"]["total_tokens"], 32);
+            assert_eq!(v["choices"][0]["logprobs"]["token_logprobs"].as_array().unwrap().len(), 32);
+            if limit == 0 {
+                assert_eq!(v["choices"][0]["text"], prompt);
+            }
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_text_offset_points_into_the_echoed_text() {
     let tok = ModelTokenizer::builtin_fallback(); // one token per byte
     let eng = open_mock_engine(4, 4096, false, None, None);

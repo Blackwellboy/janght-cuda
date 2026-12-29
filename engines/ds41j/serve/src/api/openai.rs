@@ -889,7 +889,8 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
 
     // Prompt Logprobs / NLL Mode (supports max_tokens: 0 and full OpenAI logprobs schema)
     if prompt_lp_mode {
-        if prompt_len == 0 || prompt_len >= state.max_model_len() {
+        let include_next = explicit_max != Some(0);
+        if prompt_len == 0 || prompt_len + usize::from(include_next) > state.max_model_len() {
             let err = ApiParamError::context_exceeded(format!(
                 "prompt length ({prompt_len}) invalid for max_model_len ({})",
                 state.max_model_len()
@@ -897,7 +898,6 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             let _ = write_json_response(stream, 400, &err.to_openai_json()).await;
             return;
         }
-        let include_next = explicit_max != Some(0);
         let req_id = state.driver.alloc_request_id();
         match state.driver.prompt_logprobs(prompt_ids.clone()) {
             Ok((lps, next_tok, next_lp)) => {
