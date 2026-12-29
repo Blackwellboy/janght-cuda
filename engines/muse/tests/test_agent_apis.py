@@ -569,6 +569,20 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         values["area"] = "123"
         self.check_tool_arguments(values, params, dict(values, count=3))
 
+    def test_optional_referenced_tool_arguments(self):
+        code, null = {"$ref": "#/$defs/Code"}, {"type": "null"}
+        params = {"type": "object", "$defs": {
+            "Code": {"type": "string", "enum": ["123", "true"]},
+            "Place": {"type": "object", "properties": {"zip": {"type": "string"}}},
+            "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, code]}},
+            "properties": {
+                "code": {"anyOf": [code, null]}, "label": {"oneOf": [null, code]}, "none": {"anyOf": [code, null]},
+                "place": {"anyOf": [{"$ref": "#/$defs/Place"}, null]}, "loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, null]},
+                "missing": {"anyOf": [{"$ref": "#/$defs/Missing"}, null]}, "count": {"type": "integer"}}}
+        values = {"code": "123", "label": "true", "none": "null", "place": '{"zip": "123"}',
+                  "loop": "123", "missing": "5", "count": "7"}
+        self.check_tool_arguments(values, params, dict(values, none=None, place={"zip": "123"}, missing=5, count=7))
+
     def check_tool_arguments(self, values, params, expected):
         tool = {"type": "function", "name": "lookup", "parameters": params}
         fields = "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>' for k, v in values.items())
