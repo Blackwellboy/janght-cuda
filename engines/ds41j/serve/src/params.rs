@@ -1199,6 +1199,7 @@ pub fn parse_chat_conversation(
             if let Some(rc) = obj
                 .get("reasoning_content")
                 .filter(|v| !v.is_null())
+                .or_else(|| obj.get("thinking").filter(|v| v.is_string()))
                 .or_else(|| obj.get("reasoning"))
                 .and_then(|v| v.as_str())
             {
