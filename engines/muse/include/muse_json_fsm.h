@@ -1191,7 +1191,64 @@ struct Branch {
     }
 };
 
+// Formatting belongs to the byte stream, even when a token crosses a
+// quote or a number ends on the first space. Count CRLF as one break.
+struct JsonWhitespace {
+    unsigned length = 0, lines = 0, indent = 0, depth = 0;
+    bool quoted = false, escaped = false, cr = false;
+
+    static bool is_space(uint8_t c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    }
+
+    bool advance(uint8_t c) {
+        if (quoted) {
+            if (!escaped && c == '"') quoted = false;
+            escaped = !escaped && c == '\\';
+        } else if (is_space(c)) {
+            const bool new_line = c == '\r' || (c == '\n' && !cr);
+            if (length == 256) return false;
+            // After a blank line only the next line's indentation may follow.
+            if (lines == 2 && !(cr && c == '\n') && (new_line || indent++ == 8 * depth)) return false;
+            ++length;
+            lines += new_line;
+            cr = c == '\r';
+        } else {
+            restart();
+            quoted = c == '"';
+            if (c == '{' || c == '[') ++depth;
+            if (c == '}' || c == ']') --depth;
+        }
+        return true;
+    }
+
+    void restart() {
+        length = lines = indent = 0;
+        cr = false;
+    }
+
+    // The cache holds a mask starting with a fresh run. Only the leading
+    // whitespace of an allowed token can extend the current run.
+    void filter(std::vector<uint64_t>& bits, const std::vector<std::string>& tokens) const {
+        if (!length) return;
+        for (size_t w = 0; w < bits.size(); ++w) {
+            for (uint64_t set = bits[w]; set; set &= set - 1) {
+                unsigned b = __builtin_ctzll(set);
+                auto run = *this;
+                for (uint8_t c : tokens[64 * w + b]) {
+                    if (!is_space(c)) break;
+                    if (!run.advance(c)) {
+                        bits[w] &= ~(1ULL << b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
 struct FsmState {
+    JsonWhitespace whitespace;
     static constexpr size_t kMaxBranches = 64;
     std::vector<Branch> branches;
 
@@ -1226,6 +1283,7 @@ public:
         : schema_(std::move(schema)) { reset(); }
 
     void reset() {
+        state_.whitespace = {};
         state_.branches.clear();
         if (!schema_ || schema_->nodes.empty()) return;
         Branch b;
@@ -1279,7 +1337,7 @@ public:
                 state_.branches.clear();
                 return false;
             }
-            cur.branches.swap(nxt.branches);
+            std::swap(cur, nxt);
         }
         state_ = std::move(cur);
         return true;
@@ -1300,7 +1358,7 @@ public:
             nxt.branches.clear();
             step_state_byte(cur, static_cast<uint8_t>(data[i]), nxt);
             if (nxt.empty()) return false;
-            cur.branches.swap(nxt.branches);
+            std::swap(cur, nxt);
         }
         return true;
     }
@@ -1308,6 +1366,8 @@ public:
     void step_state_byte(const FsmState& in, uint8_t ch, FsmState& out) const {
         out.branches.clear();
         if (!schema_ || in.empty()) return;
+        out.whitespace = in.whitespace;
+        if (!out.whitespace.advance(ch)) return;
         for (const auto& br : in.branches) {
             step_branch(br, ch, out.branches, 0);
         }
@@ -2112,6 +2172,7 @@ public:
         const uint64_t st_hash = fsm.state_hash();
 
         if (cache && cache->get(eff_schema_id, st_hash, out_bitset)) {
+            fsm.state().whitespace.filter(out_bitset, tokens_);
             return;
         }
 
@@ -2129,7 +2190,8 @@ public:
             }
         } else {
             // Fast Path B: step first byte once (<=256 steps), only inspect matching buckets!
-            const FsmState& cur = fsm.state();
+            FsmState cur = fsm.state();
+            if (cur.whitespace.length) cur.whitespace.restart();
             FsmState after_b;
             for (int b = 0; b < 256; ++b) {
                 const auto& bucket = first_byte_buckets_[static_cast<size_t>(b)];
@@ -2156,6 +2218,7 @@ public:
         if (cache) {
             cache->put(eff_schema_id, st_hash, out_bitset);
         }
+        fsm.state().whitespace.filter(out_bitset, tokens_);
     }
 
     // Fast targeted loader for HuggingFace `tokenizer.json` (lazy-loaded on first constrained request).
