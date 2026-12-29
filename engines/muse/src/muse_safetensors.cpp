@@ -866,6 +866,10 @@ bool load_muse_weights(
         if (err) *err = "MuseEngine supports world_size in {1, 2, 4}";
         return false;
     }
+    if (c.num_key_value_heads <= 0) {
+        if (err) *err = "num_key_value_heads must be positive in config.json";
+        return false;
+    }
     if (c.num_attention_heads % world_size != 0 ||
         (c.num_key_value_heads >= world_size ? (c.num_key_value_heads % world_size != 0) : (world_size % c.num_key_value_heads != 0)) ||
         c.intermediate_size % world_size != 0 || c.vocab_size % world_size != 0) {
