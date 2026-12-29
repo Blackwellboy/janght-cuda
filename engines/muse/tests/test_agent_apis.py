@@ -485,6 +485,28 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                 saved = RecordingByteTokenizer.last_messages[-2]["tool_calls"][0]
                 self.assertEqual(saved["function"]["arguments"], expected)
 
+    def test_reasoning_token_usage(self):
+        msg, eom, start, eot = [SPECIAL[f"<|{x}|>"] for x in ("message", "eom", "start", "eot")]
+        # This tokenizer emits two IDs for a single character.
+        thought = "é?".encode()
+        think = [*b" to=self", msg, *thought]
+        answer = [eom, start, *b"assistant to=user", msg, *b"Done", eot]
+        for tail in (answer, []):
+            self.TOKENS = think + tail
+            for stream in (False, True):
+                with self.subTest(stream=stream, cut=not tail):
+                    code, raw = self.request("POST", "/v1/responses", {
+                        "input": "Check", "stream": stream, "max_output_tokens": len(self.TOKENS)})
+                    self.assertEqual(code, 200)
+                    result = self.sse_events(raw)[-1][1]["response"] if stream else json.loads(raw)
+                    self.assertEqual(result["status"], "completed" if tail else "incomplete")
+                    usage = result["usage"]
+                    self.assertEqual(usage["output_tokens"], len(self.TOKENS))
+                    self.assertEqual(usage["output_tokens_details"]["reasoning_tokens"], len(thought))
+                    code, saved = self.request("GET", "/v1/responses/" + result["id"])
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(saved)["usage"], usage)
+
     def test_streaming_responses_sends_tool_calls_as_items(self):
         def segment(to, body):
             return [*f" to={to}".encode(), SPECIAL["<|message|>"], *body.encode(), SPECIAL["<|eom|>"], SPECIAL["<|start|>"], *b"assistant"]
@@ -499,8 +521,11 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         tool = {"type": "function", "name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
         think, say = segment("self", "hm"), segment("user", "Let me look.")
         calls_only = segment("weather", call("Paris") + call("Rome"))
-        for before, types in (([], []), (think, ["reasoning"]), (say, ["message"]), (think + say, ["reasoning", "message"]),
-                              (say + think, ["message", "reasoning"]), (think + say + think, ["reasoning", "message"])):
+        for before, types, reasoning_tokens in (
+            ([], [], 0), (think, ["reasoning"], 2), (say, ["message"], 0),
+            (think + say, ["reasoning", "message"], 2), (say + think, ["message", "reasoning"], 2),
+            (think + say + think, ["reasoning", "message"], 4),
+        ):
             self.TOKENS = before + calls_only
             self.TOKENS.append(SPECIAL["<|eot|>"])
             st, raw = self.request("POST", "/v1/responses", {"input": "Weather?", "stream": True, "tools": [tool]})
@@ -514,6 +539,7 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                 self.assertEqual("".join(d["delta"] for t, d in evs if t == "response.function_call_arguments.delta" and d["item_id"] == c["id"]), c["arguments"])
             completed = [d["response"] for t, d in evs if t == "response.completed"][-1]
             self.assertEqual([i for i in completed["output"] if i["type"] == "function_call"], calls)
+            self.assertEqual(completed["usage"]["output_tokens_details"]["reasoning_tokens"], reasoning_tokens)
             # Every event names the place its item has in the finished response
             places = {i["id"]: n for n, i in enumerate(completed["output"])}
             seen = {(d.get("item_id") or d["item"]["id"], d["output_index"]) for _, d in evs if "output_index" in d}
