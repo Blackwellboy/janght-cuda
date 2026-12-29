@@ -662,7 +662,7 @@ static void uneven_batch() {
     }
 }
 
-// While a long prompt is read, the other chats go on. It is read into a small slot, or into the big one.
+// While long prompts are read, the other chats go on. They are read into small slots, or into the big one.
 static void read_pause() {
     auto run = [](Ling33Engine& e, const std::vector<int32_t>& prompt, int limit, std::function<bool(int32_t)> on_token = nullptr) {
         std::vector<int32_t> out;
@@ -671,15 +671,17 @@ static void read_pause() {
         e.generate(prompt, sp, out, nullptr, std::move(on_token));
         return out;
     };
-    const auto first = words(300, 80), writer = words(200, 81), prompt = words(3000, 82);
+    const auto first = words(300, 80), writer = words(200, 81);
+    auto prompt = words(3000, 82), prompt2 = words(1500, 83);
+    prompt[1499] = kEosTokId; // the end of a system prompt, which is read and saved by itself
     Ling33Engine alone;
     alone.init(config(0, 1));
-    const auto want_first = run(alone, first, 30), want_writer = run(alone, writer, 900), want = run(alone, prompt, 40);
+    const auto want_first = run(alone, first, 30), want_writer = run(alone, writer, 900), want = run(alone, prompt, 40), want2 = run(alone, prompt2, 40);
     for (int world : {1, 2})
         for (int slot_words : {8192, 1024}) {
             auto cfg = [&](int rank) {
                 auto c = config(rank, world, 4096, 3);
-                c.max_batch = 3; c.batch_slot_ctx = slot_words;
+                c.max_batch = 4; c.batch_slot_ctx = slot_words;
                 return c;
             };
             std::thread second([&] {
@@ -690,14 +692,18 @@ static void read_pause() {
                 e.run_worker_loop();
             });
             Ling33Engine e;
-            check(e.init(cfg(0)) && e.max_batch_size() == 3, "three chats fit");
+            check(e.init(cfg(0)) && e.max_batch_size() == 4, "four chats fit");
             g_read = g_longest_read = 0;
-            std::thread writes, reads;
-            std::vector<int32_t> got_writer, got;
+            std::thread writes, reads, reads2;
+            std::vector<int32_t> got_writer, got, got2;
             const auto got_first = run(e, first, 30, [&](int32_t) {
                 if (!writes.joinable()) writes = std::thread([&] {
                     got_writer = run(e, writer, 900, [&](int32_t) {
-                        if (!reads.joinable()) reads = std::thread([&] { got = run(e, prompt, 40); });
+                        if (!reads.joinable()) { // both wait at the same time, and are read one after the other
+                            reads = std::thread([&] { got = run(e, prompt, 40); });
+                            reads2 = std::thread([&] { got2 = run(e, prompt2, 40); });
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        }
                         return true;
                     });
                 });
@@ -705,8 +711,9 @@ static void read_pause() {
             });
             writes.join();
             reads.join();
+            reads2.join();
             check(g_longest_read <= 2048, "the others wait for 2,048 words at most");
-            check(got_first == want_first && got_writer == want_writer && got == want, "all chats write what they write alone");
+            check(got_first == want_first && got_writer == want_writer && got == want && got2 == want2, "all chats write what they write alone");
             e.stop_workers();
             second.join();
         }

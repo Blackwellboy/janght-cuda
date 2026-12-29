@@ -646,19 +646,30 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                 }
                 active.swap(still_active);
             };
-            // The other chats keep writing while a long prompt is read: read it in pieces, and give them
-            // about 15% of the time in between.
+            // The other chats keep writing while long prompts are read: after 2,048 words at most, also from
+            // several reads in a row, they get about 15% of that time.
+            int words_read = 0; // since the others last wrote
+            std::chrono::steady_clock::duration read_time{};
             auto read_in_pieces = [&](int beg, int end, auto&& read) {
                 constexpr int kPiece = 2048;
-                while (!active.empty() && end - beg > kPiece) {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    read(beg, beg + kPiece);
-                    beg += kPiece;
-                    const auto t1 = std::chrono::steady_clock::now();
-                    do step_active();
-                    while (!active.empty() && (std::chrono::steady_clock::now() - t1) * 6 < t1 - t0);
+                while (beg < end) {
+                    const int n = active.empty() ? end - beg : std::min(end - beg, kPiece);
+                    if (!active.empty() && words_read + n > kPiece) {
+                        const auto t = std::chrono::steady_clock::now();
+                        do step_active();
+                        while (!active.empty() && (std::chrono::steady_clock::now() - t) * 6 < read_time);
+                        words_read = 0;
+                        read_time = {};
+                        continue; // they may all be done now
+                    }
+                    const auto t = std::chrono::steady_clock::now();
+                    read(beg, beg + n);
+                    beg += n;
+                    if (!active.empty()) {
+                        words_read += n;
+                        read_time += std::chrono::steady_clock::now() - t;
+                    }
                 }
-                read(beg, end);
             };
 
             while (true) {
@@ -716,6 +727,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     }
 
                     // Prefill admitted jobs
+                    words_read = 0;
+                    read_time = {};
                     for (auto& j : to_admit) {
                         if (j->cancelled.load()) {
                             if (!j->moved_prompt) j->t_dec_start = j->t_start;
