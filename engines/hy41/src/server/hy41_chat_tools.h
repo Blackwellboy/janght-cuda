@@ -197,7 +197,7 @@ struct ChatTools {
             const auto* p = props ? props->find(key) : nullptr;
             // A map can declare one type for all keys outside properties.
             // With patterns we cannot tell which keys are additional.
-            const auto* map = params && params->find("additionalProperties") ? params : schema;
+            const auto* map = params && (params->find("additionalProperties") || params->find("patternProperties")) ? params : schema;
             if (!p && map && !map->find("patternProperties")) p = map->find("additionalProperties");
             if (p) {
                 schema_types(*p, *params, types, visited);

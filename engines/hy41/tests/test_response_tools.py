@@ -168,6 +168,11 @@ def test_string_labels():
               "additionalProperties": {"type": "string"}}
     check_string_labels(params)
     check_string_labels({"$ref": "#/$defs/Labels", "$defs": {"Labels": params}})
+    # A pattern next to the reference may cover the key, so its type isn't known.
+    tool = {"type": "function", "name": "set_labels", "parameters": {
+        "$ref": "#/$defs/Labels", "$defs": {"Labels": params}, "patternProperties": {"^x": {"type": "integer"}}}}
+    with Server([*(BEGIN + call("set_labels", {"x1": 3}) + END).encode(), EOS]) as s:
+        check(request(s, dict(ASK, input="Set x1.", tools=[tool]), False), [("set_labels", {"x1": 3})])
 
 
 def check_string_labels(params):
