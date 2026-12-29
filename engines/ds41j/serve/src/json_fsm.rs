@@ -1205,11 +1205,71 @@ fn step_value_start(
     }
 }
 
+// Whitespace outside quotes is shared by all schema branches. A token can
+// cross a quote, and CRLF or an escape can span two tokens.
+#[derive(Clone, Copy, Debug, Default)]
+struct Whitespace {
+    length: u16,
+    lines: u8,
+    indent: usize,
+    depth: usize,
+    cr: bool,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl Whitespace {
+    fn advance(&mut self, b: u8) -> bool {
+        if self.quoted {
+            if !self.escaped && b == b'"' {
+                self.quoted = false;
+            }
+            self.escaped = !self.escaped && b == b'\\';
+        } else if is_ws(b) {
+            let new_line = b == b'\r' || (b == b'\n' && !self.cr);
+            if self.length == 256 {
+                return false;
+            }
+            // After a blank line only the next line's indentation may follow.
+            if self.lines == 2 && !(self.cr && b == b'\n') {
+                if new_line || self.indent == 8 * self.depth {
+                    return false;
+                }
+                self.indent += 1;
+            }
+            self.length += 1;
+            self.lines += u8::from(new_line);
+            self.cr = b == b'\r';
+        } else {
+            self.restart();
+            self.quoted = b == b'"';
+            match b {
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn restart(&mut self) {
+        self.length = 0;
+        self.lines = 0;
+        self.indent = 0;
+        self.cr = false;
+    }
+
+    fn allows_prefix(mut self, bytes: &[u8]) -> bool {
+        bytes.iter().take_while(|&&b| is_ws(b)).all(|&b| self.advance(b))
+    }
+}
+
 /// Active JSON Schema FSM runner (holds current NFA branch set).
 #[derive(Clone, Debug)]
 pub struct JsonFsm {
     schema: Arc<CompiledSchema>,
     branches: Vec<Branch>,
+    whitespace: Whitespace,
 }
 
 impl JsonFsm {
@@ -1220,6 +1280,7 @@ impl JsonFsm {
         Self {
             schema,
             branches: vec![init],
+            whitespace: Whitespace::default(),
         }
     }
 
@@ -1250,7 +1311,7 @@ impl JsonFsm {
         for br in &self.branches {
             step_branch(&self.schema, br, b, &mut next);
         }
-        if next.is_empty() {
+        if next.is_empty() || !self.whitespace.advance(b) {
             return false;
         }
         self.branches = next;
@@ -1259,27 +1320,21 @@ impl JsonFsm {
 
     /// Advance by a slice of bytes; returns false if invalid (atomic: state unchanged on false).
     pub fn advance_bytes(&mut self, bytes: &[u8]) -> bool {
-        let mut cur = self.branches.clone();
-        let mut nxt = Vec::new();
-        for &b in bytes {
-            nxt.clear();
-            for br in &cur {
-                step_branch(&self.schema, br, b, &mut nxt);
-            }
-            if nxt.is_empty() {
-                return false;
-            }
-            std::mem::swap(&mut cur, &mut nxt);
-        }
-        self.branches = cur;
+        let Some((branches, whitespace)) = self.probe(bytes) else {
+            return false;
+        };
+        self.branches = branches;
+        self.whitespace = whitespace;
         true
     }
 
     /// Side-effect-free probe checking whether `bytes` is a valid continuation from the current state.
     pub fn can_advance_bytes(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
-            return false;
-        }
+        !bytes.is_empty() && self.probe(bytes).is_some()
+    }
+
+    fn probe(&self, bytes: &[u8]) -> Option<(Vec<Branch>, Whitespace)> {
+        let mut whitespace = self.whitespace;
         let mut cur = self.branches.clone();
         let mut nxt = Vec::new();
         for &b in bytes {
@@ -1287,12 +1342,12 @@ impl JsonFsm {
             for br in &cur {
                 step_branch(&self.schema, br, b, &mut nxt);
             }
-            if nxt.is_empty() {
-                return false;
+            if nxt.is_empty() || !whitespace.advance(b) {
+                return None;
             }
             std::mem::swap(&mut cur, &mut nxt);
         }
-        true
+        Some((cur, whitespace))
     }
 
     /// Stable 64-bit FNV-1a hash of `(schema.fingerprint, branches)` for the 256-slot bitmask LRU.
@@ -1484,6 +1539,28 @@ impl BitmaskLruCache {
         tok: &ModelTokenizer,
         vocab_size: usize,
     ) -> Arc<Vec<u64>> {
+        // Keep the run length out of the cache key. Build the grammar mask
+        // with a fresh run, then only leading whitespace can extend this one.
+        let mut bits = self.grammar_mask(fsm, tok, vocab_size);
+        if fsm.whitespace.length != 0 {
+            for (word, allowed) in Arc::make_mut(&mut bits).iter_mut().enumerate() {
+                let mut set = *allowed;
+                while set != 0 {
+                    let bit = set.trailing_zeros();
+                    let id = (word * 64) as i32 + bit as i32;
+                    if let Some((bytes, false)) = tok.token_bytes(id) {
+                        if !fsm.whitespace.allows_prefix(bytes) {
+                            *allowed &= !(1u64 << bit);
+                        }
+                    }
+                    set &= set - 1;
+                }
+            }
+        }
+        bits
+    }
+
+    fn grammar_mask(&self, fsm: &JsonFsm, tok: &ModelTokenizer, vocab_size: usize) -> Arc<Vec<u64>> {
         let key = fsm.state_hash();
         {
             let mut g = self.inner.lock().unwrap();
@@ -1502,6 +1579,11 @@ impl BitmaskLruCache {
             g.misses += 1;
         }
 
+        let mut start = fsm.clone();
+        if start.whitespace.length != 0 {
+            start.whitespace.restart();
+        }
+        let fsm = &start;
         let words = (vocab_size + 63) / 64;
         let mut bits = vec![0u64; words];
         let eos_id = tok.eos_token_id();
@@ -1555,7 +1637,9 @@ impl BitmaskLruCache {
             let Some((bytes, is_special)) = tok.token_bytes(id as i32) else {
                 continue;
             };
-            if is_special || bytes.is_empty() {
+            // Reject a long prefix before probing branches. A blank can
+            // leave all branches unchanged while still spending the budget.
+            if is_special || bytes.is_empty() || !fsm.whitespace.allows_prefix(bytes) {
                 continue;
             }
             if allows(bytes) {
