@@ -638,7 +638,8 @@ std::string Tokenizer::format_chat(
     const std::vector<ChatMessage>& messages,
     const std::string& tools_json,
     bool add_generation_prompt,
-    bool enable_thinking) const
+    bool enable_thinking,
+    bool preserve_thinking) const
 {
     std::string out = "<role>SYSTEM</role>";
     size_t start_idx = 0;
@@ -667,6 +668,21 @@ std::string Tokenizer::format_chat(
     }
     out += "<|role_end|>";
 
+    size_t keep_from = 0;
+    if (!preserve_thinking) {
+        // A tool result wrapped in a user message still belongs to the same query.
+        const std::string end = "</tool_response>";
+        keep_from = messages.size();
+        for (size_t i = messages.size(); i > 0; --i) {
+            const auto& m = messages[i - 1];
+            if (m.role != "user") continue;
+            if (m.content.rfind("<tool_response>", 0) == 0 && m.content.size() >= end.size() &&
+                m.content.compare(m.content.size() - end.size(), end.size(), end) == 0) continue;
+            keep_from = i;
+            break;
+        }
+    }
+
     for (size_t i = start_idx; i < messages.size(); ++i) {
         const auto& m = messages[i];
         if (m.role == "user") {
@@ -681,6 +697,7 @@ std::string Tokenizer::format_chat(
                 content.erase(0, content.rfind("</think>") + 8);
                 content.erase(0, content.find_first_not_of('\n'));
             }
+            if (i < keep_from) reasoning.clear();
             if (!reasoning.empty()) {
                 reasoning.erase(0, reasoning.find_first_not_of('\n'));
                 reasoning.erase(reasoning.find_last_not_of('\n') + 1);
