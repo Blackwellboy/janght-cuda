@@ -927,6 +927,9 @@ bool MuseEngine::generate(
     };
     if (comm_.is_distributed() && !comm_.alive()) return lost_peer();
 
+    const bool has_logit_mask = static_cast<bool>(params.logit_mask_fn);
+    const bool use_df = dflash2_.active() && opts_.enable_dflash2 && !has_logit_mask;
+
     // 1. Exact Prefix Cache Match (both target KV and DFlash2 KV!)
     int reuse = 0;
     if (opts_.enable_prefix && !cached_seq_.empty()) {
@@ -949,7 +952,11 @@ bool MuseEngine::generate(
         if (comm_.is_distributed() && !comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv))) return control_error();
     } else {
         // Trim DFlash2 kv_len if needed (exact when reuse == kv_len, OR safely rewind when un-wrapped inside SWA)
-        if (dflash2_.active() && dflash2_.kv_len() != reuse) {
+        // Consecutive masked requests write only target KV. An exact append
+        // needs no draft state. Rebuild as usual when drafting resumes.
+        const bool target_only = !use_df && dflash2_.kv_len() == 0 &&
+                                 reuse == static_cast<int>(cached_seq_.size());
+        if (!target_only && dflash2_.active() && dflash2_.kv_len() != reuse) {
             if (reuse < dflash2_.kv_len() && dflash2_.kv_len() <= dflash_weights_.cfg.sliding_window) {
                 dflash2_.truncate_kv(reuse);
                 if (comm_.is_distributed()) {
@@ -975,8 +982,6 @@ bool MuseEngine::generate(
     // 2. Chunked Cold/Delta Prefill (with INT8 Tensor Cores + DFlash2 context tap commit!)
     const int p_len = static_cast<int>(prompt_tokens.size());
     int pos = reuse;
-    const bool has_logit_mask = static_cast<bool>(params.logit_mask_fn);
-    const bool use_df = dflash2_.active() && opts_.enable_dflash2 && !has_logit_mask;
     const bool has_penalty = params.repetition_penalty != 1.0f || params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f;
 
     const int df_win = use_df ? dflash_weights_.cfg.sliding_window : 0;
