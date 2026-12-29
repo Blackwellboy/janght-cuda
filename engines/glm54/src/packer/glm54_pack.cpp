@@ -1096,6 +1096,19 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
     const int r_lo = (single_rank >= 0) ? single_rank : 0;
     const int r_hi = (single_rank >= 0) ? (single_rank + 1) : world_size;
 
+    struct PendingRank {
+        std::string path, tmp;
+        int fd = -1;
+        PackHeader header{};
+        ~PendingRank() {
+            if (fd >= 0) ::close(fd);
+            if (!tmp.empty()) ::unlink(tmp.c_str());
+        }
+    } first;
+    auto finish = [](int fd, const PackHeader& hdr) {
+        return ::fsync(fd) == 0 && pwrite_all(fd, &hdr, sizeof(hdr), 0) && ::fsync(fd) == 0;
+    };
+
     for (int r = r_lo; r < r_hi; ++r) {
         struct DfEntry {
             PackEntry e{};
@@ -1200,6 +1213,18 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
             if (ofd >= 0) ::close(ofd);
             return 1;
         }
+        // The launcher enables the draft by rank 0's name. Hide it when
+        // possible and always withhold its header until the other ranks finish.
+        if (r == 0 && r_hi > 1) {
+            first.path = opath;
+            std::string tmp = out_dir + "/.dflash2-XXXXXX";
+            int fd_tmp = ::mkstemp(tmp.data());
+            if (fd_tmp >= 0) {
+                ::close(fd_tmp);
+                if (::rename(opath.c_str(), tmp.c_str()) == 0) first.tmp = tmp;
+                else ::unlink(tmp.c_str());
+            }
+        }
         PackHeader hdr{};
         std::memcpy(hdr.magic, kPackMagic, 8);
         hdr.version      = kPackVersion;
@@ -1220,8 +1245,12 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
                 return 1;
             }
         }
-        // The header goes last: without it the loader refuses a file that was cut short.
-        if (::fsync(ofd) != 0 || !pwrite_all(ofd, &hdr, sizeof(hdr), 0) || ::fsync(ofd) != 0) {
+        if (opath == first.path) {
+            first.fd = ofd;
+            first.header = hdr;
+            continue;
+        }
+        if (!finish(ofd, hdr)) {
             std::fprintf(stderr, "Error: writing %s\n", opath.c_str());
             ::close(ofd);
             return 1;
@@ -1230,6 +1259,17 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
         ::close(ofd);
         std::printf("[glm54_pack] Wrote %s: %.2f MiB (%zu tensors)\n",
                     opath.c_str(), cur / (1024.0 * 1024.0), items.size());
+    }
+    if (first.fd >= 0) {
+        if (!finish(first.fd, first.header) ||
+            (!first.tmp.empty() && ::rename(first.tmp.c_str(), first.path.c_str()) != 0)) {
+            std::fprintf(stderr, "Error: writing %s\n", first.path.c_str());
+            return 1;
+        }
+        first.tmp.clear();
+        ::posix_fadvise(first.fd, 0, 0, POSIX_FADV_DONTNEED);
+        std::printf("[glm54_pack] Wrote %s: %.2f MiB (%u tensors)\n",
+                    first.path.c_str(), first.header.total_bytes / (1024.0 * 1024.0), first.header.num_entries);
     }
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[glm54_pack] DFlash2 SUCCESS in %.2fs!\n", dt);
