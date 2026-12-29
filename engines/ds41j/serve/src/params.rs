@@ -1067,20 +1067,34 @@ fn tool_results_in_call_order<'a>(items: &'a [Value], earlier: &[&'a str]) -> Co
             if !ids.is_empty() {
                 calls = ids;
             }
-        } else if let Some(blocks) = content {
-            let at: Vec<usize> = (0..blocks.len())
-                .filter(|&b| str_of(&blocks[b], "type") == "tool_result")
-                .collect();
-            let ids: Vec<Option<&str>> = at
-                .iter()
-                .map(|&b| blocks[b].get("tool_use_id").and_then(|x| x.as_str()))
-                .collect();
-            if let Some(order) = call_order(&ids, &calls) {
-                let mut sorted = blocks.clone();
-                for (k, from) in order.into_iter().enumerate() {
-                    sorted[at[k]] = blocks[at[from]].clone();
+        } else if content.is_some() {
+            // The template joins consecutive user messages. Match results across that
+            // whole turn while the tool_use_id and any image parts are still together.
+            let first = i;
+            if str_of(item, "role") == "user" {
+                while items.get(i + 1).is_some_and(|m| str_of(m, "role") == "user") {
+                    i += 1;
                 }
-                out.to_mut()[i]["content"] = Value::Array(sorted);
+            }
+            let mut results = Vec::new();
+            for m in first..=i {
+                for (b, block) in items[m]["content"].as_array().into_iter().flatten().enumerate() {
+                    if str_of(block, "type") == "tool_result" {
+                        results.push((m, b, block.get("tool_use_id").and_then(Value::as_str)));
+                    }
+                }
+            }
+            // One unknown id leaves nothing to go by for the whole turn. Then sort each message by itself.
+            let known = results.iter().all(|r| r.2.is_some_and(|id| calls.contains(&id)));
+            for group in results.chunk_by(|a, b| known || a.0 == b.0) {
+                let ids: Vec<Option<&str>> = group.iter().map(|r| r.2).collect();
+                if let Some(order) = call_order(&ids, &calls) {
+                    for (k, from) in order.into_iter().enumerate() {
+                        let (m, b, _) = group[k];
+                        let (src, part, _) = group[from];
+                        out.to_mut()[m]["content"][b] = items[src]["content"][part].clone();
+                    }
+                }
             }
         }
         i += 1;
