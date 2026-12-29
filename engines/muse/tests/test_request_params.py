@@ -132,6 +132,27 @@ class RequestParams(FrontEndCase):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.post("/v1/completions", {"prompt": prompt})[0], 400)
 
+    def test_echo_with_generation(self):
+        path = "/v1/completions"
+        text = 'Say "END" '
+        self.TOKENS = list("caféEND".encode())
+        for prompt in (text, [text], list(text.encode())):
+            for echo in (False, True):
+                with self.subTest(prompt=prompt, echo=echo):
+                    ask = dict(prompt=prompt, echo=echo, stop="END")
+                    want = (text if echo else "") + "café"
+                    status, raw = self.post(path, ask)
+                    self.assertEqual(status, 200)
+                    whole = json.loads(raw)
+                    self.assertEqual(whole["usage"]["completion_tokens"], len(self.TOKENS))
+                    status, raw = self.post(path, dict(ask, stream=True))
+                    self.assertEqual(status, 200)
+                    events = self.events(raw)
+                    streamed = "".join(e["choices"][0]["text"] for e in events)
+                    self.assertEqual((whole["choices"][0]["text"], streamed), (want, want))
+                    self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
+                    self.assertTrue(all(e["choices"][0]["index"] == 0 for e in events))
+
     def test_zero_text_limit(self):
         path = "/v1/completions"
         self.payload = None

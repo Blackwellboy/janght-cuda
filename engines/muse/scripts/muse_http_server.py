@@ -2025,21 +2025,21 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         if max_tokens < 0:
             self._send_json(400, {"error": {"message": "max_tokens must be non-negative", "type": "invalid_request_error"}})
             return
+        echo_text = ""
+        if body.get("echo") is True:
+            if isinstance(prompt, list):
+                try:
+                    with self.state.tok_lock:
+                        echo_text = self.state.tokenizer.decode(prompt_ids, skip_special_tokens=False)
+                except (ValueError, OverflowError, TypeError):
+                    self._send_json(400, {"error": {"message": "Invalid prompt token IDs", "type": "invalid_request_error"}})
+                    return
+            else:
+                echo_text = str(prompt)
         if max_tokens == 0:
-            text = ""
-            if body.get("echo") is True:
-                if isinstance(prompt, list):
-                    try:
-                        with self.state.tok_lock:
-                            text = self.state.tokenizer.decode(prompt_ids, skip_special_tokens=False)
-                    except (ValueError, OverflowError, TypeError):
-                        self._send_json(400, {"error": {"message": "Invalid prompt token IDs", "type": "invalid_request_error"}})
-                        return
-                else:
-                    text = str(prompt)
             reply = {
                 "id": req_id, "object": "text_completion", "created": created, "model": model_id,
-                "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": "length"}],
+                "choices": [{"text": echo_text, "index": 0, "logprobs": None, "finish_reason": "length"}],
                 "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": 0, "total_tokens": len(prompt_ids),
                           "prompt_tokens_details": {"cached_tokens": 0}},
             }
@@ -2101,7 +2101,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     "model": model_id,
                     "choices": [
                         {
-                            "text": full_text,
+                            "text": echo_text + full_text,
                             "index": 0,
                             "logprobs": None,
                             "finish_reason": "length" if (tok_count >= max_tokens or stats.get("context_full")) and not stopped_by_seq else "stop",
@@ -2118,6 +2118,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
 
         self._begin_sse()
+        if echo_text and not self._write_sse({
+            "id": req_id, "object": "text_completion", "created": created, "model": model_id,
+            "choices": [{"text": echo_text, "index": 0, "finish_reason": None}],
+        }):
+            return
         stop_filter = StopStringFilter(stops)
         pacer = self._new_sse_pacer()
         stopped_by_seq = False

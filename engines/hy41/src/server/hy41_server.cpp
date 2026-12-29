@@ -1189,10 +1189,11 @@ static void handle_client(int cfd, ServerState& st) {
     std::vector<int32_t> out_ids;
     StepTiming tm{};
 
+    const bool echo = is_comp && extract_json_bool(body, "echo", false);
     // A zero-token text completion needs the prompt count but no generation.
     if (is_comp && sp.max_tokens == 0) {
         const auto count = std::to_string(prompt_ids.size());
-        const auto text = extract_json_bool(body, "echo", false) ? json_escape(prompt_str) : "";
+        const auto text = echo ? json_escape(prompt_str) : "";
         const std::string reply = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
             json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" + text +
             "\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":" + count +
@@ -1442,6 +1443,9 @@ static void handle_client(int cfd, ServerState& st) {
             }
         };
 
+        // Stop strings apply only to generated text.
+        if (echo && !emit_piece(prompt_str, false)) return;
+
         auto flush_utf8 = [&](bool is_think_piece) -> bool {
             if (pending.empty()) return true;
             std::string finished = take_finished_utf8(pending);
@@ -1620,6 +1624,7 @@ static void handle_client(int cfd, ServerState& st) {
         std::string finish = cut ? "length" : "stop";
 
         if (is_comp) {
+            if (echo) parsed.content.insert(0, prompt_str);
             std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
                                json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
                                json_escape(parsed.content) + "\",\"finish_reason\":\"" + finish + "\"}],"
