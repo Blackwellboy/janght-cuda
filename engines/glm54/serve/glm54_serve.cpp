@@ -70,6 +70,29 @@ static bool client_gone(int fd, int wait_ms = 0) {
 static bool send_all(int fd, const void* data, size_t n);
 static constexpr std::string_view kHttpVersion = "HTTP/1.1 ";
 
+// A closed socket alone cannot distinguish a complete answer from a shutdown.
+struct Client {
+    int fd;
+    bool chunked = false;
+
+    bool send_sse(std::string_view data) const {
+        if (data.empty()) return true; // Only the last event may end the reply.
+        if (!chunked) return send_all(fd, data.data(), data.size());
+        char size[32];
+        std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
+        std::string chunk;
+        chunk.reserve(data.size() + sizeof(size));
+        chunk.append(size).append(data).append("\r\n");
+        return send_all(fd, chunk.data(), chunk.size());
+    }
+};
+
+static const std::string kSseHeaders =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+    "Access-Control-Allow-Origin: *\r\nConnection: close\r\n";
+static const std::string kChunkedHeaders = kSseHeaders + "Transfer-Encoding: chunked\r\n\r\n";
+static const std::string kPlainHeaders = kSseHeaders + "\r\n";
+
 // Optional constrained-generation hook so unit tests that include glm54_serve.cpp
 // without libglm54 can either install a custom mock or rely on glm54_engine_generate,
 // while production builds strongly link glm54_engine_generate_constrained.
@@ -89,19 +112,20 @@ static int invoke_engine_generate(
     glm54_logit_mask_cb_t mask_cb,
     void* mask_ctx,
     glm54_gen_stats_t* out_stats,
-    int client_fd,
+    Client client_fd,
     int* line_sent = nullptr) // bytes of kHttpVersion sent early. Null for streams, whose headers have already been sent
 {
     // Stop writing when the client has left or the server is going down
     struct Watch {
         glm54_token_cb_t cb;
         void* ctx;
-        int fd;
+        Client client;
         int* line_sent;
         int probes = 0;
         std::chrono::steady_clock::time_point first{};
 
         bool gone(int reset_wait_ms = 0) {
+            const int fd = client.fd;
             pollfd p{fd, POLLRDHUP, 0};
             if (::poll(&p, 1, 0) <= 0) return false;
             if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
@@ -114,15 +138,11 @@ static int invoke_engine_generate(
             const auto now = std::chrono::steady_clock::now();
             if (probes == 0) first = now;
             else if (now - first < std::chrono::seconds(1LL << std::min(probes - 1, 30))) return false;
-            const char* bytes = ":\n\n";
-            size_t n = 3;
+            ++probes;
             if (line_sent) {
                 if (*line_sent >= static_cast<int>(kHttpVersion.size())) return false;
-                bytes = kHttpVersion.data() + (*line_sent)++;
-                n = 1;
-            }
-            ++probes;
-            if (!send_all(fd, bytes, n)) return true;
+                if (!send_all(fd, kHttpVersion.data() + (*line_sent)++, 1)) return true;
+            } else if (!client.send_sse(":\n\n")) return true;
 
             // A reset takes a round trip. Wait only before starting the engine.
             return client_gone(fd, reset_wait_ms);
@@ -1108,18 +1128,30 @@ public:
         int fd,
         std::atomic<int>* active_prefills = &g_active_prefills,
         int pace_ms = env_pace_ms())
-        : fd_(fd), active_prefills_(active_prefills), pace_ms_(pace_ms) {}
+        : client_{fd}, active_prefills_(active_prefills), pace_ms_(pace_ms) {}
 
     SseTokenPacer(
         SendFn custom_send,
         std::atomic<int>* active_prefills = &g_active_prefills,
         int pace_ms = env_pace_ms())
-        : fd_(-1), custom_send_(std::move(custom_send)), active_prefills_(active_prefills), pace_ms_(pace_ms) {}
+        : custom_send_(std::move(custom_send)), active_prefills_(active_prefills), pace_ms_(pace_ms) {}
 
-    // Send a raw control frame without counting as a paced token event (e.g., SSE headers / message_start)
-    bool send_immediate(const std::string& payload) {
+    Client client() const { return client_; }
+
+    // Headers are plain even when the opening write includes the first event.
+    bool send_immediate(std::string_view payload) {
+        if (payload.substr(0, kChunkedHeaders.size()) == kChunkedHeaders) {
+            if (!send_all(client_.fd, kChunkedHeaders.data(), kChunkedHeaders.size())) return false;
+            client_.chunked = true;
+            payload.remove_prefix(kChunkedHeaders.size());
+        }
         if (payload.empty()) return true;
         return write_bytes(payload.data(), payload.size());
+    }
+
+    // A finish reason can be followed by usage. End the body after all events.
+    void finish() const {
+        if (client_.chunked && sent_terminal_) send_all(client_.fd, "0\r\n\r\n", 5);
     }
 
     // Zero overhead (0 ns) when active_prefills == 0, pace_ms == 0, Token 0 (immediate TTFT),
@@ -1131,6 +1163,7 @@ public:
             active_prefills_ == nullptr ||
             active_prefills_->load(std::memory_order_relaxed) <= 0) {
             const bool ok = write_bytes(payload.data(), payload.size());
+            if (is_terminal) sent_terminal_ = ok;
             if (idx == 0 && !is_terminal && pace_ms_ > 0 &&
                 active_prefills_ != nullptr &&
                 active_prefills_->load(std::memory_order_relaxed) > 0) {
@@ -1158,10 +1191,11 @@ public:
 private:
     bool write_bytes(const void* data, size_t n) {
         if (custom_send_) return custom_send_(data, n);
-        return send_all(fd_, data, n);
+        return client_.send_sse({static_cast<const char*>(data), n});
     }
 
-    int fd_ = -1;
+    Client client_{-1};
+    bool sent_terminal_ = false;
     SendFn custom_send_;
     std::atomic<int>* active_prefills_ = nullptr;
     int pace_ms_ = 4;
@@ -2442,7 +2476,7 @@ static NonStreamResult run_non_streaming(
             return 0;
         };
         res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
-                                        cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd, &res.line_sent);
+                                        cb, &sctx, mask_cb, mask_ctx, &res.stats, {client_fd}, &res.line_sent);
         if (res.rc < 0) return res;
         res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
         std::string raw = tok.decode(sctx.out_ids, true);
@@ -2503,7 +2537,7 @@ static NonStreamResult run_non_streaming(
     };
 
     res.rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &sp,
-                                    cb, &sctx, mask_cb, mask_ctx, &res.stats, client_fd, &res.line_sent);
+                                    cb, &sctx, mask_cb, mask_ctx, &res.stats, {client_fd}, &res.line_sent);
     if (res.rc < 0) return res;
     if (sctx.in_think && !sctx.think_buf.empty()) {
         sctx.reasoning += sctx.think_buf;
@@ -2635,6 +2669,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     size_t sp1 = req.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
     if (sp1 == std::string::npos || sp2 == std::string::npos) { ::close(cfd); return; }
+    const auto& shdr = req.compare(sp2 + 1, 8, "HTTP/1.1") == 0 ? kChunkedHeaders : kPlainHeaders;
     std::string method = req.substr(0, sp1);
     std::string path   = req.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qpos = path.find('?');
@@ -2795,9 +2830,6 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         if (g_stop.load() || client_gone(cfd)) { ::close(cfd); return; } // left while waiting for its turn
         if (rr.base.stream) {
             SseTokenPacer pacer(cfd);
-            std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                               "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-                               "Connection: close\r\n\r\n";
             if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
 
             std::string created_resp = build_responses_json(
@@ -2914,10 +2946,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             glm54_gen_stats_t st{};
             glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &rr.base.sp,
-                                                  cb, &sctx, mask_cb, fsm_session.get(), &st, cfd);
+                                                  cb, &sctx, mask_cb, fsm_session.get(), &st, pacer.client());
             if (rc < 0 && !sctx.client_gone) {
                 std::string err_ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), rr.base.sp.max_tokens) + "\n\n";
                 pacer.send_event(err_ev, true);
+                pacer.finish();
                 ::close(cfd);
                 return;
             }
@@ -2982,6 +3015,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     "event: response." + status + "\ndata: {\"type\":\"response." + status + "\",\"response\":" + final_json + "}\n\n";
                 pacer.send_event(done_evs, true);
             }
+            pacer.finish();
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
@@ -3043,9 +3077,6 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
         if (pr.stream) {
             SseTokenPacer pacer(cfd);
-            std::string shdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                               "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-                               "Connection: close\r\n\r\n";
             if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
 
             std::string start_ev =
@@ -3240,7 +3271,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
             glm54_gen_stats_t st{};
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
-                                                  cb, &sctx, nullptr, nullptr, &st, cfd);
+                                                  cb, &sctx, nullptr, nullptr, &st, pacer.client());
             if (rc < 0 && !sctx.client_gone) {
                 std::string ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\n";
                 pacer.send_event(ev, true);
@@ -3251,6 +3282,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     "}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 pacer.send_event(fin_ev, true);
             }
+            pacer.finish();
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, pr.enable_thinking, pr.text_only ? nullptr : &pr, pr.stop_sequences, nullptr, cfd);
@@ -3354,9 +3386,6 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
 
         const std::string cid = make_unique_id("chatcmpl-glm54-");
-        static constexpr char shdr[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                                       "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-                                       "Connection: close\r\n\r\n";
         // A zero-token text request only needs the tokenizer.
         if (pr.sp.max_tokens == 0) {
             const auto count = std::to_string(prompt_ids.size());
@@ -3366,8 +3395,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 "\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":" + count +
                 ",\"completion_tokens\":0,\"total_tokens\":" + count + "}}";
             if (pr.stream) {
-                const std::string frames = std::string(shdr) + "data: " + reply + "\n\ndata: [DONE]\n\n";
-                send_all(cfd, frames.data(), frames.size());
+                SseTokenPacer pacer(cfd);
+                if (pacer.send_immediate(shdr) && pacer.send_event("data: " + reply + "\n\ndata: [DONE]\n\n", true))
+                    pacer.finish();
             } else send_json(cfd, 200, "OK", reply);
             ::close(cfd);
             return;
@@ -3506,11 +3536,12 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             glm54_gen_stats_t st{};
             glm54_logit_mask_cb_t mask_cb = fsm_session ? &json_fsm::JsonFsmSession::capi_mask_cb : nullptr;
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &pr.sp,
-                                                  cb, &sctx, mask_cb, fsm_session.get(), &st, cfd);
+                                                  cb, &sctx, mask_cb, fsm_session.get(), &st, pacer.client());
             if (rc < 0 && !sctx.client_gone) {
                 const std::string ev = "data: " + engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens) + "\n\ndata: [DONE]\n\n";
                 pacer.send_event(ev, true);
             }
+            pacer.finish();
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
