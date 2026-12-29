@@ -112,6 +112,15 @@ void launch_local_argmax_f32(const float*, ArgmaxPair* out, int M, int, int, cud
     for (int m = 0; m < M && !words.empty(); ++m) out[m] = {1.0f, next_word(words[words.size() - M + m]), 0, 0};
 }
 
+// The drafter's INT4 layers put their input into a shared scratch first: M rows of K bytes, with a scale and a sum per 32 of them
+static void int4_input(const Int4ActScratch& sc, int M, int K) {
+    const size_t blocks = static_cast<size_t>(M) * (K / 32);
+    if (overruns(sc.d_x_i8, blocks * 32) || overruns(sc.d_x_sc, blocks * 4) || overruns(sc.d_x_sum, blocks * 4)) ++count.int4_inputs_outside;
+    count.int4_rows = std::max<long>(count.int4_rows, M);
+}
+void launch_int4g32_linear(const __nv_bfloat16*, const Int4G32Weight&, __nv_bfloat16*, Int4ActScratch& sc, int M, int, int K, cudaStream_t) { int4_input(sc, M, K); }
+void launch_int4g32_linear_f32_out(const __nv_bfloat16*, const Int4G32Weight&, float*, Int4ActScratch& sc, int M, int, int K, cudaStream_t) { int4_input(sc, M, K); }
+
 // Every fourth guess is wrong
 void launch_dfly_argmax_to_tok(const ArgmaxPair*, int, int32_t* prev, int32_t* out, cudaStream_t) {
     if (draft_word) { *prev = *out = draft_word(*prev); return; }

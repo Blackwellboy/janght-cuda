@@ -253,11 +253,11 @@ struct CertLmScratch {
     int32_t*    d_cand_cnt  = nullptr; // [16]
 };
 
-// Wave 6B Ultra-Fast DP4A INT4-g32 Drafter Activation Scratch (M <= 8, K <= 6144)
+// Wave 6B Ultra-Fast DP4A INT4-g32 Drafter Activation Scratch (M <= 8, K <= widest INT4 input of this rank)
 struct Int4ActScratch {
-    int8_t*  d_x_i8  = nullptr; // [8, 6144]
-    float*   d_x_sc  = nullptr; // [8, 192]
-    int32_t* d_x_sum = nullptr; // [8, 192] sum of 32 int8s per group (for biased-8 DP4A!)
+    int8_t*  d_x_i8  = nullptr; // [8, K]
+    float*   d_x_sc  = nullptr; // [8, K / 32]
+    int32_t* d_x_sum = nullptr; // [8, K / 32] sum of 32 int8s per group (for biased-8 DP4A!)
 };
 
 void quantize_bf16_to_int4g32_gpu(

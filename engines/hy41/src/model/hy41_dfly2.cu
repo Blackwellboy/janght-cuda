@@ -158,9 +158,11 @@ bool Hy41Engine::dfly2_init(std::string* err) {
     HY41_CUDA_CHECK(cudaHostAlloc(&dfly_ws_->h_draft_out, kDflyBlockSize * sizeof(int32_t), cudaHostAllocDefault));
     HY41_CUDA_CHECK(cudaHostAlloc(&dfly_ws_->h_conf, sizeof(float), cudaHostAllocDefault));
 
-    alloc(dfly_ws_->i4_sc.d_x_i8,  kDflyBlockSize * (2 * kHidden));
-    alloc(dfly_ws_->i4_sc.d_x_sc,  kDflyBlockSize * ((2 * kHidden) >> 5));
-    alloc(dfly_ws_->i4_sc.d_x_sum, kDflyBlockSize * ((2 * kHidden) >> 5));
+    // The widest input of an INT4 layer: on one Spark the drafter's MLP (9216) and o_proj (8192) are wider than 2 * kHidden.
+    const int i4_width = std::max({2 * kHidden, inter_loc, H_loc * kVHeadDim});
+    alloc(dfly_ws_->i4_sc.d_x_i8,  kDflyBlockSize * i4_width);
+    alloc(dfly_ws_->i4_sc.d_x_sc,  kDflyBlockSize * (i4_width >> 5));
+    alloc(dfly_ws_->i4_sc.d_x_sum, kDflyBlockSize * (i4_width >> 5));
     alloc(dfly_ws_->d_meta, 1);
     HY41_CUDA_CHECK(cudaHostAlloc(&dfly_ws_->h_meta, sizeof(kernels::DflyGraphMeta), cudaHostAllocDefault));
     (void)err;
