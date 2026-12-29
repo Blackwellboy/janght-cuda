@@ -320,6 +320,53 @@ struct LingTools {
     }
 };
 
+// A delimiter may be a special token or ordinary bytes inside an argument.
+// Keep the cursor across tokens and use the same rule on a complete reply.
+struct ToolCallEnd {
+    size_t pos;
+    enum Part { Start, Body, Key, NeedValue, Value, Json, String, Escape, Invalid } part = Start;
+
+    bool in_argument() const {
+        return part == Key || part == Value || part == String || part == Escape;
+    }
+
+    size_t scan(const std::string& text) {
+        while (pos < text.size()) {
+            char c = text[pos++];
+            if (part == Start) {
+                if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+                part = c == '{' ? Json : Body;
+            }
+            if (part == Escape) { part = String; continue; }
+            if (part == String) {
+                if (c == '\\') part = Escape;
+                if (c == '"') part = Json;
+                continue;
+            }
+            if (part == Json && c == '"') { part = String; continue; }
+            if (c != '>') continue;
+            auto ends = [&](const char* tag) {
+                size_t n = std::strlen(tag);
+                return pos >= n && text.compare(pos - n, n, tag) == 0;
+            };
+            if (part == Key) {
+                if (ends("</arg_key>")) part = NeedValue;
+            } else if (part == NeedValue) {
+                if (ends("<arg_value>")) part = Value;
+            } else if (part == Value) {
+                if (ends("</arg_value>")) part = Body;
+            } else if (part == Body && ends("<arg_key>")) {
+                part = Key;
+            } else if (part == Body && ends("<arg_value>")) {
+                part = Invalid; // no key, so the payload cannot safely become a call
+            } else if (part != Invalid && ends("</tool_call>")) {
+                return pos - 12;
+            }
+        }
+        return std::string::npos;
+    }
+};
+
 // Parse Ling-3.3 XML <tool_call>{name}\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
 // AND fallback JSON <tool_call>{"name":...,"arguments":...}</tool_call>
 static void parse_think_and_tools(
@@ -343,7 +390,7 @@ static void parse_think_and_tools(
         size_t s = rest.find("<tool_call>", pos);
         if (s == std::string::npos) { out_content += rest.substr(pos); break; }
         out_content += rest.substr(pos, s - pos);
-        size_t e = rest.find("</tool_call>", s + 11);
+        size_t e = ToolCallEnd{s + 11}.scan(rest);
         if (e == std::string::npos) { out_content += rest.substr(s); break; }
         std::string inner = rest.substr(s + 11, e - (s + 11));
         pos = e + 12;
@@ -1163,6 +1210,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     // before filtering special tokens or streaming its arguments as text.
     std::vector<ParsedToolCall> tools;
     std::string pending_call;
+    ToolCallEnd call_end{11}; // skip the opening <tool_call>
+    auto opens_thinking = [&](int32_t id) {
+        return id == kThinkOpenId && (pending_call.empty() || !call_end.in_argument());
+    };
     size_t call_text = 0; // start of the text after the last special token
     const bool chat_tools = !tools_json.empty() && (is_responses || is_anthropic || path == "/v1/chat/completions");
     bool thinking = enable_thinking;
@@ -1172,19 +1223,21 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     };
     auto read_chat_call = [&](int32_t id, std::string& text) {
         if (!chat_tools) return false;
-        if (id == kThinkOpenId || ends_thinking(id)) {
+        if (opens_thinking(id) || ends_thinking(id)) {
             thinking = id == kThinkOpenId;
             pending_call.clear();
             return false;
         }
         if (thinking || (pending_call.empty() && id != kToolCallOpenId)) return false;
-        if (tok.is_special(id) && id != kThinkCloseId) { // a closing token here is quoted text
+        if (pending_call.empty()) call_end = {11};
+        if (tok.is_special(id) && id != kThinkCloseId && !call_end.in_argument()) {
             pending_call += tok.decode_token(id);
             call_text = pending_call.size();
         } else {
             append_piece(pending_call, tok.decode_token(id), stop_strs, matched_stop, call_text);
             if (!matched_stop.empty()) pending_call.clear(); // an unfinished call is not reported
         }
+        if (call_end.scan(pending_call) == std::string::npos) return true;
         if (id == kToolCallCloseId) {
             std::string reasoning, content;
             if (spec.parallel || tools.empty()) {
@@ -1223,7 +1276,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             engine.generate(pids, sp, out_ids, &tm, [&](int32_t id) {
                 if (client_gone(fd)) { aborted_disconnect = true; return false; }
                 if (is_stop_token(id)) return true;
-                if (ends_thinking(id) || id == kThinkOpenId ||
+                if (ends_thinking(id) || opens_thinking(id) ||
                     (!thinking && pending_call.empty() && id == kToolCallOpenId)) finish(false);
                 const auto count = tools.size();
                 const bool quoted = id == kThinkCloseId && !ends_thinking(id);
