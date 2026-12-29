@@ -1,5 +1,6 @@
 """A quoted tag in one parameter must not cut off that parameter or the next."""
 import json
+import unittest
 
 from test_agent_apis import AgentApiTestCase, RecordingByteTokenizer, SPECIAL, front
 
@@ -79,3 +80,7 @@ class TestArgumentTags(AgentApiTestCase):
                 self.assertEqual(json.loads(args), ARGS)
             else:
                 self.assertEqual(json.loads(raw)["content"][0]["input"], ARGS)
+
+
+if __name__ == "__main__":
+    unittest.main()
