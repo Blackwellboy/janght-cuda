@@ -331,6 +331,7 @@ class MuseChannelParser:
 
         # Generation starts right after `<|start|>assistant`
         self.ended_turn = False
+        self.reasoning_tokens = 0
         self._state = "HEADER"
         self._channel = "text"  # "thinking" | "text" | "tool"
         self._recipient = "user"
@@ -464,6 +465,8 @@ class MuseChannelParser:
             return []
 
         if self._state == "BODY":
+            if self._channel == "thinking":
+                self.reasoning_tokens += 1
             delta = self._dec.push(token_id)
             return self._emit_body_text(delta)
 
@@ -2327,7 +2330,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     "input_tokens": prompt_n,
                     "input_tokens_details": {"cached_tokens": cached_n},
                     "output_tokens": comp_n,
-                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": parser.reasoning_tokens},
                     "total_tokens": prompt_n + comp_n,
                 },
             }
