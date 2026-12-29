@@ -166,6 +166,11 @@ def test_string_labels():
     # Only the record number has a fixed key. All label values are strings.
     params = {"type": "object", "properties": {"record": {"type": "integer"}},
               "additionalProperties": {"type": "string"}}
+    check_string_labels(params)
+    check_string_labels({"$ref": "#/$defs/Labels", "$defs": {"Labels": params}})
+
+
+def check_string_labels(params):
     tool = {"type": "function", "name": "set_labels", "parameters": params}
     ask = dict(ASK, input="Set the labels on record 7.", tools=[tool])
     args = {"record": 7, "code": "123", "ready": "false", "note": "null", "bins": "[1,2]"}
