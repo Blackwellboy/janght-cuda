@@ -20,8 +20,32 @@ def check_history(path, tool):
             before, after = [list(map(int, row.split())) for row in s.prompts_file.read_text().splitlines()]
             expected = reply if tools else [THINK_END, *b"OK", EOS]
             assert after[:len(before) + len(expected)] == before + expected, tools
-            s.post(path, dict(ask, reasoning_effort="no_think"))
+            for keep in (False, True, None):
+                s.post(path, dict(ask, reasoning_effort="high", chat_template_kwargs={"preserved_thinking": keep}))
+                retain = bool(tools) if keep is None else keep
+                expected = reply if retain else [THINK_END, *b"OK", EOS]
+                ids = list(map(int, s.prompts_file.read_text().splitlines()[-1].split()))
+                assert ids[:len(before) + len(expected)] == before + expected, (tools, keep)
+            s.post(path, dict(ask, reasoning_effort="no_think", chat_template_kwargs={"preserved_thinking": True}))
             assert "<think:opensource></think:opensource>OK" in s.prompts()[-1]
+
+
+def test_current_tool_call_keeps_thinking():
+    fn = {"name": "lookup", "parameters": {"type": "object"}}
+    call = {"id": "a", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "First"},
+        {"role": "assistant", "reasoning_content": "old", "content": "OK"},
+        {"role": "user", "content": "Check"},
+        {"role": "assistant", "reasoning_content": "current", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "a", "content": "Found"},
+    ]
+    with Server([EOS]) as s:
+        s.post("/v1/chat/completions", dict(messages=messages, tools=[{"type": "function", "function": fn}],
+                                           chat_template_kwargs={"preserved_thinking": False}))
+        prompt = s.prompts()[-1]
+        assert "<think:opensource></think:opensource>OK" in prompt
+        assert "<think:opensource>current</think:opensource>" in prompt
 
 
 def test_chat_history():
