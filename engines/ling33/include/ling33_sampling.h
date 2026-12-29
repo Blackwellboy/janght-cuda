@@ -29,14 +29,16 @@ inline void sampling_probs(const float* logits, int vocab, float temperature, in
     const float mx = *std::max_element(logits, logits + vocab);
     double sum = 0.0;
     for (int i = 0; i < vocab; ++i) {
-        probs[i] = std::exp((logits[i] - mx) * inv_t);
+        // If the reciprocal overflows, multiplying the best score's zero by infinity gives NaN.
+        const float delta = logits[i] - mx;
+        probs[i] = std::exp(std::isfinite(inv_t) ? delta * inv_t : delta / temperature);
         sum += probs[i];
     }
     const float inv_s = static_cast<float>(1.0 / sum);
     for (int i = 0; i < vocab; ++i) probs[i] *= inv_s;
 
     const bool cut_k = top_k > 0 && top_k < vocab;
-    if (!cut_k && top_p >= 0.9999f) return;
+    if (!cut_k && top_p >= 1.0f) return;
     std::vector<int32_t> idx(vocab);
     std::iota(idx.begin(), idx.end(), 0);
     const int keep = cut_k ? top_k : vocab;
