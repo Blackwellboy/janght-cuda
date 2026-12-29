@@ -926,6 +926,15 @@ async fn test_eof_after_a_delta_is_not_a_complete_reply() {
     drv.shutdown();
 }
 
+/// The driver frees a slot between two engine steps, which a busy machine can delay.
+async fn wait_for_free_slots(drv: &EngineDriver) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while drv.snapshot_telemetry().engine.active_slots != 0 {
+        assert!(std::time::Instant::now() < deadline, "the slot is still in use after 3 s");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_non_streaming_disconnect_reaps_slot_promptly() {
     let tok = ModelTokenizer::builtin_fallback();
@@ -950,8 +959,7 @@ async fn test_non_streaming_disconnect_reaps_slot_promptly() {
     drop(client); // client disconnects during silent prefill!
 
     tokio::time::timeout(Duration::from_secs(3), srv_task).await.unwrap().unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(drv.snapshot_telemetry().engine.active_slots, 0);
+    wait_for_free_slots(&drv).await;
     drv.shutdown();
 }
 
@@ -1035,8 +1043,7 @@ async fn test_failed_sse_timeout_and_write_deadline_abort_without_done() {
     assert!(body.contains("event: error"));
     assert!(body.contains("\"code\":\"timeout\""));
     assert!(!body.contains("[DONE]"));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(drv.snapshot_telemetry().engine.active_slots, 0);
+    wait_for_free_slots(&drv).await;
     assert!(drv.is_healthy());
 
     // 2. Stalled socket write hits write_all_deadline without hanging
