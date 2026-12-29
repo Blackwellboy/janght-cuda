@@ -18,7 +18,7 @@ use crate::http::{
 };
 use crate::json_fsm::BitmaskLruCache;
 use crate::params::completion_tail_cfg;
-use crate::template::ChatMessage;
+use crate::template::{ChatMessage, THINK_CLOSE};
 use crate::tokenizer::{ModelTokenizer, StreamingUtf8Decoder};
 use crate::vision::RawImageSource;
 use serde_json::Value;
@@ -238,9 +238,51 @@ impl GenError {
     }
 }
 
+// Count generated IDs before the same first closing tag that the DSML parser
+// uses. Encoding the rendered text again can merge tokens the model emitted.
+#[derive(Default)]
+struct ReasoningTokens {
+    active: bool,
+    count: usize,
+    matched: usize,
+    before_tag: usize,
+}
+
+impl ReasoningTokens {
+    fn new(active: bool) -> Self {
+        Self { active, ..Self::default() }
+    }
+
+    fn push(&mut self, tokenizer: &ModelTokenizer, id: i32) {
+        if !self.active {
+            return;
+        }
+        self.count += 1;
+        let Some((bytes, _)) = tokenizer.token_bytes(id) else { return };
+        let tag = THINK_CLOSE.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == tag[0] {
+                // The tag can span IDs, or start after reasoning in this ID.
+                self.before_tag = self.count - usize::from(i == 0);
+                self.matched = 1;
+            } else if b == tag[self.matched] {
+                self.matched += 1;
+                if self.matched == tag.len() {
+                    self.count = self.before_tag;
+                    self.active = false;
+                    return;
+                }
+            } else {
+                self.matched = 0;
+            }
+        }
+    }
+}
+
 pub struct CollectedGeneration {
     pub raw_text: String,
     pub completion_tokens: usize,
+    pub reasoning_tokens: usize,
     pub finish_reason_code: u8,
     pub matched_stop: Option<String>,
 }
@@ -267,6 +309,7 @@ pub async fn collect_generation<S: PeerDisconnectCheck>(
 
     let mut raw_text = String::new();
     let mut completion_tokens = 0usize;
+    let mut reasoning = ReasoningTokens::new(thinking_prefilled);
     let mut finish_reason_code: u8 = 0;
     let mut steps_seen = 0usize;
     let mut finished = false;
@@ -319,6 +362,7 @@ pub async fn collect_generation<S: PeerDisconnectCheck>(
                     let is_eos = ev.stop_reason == JANGHT_STOP_EOS || ev.token_id == eos_id;
                     completion_tokens += 1;
                     if !is_eos {
+                        reasoning.push(&state.tokenizer, ev.token_id);
                         token_delta.clear();
                         decoder.push_token(
                             &state.tokenizer,
@@ -365,6 +409,7 @@ pub async fn collect_generation<S: PeerDisconnectCheck>(
     Ok(CollectedGeneration {
         raw_text,
         completion_tokens,
+        reasoning_tokens: reasoning.count,
         finish_reason_code,
         matched_stop: stop_filter.matched_stop().map(|s| s.to_string()),
     })
