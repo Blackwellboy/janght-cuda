@@ -295,6 +295,22 @@ def _tools_disabled(body: Dict[str, Any]) -> bool:
     return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
 
 
+# The template has no word for a required call, so short prompts get a line that says it. The line is gone from
+# the next turn, and past its sliding window (2,048) the engine reuses a chat only when the next prompt continues
+# it exactly. In a longer chat the line would make every next turn read the whole chat again.
+REQUIRED_LINE_MAX_PROMPT = 2048
+
+
+def _must_call(body: Dict[str, Any]) -> bool:
+    choice = body.get("tool_choice")
+    if not isinstance(choice, dict):
+        return choice == "required"
+    if choice.get("type") == "allowed_tools":
+        subset = choice.get("allowed_tools", choice)
+        return isinstance(subset, dict) and subset.get("mode") == "required"
+    return choice.get("type") == "any" or (choice.get("type") in ("function", "tool") and _tool_name(choice) is not None)
+
+
 def _tool_name(tool: Any) -> Optional[str]:
     if isinstance(tool, dict):
         fn = tool.get("function", tool)
@@ -1329,6 +1345,7 @@ class MuseFrontendState:
         tools: Optional[List[Dict[str, Any]]] = None,
         reasoning_effort: Optional[str] = None,
         response_format: Optional[Dict[str, Any]] = None,
+        must_call: bool = False,
     ) -> List[int]:
         norm_msgs = [
             {**m, "role": self.developer_role} if m.get("role") == "developer" else m
@@ -1361,7 +1378,10 @@ class MuseFrontendState:
             bos = self.special_ids.get("bos")
             if bos is not None and (not ids or ids[0] != bos):
                 ids = [bos] + ids
-            return ids
+        if tools and must_call and len(ids) <= REQUIRED_LINE_MAX_PROMPT:
+            line = {"role": self.developer_role, "content": "You MUST call at least one tool in your next response."}
+            return self.render_chat_prompt(messages + [line], tools, reasoning_effort, response_format)
+        return ids
 
     def encode_raw(self, prompt: str) -> List[int]:
         with self.tok_lock:
@@ -1820,7 +1840,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         resp_fmt = body.get("response_format")
 
         try:
-            prompt_ids = self.state.render_chat_prompt(messages, tools=tools, reasoning_effort=effort, response_format=resp_fmt)
+            prompt_ids = self.state.render_chat_prompt(messages, tools=tools, reasoning_effort=effort, response_format=resp_fmt,
+                                                       must_call=_must_call(body))
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Chat template error: {exc}", "type": "invalid_request_error"}})
             return
@@ -2338,7 +2359,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
         try:
             prompt_ids = self.state.render_chat_prompt(
-                prompt_msgs, tools=oai_tools, reasoning_effort=effort, response_format=norm_rf
+                prompt_msgs, tools=oai_tools, reasoning_effort=effort, response_format=norm_rf, must_call=_must_call(body)
             )
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Chat template error: {exc}", "type": "invalid_request_error"}})
@@ -2680,7 +2701,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         oai_tools, restrict_names = _select_tools(body, oai_tools)
         tool_schemas = _extract_tool_schemas(oai_tools)
         try:
-            prompt_ids = self.state.render_chat_prompt(oai_msgs, tools=oai_tools, reasoning_effort=effort)
+            prompt_ids = self.state.render_chat_prompt(oai_msgs, tools=oai_tools, reasoning_effort=effort, must_call=_must_call(body))
         except Exception as exc:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
             return
