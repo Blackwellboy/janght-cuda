@@ -858,6 +858,8 @@ async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
         (json!("Be brief."), "Rule one.", "First turn"),
         (Value::Null, "Rule two.", "Second turn"),
         (json!("Be verbose."), "Rule three.", "Third turn"),
+        (json!(""), "Rule four.", "Fourth turn"),
+        (Value::Null, "Rule five.", "Fifth turn"),
     ];
     let mut prev = Value::Null;
     for (instructions, rule, text) in turns {
@@ -870,10 +872,12 @@ async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
         prev = serde_json::from_str::<Value>(&b).unwrap()["id"].clone();
     }
     let prompts: Vec<String> = backend.prompts.lock().unwrap().iter().map(|p| tok.decode(p)).collect();
-    let wants: [&[&str]; 3] = [
+    let wants: [&[&str]; 5] = [
         &["Be brief.", "Rule one.", "First turn"],
         &["Be brief.", "Rule one.", "First turn", "Rule two.", "Second turn"],
         &["Be verbose.", "Rule one.", "First turn", "Rule two.", "Second turn", "Rule three.", "Third turn"],
+        &["Rule one.", "First turn", "Rule three.", "Third turn", "Rule four.", "Fourth turn"],
+        &["Rule one.", "First turn", "Rule four.", "Fourth turn", "Rule five.", "Fifth turn"],
     ];
     for (prompt, want) in prompts.iter().zip(wants) {
         let at: Vec<Option<usize>> = want.iter().map(|w| prompt.find(w)).collect();
@@ -881,6 +885,9 @@ async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
     }
     assert!(!prompts[2].contains("Be brief."), "{}", prompts[2]);
     assert_eq!(prompts[1].matches("Be brief.").count(), 1);
+    for prompt in &prompts[3..] {
+        assert!(!prompt.contains("Be verbose."), "{prompt}");
+    }
     drv.shutdown();
 }
 
