@@ -18,6 +18,13 @@ def sampling(*asks):
     return [tuple(map(int, line.split())) for line in log.read_text().splitlines()]
 
 
+def test_seed():
+    large = 2**53 + 1
+    seeds = [large, 0, 17, 42.0, large - 1, 2**64 - 1, -1, large]
+    got = [seed for seed, _ in sampling({}, {"seed": None}, *({"seed": v} for v in seeds))]
+    assert got == [42, 42] + [v % 2**64 for v in seeds], got
+
+
 def test_top_k():
     assert [k for _, k in sampling({}, {"top_k": 1}, {"top_k": 40})] == [-1, 1, 40]
 
