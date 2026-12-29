@@ -19,6 +19,26 @@ def test_server():
         assert choice["message"]["reasoning_content"] == "123456" and choice["finish_reason"] == "length", choice
 
 
+def test_large_limits():
+    reply = [*b"answer", EOS]
+    cases = [({}, "answer", "stop"), ({"max_tokens": 2}, "an", "length"),
+             ({"max_tokens": 2**32}, "answer", "stop"),
+             ({"max_completion_tokens": 2**32 + 1}, "answer", "stop")]
+    with server(*[reply] * (len(cases) + 1)) as srv:
+        for limits, text, reason in cases:
+            body = dict(messages=[dict(role="user", content="Hi")], enable_thinking=False, **limits)
+            result = srv.request("/v1/chat/completions", body)
+            choice = result["choices"][0]
+            assert (choice["message"]["content"], choice["finish_reason"]) == (text, reason), (limits, choice)
+
+        # Only two tokens fit, regardless of the requested output limit.
+        result = srv.request("/v1/completions", dict(prompt="x" * (65536 - 2), max_tokens=2**32 + 1))
+        assert result["choices"][0]["text"] == "an"
+        assert result["choices"][0]["finish_reason"] == "length"
+        assert result["usage"]["total_tokens"] == 65536
+
+
 if __name__ == "__main__":
     test_engine()
     test_server()
+    test_large_limits()
