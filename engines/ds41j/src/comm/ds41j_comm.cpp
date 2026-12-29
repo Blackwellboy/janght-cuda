@@ -662,12 +662,13 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
     }
 }
 
-#ifdef DS41J_HAS_IBVERBS
 inline constexpr size_t kRoceSmallBytes    = 65536ULL;
 // Upper half of small slot 1: mailbox for decode-step control messages (see bcast_step). exchange_small keeps to the lower half.
 inline constexpr size_t kMboxOff = 32768ULL, kMboxEntry = 256ULL, kMboxEntries = 64ULL;
 struct MboxHead { uint64_t seq, tcp; uint32_t len, sum; };
 inline constexpr size_t kMboxPayload = kMboxEntry - sizeof(MboxHead);
+
+#ifdef DS41J_HAS_IBVERBS
 static uint32_t mbox_sum(const MboxHead& m, const uint8_t* p) {
     uint64_t v = 1469598103934665603ULL ^ m.seq; v *= 1099511628211ULL; v ^= m.tcp; v *= 1099511628211ULL; v ^= m.len; v *= 1099511628211ULL;
     for (uint32_t i = 0; i < m.len; ++i) { v ^= p[i]; v *= 1099511628211ULL; }
@@ -2605,17 +2606,17 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             }
         });
         ring_active_ = true;
-#else
-        if (err) *err = "RoceTp4 requires libibverbs (DS41J_HAS_IBVERBS)";
-        destroy();
-        return false;
-#endif
         impl_->guard.ready();
         std::printf("[ds41j_comm] Rank %d/4 RoceTp4 Switchless 2-Hop Ring READY (CW=%d + CCW=%d rails = %d00Gbps, ring=%d, %zu MiB x %d)\n",
                     rank_, impl_->tp4_cw_n, impl_->tp4_ccw_n, (impl_->tp4_cw_n + impl_->tp4_ccw_n) * 2,
                     (int)ring_active_, buf_bytes_ >> 20, kTp4Slots);
         std::fflush(stdout);
         return true;
+#else
+        if (err) *err = "RoceTp4 requires libibverbs (DS41J_HAS_IBVERBS)";
+        destroy();
+        return false;
+#endif
     }
 
     // Mode B: Multi-process 2x DGX Spark ConnectX-7 RoCEv2 (or TCP fallback)
@@ -3196,6 +3197,7 @@ bool DirectComm::mbox_send(const void* buf, size_t nbytes) {
 }
 
 bool DirectComm::mbox_take(void* buf, size_t nbytes) {
+#ifdef DS41J_HAS_IBVERBS
     const size_t off = kMboxOff + (mbox_seq_ % kMboxEntries) * kMboxEntry;
     const uint8_t* p = is_roce_tp4()
         ? (static_cast<const uint8_t*>(h_tp4_small_recv_[1][(rank_ == 3) ? kPeerCw : kPeerCcw]) + off)
@@ -3207,7 +3209,6 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
     std::memcpy(&m, e, sizeof(m));
     if (m.len != nbytes || m.len > kMboxPayload || m.sum != mbox_sum(m, e + sizeof(m))) return false;   // still being written
     if (m.tcp != ctrl_tcp_) return false;                                                                // an earlier TCP message comes first
-#ifdef DS41J_HAS_IBVERBS
     if (is_roce_tp4() && rank_ == 1) {
         if (ring_active_ && !ring_wait_idle()) return false;
         const size_t wlen = sizeof(m) + nbytes;
@@ -3216,10 +3217,12 @@ bool DirectComm::mbox_take(void* buf, size_t nbytes) {
             return false;
         }
     }
-#endif
     std::memcpy(buf, e + sizeof(m), nbytes);
     ++mbox_seq_;
     return true;
+#else
+    (void)buf; (void)nbytes; return false;
+#endif
 }
 
 bool DirectComm::send_step(uint32_t op) { return mbox_on() ? mbox_send(&op, sizeof(op)) : bcast_ctrl(&op, sizeof(op)); }
