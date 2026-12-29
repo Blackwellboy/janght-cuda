@@ -21,6 +21,22 @@ def test_defaults():
         assert (srv.path / "sampling").read_text().split()[0] == "0.75"
 
 
+def test_sampling_seed():
+    high = 1 << 63
+    seeds = [0, 37, high - 1, high, high + 1, 2**64 - 1]
+    body = {"messages": [{"role": "user", "content": "Hi"}], "temperature": 0.8}
+    with server(*[[*b"hi", EOS]] * (len(seeds) + 4)) as srv:
+        srv.request("/v1/chat/completions", body)
+        for seed in [*seeds, -1, 2**64, 1.5]:
+            srv.request("/v1/chat/completions", dict(body, seed=seed))
+        got = list(map(int, (srv.path / "seeds").read_text().split()))
+        assert got == [42, *seeds, 2**64 - 1, high - 1, 42]
+
+    with server([*b"hi", EOS], generation={"seed": high + 2, "temperature": 0.8}) as srv:
+        srv.request("/v1/completions", {"prompt": "Hello"})
+        assert int((srv.path / "seeds").read_text()) == high + 2
+
+
 def test_stream_usage():
     path = "/v1/chat/completions"
     body = {"messages": [{"role": "user", "content": "Hi"}], "enable_thinking": False}
@@ -58,4 +74,5 @@ def test_null_response_format_keeps_responses_text_format():
 if __name__ == "__main__":
     test_null_response_format_keeps_responses_text_format()
     test_defaults()
+    test_sampling_seed()
     test_stream_usage()

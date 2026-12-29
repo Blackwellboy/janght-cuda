@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -692,7 +693,12 @@ static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::v
     if (auto* v = j.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("top_p");       v && v->is_number()) sp.top_p = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("top_k");       v && v->is_int())    sp.top_k = static_cast<int>(v->int_val);
-    if (auto* v = j.find("seed");        v && v->is_int())    sp.seed  = static_cast<uint64_t>(v->int_val);
+    if (auto* v = j.find("seed"); v && v->is_int()) {
+        // The signed JSON value saturates above INT64_MAX. Read the original digits.
+        const auto& raw = v->str_val;
+        if (std::from_chars(raw.data(), raw.data() + raw.size(), sp.seed).ec != std::errc{})
+            sp.seed = static_cast<uint64_t>(v->int_val);
+    }
     // Keep large limits from wrapping before the prompt's remaining space is known.
     for (const char* key : {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
         if (auto* v = j.find(key); v && v->is_int())
