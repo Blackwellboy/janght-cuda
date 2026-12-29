@@ -1174,7 +1174,7 @@ static void handle_client(int cfd, ServerState& st) {
             prompt_msgs.push_back(ChatMessage{"system", resp_instructions, "", "", ""});
         }
         prompt_msgs.insert(prompt_msgs.end(), resp_clean_msgs.begin(), resp_clean_msgs.end());
-        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
+        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking, tools.required);
     } else {
         auto msgs = extract_messages(body);
         if (has_unknown_role(msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
@@ -1183,7 +1183,7 @@ static void handle_client(int cfd, ServerState& st) {
         if (is_anth && extract_json_text(body, "system", sys_top, 0, "\n") && !sys_top.empty()) {
             msgs.insert(msgs.begin(), ChatMessage{"system", sys_top, "", "", ""});
         }
-        prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
+        prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true, preserved_thinking, tools.required);
     }
 
     auto prompt_ids = st.tok.encode(prompt_str, false);
@@ -1203,7 +1203,7 @@ static void handle_client(int cfd, ServerState& st) {
     const double answer = requested > 1 ? 15 + std::min<double>(requested, st.engine.max_seq_len() / 4) : 0;
     if (is_resp && prompt_ids.size() + answer > st.engine.max_seq_len()) {
         for (auto& m : prompt_msgs) m.reasoning_content.clear();
-        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking);
+        prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking, tools.required);
         prompt_ids = st.tok.encode(prompt_str, false);
     }
     if (prompt_ids.empty()) prompt_ids.push_back(kBosTokId);

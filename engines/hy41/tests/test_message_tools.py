@@ -100,6 +100,7 @@ def test_blocks_and_choices():
                 assert "web_search" not in prompt and "bash" not in prompt and "input_schema" not in prompt
                 assert ('"lookup"' in prompt) == (mode["type"] in ("auto", "any"))
                 assert ('"ping"' in prompt) == (mode["type"] != "none")
+                assert ("You MUST call" in prompt) == (mode["type"] in ("any", "tool"))
 
 
 def test_server_tools():

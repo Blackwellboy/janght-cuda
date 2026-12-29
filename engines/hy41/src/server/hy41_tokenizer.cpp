@@ -584,7 +584,7 @@ std::string Hy41Tokenizer::apply_chat_template(
     const std::string& reasoning_effort,
     const std::string& tools_json,
     bool add_generation_prompt,
-    std::optional<bool> preserved_thinking) const
+    std::optional<bool> preserved_thinking, bool require_tool) const
 {
     const std::string hy_start  = "<\xef\xbd\x9chy_start:opensource\xef\xbd\x9c>";
     const std::string hy_mid    = "<\xef\xbd\x9chy_middle:opensource\xef\xbd\x9c>";
@@ -603,8 +603,11 @@ std::string Hy41Tokenizer::apply_chat_template(
     // a single envelope, even when several functions are requested.
     auto tools_prompt = [&] {
         if (tools_json.empty()) return;
-        s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-             "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        s += "# Tools\n\n";
+        // The template has no word for a required call. This line is the one glm54 uses.
+        s += require_tool ? "You MUST call at least one tool in your next response.\n\n"
+                          : "You may call one or more functions to assist with the user query.\n\n";
+        s += "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
              + tools_json + "\n</tools>\n\n"
              "For function call returns, you should first print <tool_calls:opensource>\n"
              "For each function call, you should return object like:\n"

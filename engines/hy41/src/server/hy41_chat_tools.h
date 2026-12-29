@@ -29,6 +29,7 @@ struct ChatTools {
     std::unordered_map<std::string, Value> offered;
     std::string signatures, response_functions, response_choice;
     bool parallel = true;
+    bool required = false; // the next reply must call a tool
     bool restrict_names = false;
 
     bool active() const { return !offered.empty(); }
@@ -37,19 +38,24 @@ struct ChatTools {
         Value mode;
         if (!choice.empty() && !json_fsm::parse_json(choice, mode)) return "Invalid tool_choice";
         if (responses) response_choice = mode.is_null() ? "\"auto\"" : mode.to_json_literal();
-        bool required = false, skipped = false;
+        bool skipped = false;
         std::string named;
         std::unordered_set<std::string> allowed;
         const auto* kind = mode.find("type");
-        if (responses && kind && kind->str_val == "allowed_tools") {
-            const auto* subset = mode.find("tools");
+        if (kind && kind->str_val == "allowed_tools") {
+            // Chat wraps the list in allowed_tools and each name in function.
+            const auto* selection = responses ? &mode : mode.find("allowed_tools");
+            const auto* subset = selection ? selection->find("tools") : nullptr;
             if (!subset || !subset->is_array()) return "allowed_tools needs a tools list";
             for (const auto& item : subset->arr_val) {
                 const auto* type = item.find("type");
-                const auto* name = item.find("name");
+                const auto* fn = responses ? &item : item.find("function");
+                const auto* name = fn ? fn->find("name") : nullptr;
                 if (type && type->str_val == "function" && name && name->is_string()) allowed.insert(name->str_val);
             }
             if (allowed.empty()) return {}; // only built-in or custom tools
+            const auto* how = selection->find("mode");
+            required = how && how->str_val == "required";
         } else if (mode.is_object()) {
             const auto* type = mode.find("type");
             if (responses && type && type->str_val != "function") return {}; // hosted or custom tool
@@ -120,6 +126,7 @@ struct ChatTools {
         } else if (!kind.empty() && kind != "auto" && kind != "any") {
             return "Expected tool_choice auto, any, tool or none";
         }
+        required = !named.empty() || kind == "any";
         restrict_names = !named.empty();
         if (!json_fsm::parse_json(raw, list)) return "Invalid tools";
         for (const auto& tool : list.arr_val) {
