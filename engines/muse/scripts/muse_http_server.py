@@ -2054,6 +2054,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         stops_raw = body.get("stop")
         stops = [stops_raw] if isinstance(stops_raw, str) else (list(stops_raw) if isinstance(stops_raw, list) else [])
         stream = bool(body.get("stream", False))
+        options = body.get("stream_options")
+        include_usage = isinstance(options, dict) and options.get("include_usage") is True
         model_id = body.get("model") or self.state.model_name
         req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
         created = int(time.time())
@@ -2081,6 +2083,10 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             }
             if stream:
                 self._begin_sse()
+                if include_usage:
+                    usage = reply.pop("usage")
+                    self._write_sse(reply)
+                    reply = dict(reply, choices=[], usage=usage)
                 self._write_sse(reply)
                 self._write_sse("[DONE]")
             else:
@@ -2088,6 +2094,16 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return
         payload = self._build_backend_payload(prompt_ids, body, default_max=512)
         eos_set = {x for x in (self.state.special_ids.get("eot"), self.state.special_ids.get("eos")) if x is not None}
+
+        def usage_counts() -> Dict[str, Any]:
+            prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
+            comp_n = int(stats.get("completion_tokens", tok_count))
+            return {
+                "prompt_tokens": prompt_n,
+                "completion_tokens": comp_n,
+                "total_tokens": prompt_n + comp_n,
+                "prompt_tokens_details": {"cached_tokens": int(stats.get("cached_tokens", 0))},
+            }
 
         dec = IncrementalTextDecoder(self.state.tokenizer)
         stats: Dict[str, Any] = {}
@@ -2135,9 +2151,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             full_text = "".join(pieces)
             if stops:
                 full_text, _ = _trim_stop_sequence(full_text, stops)
-            prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
-            cached_n = int(stats.get("cached_tokens", 0))
-            comp_n = int(stats.get("completion_tokens", tok_count))
             self._send_json(
                 200,
                 {
@@ -2153,12 +2166,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                             "finish_reason": finish_reason(),
                         }
                     ],
-                    "usage": {
-                        "prompt_tokens": prompt_n,
-                        "completion_tokens": comp_n,
-                        "total_tokens": prompt_n + comp_n,
-                        "prompt_tokens_details": {"cached_tokens": cached_n},
-                    },
+                    "usage": usage_counts(),
                 },
             )
             return
@@ -2234,6 +2242,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 "choices": [{"text": "", "index": 0, "finish_reason": finish_reason()}],
             }
         )
+        if include_usage:
+            self._write_sse({
+                "id": req_id, "object": "text_completion", "created": created, "model": model_id,
+                "choices": [], "usage": usage_counts(),
+            })
         self._write_sse("[DONE]")
 
     # ------------------------------------------------------------------------
