@@ -2786,6 +2786,13 @@ bool Hy41Engine::generate(
     };
     TokenPenalties penalties(params.repetition_penalty, params.presence_penalty, params.frequency_penalty, prompt_ids);
     int32_t next_tok = 0;
+    // The model sometimes quotes the end of a tool call in its thought and stops there, with no answer yet.
+    bool in_thought = params.thought_end >= 0;
+    auto end_thought = [&](int32_t tok) {
+        if (in_thought && tok == kEosTokId) tok = params.thought_end;
+        if (tok == params.thought_end) in_thought = false;
+        return tok;
+    };
 
     // 2. Chunked Prefill
     const auto t_pf0 = std::chrono::steady_clock::now();
@@ -2808,6 +2815,7 @@ bool Hy41Engine::generate(
         sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
         if (has_pen) penalties.note(next_tok);
     }
+    next_tok = end_thought(next_tok);
     const auto t_pf1 = std::chrono::steady_clock::now();
 
     auto is_stop = [&](int32_t tok) {
@@ -2847,6 +2855,7 @@ bool Hy41Engine::generate(
                 sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
                 if (has_pen) penalties.note(next_tok);
             }
+            next_tok = end_thought(next_tok);
             out_ids.push_back(next_tok);
             if ((on_token && !on_token(next_tok)) || is_stop(next_tok)) break;
         } else {
@@ -2921,6 +2930,11 @@ bool Hy41Engine::generate(
                 if (has_pen) penalties.note(bonus_tok);
                 if (has_mask) out_ids.resize(out_ids.size() - accepted); // emitted below
             }
+            for (int j = 0; in_thought && j < accepted; ++j) {
+                if (draft_toks[j] == kEosTokId) { accepted = j; bonus_tok = kEosTokId; } // take it back from the KV cache too
+                else end_thought(draft_toks[j]);
+            }
+            bonus_tok = end_thought(bonus_tok);
 
             if (used_sam) {
                 if (accepted < 4) sam_min_match = std::min(14, sam_min_match + 2);

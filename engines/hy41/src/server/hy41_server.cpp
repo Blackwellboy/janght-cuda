@@ -1246,6 +1246,7 @@ static void handle_client(int cfd, ServerState& st) {
     }
 
     const bool thinking = !is_comp && reasoning_effort != "no_think"; // prompt ends in <think:opensource>
+    if (thinking) sp.thought_end = st.tok.token_to_id("</think:opensource>");
 
     // Attach JSON Schema FSM logit mask only when requested (0 ns overhead otherwise!)
     std::shared_ptr<json_fsm::JsonSchemaConstrainedSession> fsm_session;

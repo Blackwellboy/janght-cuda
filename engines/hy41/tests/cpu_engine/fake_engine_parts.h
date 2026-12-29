@@ -25,4 +25,5 @@ inline int32_t next_word(int32_t w) { return 1000 + (w * 31 + 7) % 50000; }
 extern std::function<void(const int32_t* text, int n, float* logits, int vocab)> target_logits;
 extern std::function<void(int slot, float* logits, int vocab)> draft_logits;
 extern std::function<int32_t(int32_t prev)> draft_word;
+extern std::function<int32_t(int32_t last)> best_word; // the target's greedy word where no logits are fetched
 } // namespace fake

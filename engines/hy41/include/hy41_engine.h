@@ -58,6 +58,7 @@ struct SamplingParams {
     float    repetition_penalty = 1.0f; // 0.01 to 100; 1 = off
     float    presence_penalty   = 0.0f;
     float    frequency_penalty  = 0.0f;
+    int32_t  thought_end = -1; // >= 0: the reply starts inside a thought, which this token ends. An EOS in there ends only the thought.
     std::function<bool()> cancel_prefill; // checked by rank 0 between completed chunks
 };
 
