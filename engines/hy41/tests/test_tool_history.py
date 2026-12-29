@@ -85,6 +85,10 @@ def test_chat_thinking_field():
                     turn[name] = "plan"
                     s.post("/v1/chat/completions", dict(messages=[ASK, turn, follow], tools=[tool]))
                     assert s.prompts()[-1].count("plan") == 1
+                    # An empty pair holds no thought, so the field counts.
+                    turn["content"] = turn["content"].replace(">plan<", "><")
+                    s.post("/v1/chat/completions", dict(messages=[ASK, turn, follow], tools=[tool]))
+                    assert s.prompts()[-1].count("plan") == 1
             for text in ("<thinker>visible</thinker>", "<thinking>visible</thinking>", "<think>open"):
                 # Other text, even with a similar tag, doesn't replace the thought.
                 turn = dict(answer, role="assistant", thinking="plan", content=text)

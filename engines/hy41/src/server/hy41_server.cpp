@@ -338,9 +338,13 @@ static bool has_unknown_role(const std::vector<ChatMessage>& msgs) {
 static bool starts_with_thought(const std::string& text) {
     const size_t open = text.find_first_not_of(" \t\r\n");
     if (open == std::string::npos) return false;
-    for (const std::string tag : {"think>", "think:opensource>"})
-        if (text.compare(open, tag.size() + 1, "<" + tag) == 0 && text.find("</" + tag, open) != std::string::npos)
+    for (const std::string tag : {"think>", "think:opensource>"}) {
+        const size_t end = text.find("</" + tag, open);
+        // An empty pair holds no thought.
+        if (text.compare(open, tag.size() + 1, "<" + tag) == 0 && end != std::string::npos &&
+            text.find_first_not_of(" \t\r\n", open + tag.size() + 1) != end)
             return true;
+    }
     return false;
 }
 
