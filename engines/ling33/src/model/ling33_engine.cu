@@ -589,6 +589,89 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
             std::vector<float> logits_one(kVocab);
             std::vector<float> batch_logits;
 
+            // Multi-Slot Lockstep Continuous Batching Step (B in 1..max_batch_size_!)
+            auto step_active = [&]() {
+                const int B = static_cast<int>(active.size());
+                int32_t slot_ids[16]{};
+                int32_t step_toks[16]{};
+                int32_t greedy_toks[16]{};
+                bool any_logits = false;
+                for (int b = 0; b < B; ++b) {
+                    active[b]->batched_ever = true;
+                    slot_ids[b]  = active[b]->slot;
+                    step_toks[b] = active[b]->last_tok;
+                    if (active[b]->need_host_logits) any_logits = true;
+                    if (active[b]->slot == 0) {
+                        // Invalidate solo live-prefix match because slot 0 moved without DSpark taps
+                        live_last_logits_len_ = -1;
+                    }
+                }
+                if (any_logits && batch_logits.size() < static_cast<size_t>(B) * kVocab) {
+                    batch_logits.resize(static_cast<size_t>(B) * kVocab);
+                }
+                if (comm_.is_distributed()) {
+                    SmallStepMsg msg{};
+                    msg.op = kOpForwardBatch;
+                    msg.a0 = B;
+                    msg.a3 = (any_logits ? 1 : 0) | 2;
+                    for (int b = 0; b < B; ++b) {
+                        msg.toks[b]     = step_toks[b];
+                        msg.toks[8 + b] = slot_ids[b];
+                    }
+                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                }
+                forward_batch_step(slot_ids, step_toks, B, any_logits ? batch_logits.data() : nullptr, greedy_toks);
+
+                std::vector<std::shared_ptr<BatchJob>> still_active;
+                still_active.reserve(active.size());
+                for (int b = 0; b < B; ++b) {
+                    auto& j = *active[b];
+                    int32_t next_tok = j.need_host_logits
+                        ? pick_for_job(j, batch_logits.data() + static_cast<size_t>(b) * kVocab)
+                        : greedy_toks[b];
+                    j.out_ids.push_back(next_tok);
+                    j.penalties->note(next_tok);
+                    j.last_tok = next_tok;
+                    const bool st = is_stopped_job(j, next_tok);
+                    if (!st) push_tok(j, next_tok);
+                    const bool full = slot_seq_len_[j.slot] + 1 >= slot_max_ctx_[j.slot];
+                    if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens ||
+                        (full && slot_max_ctx_[j.slot] >= cfg_.max_seq_len)) {
+                        finish_job(j, true, slot_busy);
+                    } else if (full) {
+                        move_to_slot0(active[b]);
+                    } else {
+                        still_active.push_back(active[b]);
+                    }
+                }
+                active.swap(still_active);
+            };
+            // The other chats keep writing while long prompts are read: after 2,048 words at most, also from
+            // several reads in a row, they get about 15% of that time.
+            int words_read = 0; // since the others last wrote
+            std::chrono::steady_clock::duration read_time{};
+            auto read_in_pieces = [&](int beg, int end, auto&& read) {
+                constexpr int kPiece = 2048;
+                while (beg < end) {
+                    const int n = active.empty() ? end - beg : std::min(end - beg, kPiece);
+                    if (!active.empty() && words_read + n > kPiece) {
+                        const auto t = std::chrono::steady_clock::now();
+                        do step_active();
+                        while (!active.empty() && (std::chrono::steady_clock::now() - t) * 6 < read_time);
+                        words_read = 0;
+                        read_time = {};
+                        continue; // they may all be done now
+                    }
+                    const auto t = std::chrono::steady_clock::now();
+                    read(beg, beg + n);
+                    beg += n;
+                    if (!active.empty()) {
+                        words_read += n;
+                        read_time += std::chrono::steady_clock::now() - t;
+                    }
+                }
+            };
+
             while (true) {
                 // 1. Wait for work when idle
                 if (active.empty()) {
@@ -644,6 +727,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     }
 
                     // Prefill admitted jobs
+                    words_read = 0;
+                    read_time = {};
                     for (auto& j : to_admit) {
                         if (j->cancelled.load()) {
                             if (!j->moved_prompt) j->t_dec_start = j->t_start;
@@ -729,14 +814,14 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                             const auto sys_it = std::find(j->prompt_ids.begin(), j->prompt_ids.end(), kEosTokId);
                             const int sys_end = (sys_it == j->prompt_ids.end()) ? 0 : static_cast<int>(sys_it - j->prompt_ids.begin()) + 1;
                             if (can_save && sys_end - matched >= 512 && plen - sys_end >= 1) {
-                                read_to_s0(sys_end, false);
+                                read_in_pieces(seq_len_, sys_end, [&](int, int end) { read_to_s0(end, false); });
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
                                     comm_.bcast_ctrl(&msg, sizeof(msg));
                                 }
                                 save_checkpoint_current(nullptr);
                             }
-                            if (to_pf > 0) read_to_s0(plen, want_logits);
+                            if (to_pf > 0) read_in_pieces(seq_len_, plen, [&](int, int end) { read_to_s0(end, want_logits && end == plen); });
                             j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
                             if (save_prompt) {
                                 if (comm_.is_distributed()) {
@@ -794,18 +879,22 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                                 matched = 0;
                             }
                             const int to_pf = plen - matched;
-                            if (to_pf > 0) {
+                            auto read_to_slot = [&](int beg, int end) {
+                                const int n = end - beg;
+                                const bool last = end == plen;
+                                const bool with_logits = last && j->need_host_logits;
+                                const int32_t* toks = j->prompt_ids.data() + beg;
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{};
-                                    msg.op = kOpSlotPrefill; msg.a0 = to_pf; msg.a1 = s;
-                                    msg.a3 = (j->need_host_logits ? 1 : 0) | 2;
-                                    if (to_pf <= 16) std::memcpy(msg.toks, j->prompt_ids.data() + matched, static_cast<size_t>(to_pf) * 4);
+                                    msg.op = kOpSlotPrefill; msg.a0 = n; msg.a1 = s;
+                                    msg.a3 = (with_logits ? 1 : 0) | (last ? 2 : 0);
+                                    if (n <= 16) std::memcpy(msg.toks, toks, static_cast<size_t>(n) * 4);
                                     comm_.bcast_ctrl(&msg, sizeof(msg));
-                                    if (to_pf > 16) comm_.bcast_ctrl(const_cast<int32_t*>(j->prompt_ids.data() + matched), static_cast<size_t>(to_pf) * 4);
+                                    if (n > 16) comm_.bcast_ctrl(const_cast<int32_t*>(toks), static_cast<size_t>(n) * 4);
                                 }
-                                prefill_slot(s, j->prompt_ids.data() + matched, to_pf,
-                                             j->need_host_logits ? logits_one.data() : nullptr, &first_tok);
-                            }
+                                prefill_slot(s, toks, n, with_logits ? logits_one.data() : nullptr, last ? &first_tok : nullptr);
+                            };
+                            if (to_pf > 0) read_in_pieces(matched, plen, read_to_slot);
                             j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
                         }
 
@@ -1001,61 +1090,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                     continue;
                 }
 
-                // 3B. Multi-Slot Lockstep Continuous Batching Step (B in 1..max_batch_size_!)
-                const int B = static_cast<int>(active.size());
-                int32_t slot_ids[16]{};
-                int32_t step_toks[16]{};
-                int32_t greedy_toks[16]{};
-                bool any_logits = false;
-                for (int b = 0; b < B; ++b) {
-                    active[b]->batched_ever = true;
-                    slot_ids[b]  = active[b]->slot;
-                    step_toks[b] = active[b]->last_tok;
-                    if (active[b]->need_host_logits) any_logits = true;
-                    if (active[b]->slot == 0) {
-                        // Invalidate solo live-prefix match because slot 0 moved without DSpark taps
-                        live_last_logits_len_ = -1;
-                    }
-                }
-                if (any_logits && batch_logits.size() < static_cast<size_t>(B) * kVocab) {
-                    batch_logits.resize(static_cast<size_t>(B) * kVocab);
-                }
-                if (comm_.is_distributed()) {
-                    SmallStepMsg msg{};
-                    msg.op = kOpForwardBatch;
-                    msg.a0 = B;
-                    msg.a3 = (any_logits ? 1 : 0) | 2;
-                    for (int b = 0; b < B; ++b) {
-                        msg.toks[b]     = step_toks[b];
-                        msg.toks[8 + b] = slot_ids[b];
-                    }
-                    comm_.bcast_ctrl(&msg, sizeof(msg));
-                }
-                forward_batch_step(slot_ids, step_toks, B, any_logits ? batch_logits.data() : nullptr, greedy_toks);
-
-                std::vector<std::shared_ptr<BatchJob>> still_active;
-                still_active.reserve(active.size());
-                for (int b = 0; b < B; ++b) {
-                    auto& j = *active[b];
-                    int32_t next_tok = j.need_host_logits
-                        ? pick_for_job(j, batch_logits.data() + static_cast<size_t>(b) * kVocab)
-                        : greedy_toks[b];
-                    j.out_ids.push_back(next_tok);
-                    j.penalties->note(next_tok);
-                    j.last_tok = next_tok;
-                    const bool st = is_stopped_job(j, next_tok);
-                    if (!st) push_tok(j, next_tok);
-                    const bool full = slot_seq_len_[j.slot] + 1 >= slot_max_ctx_[j.slot];
-                    if (st || j.cancelled.load() || static_cast<int>(j.out_ids.size()) >= j.params.max_tokens ||
-                        (full && slot_max_ctx_[j.slot] >= cfg_.max_seq_len)) {
-                        finish_job(j, true, slot_busy);
-                    } else if (full) {
-                        move_to_slot0(active[b]);
-                    } else {
-                        still_active.push_back(active[b]);
-                    }
-                }
-                active.swap(still_active);
+                // 3B. Several chats: one word for each
+                step_active();
             }
         });
     }
