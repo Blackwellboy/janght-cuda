@@ -84,6 +84,7 @@ def server(*replies, merges=(), generation=None, separate_tokenizer=False):
         proc = subprocess.Popen([build(), "--pack", path, *args, "--host", host, "--port", str(port), "--sse-pace-ms", "0"])
         try:
             srv = Server(path, port)
+            srv.proc = proc
             for _ in range(100):
                 try:
                     srv.request("/health")

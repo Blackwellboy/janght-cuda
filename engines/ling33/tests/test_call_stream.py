@@ -1,4 +1,5 @@
 """While a call is collected, stop strings, a client that leaves and quiet streams still count."""
+import http.client
 import json
 import socket
 import time
@@ -67,11 +68,34 @@ def test_quiet_stream():
     with server(*(ids for _, ids in cases)) as srv:
         for route, _ in cases:
             with post(srv, route, dict(ROUTES[route], stream=True, enable_thinking=True)) as sock:
-                data = b"".join(iter(lambda: sock.recv(65536), b""))
+                with http.client.HTTPResponse(sock) as r:
+                    r.begin()
+                    data = r.read()
             assert data.split(b"\n\n").count(b":") >= 6, (route, "sent nothing for 64 tokens", data)
 
 
+def test_shutdown_mid_stream():
+    cases = {"completions": {"prompt": "Hi"}, "chat/completions": MSG, "messages": MSG, "responses": {"input": "Hi"}}
+    for route, body in [*cases.items(), *ROUTES.items()]:
+        with server([*b"Hi", -3000, *b" there", EOS]) as srv:
+            with post(srv, route, dict(body, stream=True, enable_thinking=False)) as sock, http.client.HTTPResponse(sock) as r:
+                r.begin()
+                assert r.status == 200
+                while True:
+                    line = r.readline()
+                    assert line, route
+                    if b'"H"' in line:
+                        break
+                srv.proc.terminate()
+                try:
+                    r.read()
+                except http.client.IncompleteRead:
+                    continue
+                raise AssertionError(f"{route} accepted a partial reply")
+
+
 if __name__ == "__main__":
+    test_shutdown_mid_stream()
     test_stop_in_call()
     test_client_leaves_during_call()
     test_quiet_stream()
