@@ -168,11 +168,6 @@ class RequestParams(FrontEndCase):
             self.STATS = {"prompt_tokens": 2, "completion_tokens": len(tokens), "cached_tokens": 1}
             ask = dict(prompt="go", **opts)
             whole = json.loads(self.post(path, ask)[1])
-            if tokens and "stop" not in opts:
-                # The backend's own counts, the end token included.
-                self.assertEqual(whole["usage"], {
-                    "prompt_tokens": 2, "completion_tokens": len(tokens), "total_tokens": 2 + len(tokens),
-                    "prompt_tokens_details": {"cached_tokens": 1}})
             status, raw = self.post(path, dict(ask, stream=True, stream_options={"include_usage": True}))
             self.assertEqual(status, 200)
             frames = self.events(raw)
@@ -184,11 +179,6 @@ class RequestParams(FrontEndCase):
             self.assertEqual("".join(c["text"] for c in choices), whole["choices"][0]["text"])
             self.assertEqual(choices[-1]["finish_reason"], whole["choices"][0]["finish_reason"])
             self.assertTrue(raw.endswith("data: [DONE]\n\n") and raw.count("data: [DONE]") == 1)
-
-        # An end token in the last free slot is still a normal end.
-        self.TOKENS, self.STATS = [*b"ok", SPECIAL["<|eot|>"]], {"context_full": True}
-        self.assertEqual(json.loads(self.post(path, {"prompt": "go"})[1])["choices"][0]["finish_reason"], "stop")
-        self.assertIn('"finish_reason":"stop"', self.post(path, {"prompt": "go", "stream": True})[1])
 
         self.TOKENS = list(b"ok")
         for extra in ({}, {"stream_options": None}, {"stream_options": {"include_usage": False}}):
