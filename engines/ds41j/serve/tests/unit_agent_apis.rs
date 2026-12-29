@@ -169,6 +169,31 @@ fn test_parse_response_format_chat_and_responses() {
     assert!(!JsonFsm::new(s2).validates_full(r#"{"ok":"yes"}"#));
 }
 
+#[test]
+fn test_required_dictionary_key_uses_additional_properties() {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {"unit": {"type": "string"}},
+        "required": ["unit", "total"],
+        "additionalProperties": {"type": "integer"}
+    });
+    let req = json!({"response_format": {"type": "json_schema",
+        "json_schema": {"name": "counts", "schema": schema}}});
+    let compiled = parse_response_format(req.as_object().unwrap()).unwrap().unwrap();
+    let mut fsm = JsonFsm::new(compiled);
+    assert!(fsm.validates_full(r#"{"unit":"boxes","total":12,"spare":2}"#));
+    assert!(!fsm.validates_full(r#"{"unit":"boxes","spare":2}"#));
+    assert!(!fsm.validates_full(r#"{"unit":"boxes","total":12,"spare":false}"#));
+    assert!(fsm.advance_bytes(br#"{"unit":"boxes","#));
+    assert!(fsm.can_advance_bytes(br#""total":12}"#));
+    assert!(!fsm.can_advance_bytes(br#""total":"12"}"#));
+    assert!(!fsm.can_advance_bytes(br#""total":null}"#));
+
+    schema["additionalProperties"] = json!(true);
+    assert!(JsonFsm::new(CompiledSchema::compile(&schema).unwrap())
+        .validates_full(r#"{"unit":"boxes","total":null}"#));
+}
+
 struct RecordingBackend {
     tok: Arc<ModelTokenizer>,
     prompts: Mutex<Vec<Vec<i32>>>,
