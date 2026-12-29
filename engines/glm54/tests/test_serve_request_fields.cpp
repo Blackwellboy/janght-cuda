@@ -210,6 +210,9 @@ int main() {
                    msg + R"(},{"role":"user","content":"more"}]})");
         CHECK(has(p, "<|user|>go<|assistant|><think>plan</think>answer<|user|>more"), "history: %s", p.c_str());
     }
+    p = prompt(R"({"messages":[{"role":"assistant","thinking":"plan","content":"\n <think>plan</think>answer"},
+                 {"role":"user","content":"more"}]})");
+    CHECK(has(p, "plan") && p.find("plan") == p.rfind("plan"), "thought sent twice after blank space: %s", p.c_str());
     p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},
                  {"type":"text","text":"answer"}]},{"role":"user","content":"more"}]})", "/v1/messages");
     CHECK(has(p, "<|assistant|><think>plan</think>answer<|user|>more"), "thinking block: %s", p.c_str());

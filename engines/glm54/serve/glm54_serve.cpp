@@ -1651,10 +1651,12 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 // A later tag can be part of the answer and stays visible.
                 if (cm.role == "assistant" && !cm.reasoning_parsed) {
                     const size_t close = cm.content.find("</think>");
-                    if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
+                    const size_t open = cm.content.find_first_not_of(" \t\r\n");
+                    const bool tagged = close != std::string::npos && cm.content.compare(open, 7, "<think>") == 0;
+                    if (tagged && open == 0) {
                         cm.reasoning = cm.content.substr(7, close - 7);
                         cm.content.erase(0, close + 8);
-                    } else {
+                    } else if (!tagged) {
                         cm.reasoning = thinking.empty() ? std::move(reasoning) : std::move(thinking);
                     }
                     cm.reasoning_parsed = true;
