@@ -410,6 +410,44 @@ async fn test_chat_keeps_reasoning_when_reasoning_content_is_null() {
 }
 
 #[tokio::test]
+async fn test_chat_thinking_on_a_tool_call() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "Done.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let mut req = json!({"tools":[{"type":"function","function":{"name":"count","parameters":{}}}],
+        "messages":[
+            {"role":"user","content":"How many?"},
+            {"role":"assistant","content":null,"thinking":"Check stock.",
+             "tool_calls":[{"id":"c","type":"function","function":{"name":"count","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"c","content":"3"}
+        ]});
+    for field in [None, Some(Value::Null), Some(json!("Use count.")), Some(json!(""))] {
+        if let Some(value) = field {
+            req["messages"][1]["reasoning_content"] = value;
+        }
+        let (code, body) = send_req(&st, "POST", "/v1/chat/completions", Some(&req)).await;
+        assert_eq!(code, 200, "{body}");
+    }
+    // The same thought twice goes into the prompt once.
+    req["messages"][1]["reasoning_content"] = Value::Null;
+    for text in ["<think>Check stock.</think>", "\n <think>Check stock.</think>"] {
+        req["messages"][1]["content"] = json!(text);
+        let (code, body) = send_req(&st, "POST", "/v1/chat/completions", Some(&req)).await;
+        assert_eq!(code, 200, "{body}");
+    }
+    drv.shutdown();
+    let prompts = backend.prompts.lock().unwrap();
+    assert!(tok.decode(&prompts[0]).contains("<think>Check stock.</think>"));
+    assert_eq!(prompts[1], prompts[0]);
+    assert!(tok.decode(&prompts[2]).contains("<think>Use count.</think>"));
+    assert!(!tok.decode(&prompts[3]).contains("Check stock."));
+    for prompt in &prompts[4..] {
+        assert_eq!(tok.decode(prompt).matches("Check stock.").count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn test_stateful_responses_chain_get_delete_store_and_404() {
     let tok = ModelTokenizer::builtin_fallback();
     let backend = RecordingBackend::new(Arc::clone(&tok), "My name is Ada.");
