@@ -33,6 +33,7 @@ import muse_http_server as front  # noqa: E402
 
 class FrontEndCase(unittest.TestCase):
     TOKENS = []
+    STATS = {}
     FINISH = True  # False: the backend process dies before the "done" line
 
     def setUp(self):
@@ -49,7 +50,8 @@ class FrontEndCase(unittest.TestCase):
                 for t in case.TOKENS:
                     self.wfile.write(b'data: {"t":%d}\n\n' % t)
                 if case.FINISH:
-                    self.wfile.write(b'data: {"done":true}\n\ndata: [DONE]\n\n')
+                    done = json.dumps({"done": True, **case.STATS}).encode()
+                    self.wfile.write(b"data: " + done + b"\n\ndata: [DONE]\n\n")
 
         self.backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         self.front = ThreadingHTTPServer(("127.0.0.1", 0), front.MuseHTTPHandler)
@@ -156,6 +158,32 @@ class RequestParams(FrontEndCase):
         self.assertEqual(self.post(path, {"prompt": "hi", "max_tokens": -1})[0], 400)
         self.assertEqual(self.post(path, {"prompt": [], "max_tokens": 0})[0], 400)
         self.assertIsNone(self.payload)
+
+    def test_text_stream_usage(self):
+        path = "/v1/completions"
+        for tokens, opts in [(list("café".encode()), {"max_tokens": 5}),
+                             ([*b"ok", SPECIAL["<|eot|>"]], {}),
+                             (list(b"okENDmore"), {"stop": "END"}), ([], {"max_tokens": 0, "echo": True})]:
+            self.TOKENS = tokens
+            self.STATS = {"prompt_tokens": 2, "completion_tokens": len(tokens), "cached_tokens": 1}
+            ask = dict(prompt="go", **opts)
+            whole = json.loads(self.post(path, ask)[1])
+            status, raw = self.post(path, dict(ask, stream=True, stream_options={"include_usage": True}))
+            self.assertEqual(status, 200)
+            frames = self.events(raw)
+            self.assertEqual(frames[-1]["choices"], [])
+            self.assertEqual(frames[-1]["id"], frames[0]["id"])
+            self.assertEqual(frames[-1]["object"], "text_completion")
+            self.assertEqual([e["usage"] for e in frames if "usage" in e], [whole["usage"]])
+            choices = [e["choices"][0] for e in frames[:-1]]
+            self.assertEqual("".join(c["text"] for c in choices), whole["choices"][0]["text"])
+            self.assertEqual(choices[-1]["finish_reason"], whole["choices"][0]["finish_reason"])
+            self.assertTrue(raw.endswith("data: [DONE]\n\n") and raw.count("data: [DONE]") == 1)
+
+        self.TOKENS = list(b"ok")
+        for extra in ({}, {"stream_options": None}, {"stream_options": {"include_usage": False}}):
+            _, raw = self.post(path, dict(prompt="go", stream=True, **extra))
+            self.assertFalse(any("usage" in e for e in self.events(raw)))
 
     def test_zero_chat_limit(self):
         path = "/v1/chat/completions"
