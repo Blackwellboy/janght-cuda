@@ -219,6 +219,22 @@ int main() {
         CHECK(arg_json({tool}, "lookup", "id", "123") == "\"123\"", "unresolved reference %s", ref);
     }
 
+    // A requested usage chunk follows the finish reason, even on an early stop.
+    reply("plan</think>yesENDmore");
+    for (const std::string extra : {"", R"("max_tokens":7,)", R"("stop":"END",)"}) {
+        const auto whole = post("/v1/chat/completions", "{" + extra + ask);
+        const auto usage = whole.substr(whole.find(R"("usage":)"));
+        out = post("/v1/chat/completions", R"({"stream":true,"stream_options":{"include_usage":true},)" + extra + ask);
+        const auto pos = out.find(R"("choices":[],)" + usage + "\n\ndata: [DONE]\n\n");
+        CHECK(pos != std::string::npos && out.find(R"("finish_reason":")") < pos &&
+              out.find(R"("usage":)") == out.rfind(R"("usage":)") && out.find("data: [DONE]") > pos,
+              "missing, repeated or misplaced chat usage for %s", extra.c_str());
+    }
+    for (const std::string opt : {"", R"("stream_options":{"include_usage":false},)"}) {
+        out = post("/v1/chat/completions", R"({"stream":true,)" + opt + ask);
+        CHECK(!has(out, R"("usage":)") && has(out, "data: [DONE]"), "unrequested chat usage");
+    }
+
     reply("abcdef", false);
     for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[{"role":"user","content":"a"}]})"}) {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);

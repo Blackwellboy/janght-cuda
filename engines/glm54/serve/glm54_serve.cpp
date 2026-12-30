@@ -1450,6 +1450,7 @@ struct ParsedReq {
     std::string reasoning_effort = "max";
     bool clear_thinking = false;
     bool stream = false;
+    bool include_usage = false;
     bool echo = false;
     bool single_call = false;
     bool enable_thinking = true;
@@ -1644,6 +1645,16 @@ static ParsedReq parse_openai_req(const std::string& body) {
             const auto* et = kw.find("enable_thinking");
             if (et && et->kind == V::kBool) r.enable_thinking = et->bval;
             if (i == beg) ++i;
+        }
+        else if (k == "stream_options" && i < body.size() && body[i] == '{') {
+            const size_t beg = i;
+            skip_jval(body, i);
+            using V = json_fsm::detail::JsonValue;
+            V options;
+            if (json_fsm::detail::JsonParser(body.substr(beg, i - beg)).parse(options)) {
+                const auto* usage = options.find("include_usage");
+                r.include_usage = usage && usage->kind == V::kBool && usage->bval;
+            }
         }
         else if (k == "echo")            { r.echo = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "parallel_tool_calls") { r.single_call = body.compare(i, 5, "false") == 0; skip_jval(body, i); }
@@ -2701,6 +2712,14 @@ static std::string build_responses_json(
     return oss.str();
 }
 
+static std::string chat_usage(const glm54_gen_stats_t& st) {
+    std::ostringstream oss;
+    oss << "{\"prompt_tokens\":" << st.prompt_tokens << ",\"completion_tokens\":" << st.generated_tokens
+        << ",\"total_tokens\":" << (st.prompt_tokens + st.generated_tokens)
+        << ",\"cached_tokens\":" << st.cached_tokens << "}";
+    return oss.str();
+}
+
 // A header's value, whatever the case of its name. `hdrs` starts with the request line.
 static std::string header_value(const std::string& hdrs, const std::string& name) {
     for (size_t p = hdrs.find("\r\n"); p != std::string::npos; p = hdrs.find("\r\n", p)) {
@@ -3666,10 +3685,12 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         : (ctx->n_tools ? "tool_calls" : (glm54::is_eos_token(tid) ? "stop" : "length"));
                     std::string fin_ev = ctx->is_chat
                         ? ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n")
+                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\n")
                         : ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
-                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]}\n\ndata: [DONE]\n\n");
-                    ctx->pacer->send_event(fin_ev, true);
+                           json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]}\n\n");
+                    // The engine fills in the counts after the last callback.
+                    if (!ctx->is_chat || !ctx->req->include_usage) fin_ev += "data: [DONE]\n\n";
+                    if (!ctx->pacer->send_event(fin_ev, true)) { ctx->client_gone = true; return 1; }
                     if (did_stop) return 1;
                 }
                 return 0;
@@ -3682,6 +3703,10 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 const auto error = engine_error_json(rc, prompt_ids.size(), pr.sp.max_tokens);
                 const std::string ev = rc == kShuttingDown ? "event: error\ndata: " + error + "\n\n"
                                                            : "data: " + error + "\n\ndata: [DONE]\n\n";
+                pacer.send_event(ev, true);
+            } else if (!sctx.client_gone && is_chat && pr.include_usage) {
+                const std::string ev = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
+                    json_escape(model_name) + "\",\"choices\":[],\"usage\":" + chat_usage(st) + "}\n\ndata: [DONE]\n\n";
                 pacer.send_event(ev, true);
             }
             pacer.finish();
@@ -3711,10 +3736,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     : (!res.tool_calls.empty() ? "tool_calls"
                        : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
                               ? "length" : "stop"));
-                oss << "},\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":"
-                    << res.stats.prompt_tokens << ",\"completion_tokens\":" << res.stats.generated_tokens
-                    << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens)
-                    << ",\"cached_tokens\":" << res.stats.cached_tokens << "}}";
+                oss << "},\"finish_reason\":\"" << fr << "\"}],\"usage\":" << chat_usage(res.stats) << "}";
                 send_json(cfd, 200, "OK", oss.str(), res.line_sent);
             } else {
                 std::ostringstream oss;
