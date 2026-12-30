@@ -32,6 +32,7 @@ import html
 import http.client
 import itertools
 import json
+import math
 import os
 import re
 import select
@@ -1599,10 +1600,24 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             obj = {k: v for k, v in obj.items() if v is not None}  # null means "use the default"
             for key, cast in self._NUMERIC_PARAMS.items():
                 if key in obj:
+                    given = obj[key]
                     try:
-                        obj[key] = cast(obj[key])
+                        obj[key] = cast(given)
                     except (TypeError, ValueError, OverflowError):
                         raise ValueError(f"{key} must be a number") from None
+                    if key == "seed":
+                        continue
+                    if isinstance(given, bool) or (cast is int and isinstance(given, float) and given != obj[key]):
+                        raise ValueError(f"{key} must be a {'whole ' if cast is int else ''}number")
+                    lo, hi = -1 if key == "top_k" else 0, 1 if key in ("top_p", "min_p") else math.inf
+                    if not lo <= obj[key] <= hi or obj[key] == math.inf:
+                        raise ValueError(f"{key} must be {f'from {lo} to {hi}' if hi == 1 else f'at least {lo}'}")
+            for key in ("stop", "stop_sequences"):
+                stops = obj.get(key, [])
+                if not isinstance(stops, str) and not (isinstance(stops, list) and all(isinstance(s, str) for s in stops)):
+                    raise ValueError(f"{key} must be a text or a list of texts")
+            if obj.get("stream", False) not in (True, False):
+                raise ValueError("stream must be true or false")
             for key, lo, hi in (("repetition_penalty", 0.01, 100), ("presence_penalty", -2, 2), ("frequency_penalty", -2, 2)):
                 if key in obj and (type(obj[key]) not in (int, float) or not (obj[key] == 0 or lo <= obj[key] <= hi)):
                     raise ValueError(f"{key} must be a number from {lo} to {hi}{', or 0 for off' if lo > 0 else ''}")
@@ -2054,7 +2069,10 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
     # OpenAI Legacy /v1/completions
     # ------------------------------------------------------------------------
     def _handle_openai_completions(self, body: Dict[str, Any]) -> None:
-        prompt = body.get("prompt", "")
+        prompt = body.get("prompt")
+        if not isinstance(prompt, (str, list)):
+            self._send_json(400, {"error": {"message": "prompt must be a string or a list of token IDs", "type": "invalid_request_error"}})
+            return
         if isinstance(prompt, list) and prompt and not isinstance(prompt[0], int):
             if len(prompt) > 1:
                 self._send_json(400, {"error": {"message": "Batched prompts are not supported, send one per request", "type": "invalid_request_error"}})
@@ -2654,7 +2672,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages is required"}})
             return
 
-        oai_msgs, oai_tools, effort = _anthropic_to_openai(body)
+        try:
+            oai_msgs, oai_tools, effort = _anthropic_to_openai(body)
+        except (AttributeError, TypeError, ValueError):
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "messages, tools or thinking have the wrong form"}})
+            return
         oai_tools, restrict_names = _select_tools(body, oai_tools)
         tool_schemas = _extract_tool_schemas(oai_tools)
         try:
@@ -2663,7 +2685,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
             return
 
-        stops = list(body.get("stop_sequences") or [])
+        stops_raw = body.get("stop_sequences") or []
+        stops = [stops_raw] if isinstance(stops_raw, str) else stops_raw
         stream = bool(body.get("stream", False))
         model_id = body.get("model") or self.state.model_name
         msg_id = f"msg_{uuid.uuid4().hex[:20]}"
