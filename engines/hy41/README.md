@@ -9,7 +9,7 @@ Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4 & JAN
 
 ## Highlights
 
-- **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 277 kernels** (`scripts/audit_blackwell_sass.py`), stock CUDA 13.0 compatible prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
+- **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 300 kernels** (`scripts/audit_blackwell_sass.py`; `600/600` on dual-arch `120a;121a`), stock CUDA 13.0 compatible prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
 - **Full Hy4.1-flash Architecture (Strictly Non-Lossy):**
   - 42 layers with 4-stream **Super-iHC** (1-kernel fused BF16 cross-sublayer post-expand + pre-reduce + RMSNorm for `M≤16` and 1-CTA 384-thread fused prefill)
   - Hybrid **Gated MLA Attention** (12 Sparse **DSA** layers with 4:1 FP32 Gated **Compressed Indexer** + 30 **SWA-512** layers, learnable attention sinks)
@@ -27,8 +27,10 @@ Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4 & JAN
     - **Persistent-SMEM Weight NVFP4 TC MoE Down** (`k_moe_tc_down_persist<3/6>`, 4-`n_tile` L2 swizzle, Blackwell `red.relaxed.gpu.global.add.v4.f32`)
   - **Direct ConnectX-7 RoCEv2 Transport**: Switchless 2-hop 4×200GbE (`800 Gbps`/node) on `TP=4` and dual-rail 400GbE on `TP=2`, with lock-free trailer-poll active-spin proxy
 - **Zero-Dependency Production Agent HTTP/1.1 + SSE Server (`hy41_serve`):**
-  - OpenAI `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`: `no_think`/`low`/`medium`/`high` + `chat_template_kwargs.enable_thinking`), stateful **`/v1/responses`** (`POST`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`, `previous_response_id` history stitching, `instructions`, `store`, bounded LRU), `/v1/completions`, Anthropic `/v1/messages` (streaming & non-streaming, exact `stop_sequence`, `thinking: {type: "disabled"}`), `/health`, `/v1/models`, and automatic multi-turn prefix-cache reuse.
-  - **Several chats at once stay in memory**: when clients take turns, the chat that comes back is copied into place instead of being read again. `hy41_serve --chat-cache-mb N` sets the limit per Spark (default `4096` on `TP=1`, about 8 chats of 32K tokens; off by default on `TP=2/4`; `0` = off). It never takes the last 8 GiB of free memory; the oldest chats go first.
+  - OpenAI `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`: `no_think`/`low`/`medium`/`high` + `chat_template_kwargs.enable_thinking`), stateful **`/v1/responses`** (`POST`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`, `previous_response_id` history stitching, `instructions`, `store`, bounded LRU), `/v1/completions`, Anthropic `/v1/messages` (streaming & non-streaming, exact `stop_sequence`, `thinking: {type: "disabled"}`), `/health`, `/v1/models`, and automatic multi-turn prefix-cache reuse + `<0.5 ms` exact prompt replay.
+  - **Native Zero-Slowdown Vision-Language (`VL`, Wave H5):** Rank-0 `vision.hy41` (~890 MiB BF16, 0 VRAM on worker ranks, auto-packed by `hy41_pack` or `--vision-only`), clean-room 27-layer ViT (`PatchEmbed + bilinear pos_emb`, `k_vis_sdpa_h72`, `rmsnorm_mlp_adapter` 2×2 `perceive` + `image_newline`), exact 3D interleaved M-RoPE (`mrope_section=[12, 10, 10]`), full CUDA-Graphed **DFly2.1+SAM decode after VL prefill (`93.14 tok/s` TP=2 / `54.32 tok/s` TP=1, `0-ULP` EXACT PASS)**, and **0.00% slowdown** to pure-text AR, DFly2.1, Cold Prefill, & Batching! Supports OpenAI `image_url`, Anthropic `image` (`base64`), and Responses `input_image` blocks (disable with `--no-vision`).
+  - **Zero-ULP Multi-Slot Continuous Batching (`C=1..16`, Wave H4):** `hy41_serve --max-batch N --batch-ctx C` (defaults to `16` on `TP≥2`, `8` on `TP=1`, auto-clamped safely above 8 GiB keep-free). Solo requests run full DFly2.1+SAM and hand off cleanly at the next verify boundary (`<110 ms` TTFT) when concurrent clients arrive; `C=2..16` runs CUDA-Graphed multi-slot decode with auto Blackwell BF16 Tensor Core `M=9..16` (`205.56 tok/s` pure decode at `B=16`, `158.33 tok/s` live HTTP SSE `C=16`) and non-blocking per-job token pipes.
+  - **Multi-Turn Prefix Cache (`--chat-cache-mb N`, Wave H3):** defaults to `4096 MiB` on both **`TP=1` and `TP=2`** (full SWA scatter across ranks!), plus `<0.5 ms` GPU exact prompt replay anchor (`5.8 ms` live 4K HTTP SSE replay).
   - **Compiled JSON Schema FSM + 256-Slot FNV-1a Bitmask LRU** (`response_format` / `text.format` with post-`</think:opensource>` activation), **`O(N)` `SpecialTokenTrie`** (zero BPE quadratic DoS), **Optional Smooth SSE Token Pacer (`HY41_SSE_PACE_MS`, off by default)**, **`io_uring` 15 s poll timeout + `IORING_OP_ASYNC_CANCEL`**, and per-client disconnect / 30 s I/O timeout engine release.
 
 ---
@@ -56,22 +58,27 @@ Measured on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB LPDDR5X UM
 | **Active-Load GPU SM Clock / Temp / Power** | `2,470–2,502 MHz` · `54–69 °C` · `32–72 W` (`96%`) | `2,444–2,502 MHz` · `59–73 °C` · `35–77 W` (`96%`) | `2,431–2,496 MHz` · `63–80 °C` · `36–82 W` (`96%`) |
 | **Live `hy41_serve` HTTP + SSE E2E** | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) | **PASS** (`/health`, streaming SSE) | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) |
 
-### `lyber-ai/Hy4.1-Flash-Cyber-NVFP4` (`1×` & `2×` DGX Spark, `v1.4.0` Wave H1+H2)
+### `lyber-ai/Hy4.1-Flash-Cyber-NVFP4` (`1×` & `2×` DGX Spark, Waves H1–H5)
 
-Measured unprofiled on **NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5 / `libcublasLt 13.11`, `2405–2411 MHz`, `58–65 °C`)** with all 4 Engram tables (`[0, 1, 0, 1]` 1 RAM + 1 SSD `io_uring` 10 GiB chunked zero-malloc LRU on `TP=2`, 4 SSD `io_uring` 6 GiB LRU on `TP=1`), Partial-RAM `3-Sub` CUDA Graphs (`L0..L20` unbroken on `TP=2`), Monolithic 1-Shot Full-DFly2 CUDA Graph + exact Cauchy-Schwarz pruned `lc_out` (`21×` less DRAM) + cumulative survival stopping + zero-sync 12-CTA batched `rollback_verify`, graphed 1-shot batched `need_full_logits` (eliminating the `T=0.9` sampling cliff!), lock-free `TP=2` dual-rail ConnectX-7 RoCEv2 trailer-poll (`kDualRailMinBytes=8192`), **0/0 Blackwell SASS PASS (`277/277` kernels)**, and **0-ULP exact greedy parity**:
+Measured unprofiled on **NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5 / `libcublasLt 13.11`, `2405–2522 MHz`, `46–70 °C`)** with all 4 Engram tables (`[0, 1, 0, 1]` 1 RAM + 1 SSD `io_uring` 10 GiB chunked zero-malloc LRU on `TP=2`, 4 SSD `io_uring` 6 GiB LRU on `TP=1`), Partial-RAM `3-Sub` CUDA Graphs (`L0..L20` unbroken on `TP=2`), Monolithic 1-Shot Full-DFly2 CUDA Graph + exact Cauchy-Schwarz pruned `lc_out` + cumulative survival stopping + zero-sync 12-CTA batched `rollback_verify`, auto Blackwell BF16 Tensor Core `M=9..16`, `<0.5 ms` Exact Replay + `TP=2` multi-turn prefix cache, `C=1..16` Continuous Batching with solo-to-batch handoff, **Native Rank-0 27L ViT + 3D M-RoPE VL (`vision.hy41`, 0.00% text slowdown)**, **0/0 Blackwell SASS PASS (`300/300` `sm_121a` & `600/600` stock CUDA 13.0 dual-arch `sm_120a;sm_121a`)**, and **0-ULP exact greedy parity**:
 
 | Metric | **2× DGX Spark (`TP=2`)** | **1× DGX Spark (`TP=1`)** |
 |---|---:|---:|
-| **Resident Weights / Rank** | **`50.13 GiB`** (`6.82 s` load, `6.92 GiB` BF16 reclaimed) | **`86.63 GiB`** (`12.82 s` load, `13.06 GiB` BF16 reclaimed) |
-| **Free UMA Memory / Rank (64K MaxCtx)** | **`29.26 – 29.44 / 121.69 GiB`** *(+3.76 GiB vs baseline!)* | **`19.15 / 121.69 GiB`** *(incl. 6.0 GiB Engram LRU)* |
+| **Resident Weights / Rank** | **`50.13 GiB`** (`6.97–7.06 s` load, `6.92 GiB` BF16 reclaimed) | **`86.63 GiB`** (`12.82–13.13 s` load, `13.06 GiB` BF16 reclaimed) |
+| **Free UMA Memory / Rank (w/ `vision.hy41`)** | **`25.58 GiB`** (64K ctx) · **`21.68 GiB`** (+`16×16K` BatchPool) | **`18.04 GiB`** (32K ctx, incl. 6.0 GiB Engram LRU) |
 | **CUDA Graph Split** | **Partial-RAM `3-Sub`** (`L0..L20` unbroken) + **1-Shot Monolithic DFly2** | `5-Sub` + **1-Shot Monolithic DFly2** |
-| **Pure Single-Stream AR (`T=0.0` / `T=0.9`)** | **`38.79`** / **`36.85 tok/s`** | **`22.41`** / **`21.49 tok/s`** |
-| **DFly2.1 Speculative Prose (`T=0.0` / `T=0.9`)** | **`53.29`** / **`49.57 tok/s`** (`acc=2.23`) | **`31.09`** / **`29.06 tok/s`** (`acc=2.19`) |
-| **DFly2.1 Speculative Code (`T=0.0` / `T=0.9`)** | **`49.37`** *(`51.24` `LM_I4`)* / **`53.76 tok/s`** | **`32.92`** / **`32.80 tok/s`** (`acc=2.35 / 2.70`) |
-| **DFly2.1 + SAM Struct / Edit (`T=0.0` / `T=0.9`)** | **`110.49`** / **`98.84 tok/s`** (`acc=9.85 / 9.14`) | **`56.73`** / **`55.13 tok/s`** (`acc=6.40 / 6.74`) |
-| **0-ULP Greedy Parity (Prose / Code / Struct)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
-| **Cold Raw Prefill (`4K / 8K / 16K / 32K`)** | **`4,631.5 / 4,911.4 / 4,876.7 / 4,807.6 tok/s`** | **`2,368.2 / 2,482.7 / 2,500.4 / 2,447.0 tok/s`** |
-| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`4,915.6 tok/s`** · Decode **`74.07 tok/s`** | **PASS** · Prefill **`2,552.2 tok/s`** · Decode **`43.17 tok/s`** |
+| **Pure Single-Stream AR (`T=0.0` / `T=0.9`)** | **`38.30 – 38.79`** / **`36.85 tok/s`** | **`22.41`** / **`21.49 tok/s`** |
+| **DFly2.1 Speculative Prose (`T=0.0` / `T=0.9`)** | **`52.72 – 53.29`** / **`49.57 tok/s`** (`acc=2.22`) | **`31.09`** / **`29.06 tok/s`** (`acc=2.19`) |
+| **DFly2.1 Speculative Code (`T=0.0` / `T=0.9`)** | **`53.95 – 54.56`** / **`53.76 tok/s`** (`acc=2.37`) | **`32.92`** / **`32.80 tok/s`** (`acc=2.35 / 2.70`) |
+| **DFly2.1 + SAM Struct / Edit (`T=0.0` / `T=0.9`)** | **`114.66 – 120.12`** / **`98.84 tok/s`** (`acc=9.56`) | **`56.73`** / **`55.13 tok/s`** (`acc=6.40 / 6.74`) |
+| **0-ULP Greedy Parity (Prose / Code / Struct / VL)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
+| **Cold Raw Prefill (`4K / 8K / 16K / 32K`)** | **`4,924.7 / 5,428.2 / 5,409.3 / 5,375.8 tok/s`** | **`2,692 / 2,864 / 2,846 / 2,786 tok/s`** |
+| **Exact Prompt Replay TTFT (`4K–32K` Engine / Live SSE)** | **`<0.5 ms`** (`0.000 s`) / **`5.8 ms`** (4K live SSE) | **`<0.5 ms`** (`0.000 s`) / **`6.4 ms`** (4K live SSE) |
+| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`5,465.2 tok/s`** (`5.77 s`) · Decode **`72.04 – 74.07 tok/s`** | **PASS** · Prefill **`2,844 tok/s`** · Decode **`43.17 tok/s`** |
+| **Continuous Batching Pure Decode (`B=4 / 8 / 16`)** | **`88.46 / 119.28 / 205.56 tok/s`** (`B=8` mixed sparse `104.87`, `0-ULP` PASS) | **`50.77 / 66.22 tok/s`** (`B=4/8`, `0-ULP` PASS) |
+| **Live HTTP/1.1 + SSE Batching (`C=1 / 4 / 8 / 16`)** | **`51.88 / 82.98 / 110.50 / 158.33 tok/s`** (Handoff `109 ms`, `0` leaks) | **`29.04 / 47.71 / 62.57 tok/s`** (`C=1/4/8`, Handoff `223 ms`, `0` leaks) |
+| **Native Vision-Language (`512×384`, 204 vis toks)** | **AR `38.29`** · **DFly2.1 `93.14 tok/s`** (`acc=6.33`, **`297 ms` TTFT**, `0-ULP` PASS) | **AR `21.94`** · **DFly2.1 `54.32 tok/s`** (`acc=6.33`, **`442 ms` TTFT**, `0-ULP` PASS) |
+| **Live HTTP VL (`/chat`, `/messages`, `/responses` + Mixed `C=5`)** | **ALL PASS** (`298.5 ms` SSE TTFT, exact OCR & shapes, `0` cross-talk) | **PASS** |
 
 ### JANG Quantized Models (`dealignai/Hy4.1-flash-UNCENSORED-JANGH2` & `JANG_4M`, `1× / 2×` DGX Spark)
 
