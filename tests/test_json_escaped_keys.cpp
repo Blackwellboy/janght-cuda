@@ -1,4 +1,5 @@
 // CPU only. Build with c++ -std=c++17 tests/test_json_escaped_keys.cpp
+#include "../engines/glm54/include/glm54_json_fsm.h"
 #include "../engines/hy41/include/hy41_json_fsm.h"
 #include "../engines/ling33/include/ling33_json_fsm.h"
 #include "../engines/muse/include/muse_json_fsm.h"
@@ -18,7 +19,8 @@ int main() {
         ling33::json_fsm::CompiledSchema ling;
         hy41::json_fsm::CompiledSchema hy;
         auto muse = std::make_shared<muse::json_fsm::CompiledSchema>();
-        if (!ling.compile(schema, ling) || !hy.compile(schema, hy) ||
+        auto glm = glm54::json_fsm::CompiledSchema::compile(schema);
+        if (!ling.compile(schema, ling) || !hy.compile(schema, hy) || !glm ||
             !muse->compile_from_string(schema, *muse)) {
             std::fprintf(stderr, "Cannot compile %s\n", schema.c_str());
             ++failures;
@@ -34,9 +36,12 @@ int main() {
             };
             auto l = ling33::json_fsm::FsmState::initial(ling);
             auto h = hy41::json_fsm::FsmState::initial(hy);
+            auto g = glm54::json_fsm::FsmState::initial(*glm);
             muse::json_fsm::JsonSchemaFsm m(muse);
             result("ling33", l.advance_bytes(ling, answer.data(), answer.size()) && (prefix || l.is_accepting(ling)));
             result("hy41", h.advance_bytes(hy, answer.data(), answer.size()) && (prefix || h.is_accepting(hy)));
+            g = g.advance_bytes(*glm, answer.data(), answer.size());
+            result("glm54", !g.is_dead() && (prefix || g.is_accepting(*glm)));
             result("muse", m.feed_string(answer) && (prefix || m.is_accepting()));
         };
         // Closed objects keep the plain spelling, so the model can't add needless escapes.

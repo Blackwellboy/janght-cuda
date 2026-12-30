@@ -20,7 +20,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -137,6 +139,36 @@ struct JsonValue {
     std::string sval; // decoded string for kString, raw token for kNumber
     std::vector<JsonValue> arr;
     std::vector<std::pair<std::string, JsonValue>> obj;
+
+    // Types an enum item can have, as bits in the order of the names below.
+    static unsigned declared_types(const JsonValue* declared) {
+        static const char* const names[] = {"null", "boolean", "string", "number", "integer", "array", "object"};
+        if (!declared) return ~0u;
+        unsigned bits = 0;
+        auto add = [&](const JsonValue& t) {
+            size_t i = 0;
+            while (i < 7 && !(t.kind == kString && t.sval == names[i])) ++i;
+            bits |= i < 7 ? 1u << i : ~0u;
+        };
+        if (declared->kind == kArray) std::for_each(declared->arr.begin(), declared->arr.end(), add);
+        else add(*declared);
+        return bits ? bits : ~0u;
+    }
+
+    unsigned type_bits() const {
+        switch (kind) {
+            case kNull:   return 1;
+            case kBool:   return 2;
+            case kString: return 4;
+            case kNumber: {
+                double value = std::strtod(sval.c_str(), nullptr);
+                return std::trunc(value) == value ? 8 | 16 : 8;
+            }
+            case kArray:  return 32;
+            case kObject: return 64;
+        }
+        return 0;
+    }
 
     const JsonValue* find(const char* key) const {
         if (kind != kObject) return nullptr;
@@ -700,8 +732,12 @@ private:
             SchemaNode n;
             n.kind = SchemaNode::kEnum;
             n.literals.reserve(en->arr.size());
+            unsigned types = detail::JsonValue::declared_types(v.find("type"));
+            // A schema whose type matches no choice still gets an answer from the list.
+            if (std::none_of(en->arr.begin(), en->arr.end(),
+                             [&](const auto& item) { return item.type_bits() & types; })) types = ~0u;
             for (const auto& item : en->arr) {
-                n.literals.push_back(item.to_canonical_json());
+                if (item.type_bits() & types) n.literals.push_back(item.to_canonical_json());
             }
             std::sort(n.literals.begin(), n.literals.end());
             n.literals.erase(std::unique(n.literals.begin(), n.literals.end()), n.literals.end());
@@ -1656,8 +1692,25 @@ private:
                     }
                     case Frame::kObjKeyOpen: {
                         std::string dec;
+                        const auto prev = f.aux0;
                         int r = step_json_string_byte(f.aux0, f.aux1, f.count, c, &dec);
                         if (r == 0) return;
+                        // Characters such as emoji take two escapes. Until the second one ends,
+                        // cur_prop holds the ten bits of the first, otherwise -1.
+                        if (f.cur_prop >= 0) {
+                            if ((prev == Frame::kStrBody && c != '\\') ||
+                                (prev == Frame::kStrEscape && c != 'u')) {
+                                f.lo = f.hi;
+                            } else if (prev == Frame::kStrHex3) {
+                                if (f.count < 0xdc00 || f.count > 0xdfff) f.lo = f.hi;
+                                dec.clear();
+                                detail::append_utf8_cp(dec, 0x10000 + (f.cur_prop << 10) + (f.count & 1023));
+                                f.cur_prop = -1;
+                            }
+                        } else if (prev == Frame::kStrHex3 && f.count >= 0xd800 && f.count <= 0xdbff) {
+                            f.cur_prop = static_cast<int16_t>(f.count - 0xd800);
+                            dec.clear();
+                        }
                         for (unsigned char dc : dec) {
                             if (f.lo < f.hi) {
                                 uint16_t nlo = f.lo, nhi = f.hi;
