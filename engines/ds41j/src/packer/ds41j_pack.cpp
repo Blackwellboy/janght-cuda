@@ -44,7 +44,7 @@ namespace {
 
 // Minimal exact JSON parser for safetensors headers, index.json, and config.json
 struct JsonVal {
-    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
+    enum Type { Null, Bool, Num, Str, Arr, Obj, IncompleteObj } type = Null;
     bool b = false;
     double num = 0.0;
     int64_t i64 = 0;
@@ -98,9 +98,10 @@ struct JsonParser {
                 v.obj[k] = parse();
                 skip_ws();
                 if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == '}') { ++p; break; }
+                if (p < end && *p == '}') { ++p; return v; }
                 break;
             }
+            v.type = JsonVal::IncompleteObj;
         } else if (c == '[') {
             v.type = JsonVal::Arr;
             ++p; skip_ws();
@@ -524,7 +525,13 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, StTensorMeta> all_tensors;
     {
         std::string idx_txt = read_text_file(model_dir + "/model.safetensors.index.json");
+        // Treat a cut after a comma and indentation like a cut directly after the comma.
+        idx_txt.erase(idx_txt.find_last_not_of(" \t\r\n") + 1);
         JsonVal ij = parse_json_str(idx_txt);
+        if (ij.obj["weight_map"].type != JsonVal::Obj) {
+            std::fprintf(stderr, "Missing or incomplete weight_map in model.safetensors.index.json\n");
+            return 1;
+        }
         std::set<std::string> shards;
         for (const auto& kv : ij.obj["weight_map"].obj) {
             // Skip external 203 GB Engram embedding tables if listed
