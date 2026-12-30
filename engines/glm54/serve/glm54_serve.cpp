@@ -3074,13 +3074,14 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 bool text_block_open;
                 size_t block_idx;
                 size_t n_tools;
+                size_t input_tokens;
                 uint32_t out_tokens;
                 std::string partial;
                 std::string think_buf;
                 std::string held;
                 StopSequenceMatcher stop_matcher;
             } sctx{&pacer, &prefill_guard, &tok, &pr, mid, pr.enable_thinking, false, false, false,
-                   false, false, 0, 0, 0, {}, {}, {}, {}};
+                   false, false, 0, 0, prompt_ids.size(), 0, {}, {}, {}, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -3233,7 +3234,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         : "null";
                     tail_evs += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json +
-                                "},\"usage\":{\"output_tokens\":" + std::to_string(ctx->out_tokens) + "}}\n\n"
+                                "},\"usage\":{\"input_tokens\":" + std::to_string(ctx->input_tokens) +
+                                ",\"output_tokens\":" + std::to_string(ctx->out_tokens) + "}}\n\n"
                                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                     ctx->pacer->send_event(tail_evs, true);
                     ctx->done_sent = true;
@@ -3251,7 +3253,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             } else if (!sctx.done_sent && !sctx.client_gone) {
                 std::string fin_ev =
                     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\","
-                    "\"stop_sequence\":null},\"usage\":{\"output_tokens\":" + std::to_string(sctx.out_tokens) +
+                    "\"stop_sequence\":null},\"usage\":{\"input_tokens\":" + std::to_string(sctx.input_tokens) +
+                    ",\"output_tokens\":" + std::to_string(sctx.out_tokens) +
                     "}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                 pacer.send_event(fin_ev, true);
             }
