@@ -798,6 +798,68 @@ void launch_dfly_confidence_scalar(
     float*               d_out_prob, // [1]
     cudaStream_t stream);
 
+// Unpack 1-shot batched ring_allgather_raw [world, rows, vocab_loc] -> [rows, world * vocab_loc]
+void launch_deinterleave_logits(
+    const float* d_src_all, float* d_dst_all,
+    int world, int rows, int vocab_loc, cudaStream_t stream);
+
+// Batched 12-CTA DSA Indexer rollback (replaces 12-37 D2D memcpys + pool launches + host sync!)
+struct RollbackDsaLayerDesc {
+    const __nv_bfloat16* saved_tok_keys;  // [20, 128]
+    __nv_bfloat16*       grp_keys_dst;    // &d_grp_keys[saved_grp_count * 128]
+    __nv_bfloat16*       tail_keys_dst;   // [4, 128]
+    const int32_t*       topk_src;        // &d_saved_topk_rows[(retained-1)*topk] or d_prev_topk_row or nullptr
+    int32_t*             topk_dst;        // d_last_topk_row
+    const float*         key_val_w;       // [128, 128]
+    const float*         key_gate_w;      // [128, 128]
+    const float*         intra_ape;       // [4, 128]
+    const float*         key_norm_w;      // [128]
+    int32_t              n_new;
+    int32_t              usable;
+    int32_t              rem;
+    int32_t              base_pos;
+    int32_t              topk_copy_len;
+};
+
+void launch_rollback_dsa_batched(
+    const RollbackDsaLayerDesc* d_descs,
+    int                         num_dsa_layers,
+    const float*                d_inv_freq,
+    const __nv_bfloat16*        d_hidden_src,     // &d_post_norm_hidden[(retained-1)*kHidden]
+    __nv_bfloat16*              d_last_post_norm, // [kHidden]
+    float                       eps,
+    cudaStream_t                stream);
+
+// Precompute FP16 row L2 norms (rounded UP) for exact Cauchy-Schwarz pruned DFly2.1 lc_out!
+void build_mxfp8_row_l2_fp16_gpu(
+    const MxFp8Weight& w_mx, void* d_row_l2_fp16, cudaStream_t stream);
+
+void build_bf16_row_l2_fp16_gpu(
+    const __nv_bfloat16* d_w_bf16, void* d_row_l2_fp16, int N, int K, cudaStream_t stream);
+
+// Exact Cauchy-Schwarz pruned DFly2.1 lc_out + local argmax (21x less DRAM, 0 host syncs, CUDA-Graph safe!)
+void launch_dfly_lc_pruned_argmax_mxfp8(
+    const __nv_bfloat16* d_lc_feat,       // [128]
+    const MxFp8Weight&   w_mx,            // [vocab_loc, 128]
+    const void*          d_row_l2_fp16,   // FP16 [vocab_loc]
+    const float*         d_base_logits,   // [vocab_loc]
+    const __nv_bfloat16* d_scale_ptr,     // device scalar BF16
+    ArgmaxPair*          d_am_loc,        // [1] output
+    ArgmaxPair*          d_cta_scratch,   // [512] scratch
+    float*               d_bound_scratch, // [4] scratch
+    int vocab_loc, int vocab_off, cudaStream_t stream);
+
+void launch_dfly_lc_pruned_argmax_bf16(
+    const __nv_bfloat16* d_lc_feat,
+    const __nv_bfloat16* d_w_bf16,
+    const void*          d_row_l2_fp16,
+    const float*         d_base_logits,
+    const __nv_bfloat16* d_scale_ptr,
+    ArgmaxPair*          d_am_loc,
+    ArgmaxPair*          d_cta_scratch,
+    float*               d_bound_scratch,
+    int vocab_loc, int vocab_off, cudaStream_t stream);
+
 void launch_dfly_argmax_to_tok(
     const ArgmaxPair*    d_pairs,          // [world_size]
     int                  world_size,

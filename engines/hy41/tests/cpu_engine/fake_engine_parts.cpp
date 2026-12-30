@@ -129,6 +129,17 @@ void launch_dfly_argmax_to_tok(const ArgmaxPair*, int, int32_t* prev, int32_t* o
     if (draft_word) { *prev = *out = draft_word(*prev); return; }
     *prev = *out = next_word(*prev) + (++draft_calls % 4 == 0);
 }
+
+void launch_deinterleave_logits(const float* src, float* dst, int world, int rows, int vocab_loc, cudaStream_t) {
+    const size_t full_v = static_cast<size_t>(world) * vocab_loc;
+    for (int r = 0; r < rows; ++r) {
+        for (int rk = 0; rk < world; ++rk) {
+            std::memcpy(dst + static_cast<size_t>(r) * full_v + static_cast<size_t>(rk) * vocab_loc,
+                        src + (static_cast<size_t>(rk) * rows + r) * vocab_loc,
+                        static_cast<size_t>(vocab_loc) * sizeof(float));
+        }
+    }
+}
 } // namespace hy41::kernels
 
 namespace hy41::comm {

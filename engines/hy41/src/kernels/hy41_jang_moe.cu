@@ -1497,7 +1497,7 @@ __device__ __forceinline__ void red_add_f32x4(float* ptr, float4 v) {
 // Work-Stealing Blackwell INT8 TC Fused Gate+Up+ClampedSwiGLU(10.0) (BM=64, BN=64, 8 warps = 256t!)
 // 2-stage SMEM ping-pong halves __syncthreads() per K-tile and overlaps kt+1 global loads with kt MMA!
 template <int BITS, int GS>
-__global__ __launch_bounds__(256, (GS == 32) ? 1 : 2)
+__global__ __launch_bounds__(256, (GS == 32 || BITS == 6) ? 1 : 2)
 void k_aff_pf_int8_gu_swiglu(
     const int8_t*        __restrict__ xq,
     const float*         __restrict__ dx,

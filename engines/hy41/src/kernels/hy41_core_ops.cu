@@ -1009,59 +1009,56 @@ void k_ihc_prefill_fused_1cta_bf16(
     constexpr int dim8   = 384;
     constexpr int width8 = 4 * dim8;
 
-    const uint4* hp_in = reinterpret_cast<const uint4*>(hc_in) + static_cast<size_t>(row) * width8;
-    uint4 xu0 = hp_in[0 * dim8 + tid];
-    uint4 xu1 = hp_in[1 * dim8 + tid];
-    uint4 xu2 = hp_in[2 * dim8 + tid];
-    uint4 xu3 = hp_in[3 * dim8 + tid];
+    const uint4* hp_in  = reinterpret_cast<const uint4*>(hc_in) + static_cast<size_t>(row) * width8;
+    uint4*       hp_out = DO_POST ? (reinterpret_cast<uint4*>(hc_out) + static_cast<size_t>(row) * width8) : nullptr;
+    const uint4* bp_in  = DO_POST ? (reinterpret_cast<const uint4*>(branch) + static_cast<size_t>(row) * dim8) : nullptr;
+    const uint4* fp     = reinterpret_cast<const uint4*>(fn_bf16);
 
-    if constexpr (DO_POST) {
-        const float pg0 = old_post[row * 4 + 0];
-        const float pg1 = old_post[row * 4 + 1];
-        const float pg2 = old_post[row * 4 + 2];
-        const float pg3 = old_post[row * 4 + 3];
-        float bv[8];
-        unpack8_bf16(reinterpret_cast<const uint4*>(branch)[static_cast<size_t>(row) * dim8 + tid], bv);
-        uint4* hp_out = reinterpret_cast<uint4*>(hc_out) + static_cast<size_t>(row) * width8;
-        auto upd = [&](uint4& xu, float pg, int c) {
-            float xf[8];
-            unpack8_bf16(xu, xf);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) xf[k] = fmaf(pg, bv[k], xf[k]);
-            xu = pack8_bf16(xf);
-            hp_out[c * dim8 + tid] = xu;
-        };
-        upd(xu0, pg0, 0);
-        upd(xu1, pg1, 1);
-        upd(xu2, pg2, 2);
-        upd(xu3, pg3, 3);
-    }
-
-    const uint4* fp = reinterpret_cast<const uint4*>(fn_bf16);
+    __shared__ uint4 sm_hc[4][384]; // 24 KiB -> keeps 2 CTAs/SM at ~52 regs (0 spills on CUDA 13.0 & 13.5!)
+    uint4 bu = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (DO_POST) bu = __ldg(&bp_in[tid]);
     float sq = 0.0f;
     float dp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    auto acc_stream = [&](uint4 xu, int c) {
+    #pragma unroll 1
+    for (int c = 0; c < 4; ++c) {
+        uint4 xu = hp_in[c * dim8 + tid];
         float xf[8];
         unpack8_bf16(xu, xf);
+        if constexpr (DO_POST) {
+            const float pg = __ldg(&old_post[row * 4 + c]);
+            xf[0] = fmaf(pg, __uint_as_float((bu.x & 0xFFFFu) << 16), xf[0]);
+            xf[1] = fmaf(pg, __uint_as_float(bu.x & 0xFFFF0000u),      xf[1]);
+            xf[2] = fmaf(pg, __uint_as_float((bu.y & 0xFFFFu) << 16), xf[2]);
+            xf[3] = fmaf(pg, __uint_as_float(bu.y & 0xFFFF0000u),      xf[3]);
+            xf[4] = fmaf(pg, __uint_as_float((bu.z & 0xFFFFu) << 16), xf[4]);
+            xf[5] = fmaf(pg, __uint_as_float(bu.z & 0xFFFF0000u),      xf[5]);
+            xf[6] = fmaf(pg, __uint_as_float((bu.w & 0xFFFFu) << 16), xf[6]);
+            xf[7] = fmaf(pg, __uint_as_float(bu.w & 0xFFFF0000u),      xf[7]);
+            xu = pack8_bf16(xf);
+            hp_out[c * dim8 + tid] = xu;
+            unpack8_bf16(xu, xf);
+        }
+        sm_hc[c][tid] = xu;
         #pragma unroll
         for (int k = 0; k < 8; ++k) sq = fmaf(xf[k], xf[k], sq);
         #pragma unroll
         for (int g = 0; g < 8; ++g) {
             if (g < gates) {
-                float ff[8];
-                unpack8_bf16(__ldg(&fp[(static_cast<size_t>(g) * 4 + c) * dim8 + tid]), ff);
+                uint4 fu = __ldg(&fp[(static_cast<size_t>(g) * 4 + c) * dim8 + tid]);
                 float s = dp[g];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) s = fmaf(xf[k], ff[k], s);
+                s = fmaf(xf[0], __uint_as_float((fu.x & 0xFFFFu) << 16), s);
+                s = fmaf(xf[1], __uint_as_float(fu.x & 0xFFFF0000u),      s);
+                s = fmaf(xf[2], __uint_as_float((fu.y & 0xFFFFu) << 16), s);
+                s = fmaf(xf[3], __uint_as_float(fu.y & 0xFFFF0000u),      s);
+                s = fmaf(xf[4], __uint_as_float((fu.z & 0xFFFFu) << 16), s);
+                s = fmaf(xf[5], __uint_as_float(fu.z & 0xFFFF0000u),      s);
+                s = fmaf(xf[6], __uint_as_float((fu.w & 0xFFFFu) << 16), s);
+                s = fmaf(xf[7], __uint_as_float(fu.w & 0xFFFF0000u),      s);
                 dp[g] = s;
             }
         }
-    };
-    acc_stream(xu0, 0);
-    acc_stream(xu1, 1);
-    acc_stream(xu2, 2);
-    acc_stream(xu3, 3);
+    }
 
     __shared__ float sm_red[9][12];
     __shared__ float g_sh[8];
@@ -1096,13 +1093,17 @@ void k_ihc_prefill_fused_1cta_bf16(
     __syncthreads();
 
     const float g0 = g_sh[0], g1 = g_sh[1], g2 = g_sh[2], g3 = g_sh[3];
-    float x0[8], x1[8], x2[8], x3[8], u[8];
-    unpack8_bf16(xu0, x0);
-    unpack8_bf16(xu1, x1);
-    unpack8_bf16(xu2, x2);
-    unpack8_bf16(xu3, x3);
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) u[k] = g0 * x0[k] + g1 * x1[k] + g2 * x2[k] + g3 * x3[k];
+    float u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto add_s = [&](int c, float gs) {
+        float xs[8];
+        unpack8_bf16(sm_hc[c][tid], xs);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) u[k] = fmaf(gs, xs[k], u[k]);
+    };
+    add_s(0, g0);
+    add_s(1, g1);
+    add_s(2, g2);
+    add_s(3, g3);
     uint4 uv = pack8_bf16(u);
     unpack8_bf16(uv, u);
     float usq = 0.0f;
@@ -2000,6 +2001,33 @@ void launch_dfly_confidence_scalar(
     float* d_out_prob, cudaStream_t stream)
 {
     k_dfly_confidence_scalar<<<1, 256, 0, stream>>>(d_h_slot, d_lc_feat, d_conf_w, d_conf_b, d_out_prob);
+}
+
+__global__ __launch_bounds__(256)
+void k_deinterleave_logits(
+    const float* __restrict__ src_all, // [world, rows, vocab_loc]
+    float*       __restrict__ dst_all, // [rows, world * vocab_loc]
+    int world, int rows, int vocab_loc)
+{
+    const size_t total = static_cast<size_t>(rows) * world * vocab_loc;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+    const size_t full_v = static_cast<size_t>(world) * vocab_loc;
+    const int r = static_cast<int>(idx / full_v);
+    const int col = static_cast<int>(idx - static_cast<size_t>(r) * full_v);
+    const int rk = col / vocab_loc;
+    const int vl = col - rk * vocab_loc;
+    dst_all[idx] = src_all[(static_cast<size_t>(rk) * rows + r) * vocab_loc + vl];
+}
+
+void launch_deinterleave_logits(
+    const float* d_src_all, float* d_dst_all,
+    int world, int rows, int vocab_loc, cudaStream_t stream)
+{
+    const size_t total = static_cast<size_t>(rows) * world * vocab_loc;
+    if (total == 0) return;
+    k_deinterleave_logits<<<static_cast<int>((total + 255ULL) / 256ULL), 256, 0, stream>>>(
+        d_src_all, d_dst_all, world, rows, vocab_loc);
 }
 
 void launch_dfly_argmax_to_tok(

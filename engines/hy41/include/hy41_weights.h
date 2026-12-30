@@ -255,6 +255,7 @@ struct DflyWeights {
     Int4G32Weight   lc_dn_i4;                 // [128, lc_inter_loc]    0.06 MB per step!
     Int4G32Weight   lc_out_i4;                // [vocab_loc, 128]       2.17 MB per step!
     MxFp8Weight     lc_out_mx;                // [vocab_loc, 128]       4.0 MB MXFP8 (exact BF16 draft acceptance!)
+    const void*     lc_out_row_l2  = nullptr; // FP16 [vocab_loc] rounded UP for exact Cauchy-Schwarz pruned lc_out!
     // confidence_head
     const uint16_t* conf_w         = nullptr; // BF16 [1, 3200]
     const uint16_t* conf_b         = nullptr; // BF16 [1]

@@ -49,6 +49,8 @@ int main(int argc, char** argv) {
     cfg.rank = 0;
     std::string tok_path;
     int max_tokens = 128;
+    float bench_temp = 0.0f;
+    float bench_top_p = 0.95f;
     bool run_ar = true;
     bool run_dfly = true;
     bool run_parity = true;
@@ -78,6 +80,8 @@ int main(int argc, char** argv) {
         else if (a == "--tcp-port" && i + 1 < argc)   cfg.comm_cfg.tcp_port = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc)    cfg.max_seq_len = std::atoi(argv[++i]);
         else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc)       bench_temp = std::strtof(argv[++i], nullptr);
+        else if (a == "--top-p" && i + 1 < argc)      bench_top_p = std::strtof(argv[++i], nullptr);
         else if (a == "--draft-k" && i + 1 < argc)    cfg.dfly_draft_k = std::atoi(argv[++i]);
         else if (a == "--no-fuse012")                 cfg.dfly_fuse012 = false;
         else if (a == "--conf-stop" && i + 1 < argc)  cfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
@@ -192,7 +196,8 @@ int main(int argc, char** argv) {
 
     if (run_ar) {
         SamplingParams sp;
-        sp.temperature = 0.0f;
+        sp.temperature = bench_temp;
+        sp.top_p = bench_top_p;
         sp.max_tokens = max_tokens;
         sp.use_dfly2 = false;
 
@@ -224,7 +229,8 @@ int main(int argc, char** argv) {
 
     if (run_dfly && engine.has_dfly2()) {
         SamplingParams sp;
-        sp.temperature = 0.0f;
+        sp.temperature = bench_temp;
+        sp.top_p = bench_top_p;
         sp.max_tokens = max_tokens;
         sp.use_dfly2 = true;
 
@@ -254,7 +260,7 @@ int main(int argc, char** argv) {
                         pr.dfly_ms / std::max(1, t_df_p.dfly_steps + t_df_c.dfly_steps + t_df_s.dfly_steps));
         }
 
-        if (run_parity && run_ar) {
+        if (run_parity && run_ar && bench_temp <= 1e-6f) {
             bool match_p = (ar_prose == dfly_prose);
             bool match_c = (ar_code == dfly_code);
             bool match_s = (ar_struct == dfly_struct);

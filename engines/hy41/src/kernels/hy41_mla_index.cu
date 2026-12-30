@@ -1207,7 +1207,7 @@ void k_mla_prefill_dense_tc(
 // Blackwell BF16 TC Sparse DSA Prefill FlashMLA specialized for H <= 8 (TP=4 DSA!):
 // Transposed K[16,64]@Q[8,64]^T & V^T[64,16]@P[8,16]^T -> 100% full m16n8k16 TC utilization (2x fewer MMAs!),
 // 32.8 KiB static SMEM (3 CTAs/SM = 3x gather latency hiding!), instant skip of -1 tiles, 0 spills!
-__global__ __launch_bounds__(256, 3)
+__global__ __launch_bounds__(256, 2)
 void k_mla_prefill_sparse_h8_tc(
     const __nv_bfloat16* __restrict__ q_abs,     // [H, M, 512]
     const __nv_bfloat16* __restrict__ q_pe,      // [H, M, 64]
@@ -3248,6 +3248,184 @@ void launch_unpack_dsa_kv_ktok(
     if (M_valid <= 0) return;
     k_unpack_dsa_kv_ktok<<<M_valid, 256, 0, stream>>>(
         d_packed_704, d_c_kv_cache, d_k_pe_cache, d_ix_ktok_all, M_valid, prev_len);
+}
+
+// 12-CTA Batched DSA Indexer Rollback + d_last_post_norm_ copy in ONE launch (0 host syncs!)
+__global__ __launch_bounds__(256)
+void k_rollback_dsa_batched(
+    const RollbackDsaLayerDesc* __restrict__ descs,
+    const float*                __restrict__ inv_freq,
+    const __nv_bfloat16*        __restrict__ hidden_src,
+    __nv_bfloat16*              __restrict__ last_post_norm,
+    float eps)
+{
+    const int li  = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    // CTA 0 copies d_last_post_norm_ [3072 BF16 = 384 uint4] concurrently!
+    if (li == 0 && hidden_src && last_post_norm) {
+        const uint4* hs = reinterpret_cast<const uint4*>(hidden_src);
+        uint4*       hd = reinterpret_cast<uint4*>(last_post_norm);
+        for (int i = tid; i < (kHidden >> 3); i += 256) hd[i] = hs[i];
+    }
+
+    const RollbackDsaLayerDesc D = descs[li];
+    // 1. Copy tail_keys [rem, 128] BF16 -> rem * 16 uint4
+    if (D.rem > 0) {
+        const int n_u4 = D.rem * (kIdxHeadDim >> 3);
+        const uint4* src = reinterpret_cast<const uint4*>(D.saved_tok_keys + static_cast<size_t>(D.usable) * kIdxHeadDim);
+        uint4*       dst = reinterpret_cast<uint4*>(D.tail_keys_dst);
+        for (int i = tid; i < n_u4; i += 256) dst[i] = src[i];
+    }
+    // 2. Copy last_topk_row [topk_copy_len] int32
+    if (D.topk_copy_len > 0 && D.topk_src && D.topk_dst) {
+        for (int i = tid; i < D.topk_copy_len; i += 256) D.topk_dst[i] = D.topk_src[i];
+    }
+    // 3. Re-pool n_new <= 4 groups via bit-exact k_index_pool_r4 math!
+    const int ng = D.n_new;
+    if (ng <= 0) return;
+
+    const int lane    = tid & 31;
+    const int warp    = tid >> 5;
+    const int half_id = tid >> 7;
+    const int d       = tid & 127;
+
+    __shared__ float tok_sh[4][4][128];
+    __shared__ float vw_sh[128][33];
+    __shared__ float gw_sh[128][33];
+    __shared__ float pooled_sh[4][128];
+    __shared__ float sg_sq[4][4];
+    __shared__ float inv_rms_sh[4];
+
+    for (int e = tid; e < 16 * 128; e += 256) {
+        int t = e >> 7;
+        int col = e & 127;
+        int gl = t >> 2;
+        int j = t & 3;
+        tok_sh[gl][j][col] = (gl < ng)
+            ? __bfloat162float(D.saved_tok_keys[(static_cast<size_t>(gl) * 4 + j) * 128 + col])
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const int gA = half_id;
+    const int gB = half_id + 2;
+    float vA0 = 0, vA1 = 0, vA2 = 0, vA3 = 0;
+    float gA0 = __ldg(&D.intra_ape[0 * 128 + d]), gA1 = __ldg(&D.intra_ape[1 * 128 + d]);
+    float gA2 = __ldg(&D.intra_ape[2 * 128 + d]), gA3 = __ldg(&D.intra_ape[3 * 128 + d]);
+    float vB0 = 0, vB1 = 0, vB2 = 0, vB3 = 0;
+    float gB0 = gA0, gB1 = gA1, gB2 = gA2, gB3 = gA3;
+
+    for (int k0 = 0; k0 < 128; k0 += 32) {
+        int c  = tid & 31;
+        int r0 = tid >> 5;
+        #pragma unroll
+        for (int rs = 0; rs < 128; rs += 8) {
+            int r = rs + r0;
+            vw_sh[r][c] = __ldg(&D.key_val_w[r * 128 + k0 + c]);
+            gw_sh[r][c] = __ldg(&D.key_gate_w[r * 128 + k0 + c]);
+        }
+        __syncthreads();
+        for (int kk = 0; kk < 32; ++kk) {
+            float wv = vw_sh[d][kk];
+            float wg = gw_sh[d][kk];
+            int k = k0 + kk;
+            if (gA < ng) {
+                float t0 = tok_sh[gA][0][k], t1 = tok_sh[gA][1][k], t2 = tok_sh[gA][2][k], t3 = tok_sh[gA][3][k];
+                vA0 = fmaf(t0, wv, vA0); gA0 = fmaf(t0, wg, gA0);
+                vA1 = fmaf(t1, wv, vA1); gA1 = fmaf(t1, wg, gA1);
+                vA2 = fmaf(t2, wv, vA2); gA2 = fmaf(t2, wg, gA2);
+                vA3 = fmaf(t3, wv, vA3); gA3 = fmaf(t3, wg, gA3);
+            }
+            if (gB < ng) {
+                float t0 = tok_sh[gB][0][k], t1 = tok_sh[gB][1][k], t2 = tok_sh[gB][2][k], t3 = tok_sh[gB][3][k];
+                vB0 = fmaf(t0, wv, vB0); gB0 = fmaf(t0, wg, gB0);
+                vB1 = fmaf(t1, wv, vB1); gB1 = fmaf(t1, wg, gB1);
+                vB2 = fmaf(t2, wv, vB2); gB2 = fmaf(t2, wg, gB2);
+                vB3 = fmaf(t3, wv, vB3); gB3 = fmaf(t3, wg, gB3);
+            }
+        }
+        __syncthreads();
+    }
+
+    float accA = 0.0f, accB = 0.0f;
+    if (gA < ng) {
+        float mx = fmaxf(fmaxf(gA0, gA1), fmaxf(gA2, gA3));
+        float e0 = expf(gA0 - mx), e1 = expf(gA1 - mx), e2 = expf(gA2 - mx), e3 = expf(gA3 - mx);
+        accA = (e0 * vA0 + e1 * vA1 + e2 * vA2 + e3 * vA3) / (e0 + e1 + e2 + e3);
+        pooled_sh[gA][d] = accA;
+    }
+    if (gB < ng) {
+        float mx = fmaxf(fmaxf(gB0, gB1), fmaxf(gB2, gB3));
+        float e0 = expf(gB0 - mx), e1 = expf(gB1 - mx), e2 = expf(gB2 - mx), e3 = expf(gB3 - mx);
+        accB = (e0 * vB0 + e1 * vB1 + e2 * vB2 + e3 * vB3) / (e0 + e1 + e2 + e3);
+        pooled_sh[gB][d] = accB;
+    }
+
+    float sqA = warp_sum((gA < ng) ? accA * accA : 0.0f);
+    float sqB = warp_sum((gB < ng) ? accB * accB : 0.0f);
+    if (lane == 0) {
+        sg_sq[gA][warp & 3] = sqA;
+        sg_sq[gB][warp & 3] = sqB;
+    }
+    __syncthreads();
+    if (tid < ng) {
+        float tot = sg_sq[tid][0] + sg_sq[tid][1] + sg_sq[tid][2] + sg_sq[tid][3];
+        inv_rms_sh[tid] = rsqrtf(tot / 128.0f + eps);
+    }
+    __syncthreads();
+
+    float nw = __ldg(&D.key_norm_w[d]);
+    if (gA < ng) pooled_sh[gA][d] = __bfloat162float(__float2bfloat16_rn(pooled_sh[gA][d] * inv_rms_sh[gA] * nw));
+    if (gB < ng) pooled_sh[gB][d] = __bfloat162float(__float2bfloat16_rn(pooled_sh[gB][d] * inv_rms_sh[gB] * nw));
+    __syncthreads();
+
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        int gl = (pass == 0) ? gA : gB;
+        if (gl < ng) {
+            size_t obase = static_cast<size_t>(gl) * 128;
+            if (d < 64) {
+                D.grp_keys_dst[obase + d] = __float2bfloat16_rn(pooled_sh[gl][d]);
+            } else {
+                int rd = d - 64;
+                int pair = rd >> 1;
+                const double theta = static_cast<double>(D.base_pos + gl * 4) * static_cast<double>(__ldg(&inv_freq[pair]));
+                constexpr double kInvHalfPi = 0.636619772367581343075535053490057448;
+                constexpr double kHalfPiHi  = 1.570796326734125614166259765625;
+                constexpr double kHalfPiLo  = 6.077100506506192249321226681078772e-11;
+                const double qd = rint(theta * kInvHalfPi);
+                const int q = static_cast<int>(static_cast<long long>(qd)) & 3;
+                const double r = fma(-qd, kHalfPiLo, fma(-qd, kHalfPiHi, theta));
+                const double r2 = r * r;
+                const double s0 = r * fma(r2, fma(r2, fma(r2, fma(r2, fma(r2, -2.5052108385441719e-8,
+                                      2.7557319223985891e-6), -1.9841269841269841e-4), 8.3333333333333332e-3),
+                                      -1.6666666666666666e-1), 1.0);
+                const double c0 = fma(r2, fma(r2, fma(r2, fma(r2, fma(r2, -2.7557319223985891e-7,
+                                      2.4801587301587302e-5), -1.3888888888888889e-3), 4.1666666666666664e-2),
+                                      -0.5), 1.0);
+                const float s = static_cast<float>((q == 0) ? s0 : (q == 1) ? c0 : (q == 2) ? -s0 : -c0);
+                const float c = static_cast<float>((q == 0) ? c0 : (q == 1) ? -s0 : (q == 2) ? -c0 : s0);
+                float xe = pooled_sh[gl][64 + (pair << 1)];
+                float xo = pooled_sh[gl][64 + (pair << 1) + 1];
+                D.grp_keys_dst[obase + d] = __float2bfloat16_rn(((rd & 1) == 0) ? (xe * c - xo * s) : (xo * c + xe * s));
+            }
+        }
+    }
+}
+
+void launch_rollback_dsa_batched(
+    const RollbackDsaLayerDesc* d_descs,
+    int                         num_dsa_layers,
+    const float*                d_inv_freq,
+    const __nv_bfloat16*        d_hidden_src,
+    __nv_bfloat16*              d_last_post_norm,
+    float                       eps,
+    cudaStream_t                stream)
+{
+    if (num_dsa_layers <= 0) return;
+    k_rollback_dsa_batched<<<num_dsa_layers, 256, 0, stream>>>(
+        d_descs, d_inv_freq, d_hidden_src, d_last_post_norm, eps);
 }
 
 } // namespace hy41::kernels

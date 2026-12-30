@@ -244,9 +244,15 @@ struct Hy41Engine::Workspace {
     // LM Head & Logits
     float*               d_logits_loc    = nullptr; // [16, vocab_loc]
     float*               d_logits_all    = nullptr; // [16, kVocab]
+    float*               d_logits_ag_tmp = nullptr; // [16, kVocab] 1-shot batched AllGather scratch (world_size > 1)
+    float*               h_logits_pin    = nullptr; // pinned [16, kVocab] (rank 0 fast D2H for temperature > 0)
     kernels::ArgmaxPair* d_argmax_loc    = nullptr; // [16]
     kernels::ArgmaxPair* d_argmax_all    = nullptr; // [4 * 16]
     kernels::ArgmaxPair* h_argmax_all    = nullptr; // pinned [4 * 16]
+
+    // Zero-sync 12-CTA batched DSA Indexer rollback descriptors
+    kernels::RollbackDsaLayerDesc* h_rb_descs = nullptr; // pinned [kNumDsaLayers]
+    kernels::RollbackDsaLayerDesc* d_rb_descs = nullptr; // [kNumDsaLayers]
 
     // Blackwell Block-32 MXFP8 & Certified INT8-g32 LM Head Workspaces
     kernels::MxFp8Workspace mx_ws;
@@ -280,15 +286,18 @@ struct Hy41Engine::Workspace {
         bool     record_rollback = false;
         bool     has_engram      = false;
         bool     sparse_mode     = false;
+        bool     full_logits     = false;
         int      num_subgraphs   = 0;
+        int      split_slots[kNumEngramLayers]{}; // SSD Engram slots waited before seg = 1..num_subgraphs-1
         cudaGraphExec_t exec[kNumEngramLayers + 1]{};
         uint64_t ring_ops[kNumEngramLayers + 1]{};
     };
     std::vector<GraphPlan> graph_plans;
 
     // Negotiated Engram owner per slot: -1=all local, >=0=owner rank, -2=disabled
-    int  eng_owner[kNumEngramLayers] = {-2, -2, -2, -2};
-    bool all_eng_ram                 = false; // True when every active Engram slot is RAM-resident -> 1 monolithic 42-layer CUDA graph!
+    int  eng_owner[kNumEngramLayers]    = {-2, -2, -2, -2};
+    bool eng_slot_ram[kNumEngramLayers] = {false, false, false, false}; // Per-slot RAM residency -> Partial-RAM 3-Sub graphs!
+    bool all_eng_ram                    = false; // True when every active Engram slot is RAM-resident -> 1 monolithic 42-layer CUDA graph!
 };
 
 Hy41Engine::Hy41Engine() = default;
@@ -312,8 +321,12 @@ void Hy41Engine::destroy() {
         cf(ws_->moe_sc.d_sorted_pairs); cf(ws_->moe_sc.d_active_exps); cf(ws_->moe_sc.d_num_active);
         cf(ws_->moe_sc.d_pair_out);
         cf(ws_->jang_sc.d_tile_cnt); cf(ws_->jang_sc.d_tile_ctr);
-        cf(ws_->d_logits_loc); cf(ws_->d_logits_all); cf(ws_->d_argmax_loc); cf(ws_->d_argmax_all);
+        cf(ws_->d_logits_loc); cf(ws_->d_logits_all); cf(ws_->d_logits_ag_tmp);
+        cf(ws_->d_argmax_loc); cf(ws_->d_argmax_all);
         if (ws_->h_argmax_all) { cudaFreeHost(ws_->h_argmax_all); ws_->h_argmax_all = nullptr; }
+        if (ws_->h_logits_pin) { cudaFreeHost(ws_->h_logits_pin); ws_->h_logits_pin = nullptr; }
+        cf(ws_->d_rb_descs);
+        if (ws_->h_rb_descs)   { cudaFreeHost(ws_->h_rb_descs);   ws_->h_rb_descs = nullptr; }
         cf(ws_->mx_ws.d_lt_ws); cf(ws_->mx_ws.d_act_fp8); cf(ws_->mx_ws.d_act_sc_swz);
         cf(ws_->mx_ws.d_sm_act_fp8); cf(ws_->mx_ws.d_sm_act_sc);
         if (ws_->mx_ws.lt) { cublasLtDestroy(ws_->mx_ws.lt); ws_->mx_ws.lt = nullptr; }
@@ -614,9 +627,17 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
 
     alloc(ws_->d_logits_loc, static_cast<size_t>(16) * weights_.vocab_loc());
     alloc(ws_->d_logits_all, static_cast<size_t>(16) * kVocab);
+    if (cfg_.world_size > 1) {
+        alloc(ws_->d_logits_ag_tmp, static_cast<size_t>(16) * kVocab);
+    }
+    if (cfg_.rank == 0) {
+        HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_logits_pin, static_cast<size_t>(16) * kVocab * sizeof(float), cudaHostAllocDefault));
+    }
     alloc(ws_->d_argmax_loc, 16);
     alloc(ws_->d_argmax_all, 4 * 16);
     HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_argmax_all, 4 * 16 * sizeof(kernels::ArgmaxPair), cudaHostAllocDefault));
+    alloc(ws_->d_rb_descs, kNumDsaLayers);
+    HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_rb_descs, kNumDsaLayers * sizeof(kernels::RollbackDsaLayerDesc), cudaHostAllocDefault));
     if (cublasLtCreate(&ws_->mx_ws.lt) != CUBLAS_STATUS_SUCCESS) {
         if (err) *err = "cublasLtCreate failed";
         return false;
@@ -754,6 +775,7 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
             }
             if (all_have && (all_ram || !any_ram)) {
                 ws_->eng_owner[s] = -1; // Every rank reads locally (all RAM-resident or all SSD)!
+                ws_->eng_slot_ram[s] = all_ram;
                 if (!all_ram) every_slot_ram = false;
             } else {
                 int pref = s % cfg_.world_size;
@@ -772,7 +794,10 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
                         }
                     }
                 }
-                if (ws_->eng_owner[s] >= 0 && !(((all_packed[ws_->eng_owner[s]] >> 8) & 0xFFu) & (1u << s))) {
+                const bool owner_ram = (ws_->eng_owner[s] >= 0) &&
+                                       ((((all_packed[ws_->eng_owner[s]] >> 8) & 0xFFu) & (1u << s)) != 0);
+                ws_->eng_slot_ram[s] = owner_ram;
+                if (ws_->eng_owner[s] >= 0 && !owner_ram) {
                     every_slot_ram = false;
                 }
             }
@@ -780,9 +805,17 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
         ws_->all_eng_ram = every_slot_ram && (ws_->eng_owner[0] != -2);
         engram_.set_owners(ws_->eng_owner);
         if (cfg_.rank == 0) {
-            std::fprintf(stderr, "[hy41_engine] Engram owners (L1,L11,L21,L31) = [%d, %d, %d, %d] | AllRAM=%s (1-Graph=%s)\n",
+            int n_ssd = 0;
+            for (int s = 0; s < kNumEngramLayers; ++s) {
+                if (ws_->eng_owner[s] != -2 && !ws_->eng_slot_ram[s]) ++n_ssd;
+            }
+            char sub_lbl[16];
+            if (n_ssd == 0) std::snprintf(sub_lbl, sizeof(sub_lbl), "ON");
+            else            std::snprintf(sub_lbl, sizeof(sub_lbl), "%d-Sub", n_ssd + 1);
+            std::fprintf(stderr, "[hy41_engine] Engram owners (L1,L11,L21,L31) = [%d, %d, %d, %d] | RAM=[%d,%d,%d,%d] | AllRAM=%s (1-Graph=%s)\n",
                          ws_->eng_owner[0], ws_->eng_owner[1], ws_->eng_owner[2], ws_->eng_owner[3],
-                         ws_->all_eng_ram ? "YES" : "NO", ws_->all_eng_ram ? "ON" : "5-Sub");
+                         (int)ws_->eng_slot_ram[0], (int)ws_->eng_slot_ram[1], (int)ws_->eng_slot_ram[2], (int)ws_->eng_slot_ram[3],
+                         ws_->all_eng_ram ? "YES" : "NO", sub_lbl);
         }
     }
 
@@ -1729,7 +1762,8 @@ bool Hy41Engine::execute_forward_impl(
     // ------------------------------------------------------------------------
     const bool need_sparse = (prev_len + n > kIdxCandidateTopK);
     const bool can_graph_sparse = !need_sparse || (state_.dsa[0].group_count >= kIdxHistTopK);
-    const bool use_graph = allow_graph && cfg_.enable_graphs && !need_full_logits &&
+    const bool use_graph = allow_graph && cfg_.enable_graphs &&
+                           (!need_full_logits || logit_rows <= 16) &&
                            (n == 1 || (record_rollback && n <= 16)) &&
                            can_graph_sparse;
     if (use_graph) {
@@ -1737,7 +1771,7 @@ bool Hy41Engine::execute_forward_impl(
         for (auto& p : ws_->graph_plans) {
             if (p.n == n && p.logit_rows == logit_rows &&
                 p.record_rollback == record_rollback && p.has_engram == has_engram &&
-                p.sparse_mode == need_sparse) {
+                p.sparse_mode == need_sparse && p.full_logits == need_full_logits) {
                 plan = &p;
                 break;
             }
@@ -1756,10 +1790,25 @@ bool Hy41Engine::execute_forward_impl(
             np.record_rollback = record_rollback;
             np.has_engram      = has_engram;
             np.sparse_mode     = need_sparse;
-            const bool split_subs = has_engram && !ws_->all_eng_ram;
-            np.num_subgraphs   = split_subs ? (kNumEngramLayers + 1) : 1;
+            np.full_logits     = need_full_logits;
 
-            const int seg_bounds[kNumEngramLayers + 2] = {0, 1, 11, 21, 31, kNumLayers};
+            // Partial-RAM Graph Splitting: ONLY break subgraphs at SSD-backed Engram slots!
+            // RAM-resident slots upload before Subgraph 0 -> TP=2 Cyber NVFP4 cuts 5-Sub -> 3-Sub (L0..L20 unbroken!).
+            int seg_bounds[kNumEngramLayers + 2]{};
+            int n_splits = 0;
+            seg_bounds[0] = 0;
+            if (has_engram && !ws_->all_eng_ram) {
+                for (int s = 0; s < kNumEngramLayers; ++s) {
+                    if (ws_->eng_owner[s] != -2 && !ws_->eng_slot_ram[s]) {
+                        np.split_slots[n_splits] = s;
+                        seg_bounds[n_splits + 1] = kEngramLayerIds[s];
+                        ++n_splits;
+                    }
+                }
+            }
+            seg_bounds[n_splits + 1] = kNumLayers;
+            np.num_subgraphs = n_splits + 1;
+
             const int32_t* d_pos_ptr = &ws_->d_graph_meta->prev_len;
 
             bool use_a = true;
@@ -1769,8 +1818,8 @@ bool Hy41Engine::execute_forward_impl(
             int swa_cursor = 0;
 
             for (int seg = 0; seg < np.num_subgraphs; ++seg) {
-                const int l_beg = split_subs ? seg_bounds[seg]     : 0;
-                const int l_end = split_subs ? seg_bounds[seg + 1] : kNumLayers;
+                const int l_beg = seg_bounds[seg];
+                const int l_end = seg_bounds[seg + 1];
 
                 comm_.reset_capture_ring_ops();
                 HY41_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed));
@@ -1790,7 +1839,7 @@ bool Hy41Engine::execute_forward_impl(
                     if (eslot >= 0 && has_engram && ws_->eng_owner[eslot] != -2) {
                         const int owner = ws_->eng_owner[eslot];
                         const size_t eng_bytes = static_cast<size_t>(n) * kEngramDim * 2;
-                        __nv_bfloat16* eng_raw_ptr = ws_->all_eng_ram ? ws_->d_eng_slot_raw[eslot] : ws_->d_eng_raw;
+                        __nv_bfloat16* eng_raw_ptr = ws_->eng_slot_ram[eslot] ? ws_->d_eng_slot_raw[eslot] : ws_->d_eng_raw;
                         if (owner >= 0 && cfg_.world_size > 1) {
                             comm_.ring_broadcast_raw(owner, eng_raw_ptr, eng_bytes, stream_);
                         }
@@ -2051,30 +2100,54 @@ bool Hy41Engine::execute_forward_impl(
                     if (logit_rows > 0) {
                         const int first = n - logit_rows;
                         const __nv_bfloat16* h_tail = ws_->d_post_norm_hidden + static_cast<size_t>(first) * kHidden;
-                        if (weights_.cert_lm_head_i4.valid() && logit_rows <= 16) {
-                            kernels::launch_cert_i4_lm_head_argmax(
-                                h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
-                                weights_.cert_lm_head_i4, ws_->d_logits_loc, ws_->d_argmax_loc,
-                                ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
-                        } else if (weights_.cert_lm_head.valid() && logit_rows <= 16) {
-                            kernels::launch_cert_i8_lm_head_argmax(
-                                h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
-                                weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
-                                ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
-                        } else {
+                        if (need_full_logits) {
                             kernels::launch_bf16_linear_f32_out(
                                 h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
                                 ws_->d_logits_loc, logit_rows, weights_.vocab_loc(), kHidden, cublas_, stream_);
-                            kernels::launch_local_argmax_f32(
-                                ws_->d_logits_loc, ws_->d_argmax_loc, logit_rows,
-                                weights_.vocab_loc(), weights_.vocab_off(), stream_);
-                        }
-                        const size_t pbytes = static_cast<size_t>(logit_rows) * sizeof(kernels::ArgmaxPair);
-                        if (cfg_.world_size > 1) {
-                            comm_.ring_allgather_raw(ws_->d_argmax_loc, ws_->d_argmax_all, pbytes, stream_);
-                            HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_all, pbytes * cfg_.world_size, cudaMemcpyDeviceToHost, stream_));
+                            if (cfg_.world_size > 1) {
+                                const size_t ag_bytes = static_cast<size_t>(logit_rows) * weights_.vocab_loc() * sizeof(float);
+                                if (logit_rows == 1) {
+                                    comm_.ring_allgather_raw(ws_->d_logits_loc, ws_->d_logits_all, ag_bytes, stream_);
+                                } else {
+                                    comm_.ring_allgather_raw(ws_->d_logits_loc, ws_->d_logits_ag_tmp, ag_bytes, stream_);
+                                    kernels::launch_deinterleave_logits(
+                                        ws_->d_logits_ag_tmp, ws_->d_logits_all,
+                                        cfg_.world_size, logit_rows, weights_.vocab_loc(), stream_);
+                                }
+                            }
+                            if (cfg_.rank == 0) {
+                                const float* src = (cfg_.world_size > 1) ? ws_->d_logits_all : ws_->d_logits_loc;
+                                HY41_CUDA_CHECK(cudaMemcpyAsync(
+                                    ws_->h_logits_pin, src,
+                                    static_cast<size_t>(logit_rows) * kVocab * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream_));
+                            }
                         } else {
-                            HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_loc, pbytes, cudaMemcpyDeviceToHost, stream_));
+                            if (weights_.cert_lm_head_i4.valid() && logit_rows <= 16) {
+                                kernels::launch_cert_i4_lm_head_argmax(
+                                    h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                                    weights_.cert_lm_head_i4, ws_->d_logits_loc, ws_->d_argmax_loc,
+                                    ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+                            } else if (weights_.cert_lm_head.valid() && logit_rows <= 16) {
+                                kernels::launch_cert_i8_lm_head_argmax(
+                                    h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                                    weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
+                                    ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+                            } else {
+                                kernels::launch_bf16_linear_f32_out(
+                                    h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                                    ws_->d_logits_loc, logit_rows, weights_.vocab_loc(), kHidden, cublas_, stream_);
+                                kernels::launch_local_argmax_f32(
+                                    ws_->d_logits_loc, ws_->d_argmax_loc, logit_rows,
+                                    weights_.vocab_loc(), weights_.vocab_off(), stream_);
+                            }
+                            const size_t pbytes = static_cast<size_t>(logit_rows) * sizeof(kernels::ArgmaxPair);
+                            if (cfg_.world_size > 1) {
+                                comm_.ring_allgather_raw(ws_->d_argmax_loc, ws_->d_argmax_all, pbytes, stream_);
+                                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_all, pbytes * cfg_.world_size, cudaMemcpyDeviceToHost, stream_));
+                            } else {
+                                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_loc, pbytes, cudaMemcpyDeviceToHost, stream_));
+                            }
                         }
                     }
                 }
@@ -2101,36 +2174,32 @@ bool Hy41Engine::execute_forward_impl(
         if (has_engram) {
             std::memcpy(ws_->h_eng_mask_pin, last_engram_span_.mask.data(), n);
             HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_mask, ws_->h_eng_mask_pin, n, cudaMemcpyHostToDevice, stream_));
-            if (ws_->all_eng_ram) {
-                const size_t eng_bytes = static_cast<size_t>(n) * kEngramDim * 2;
-                for (int s = 0; s < kNumEngramLayers; ++s) {
-                    const int owner = ws_->eng_owner[s];
-                    if (owner == -1 || owner == cfg_.rank) {
-                        engram_.lookup_ram_direct(last_engram_span_, s, ws_->h_eng_pin[s]);
-                        HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_slot_raw[s], ws_->h_eng_pin[s], eng_bytes, cudaMemcpyHostToDevice, stream_));
-                    }
+            const size_t eng_bytes = static_cast<size_t>(n) * kEngramDim * 2;
+            for (int s = 0; s < kNumEngramLayers; ++s) {
+                if (!ws_->eng_slot_ram[s]) continue;
+                const int owner = ws_->eng_owner[s];
+                if (owner == -1 || owner == cfg_.rank) {
+                    engram_.lookup_ram_direct(last_engram_span_, s, ws_->h_eng_pin[s]);
+                    HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_slot_raw[s], ws_->h_eng_pin[s], eng_bytes, cudaMemcpyHostToDevice, stream_));
                 }
             }
         }
 
-        // Launch Subgraph 0 (FULL 42 layers in ONE monolithic graph when all_eng_ram=true!)
+        // Launch Subgraph 0 (FULL 42 layers if all RAM; L0..L20 unbroken on TP=2 Partial-RAM 3-Sub!)
         HY41_CUDA_CHECK(cudaGraphLaunch(plan->exec[0], stream_));
         if (cfg_.world_size > 1) comm_.ring_note_submitted(plan->ring_ops[0]);
 
-        // Launch Subgraphs 1..4 ONLY when some Engram slots are still SSD-backed!
+        // Launch Subgraphs 1..n_splits ONLY for SSD-backed Engram slots!
         const size_t eng_bytes = static_cast<size_t>(n) * kEngramDim * 2;
-        for (int s = 0; s < plan->num_subgraphs - 1; ++s) {
+        for (int k = 0; k < plan->num_subgraphs - 1; ++k) {
+            const int s = plan->split_slots[k];
             const int owner = ws_->eng_owner[s];
             if (owner == -1 || owner == cfg_.rank) {
-                if (engram_.is_ram_resident(s)) {
-                    engram_.lookup_ram_direct(last_engram_span_, s, ws_->h_eng_pin[s]);
-                } else {
-                    engram_.wait_slot(eng_job, s, ws_->h_eng_pin[s]);
-                }
+                engram_.wait_slot(eng_job, s, ws_->h_eng_pin[s]);
                 HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_raw, ws_->h_eng_pin[s], eng_bytes, cudaMemcpyHostToDevice, stream_));
             }
-            HY41_CUDA_CHECK(cudaGraphLaunch(plan->exec[s + 1], stream_));
-            if (cfg_.world_size > 1) comm_.ring_note_submitted(plan->ring_ops[s + 1]);
+            HY41_CUDA_CHECK(cudaGraphLaunch(plan->exec[k + 1], stream_));
+            if (cfg_.world_size > 1) comm_.ring_note_submitted(plan->ring_ops[k + 1]);
         }
 
         HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -2140,7 +2209,17 @@ bool Hy41Engine::execute_forward_impl(
             comm_.set_next_slot(static_cast<int>(tot_ops & 3ULL));
         }
 
-        if (logit_rows > 0 && h_greedy_out && cfg_.rank == 0) {
+        if (need_full_logits && logit_rows > 0 && cfg_.rank == 0) {
+            if (h_full_logits_out) {
+                std::memcpy(h_full_logits_out, ws_->h_logits_pin, static_cast<size_t>(logit_rows) * kVocab * sizeof(float));
+            }
+            if (h_greedy_out) {
+                for (int r = 0; r < logit_rows; ++r) {
+                    const float* row = ws_->h_logits_pin + static_cast<size_t>(r) * kVocab;
+                    h_greedy_out[r] = static_cast<int32_t>(std::max_element(row, row + kVocab) - row);
+                }
+            }
+        } else if (logit_rows > 0 && h_greedy_out && cfg_.rank == 0) {
             for (int r = 0; r < logit_rows; ++r) {
                 float bv = -INFINITY;
                 int32_t bi = 0;
@@ -2650,18 +2729,34 @@ bool Hy41Engine::execute_forward_impl(
 
             if (need_full_logits) {
                 if (cfg_.world_size > 1) {
-                    for (int r = 0; r < logit_rows; ++r) {
+                    if (logit_rows == 1) {
                         comm_.ring_allgather_raw(
-                            ws_->d_logits_loc + static_cast<size_t>(r) * weights_.vocab_loc(),
-                            ws_->d_logits_all + static_cast<size_t>(r) * kVocab,
+                            ws_->d_logits_loc, ws_->d_logits_all,
                             static_cast<size_t>(weights_.vocab_loc()) * sizeof(float), stream_);
+                    } else if (logit_rows <= 16 && ws_->d_logits_ag_tmp) {
+                        comm_.ring_allgather_raw(
+                            ws_->d_logits_loc, ws_->d_logits_ag_tmp,
+                            static_cast<size_t>(logit_rows) * weights_.vocab_loc() * sizeof(float), stream_);
+                        kernels::launch_deinterleave_logits(
+                            ws_->d_logits_ag_tmp, ws_->d_logits_all,
+                            cfg_.world_size, logit_rows, weights_.vocab_loc(), stream_);
+                    } else {
+                        for (int r = 0; r < logit_rows; ++r) {
+                            comm_.ring_allgather_raw(
+                                ws_->d_logits_loc + static_cast<size_t>(r) * weights_.vocab_loc(),
+                                ws_->d_logits_all + static_cast<size_t>(r) * kVocab,
+                                static_cast<size_t>(weights_.vocab_loc()) * sizeof(float), stream_);
+                        }
                     }
                 }
                 const float* src = (cfg_.world_size > 1) ? ws_->d_logits_all : ws_->d_logits_loc;
                 if (h_full_logits_out && cfg_.rank == 0) {
-                    HY41_CUDA_CHECK(cudaMemcpyAsync(
-                        h_full_logits_out, src, static_cast<size_t>(logit_rows) * kVocab * sizeof(float),
-                        cudaMemcpyDeviceToHost, stream_));
+                    const size_t lbytes = static_cast<size_t>(logit_rows) * kVocab * sizeof(float);
+                    if (logit_rows <= 16 && ws_->h_logits_pin) {
+                        HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_logits_pin, src, lbytes, cudaMemcpyDeviceToHost, stream_));
+                    } else {
+                        HY41_CUDA_CHECK(cudaMemcpyAsync(h_full_logits_out, src, lbytes, cudaMemcpyDeviceToHost, stream_));
+                    }
                 }
             }
             if (h_greedy_out || !need_full_logits) {
@@ -2678,6 +2773,9 @@ bool Hy41Engine::execute_forward_impl(
             }
         }
         HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (need_full_logits && h_full_logits_out && cfg_.rank == 0 && logit_rows <= 16 && ws_->h_logits_pin) {
+            std::memcpy(h_full_logits_out, ws_->h_logits_pin, static_cast<size_t>(logit_rows) * kVocab * sizeof(float));
+        }
         if (h_greedy_out && cfg_.rank == 0) {
             for (int r = 0; r < logit_rows; ++r) {
                 float bv = -INFINITY;
@@ -2728,13 +2826,11 @@ bool Hy41Engine::rollback_verify(int retained, int verify_n) {
     const int base_len = state_.seq_len - verify_n;
     const int new_len  = base_len + retained;
 
-    // Copy the exact accepted token's post-norm hidden into d_last_post_norm_ for the NEXT DFly2.1 step!
-    HY41_CUDA_CHECK(cudaMemcpyAsync(
-        d_last_post_norm_, ws_->d_post_norm_hidden + static_cast<size_t>(retained - 1) * kHidden,
-        kHidden * 2, cudaMemcpyDeviceToDevice, stream_));
-
     if (retained == verify_n) {
-        HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        // Zero-sync: next dfly2_propose / forward_tokens executes in stream order!
+        HY41_CUDA_CHECK(cudaMemcpyAsync(
+            d_last_post_norm_, ws_->d_post_norm_hidden + static_cast<size_t>(retained - 1) * kHidden,
+            kHidden * 2, cudaMemcpyDeviceToDevice, stream_));
         return true;
     }
 
@@ -2742,46 +2838,56 @@ bool Hy41Engine::rollback_verify(int retained, int verify_n) {
     state_.token_history.resize(new_len);
     for (auto& s : state_.swa) s.len = new_len;
 
-    // O(1) DSA Indexer rollback (recomputes at most 1..2 groups from saved_tok_keys!)
+    // Zero-sync 12-CTA batched DSA Indexer rollback + d_last_post_norm_ copy in ONE launch!
     int dsa_idx = 0;
     for (int i = 0; i < kNumLayers; ++i) {
         if (!is_dsa_layer(i)) continue;
-        DsaLayerState& dsa = state_.dsa[dsa_idx++];
+        DsaLayerState& dsa = state_.dsa[dsa_idx];
         const IndexerWeights& ix = weights_.layers[i].attn.indexer;
         dsa.len = new_len;
         const int tot_kept = dsa.saved_tail_len + retained;
         const int n_new = tot_kept / kIdxCompressRatio;
         const int usable = n_new * kIdxCompressRatio;
         const int rem = tot_kept - usable;
-        if (n_new > 0) {
-            kernels::launch_index_pool_r4(
-                dsa.d_saved_tok_keys, ix.key_val_w, ix.key_gate_w, ix.intra_ape, ix.key_norm_w,
-                d_inv_freq_dsa_, dsa.d_grp_keys + static_cast<size_t>(dsa.saved_grp_count) * kIdxHeadDim,
-                n_new, dsa.saved_tail_base, kRmsNormEps, stream_);
-        }
+
+        auto& desc = ws_->h_rb_descs[dsa_idx++];
+        desc.saved_tok_keys = dsa.d_saved_tok_keys;
+        desc.grp_keys_dst   = dsa.d_grp_keys + static_cast<size_t>(dsa.saved_grp_count) * kIdxHeadDim;
+        desc.tail_keys_dst  = dsa.d_tail_keys;
+        desc.key_val_w      = ix.key_val_w;
+        desc.key_gate_w     = ix.key_gate_w;
+        desc.intra_ape      = ix.intra_ape;
+        desc.key_norm_w     = ix.key_norm_w;
+        desc.n_new          = n_new;
+        desc.usable         = usable;
+        desc.rem            = rem;
+        desc.base_pos       = dsa.saved_tail_base;
+        desc.topk_dst       = dsa.d_last_topk_row;
+
         dsa.group_count = dsa.saved_grp_count + n_new;
         dsa.tail_len = rem;
         dsa.tail_base_pos = dsa.saved_tail_base + usable;
-        if (rem > 0) {
-            HY41_CUDA_CHECK(cudaMemcpyAsync(
-                dsa.d_tail_keys, dsa.d_saved_tok_keys + usable * kIdxHeadDim,
-                rem * kIdxHeadDim * 2, cudaMemcpyDeviceToDevice, stream_));
-        }
         if (dsa.saved_topk_k > 0) {
-            dsa.last_topk_k = dsa.saved_topk_k;
-            HY41_CUDA_CHECK(cudaMemcpyAsync(
-                dsa.d_last_topk_row, dsa.d_saved_topk_rows + static_cast<size_t>(retained - 1) * dsa.saved_topk_k,
-                dsa.saved_topk_k * 4, cudaMemcpyDeviceToDevice, stream_));
+            dsa.last_topk_k    = dsa.saved_topk_k;
+            desc.topk_src      = dsa.d_saved_topk_rows + static_cast<size_t>(retained - 1) * dsa.saved_topk_k;
+            desc.topk_copy_len = dsa.saved_topk_k;
         } else {
-            dsa.last_topk_k = dsa.prev_topk_k;
-            if (dsa.prev_topk_k > 0) {
-                HY41_CUDA_CHECK(cudaMemcpyAsync(dsa.d_last_topk_row, dsa.d_prev_topk_row, dsa.prev_topk_k * 4, cudaMemcpyDeviceToDevice, stream_));
-            }
+            dsa.last_topk_k    = dsa.prev_topk_k;
+            desc.topk_src      = (dsa.prev_topk_k > 0) ? dsa.d_prev_topk_row : nullptr;
+            desc.topk_copy_len = dsa.prev_topk_k;
         }
     }
 
+    HY41_CUDA_CHECK(cudaMemcpyAsync(
+        ws_->d_rb_descs, ws_->h_rb_descs,
+        static_cast<size_t>(kNumDsaLayers) * sizeof(kernels::RollbackDsaLayerDesc),
+        cudaMemcpyHostToDevice, stream_));
+    kernels::launch_rollback_dsa_batched(
+        ws_->d_rb_descs, kNumDsaLayers, d_inv_freq_dsa_,
+        ws_->d_post_norm_hidden + static_cast<size_t>(retained - 1) * kHidden,
+        d_last_post_norm_, kRmsNormEps, stream_);
+
     if (engram_.active()) state_.engram_tail = last_engram_span_.tail_after(retained);
-    HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     return true;
 }
 

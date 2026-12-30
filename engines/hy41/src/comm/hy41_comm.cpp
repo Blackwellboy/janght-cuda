@@ -46,7 +46,7 @@ inline constexpr size_t kRoceSmallBytes   = 65536ULL;
 inline constexpr size_t kMboxOff          = 32768ULL;
 inline constexpr size_t kMboxEntry        = 256ULL;
 inline constexpr size_t kMboxEntries      = 64ULL;
-inline constexpr size_t kDualRailMinBytes = 16384ULL;
+inline constexpr size_t kDualRailMinBytes = 8192ULL;
 
 inline constexpr int kPeerCw  = 0;
 inline constexpr int kPeerCcw = 1;
@@ -623,6 +623,32 @@ struct Rail {
         return true;
     }
 
+    bool post_write_with_trailer(int slot, size_t off, size_t len, size_t tr_byte_off, uint64_t tr_tag) {
+        while (pending_send_cqe >= 6) { if (!poll_once()) return false; }
+        struct ibv_sge sge[2]{};
+        struct ibv_send_wr wr[2]{}, *bad = nullptr;
+        sge[0] = {reinterpret_cast<uint64_t>(mr_send[slot]->addr) + off, static_cast<uint32_t>(len), mr_send[slot]->lkey};
+        wr[0].wr_id = 0x1000ULL; wr[0].sg_list = &sge[0]; wr[0].num_sge = 1;
+        wr[0].opcode = IBV_WR_RDMA_WRITE;
+        wr[0].send_flags = (len <= max_inline) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u;
+        wr[0].wr.rdma.remote_addr = remote_info.raddr_recv[slot] + off;
+        wr[0].wr.rdma.rkey = remote_info.rkey_recv[slot];
+        wr[0].next = &wr[1];
+
+        sge[1] = {reinterpret_cast<uint64_t>(&tr_tag), sizeof(uint64_t), 0};
+        wr[1].wr_id = 0x1000ULL; wr[1].sg_list = &sge[1]; wr[1].num_sge = 1;
+        wr[1].opcode = IBV_WR_RDMA_WRITE;
+        ++send_cnt;
+        const bool sig = ((send_cnt & 7u) == 0u);
+        wr[1].send_flags = static_cast<unsigned int>(IBV_SEND_INLINE) | (sig ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u);
+        wr[1].wr.rdma.remote_addr = remote_info.raddr_recv[slot] + tr_byte_off;
+        wr[1].wr.rdma.rkey = remote_info.rkey_recv[slot];
+        wr[1].next = nullptr;
+        if (ibv_post_send(qp, &wr[0], &bad) != 0) return false;
+        if (sig) ++pending_send_cqe;
+        return true;
+    }
+
     bool wait_recv(bool drain_sends = true) {
         while (avail_recv_cqe <= 0 || (drain_sends && pending_send_cqe > 0)) { if (!poll_once()) return false; }
         --avail_recv_cqe;
@@ -1009,6 +1035,10 @@ struct DirectComm::Impl {
     Tp4Rail ccw_rails[kMaxRails];
     int     tp4_cw_n  = 0;
     int     tp4_ccw_n = 0;
+    void*   tp2_recv_ptrs[kRoceSlots]{};
+    size_t  tp2_buf_bytes = 0;
+    uint64_t tp2_tr_seq = 0;
+    int     tp2_last_tr_slot = -1;
     void*   tp4_recv_ptrs[kTp4Slots][kTp4Peers]{};
     size_t  tp4_buf_bytes = 0;
     uint64_t tp4_tr_seq = 0;
@@ -1016,10 +1046,57 @@ struct DirectComm::Impl {
     std::atomic<bool> proxy_stop{false};
     std::thread       proxy_th;
 
-    // TP=2 dual-rail post/wait with selective signaling for decode/verify!
+    bool tp2_drain_sends(int num_rails) {
+        for (;;) {
+            bool any = false;
+            for (int r = 0; r < num_rails; ++r) {
+                if (rails[r].pending_send_cqe > 0) {
+                    any = true;
+                    if (!rails[r].poll_once()) return false;
+                }
+            }
+            if (!any) return true;
+        }
+    }
+
+    // Lock-Free Dual-Rail Trailer-Poll for TP=2 (<= 256 KiB):
+    // 0 remote CQEs, 0 ibv_poll_cq, 0 ibv_post_recv on every decode/verify/DFly2/Engram transfer!
+    bool tp2_xchg_trailer(int num_rails, int slot, size_t nbytes) {
+        if (slot == tp2_last_tr_slot) {
+            if (!tp2_drain_sends(num_rails)) return false;
+        }
+        tp2_last_tr_slot = slot;
+        uint64_t tag = 0x5A3C96E100000000ULL ^ (++tp2_tr_seq * 0x9E3779B97F4A7C15ULL);
+        if (tag == 0ULL) tag = 1ULL;
+
+        const size_t kTrBase = tp2_buf_bytes - 128ULL;
+        const uint8_t* rbase = static_cast<const uint8_t*>(tp2_recv_ptrs[slot]) + kTrBase;
+        const uint64_t* p0   = reinterpret_cast<const uint64_t*>(rbase);
+
+        if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
+            const size_t half = (nbytes / 2ULL) & ~63ULL;
+            if (!rails[0].post_write_with_trailer(slot, 0,    half,          kTrBase,         tag) ||
+                !rails[1].post_write_with_trailer(slot, half, nbytes - half, kTrBase + 64ULL, tag)) {
+                return false;
+            }
+            const uint64_t* p1 = reinterpret_cast<const uint64_t*>(rbase + 64ULL);
+            while (__atomic_load_n(p0, __ATOMIC_ACQUIRE) != tag ||
+                   __atomic_load_n(p1, __ATOMIC_ACQUIRE) != tag) {
+                cpu_relax();
+            }
+            return true;
+        }
+        if (!rails[0].post_write_with_trailer(slot, 0, nbytes, kTrBase, tag)) return false;
+        while (__atomic_load_n(p0, __ATOMIC_ACQUIRE) != tag) {
+            cpu_relax();
+        }
+        return true;
+    }
+
+    // TP=2 dual-rail post/wait with deferred send-CQE drain on bulk!
     bool raw_post(int num_rails, int slot, size_t nbytes) {
         const uint32_t s = seq++;
-        const bool sig = (nbytes > 1048576ULL);
+        const bool sig = (nbytes > 2097152ULL);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             const size_t half = (nbytes / 2) & ~63ULL;
             return rails[0].post_write_imm(slot, 0, half, s, sig) &&
@@ -1029,7 +1106,7 @@ struct DirectComm::Impl {
     }
 
     bool raw_wait(int num_rails, size_t nbytes) {
-        const bool drain = (nbytes > 1048576ULL);
+        const bool drain = (nbytes > 2097152ULL);
         if (num_rails == 2 && nbytes >= kDualRailMinBytes) {
             while (rails[0].avail_recv_cqe <= 0 || rails[1].avail_recv_cqe <= 0 ||
                    (drain && (rails[0].pending_send_cqe > 0 || rails[1].pending_send_cqe > 0))) {
@@ -1719,6 +1796,13 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
     num_rails_ = std::min(active, peer_active);
     stats_.active_rails = num_rails_;
     stats_.roce_active = (num_rails_ > 0);
+    impl_->tp2_buf_bytes = buf_bytes_;
+    for (int s = 0; s < kRoceSlots; ++s) {
+        impl_->tp2_recv_ptrs[s] = h_recv_[s];
+        if (buf_bytes_ >= 128ULL) {
+            std::memset(static_cast<uint8_t*>(h_recv_[s]) + (buf_bytes_ - 128ULL), 0, 128);
+        }
+    }
     if (!tcp_barrier()) { destroy(); return false; }
 
     if (num_rails_ > 0) {
@@ -1728,11 +1812,15 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         ctrl_rdma_ = (mine && theirs);
         stats_.ctrl_rdma = ctrl_rdma_;
 
+        const char* tr_env = std::getenv("HY41_TP2_TRAILER");
+        const bool use_tp2_tr = !(tr_env && std::atoi(tr_env) == 0);
+        const size_t tp2_tr_max = (buf_bytes_ >= 4096ULL) ? std::min<size_t>(262144ULL, buf_bytes_ - 128ULL) : 0ULL;
+
         impl_->proxy_stop.store(false, std::memory_order_relaxed);
         ring_expected_seq_ = 0;
         auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
         const int nr = num_rails_;
-        impl_->proxy_th = std::thread([this, ctrl, nr]() {
+        impl_->proxy_th = std::thread([this, ctrl, nr, use_tp2_tr, tp2_tr_max]() {
             cpu_set_t avail;
             if (sched_getaffinity(0, sizeof(avail), &avail) == 0) {
                 for (int cpu : {6, 5, 16, 15, 4}) {
@@ -1750,7 +1838,9 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
                 if (ready > cur_seq) {
                     const uint32_t slot = ctrl->gpu_slot;
                     const uint32_t nb   = ctrl->gpu_nbytes;
-                    bool ok = impl_->raw_post(nr, static_cast<int>(slot), nb) && impl_->raw_wait(nr, nb);
+                    bool ok = (use_tp2_tr && nb <= tp2_tr_max)
+                        ? impl_->tp2_xchg_trailer(nr, static_cast<int>(slot), nb)
+                        : (impl_->raw_post(nr, static_cast<int>(slot), nb) && impl_->raw_wait(nr, nb));
                     dma_fence();
                     if (!ok) { __atomic_store_n(&ctrl->fault, 2u, __ATOMIC_RELEASE); break; }
                     cur_seq = ready;

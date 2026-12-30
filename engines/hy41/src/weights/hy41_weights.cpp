@@ -690,7 +690,9 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
             i4_jobs.push_back({D.mlp_gu_w, &D.mlp_gu_i4, 0, 2 * D.inter_loc,      kHidden,            0, kHidden});
             i4_jobs.push_back({D.mlp_dn_w, &D.mlp_dn_i4, 0, kHidden,              D.inter_loc,        0, D.inter_loc});
         }
-        if (lm_head_w && !enable_cert_head) {
+        const char* dfly_lm_i4_env = std::getenv("HY41_DFLY_LM_I4");
+        const bool want_dfly_lm_i4 = !enable_cert_head || (dfly_lm_i4_env != nullptr && std::atoi(dfly_lm_i4_env) != 0);
+        if (lm_head_w && want_dfly_lm_i4) {
             i4_jobs.push_back({lm_head_w, &dfly.lm_head_i4, 0, vocab_loc_, kHidden, 0, kHidden});
         }
         if (dfly.lc_gu_w && dfly.lc_dn_w && dfly.lc_out_w) {
@@ -706,6 +708,7 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
             tot = align256(tot) + static_cast<size_t>(2 * il) * (kHidden >> 5) * 2ULL;
             i4_jobs.push_back({dfly.lc_dn_w,  &dfly.lc_dn_i4,  0, kDflyLcRank, kDflyLcInter, io, il});
             dfly_mx_jobs.push_back({dfly.lc_out_w, &dfly.lc_out_mx, vocab_loc_, kDflyLcRank, false});
+            tot = align256(tot) + static_cast<size_t>(vocab_loc_) * 2ULL; // FP16 lc_out_row_l2 (120 KiB on TP=2!)
         }
         for (const auto& j : i4_jobs) {
             tot = align256(tot) + static_cast<size_t>(j.n_loc) * (j.k_loc >> 1);
@@ -889,6 +892,15 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
             };
             build_split(dfly.lc_gu_h_i4, 0);
             build_split(dfly.lc_gu_e_i4, kHidden);
+            cur = align256(cur);
+            void* rl2 = base + cur;
+            cur += static_cast<size_t>(vocab_loc_) * 2ULL;
+            if (dfly.lc_out_mx.valid()) {
+                kernels::build_mxfp8_row_l2_fp16_gpu(dfly.lc_out_mx, rl2, 0);
+            } else {
+                kernels::build_bf16_row_l2_fp16_gpu(reinterpret_cast<const __nv_bfloat16*>(dfly.lc_out_w), rl2, vocab_loc_, kDflyLcRank, 0);
+            }
+            dfly.lc_out_row_l2 = rl2;
         }
     }
 

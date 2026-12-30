@@ -20,6 +20,8 @@ inline constexpr float kHcMagnitude         = 2.0f;
 inline constexpr float kRmsNormEps          = 1e-5f;
 
 // Hybrid MLA Attention (12 DSA + 30 SWA)
+inline constexpr int kNumDsaLayers          = 12;
+inline constexpr int kNumSwaLayers          = 30;
 inline constexpr int kDsaHeads              = 32;
 inline constexpr int kSwaHeads              = 64;
 inline constexpr int kQLoraRank             = 1024;
