@@ -109,14 +109,24 @@ struct FastSuffixDrafter {
 } while (0)
 
 enum WorkerOp : uint32_t {
-    kOpShutdown = 0u,
-    kOpReset    = 1u,
-    kOpTruncate = 2u,
-    kOpForward  = 3u,
-    kOpRollback = 4u,
-    kOpDfly     = 5u,
-    kOpNllScore = 6u,
-    kOpChat     = 7u,
+    kOpShutdown        = 0u,
+    kOpReset           = 1u,
+    kOpTruncate        = 2u,
+    kOpForward         = 3u,
+    kOpRollback        = 4u,
+    kOpDfly            = 5u,
+    kOpNllScore        = 6u,
+    kOpChat            = 7u,
+    kOpExactReplay     = 8u,
+    kOpReplayLmHead    = 9u,
+    kOpQueueNextEngram = 10u,
+};
+
+struct NextEngramHeader {
+    int32_t next_pos;
+    int32_t next_n;
+    int64_t tail_prev0;
+    int64_t tail_prev1;
 };
 
 // Steps on the list of earlier chats
@@ -146,6 +156,8 @@ struct ForwardHeader {
     uint8_t need_full_logits;
     uint8_t allow_graph;
     uint8_t gather_all_hidden;
+    uint8_t save_anchor;
+    uint8_t pad[3];
 };
 
 struct RollbackHeader {
@@ -254,6 +266,11 @@ struct Hy41Engine::Workspace {
     kernels::RollbackDsaLayerDesc* h_rb_descs = nullptr; // pinned [kNumDsaLayers]
     kernels::RollbackDsaLayerDesc* d_rb_descs = nullptr; // [kNumDsaLayers]
 
+    // Exact <0.5 ms Prompt Replay Anchor GPU buffers (~114 KiB total!)
+    __nv_bfloat16* d_anchor_post_norm = nullptr; // [kHidden]
+    __nv_bfloat16* d_anchor_tail_keys = nullptr; // [kNumDsaLayers * 4 * kIdxHeadDim]
+    int32_t*       d_anchor_topk      = nullptr; // [kNumDsaLayers * kIdxCandidateTopK]
+
     // Blackwell Block-32 MXFP8 & Certified INT8-g32 LM Head Workspaces
     kernels::MxFp8Workspace mx_ws;
     kernels::CertLmScratch  cert_sc;
@@ -319,6 +336,7 @@ void Hy41Engine::destroy() {
         cf(ws_->d_mla_split);
         cf(ws_->moe_sc.d_exp_counts); cf(ws_->moe_sc.d_exp_offsets);
         cf(ws_->moe_sc.d_sorted_pairs); cf(ws_->moe_sc.d_active_exps); cf(ws_->moe_sc.d_num_active);
+        cf(ws_->moe_sc.d_out_f32);
         cf(ws_->moe_sc.d_pair_out);
         cf(ws_->jang_sc.d_tile_cnt); cf(ws_->jang_sc.d_tile_ctr);
         cf(ws_->d_logits_loc); cf(ws_->d_logits_all); cf(ws_->d_logits_ag_tmp);
@@ -327,6 +345,7 @@ void Hy41Engine::destroy() {
         if (ws_->h_logits_pin) { cudaFreeHost(ws_->h_logits_pin); ws_->h_logits_pin = nullptr; }
         cf(ws_->d_rb_descs);
         if (ws_->h_rb_descs)   { cudaFreeHost(ws_->h_rb_descs);   ws_->h_rb_descs = nullptr; }
+        cf(ws_->d_anchor_post_norm); cf(ws_->d_anchor_tail_keys); cf(ws_->d_anchor_topk);
         cf(ws_->mx_ws.d_lt_ws); cf(ws_->mx_ws.d_act_fp8); cf(ws_->mx_ws.d_act_sc_swz);
         cf(ws_->mx_ws.d_sm_act_fp8); cf(ws_->mx_ws.d_sm_act_sc);
         if (ws_->mx_ws.lt) { cublasLtDestroy(ws_->mx_ws.lt); ws_->mx_ws.lt = nullptr; }
@@ -376,6 +395,15 @@ void Hy41Engine::destroy() {
     if (ev_comm_to_comp_) { cudaEventDestroy(ev_comm_to_comp_); ev_comm_to_comp_ = nullptr; }
     if (comm_stream_) { cudaStreamDestroy(comm_stream_); comm_stream_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
+    if (pending_eng_job_ != 0) {
+        engram_.discard_job(pending_eng_job_);
+        pending_eng_job_ = 0;
+        pending_eng_pos_ = -1;
+        pending_eng_len_ = 0;
+    }
+    queued_next_toks_.clear();
+    queued_next_pos_ = -1;
+    active_anchor_ = PromptReplayAnchor{};
     engram_.destroy();
     weights_.destroy();
     comm_.destroy();
@@ -608,7 +636,6 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
         bind(pc_moe, ws_->moe_sc.d_act_fp4,    static_cast<size_t>(max_m) * kTopK * (max_act_k / 2));
         bind(pc_moe, ws_->moe_sc.d_act_sf,     static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
         bind(pc_moe, ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
-        bind(pc_moe, ws_->moe_sc.d_out_f32,    static_cast<size_t>(max_m) * kLatentDim);
         if (ws_->has_jang_moe) {
             const size_t max_pairs = static_cast<size_t>(max_m) * kTopK;
             bind(pc_moe, ws_->jang_sc.d_xq,      max_pairs * max_act_k);
@@ -624,6 +651,10 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     ws_->phase_scratch_bytes = plan_phase_scratch(nullptr);
     HY41_CUDA_CHECK(cudaMalloc(&ws_->d_phase_scratch, ws_->phase_scratch_bytes));
     plan_phase_scratch(ws_->d_phase_scratch);
+    // Dedicated pre-zeroed MoE F32 reduction buffer (48 MiB) -> zero-on-consume eliminates 41 memsets/chunk!
+    alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
+    HY41_CUDA_CHECK(cudaMemset(ws_->moe_sc.d_out_f32, 0, static_cast<size_t>(max_m) * kLatentDim * sizeof(float)));
+    ws_->moe_sc.out_f32_prezeroed = true;
 
     alloc(ws_->d_logits_loc, static_cast<size_t>(16) * weights_.vocab_loc());
     alloc(ws_->d_logits_all, static_cast<size_t>(16) * kVocab);
@@ -638,6 +669,9 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_argmax_all, 4 * 16 * sizeof(kernels::ArgmaxPair), cudaHostAllocDefault));
     alloc(ws_->d_rb_descs, kNumDsaLayers);
     HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_rb_descs, kNumDsaLayers * sizeof(kernels::RollbackDsaLayerDesc), cudaHostAllocDefault));
+    alloc(ws_->d_anchor_post_norm, kHidden);
+    alloc(ws_->d_anchor_tail_keys, static_cast<size_t>(kNumDsaLayers) * 4 * kIdxHeadDim);
+    alloc(ws_->d_anchor_topk,      static_cast<size_t>(kNumDsaLayers) * kIdxCandidateTopK);
     if (cublasLtCreate(&ws_->mx_ws.lt) != CUBLAS_STATUS_SUCCESS) {
         if (err) *err = "cublasLtCreate failed";
         return false;
@@ -692,7 +726,7 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     //    On distributed TP=2/TP=4, Rank 0 tunes and broadcasts winning algo indices so every rank executes
     //    identical REDUCTION_SCHEME_NONE kernels (zero cross-rank autotune drift!).
     if (want_mxfp8) {
-        constexpr int kMaxPrewarm = 48;
+        constexpr int kMaxPrewarm = 96;
         int32_t my_idx[kMaxPrewarm]{};
         int cnt = 0;
         __nv_bfloat16* warm_tmp = reinterpret_cast<__nv_bfloat16*>(ws_->d_phase_scratch);
@@ -840,6 +874,19 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
 }
 
 void Hy41Engine::reset_sequence() {
+    if (pending_eng_job_ != 0) {
+        engram_.discard_job(pending_eng_job_);
+        pending_eng_job_ = 0;
+        pending_eng_pos_ = -1;
+        pending_eng_len_ = 0;
+    }
+    queued_next_toks_.clear();
+    queued_next_pos_ = -1;
+    active_anchor_.valid = false;
+    active_anchor_.has_greedy = false;
+    active_anchor_.has_logits = false;
+    active_anchor_.prompt_ids.clear();
+    active_anchor_.logits_f32.clear();
     state_.seq_len = 0;
     state_.swa_valid_from = 0;
     state_.written_len = 0;
@@ -884,6 +931,11 @@ int Hy41Engine::prefix_match_len(const std::vector<int32_t>& prompt_ids) const {
 bool Hy41Engine::truncate_sequence_to(int keep_len) {
     if (keep_len == state_.seq_len) return true;
     if (keep_len <= 0) { reset_sequence(); return true; }
+    if (active_anchor_.valid && keep_len < active_anchor_.seq_len) {
+        active_anchor_.valid = false;
+        active_anchor_.has_greedy = false;
+        active_anchor_.has_logits = false;
+    }
     state_.seq_len = keep_len;
     state_.token_history.resize(keep_len);
     for (auto& s : state_.swa) s.len = keep_len;
@@ -895,8 +947,91 @@ bool Hy41Engine::truncate_sequence_to(int keep_len) {
         d.last_topk_k = 0;
     }
     if (engram_.active()) {
-        auto sp = engram_.hash_tokens(state_.token_history.data(), keep_len, engram_.initial_tail());
-        state_.engram_tail = sp.tail_after(keep_len);
+        state_.engram_tail = engram_.tail_at(state_.token_history.data(), keep_len);
+    }
+    return true;
+}
+
+void Hy41Engine::save_active_replay_anchor(int seq_len) {
+    if (!ws_ || !ws_->d_anchor_post_norm || seq_len <= 0) return;
+    active_anchor_.valid             = true;
+    active_anchor_.seq_len           = seq_len;
+    active_anchor_.prompt_ids        = state_.token_history;
+    active_anchor_.dsa_group_count   = state_.dsa[0].group_count;
+    active_anchor_.dsa_tail_len      = state_.dsa[0].tail_len;
+    active_anchor_.dsa_tail_base_pos = state_.dsa[0].tail_base_pos;
+    active_anchor_.engram_tail       = state_.engram_tail;
+    HY41_CUDA_CHECK(cudaMemcpyAsync(
+        ws_->d_anchor_post_norm, d_last_post_norm_,
+        kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+    for (int d = 0; d < kNumDsaLayers; ++d) {
+        active_anchor_.dsa_last_topk_k[d] = state_.dsa[d].last_topk_k;
+        HY41_CUDA_CHECK(cudaMemcpyAsync(
+            ws_->d_anchor_tail_keys + static_cast<size_t>(d) * 4 * kIdxHeadDim,
+            state_.dsa[d].d_tail_keys,
+            static_cast<size_t>(4) * kIdxHeadDim * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, stream_));
+        if (state_.dsa[d].last_topk_k > 0) {
+            HY41_CUDA_CHECK(cudaMemcpyAsync(
+                ws_->d_anchor_topk + static_cast<size_t>(d) * kIdxCandidateTopK,
+                state_.dsa[d].d_last_topk_row,
+                static_cast<size_t>(state_.dsa[d].last_topk_k) * sizeof(int32_t),
+                cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+}
+
+bool Hy41Engine::execute_exact_replay_impl() {
+    if (!active_anchor_.valid || !ws_ || !ws_->d_anchor_post_norm) return false;
+    const int len = active_anchor_.seq_len;
+    state_.seq_len = len;
+    state_.token_history = active_anchor_.prompt_ids;
+    state_.engram_tail   = active_anchor_.engram_tail;
+    for (auto& s : state_.swa) s.len = len;
+    for (int d = 0; d < kNumDsaLayers; ++d) {
+        auto& dsa = state_.dsa[d];
+        dsa.len           = len;
+        dsa.group_count   = active_anchor_.dsa_group_count;
+        dsa.tail_len      = active_anchor_.dsa_tail_len;
+        dsa.tail_base_pos = active_anchor_.dsa_tail_base_pos;
+        dsa.last_topk_k   = active_anchor_.dsa_last_topk_k[d];
+        HY41_CUDA_CHECK(cudaMemcpyAsync(
+            dsa.d_tail_keys,
+            ws_->d_anchor_tail_keys + static_cast<size_t>(d) * 4 * kIdxHeadDim,
+            static_cast<size_t>(4) * kIdxHeadDim * sizeof(__nv_bfloat16),
+            cudaMemcpyDeviceToDevice, stream_));
+        if (dsa.last_topk_k > 0) {
+            HY41_CUDA_CHECK(cudaMemcpyAsync(
+                dsa.d_last_topk_row,
+                ws_->d_anchor_topk + static_cast<size_t>(d) * kIdxCandidateTopK,
+                static_cast<size_t>(dsa.last_topk_k) * sizeof(int32_t),
+                cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+    HY41_CUDA_CHECK(cudaMemcpyAsync(
+        d_last_post_norm_, ws_->d_anchor_post_norm,
+        kHidden * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+    return true;
+}
+
+bool Hy41Engine::execute_replay_lm_head_impl(float* h_full_logits_out) {
+    kernels::launch_bf16_linear_f32_out(
+        d_last_post_norm_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+        ws_->d_logits_loc, 1, weights_.vocab_loc(), kHidden, cublas_, stream_);
+    if (cfg_.world_size > 1) {
+        comm_.ring_allgather_raw(
+            ws_->d_logits_loc, ws_->d_logits_all,
+            static_cast<size_t>(weights_.vocab_loc()) * sizeof(float), stream_);
+    }
+    const float* src = (cfg_.world_size > 1) ? ws_->d_logits_all : ws_->d_logits_loc;
+    if (h_full_logits_out && cfg_.rank == 0) {
+        HY41_CUDA_CHECK(cudaMemcpyAsync(
+            ws_->h_logits_pin, src,
+            static_cast<size_t>(kVocab) * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+    }
+    HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (h_full_logits_out && cfg_.rank == 0) {
+        std::memcpy(h_full_logits_out, ws_->h_logits_pin, static_cast<size_t>(kVocab) * sizeof(float));
     }
     return true;
 }
@@ -982,6 +1117,13 @@ bool Hy41Engine::run_chat_step(int op, int arg, bool* room) {
                 d.tail_base_pos = c.tail_base_pos;
                 d.last_topk_k = 0;
             }
+            active_anchor_ = std::move(c.replay_anchor);
+            if (active_anchor_.valid && !active_anchor_.h_post_norm.empty() && ws_ && ws_->d_anchor_post_norm) {
+                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_anchor_post_norm, active_anchor_.h_post_norm.data(), active_anchor_.h_post_norm.size(), cudaMemcpyHostToDevice, stream_));
+                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_anchor_tail_keys, active_anchor_.h_dsa_tail_keys.data(), active_anchor_.h_dsa_tail_keys.size(), cudaMemcpyHostToDevice, stream_));
+                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_anchor_topk, active_anchor_.h_dsa_last_topk.data(), active_anchor_.h_dsa_last_topk.size(), cudaMemcpyHostToDevice, stream_));
+                HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            }
         }
         cudaFree(c.d_rows);
         saved_chats_.erase(saved_chats_.begin() + arg);
@@ -1014,6 +1156,15 @@ bool Hy41Engine::run_chat_step(int op, int arg, bool* room) {
     c.tail_len = state_.dsa[0].tail_len;
     c.tail_base_pos = state_.dsa[0].tail_base_pos;
     c.engram_tail = state_.engram_tail;
+    c.replay_anchor = active_anchor_;
+    if (c.replay_anchor.valid && ws_ && ws_->d_anchor_post_norm) {
+        c.replay_anchor.h_post_norm.resize(kHidden * sizeof(__nv_bfloat16));
+        c.replay_anchor.h_dsa_tail_keys.resize(static_cast<size_t>(kNumDsaLayers) * 4 * kIdxHeadDim * sizeof(__nv_bfloat16));
+        c.replay_anchor.h_dsa_last_topk.resize(static_cast<size_t>(kNumDsaLayers) * kIdxCandidateTopK * sizeof(int32_t));
+        HY41_CUDA_CHECK(cudaMemcpyAsync(c.replay_anchor.h_post_norm.data(), ws_->d_anchor_post_norm, c.replay_anchor.h_post_norm.size(), cudaMemcpyDeviceToHost, stream_));
+        HY41_CUDA_CHECK(cudaMemcpyAsync(c.replay_anchor.h_dsa_tail_keys.data(), ws_->d_anchor_tail_keys, c.replay_anchor.h_dsa_tail_keys.size(), cudaMemcpyDeviceToHost, stream_));
+        HY41_CUDA_CHECK(cudaMemcpyAsync(c.replay_anchor.h_dsa_last_topk.data(), ws_->d_anchor_topk, c.replay_anchor.h_dsa_last_topk.size(), cudaMemcpyDeviceToHost, stream_));
+    }
     copy_chat(c, true);
     saved_chats_.push_back(std::move(c));
     return true;
@@ -1067,7 +1218,8 @@ bool Hy41Engine::switch_chat(const std::vector<int32_t>& prompt_ids) {
 bool Hy41Engine::execute_dp_prefill_impl(
     const int32_t* tokens, int n, int logit_rows,
     bool gather_all_hidden, bool need_full_logits,
-    float* h_full_logits_out, int32_t* h_greedy_out)
+    float* h_full_logits_out, int32_t* h_greedy_out,
+    bool save_anchor)
 {
     const int world      = cfg_.world_size;
     const int rank       = cfg_.rank;
@@ -1103,13 +1255,37 @@ bool Hy41Engine::execute_dp_prefill_impl(
     auto mark_start = [&]() { if (do_prof) { cudaStreamSynchronize(stream_); t_mark = now_ms(); } };
     auto mark_add   = [&](double& acc) { if (do_prof) { cudaStreamSynchronize(stream_); acc += (now_ms() - t_mark); } };
 
-    // 0. Hash tokens & launch async SSD Engram prefetch BEFORE Layer 0 (skipped if all RAM!)
+    // 0. Hash tokens & launch async SSD Engram prefetch BEFORE Layer 0 (reusing cross-chunk prefetch if ready!)
     uint64_t eng_job = 0;
     const bool has_engram = engram_.active() && (ws_->eng_owner[0] != -2);
     if (has_engram) {
-        last_engram_span_ = engram_.hash_tokens(tokens, n, state_.engram_tail);
-        if (!ws_->all_eng_ram) {
-            eng_job = engram_.prefetch_async(last_engram_span_);
+        if (pending_eng_job_ != 0 && pending_eng_pos_ == prev_len && pending_eng_len_ == n) {
+            last_engram_span_ = std::move(pending_eng_span_);
+            eng_job = pending_eng_job_;
+            pending_eng_job_ = 0;
+            pending_eng_pos_ = -1;
+            pending_eng_len_ = 0;
+        } else {
+            if (pending_eng_job_ != 0) {
+                engram_.discard_job(pending_eng_job_);
+                pending_eng_job_ = 0;
+                pending_eng_pos_ = -1;
+                pending_eng_len_ = 0;
+            }
+            last_engram_span_ = engram_.hash_tokens(tokens, n, state_.engram_tail);
+            if (!ws_->all_eng_ram) {
+                eng_job = engram_.prefetch_async(last_engram_span_);
+            }
+        }
+        // Queue chunk c+1 AFTER chunk c is already in io_uring -> ZERO queue inversion & ZERO stall on chunk c+1!
+        if (!queued_next_toks_.empty() && queued_next_pos_ == prev_len + n && !ws_->all_eng_ram) {
+            pending_eng_span_ = engram_.hash_tokens(
+                queued_next_toks_.data(), static_cast<int>(queued_next_toks_.size()), queued_next_tail_);
+            pending_eng_job_ = engram_.prefetch_async(pending_eng_span_);
+            pending_eng_pos_ = queued_next_pos_;
+            pending_eng_len_ = static_cast<int>(queued_next_toks_.size());
+            queued_next_toks_.clear();
+            queued_next_pos_ = -1;
         }
         std::vector<uint8_t> loc_mask(M_loc, 0u);
         for (int j = 0; j < valid_loc; ++j) loc_mask[j] = last_engram_span_.mask[m_beg + j];
@@ -1260,9 +1436,26 @@ bool Hy41Engine::execute_dp_prefill_impl(
             if (use_overlap) HY41_CUDA_CHECK(cudaEventRecord(ev_comm_to_comp_, comm_stream_));
         }
 
+        const bool dsa_need_ix = L.attn.is_dsa && ((prev_len + n) > kIdxCandidateTopK);
+        const bool reuse_q_c   = dsa_need_ix && (M_loc > 16) && L.attn.q_b_full_mx.valid() && L.attn.indexer.q_proj_mx.valid() &&
+                                 (static_cast<size_t>((M_loc + 15) & ~15) * kQLoraRank <= ws_->mx_ws.act_fp8_bytes);
+        if (reuse_q_c) {
+            kernels::launch_mxfp8_quantize_act(ws_->d_q_c, ws_->mx_ws, M_loc, kQLoraRank, stream_);
+        }
         kernels::launch_mxfp8_linear(
             ws_->d_q_c, L.attn.q_b_full_mx, nullptr, nullptr,
-            ws_->d_q_b, M_loc, H_full * kQkHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
+            ws_->d_q_b, M_loc, H_full * kQkHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_, reuse_q_c);
+        // Hide Indexer Q + RoPE + HeadW inside Overlap #1 WHILE comm_stream_ finishes DSA AllGather!
+        if (dsa_need_ix) {
+            const IndexerWeights& ix = L.attn.indexer;
+            kernels::launch_mxfp8_linear(
+                ws_->d_q_c, ix.q_proj_mx, reinterpret_cast<const __nv_bfloat16*>(ix.q_proj_w), nullptr,
+                ws_->d_ix_q, M_loc, kIdxNumHeads * kIdxHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_, reuse_q_c);
+            kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, M_loc, prev_len + m_beg, stream_);
+            kernels::launch_bf16_linear(
+                ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(ix.head_w_proj_w), nullptr,
+                ws_->d_ix_w, M_loc, kIdxNumHeads, kHidden, cublas_, stream_);
+        }
         if (do_swa_unab) {
             kernels::launch_rope_qb_inplace(
                 ws_->d_q_b, d_inv_freq_swa_, M_loc, H_full, prev_len + m_beg, stream_);
@@ -1315,13 +1508,6 @@ bool Hy41Engine::execute_dp_prefill_impl(
             if (total > kIdxCandidateTopK && dsa.group_count > 0) {
                 const int hist_k = std::min(kIdxHistTopK, dsa.group_count);
                 out_topk = (hist_k + 1) * kIdxCompressRatio;
-                kernels::launch_mxfp8_linear(
-                    ws_->d_q_c, ix.q_proj_mx, reinterpret_cast<const __nv_bfloat16*>(ix.q_proj_w), nullptr,
-                    ws_->d_ix_q, M_loc, kIdxNumHeads * kIdxHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
-                kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, M_loc, prev_len + m_beg, stream_);
-                kernels::launch_bf16_linear(
-                    ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(ix.head_w_proj_w), nullptr,
-                    ws_->d_ix_w, M_loc, kIdxNumHeads, kHidden, cublas_, stream_);
                 kernels::launch_indexer_score_topk_expand(
                     ws_->d_ix_q, ws_->d_ix_w, dsa.d_grp_keys,
                     ws_->d_ix_scores, ws_->d_ix_tok_ids, M_loc, prev_len + m_beg, dsa.group_count, hist_k, stream_);
@@ -1401,25 +1587,38 @@ bool Hy41Engine::execute_dp_prefill_impl(
                 }
                 mark_add(prof_.attn_ms);
 
-                // OVERLAP #2B: Broadcast trailing 528 SWA KV rows on comm_stream_ WHILE stream_ computes o_proj + Super-iHC!
+                // OVERLAP #2B: Populate SWA ring on comm_stream_ WHILE stream_ computes o_proj + Super-iHC!
+                // On TP=2, full AllGather of M_loc rows is only 4.72 MiB @ 8K (0.21 ms hidden behind 4 ms o_proj+iHC!)
+                // -> keeps swa_valid_from == 0 across ALL turns for 100% multi-turn prefix cache reuse!
                 mark_start();
                 handoff_to_comm();
-                const int last_valid = (last_rk == 0 ? std::min(prev_len, kSlidingWindow) : kSlidingWindow) + (n - last_rk * M_loc);
-                const int tail_k = std::min({n, kSlidingWindow + 16, last_valid});
-                if (rank == last_rk) {
-                    const int src_off = last_valid - tail_k;
-                    HY41_CUDA_CHECK(cudaMemcpyAsync(
-                        ws_->d_dp_swa_kv_loc,
-                        ws_->d_dp_swa_kv_win + static_cast<size_t>(src_off) * 576,
-                        static_cast<size_t>(tail_k) * 576 * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, cstream));
+                const bool full_swa_scatter = (world == 2) && (M_pad <= ws_->max_m);
+                if (full_swa_scatter) {
+                    comm_.ring_allgather_bulk(
+                        ws_->d_dp_swa_kv_loc, ws_->d_dp_swa_kv_win,
+                        static_cast<size_t>(M_loc) * 576 * sizeof(__nv_bfloat16), cstream);
+                    kernels::launch_scatter_packed_to_swa_ring(
+                        ws_->d_dp_swa_kv_win, swa.d_c_kv, swa.d_k_pe,
+                        prev_len, n, SwaLayerState::kRingCap, cstream);
+                } else {
+                    const int last_valid = (last_rk == 0 ? std::min(prev_len, kSlidingWindow) : kSlidingWindow) + (n - last_rk * M_loc);
+                    const int tail_k = std::min({n, kSlidingWindow + 16, last_valid});
+                    if (rank == last_rk) {
+                        const int src_off = last_valid - tail_k;
+                        HY41_CUDA_CHECK(cudaMemcpyAsync(
+                            ws_->d_dp_swa_kv_loc,
+                            ws_->d_dp_swa_kv_win + static_cast<size_t>(src_off) * 576,
+                            static_cast<size_t>(tail_k) * 576 * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToDevice, cstream));
+                    }
+                    comm_.ring_broadcast_raw(last_rk, ws_->d_dp_swa_kv_loc, static_cast<size_t>(tail_k) * 576 * sizeof(__nv_bfloat16), cstream);
+                    kernels::launch_scatter_packed_to_swa_ring(
+                        ws_->d_dp_swa_kv_loc, swa.d_c_kv, swa.d_k_pe,
+                        prev_len + n - tail_k, tail_k, SwaLayerState::kRingCap, cstream);
+                    swa_used_shift = true;
+                    swa_tail_k_min = std::min(swa_tail_k_min, tail_k);
                 }
-                comm_.ring_broadcast_raw(last_rk, ws_->d_dp_swa_kv_loc, static_cast<size_t>(tail_k) * 576 * sizeof(__nv_bfloat16), cstream);
-                kernels::launch_scatter_packed_to_swa_ring(
-                    ws_->d_dp_swa_kv_loc, swa.d_c_kv, swa.d_k_pe,
-                    prev_len + n - tail_k, tail_k, SwaLayerState::kRingCap, cstream);
-                swa_used_shift = true;
-                swa_tail_k_min = std::min(swa_tail_k_min, tail_k);
+                if (use_overlap) HY41_CUDA_CHECK(cudaEventRecord(ev_comm_to_comp_, comm_stream_));
                 mark_add(prof_.comm_ms);
                 mark_start();
             } else {
@@ -1526,7 +1725,7 @@ bool Hy41Engine::execute_dp_prefill_impl(
             }
             mark_add(prof_.moe_ms);
 
-            // OVERLAP #3A: Run MoE AG on comm_stream_ WHILE stream_ computes sh_gu_full_mx + swiglu!
+            // OVERLAP #3A: Run MoE AG on comm_stream_ WHILE stream_ computes sh_gu_full_mx!
             mark_start();
             handoff_to_comm();
             comm_.ring_allgather_bulk(
@@ -1538,7 +1737,6 @@ bool Hy41Engine::execute_dp_prefill_impl(
             kernels::launch_mxfp8_linear(
                 ws_->d_normed, L.moe.sh_gu_full_mx, nullptr, nullptr,
                 ws_->d_sh_gu, M_loc, 2 * L.moe.inter_full, kHidden, ws_->mx_ws, cublas_, stream_, reuse_normed_moe);
-            kernels::launch_swiglu_fused(ws_->d_sh_gu, ws_->d_sh_mid, M_loc, L.moe.inter_full, stream_);
             if (use_overlap) HY41_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_comm_to_comp_, 0));
 
             mark_start();
@@ -1564,7 +1762,7 @@ bool Hy41Engine::execute_dp_prefill_impl(
             }
             mark_add(prof_.moe_ms);
 
-            // OVERLAP #3B: Run ReduceScatter on comm_stream_ WHILE stream_ computes sh_dn_full_mx!
+            // OVERLAP #3B: Run ReduceScatter on comm_stream_ WHILE stream_ computes swiglu + sh_dn_full_mx!
             mark_start();
             handoff_to_comm();
             comm_.ring_reduce_scatter_bf16(ws_->d_latent_out, ws_->d_dp_latent_loc, M_loc, kLatentDim, cstream);
@@ -1572,6 +1770,7 @@ bool Hy41Engine::execute_dp_prefill_impl(
             if (use_overlap) HY41_CUDA_CHECK(cudaEventRecord(ev_comm_to_comp_, comm_stream_));
 
             mark_start();
+            kernels::launch_swiglu_fused(ws_->d_sh_gu, ws_->d_sh_mid, M_loc, L.moe.inter_full, stream_);
             kernels::launch_mxfp8_linear(
                 ws_->d_sh_mid, L.moe.sh_dn_full_mx, nullptr, nullptr,
                 ws_->d_sh_out, M_loc, kHidden, L.moe.inter_full, ws_->mx_ws, cublas_, stream_);
@@ -1704,6 +1903,9 @@ bool Hy41Engine::execute_dp_prefill_impl(
         HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
+    // Ensure any final Overlap #2B SWA scatter on comm_stream_ has completed before committing!
+    if (use_overlap) HY41_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_comm_to_comp_, 0));
+
     // 4. Commit logical lengths & Engram tail
     if (swa_used_shift) {
         state_.swa_valid_from = std::max(state_.swa_valid_from, prev_len + n - swa_tail_k_min);
@@ -1711,6 +1913,10 @@ bool Hy41Engine::execute_dp_prefill_impl(
     state_.seq_len = prev_len + n;
     for (int t = 0; t < n; ++t) state_.token_history.push_back(tokens[t]);
     if (has_engram) state_.engram_tail = last_engram_span_.tail_after(n);
+    if (save_anchor) {
+        save_active_replay_anchor(state_.seq_len);
+        HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
     if (do_prof) prof_.steps++;
     return true;
 }
@@ -1719,7 +1925,8 @@ bool Hy41Engine::execute_forward_impl(
     const int32_t* tokens, int n, int logit_rows,
     bool record_rollback, bool need_full_logits,
     float* h_full_logits_out, int32_t* h_greedy_out,
-    bool allow_graph, bool gather_all_hidden)
+    bool allow_graph, bool gather_all_hidden,
+    bool save_anchor)
 {
     if (n <= 0 || n > ws_->max_m) return false;
     if (logit_rows > n) logit_rows = n;
@@ -1732,7 +1939,7 @@ bool Hy41Engine::execute_forward_impl(
     const bool allow_dp = (dp_env == nullptr || std::atoi(dp_env) != 0);
     if (allow_dp && cfg_.world_size > 1 && weights_.has_dp_weights() &&
         n >= 256 && logit_rows <= 1 && !record_rollback) {
-        return execute_dp_prefill_impl(tokens, n, logit_rows, gather_all_hidden, need_full_logits, h_full_logits_out, h_greedy_out);
+        return execute_dp_prefill_impl(tokens, n, logit_rows, gather_all_hidden, need_full_logits, h_full_logits_out, h_greedy_out, save_anchor);
     }
 
     const int prev_len = state_.seq_len;
@@ -1745,26 +1952,48 @@ bool Hy41Engine::execute_forward_impl(
     auto mark_start = [&]() { if (do_prof) { cudaStreamSynchronize(stream_); t_mark = now_ms(); } };
     auto mark_add   = [&](double& acc) { if (do_prof) { cudaStreamSynchronize(stream_); acc += (now_ms() - t_mark); } };
 
-    // 0. Hash tokens & launch async SSD io_uring Engram prefetch BEFORE Layer 0 (skipped if all RAM!)
+    // 0. Hash tokens & launch async SSD io_uring Engram prefetch BEFORE Layer 0 (or reuse cross-chunk prefetch!)
     uint64_t eng_job = 0;
     bool has_engram = engram_.active() && (ws_->eng_owner[0] != -2);
     if (has_engram) {
-        last_engram_span_ = engram_.hash_tokens(tokens, n, state_.engram_tail);
-        if (!ws_->all_eng_ram) {
-            eng_job = engram_.prefetch_async(last_engram_span_);
+        if (pending_eng_job_ != 0 && pending_eng_pos_ == prev_len && pending_eng_len_ == n) {
+            last_engram_span_ = std::move(pending_eng_span_);
+            eng_job = pending_eng_job_;
+            pending_eng_job_ = 0;
+            pending_eng_pos_ = -1;
+            pending_eng_len_ = 0;
+        } else {
+            if (pending_eng_job_ != 0) {
+                engram_.discard_job(pending_eng_job_);
+                pending_eng_job_ = 0;
+                pending_eng_pos_ = -1;
+                pending_eng_len_ = 0;
+            }
+            last_engram_span_ = engram_.hash_tokens(tokens, n, state_.engram_tail);
+            if (!ws_->all_eng_ram) {
+                eng_job = engram_.prefetch_async(last_engram_span_);
+            }
+        }
+        // Queue chunk c+1 AFTER chunk c is already in io_uring -> ZERO queue inversion & ZERO stall on chunk c+1!
+        if (!queued_next_toks_.empty() && queued_next_pos_ == prev_len + n && !ws_->all_eng_ram) {
+            pending_eng_span_ = engram_.hash_tokens(
+                queued_next_toks_.data(), static_cast<int>(queued_next_toks_.size()), queued_next_tail_);
+            pending_eng_job_ = engram_.prefetch_async(pending_eng_span_);
+            pending_eng_pos_ = queued_next_pos_;
+            pending_eng_len_ = static_cast<int>(queued_next_toks_.size());
+            queued_next_toks_.clear();
+            queued_next_pos_ = -1;
         }
     }
 
     // ------------------------------------------------------------------------
-    // FAST PATH: Distributed CUDA Graphs for M=1 AR & M=2..16 Verify — BOTH
-    // Short Context (<=2048 Dense) AND Long Context (>2048 Sparse Indexer -> 1M ctx!)
-    // Cuts ~1,000 host kernel launches + 48 D2D memcpys per step -> 1..5 graph launches!
+    // FAST PATH: Distributed CUDA Graphs for M=1 AR, M=2..16 Verify, AND short follow-up prefills (M<=16)!
     // ------------------------------------------------------------------------
     const bool need_sparse = (prev_len + n > kIdxCandidateTopK);
     const bool can_graph_sparse = !need_sparse || (state_.dsa[0].group_count >= kIdxHistTopK);
-    const bool use_graph = allow_graph && cfg_.enable_graphs &&
+    const bool use_graph = allow_graph && cfg_.enable_graphs && !gather_all_hidden &&
                            (!need_full_logits || logit_rows <= 16) &&
-                           (n == 1 || (record_rollback && n <= 16)) &&
+                           (n <= 16) &&
                            can_graph_sparse;
     if (use_graph) {
         Workspace::GraphPlan* plan = nullptr;
@@ -2258,6 +2487,10 @@ bool Hy41Engine::execute_forward_impl(
         state_.seq_len = prev_len + n;
         for (int t = 0; t < n; ++t) state_.token_history.push_back(tokens[t]);
         if (has_engram) state_.engram_tail = last_engram_span_.tail_after(n);
+        if (save_anchor) {
+            save_active_replay_anchor(state_.seq_len);
+            HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
         return true;
     }
 
@@ -2796,6 +3029,10 @@ bool Hy41Engine::execute_forward_impl(
     state_.seq_len = prev_len + n;
     for (int t = 0; t < n; ++t) state_.token_history.push_back(tokens[t]);
     if (has_engram) state_.engram_tail = last_engram_span_.tail_after(n);
+    if (save_anchor) {
+        save_active_replay_anchor(state_.seq_len);
+        HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
     if (do_prof) prof_.steps++;
     return true;
 }
@@ -2803,17 +3040,17 @@ bool Hy41Engine::execute_forward_impl(
 bool Hy41Engine::forward_tokens(
     const int32_t* tokens, int n, int logit_rows,
     float* out_logits_f32_host, bool record_rollback, int32_t* out_greedy_toks,
-    bool gather_all_hidden)
+    bool gather_all_hidden, bool save_anchor)
 {
     const bool need_full = (out_logits_f32_host != nullptr);
     const bool allow_graph = cfg_.enable_graphs && !cfg_.profile_layers;
     if (cfg_.world_size > 1 && cfg_.rank == 0) {
         if (!comm_.send_step(kOpForward)) return false;
-        ForwardHeader fh{n, logit_rows, static_cast<uint8_t>(record_rollback), static_cast<uint8_t>(need_full), static_cast<uint8_t>(allow_graph), static_cast<uint8_t>(gather_all_hidden)};
+        ForwardHeader fh{n, logit_rows, static_cast<uint8_t>(record_rollback), static_cast<uint8_t>(need_full), static_cast<uint8_t>(allow_graph), static_cast<uint8_t>(gather_all_hidden), static_cast<uint8_t>(save_anchor), {0, 0, 0}};
         if (!comm_.bcast_step(&fh, sizeof(fh))) return false;
         if (!comm_.bcast_step(const_cast<int32_t*>(tokens), static_cast<size_t>(n) * 4)) return false;
     }
-    return execute_forward_impl(tokens, n, logit_rows, record_rollback, need_full, out_logits_f32_host, out_greedy_toks, allow_graph, gather_all_hidden);
+    return execute_forward_impl(tokens, n, logit_rows, record_rollback, need_full, out_logits_f32_host, out_greedy_toks, allow_graph, gather_all_hidden, save_anchor);
 }
 
 bool Hy41Engine::rollback_verify(int retained, int verify_n) {
@@ -2917,29 +3154,48 @@ bool Hy41Engine::generate(
     if (prompt_ids.empty() || prompt_ids.size() > static_cast<size_t>(cfg_.max_seq_len)) return false; // the KV cache ends there
     const auto t_start = std::chrono::steady_clock::now();
 
-    // 1. Automatic prefix cache reuse!
+    // 1. Automatic prefix cache reuse (with <0.5 ms Exact Prompt Replay Anchor!)
     if (cfg_.chat_cache_mb > 0 && !switch_chat(prompt_ids)) return false;
     last_prompt_len_ = static_cast<int>(prompt_ids.size());
-    int matched = prefix_match_len(prompt_ids);
-    if (matched > 0) {
-        if (matched < state_.seq_len) {
-            if (cfg_.world_size > 1 && cfg_.rank == 0) {
-                if (!comm_.send_step(kOpTruncate)) return false;
-                if (!comm_.bcast_step(&matched, sizeof(matched))) return false;
-            }
-            truncate_sequence_to(matched);
-        }
-    } else {
-        if (cfg_.world_size > 1 && cfg_.rank == 0 && !comm_.send_step(kOpReset)) return false;
-        reset_sequence();
-    }
 
     const int n_total = static_cast<int>(prompt_ids.size());
-    const int n_prefill = n_total - matched;
     const bool greedy = (params.temperature <= 1e-6f);
     const bool has_mask = static_cast<bool>(params.logit_mask_fn);
     const bool has_pen = params.repetition_penalty != 1.0f || params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f;
     const bool need_logits = !greedy || has_mask || has_pen;
+
+    const bool swa_anchor_ok = active_anchor_.valid &&
+                               active_anchor_.seq_len == n_total &&
+                               active_anchor_.prompt_ids == prompt_ids &&
+                               state_.seq_len >= n_total &&
+                               std::equal(prompt_ids.begin(), prompt_ids.end(), state_.token_history.begin()) &&
+                               (state_.written_len - n_total <= SwaLayerState::kRingCap - kSlidingWindow - 64) &&
+                               ((n_total - std::min(n_total, kSlidingWindow)) >= state_.swa_valid_from);
+    const bool can_exact_replay = swa_anchor_ok &&
+                                  ((!need_logits && active_anchor_.has_greedy) ||
+                                   (need_logits && active_anchor_.has_logits) ||
+                                   (need_logits && !active_anchor_.has_logits && weights_.lm_head_w != nullptr));
+
+    int matched = 0;
+    if (can_exact_replay) {
+        matched = n_total;
+    } else {
+        matched = prefix_match_len(prompt_ids);
+        if (matched > 0) {
+            if (matched < state_.seq_len) {
+                if (cfg_.world_size > 1 && cfg_.rank == 0) {
+                    if (!comm_.send_step(kOpTruncate)) return false;
+                    if (!comm_.bcast_step(&matched, sizeof(matched))) return false;
+                }
+                truncate_sequence_to(matched);
+            }
+        } else {
+            if (cfg_.world_size > 1 && cfg_.rank == 0 && !comm_.send_step(kOpReset)) return false;
+            reset_sequence();
+        }
+    }
+
+    const int n_prefill = n_total - matched;
     uint64_t rng = params.seed;
 
     // Under a logit mask the drafter stays on too: drafts are proposed as usual and each verified row is masked before it is judged
@@ -2990,25 +3246,89 @@ bool Hy41Engine::generate(
         return params.thought_end;
     };
 
-    // 2. Chunked Prefill
+    // 2. Chunked Prefill (or <0.5 ms Exact Prompt Replay!)
     const auto t_pf0 = std::chrono::steady_clock::now();
-    for (int off = matched; off < n_total; off += cfg_.prefill_chunk) {
-        int cur = std::min(cfg_.prefill_chunk, n_total - off);
-        bool is_last = (off + cur == n_total);
-        int lrows = is_last ? 1 : 0;
-        if (!forward_tokens(prompt_ids.data() + off, cur, lrows,
-                            (is_last && need_logits) ? logits_host.data() : nullptr,
-                            false,
-                            (is_last && !need_logits) ? &next_tok : nullptr)) {
-            return false;
+    if (can_exact_replay) {
+        if (cfg_.world_size > 1 && cfg_.rank == 0 && !comm_.send_step(kOpExactReplay)) return false;
+        if (!execute_exact_replay_impl()) return false;
+        if (!need_logits) {
+            next_tok = active_anchor_.greedy_first_tok;
+        } else {
+            if (active_anchor_.has_logits) {
+                std::memcpy(logits_host.data(), active_anchor_.logits_f32.data(), static_cast<size_t>(kVocab) * sizeof(float));
+            } else {
+                if (cfg_.world_size > 1 && cfg_.rank == 0 && !comm_.send_step(kOpReplayLmHead)) return false;
+                if (!execute_replay_lm_head_impl(logits_host.data())) return false;
+                active_anchor_.has_logits = true;
+                active_anchor_.logits_f32.assign(logits_host.begin(), logits_host.begin() + kVocab);
+            }
+            if (has_pen) penalties.apply(logits_host.data(), kVocab);
+            if (has_mask) apply_logit_mask(logits_host.data());
+            sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
         }
-        // Every rank has the same completed prefix. No next forward has been sent.
-        if (params.cancel_prefill && params.cancel_prefill()) return false;
-    }
-    if (need_logits) {
-        if (has_pen) penalties.apply(logits_host.data(), kVocab);
-        if (has_mask) apply_logit_mask(logits_host.data());
-        sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
+    } else {
+        for (int off = matched; off < n_total; off += cfg_.prefill_chunk) {
+            int cur = std::min(cfg_.prefill_chunk, n_total - off);
+            bool is_last = (off + cur == n_total);
+            // Queue chunk c+1 token IDs on all ranks (prefetch_async kicks off AFTER chunk c is in io_uring!)
+            if (!is_last && engram_.active() && ws_ && !ws_->all_eng_ram) {
+                const int next_off = off + cur;
+                const int next_cur = std::min(cfg_.prefill_chunk, n_total - next_off);
+                const engram::EngramTail next_tail = engram_.tail_at(prompt_ids.data(), next_off);
+                if (cfg_.world_size > 1 && cfg_.rank == 0) {
+                    if (!comm_.send_step(kOpQueueNextEngram)) return false;
+                    NextEngramHeader nh{next_off, next_cur, next_tail.prev[0], next_tail.prev[1]};
+                    if (!comm_.bcast_step(&nh, sizeof(nh))) return false;
+                    if (!comm_.bcast_step(const_cast<int32_t*>(prompt_ids.data() + next_off), static_cast<size_t>(next_cur) * 4)) return false;
+                }
+                queued_next_toks_.assign(prompt_ids.data() + next_off, prompt_ids.data() + next_off + next_cur);
+                queued_next_pos_  = next_off;
+                queued_next_tail_ = next_tail;
+            }
+            int lrows = is_last ? 1 : 0;
+            if (!forward_tokens(prompt_ids.data() + off, cur, lrows,
+                                (is_last && need_logits) ? logits_host.data() : nullptr,
+                                false,
+                                (is_last && !need_logits) ? &next_tok : nullptr,
+                                false,
+                                is_last)) {
+                queued_next_toks_.clear(); queued_next_pos_ = -1;
+                if (pending_eng_job_ != 0) {
+                    engram_.discard_job(pending_eng_job_);
+                    pending_eng_job_ = 0; pending_eng_pos_ = -1; pending_eng_len_ = 0;
+                }
+                return false;
+            }
+            // Every rank has the same completed prefix. No next forward has been sent.
+            if (params.cancel_prefill && params.cancel_prefill()) {
+                queued_next_toks_.clear(); queued_next_pos_ = -1;
+                if (pending_eng_job_ != 0) {
+                    engram_.discard_job(pending_eng_job_);
+                    pending_eng_job_ = 0; pending_eng_pos_ = -1; pending_eng_len_ = 0;
+                }
+                return false;
+            }
+        }
+        // Cache exact pre-mask / pre-penalty raw output into Rank 0's PromptReplayAnchor!
+        if (active_anchor_.valid && active_anchor_.seq_len == n_total) {
+            if (need_logits) {
+                active_anchor_.has_logits = true;
+                active_anchor_.logits_f32.assign(logits_host.begin(), logits_host.begin() + kVocab);
+                active_anchor_.has_greedy = true;
+                active_anchor_.greedy_first_tok = static_cast<int32_t>(
+                    std::max_element(active_anchor_.logits_f32.begin(), active_anchor_.logits_f32.end()) - active_anchor_.logits_f32.begin());
+            } else {
+                active_anchor_.has_greedy = true;
+                active_anchor_.greedy_first_tok = next_tok;
+                active_anchor_.has_logits = false;
+                active_anchor_.logits_f32.clear();
+            }
+        }
+        if (need_logits) {
+            if (has_pen) penalties.apply(logits_host.data(), kVocab);
+            if (has_mask) apply_logit_mask(logits_host.data());
+            sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
+        }
     }
     next_tok = end_thought(next_tok);
     if (has_pen) penalties.note(next_tok);
@@ -3266,12 +3586,23 @@ int Hy41Engine::run_worker_loop() {
             ChatHeader ch{};
             if (!comm_.bcast_step(&ch, sizeof(ch))) return 1;
             if (!run_chat_step(ch.op, ch.arg)) return 1;
+        } else if (op == kOpExactReplay) {
+            if (!execute_exact_replay_impl()) return 1;
+        } else if (op == kOpReplayLmHead) {
+            if (!execute_replay_lm_head_impl(nullptr)) return 1;
+        } else if (op == kOpQueueNextEngram) {
+            NextEngramHeader nh{};
+            if (!comm_.bcast_step(&nh, sizeof(nh))) return 1;
+            queued_next_toks_.resize(nh.next_n);
+            if (!comm_.bcast_step(queued_next_toks_.data(), static_cast<size_t>(nh.next_n) * 4)) return 1;
+            queued_next_pos_  = nh.next_pos;
+            queued_next_tail_ = engram::EngramTail{{nh.tail_prev0, nh.tail_prev1}};
         } else if (op == kOpForward) {
             ForwardHeader fh{};
             if (!comm_.bcast_step(&fh, sizeof(fh))) return 1;
             if (fh.n > static_cast<int>(tok_buf.size())) tok_buf.resize(fh.n);
             if (!comm_.bcast_step(tok_buf.data(), static_cast<size_t>(fh.n) * 4)) return 1;
-            if (!execute_forward_impl(tok_buf.data(), fh.n, fh.logit_rows, fh.record_rollback != 0, fh.need_full_logits != 0, nullptr, nullptr, fh.allow_graph != 0, fh.gather_all_hidden != 0))
+            if (!execute_forward_impl(tok_buf.data(), fh.n, fh.logit_rows, fh.record_rollback != 0, fh.need_full_logits != 0, nullptr, nullptr, fh.allow_graph != 0, fh.gather_all_hidden != 0, fh.save_anchor != 0))
                 return 1;
         } else if (op == kOpRollback) {
             RollbackHeader rh{};

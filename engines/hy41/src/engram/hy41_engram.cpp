@@ -995,6 +995,17 @@ void EngramProvider::set_owners(const int (&owner)[kNumEngramLayers]) {
     if (owner[0] == -2) active_ = false;
 }
 
+EngramTail EngramProvider::tail_at(const int32_t* ids, int len) const noexcept {
+    if (!active_ || !impl_ || len <= 0) return initial_tail();
+    auto comp = [&](int32_t tok) -> int64_t {
+        return (tok >= 0 && tok < kVocab && static_cast<size_t>(tok) < impl_->lookup.size())
+                   ? impl_->lookup[tok] : pad_compressed_;
+    };
+    const int64_t c_prev2 = (len >= 2) ? comp(ids[len - 2]) : pad_compressed_;
+    const int64_t c_prev1 = comp(ids[len - 1]);
+    return EngramTail{{c_prev2, c_prev1}};
+}
+
 EngramHashSpan EngramProvider::hash_tokens(const int32_t* ids, int n, EngramTail prev_tail) const {
     EngramHashSpan span;
     span.n_tokens = n;
@@ -1106,6 +1117,12 @@ bool EngramProvider::wait_slot(uint64_t job_id, int slot, uint16_t* dst_bf16) {
         impl_->active_jobs.erase(job_id);
     }
     return true;
+}
+
+void EngramProvider::discard_job(uint64_t job_id) {
+    if (job_id == 0 || !impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->jobs_mu);
+    impl_->active_jobs.erase(job_id);
 }
 
 EngramStats EngramProvider::stats() const noexcept {

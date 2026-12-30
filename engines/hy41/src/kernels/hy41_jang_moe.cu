@@ -446,10 +446,14 @@ void k_jmoe_det_sum16(
     out_bf16[static_cast<size_t>(m) * kLatentDim + d] = __float2bfloat16_rn(sum);
 }
 
+template <bool ZERO_IN>
 __global__ __launch_bounds__(256)
-void k_jmoe_cast_f32_to_bf16(const float* __restrict__ in_f32, __nv_bfloat16* __restrict__ out_bf16, size_t n) {
+void k_jmoe_cast_f32_to_bf16(float* __restrict__ in_f32, __nv_bfloat16* __restrict__ out_bf16, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    if (i < n) out_bf16[i] = __float2bfloat16_rn(in_f32[i]);
+    if (i < n) {
+        out_bf16[i] = __float2bfloat16_rn(in_f32[i]);
+        if constexpr (ZERO_IN) in_f32[i] = 0.0f;
+    }
 }
 
 // ============================================================================
@@ -2666,7 +2670,7 @@ void launch_jang_latent_moe(
 
     const bool use_det = (nv_sc.d_pair_out != nullptr && M <= nv_sc.pair_out_cap);
     float* dst_f32 = use_det ? nv_sc.d_pair_out : nv_sc.d_out_f32;
-    if (!use_det) {
+    if (!use_det && !nv_sc.out_f32_prezeroed) {
         cudaMemsetAsync(nv_sc.d_out_f32, 0, static_cast<size_t>(M) * kLatentDim * sizeof(float), stream);
     }
 
@@ -2749,7 +2753,11 @@ void launch_jang_latent_moe(
         k_jmoe_det_sum16<<<dim3(kLatentDim / 256, M), 256, 0, stream>>>(nv_sc.d_pair_out, d_route_ids, d_latent_out, M);
     } else {
         const size_t n_out = static_cast<size_t>(M) * kLatentDim;
-        k_jmoe_cast_f32_to_bf16<<<(n_out + 255) / 256, 256, 0, stream>>>(nv_sc.d_out_f32, d_latent_out, n_out);
+        if (nv_sc.out_f32_prezeroed) {
+            k_jmoe_cast_f32_to_bf16<true><<<(n_out + 255) / 256, 256, 0, stream>>>(nv_sc.d_out_f32, d_latent_out, n_out);
+        } else {
+            k_jmoe_cast_f32_to_bf16<false><<<(n_out + 255) / 256, 256, 0, stream>>>(nv_sc.d_out_f32, d_latent_out, n_out);
+        }
     }
 }
 

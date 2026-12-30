@@ -1290,13 +1290,29 @@ void k_mxfp8_gemm_kslice_small(
 // 5. Blackwell cuBLASLt VEC32_UE8M0 Cached + Autotuned Tensor Core GEMM (M > 16)
 // ============================================================================
 
+static inline int lt_m_bucket(int M_lt) noexcept {
+    if (M_lt <= 512)  return 0;
+    if (M_lt <= 2048) return 1;
+    if (M_lt <= 4608) return 2;
+    return 3;
+}
+static inline int lt_bucket_canon_m(int bucket) noexcept {
+    switch (bucket) {
+        case 0: return 256;
+        case 1: return 2048;
+        case 2: return 4096;
+        default: return 8192;
+    }
+}
+
 struct LtAlgoKey {
     cublasLtHandle_t lt;
     int N;
     int K;
     int out_f32;
+    int m_bucket;
     bool operator==(const LtAlgoKey& o) const noexcept {
-        return lt == o.lt && N == o.N && K == o.K && out_f32 == o.out_f32;
+        return lt == o.lt && N == o.N && K == o.K && out_f32 == o.out_f32 && m_bucket == o.m_bucket;
     }
 };
 struct LtAlgoKeyHash {
@@ -1305,6 +1321,7 @@ struct LtAlgoKeyHash {
         h ^= static_cast<size_t>(k.N) * 0x9e3779b97f4a7c15ULL;
         h ^= static_cast<size_t>(k.K) * 0xbf58476d1ce4e5b9ULL;
         h ^= static_cast<size_t>(k.out_f32) * 0x94d049bb133111ebULL;
+        h ^= static_cast<size_t>(k.m_bucket) * 0x2545f4914f6cdd1dULL;
         return h;
     }
 };
@@ -1343,7 +1360,8 @@ static bool run_cublaslt_mxfp8(
     cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8F_E4M3, K, M_lt, K);
     cublasLtMatrixLayoutCreate(&cDesc, out_dt,         N, M_lt, N);
 
-    LtAlgoKey key{ws.lt, N, K, out_f32 ? 1 : 0};
+    const int m_bkt = lt_m_bucket(M_lt);
+    LtAlgoKey key{ws.lt, N, K, out_f32 ? 1 : 0, m_bkt};
     LtAlgoEntry entry{};
     bool found = false;
     {
@@ -1353,10 +1371,10 @@ static bool run_cublaslt_mxfp8(
     }
 
     if (!found) {
-        constexpr int kCanonM = 2048;
+        const int canon_m = lt_bucket_canon_m(m_bkt);
         cublasLtMatrixLayout_t bCanon = nullptr, cCanon = nullptr;
-        cublasLtMatrixLayoutCreate(&bCanon, CUDA_R_8F_E4M3, K, kCanonM, K);
-        cublasLtMatrixLayoutCreate(&cCanon, out_dt,         N, kCanonM, N);
+        cublasLtMatrixLayoutCreate(&bCanon, CUDA_R_8F_E4M3, K, canon_m, K);
+        cublasLtMatrixLayoutCreate(&cCanon, out_dt,         N, canon_m, N);
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
@@ -1364,7 +1382,7 @@ static bool run_cublaslt_mxfp8(
         uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
                                              &red_mask, sizeof(red_mask));
-        constexpr int kMaxHeur = 16;
+        constexpr int kMaxHeur = 32;
         cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
         int returned = 0;
         cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
@@ -2053,18 +2071,18 @@ void prewarm_cublaslt_mxfp8(
     // Autotune at real prefill M=2048 (not 256!) so large-K o_proj_full_mx picks the peak 145+ TFLOPs tile!
     // When distributed, Rank 0 tunes (`tune_here=true`) and broadcasts winning algo indices so all ranks
     // install identical REDUCTION_SCHEME_NONE kernels (`tune_here=false`) with zero cross-rank algo drift!
-    auto warm = [&](const MxFp8Weight& w, bool out_f32) {
-        if (!w.valid() || !w.sc_swz || (w.N & 15) != 0) return;
+    auto warm_shape = [&](const MxFp8Weight& w, int N_eff, bool out_f32, int m_bkt) {
+        if (!w.valid() || !w.sc_swz || (N_eff & 15) != 0 || N_eff > w.N) return;
         const size_t elem_b = out_f32 ? 4ULL : 2ULL;
-        int warm_m = 2048;
+        int warm_m = lt_bucket_canon_m(m_bkt);
         while (warm_m > 256 &&
                (static_cast<size_t>(warm_m) * w.K > ws.act_fp8_bytes ||
-                static_cast<size_t>(warm_m) * w.N * elem_b > tmp_out_bytes)) {
+                static_cast<size_t>(warm_m) * N_eff * elem_b > tmp_out_bytes)) {
             warm_m >>= 1;
         }
         if (static_cast<size_t>(warm_m) * w.K > ws.act_fp8_bytes ||
-            static_cast<size_t>(warm_m) * w.N * elem_b > tmp_out_bytes) return;
-        LtAlgoKey key{ws.lt, w.N, w.K, out_f32 ? 1 : 0};
+            static_cast<size_t>(warm_m) * N_eff * elem_b > tmp_out_bytes) return;
+        LtAlgoKey key{ws.lt, N_eff, w.K, out_f32 ? 1 : 0, m_bkt};
         {
             std::lock_guard<std::mutex> lk(g_lt_mu);
             if (g_lt_cache.find(key) != g_lt_cache.end()) return;
@@ -2086,19 +2104,20 @@ void prewarm_cublaslt_mxfp8(
         cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_sc, sizeof(x_sc));
 
         cudaDataType_t out_dt = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
-        constexpr int kCanonM = 2048;
-        cublasLtMatrixLayoutCreate(&aDesc,  CUDA_R_8F_E4M3, w.K, w.N,     w.K);
-        cublasLtMatrixLayoutCreate(&bCanon, CUDA_R_8F_E4M3, w.K, kCanonM, w.K);
-        cublasLtMatrixLayoutCreate(&cCanon, out_dt,         w.N, kCanonM, w.N);
+        const int canon_m = lt_bucket_canon_m(m_bkt);
+        cublasLtMatrixLayoutCreate(&aDesc,  CUDA_R_8F_E4M3, w.K, N_eff,   w.K);
+        cublasLtMatrixLayoutCreate(&bCanon, CUDA_R_8F_E4M3, w.K, canon_m, w.K);
+        cublasLtMatrixLayoutCreate(&cCanon, out_dt,         N_eff, canon_m, N_eff);
         cublasLtMatmulPreference_t pref = nullptr;
         cublasLtMatmulPreferenceCreate(&pref);
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws.lt_ws_bytes, sizeof(ws.lt_ws_bytes));
         uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &red_mask, sizeof(red_mask));
-        cublasLtMatmulHeuristicResult_t heurs[16]{};
+        constexpr int kMaxHeur = 32;
+        cublasLtMatmulHeuristicResult_t heurs[kMaxHeur]{};
         int returned = 0;
         cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-            ws.lt, opDesc, aDesc, bCanon, cCanon, cCanon, pref, 16, heurs, &returned);
+            ws.lt, opDesc, aDesc, bCanon, cCanon, cCanon, pref, kMaxHeur, heurs, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         cublasLtMatrixLayoutDestroy(cCanon);
         cublasLtMatrixLayoutDestroy(bCanon);
@@ -2110,16 +2129,23 @@ void prewarm_cublaslt_mxfp8(
             if (tune_here && returned > 1) {
                 cublasLtMatrixLayout_t bDesc = nullptr, cDesc = nullptr;
                 cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_8F_E4M3, w.K, warm_m, w.K);
-                cublasLtMatrixLayoutCreate(&cDesc, out_dt,         w.N, warm_m, w.N);
+                cublasLtMatrixLayoutCreate(&cDesc, out_dt,         N_eff, warm_m, N_eff);
                 const float alpha = 1.0f, beta = 0.0f;
                 cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                 if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
                     float best_ms = 1e30f;
                     for (int ai = 0; ai < returned; ++ai) {
+                        cudaEventRecord(ev0, stream);
                         if (cublasLtMatmul(ws.lt, opDesc, &alpha, w.w_fp8, aDesc, ws.d_act_fp8, bDesc, &beta,
                                            d_tmp_out, cDesc, d_tmp_out, cDesc, &heurs[ai].algo,
                                            ws.d_lt_ws, ws.lt_ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) continue;
-                        if (cudaStreamSynchronize(stream) != cudaSuccess) continue;
+                        cudaEventRecord(ev1, stream);
+                        if (cudaEventSynchronize(ev1) != cudaSuccess) continue;
+                        float warm_ms = 0.0f;
+                        if (cudaEventElapsedTime(&warm_ms, ev0, ev1) == cudaSuccess &&
+                            best_ms < 1e29f && warm_ms > best_ms * 1.25f) {
+                            continue; // Early-skip slow outlier heuristics (>2.5x slower than current best)!
+                        }
                         cudaEventRecord(ev0, stream);
                         auto s1 = cublasLtMatmul(ws.lt, opDesc, &alpha, w.w_fp8, aDesc, ws.d_act_fp8, bDesc, &beta,
                                                  d_tmp_out, cDesc, d_tmp_out, cDesc, &heurs[ai].algo,
@@ -2156,6 +2182,11 @@ void prewarm_cublaslt_mxfp8(
         }
         cublasLtMatrixLayoutDestroy(aDesc);
         cublasLtMatmulDescDestroy(opDesc);
+    };
+    const int pref_bkt = (weights.tp_world() >= 4) ? 1 : ((weights.tp_world() == 2) ? 2 : 3);
+    auto warm = [&](const MxFp8Weight& w, bool out_f32) {
+        warm_shape(w, w.N, out_f32, pref_bkt);
+        if (pref_bkt > 1) warm_shape(w, w.N, out_f32, 1);
     };
     // Warm every unique shape ONCE (L0=DSA+Dense, L1=DSA+Engram+MoE, L2=SWA+MoE)!
     for (int idx : {0, 1, 2}) {

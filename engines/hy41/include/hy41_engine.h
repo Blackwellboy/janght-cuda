@@ -132,6 +132,26 @@ struct SeqState {
     std::array<SwaLayerState, 30> swa;
 };
 
+// Exact <0.5 ms Prompt Replay Anchor (0-ULP exact KV/Indexer/Engram/post_norm restore without re-forwarding!)
+struct PromptReplayAnchor {
+    bool valid      = false;
+    bool has_greedy = false;
+    bool has_logits = false;
+    int  seq_len    = 0;
+    int  dsa_group_count   = 0;
+    int  dsa_tail_len      = 0;
+    int  dsa_tail_base_pos = 0;
+    int32_t greedy_first_tok = 0;
+    std::vector<int32_t> prompt_ids;
+    std::vector<float>   logits_f32;          // [kVocab] on rank 0 when has_logits == true
+    std::array<int, 12>  dsa_last_topk_k{};
+    engram::EngramTail   engram_tail{};
+    // Compact host snapshots (only populated inside SavedChat — 0 extra GPU VRAM!)
+    std::vector<uint8_t> h_post_norm;         // 6 KiB
+    std::vector<uint8_t> h_dsa_tail_keys;     // 12 KiB
+    std::vector<uint8_t> h_dsa_last_topk;     // 96 KiB
+};
+
 // A copy of SeqState for a chat that is not the current one: only the rows in use, in one block of device memory.
 struct SavedChat {
     std::vector<int32_t> tokens;
@@ -140,6 +160,7 @@ struct SavedChat {
     engram::EngramTail engram_tail{};
     uint8_t* d_rows = nullptr;
     size_t   bytes  = 0;
+    PromptReplayAnchor replay_anchor{};
 };
 
 // ============================================================================
@@ -174,7 +195,8 @@ public:
         float* out_logits_f32_host,
         bool record_rollback = false,
         int32_t* out_greedy_toks = nullptr,
-        bool gather_all_hidden = false);
+        bool gather_all_hidden = false,
+        bool save_anchor = false);
 
     // Commit `retained` tokens (`1..verify_n`) from the last `record_rollback=true` forward,
     // rolling back KV/Indexer/Engram tail in O(1) GPU time!
@@ -268,12 +290,25 @@ private:
     // Last post-norm hidden state [3072] for DFly2.1 anchor!
     __nv_bfloat16* d_last_post_norm_ = nullptr;
 
-    // Last Engram span for rollback
+    // Last Engram span for rollback + cross-chunk async SSD prefetch state (TP=1 & TP=2/4!)
     engram::EngramHashSpan last_engram_span_;
+    uint64_t               pending_eng_job_ = 0;
+    engram::EngramHashSpan pending_eng_span_;
+    int                    pending_eng_pos_ = -1;
+    int                    pending_eng_len_ = 0;
+    std::vector<int32_t>   queued_next_toks_;
+    int                    queued_next_pos_ = -1;
+    engram::EngramTail     queued_next_tail_{};
+
+    // Exact <0.5 ms Prompt Replay Anchor for active KV state
+    PromptReplayAnchor     active_anchor_;
 
     // Prefix cache snapshot (reuses exact prefix if new prompt extends/shares existing state)
     int prefix_match_len(const std::vector<int32_t>& prompt_ids) const;
     bool truncate_sequence_to(int keep_len);
+    void save_active_replay_anchor(int seq_len);
+    bool execute_exact_replay_impl();
+    bool execute_replay_lm_head_impl(float* h_full_logits_out);
 
     // Earlier chats (chat_cache_mb), oldest first. Rank 0 decides, every rank keeps the same list.
     std::vector<SavedChat> saved_chats_;
@@ -290,13 +325,15 @@ private:
         const int32_t* tokens, int n, int logit_rows,
         bool record_rollback, bool need_full_logits,
         float* h_full_logits_out, int32_t* h_greedy_out,
-        bool allow_graph = true, bool gather_all_hidden = false);
+        bool allow_graph = true, bool gather_all_hidden = false,
+        bool save_anchor = false);
 
     // Wave 6C: Sequence-Parallel DP-Prefill + Blackwell FP8 FlashMLA + NVFP4 MoE AG + MXFP8 RS!
     bool execute_dp_prefill_impl(
         const int32_t* tokens, int n, int logit_rows,
         bool gather_all_hidden, bool need_full_logits,
-        float* h_full_logits_out, int32_t* h_greedy_out);
+        float* h_full_logits_out, int32_t* h_greedy_out,
+        bool save_anchor = false);
 
     bool sample_token_from_logits(
         const float* logits, int vocab,

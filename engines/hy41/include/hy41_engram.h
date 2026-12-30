@@ -96,6 +96,9 @@ public:
     // Pure CPU hashing (deterministic across all ranks!)
     EngramHashSpan hash_tokens(const int32_t* ids, int n, EngramTail prev_tail) const;
 
+    // O(1) Engram tail after prefix ids[0..len-1] (bit-exact with hash_tokens from initial_tail!)
+    EngramTail tail_at(const int32_t* ids, int len) const noexcept;
+
     // Zero-queue ultra-fast RAM lookup for RAM-resident slots (~1.5 us on M=1, ~3 ms on M=4096!)
     bool lookup_ram_direct(const EngramHashSpan& span, int slot, uint16_t* dst_bf16) const;
 
@@ -106,6 +109,9 @@ public:
     // Wait for a specific Engram slot (0..3) and copy [n_tokens, 1536] BF16 into `dst_bf16`.
     // Must only be called on a rank where local_owns(slot) == true.
     bool wait_slot(uint64_t job_id, int slot, uint16_t* dst_bf16);
+
+    // Release an unconsumed prefetch job (e.g., if prefill was cancelled between chunks).
+    void discard_job(uint64_t job_id);
 
     EngramStats stats() const noexcept;
 

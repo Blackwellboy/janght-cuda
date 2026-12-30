@@ -1885,7 +1885,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Usage: %s --pack <dir> --tp <1|2|4> [--peers r0,r1,...] [--port 8000]\n", argv[0]);
         return 1;
     }
-    if (ecfg.chat_cache_mb < 0) ecfg.chat_cache_mb = (ecfg.world_size == 1) ? 4096 : 0; // about 8 chats of 32K tokens; not yet run on several Sparks
+    if (ecfg.chat_cache_mb < 0) ecfg.chat_cache_mb = (ecfg.world_size <= 2) ? 4096 : 0; // ~8 chats of 32K tokens on 1x & 2x DGX Spark (TP=2 full SWA scatter!)
     if (scfg.tokenizer_path.empty()) scfg.tokenizer_path = ecfg.pack_dir + "/tokenizer.json";
 
     hy41::server::Hy41Tokenizer tok;

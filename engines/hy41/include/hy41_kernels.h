@@ -618,16 +618,18 @@ void launch_rope_qb_inplace(
     int M, int H, int pos_offset, cudaStream_t stream);
 
 void launch_swa_unabsorbed_fa_bf16(
-    const __nv_bfloat16* d_q,        // [M, H, 256] (q_nope[192] + q_pe_rope[64])
+    const __nv_bfloat16* d_q,        // [M, H_q_total, 256] (q_nope[192] + q_pe_rope[64])
     const __nv_bfloat16* d_k_nope,   // [kv_rows, H, 192]
     const __nv_bfloat16* d_k_pe,     // [kv_rows, 64] (shared across all H heads!)
     const __nv_bfloat16* d_v,        // [kv_rows, H, 256]
-    const __nv_bfloat16* d_sinks,    // [H]
-    const __nv_bfloat16* d_gate,     // [M, gate_stride] (default H*256)
-    __nv_bfloat16*       d_attn_out, // [M, H, 256] (fused * sigmoid(gate)!)
+    const __nv_bfloat16* d_sinks,    // [H_q_total]
+    const __nv_bfloat16* d_gate,     // [M, gate_stride] (default H_q_total*256)
+    __nv_bfloat16*       d_attn_out, // [M, H_q_total, 256] (fused * sigmoid(gate)!)
     int M, int H, int q_start_in_kv, int kv_rows, int window,
     float scale, cudaStream_t stream,
-    int gate_stride = 0);
+    int gate_stride = 0,
+    int h_offset = 0,
+    int H_q_total = 0);
 
 // ============================================================================
 // 4. Blackwell NVFP4 LatentMoE (Exact W4A16 M=1..16 + W4A4 TC m16n8k64 Prefill)
@@ -647,6 +649,7 @@ struct Nvfp4MoeScratch {
     float*         d_out_f32      = nullptr; // [M_max, 1536]
     float*         d_pair_out     = nullptr; // [pair_out_cap * 16, 1536] deterministic zero-atomic down reduce
     int            pair_out_cap   = 256;
+    bool           out_f32_prezeroed = false; // true when d_out_f32 is dedicated (not aliased) and zeroed on consume!
 };
 
 void launch_nvfp4_latent_moe(
