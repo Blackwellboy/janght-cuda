@@ -841,11 +841,20 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                                 }
                                 save_checkpoint_current(nullptr);
                             }
+                            const int save_len = std::min(j->params.save_len, plen - 1);
+                            if (save_len > 0 && can_save && save_len - matched >= 64) {
+                                if (!read_in_pieces(*j, seq_len_, save_len, [&](int, int end) { read_to_s0(end, false); })) continue;
+                                if (comm_.is_distributed()) {
+                                    SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
+                                    comm_.bcast_ctrl(&msg, sizeof(msg));
+                                }
+                                save_checkpoint_current(nullptr);
+                            }
                             if (!read_in_pieces(*j, seq_len_, plen, [&](int, int end) {
                                 read_to_s0(end, want_logits && end == plen);
                             })) continue;
                             j->pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->t_start).count();
-                            if (save_prompt) {
+                            if (save_prompt && save_len <= 0) {
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
                                     comm_.bcast_ctrl(&msg, sizeof(msg));
@@ -2310,13 +2319,22 @@ bool Ling33Engine::generate_solo(
         }
         save_checkpoint_current(nullptr);
     }
+    const int save_len = std::min(params.save_len, prompt_len - 1);
+    if (save_len > 0 && can_save && save_len - matched >= 64) {
+        if (!read_pieces(save_len, false)) return false;
+        if (comm_.is_distributed()) {
+            SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
+            comm_.bcast_ctrl(&msg, sizeof(msg));
+        }
+        save_checkpoint_current(nullptr);
+    }
     if (!read_pieces(prompt_len, want_logits)) return false;
 
     const auto t_pf_end = std::chrono::steady_clock::now();
     const double pf_ms = std::chrono::duration<double, std::milli>(t_pf_end - t_start).count();
 
     // Save prompt checkpoint for instant multi-turn replay!
-    if (save_prompt) {
+    if (save_prompt && save_len <= 0) {
         if (comm_.is_distributed() && cfg_.rank == 0) {
             SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
             comm_.bcast_ctrl(&msg, sizeof(msg));

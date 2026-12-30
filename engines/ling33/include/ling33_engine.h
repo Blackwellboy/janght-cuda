@@ -52,6 +52,7 @@ struct SamplingParams {
     float    presence_penalty   = 0.0f;
     float    frequency_penalty  = 0.0f;
     std::function<bool()> cancel_prefill; // rank zero, at prompt piece boundaries
+    int      save_len           = 0; // Save the chat after this many prompt tokens: the next turn leaves out the rest. 0 = all.
 };
 
 struct StepTiming {

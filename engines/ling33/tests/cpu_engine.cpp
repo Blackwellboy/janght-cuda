@@ -467,6 +467,49 @@ static void prompt_reuse() {
     check(t_reads == 1, "without saved chats the prompt is read in one go");
 }
 
+// A line that only one turn has: the chat is saved up to it, so the next turn, without the line, reads only what is new.
+static void one_turn_line() {
+    std::vector<uint64_t> drafts;
+    t_drafts = &drafts;
+    auto chat = words(300, 80), next = chat;
+    for (int w : words(30, 81)) next.push_back(w);
+    auto with_line = [](std::vector<int32_t> p) {
+        for (int w : words(20, 82)) p.push_back(w);
+        return p;
+    };
+    Ling33Engine fresh;
+    fresh.init(config(0, 1));
+    for (int batch : {1, 2}) for (int world : {1, 2}) {
+        auto cfg = [batch, world](int rank) {
+            auto c = config(rank, world, 256, 3);
+            c.max_batch = batch;
+            return c;
+        };
+        std::thread second([&] {
+            if (world == 1) return;
+            t_rank = 1;
+            Ling33Engine e;
+            e.init(cfg(1));
+            e.run_worker_loop();
+        });
+        Ling33Engine e;
+        e.init(cfg(0));
+        auto run = [&](const std::vector<int32_t>& prompt, int save_len, int cached) {
+            std::vector<int32_t> out;
+            SamplingParams sp;
+            sp.temperature = 0.0f; sp.max_tokens = 40; sp.use_dspark = false; sp.save_len = save_len;
+            StepTiming t;
+            e.generate(prompt, sp, out, &t);
+            return t.cached_tokens == cached && out == ask(fresh, prompt, 0.0f, false);
+        };
+        check(run(with_line(chat), 300, 0), "the first turn is read in full");
+        check(run(with_line(next), 330, 300), "the next turn with the line reuses the chat before it");
+        check(run(next, 0, 300), "and so does one without it");
+        e.stop_workers();
+        second.join();
+    }
+}
+
 // Text that repeats is copied without the drafter. The newest word is not in the history yet.
 static void copy() {
     std::vector<uint64_t> drafts;
@@ -813,6 +856,7 @@ int main(int argc, char** argv) {
     else if (name == "crowded-chats") crowded_chats();
     else if (name == "copy") copy();
     else if (name == "prompt-reuse") prompt_reuse();
+    else if (name == "one-turn-line") one_turn_line();
     else if (name == "context-end") context_end();
     else if (name == "drafter-memory") drafter_memory();
     else if (name == "joined-chat") joined_chat();
