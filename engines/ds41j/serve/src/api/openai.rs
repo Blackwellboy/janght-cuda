@@ -814,7 +814,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
     let logprobs_on = match root.get("logprobs") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().map_or(false, |v| v > 0),
+        Some(Value::Number(n)) => n.as_i64().map_or(false, |v| v >= 0),
         _ => {
             let err = ApiParamError::invalid_param("logprobs", "logprobs must be bool or integer >= 0");
             let _ = write_json_response(stream, 400, &err.to_openai_json()).await;
@@ -863,7 +863,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             return;
         }
     };
-    let prompt_lp_mode = (echo && logprobs_on) || prompt_logprobs_on;
+    let score_echo = echo && logprobs_on;
     let explicit_max = match parse_explicit_max_tokens(
         root,
         &["max_tokens", "max_completion_tokens", "max_output_tokens"],
@@ -871,7 +871,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         Ok(m) => m,
         Err(e) => {
             // Allow `max_tokens: 0` strictly for prompt-logprobs / echo NLL evaluation
-            let zero_ok = prompt_lp_mode
+            let zero_ok = (score_echo || prompt_logprobs_on)
                 && ["max_tokens", "max_completion_tokens", "max_output_tokens"]
                     .iter()
                     .find_map(|k| root.get(*k).filter(|v| !v.is_null()))
@@ -886,6 +886,11 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         }
     };
 
+    // The prompt scorer returns at most one extra token. Keep longer and
+    // default generations intact when zero alternatives are requested.
+    let zero_alternatives = val["logprobs"].as_i64() == Some(0) && !prompt_logprobs_on;
+    let prompt_lp_mode = prompt_logprobs_on
+        || (score_echo && (!zero_alternatives || matches!(explicit_max, Some(0 | 1))));
     let prompt_len = prompt_ids.len();
     let created = unix_timestamp_secs();
     let model = state.openai_model_name();
@@ -1030,7 +1035,10 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     return;
                 }
                 let _ = write_json_response(stream, 200, &resp.to_string()).await;
+                return;
             }
+            // Older engines can still generate a normal one-token completion.
+            Err(JANGHT_ERR_MISSING) if zero_alternatives && include_next => {}
             Err(JANGHT_ERR_MISSING) => {
                 let body = json!({
                     "error": {
@@ -1040,9 +1048,11 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 })
                 .to_string();
                 let _ = write_json_response(stream, 501, &body).await;
+                return;
             }
             Err(JANGHT_ERR_BUSY | JANGHT_ERR_MEMORY_FLOOR) => {
                 let _ = write_simple_error(stream, 503, "engine busy").await;
+                return;
             }
             Err(rc) => {
                 let _ = write_simple_error(
@@ -1051,9 +1061,9 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     &format!("prompt_logprobs failed (rc={rc})"),
                 )
                 .await;
+                return;
             }
         }
-        return;
     }
 
     // Standard completions generation
