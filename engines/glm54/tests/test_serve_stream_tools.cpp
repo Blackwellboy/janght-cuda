@@ -387,6 +387,44 @@ int main() {
             unknown.replace(unknown.find("read"), 4, "missing");
             out = post(path, start + unknown + choices + end);
             CHECK(has(out, "400 Bad Request") && g_prompt.empty(), "%s accepted an unavailable tool", path.c_str());
+            if (!messages) {
+                const std::string allow = chat ?
+                    R"("tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[)"
+                    R"({"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"ping"}}]}},)" :
+                    R"("tool_choice":{"type":"allowed_tools","mode":"auto","tools":[)"
+                    R"({"type":"function","name":"read"},{"type":"function","name":"ping"},{"type":"web_search"}]},)";
+                const std::string extra = chat ? R"(,{"type":"function","function":{"name":"ping"}}],)" :
+                    R"(,{"type":"function","name":"ping"},{"type":"web_search"}],)";
+                const auto all = choices.substr(0, choices.size() - 2) + extra;
+                reply((chat ? "plan</think>" : "") + other + call + "<tool_call>ping</tool_call>");
+                out = post(path, start + (streaming ? allow + all : all + allow) + end);
+                const auto offered = tok.decode(g_prompt);
+                CHECK(has(offered, "read") && has(offered, "ping") && !has(offered, "list") && !has(offered, "web_search"),
+                      "%s offered the wrong functions", path.c_str());
+                CHECK(has(out, R"("name":"read")") && has(out, R"("name":"ping")") && !has(out, R"("name":"list")"),
+                      "%s ignored allowed_tools", path.c_str());
+                CHECK(joined(out, chat ? "content" : "output_text") == other, "%s lost the unselected text", path.c_str());
+                CHECK(!has(offered, "You MUST call"), "%s auto must not demand a call", path.c_str());
+                auto required = allow;
+                required.replace(required.find("auto"), 4, "required");
+                out = post(path, start + (streaming ? required + all : all + required) + end);
+                CHECK(has(out, "200 OK") && has(tok.decode(g_prompt), "You MUST call"), "%s ignored the required mode", path.c_str());
+                // No matching local function still allows a text answer.
+                auto unavailable = choices;
+                unavailable.replace(unavailable.find("read"), 4, "other");
+                out = post(path, start + allow + unavailable + end);
+                CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "<tools>") &&
+                      !has(out, R"("name":"read")") && !has(out, R"("name":"ping")"), "%s no match", path.c_str());
+                out = post(path, start + required + unavailable + end);
+                CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "You MUST call"), "%s required without a match", path.c_str());
+                if (!chat) {
+                    out = post(path, start + R"("tool_choice":{"type":"allowed_tools","tools":[{"type":"web_search"}]},)" + all + end);
+                    CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "<tools>") &&
+                          has(joined(out, "output_text"), other), "hosted tool should allow a text answer");
+                }
+                out = post(path, start + R"("tool_choice":{"type":"future"},)" + choices + end);
+                CHECK(has(out, "200 OK") && has(out, R"("name":"list")"), "%s unknown choice changed", path.c_str());
+            }
             if (messages) {
                 const std::string off = R"("tool_choice":{"type":"none"},)";
                 reply((streaming ? "plan</think>Example " : "Example ") + call + "END");
@@ -397,6 +435,14 @@ int main() {
                 reply(call);
                 out = post(path, start + choices + R"("tool_choice":{"type":"auto"},)" + ask);
                 CHECK(has(tok.decode(g_prompt), "You may call") && has(out, "tool_use"), "Messages auto changed");
+                const std::string any = R"("tool_choice":{"type":"any"},)";
+                out = post(path, start + (streaming ? any + choices : choices + any) + ask);
+                const auto required = tok.decode(g_prompt);
+                CHECK(has(required, "You MUST call") && has(required, "list") && has(required, "read") &&
+                      has(out, "tool_use"), "Messages any should require a call and offer both tools");
+                out = post(path, start + any + ask);
+                CHECK(has(out, "200 OK") && !has(tok.decode(g_prompt), "You MUST call"),
+                      "Messages any without tools should still get an answer");
             }
         }
     }
