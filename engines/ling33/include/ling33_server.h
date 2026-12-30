@@ -35,7 +35,7 @@ public:
         std::vector<std::string> call_ids{};
         std::string result_id{};
         bool split = false;  // the server's own reply: a </think> in content is text
-        bool saved_tool_thought = false;
+        bool saved_thought = false;
     };
     std::string format_chat(
         const std::vector<ChatMessage>& messages,

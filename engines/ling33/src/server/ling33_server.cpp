@@ -1256,7 +1256,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     const int answer = std::max(1, sp.max_tokens < 0 ? quarter : std::min(sp.max_tokens, quarter));
     if (is_responses && static_cast<int>(pids.size()) > engine.max_seq_len() - answer) {
         bool retry = false;
-        for (auto& m : msgs) if (m.saved_tool_thought) {
+        // The same goes for the thoughts of plain replies.
+        for (auto& m : msgs) if (m.saved_thought) {
             m.reasoning_content.clear();
             retry = true;
         }
@@ -1462,7 +1463,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             for (size_t i = earlier; i < saved.history.size(); ++i) saved.history[i].split = true;
             if (earlier < saved.history.size() && !items.reasoning.empty()) {
                 saved.history[earlier].reasoning_content = std::move(items.reasoning);
-                saved.history[earlier].saved_tool_thought = true;
+                saved.history[earlier].saved_thought = true;
             }
             save_response(req_id, std::move(saved));
         }
@@ -1594,7 +1595,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 StoredResponse sr;
                 sr.serialized = response;
                 sr.history = std::move(history_msgs);
-                sr.history.push_back({"assistant", ct, rc, "", {}, "", true});
+                sr.history.push_back({"assistant", ct, rc, "", {}, "", true, !rc.empty()});
                 save_response(req_id, std::move(sr));
             }
             items.event(st_str, "\"response\":" + response);
@@ -1661,7 +1662,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 StoredResponse sr;
                 sr.model = cfg.model_name; sr.created_at = now_ts;
                 sr.history = history_msgs;
-                sr.history.push_back({"assistant", content, reasoning, "", {}, "", true});
+                sr.history.push_back({"assistant", content, reasoning, "", {}, "", true, !reasoning.empty()});
                 sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
                 sr.prompt_tokens = static_cast<int>(pids.size());
                 sr.completion_tokens = static_cast<int>(out_ids.size());

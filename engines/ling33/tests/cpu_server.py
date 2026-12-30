@@ -60,7 +60,7 @@ class Server:
 
 
 @contextmanager
-def server(*replies, merges=(), generation=None, separate_tokenizer=False):
+def server(*replies, merges=(), generation=None, separate_tokenizer=False, options=()):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
         keep = {*range(33, 127), *range(161, 173), *range(174, 256)}
@@ -84,7 +84,7 @@ def server(*replies, merges=(), generation=None, separate_tokenizer=False):
         with socket.socket() as s:
             s.bind((host, 0))
             port = s.getsockname()[1]
-        proc = subprocess.Popen([build(), "--pack", path, *args, "--host", host, "--port", str(port), "--sse-pace-ms", "0"])
+        proc = subprocess.Popen([build(), "--pack", path, *args, "--host", host, "--port", str(port), "--sse-pace-ms", "0", *options])
         try:
             srv = Server(path, port)
             srv.proc = proc
