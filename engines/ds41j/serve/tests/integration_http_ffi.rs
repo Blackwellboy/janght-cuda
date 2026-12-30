@@ -1387,13 +1387,19 @@ async fn test_streamed_responses_only_replay_closed_calls() {
             // Some clients answer the cut-off call with an error. Its result still needs the call.
             if stream {
                 let cut_id = &response["output"][3]["call_id"];
-                input.push(json!({"type":"function_call_output", "call_id":cut_id, "output":"Bad arguments."}));
-                let replay = json!({"input": &input, "tools": req["tools"]});
-                let (code, _, body) = post_json(&st, "/v1/responses", &replay, "").await;
-                assert_eq!(code, 200, "{body}");
-                let next: Value = serde_json::from_str(&body).unwrap();
-                let stored = st.response_store.get(next["id"].as_str().unwrap()).unwrap();
-                assert_eq!(stored.clean_messages[1].tool_calls.len(), 2);
+                for result in [
+                    json!({"type":"function_call_output", "call_id":cut_id, "output":"Bad arguments."}),
+                    json!({"role":"tool", "tool_call_id":cut_id, "content":"Bad arguments."}),
+                ] {
+                    let mut input = input.clone();
+                    input.push(result);
+                    let replay = json!({"input": &input, "tools": req["tools"]});
+                    let (code, _, body) = post_json(&st, "/v1/responses", &replay, "").await;
+                    assert_eq!(code, 200, "{body}");
+                    let next: Value = serde_json::from_str(&body).unwrap();
+                    let stored = st.response_store.get(next["id"].as_str().unwrap()).unwrap();
+                    assert_eq!(stored.clean_messages[1].tool_calls.len(), 2);
+                }
             }
         }
     }
