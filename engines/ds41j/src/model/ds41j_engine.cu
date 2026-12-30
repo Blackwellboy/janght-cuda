@@ -9296,6 +9296,7 @@ janght_rc_t janght_engine_open(const janght_config_t* cfg, janght_engine_t** out
         janght_config_t r0cfg = *cfg;
         r0cfg.pack_path = e->worker_pack_paths[0].c_str();
         janght_rc_t st0 = e->impl.init(r0cfg, devs[0], e->pcie_group.get());
+        if (st0 != JANGHT_OK) e->pcie_group->abort();   // the other GPUs may be waiting for this one
         while (init_sync->ok.load() + init_sync->fail.load() < W - 1) {
             std::this_thread::yield();
         }
