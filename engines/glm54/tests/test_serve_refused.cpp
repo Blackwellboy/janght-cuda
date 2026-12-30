@@ -7,7 +7,7 @@
 // Stand-in engine: remembers the prompt and settings and replays g_reply, one token at a time.
 static std::vector<int32_t> g_reply, g_prompt;
 static glm54_sample_params_t g_sp;
-static int g_rc = 0, g_token_ms = 0;
+static int g_rc = 0, g_token_ms = 0, g_term_at = 0;
 extern "C" {
 int glm54_engine_open(const glm54_config_t*, glm54_engine_t** out) { *out = reinterpret_cast<glm54_engine_t*>(&g_rc); return 0; }
 void glm54_engine_close(glm54_engine_t*) {}
@@ -20,6 +20,7 @@ int glm54_engine_generate(glm54_engine_t*, const int32_t* p, size_t n, const glm
     for (int32_t t : g_reply) {
         if (g_token_ms) ::usleep(g_token_ms * 1000);
         ++gen;
+        if (gen == g_term_at) ::raise(SIGTERM);
         const bool fin = glm54::is_eos_token(t) || gen >= sp->max_tokens;
         if (cb(t, fin, u) || fin) break;
     }
@@ -129,6 +130,35 @@ int main() {
                 CHECK(has(r, "HTTP/1.1 200") && has(r, R"("index":0)") && has(r, R"("finish_reason":"stop")"),
                       "%s %s: %s", path.c_str(), opt, r.c_str());
             }
+        }
+    }
+
+    // Signal at a known token, after the stream has sent some text.
+    ::signal(SIGTERM, sig_handler);
+    for (const std::string path : {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}) {
+        const std::string input = path == "/v1/completions" ? R"("prompt":"hi")" :
+                                  path == "/v1/responses" ? R"("input":"hi")" :
+                                  R"("messages":[{"role":"user","content":"hi"}])";
+        for (bool stream : {false, true}) {
+            const auto body = (stream ? R"({"stream":true,)" : "{") + input + "}";
+            reply("</think>OK!");
+            g_term_at = static_cast<int>(g_reply.size()) - 2;
+            const auto out = post(path, body);
+            g_stop.store(false);
+            CHECK(has(out, R"("error":{)") && has(out, "server_shutdown") &&
+                  (stream ? has(out, "event: error\ndata: ") && has(out, R"("O")") : has(out, "HTTP/1.1 503 ")),
+                  "%s stream=%d lost shutdown error: %s", path.c_str(), stream, out.c_str());
+            for (auto done : {"[DONE]", "message_stop", "response.completed", "response.incomplete", R"("finish_reason":")"})
+                CHECK(!has(out, done), "%s stream=%d ended with %s", path.c_str(), stream, done);
+
+            // A signal on the final token did not cut off this reply.
+            g_term_at = static_cast<int>(g_reply.size());
+            const auto complete = post(path, body);
+            g_stop.store(false);
+            const auto done = path == "/v1/messages" ? "message_stop" :
+                              path == "/v1/responses" ? "response.completed" : "[DONE]";
+            CHECK(has(complete, "200 OK") && has(complete, stream ? done : "OK!") && !has(complete, R"("error":{)"),
+                  "%s stream=%d: lost completed reply", path.c_str(), stream);
         }
     }
 
