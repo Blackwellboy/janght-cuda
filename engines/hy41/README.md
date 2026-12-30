@@ -3,12 +3,13 @@
 Clean-room native Blackwell CUDA inference runtime for **Hy4.1-flash NVFP4 & JANG (`JANGH2`, `JANG_4M`)** on **1×, 2×, and 4× NVIDIA DGX Spark (`GB10`, `sm_121a`)** and **RTX PRO 6000 Blackwell (`sm_120a`)**.
 
 > **Model Credits:**
+> - Cyber NVFP4: [`lyber-ai/Hy4.1-Flash-Cyber-NVFP4`](https://huggingface.co/lyber-ai/Hy4.1-Flash-Cyber-NVFP4) (based on `tencent/Hy4.1-flash`)
 > - NVFP4: [`lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4`](https://huggingface.co/lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4) (based on `tencent/Hy4.1-flash`)
 > - JANG Quantized: [`dealignai/Hy4.1-flash-UNCENSORED-JANGH2`](https://huggingface.co/dealignai/Hy4.1-flash-UNCENSORED-JANGH2) (`TP=1`) and [`dealignai/Hy4.1-flash-UNCENSORED-JANG_4M`](https://huggingface.co/dealignai/Hy4.1-flash-UNCENSORED-JANG_4M) (`TP=1/2`)
 
 ## Highlights
 
-- **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 372 kernels** (`scripts/audit_blackwell_sass.py`), prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
+- **100% Clean-Room Dual-Arch Blackwell Binaries (`sm_120a;sm_121a`):** Zero compiler warnings, zero register spills, **0 odd-UR `LDGSTS`, and 0 local-memory (`STL`/`LDL`) ops across all 277 kernels** (`scripts/audit_blackwell_sass.py`), stock CUDA 13.0 compatible prebuilt stripped binaries in [`bin/dgx-spark/`](bin/dgx-spark/).
 - **Full Hy4.1-flash Architecture (Strictly Non-Lossy):**
   - 42 layers with 4-stream **Super-iHC** (1-kernel fused BF16 cross-sublayer post-expand + pre-reduce + RMSNorm for `M≤16` and 1-CTA 384-thread fused prefill)
   - Hybrid **Gated MLA Attention** (12 Sparse **DSA** layers with 4:1 FP32 Gated **Compressed Indexer** + 30 **SWA-512** layers, learnable attention sinks)
@@ -54,6 +55,23 @@ Measured on **NVIDIA DGX Spark (`GB10`, 48 SMs, 24 MiB L2, 121.69 GiB LPDDR5X UM
 | **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`8,295.4 tok/s`** (`3.81 s`) · Decode **`105.63 tok/s`** | **PASS** · Prefill **`4,570.2 tok/s`** (`6.92 s`) · Decode **`46.30 tok/s`** | **PASS** · Prefill **`2,427.4 tok/s`** (`13.02 s`) · Decode **`26.28 tok/s`** |
 | **Active-Load GPU SM Clock / Temp / Power** | `2,470–2,502 MHz` · `54–69 °C` · `32–72 W` (`96%`) | `2,444–2,502 MHz` · `59–73 °C` · `35–77 W` (`96%`) | `2,431–2,496 MHz` · `63–80 °C` · `36–82 W` (`96%`) |
 | **Live `hy41_serve` HTTP + SSE E2E** | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) | **PASS** (`/health`, streaming SSE) | **PASS** (`/health`, `/v1/models`, non-stream + multi-turn SSE) |
+
+### `lyber-ai/Hy4.1-Flash-Cyber-NVFP4` (`1×` & `2×` DGX Spark, `v1.4.0` Wave H1+H2)
+
+Measured unprofiled on **NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5 / `libcublasLt 13.11`, `2405–2411 MHz`, `58–65 °C`)** with all 4 Engram tables (`[0, 1, 0, 1]` 1 RAM + 1 SSD `io_uring` 10 GiB chunked zero-malloc LRU on `TP=2`, 4 SSD `io_uring` 6 GiB LRU on `TP=1`), Partial-RAM `3-Sub` CUDA Graphs (`L0..L20` unbroken on `TP=2`), Monolithic 1-Shot Full-DFly2 CUDA Graph + exact Cauchy-Schwarz pruned `lc_out` (`21×` less DRAM) + cumulative survival stopping + zero-sync 12-CTA batched `rollback_verify`, graphed 1-shot batched `need_full_logits` (eliminating the `T=0.9` sampling cliff!), lock-free `TP=2` dual-rail ConnectX-7 RoCEv2 trailer-poll (`kDualRailMinBytes=8192`), **0/0 Blackwell SASS PASS (`277/277` kernels)**, and **0-ULP exact greedy parity**:
+
+| Metric | **2× DGX Spark (`TP=2`)** | **1× DGX Spark (`TP=1`)** |
+|---|---:|---:|
+| **Resident Weights / Rank** | **`50.13 GiB`** (`6.82 s` load, `6.92 GiB` BF16 reclaimed) | **`86.63 GiB`** (`12.82 s` load, `13.06 GiB` BF16 reclaimed) |
+| **Free UMA Memory / Rank (64K MaxCtx)** | **`29.26 – 29.44 / 121.69 GiB`** *(+3.76 GiB vs baseline!)* | **`19.15 / 121.69 GiB`** *(incl. 6.0 GiB Engram LRU)* |
+| **CUDA Graph Split** | **Partial-RAM `3-Sub`** (`L0..L20` unbroken) + **1-Shot Monolithic DFly2** | `5-Sub` + **1-Shot Monolithic DFly2** |
+| **Pure Single-Stream AR (`T=0.0` / `T=0.9`)** | **`38.79`** / **`36.85 tok/s`** | **`22.41`** / **`21.49 tok/s`** |
+| **DFly2.1 Speculative Prose (`T=0.0` / `T=0.9`)** | **`53.29`** / **`49.57 tok/s`** (`acc=2.23`) | **`31.09`** / **`29.06 tok/s`** (`acc=2.19`) |
+| **DFly2.1 Speculative Code (`T=0.0` / `T=0.9`)** | **`49.37`** *(`51.24` `LM_I4`)* / **`53.76 tok/s`** | **`32.92`** / **`32.80 tok/s`** (`acc=2.35 / 2.70`) |
+| **DFly2.1 + SAM Struct / Edit (`T=0.0` / `T=0.9`)** | **`110.49`** / **`98.84 tok/s`** (`acc=9.85 / 9.14`) | **`56.73`** / **`55.13 tok/s`** (`acc=6.40 / 6.74`) |
+| **0-ULP Greedy Parity (Prose / Code / Struct)** | **EXACT PASS (`diff=-1`)** | **EXACT PASS (`diff=-1`)** |
+| **Cold Raw Prefill (`4K / 8K / 16K / 32K`)** | **`4,631.5 / 4,911.4 / 4,876.7 / 4,807.6 tok/s`** | **`2,368.2 / 2,482.7 / 2,500.4 / 2,447.0 tok/s`** |
+| **32K NIAH Recall (`QUANTUM-FALCON-94721`)** | **PASS** · Prefill **`4,915.6 tok/s`** · Decode **`74.07 tok/s`** | **PASS** · Prefill **`2,552.2 tok/s`** · Decode **`43.17 tok/s`** |
 
 ### JANG Quantized Models (`dealignai/Hy4.1-flash-UNCENSORED-JANGH2` & `JANG_4M`, `1× / 2×` DGX Spark)
 
