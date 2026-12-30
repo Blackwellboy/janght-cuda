@@ -946,9 +946,11 @@ int main(int argc, char** argv) {
         }
         std::memcpy(hdr.model_hash, h, 32);
 
+        // The reserved table reads as zeros. Keep the header invalid until the table is complete.
+        if (::lseek(rw.fd, toc_offset, SEEK_SET) < 0) die("lseek to tensor table failed");
+        write_all(rw.fd, rw.entries.data(), rw.entries.size() * sizeof(PackEntry));
         if (::lseek(rw.fd, 0, SEEK_SET) < 0) die("lseek(0) failed");
         write_all(rw.fd, &hdr, sizeof(hdr));
-        write_all(rw.fd, rw.entries.data(), rw.entries.size() * sizeof(PackEntry));
         if (::fsync(rw.fd) != 0 || ::close(rw.fd) != 0) die("Cannot finish writing %s", rw.path.c_str());
         std::printf("[ds41j_pack] Wrote %s: %u entries, %.2f GiB (O_DIRECT 4KiB aligned)\n",
                     rw.path.c_str(), hdr.num_entries, hdr.total_file_bytes / (1024.0 * 1024.0 * 1024.0));
