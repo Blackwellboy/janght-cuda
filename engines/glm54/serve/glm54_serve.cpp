@@ -2027,6 +2027,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
         }
     }
     select_tool(r);
+    if (r.messages.empty()) r.bad_setting = "messages must be a non-empty array";
     if (!system_text.empty()) {
         r.messages.insert(r.messages.begin(), ChatMsg{"system", std::move(system_text)});
     }
