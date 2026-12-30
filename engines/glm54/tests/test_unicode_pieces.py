@@ -69,6 +69,30 @@ def test_unicode_pieces():
         for case, row, expected in zip(CASES, rows, pieces):
             assert list(map(int, row.split())) == [vocab[p] for p in expected], case
 
+        # Sorted keys put merges before vocab. Neither rule operands nor
+        # vocabulary entries with these names are tokenizer settings.
+        vocab = {c: i for i, c in enumerate(chars)}
+        merges = []
+        for a, b in [("h", "e"), ("l", "l"), ("he", "ll"), ("hell", "o"), ("Ġ", "hello"),
+                     ("v", "o"), ("vo", "c"), ("a", "b"), ("voc", "ab"), ("vocab", "s"), ("{", "{")]:
+            merge(a, b)
+        vocab["merges"] = len(vocab)
+        for rules in ([" ".join(pair) for pair in merges], merges):
+            bpe = dict(type="BPE", vocab=vocab, merges=rules)
+            for sorted_keys in (False, True):
+                model.write_text(json.dumps(dict(added_tokens=[], model=bpe), sort_keys=sorted_keys))
+                out = subprocess.check_output([exe, model, "hello hello!"], text=True)
+                ids = list(map(int, out.splitlines()[-1].split()))
+                assert ids == [vocab["hello"], vocab["Ġhello"], vocab["!"]], ids
+
+        # Keep supporting vocab and merges stored at the top level.
+        for fields in [dict(vocab=vocab, merges=merges),
+                       dict(model="BPE", vocab=vocab, merges=merges),
+                       dict(model=dict(vocab=vocab), merges=merges)]:
+            model.write_text(json.dumps(fields))
+            out = subprocess.check_output([exe, model, "hello"], text=True)
+            assert list(map(int, out.splitlines()[-1].split())) == [vocab["hello"]]
+
         # As in the model file, the space-prefixed character is in the
         # vocabulary even though no sequence of merges can produce it.
         word = "".join(chars[b] for b in " 好".encode())
