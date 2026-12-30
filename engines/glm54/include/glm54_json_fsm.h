@@ -928,7 +928,7 @@ public:
             OneOfFinishKey key;
             uint32_t branch_idx;
         };
-        std::vector<std::vector<OneOfFinishInfo>> per_branch_oneofs;
+        std::vector<std::vector<OneOfFinishInfo>> per_branch_oneofs(branches_.size());
         std::vector<bool> can_finish(branches_.size(), false);
 
         for (size_t bi = 0; bi < branches_.size(); ++bi) {
@@ -962,9 +962,7 @@ public:
             }
             if (ok) {
                 can_finish[bi] = true;
-                per_branch_oneofs.push_back(std::move(oneofs));
-            } else {
-                per_branch_oneofs.push_back({});
+                per_branch_oneofs[bi] = std::move(oneofs);
             }
         }
 
