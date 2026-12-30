@@ -1752,11 +1752,12 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (cm.role == "assistant" && !cm.reasoning_parsed) {
                     const size_t close = cm.content.find("</think>");
                     const size_t open = cm.content.find_first_not_of(" \t\r\n");
-                    const bool tagged = close != std::string::npos && cm.content.compare(open, 7, "<think>") == 0;
-                    if (tagged && open == 0) {
-                        cm.reasoning = cm.content.substr(7, close - 7);
+                    const bool tagged = close != std::string::npos && open != std::string::npos &&
+                                        open < close && cm.content.compare(open, 7, "<think>") == 0;
+                    if (tagged) {
+                        cm.reasoning = cm.content.substr(open + 7, close - (open + 7));
                         cm.content.erase(0, close + 8);
-                    } else if (!tagged) {
+                    } else {
                         cm.reasoning = thinking.empty() ? std::move(reasoning) : std::move(thinking);
                     }
                     cm.reasoning_parsed = true;

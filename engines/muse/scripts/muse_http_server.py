@@ -1605,10 +1605,10 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                         obj[key] = cast(given)
                     except (TypeError, ValueError, OverflowError):
                         raise ValueError(f"{key} must be a number") from None
-                    if key == "seed":
-                        continue
                     if isinstance(given, bool) or (cast is int and isinstance(given, float) and given != obj[key]):
                         raise ValueError(f"{key} must be a {'whole ' if cast is int else ''}number")
+                    if key == "seed":
+                        continue
                     lo, hi = -1 if key == "top_k" else 0, 1 if key in ("top_p", "min_p") else math.inf
                     if not lo <= obj[key] <= hi or obj[key] == math.inf:
                         raise ValueError(f"{key} must be {f'from {lo} to {hi}' if hi == 1 else f'at least {lo}'}")
@@ -1616,7 +1616,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 stops = obj.get(key, [])
                 if not isinstance(stops, str) and not (isinstance(stops, list) and all(isinstance(s, str) for s in stops)):
                     raise ValueError(f"{key} must be a text or a list of texts")
-            if obj.get("stream", False) not in (True, False):
+            if not isinstance(obj.get("stream", False), bool):
                 raise ValueError("stream must be true or false")
             for key, lo, hi in (("repetition_penalty", 0.01, 100), ("presence_penalty", -2, 2), ("frequency_penalty", -2, 2)):
                 if key in obj and (type(obj[key]) not in (int, float) or not (obj[key] == 0 or lo <= obj[key] <= hi)):

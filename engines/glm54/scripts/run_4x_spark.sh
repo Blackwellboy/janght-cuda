@@ -25,7 +25,7 @@ USER_SSH="${GLM54_USER:-eric}"
 
 HOSTS=("10.10.100.2" "10.10.100.3" "10.10.100.4")
 # SSH destinations for ranks 1, 2 and 3, independent of the data links in GLM54_PEERS.
-if [[ -v GLM54_SSH_HOSTS ]]; then
+if [ -n "${GLM54_SSH_HOSTS+x}" ]; then
   if [[ ! $GLM54_SSH_HOSTS =~ ^([^,@[:space:]]+,){2}[^,@[:space:]]+$ ]]; then
     echo "GLM54_SSH_HOSTS needs three comma-separated hosts for ranks 1, 2 and 3" >&2
     exit 2
