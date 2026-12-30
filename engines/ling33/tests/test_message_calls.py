@@ -86,6 +86,20 @@ def test_message_usage():
             assert events[-2]["usage"] == usage
 
 
+def test_count_tokens():
+    reply = [THINK_END, *b"ok", EOS]
+    plain = dict(model="test", messages=[USER])
+    agent = dict(plain, system=[dict(type="text", text="Check the results", cache_control={"type": "ephemeral"})],
+                 tools=TOOLS, thinking={"type": "enabled", "budget_tokens": 1024})
+    with server(reply, reply) as s:
+        for i, body in enumerate((plain, agent)):
+            count = s.request(ROUTE + "/count_tokens", body)
+            answer = s.request(ROUTE, dict(body, max_tokens=2048))
+            assert count == {"input_tokens": answer["usage"]["input_tokens"]}, count
+            assert len(s.prompts()) == i + 1  # Only the answer used the engine.
+
+
 if __name__ == "__main__":
     test_message_calls()
     test_message_usage()
+    test_count_tokens()
