@@ -1087,6 +1087,12 @@ static int pack_dflash2_model(const std::string& df2_dir, const std::string& out
             std::fprintf(stderr, "Error: missing DFlash2 tensor '%s'\n", name.c_str());
             return false;
         }
+        if (it->second.dtype != "BF16") {
+            std::fprintf(stderr, "Error: DFlash2 tensor '%s' must be BF16, got %s. "
+                                 "Use the original draft or convert with --dflash-mode preserve.\n",
+                         name.c_str(), it->second.dtype.c_str());
+            return false;
+        }
         out_ptr   = raw_all.data() + it->second.off_begin;
         out_bytes = static_cast<size_t>(it->second.off_end - it->second.off_begin);
         return true;
