@@ -69,7 +69,8 @@ struct StoredResponse {
     size_t bytes = 0;
 };
 
-// The prompt count includes the reused tokens in the OpenAI APIs, but not in Messages.
+// The prompt count includes the reused tokens in the OpenAI APIs, but not in Messages. A streamed
+// message gives its prompt count before the reuse is known, so there it stays the whole prompt.
 static std::string completion_usage(size_t prompt, int reused, size_t written) {
     return "\"usage\":{\"prompt_tokens\":" + std::to_string(prompt) +
            ",\"completion_tokens\":" + std::to_string(written) +
@@ -84,10 +85,10 @@ static std::string response_usage(size_t prompt, int reused, size_t written) {
            ",\"input_tokens_details\":{\"cached_tokens\":" + std::to_string(reused) + "}}";
 }
 
-static std::string message_usage(size_t prompt, int reused, size_t written) {
-    return "\"usage\":{\"input_tokens\":" + std::to_string(prompt - reused) +
-           ",\"cache_read_input_tokens\":" + std::to_string(reused) +
-           ",\"output_tokens\":" + std::to_string(written) + "}";
+static std::string message_usage(size_t prompt, int reused, size_t written, bool stream) {
+    const auto input = stream ? std::to_string(prompt) :
+        std::to_string(prompt - reused) + ",\"cache_read_input_tokens\":" + std::to_string(reused);
+    return "\"usage\":{\"input_tokens\":" + input + ",\"output_tokens\":" + std::to_string(written) + "}";
 }
 
 // Keep whole UTF-8 code points across streaming chunks (PR #163 parity)
@@ -1432,7 +1433,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                    !tools.empty() ? "tool_use" : "end_turn";
         const auto stop = "\"stop_reason\":\"" + reason + "\",\"stop_sequence\":" +
             (matched_stop.empty() ? "null" : "\"" + json_escape_str(matched_stop) + "\"");
-        const auto usage = message_usage(pids.size(), tm.cached_tokens, out_ids.size());
+        const auto usage = message_usage(pids.size(), tm.cached_tokens, out_ids.size(), stream);
         if (stream) {
             const auto end = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" + stop + "}," + usage + "}\n\n"
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
@@ -1591,7 +1592,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             std::string end_ev = blocks.events +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + sr +
                                  "\",\"stop_sequence\":" + ss_j + "}," +
-                                 message_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}\n\n"
+                                 message_usage(pids.size(), tm.cached_tokens, out_ids.size(), stream) + "}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             sse.send(end_ev, true);
         } else if (is_responses) {
@@ -1704,7 +1705,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             std::string resp = "{\"id\":\"" + req_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
                                json_escape_str(cfg.model_name) + "\",\"content\":" + cblocks +
                                ",\"stop_reason\":\"" + stop_r + "\",\"stop_sequence\":" + ss_j + "," +
-                               message_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
+                               message_usage(pids.size(), tm.cached_tokens, out_ids.size(), stream) + "}";
             send_json(resp);
         } else {
             std::string fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
