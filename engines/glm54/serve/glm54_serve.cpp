@@ -2365,6 +2365,7 @@ static std::string tool_call_fields(const std::string& cid, size_t k, const std:
 static ChatMsg saved_answer(const std::string& rid, const std::string& text,
                             const std::vector<std::pair<std::string, std::string>>& calls) {
     ChatMsg m{"assistant", text};
+    m.reasoning_parsed = true; // The server already separated thinking from visible text.
     for (const auto& tc : calls) {
         m.call_ids.push_back("call_" + rid + "_" + std::to_string(m.call_ids.size()));
         m.append_calls(tool_call_text(tc.first, tc.second));

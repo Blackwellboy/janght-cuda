@@ -834,6 +834,24 @@ static void test_stateful_responses_api() {
     CHECK(has(p3, "<|assistant|><think></think>Second answer.<|user|>Turn 3") && !has(p3, "secret thought"),
           "Turn 3 clean_messages leaked reasoning or lost history: %s", p3.c_str());
 
+    // Visible examples starting with a thinking tag are still answer text on the next turn.
+    const std::string example = "<think>sample</think> is the example.";
+    for (bool stream : {false, true}) for (bool think : {false, true}) {
+        set_reply((think ? "private plan</think>" : "") + example);
+        std::string body = R"({"input":"Show the tags.")";
+        if (think) body += R"(,"enable_thinking":true)";
+        if (stream) body += R"(,"stream":true)";
+        auto first = http_req("POST", "/v1/responses", body + "}");
+        auto id = extract_jstr_field(http_body(first), "id");
+        auto saved = http_body(http_req("GET", "/v1/responses/" + id));
+        CHECK(extract_jstr_field(saved, "output_text") == example, "saved answer: %s", saved.c_str());
+        set_reply("OK");
+        http_req("POST", "/v1/responses", R"({"input":"Repeat it","previous_response_id":")" + id + R"("})");
+        auto prompt = tok.decode(g_prompt);
+        CHECK(has(prompt, "<|assistant|><think></think>" + example + "<|user|>Repeat it") && !has(prompt, "private plan"),
+              "saved example changed on replay: %s", prompt.c_str());
+    }
+
     // 3d. 404 on unknown previous_response_id, GET, DELETE
     std::string miss_post = http_req("POST", "/v1/responses",
                                      R"({"previous_response_id":"resp_unknown_999","input":"hi"})");
