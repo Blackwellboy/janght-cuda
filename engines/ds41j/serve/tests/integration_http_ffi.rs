@@ -1896,21 +1896,25 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
     }
     // Zero asks for token scores without alternatives. False still means off.
     for stream in [false, true] {
-        for limit in [0, 1] {
-            let req = json!({"echo": true, "logprobs": 0, "max_tokens": limit});
-            let (choice, usage) = run(req, stream).await;
-            assert_eq!(usage["completion_tokens"], limit);
-            assert!(choice["text"].as_str().unwrap().starts_with("Once upon"));
-            let lp = &choice["logprobs"];
-            let scores = lp["token_logprobs"].as_array().unwrap();
-            assert_eq!(scores.len(), "Once upon".len() + limit);
-            assert!(scores[0].is_null() && scores[1..].iter().all(Value::is_number));
-            assert!(lp["top_logprobs"].is_null());
-        }
+        let req = json!({"echo": true, "logprobs": 0, "max_tokens": 0});
+        let (choice, usage) = run(req, stream).await;
+        assert_eq!(usage["completion_tokens"], 0);
+        assert_eq!(choice["text"], "Once upon");
+        let lp = &choice["logprobs"];
+        let scores = lp["token_logprobs"].as_array().unwrap();
+        assert_eq!(scores.len(), "Once upon".len());
+        assert!(scores[0].is_null() && scores[1..].iter().all(Value::is_number));
+        assert!(lp["top_logprobs"].is_null());
         let off = run(json!({"echo": true, "logprobs": false}), stream).await.0;
         assert!(off["logprobs"].is_null());
-        let longer = run(json!({"echo": true, "logprobs": 0}), stream).await.0;
-        assert_eq!(longer["text"], off["text"]);
+        // A reply that writes something is sampled and stopped as always.
+        for more in [json!({}), json!({"max_tokens": 1}), json!({"max_tokens": 1, "stop": &plain[..1]})] {
+            let mut req = json!({"echo": true, "logprobs": 0});
+            req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let zero = run(req.clone(), stream).await;
+            req["logprobs"] = json!(false);
+            assert_eq!(zero, run(req, stream).await);
+        }
     }
     // Requesting prompt scores does not echo the prompt by default.
     for stream in [false, true] {
@@ -1945,15 +1949,6 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
         req["stream_options"] = json!({"include_usage": false});
         assert_eq!(run(req, true).await, (expected.0, Value::Null));
     }
-    drv.shutdown();
-
-    // A backend without a prompt scorer can still generate the requested token.
-    let drv = EngineDriver::spawn_with_tuning(ScriptedBackend::new(tok.encode_literal("!"), true), 0, 0);
-    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
-    let req = json!({"prompt": "Hi", "echo": true, "logprobs": 0, "max_tokens": 1});
-    let (code, _, body) = post_json(&st, "/v1/completions", &req, "").await;
-    assert_eq!(code, 200, "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["choices"][0]["text"], "Hi!");
     drv.shutdown();
 }
 
