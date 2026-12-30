@@ -278,7 +278,8 @@ static bool parse_index_weight_map(
         if (!seen[v]) { seen[v] = true; unique_shards.push_back(v); }
     }
     std::sort(unique_shards.begin(), unique_shards.end());
-    return !weight_map.empty();
+    // EOF between entries would leave every remaining weight zero-filled.
+    return pos < s.size() && s[pos] == '}' && !weight_map.empty();
 }
 
 static bool read_safetensors_header(
