@@ -177,8 +177,31 @@ struct Engine {
 int errors = 0;
 void check(bool ok, const char* what) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); errors += !ok; }
 
-int main() {
+int main(int argc, char**) {
     auto prompt = [](int n, int word) { return vector<int32_t>(n, word); };
+    if (argc > 1) {
+        for (int tp : {1, 2, 4}) {
+            Engine e(2, 16384);
+            e.weights_.world_size = tp;
+            auto p = prompt(768, 21);
+            EngineSubmitOpts opts{};
+            opts.cache_breakpoint = 512;
+            uint32_t cached = 0;
+            if (e.submit_impl({1}, p.data(), p.size(), opts, {}, {}, &cached) != JANGHT_OK) return 1;
+            int s = e.slot_of(1);
+            if (!e.pass(s, 512)) return 1;
+            e.slots_[s].prefill_done = 512;
+            e.maybe_capture_checkpoint(s, true);
+            if (!e.read(1)) return 1;
+            e.trim_checkpoints();
+            const auto& points = e.slots_[s].checkpoints;
+            printf("TP=%d kept %zu checkpoints\n", tp, points.size());
+            check(points.size() == min(size_t(2), ckpt_max(true)) &&
+                  e.saved_points_ == points.size() && points.front().seq_len == 512,
+                  "live slot respects limit and retains requested breakpoint");
+        }
+        return errors != 0;
+    }
     {   // An 8K pool and four slots: two 5K prompts do not fit together.
         Engine e(4, 8192);
         check(e.submit(1, prompt(5000, 21)) == JANGHT_OK && e.read(1), "first long prompt is read");
@@ -336,6 +359,9 @@ with tempfile.TemporaryDirectory() as temp:
     if os.uname().machine == "aarch64":   # on a DGX Spark the address checker hangs partway with this check on
         env["ASAN_OPTIONS"] = "detect_stack_use_after_return=0"
     failed = subprocess.run([exe], env=env, timeout=60).returncode != 0
+    for limit in ("1", "2", "160", "0"):
+        env["DS41J_CKPT_MAX"] = limit
+        failed |= subprocess.run([exe, "limits"], env=env, timeout=10).returncode != 0
 if calls != 3:
     print("FAIL the step must check the pool after a prompt and in both decode paths, found", calls)
     failed = True

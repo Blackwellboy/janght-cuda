@@ -6080,7 +6080,6 @@ void Engine::trim_checkpoints() {
                 if (parked_pool_[i].last_used_tick < parked_pool_[bi].last_used_tick) bi = i;
             free_pool_entry(bi);
         } else {
-            if (weights_.world_size != 4) break;
             int requested = 0;
             for (auto& x : slots_) {
                 if (x.checkpoints.empty()) continue;
