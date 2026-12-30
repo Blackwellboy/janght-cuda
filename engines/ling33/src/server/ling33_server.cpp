@@ -86,7 +86,7 @@ static std::string response_usage(size_t prompt, int reused, size_t written) {
 }
 
 static std::string message_usage(size_t prompt, int reused, size_t written, bool stream) {
-    const auto input = stream ? std::to_string(prompt) :
+    const auto input = stream || !reused ? std::to_string(prompt) :
         std::to_string(prompt - reused) + ",\"cache_read_input_tokens\":" + std::to_string(reused);
     return "\"usage\":{\"input_tokens\":" + input + ",\"output_tokens\":" + std::to_string(written) + "}";
 }
