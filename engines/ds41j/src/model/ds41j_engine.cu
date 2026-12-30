@@ -16,6 +16,7 @@
 
 #define DS41J_WITH_CUDA 1
 #include "ds41j_draw.h"
+#include "ds41j_greeting_guard.h"
 #include "ds41j_pf.h"
 #include "ds41j_hostt.h"
 #include "ds41j_engine.h"
@@ -1623,6 +1624,7 @@ bool Engine::reading_settings_agree() {
     const int cap_v = (cap && *cap) ? std::atoi(cap) : 0;
     const struct { const char* name; int64_t value; } mine[] = {
         {"DS41J_SPARK_SHARD (with active RoCE ring)", comm_.ring_bulk_ok() ? 1 : 0},
+        {"DS41J_GREETING_GUARD", greeting_guard_on() ? 1 : 0},
         {"DS41J_DISABLE_ROW_SHARD", on("DS41J_DISABLE_ROW_SHARD")},
         {"DS41J_DISABLE_CE_OVERLAP", on("DS41J_DISABLE_CE_OVERLAP")},
         {"DS41J_DISABLE_DEC_PYRAMID", on("DS41J_DISABLE_DEC_PYRAMID")},
@@ -2697,7 +2699,8 @@ void Engine::forward_chunk(
                     d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                     lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + g0) : nullptr,
                     ids_loc0, wts_loc0,
-                    M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_aux_, mws_.lt_handle);
+                    M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_aux_, mws_.lt_handle,
+                    nullptr, nullptr, start_pos + g0 == 0 ? lw.gate_bias_first : nullptr);
                 if (ce_ffn_fp4_ag) {
                     kernels::mxfp4_quant_linear_raw(
                         d_emb_,
@@ -3850,7 +3853,8 @@ void Engine::forward_chunk(
                 d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + my_row0) : nullptr,
                 ids_loc, wts_loc,
-                M_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                nullptr, nullptr, start_pos + my_row0 == 0 ? lw.gate_bias_first : nullptr);
             t_acc(p_rtr);
 
             t_start();
@@ -3891,7 +3895,8 @@ void Engine::forward_chunk(
                 d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-                M_cur_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M_cur_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                nullptr, nullptr, (pos_cur == 0 && weights_.rank == 0) ? lw.gate_bias_first : nullptr);  // rank 0 holds the first block
             t_acc(p_rtr);
 
             t_start();
@@ -3986,7 +3991,8 @@ void Engine::forward_chunk(
                 d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, d_mask_cur,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-                M_cur, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M_cur, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                nullptr, nullptr, pos_cur == 0 ? lw.gate_bias_first : nullptr);
             t_acc(p_rtr);
         }
 
@@ -4721,7 +4727,7 @@ void Engine::forward_batch_meta(
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
-                lw.gate_w_i8, lw.gate_s_i8);
+                lw.gate_w_i8, lw.gate_s_i8, lw.gate_bias_first, d_row_meta_->pos);
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
@@ -4735,7 +4741,7 @@ void Engine::forward_batch_meta(
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
-                lw.gate_w_i8, lw.gate_s_i8);
+                lw.gate_w_i8, lw.gate_s_i8, lw.gate_bias_first, d_row_meta_->pos);
             pm1(pm_rtr);
             pm0();
             kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,
