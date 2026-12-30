@@ -1410,7 +1410,7 @@ struct ParsedReq {
     std::string chosen_tool;
     std::unordered_set<std::string> allowed_tools;
     std::string prompt; // for /v1/completions
-    bool prompt_batch = false;
+    size_t prompt_strings = 0;
     std::string reasoning_effort = "max";
     bool clear_thinking = false;
     bool stream = false;
@@ -1584,7 +1584,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
 
         if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
         else if (k == "model")            parse_jstr(body, i, r.model);
-        else if (k == "prompt")           r.prompt_batch = parse_text(body, i, r.prompt) > 1;
+        else if (k == "prompt")           r.prompt_strings = parse_text(body, i, r.prompt);
         else if (k == "reasoning_effort") {
             have_effort = parse_jstr(body, i, r.reasoning_effort);
             if (r.reasoning_effort == "none") r.enable_thinking = false;
@@ -2731,7 +2731,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     }
     if (method == "POST" && path == "/tokenize") {
         ParsedReq pr = parse_openai_req(body);
-        std::string txt = !pr.prompt.empty() ? pr.prompt : format_glm54_chat(pr);
+        // An explicit empty string is still a raw prompt unless there are chat messages.
+        const bool raw = !pr.prompt.empty() || (pr.prompt_strings == 1 && pr.messages.empty());
+        std::string txt = raw ? pr.prompt : format_glm54_chat(pr);
         auto ids = tok.encode(txt);
         std::ostringstream oss;
         oss << "{\"tokens\":[";
@@ -3399,7 +3401,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     if (method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions")) {
         bool is_chat = (path == "/v1/chat/completions");
         ParsedReq pr = parse_openai_req(body);
-        if (!is_chat && pr.prompt_batch) pr.bad_setting = "Send one prompt per request";
+        if (!is_chat && pr.prompt_strings > 1) pr.bad_setting = "Send one prompt per request";
         else if (is_chat && pr.messages.empty()) pr.bad_setting = "messages must be a non-empty array";
         else if (is_chat && pr.require_tool && pr.tools_json.empty())
             pr.bad_setting = "tool_choice required needs at least one tool";

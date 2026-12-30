@@ -115,6 +115,15 @@ int main() {
         ::unlink(path);
     }
     load_tokenizer();
+    // Raw text gets no chat markers, even when the last character is removed.
+    for (const char* body : {R"({"prompt":""})", R"({"prompt":[""]})"})
+        CHECK(has(post("/tokenize", body), R"({"tokens":[],"count":0})"), "chat tokens for %s", body);
+    CHECK(has(post("/tokenize", R"({"prompt":"a \r\n"})"), R"({"tokens":[97,32,13,10],"count":4})"),
+          "plain prompt changed");
+    const std::string chat = R"("messages":[{"role":"user","content":"hi"}]})";
+    const auto templated = post("/tokenize", "{" + chat);
+    CHECK(has(templated, R"("tokens":[300,301,302,)"), "missing chat prefix");
+    CHECK(post("/tokenize", R"({"prompt":"",)" + chat) == templated, "empty prompt hid the messages");
     reply("abc");
     for (bool stream : {false, true}) {
         const std::string start = stream ? R"({"stream":true,)" : "{";
