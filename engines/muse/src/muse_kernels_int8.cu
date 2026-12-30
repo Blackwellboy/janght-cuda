@@ -2989,12 +2989,20 @@ void fused_gate_up_swiglu_forward(
             const __nv_bfloat16* zg = static_cast<const __nv_bfloat16*>(wg.d_zbias);
             const __nv_bfloat16* su = static_cast<const __nv_bfloat16*>(wu.d_scales);
             const __nv_bfloat16* zu = static_cast<const __nv_bfloat16*>(wu.d_zbias);
+            // These kernels take up to 16 rows.
             auto run_dp4a = [&](auto bits_tag) {
                 constexpr u32 B = decltype(bits_tag)::value;
-                if (M == 1)      k_affine_gate_up_swiglu_dp4a<B, 1><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xq, dx, sx, d_act, M, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
-                else if (M <= 4) k_affine_gate_up_swiglu_dp4a<B, 4><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xq, dx, sx, d_act, M, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
-                else if (M <= 8) k_affine_gate_up_swiglu_dp4a<B, 8><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xq, dx, sx, d_act, M, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
-                else             k_affine_gate_up_swiglu_dp4a<B, 16><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xq, dx, sx, d_act, M, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int mr = std::min(16, M - r0);
+                    const int8_t* xqr = xq + static_cast<i64>(r0) * wg.K;
+                    const float*  dxr = dx + static_cast<i64>(r0) * (wg.K >> 6);
+                    const float*  sxr = sx + static_cast<i64>(r0) * (wg.K >> 6);
+                    __nv_bfloat16* act = d_act + static_cast<i64>(r0) * wg.N;
+                    if (mr == 1)      k_affine_gate_up_swiglu_dp4a<B, 1><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xqr, dxr, sxr, act, mr, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
+                    else if (mr <= 4) k_affine_gate_up_swiglu_dp4a<B, 4><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xqr, dxr, sxr, act, mr, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
+                    else if (mr <= 8) k_affine_gate_up_swiglu_dp4a<B, 8><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xqr, dxr, sxr, act, mr, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
+                    else              k_affine_gate_up_swiglu_dp4a<B, 16><<<grid, 256, 0, stream>>>(wgp, sg, zg, wup, su, zu, xqr, dxr, sxr, act, mr, wg.N, wg.K, wg.row_words, wg.sb_stride, wg.group_size);
+                }
             };
             switch (wg.bits) {
                 case 2: run_dp4a(std::integral_constant<u32, 2>{}); break;
