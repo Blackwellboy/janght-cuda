@@ -1621,7 +1621,6 @@ static ParsedReq parse_openai_req(const std::string& body) {
         else if (k == "prompt")           r.prompt_strings = parse_text(body, i, r.prompt);
         else if (k == "reasoning_effort") {
             have_effort = parse_jstr(body, i, r.reasoning_effort);
-            if (r.reasoning_effort == "none") r.enable_thinking = false;
         }
         else if (k == "chat_template_kwargs") {
             const size_t beg = i;
@@ -1787,6 +1786,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
+    // Resolve the effort after both the top-level and template settings are known.
+    if (r.reasoning_effort == "none") r.enable_thinking = false;
     select_tool(r);
     return r;
 }
@@ -1824,7 +1825,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
         else if (k == "store")               { rr.store = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "stream")              { rr.base.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking")     { rr.base.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
-        else if (k == "reasoning_effort")    { parse_jstr(body, i, rr.base.reasoning_effort); rr.base.enable_thinking = (rr.base.reasoning_effort != "none"); }
+        else if (k == "reasoning_effort")    { parse_jstr(body, i, rr.base.reasoning_effort); rr.base.enable_thinking = true; }
         else if (k == "temperature")         { rr.base.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_p")               { rr.base.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_k")               { rr.base.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
@@ -1856,7 +1857,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     skip_ws(robj, ri);
                     if (rk == "effort" && ri < robj.size() && robj[ri] == '"') {
                         parse_jstr(robj, ri, rr.base.reasoning_effort);
-                        rr.base.enable_thinking = (rr.base.reasoning_effort != "none");
+                        rr.base.enable_thinking = true;
                     } else {
                         const size_t at = ri;
                         skip_jval(robj, ri);
@@ -1970,6 +1971,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
             if (i == at) ++i;
         }
     }
+    if (rr.base.reasoning_effort == "none") rr.base.enable_thinking = false;
     select_tool(rr.base);
     return rr;
 }
