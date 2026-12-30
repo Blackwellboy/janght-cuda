@@ -1,7 +1,8 @@
 // CPU stand-in for Hy41Engine, so the real server and tokenizer can be tested without a GPU.
 // Replays the token ids in $FAKE_REPLY (one line per request, the last line repeats) and
 // appends the prompt ids of each request to $FAKE_PROMPTS. $FAKE_DELAY_MS slows each token.
-// $FAKE_FAIL_AFTER makes generate() fail after that many tokens.
+// $FAKE_FAIL_AFTER makes generate() fail after that many tokens. $FAKE_REUSED is the number of
+// prompt tokens it says it took from an earlier turn.
 #include "hy41_engine.h"
 
 #include <atomic>
@@ -81,6 +82,7 @@ bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingPara
     }
     if (tm) {
         tm->prompt_tokens = static_cast<int>(prompt.size());
+        if (const char* reused = std::getenv("FAKE_REUSED")) tm->cached_tokens = std::atoi(reused);
         tm->generated_tokens = static_cast<int>(out.size());
     }
     return true;
