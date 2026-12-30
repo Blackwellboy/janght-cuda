@@ -542,7 +542,15 @@ int main(int argc, char** argv) {
             sp.top_k       = static_cast<int>(field_num("top_k", 64));
             sp.top_p       = static_cast<float>(field_num("top_p", 0.95));
             sp.min_p       = static_cast<float>(field_num("min_p", 0.0));
-            sp.seed        = static_cast<uint64_t>(field_num("seed", 42));
+            // Integer seeds above 2^53 lose low bits if they go through a double.
+            if (auto it = top_fields.find("seed"); parsed_top && it != top_fields.end()) {
+                char* end = nullptr;
+                const auto value = std::strtoull(body.c_str() + it->second.first, &end, 10);
+                sp.seed = end == body.c_str() + it->second.second
+                    ? value : static_cast<uint64_t>(field_num("seed", 42));
+            } else if (!parsed_top) {
+                sp.seed = static_cast<uint64_t>(field_num("seed", 42));
+            }
             // null means the default. Below 0.01 a repetition penalty can overflow the scores.
             std::string bad_penalty;
             auto read_penalty = [&](const char* key, double lo, double hi, float& v) {
