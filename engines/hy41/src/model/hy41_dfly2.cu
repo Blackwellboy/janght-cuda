@@ -230,7 +230,7 @@ bool Hy41Engine::dfly2_propose(
     const bool use_i4 = DF.eh_proj_i4.valid() && DF.layers[0].qkvl_i4.valid();
     const bool use_lc_split = use_i4 && DF.lc_gu_h_i4.valid() && DF.lc_gu_e_i4.valid() && DF.lc_dn_i4.valid() && (DF.lc_out_mx.valid() || DF.lc_out_i4.valid());
 
-    const int anchor_pos = state_.seq_len;
+    const int anchor_pos = state_.seq_len + state_.mrope_delta;
     const DsaLayerState& dsa0 = state_.dsa[dsa_index_of_layer(kDflyTargetLayers[0])];
     const int ctx_len = dsa0.len;
     const bool use_sparse = (ctx_len > 0 && dsa0.last_topk_k > 0);
@@ -248,8 +248,9 @@ bool Hy41Engine::dfly2_propose(
     HY41_CUDA_CHECK(cudaMemcpyAsync(dfly_ws_->d_meta, dfly_ws_->h_meta, sizeof(kernels::DflyGraphMeta), cudaMemcpyHostToDevice, stream_));
 
     auto run_dfly_trunk = [&](bool graphed) {
-        const int32_t* d_pos_p  = graphed ? &dfly_ws_->d_meta->anchor_pos : nullptr;
-        const int32_t* d_topk_p = graphed ? &dfly_ws_->d_meta->total_k    : nullptr;
+        const int32_t* d_pos_p   = graphed ? &dfly_ws_->d_meta->anchor_pos : nullptr;
+        const int32_t* d_ctx_k_p = graphed ? &dfly_ws_->d_meta->ctx_k      : nullptr;
+        const int32_t* d_topk_p  = graphed ? &dfly_ws_->d_meta->total_k    : nullptr;
 
         kernels::launch_embed_rows(
             dfly_ws_->d_blk_ids, reinterpret_cast<const __nv_bfloat16*>(weights_.embed_tokens),
@@ -342,7 +343,7 @@ bool Hy41Engine::dfly2_propose(
                 dfly_ws_->d_all_kv, dfly_ws_->d_all_pe,
                 reinterpret_cast<const __nv_bfloat16*>(DL.sinks),
                 dfly_ws_->d_dfly_ids, dfly_ws_->d_out_lat, dfly_ws_->d_mla_split,
-                W, H_loc, ctx_k, ctx_k + W, 0, 0, kMlaSoftmaxScale, stream_, d_pos_p, d_topk_p);
+                W, H_loc, ctx_k, ctx_k + W, 0, 0, kMlaSoftmaxScale, stream_, d_ctx_k_p, d_topk_p);
 
             kernels::launch_mla_v_unembed_gate_mxfp8(
                 dfly_ws_->d_out_lat, DL.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(DL.w_uv), dfly_ws_->d_gate,

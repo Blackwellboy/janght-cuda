@@ -64,7 +64,8 @@ def start_custom_server(replies, tok_path=None, extra_env=None, args=()):
     if Server.binary is None:
         from cpu_server import ROOT
         Server.binary = compile_cpp(TMP / "serve", ROOT / "src/server/hy41_server.cpp",
-                                    ROOT / "src/server/hy41_tokenizer.cpp", ROOT / "tests/fake_engine.cpp")
+                                    ROOT / "src/server/hy41_tokenizer.cpp", ROOT / "src/server/hy41_image.cpp",
+                                    ROOT / "tests/fake_engine.cpp")
     if tok_path is None:
         tok_path = TMP / "tokenizer.json"
         write_tokenizer(tok_path)

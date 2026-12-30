@@ -29,5 +29,5 @@ def build(out, main, extra=()):
     exe = out / "test"
     sp.run(["g++", "-std=c++17", "-O1", "-g", "-w", "-DHY41_WITH_CUDA=1", "-DMLA_MORE=" + (", const int32_t*" if "d_topk_ptr" in text else ""), "-I", inc, "-I", root / "include", "-I", here,
             "-x", "c++", main, *extra, root / "src/model/hy41_engine.cu", root / "src/model/hy41_dfly2.cu", root / "src/engram/hy41_engram.cpp",
-            here / "fake_engine_parts.cpp", out / "stubs.cpp", "-o", exe, "-lpthread"], check=True)
+            root / "src/server/hy41_image.cpp", here / "fake_engine_parts.cpp", out / "stubs.cpp", "-o", exe, "-lpthread"], check=True)
     return exe

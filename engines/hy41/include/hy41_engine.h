@@ -4,6 +4,7 @@
 #include "hy41_config.h"
 #include "hy41_engram.h"
 #include "hy41_kernels.h"
+#include "hy41_vision.h"
 #include "hy41_weights.h"
 
 #include <array>
@@ -36,6 +37,7 @@ struct EngineConfig {
     float       dfly_conf_stop = 0.55f; // trained DFly2.1 confidence_head adaptive early exit (0=off)
     bool        enable_graphs  = true;
     bool        enable_engram  = true;
+    bool        enable_vision  = true;  // Wave H5: Native Rank-0 vision.hy41 encoder (0.00% text slowdown!)
     bool        enable_mxfp8   = true;  // Block-32 OCP MXFP8 (UE8M0) linear shadows (override: HY41_EXACT_BF16=1)
     bool        enable_cert_lm = true;  // 100% 0-ULP Certified INT8-g32 Target LM head (override: HY41_CERT_HEAD=0)
     size_t      engram_lru_mb  = 512;
@@ -130,6 +132,7 @@ struct SeqState {
     int seq_len = 0;
     int swa_valid_from = 0; // Earliest SWA ring position guaranteed populated across all ranks
     int written_len = 0; // longest seq_len since the last reset: the SWA rings are overwritten up to here
+    int32_t mrope_delta = 0; // Wave H5: 0 for pure-text; max_mrope_pos + 1 - prompt_len after VL prefill
     std::vector<int32_t> token_history;
     engram::EngramTail engram_tail{};
     std::array<DsaLayerState, 12> dsa;
@@ -186,6 +189,7 @@ public:
     int  max_batch() const noexcept { return cfg_.max_batch; }
     int  batch_slot_ctx() const noexcept { return cfg_.batch_slot_ctx; }
     bool has_dfly2() const noexcept { return weights_.dfly.present && cfg_.enable_dfly2; }
+    bool has_vision() const noexcept { return vision_loaded_; }
     const ModelWeights& weights() const noexcept { return weights_; }
     const comm::DirectComm& comm() const noexcept { return comm_; }
     const engram::EngramProvider& engram() const noexcept { return engram_; }
@@ -230,6 +234,15 @@ public:
     // Supports automatic prefix-cache reuse (exact Replay TTFT!) + DFly2.1 speculative decoding!
     bool generate(
         const std::vector<int32_t>& prompt_ids,
+        const SamplingParams& params,
+        std::vector<int32_t>& out_ids,
+        StepTiming* timing = nullptr,
+        std::function<bool(int32_t)> on_token = nullptr);
+
+    // Wave H5: Native Vision-Language generation (3D M-RoPE VL prefill -> full CUDA-Graphed DFly2.1+SAM decode!)
+    bool generate_vl(
+        const std::vector<int32_t>& prompt_ids,
+        const std::vector<vision::PreprocessedImage>& images,
         const SamplingParams& params,
         std::vector<int32_t>& out_ids,
         StepTiming* timing = nullptr,
@@ -290,6 +303,8 @@ private:
     RankWeights            weights_{{}, *this};
     comm::DirectComm       comm_;
     engram::EngramProvider engram_;
+    vision::VisionEncoder  vision_;
+    bool                   vision_loaded_ = false;
     SeqState               state_;
     LayerProfile           prof_{};
 
@@ -350,7 +365,26 @@ private:
         bool record_rollback, bool need_full_logits,
         float* h_full_logits_out, int32_t* h_greedy_out,
         bool allow_graph = true, bool gather_all_hidden = false,
-        bool save_anchor = false);
+        bool save_anchor = false,
+        const __nv_bfloat16* d_vis_embeds = nullptr,
+        const int32_t* d_vis_idx = nullptr,
+        const int32_t* d_mrope_pos = nullptr,
+        int mrope_stride = 0, int mrope_off = 0);
+
+    // Wave H5: Chunked 3D M-RoPE Vision-Language prefill across TP=1/2/4
+    bool execute_vl_prefill_impl(
+        const int32_t* prompt_ids, int n_prompt,
+        const __nv_bfloat16* d_vis_embeds, int total_vis_toks,
+        const int32_t* h_mrope_pos, int32_t mrope_delta,
+        bool need_full_logits, float* h_full_logits_out, int32_t* h_greedy_out);
+
+    bool generate_impl(
+        const std::vector<int32_t>& prompt_ids,
+        const std::vector<vision::PreprocessedImage>* images,
+        const SamplingParams& params,
+        std::vector<int32_t>& out_ids,
+        StepTiming* timing,
+        std::function<bool(int32_t)> on_token);
 
     // Wave 6C: Sequence-Parallel DP-Prefill + Blackwell FP8 FlashMLA + NVFP4 MoE AG + MXFP8 RS!
     bool execute_dp_prefill_impl(

@@ -42,8 +42,10 @@ set(HY41_CORE_SRCS
   src/kernels/hy41_nvfp4_moe.cu
   src/kernels/hy41_jang_moe.cu
   src/kernels/hy41_mla_index.cu
+  src/kernels/hy41_vision.cu
   src/model/hy41_dfly2.cu
   src/model/hy41_engine.cu
+  src/server/hy41_image.cpp
   src/server/hy41_tokenizer.cpp
 )
 

@@ -98,6 +98,35 @@ void k_embed_broadcast_hc(
 }
 
 __global__ __launch_bounds__(256)
+void k_embed_broadcast_hc_vl(
+    const int32_t*       __restrict__ ids,
+    const __nv_bfloat16* __restrict__ embed,
+    const __nv_bfloat16* __restrict__ vis_embeds,
+    const int32_t*       __restrict__ vis_idx,
+    __nv_bfloat16*       __restrict__ hc_out,
+    int M, int hidden)
+{
+    const int row  = blockIdx.y;
+    const int d8   = blockIdx.x * 256 + threadIdx.x;
+    const int dim8 = hidden >> 3;
+    if (row >= M || d8 >= dim8) return;
+    const int32_t vi = vis_idx ? vis_idx[row] : -1;
+    uint4 v;
+    if (vi >= 0 && vis_embeds) {
+        v = reinterpret_cast<const uint4*>(vis_embeds)[static_cast<size_t>(vi) * dim8 + d8];
+    } else {
+        int32_t tok = ids[row];
+        if (tok < 0 || tok >= kVocab) tok = 0;
+        v = reinterpret_cast<const uint4*>(embed)[static_cast<size_t>(tok) * dim8 + d8];
+    }
+    uint4* dst = reinterpret_cast<uint4*>(hc_out) + static_cast<size_t>(row) * 4 * dim8;
+    dst[0 * dim8 + d8] = v;
+    dst[1 * dim8 + d8] = v;
+    dst[2 * dim8 + d8] = v;
+    dst[3 * dim8 + d8] = v;
+}
+
+__global__ __launch_bounds__(256)
 void k_embed_rows(
     const int32_t* __restrict__ ids,
     const __nv_bfloat16* __restrict__ embed,
@@ -1718,6 +1747,15 @@ void launch_embed_broadcast_hc(
 {
     dim3 grid(((hidden >> 3) + 255) / 256, M);
     k_embed_broadcast_hc<<<grid, 256, 0, stream>>>(d_ids, d_embed, d_hc_out, M, hidden);
+}
+
+void launch_embed_broadcast_hc_vl(
+    const int32_t* d_ids, const __nv_bfloat16* d_embed,
+    const __nv_bfloat16* d_vis_embeds, const int32_t* d_vis_idx,
+    __nv_bfloat16* d_hc_out, int M, int hidden, cudaStream_t stream)
+{
+    dim3 grid(((hidden >> 3) + 255) / 256, M);
+    k_embed_broadcast_hc_vl<<<grid, 256, 0, stream>>>(d_ids, d_embed, d_vis_embeds, d_vis_idx, d_hc_out, M, hidden);
 }
 
 void launch_embed_rows(

@@ -150,13 +150,15 @@ void k_index_pool_r4(
     __nv_bfloat16* __restrict__ out,          // [groups, 128]
     int groups, int base_pos, float eps,
     const GraphStepMeta* __restrict__ d_meta,
-    int M_step)
+    int M_step,
+    const int32_t* __restrict__ d_mrope_pos = nullptr,
+    int mrope_stride = 0)
 {
     if (d_meta) {
         const int prev_tl = d_meta->dsa_tl;
         const int tot = prev_tl + M_step;
         groups = tot / kIdxCompressRatio;
-        base_pos = (prev_tl > 0) ? d_meta->dsa_tbase : d_meta->prev_len;
+        base_pos = ((prev_tl > 0) ? d_meta->dsa_tbase : d_meta->prev_len) + d_meta->rope_delta;
         out = out + static_cast<size_t>(d_meta->dsa_gc) * kIdxHeadDim;
     }
     const int g0 = blockIdx.x * 4;
@@ -271,7 +273,12 @@ void k_index_pool_r4(
             } else {
                 int rd = d - 64;
                 int pair = rd >> 1;
-                const double theta = static_cast<double>(base_pos + grp * 4) * static_cast<double>(__ldg(&inv_freq[pair]));
+                int grp_pos = base_pos + grp * 4;
+                if (d_mrope_pos && grp_pos < mrope_stride) {
+                    const int axis = (pair < 30) ? (pair % 3) : 0;
+                    grp_pos = d_mrope_pos[static_cast<size_t>(axis) * mrope_stride + grp_pos];
+                }
+                const double theta = static_cast<double>(grp_pos) * static_cast<double>(__ldg(&inv_freq[pair]));
                 // Zero-stack Cody-Waite FP64 range reduction + degree-11/10 minimax (<0.5 ULP vs sincosf, 0 STL/LDL)
                 constexpr double kInvHalfPi = 0.636619772367581343075535053490057448;
                 constexpr double kHalfPiHi  = 1.570796326734125614166259765625;
@@ -303,7 +310,9 @@ void k_indexer_q_rope(
     const float* __restrict__ inv_freq,
     int M, int pos_offset,
     const int32_t* __restrict__ d_pos_ptr,
-    bool per_row_pos)
+    bool per_row_pos,
+    const int32_t* __restrict__ d_mrope_pos,
+    int mrope_stride)
 {
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int total = M * kIdxNumHeads * 32;
@@ -311,7 +320,13 @@ void k_indexer_q_rope(
     const int pair = idx & 31;
     const int h = (idx >> 5) & 15;
     const int m = idx >> 9;
-    const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m] : (d_pos_ptr[0] + m)) : (pos_offset + m);
+    int eff_pos;
+    if (d_mrope_pos) {
+        const int axis = (pair < 30) ? (pair % 3) : 0;
+        eff_pos = d_mrope_pos[static_cast<size_t>(axis) * mrope_stride + m];
+    } else {
+        eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m] : (d_pos_ptr[0] + m)) : (pos_offset + m);
+    }
     float pos = static_cast<float>(eff_pos);
     float s, c;
     sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
@@ -3798,7 +3813,9 @@ __global__ __launch_bounds__(128)
 void k_rope_qb_inplace(
     __nv_bfloat16* __restrict__ q_b,      // [M, H, 256]
     const float*   __restrict__ inv_freq, // [32]
-    int M, int H, int pos_offset)
+    int M, int H, int pos_offset,
+    const int32_t* __restrict__ d_mrope_pos,
+    int mrope_stride)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -3806,7 +3823,12 @@ void k_rope_qb_inplace(
     const int m = blockIdx.y;
     if (h >= H || m >= M) return;
     __nv_bfloat16* rp = q_b + (static_cast<size_t>(m) * H + h) * kQkHeadDim + kQkNopeDim;
-    const float pos = static_cast<float>(pos_offset + m);
+    int eff_pos = pos_offset + m;
+    if (d_mrope_pos) {
+        const int axis = (lane < 30) ? (lane % 3) : 0;
+        eff_pos = d_mrope_pos[static_cast<size_t>(axis) * mrope_stride + m];
+    }
+    const float pos = static_cast<float>(eff_pos);
     float s, c;
     sincosf(pos * __ldg(&inv_freq[lane]), &s, &c);
     const float xe = __bfloat162float(rp[lane * 2]);
@@ -3900,12 +3922,13 @@ void k_unpack_dsa_kv_ktok(
 void launch_index_pool_r4(
     const __nv_bfloat16* d_tok_keys, const float* d_val_w, const float* d_gate_w,
     const float* d_ape, const float* d_key_norm_w, const float* d_inv_freq,
-    __nv_bfloat16* d_grp_out, int groups, int base_pos, float eps, cudaStream_t stream)
+    __nv_bfloat16* d_grp_out, int groups, int base_pos, float eps, cudaStream_t stream,
+    const int32_t* d_mrope_pos, int mrope_stride)
 {
     if (groups <= 0) return;
     k_index_pool_r4<<<(groups + 3) / 4, 256, 0, stream>>>(
         d_tok_keys, d_val_w, d_gate_w, d_ape, d_key_norm_w, d_inv_freq, d_grp_out,
-        groups, base_pos, eps, nullptr, 0);
+        groups, base_pos, eps, nullptr, 0, d_mrope_pos, mrope_stride);
 }
 
 void launch_dsa_tail_and_pool_meta(
@@ -3939,10 +3962,11 @@ void launch_dsa_tail_and_pool_batched(
 
 void launch_indexer_q_rope(
     __nv_bfloat16* d_q, const float* d_inv_freq, int M, int pos_offset, cudaStream_t stream,
-    const int32_t* d_pos_ptr, bool per_row_pos)
+    const int32_t* d_pos_ptr, bool per_row_pos,
+    const int32_t* d_mrope_pos, int mrope_stride)
 {
     int total = M * kIdxNumHeads * 32;
-    k_indexer_q_rope<<<(total + 255) / 256, 256, 0, stream>>>(d_q, d_inv_freq, M, pos_offset, d_pos_ptr, per_row_pos);
+    k_indexer_q_rope<<<(total + 255) / 256, 256, 0, stream>>>(d_q, d_inv_freq, M, pos_offset, d_pos_ptr, per_row_pos, d_mrope_pos, mrope_stride);
 }
 
 void launch_indexer_score_topk_expand(
@@ -4133,10 +4157,11 @@ void launch_unpack_swa_kv_split(
 
 void launch_rope_qb_inplace(
     __nv_bfloat16* d_q_b, const float* d_inv_freq,
-    int M, int H, int pos_offset, cudaStream_t stream)
+    int M, int H, int pos_offset, cudaStream_t stream,
+    const int32_t* d_mrope_pos, int mrope_stride)
 {
     if (M <= 0 || H <= 0) return;
-    k_rope_qb_inplace<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(d_q_b, d_inv_freq, M, H, pos_offset);
+    k_rope_qb_inplace<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(d_q_b, d_inv_freq, M, H, pos_offset, d_mrope_pos, mrope_stride);
 }
 
 void launch_swa_unabsorbed_fa_bf16(

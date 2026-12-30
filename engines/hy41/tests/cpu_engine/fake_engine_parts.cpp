@@ -193,4 +193,9 @@ bool ModelWeights::load(const std::string&, int rank, int world, std::string*) {
     for (auto& s : engram_head_primes) s.fill(61);
     return true;
 }
+namespace vision {
+void VisionEncoder::destroy() { valid_ = false; }
+bool VisionEncoder::load(const std::string&, std::string*) { return false; }
+bool VisionEncoder::encode_images(const std::vector<PreprocessedImage>&, __nv_bfloat16*, int, int& out_n, cublasHandle_t, cudaStream_t, std::string*) const { out_n = 0; return false; }
+} // namespace vision
 } // namespace hy41

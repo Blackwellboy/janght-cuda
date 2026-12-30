@@ -894,7 +894,9 @@ void k_mla_q_absorb_rope_mxfp8_small(
     __nv_bfloat16*       __restrict__ q_pe,
     int M, int H, int pos_offset,
     const int32_t*       __restrict__ d_pos_ptr,
-    bool per_row_pos)
+    bool per_row_pos,
+    const int32_t*       __restrict__ d_mrope_pos,
+    int mrope_stride)
 {
     const int tid   = threadIdx.x;
     const int sub   = tid >> 1; // 0..63 (64 ranks per CTA, 0% idle lanes!)
@@ -912,7 +914,13 @@ void k_mla_q_absorb_rope_mxfp8_small(
 
     if (blockIdx.x == 0 && tid >= 32 && tid < 64) {
         const int pair = tid - 32;
-        const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m] : (d_pos_ptr[0] + m)) : (pos_offset + m);
+        int eff_pos;
+        if (d_mrope_pos) {
+            const int axis = (pair < 30) ? (pair % 3) : 0;
+            eff_pos = d_mrope_pos[static_cast<size_t>(axis) * mrope_stride + m];
+        } else {
+            eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m] : (d_pos_ptr[0] + m)) : (pos_offset + m);
+        }
         const float pos = static_cast<float>(eff_pos);
         float s, c;
         sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
@@ -1014,7 +1022,9 @@ void k_mla_q_absorb_rope_mxfp8_batched(
     __nv_bfloat16*       __restrict__ q_pe,
     int M, int H, int pos_offset,
     const int32_t*       __restrict__ d_pos_ptr,
-    bool per_row_pos)
+    bool per_row_pos,
+    const int32_t*       __restrict__ d_mrope_pos,
+    int mrope_stride)
 {
     const int tid   = threadIdx.x;
     const int sub   = tid >> 1; // 0..63 (64 ranks per CTA, 0% idle lanes!)
@@ -1037,7 +1047,13 @@ void k_mla_q_absorb_rope_mxfp8_batched(
         for (int idx = tid; idx < m_cnt * 32; idx += 128) {
             const int ml   = idx >> 5;
             const int pair = idx & 31;
-            const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m0 + ml] : (d_pos_ptr[0] + m0 + ml)) : (pos_offset + m0 + ml);
+            int eff_pos;
+            if (d_mrope_pos) {
+                const int axis = (pair < 30) ? (pair % 3) : 0;
+                eff_pos = d_mrope_pos[static_cast<size_t>(axis) * mrope_stride + m0 + ml];
+            } else {
+                eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m0 + ml] : (d_pos_ptr[0] + m0 + ml)) : (pos_offset + m0 + ml);
+            }
             const float pos = static_cast<float>(eff_pos);
             float s, c;
             sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
@@ -2429,23 +2445,25 @@ void launch_mla_q_absorb_rope_mxfp8(
     __nv_bfloat16* d_q_abs_tmp,
     cudaStream_t stream,
     const int32_t* d_pos_ptr,
-    bool per_row_pos)
+    bool per_row_pos,
+    const int32_t* d_mrope_pos,
+    int mrope_stride)
 {
     if (M == 1 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_small<<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos, d_mrope_pos, mrope_stride);
     } else if (M <= 4 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_batched<4><<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos, d_mrope_pos, mrope_stride);
     } else if (M <= 8 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_batched<8><<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos, d_mrope_pos, mrope_stride);
     } else if (M <= 16 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_batched<16><<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos, d_mrope_pos, mrope_stride);
     } else {
         launch_mla_q_absorb_rope(d_q_b, d_w_uk_bf16, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset,
-                                 cublas, d_q_nope_tmp, d_q_abs_tmp, stream, d_pos_ptr, per_row_pos);
+                                 cublas, d_q_nope_tmp, d_q_abs_tmp, stream, d_pos_ptr, per_row_pos, d_mrope_pos, mrope_stride);
     }
 }
 

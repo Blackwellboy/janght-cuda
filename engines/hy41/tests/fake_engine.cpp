@@ -16,6 +16,11 @@ namespace hy41 {
 struct Hy41Engine::Workspace {};
 namespace comm { DirectComm::~DirectComm() {} }
 namespace engram { struct EngramProvider::Impl {}; EngramProvider::EngramProvider() {} EngramProvider::~EngramProvider() {} }
+namespace vision {
+void VisionEncoder::destroy() {}
+bool VisionEncoder::load(const std::string&, std::string*) { return false; }
+bool VisionEncoder::encode_images(const std::vector<PreprocessedImage>&, __nv_bfloat16*, int, int&, cublasHandle_t, cudaStream_t, std::string*) const { return false; }
+}
 
 ModelWeights::~ModelWeights() {}
 Hy41Engine::Hy41Engine() {}
@@ -28,6 +33,8 @@ bool Hy41Engine::prefill_prompt_into_active(
 bool Hy41Engine::batch_copy_from_active(int) { return false; }
 bool Hy41Engine::batch_copy_to_active(int) { return false; }
 bool Hy41Engine::forward_batch_step(const int32_t*, const int32_t*, int, float*, int32_t*) { return false; }
+bool Hy41Engine::generate_vl(const std::vector<int32_t>&, const std::vector<vision::PreprocessedImage>&,
+                             const SamplingParams&, std::vector<int32_t>&, StepTiming*, std::function<bool(int32_t)>) { return false; }
 
 bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingParams& sp,
                           std::vector<int32_t>& out, StepTiming* tm, std::function<bool(int32_t)> on_token) {

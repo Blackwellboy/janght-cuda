@@ -60,6 +60,9 @@ int main(int argc, char** argv) {
     int  bench_batch = 0;
     int  batch_tokens = 128;
     int  batch_prompt_pad = 0;
+    std::string image_path;
+    std::string image_prompt = "Describe this image accurately, including any exact text, numbers, shapes, and colors you see.";
+    bool explicit_all = false;
     int niah_len = 32768;
     std::vector<int> prefill_lens = {4096, 8192, 16384, 32768};
 
@@ -90,6 +93,9 @@ int main(int argc, char** argv) {
         else if (a == "--conf-stop" && i + 1 < argc)  cfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
         else if (a == "--no-dfly2")                   { cfg.enable_dfly2 = false; run_dfly = false; run_parity = false; }
         else if (a == "--no-engram")                  cfg.enable_engram = false;
+        else if (a == "--no-vision")                  cfg.enable_vision = false;
+        else if (a == "--image" && i + 1 < argc)      { image_path = argv[++i]; if (!explicit_all) { run_ar = false; run_dfly = false; run_parity = false; } }
+        else if (a == "--image-prompt" && i + 1 < argc) image_prompt = argv[++i];
         else if (a == "--profile")                    cfg.profile_layers = true;
         else if (a == "--prefill")                    run_prefill = true;
         else if (a == "--niah")                       run_niah = true;
@@ -101,7 +107,7 @@ int main(int argc, char** argv) {
         else if (a == "--batch-tokens" && i + 1 < argc) batch_tokens = std::atoi(argv[++i]);
         else if (a == "--batch-ctx" && i + 1 < argc)  cfg.batch_slot_ctx = std::atoi(argv[++i]);
         else if (a == "--batch-pad" && i + 1 < argc)  batch_prompt_pad = std::atoi(argv[++i]);
-        else if (a == "--all")                        { run_ar = true; run_dfly = true; run_parity = true; run_prefill = true; run_niah = true; run_nll = true; }
+        else if (a == "--all")                        { explicit_all = true; run_ar = true; run_dfly = true; run_parity = true; run_prefill = true; run_niah = true; run_nll = true; }
     }
 
     if (cfg.pack_dir.empty()) {
@@ -124,8 +130,9 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\n====================================================================\n");
-    std::printf("  Hy4.1-flash Native Blackwell Benchmark | TP=%d | DFly2.1=%s (K=%d, conf=%.2f)\n",
-                cfg.world_size, engine.has_dfly2() ? "ON" : "OFF", cfg.dfly_draft_k, cfg.dfly_conf_stop);
+    std::printf("  Hy4.1-flash Native Blackwell Benchmark | TP=%d | DFly2.1=%s (K=%d, conf=%.2f) | Vision=%s\n",
+                cfg.world_size, engine.has_dfly2() ? "ON" : "OFF", cfg.dfly_draft_k, cfg.dfly_conf_stop,
+                engine.has_vision() ? "ON" : "OFF");
     std::printf("====================================================================\n");
 
     auto make_user_msg = [](std::string s) {
@@ -449,6 +456,71 @@ int main(int argc, char** argv) {
                     (d0 < 0) ? "EXACT PASS" : "DIFF", d0, b_prompts[0].size(),
                     (d1 < 0) ? "EXACT PASS" : "DIFF", d1, b_prompts[1].size());
         std::printf("  Slot0 sample: %.140s...\n", tok.decode(batch_outs[0], true).c_str());
+    }
+
+    // 5. Wave H5: Native Vision-Language (VL) Benchmark + 0-ULP AR vs DFly2.1 Parity Gate
+    if (!image_path.empty()) {
+        if (!engine.has_vision()) {
+            std::fprintf(stderr, "[VL] Vision is not loaded (missing vision.hy41 or --no-vision)\n");
+            engine.stop_workers(); engine.destroy(); return 1;
+        }
+        int img_w = 0, img_h = 0;
+        std::vector<uint8_t> rgb;
+        if (!vision::decode_image_file_to_rgb(image_path, img_w, img_h, rgb, &err)) {
+            std::fprintf(stderr, "[VL] Image decode error: %s\n", err.c_str());
+            engine.stop_workers(); engine.destroy(); return 1;
+        }
+        vision::PreprocessedImage pimg;
+        if (!vision::preprocess_image_rgb(rgb.data(), img_w, img_h, pimg, &err)) {
+            std::fprintf(stderr, "[VL] Image preprocess error: %s\n", err.c_str());
+            engine.stop_workers(); engine.destroy(); return 1;
+        }
+        std::string vis_content = "Picture 1: <\xef\xbd\x9c" "hy_image\xe2\x96\x81" "start:opensource\xef\xbd\x9c>";
+        vis_content.reserve(vis_content.size() + static_cast<size_t>(pimg.num_tokens()) * 32 + image_prompt.size() + 64);
+        for (int t = 0; t < pimg.num_tokens(); ++t) {
+            vis_content += "<\xef\xbd\x9c" "hy_image\xe2\x96\x81" "pad:opensource\xef\xbd\x9c>";
+        }
+        vis_content += "<\xef\xbd\x9c" "hy_image\xe2\x96\x81" "end:opensource\xef\xbd\x9c>\n" + image_prompt;
+        std::string vl_prompt = tok.apply_chat_template(make_user_msg(vis_content), "no_think", "", true);
+        auto vl_ids = tok.encode(vl_prompt, false);
+        std::vector<vision::PreprocessedImage> imgs = {std::move(pimg)};
+
+        std::printf("\n--- Wave H5 Native Vision-Language (VL) | %dx%d -> grid %dx%d (%d vis toks, %zu total prompt) ---\n",
+                    img_w, img_h, imgs[0].grid_h, imgs[0].grid_w, imgs[0].num_tokens(), vl_ids.size());
+
+        SamplingParams sp_ar;
+        sp_ar.temperature = bench_temp;
+        sp_ar.top_p = bench_top_p;
+        sp_ar.max_tokens = max_tokens;
+        sp_ar.use_dfly2 = false;
+        std::vector<int32_t> vl_ar_out, vl_df_out;
+        StepTiming t_vl_ar{}, t_vl_df{};
+        if (!engine.generate_vl(vl_ids, imgs, sp_ar, vl_ar_out, &t_vl_ar)) {
+            std::fprintf(stderr, "[VL] AR generate_vl failed\n");
+            engine.stop_workers(); engine.destroy(); return 1;
+        }
+        std::printf("[VL AR]      prompt=%d gen=%d | TTFT=%.1fms | AR=%.2f tok/s\n",
+                    t_vl_ar.prompt_tokens, t_vl_ar.generated_tokens, t_vl_ar.ttft_ms, t_vl_ar.decode_tps);
+        if (engine.has_dfly2()) {
+            SamplingParams sp_df = sp_ar;
+            sp_df.use_dfly2 = true;
+            if (!engine.generate_vl(vl_ids, imgs, sp_df, vl_df_out, &t_vl_df)) {
+                std::fprintf(stderr, "[VL] DFly2.1 generate_vl failed\n");
+                engine.stop_workers(); engine.destroy(); return 1;
+            }
+            int first_diff = -1;
+            for (size_t i = 0; i < std::min(vl_ar_out.size(), vl_df_out.size()); ++i) {
+                if (vl_ar_out[i] != vl_df_out[i]) { first_diff = static_cast<int>(i); break; }
+            }
+            bool exact = (vl_ar_out == vl_df_out);
+            std::printf("[VL DFly2.1] prompt=%d gen=%d | TTFT=%.1fms | DFly2.1=%.2f tok/s | accept=%.2f tok/step (%d/%d)\n",
+                        t_vl_df.prompt_tokens, t_vl_df.generated_tokens, t_vl_df.ttft_ms, t_vl_df.decode_tps,
+                        t_vl_df.avg_accept_len, t_vl_df.dfly_accepted, t_vl_df.dfly_drafted);
+            if (bench_temp <= 1e-6f) {
+                std::printf("[VL 0-ULP Parity] AR vs DFly2.1 = %s (diff=%d)\n", exact ? "EXACT PASS" : "DIFF", first_diff);
+            }
+        }
+        std::printf("  VL Answer: %s\n", tok.decode(vl_ar_out, true).c_str());
     }
 
     auto es = engine.engram().stats();

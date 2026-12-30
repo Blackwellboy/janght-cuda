@@ -628,9 +628,132 @@ static bool extract_engram_stream(
     return true;
 }
 
+static bool pack_vision_file(
+    const std::string& model_dir,
+    const std::string& out_dir,
+    const std::unordered_map<std::string, std::string>& weight_map,
+    bool required)
+{
+    std::vector<std::string> vit_keys;
+    for (const auto& kv : weight_map) {
+        if (kv.first.rfind("vit.", 0) == 0) vit_keys.push_back(kv.first);
+    }
+    if (vit_keys.empty()) return true;
+    std::sort(vit_keys.begin(), vit_keys.end());
+
+    // Group by shard so we read each safetensors header only once
+    std::unordered_map<std::string, std::vector<std::string>> by_shard;
+    for (const auto& k : vit_keys) by_shard[weight_map.at(k)].push_back(k);
+
+    std::unordered_map<std::string, SafetensorInfo> infos;
+    for (const auto& kv : by_shard) {
+        std::unordered_map<std::string, SafetensorInfo> sh;
+        if (!parse_safetensors_header(model_dir + "/" + kv.first, sh)) {
+            if (!required) {
+                std::fprintf(stderr, "[hy41_pack] Skipping optional vision.hy41 (shard %s unavailable)\n", kv.first.c_str());
+                return true;
+            }
+            std::fprintf(stderr, "[hy41_pack] ERROR: failed parsing vision shard header %s\n", kv.first.c_str());
+            return false;
+        }
+        for (const auto& k : kv.second) {
+            auto it = sh.find(k);
+            if (it == sh.end()) {
+                if (!required) {
+                    std::fprintf(stderr, "[hy41_pack] Skipping optional vision.hy41 (missing %s)\n", k.c_str());
+                    return true;
+                }
+                std::fprintf(stderr, "[hy41_pack] ERROR: missing vision tensor %s in %s\n", k.c_str(), kv.first.c_str());
+                return false;
+            }
+            infos[k] = it->second;
+        }
+    }
+
+    auto align_up = [](uint64_t v, uint64_t a) -> uint64_t { return (v + a - 1ULL) & ~(a - 1ULL); };
+    std::vector<PackTensorDesc> descs;
+    descs.reserve(vit_keys.size());
+    const uint64_t payload_off = align_up(sizeof(PackHeader) + vit_keys.size() * sizeof(PackTensorDesc), kPackAlign);
+    uint64_t cur_off = payload_off;
+    std::unordered_map<std::string, uint64_t> dst_off;
+    for (const auto& k : vit_keys) {
+        const auto& info = infos[k];
+        const uint64_t nbytes = (info.dtype == "F32") ? (info.nbytes / 2) : info.nbytes;
+        cur_off = align_up(cur_off, (nbytes >= 4096ULL) ? kPackAlign : 256ULL);
+        PackTensorDesc d{};
+        std::strncpy(d.name, k.c_str(), sizeof(d.name) - 1);
+        d.offset = cur_off;
+        d.nbytes = nbytes;
+        d.dtype  = kDtypeBF16;
+        d.ndim   = static_cast<uint32_t>(std::min<size_t>(info.shape.size(), 4));
+        for (uint32_t i = 0; i < d.ndim; ++i) d.shape[i] = static_cast<uint32_t>(info.shape[i]);
+        descs.push_back(d);
+        dst_off[k] = cur_off;
+        cur_off += nbytes;
+    }
+    const uint64_t total_bytes = align_up(cur_off, kPackAlign);
+
+    const std::string vpath = out_dir + "/vision.hy41";
+    int out_fd = ::open(vpath.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (out_fd < 0) {
+        std::fprintf(stderr, "[hy41_pack] ERROR: cannot create %s\n", vpath.c_str());
+        return false;
+    }
+    if (::ftruncate(out_fd, static_cast<off_t>(total_bytes)) != 0) {
+        ::close(out_fd);
+        return false;
+    }
+    if (!pwrite_exact(out_fd, descs.data(), descs.size() * sizeof(PackTensorDesc), sizeof(PackHeader))) {
+        ::close(out_fd);
+        return false;
+    }
+
+    std::vector<uint8_t> buf;
+    for (const auto& kv : by_shard) {
+        int sfd = ::open((model_dir + "/" + kv.first).c_str(), O_RDONLY);
+        if (sfd < 0) { ::close(out_fd); return false; }
+        for (const auto& k : kv.second) {
+            const auto& info = infos[k];
+            const size_t nb = static_cast<size_t>(info.nbytes);
+            if (buf.size() < nb) buf.resize(nb);
+            if (!pread_exact(sfd, buf.data(), nb, info.data_off)) {
+                ::close(sfd); ::close(out_fd); return false;
+            }
+            if (info.dtype == "F32") {
+                const size_t n = nb / 4;
+                std::vector<uint16_t> bf(n);
+                const float* fp = reinterpret_cast<const float*>(buf.data());
+                for (size_t i = 0; i < n; ++i) bf[i] = f32_to_bf16_rn(fp[i]);
+                if (!pwrite_exact(out_fd, bf.data(), n * 2, dst_off[k])) { ::close(sfd); ::close(out_fd); return false; }
+            } else {
+                if (!pwrite_exact(out_fd, buf.data(), nb, dst_off[k])) { ::close(sfd); ::close(out_fd); return false; }
+            }
+        }
+        ::close(sfd);
+    }
+
+    PackHeader hdr{};
+    hdr.magic            = kPackMagic;
+    hdr.version          = kPackVersion;
+    hdr.tp_rank          = 0;
+    hdr.tp_world         = 1;
+    hdr.has_dfly2        = 0;
+    hdr.num_tensors      = static_cast<uint32_t>(descs.size());
+    hdr.payload_offset   = payload_off;
+    hdr.payload_bytes    = total_bytes - payload_off;
+    hdr.total_file_bytes = total_bytes;
+    const bool ok = pwrite_exact(out_fd, &hdr, sizeof(hdr), 0);
+    ::close(out_fd);
+    if (ok) {
+        std::fprintf(stderr, "[hy41_pack] Packed vision.hy41 (%zu tensors, %.2f MiB) -> %s\n",
+                     descs.size(), static_cast<double>(total_bytes) / (1024.0 * 1024.0), vpath.c_str());
+    }
+    return ok;
+}
+
 static void usage(const char* prog) {
     std::fprintf(stderr,
-        "Usage: %s --model <hf_dir> --out <out_dir> --tp <1|2|4> [--threads 8] [--skip-engram] [--engram-dir <dir>]\n",
+        "Usage: %s --model <hf_dir> --out <out_dir> --tp <1|2|4> [--threads 8] [--skip-engram] [--vision-only] [--engram-dir <dir>]\n",
         prog);
 }
 
@@ -643,6 +766,7 @@ int main(int argc, char** argv) {
     int tp = 4;
     int threads = 8;
     bool skip_engram = false;
+    bool vision_only = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -652,6 +776,7 @@ int main(int argc, char** argv) {
         else if (a == "--tp" && i + 1 < argc) tp = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
         else if (a == "--skip-engram") skip_engram = true;
+        else if (a == "--vision-only") vision_only = true;
         else { usage(argv[0]); return 1; }
     }
     if (model_dir.empty() || out_dir.empty() || (tp != 1 && tp != 2 && tp != 4)) {
@@ -683,6 +808,10 @@ int main(int argc, char** argv) {
     if (!parse_weight_map(idx_str, weight_map)) {
         std::fprintf(stderr, "[hy41_pack] ERROR: failed parsing weight_map\n");
         return 1;
+    }
+    if (vision_only) {
+        if (!pack_vision_file(model_dir, out_dir, weight_map, true)) return 1;
+        return 0;
     }
     std::array<std::array<int64_t, kEngramHeads>, kNumEngramLayers> primes{};
     if (!parse_engram_primes(cfg_str, primes)) {
@@ -1385,6 +1514,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         ::close(out_fds[r]);
+    }
+
+    if (!pack_vision_file(model_dir, out_dir, weight_map, false)) {
+        std::fprintf(stderr, "[hy41_pack] ERROR: failed packing vision.hy41\n");
+        return 1;
     }
 
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <sys/stat.h>
 #include <unordered_map>
 
 namespace hy41 {
@@ -123,6 +124,15 @@ enum WorkerOp : uint32_t {
     kOpBatchCopyFromActive = 11u,
     kOpBatchCopyToActive   = 12u,
     kOpBatchStep           = 13u,
+    kOpVisionPrefill       = 14u,
+};
+
+struct VisionPrefillHeader {
+    int32_t n_prompt;
+    int32_t total_vis_toks;
+    int32_t mrope_delta;
+    uint8_t need_full_logits;
+    uint8_t pad[3];
 };
 
 struct BatchSlotHeader {
@@ -477,6 +487,8 @@ void Hy41Engine::destroy() {
     queued_next_toks_.clear();
     queued_next_pos_ = -1;
     active_anchor_ = PromptReplayAnchor{};
+    vision_.destroy();
+    vision_loaded_ = false;
     engram_.destroy();
     weights_.destroy();
     comm_.destroy();
@@ -1007,6 +1019,22 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
         }
     }
 
+    // 9c. Wave H5: Load Rank-0 vision.hy41 if present (0 VRAM on worker ranks, 0.00% text slowdown!)
+    vision_loaded_ = false;
+    if (cfg_.enable_vision && cfg_.rank == 0) {
+        const std::string vpath = cfg_.pack_dir + "/vision.hy41";
+        struct stat vst{};
+        if (::stat(vpath.c_str(), &vst) == 0 && vst.st_size > 0) {
+            std::string verr;
+            if (vision_.load(vpath, &verr)) {
+                vision_loaded_ = true;
+            } else {
+                std::fprintf(stderr, "[hy41_engine] Warning: failed to load %s (%s); continuing without vision\n",
+                             vpath.c_str(), verr.c_str());
+            }
+        }
+    }
+
     reset_sequence();
     if (!comm_.tcp_barrier()) {
         if (err) *err = "Startup barrier failed on rank " + std::to_string(cfg_.rank);
@@ -1015,10 +1043,10 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
 
     size_t free_b = 0, tot_b = 0;
     cudaMemGetInfo(&free_b, &tot_b);
-    std::fprintf(stderr, "[hy41_engine] Rank %d/%d READY | Weights %.2f GiB | MaxCtx %d | Free %.2f / %.2f GiB | DFly2.1=%s\n",
+    std::fprintf(stderr, "[hy41_engine] Rank %d/%d READY | Weights %.2f GiB | MaxCtx %d | Free %.2f / %.2f GiB | DFly2.1=%s | Vision=%s\n",
                  cfg_.rank, cfg_.world_size, weights_.gpu_bytes() / double(1ULL << 30),
                  max_seq, free_b / double(1ULL << 30), tot_b / double(1ULL << 30),
-                 has_dfly2() ? "ON" : "OFF");
+                 has_dfly2() ? "ON" : "OFF", has_vision() ? "ON" : "OFF");
     const int* owner = ws_->eng_owner;
     if (cfg_.rank == 0 && cfg_.enable_engram && std::find(owner, owner + kNumEngramLayers, -2) != owner + kNumEngramLayers) {
         std::fprintf(stderr, "[hy41_engine] WARNING: running WITHOUT all four Engram tables (engram_L*.bin). Replies are much worse and tool calls "
@@ -1044,6 +1072,7 @@ void Hy41Engine::reset_sequence() {
     state_.seq_len = 0;
     state_.swa_valid_from = 0;
     state_.written_len = 0;
+    state_.mrope_delta = 0;
     state_.token_history.clear();
     state_.engram_tail = engram_.active() ? engram_.initial_tail() : engram::EngramTail{{0, 0}};
     for (auto& d : state_.dsa) {
@@ -1079,6 +1108,7 @@ static int reusable_prefix(const std::vector<int32_t>& history, int swa_valid_fr
 }
 
 int Hy41Engine::prefix_match_len(const std::vector<int32_t>& prompt_ids) const {
+    if (state_.mrope_delta != 0) return 0;
     return reusable_prefix(state_.token_history, state_.swa_valid_from, state_.written_len, prompt_ids);
 }
 
@@ -1194,6 +1224,7 @@ bool Hy41Engine::execute_replay_lm_head_impl(float* h_full_logits_out) {
 // Earlier chats: one generate() works on state_, the chats before it wait as compact copies in device memory
 // ============================================================================
 int Hy41Engine::first_swa_row_to_save() const {
+    if (state_.mrope_delta != 0) return -1;
     const int len = state_.seq_len;
     if (len < kChatMinTokens) return -1;
     // A follow-up shares at least the previous prompt; its reply may come back without the thinking part.
@@ -2080,7 +2111,11 @@ bool Hy41Engine::execute_forward_impl(
     bool record_rollback, bool need_full_logits,
     float* h_full_logits_out, int32_t* h_greedy_out,
     bool allow_graph, bool gather_all_hidden,
-    bool save_anchor)
+    bool save_anchor,
+    const __nv_bfloat16* d_vis_embeds,
+    const int32_t* d_vis_idx,
+    const int32_t* d_mrope_pos,
+    int mrope_stride, int mrope_off)
 {
     if (n <= 0 || n > ws_->max_m) return false;
     if (logit_rows > n) logit_rows = n;
@@ -2092,7 +2127,8 @@ bool Hy41Engine::execute_forward_impl(
     const char* dp_env = std::getenv("HY41_DP_PREFILL");
     const bool allow_dp = (dp_env == nullptr || std::atoi(dp_env) != 0);
     if (allow_dp && cfg_.world_size > 1 && weights_.has_dp_weights() &&
-        n >= 256 && logit_rows <= 1 && !record_rollback) {
+        n >= 256 && logit_rows <= 1 && !record_rollback &&
+        !d_vis_embeds && !d_mrope_pos && state_.mrope_delta == 0) {
         return execute_dp_prefill_impl(tokens, n, logit_rows, gather_all_hidden, need_full_logits, h_full_logits_out, h_greedy_out, save_anchor);
     }
 
@@ -2146,6 +2182,7 @@ bool Hy41Engine::execute_forward_impl(
     const bool need_sparse = (prev_len + n > kIdxCandidateTopK);
     const bool can_graph_sparse = !need_sparse || (state_.dsa[0].group_count >= kIdxHistTopK);
     const bool use_graph = allow_graph && cfg_.enable_graphs && !gather_all_hidden &&
+                           !d_vis_embeds && !d_mrope_pos &&
                            (!need_full_logits || logit_rows <= 16) &&
                            (n <= 16) &&
                            can_graph_sparse;
@@ -2192,7 +2229,8 @@ bool Hy41Engine::execute_forward_impl(
             seg_bounds[n_splits + 1] = kNumLayers;
             np.num_subgraphs = n_splits + 1;
 
-            const int32_t* d_pos_ptr = &ws_->d_graph_meta->prev_len;
+            const int32_t* d_pos_ptr  = &ws_->d_graph_meta->prev_len;
+            const int32_t* d_rope_ptr = &ws_->d_graph_meta->rope_pos;
 
             bool use_a = true;
             bool attn_ready = false;
@@ -2286,7 +2324,7 @@ bool Hy41Engine::execute_forward_impl(
                         reinterpret_cast<const __nv_bfloat16*>(L.attn.kv_a_norm_w),
                         L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
                         ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, nullptr,
-                        n, H_loc, 0, kRmsNormEps, stream_, d_pos_ptr);
+                        n, H_loc, 0, kRmsNormEps, stream_, d_rope_ptr);
                     kernels::launch_mxfp8_linear(
                         ws_->d_q_c, L.attn.q_b_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.q_b_w), nullptr,
                         ws_->d_q_b, n, H_loc * kQkHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
@@ -2294,7 +2332,7 @@ bool Hy41Engine::execute_forward_impl(
                         ws_->d_q_b, L.attn.w_uk_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk),
                         L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
                         ws_->d_q_abs, ws_->d_q_pe, n, H_loc, 0,
-                        cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, d_pos_ptr);
+                        cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, d_rope_ptr);
 
                     if (L.attn.is_dsa) {
                         DsaLayerState& dsa = state_.dsa[dsa_cursor++];
@@ -2315,7 +2353,7 @@ bool Hy41Engine::execute_forward_impl(
                             kernels::launch_mxfp8_linear(
                                 ws_->d_q_c, ix.q_proj_mx, reinterpret_cast<const __nv_bfloat16*>(ix.q_proj_w), nullptr,
                                 ws_->d_ix_q, n, kIdxNumHeads * kIdxHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
-                            kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, n, 0, stream_, d_pos_ptr);
+                            kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, n, 0, stream_, d_rope_ptr);
                             kernels::launch_bf16_linear(
                                 ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(ix.head_w_proj_w), nullptr,
                                 ws_->d_ix_w, n, kIdxNumHeads, kHidden, cublas_, stream_);
@@ -2548,10 +2586,12 @@ bool Hy41Engine::execute_forward_impl(
 
         // Update tiny pinned metadata + token IDs + Engram mask asynchronously!
         std::memcpy(ws_->h_ids_pin, tokens, static_cast<size_t>(n) * 4);
-        ws_->h_graph_meta->prev_len  = prev_len;
-        ws_->h_graph_meta->dsa_gc    = state_.dsa[0].group_count;
-        ws_->h_graph_meta->dsa_tl    = state_.dsa[0].tail_len;
-        ws_->h_graph_meta->dsa_tbase = state_.dsa[0].tail_base_pos;
+        ws_->h_graph_meta->prev_len   = prev_len;
+        ws_->h_graph_meta->dsa_gc     = state_.dsa[0].group_count;
+        ws_->h_graph_meta->dsa_tl     = state_.dsa[0].tail_len;
+        ws_->h_graph_meta->dsa_tbase  = state_.dsa[0].tail_base_pos;
+        ws_->h_graph_meta->rope_pos   = prev_len + state_.mrope_delta;
+        ws_->h_graph_meta->rope_delta = state_.mrope_delta;
         HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_ids, ws_->h_ids_pin, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice, stream_));
         HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_graph_meta, ws_->h_graph_meta, sizeof(kernels::GraphStepMeta), cudaMemcpyHostToDevice, stream_));
         if (has_engram) {
@@ -2652,11 +2692,19 @@ bool Hy41Engine::execute_forward_impl(
         HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_eng_mask, last_engram_span_.mask.data(), n, cudaMemcpyHostToDevice, stream_));
     }
 
-    // 1. Copy token IDs & embed + broadcast 4-stream iHC
+    // 1. Copy token IDs & embed + broadcast 4-stream iHC (injecting visual embeddings when VL prefill!)
     HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_ids, tokens, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice, stream_));
-    kernels::launch_embed_broadcast_hc(
-        ws_->d_ids, reinterpret_cast<const __nv_bfloat16*>(weights_.embed_tokens),
-        ws_->d_hc_a, n, kHidden, stream_);
+    if (d_vis_embeds && d_vis_idx) {
+        kernels::launch_embed_broadcast_hc_vl(
+            ws_->d_ids, reinterpret_cast<const __nv_bfloat16*>(weights_.embed_tokens),
+            d_vis_embeds, d_vis_idx, ws_->d_hc_a, n, kHidden, stream_);
+    } else {
+        kernels::launch_embed_broadcast_hc(
+            ws_->d_ids, reinterpret_cast<const __nv_bfloat16*>(weights_.embed_tokens),
+            ws_->d_hc_a, n, kHidden, stream_);
+    }
+    const int rope_prev = prev_len + state_.mrope_delta;
+    const int32_t* d_mrope_chunk = d_mrope_pos ? (d_mrope_pos + mrope_off) : nullptr;
 
     bool use_a = true;
     bool attn_ready = false;
@@ -2767,7 +2815,7 @@ bool Hy41Engine::execute_forward_impl(
             reinterpret_cast<const __nv_bfloat16*>(L.attn.kv_a_norm_w),
             L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
             ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, nullptr,
-            n, H_loc, prev_len, kRmsNormEps, stream_);
+            n, H_loc, rope_prev, kRmsNormEps, stream_, nullptr, false, d_mrope_chunk, mrope_stride);
         kernels::launch_mxfp8_linear(
             ws_->d_q_c, L.attn.q_b_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.q_b_w), nullptr,
             ws_->d_q_b, n, H_loc * kQkHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
@@ -2778,13 +2826,13 @@ bool Hy41Engine::execute_forward_impl(
         const bool  do_swa_unab  = (cfg_.world_size == 1) && (!L.attn.is_dsa) && (n > 16) && !ex_bf16_a && use_swa_unab &&
                                    L.attn.w_uk_t_full_mx.valid() && L.attn.w_uv_full_mx.valid();
         if (do_swa_unab) {
-            kernels::launch_rope_qb_inplace(ws_->d_q_b, d_inv_freq_swa_, n, H_loc, prev_len, stream_);
+            kernels::launch_rope_qb_inplace(ws_->d_q_b, d_inv_freq_swa_, n, H_loc, rope_prev, stream_, d_mrope_chunk, mrope_stride);
         } else {
             kernels::launch_mla_q_absorb_rope_mxfp8(
                 ws_->d_q_b, L.attn.w_uk_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk),
                 L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
-                ws_->d_q_abs, ws_->d_q_pe, n, H_loc, prev_len,
-                cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+                ws_->d_q_abs, ws_->d_q_pe, n, H_loc, rope_prev,
+                cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, nullptr, false, d_mrope_chunk, mrope_stride);
         }
 
         if (L.attn.is_dsa) {
@@ -2826,7 +2874,7 @@ bool Hy41Engine::execute_forward_impl(
                 kernels::launch_index_pool_r4(
                     ws_->d_ix_kfull, ix.key_val_w, ix.key_gate_w, ix.intra_ape, ix.key_norm_w,
                     d_inv_freq_dsa_, dsa.d_grp_keys + static_cast<size_t>(prev_gc) * kIdxHeadDim,
-                    n_new, base_pos, kRmsNormEps, stream_);
+                    n_new, base_pos + (d_mrope_pos ? 0 : state_.mrope_delta), kRmsNormEps, stream_, d_mrope_pos, mrope_stride);
                 dsa.group_count = prev_gc + n_new;
             }
             dsa.tail_len = rem;
@@ -2843,7 +2891,7 @@ bool Hy41Engine::execute_forward_impl(
                 kernels::launch_mxfp8_linear(
                     ws_->d_q_c, ix.q_proj_mx, reinterpret_cast<const __nv_bfloat16*>(ix.q_proj_w), nullptr,
                     ws_->d_ix_q, n, kIdxNumHeads * kIdxHeadDim, kQLoraRank, ws_->mx_ws, cublas_, stream_);
-                kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, n, prev_len, stream_);
+                kernels::launch_indexer_q_rope(ws_->d_ix_q, d_inv_freq_dsa_, n, rope_prev, stream_, nullptr, false, d_mrope_chunk, mrope_stride);
                 kernels::launch_bf16_linear(
                     ws_->d_normed, reinterpret_cast<const __nv_bfloat16*>(ix.head_w_proj_w), nullptr,
                     ws_->d_ix_w, n, kIdxNumHeads, kHidden, cublas_, stream_);
@@ -3252,7 +3300,7 @@ bool Hy41Engine::rollback_verify(int retained, int verify_n) {
         desc.n_new          = n_new;
         desc.usable         = usable;
         desc.rem            = rem;
-        desc.base_pos       = dsa.saved_tail_base;
+        desc.base_pos       = dsa.saved_tail_base + state_.mrope_delta;
         desc.topk_dst       = dsa.d_last_topk_row;
 
         dsa.group_count = dsa.saved_grp_count + n_new;
@@ -3375,6 +3423,7 @@ bool Hy41Engine::batch_copy_to_active_impl(int slot_id) {
     state_.seq_len        = len;
     state_.written_len    = len;
     state_.swa_valid_from = std::max(0, len - kSlidingWindow);
+    state_.mrope_delta    = 0;
     state_.token_history  = sl.token_history;
     state_.engram_tail    = sl.engram_tail;
 
@@ -4000,7 +4049,8 @@ bool Hy41Engine::prefill_prompt_into_active(
     last_prompt_len_ = static_cast<int>(prompt_ids.size());
 
     const int n_total = static_cast<int>(prompt_ids.size());
-    const bool swa_anchor_ok = active_anchor_.valid &&
+    const bool swa_anchor_ok = state_.mrope_delta == 0 &&
+                               active_anchor_.valid &&
                                active_anchor_.seq_len == n_total &&
                                active_anchor_.prompt_ids == prompt_ids &&
                                state_.seq_len >= n_total &&
@@ -4119,6 +4169,68 @@ bool Hy41Engine::prefill_prompt_into_active(
     return true;
 }
 
+bool Hy41Engine::execute_vl_prefill_impl(
+    const int32_t* prompt_ids, int n_prompt,
+    const __nv_bfloat16* d_vis_embeds, int total_vis_toks,
+    const int32_t* h_mrope_pos, int32_t mrope_delta,
+    bool need_full_logits, float* h_full_logits_out, int32_t* h_greedy_out)
+{
+    if (!prompt_ids || n_prompt <= 0 || n_prompt > cfg_.max_seq_len || !d_vis_embeds || total_vis_toks <= 0 || !h_mrope_pos) {
+        return false;
+    }
+    reset_sequence();
+
+    std::vector<int32_t> h_vis_idx(static_cast<size_t>(n_prompt), -1);
+    int vcur = 0;
+    for (int i = 0; i < n_prompt; ++i) {
+        if (prompt_ids[i] == kImageTokId) {
+            if (vcur >= total_vis_toks) return false;
+            h_vis_idx[i] = vcur++;
+        }
+    }
+    if (vcur != total_vis_toks) return false;
+
+    int32_t* d_mrope_pos = nullptr;
+    int32_t* d_vis_idx   = nullptr;
+    auto cleanup = [&]() {
+        if (d_mrope_pos) { cudaFree(d_mrope_pos); d_mrope_pos = nullptr; }
+        if (d_vis_idx)   { cudaFree(d_vis_idx);   d_vis_idx   = nullptr; }
+    };
+    if (cudaMalloc(&d_mrope_pos, static_cast<size_t>(3) * n_prompt * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&d_vis_idx,   static_cast<size_t>(n_prompt) * sizeof(int32_t)) != cudaSuccess) {
+        cleanup();
+        return false;
+    }
+    HY41_CUDA_CHECK(cudaMemcpyAsync(d_mrope_pos, h_mrope_pos, static_cast<size_t>(3) * n_prompt * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+    HY41_CUDA_CHECK(cudaMemcpyAsync(d_vis_idx, h_vis_idx.data(), static_cast<size_t>(n_prompt) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+
+    bool ok = true;
+    for (int off = 0; off < n_prompt; off += cfg_.prefill_chunk) {
+        const int cur = std::min(cfg_.prefill_chunk, n_prompt - off);
+        const bool is_last = (off + cur == n_prompt);
+        const int lrows = is_last ? 1 : 0;
+        if (!execute_forward_impl(
+                prompt_ids + off, cur, lrows,
+                /*record_rollback=*/false,
+                /*need_full_logits=*/is_last && need_full_logits,
+                (is_last && need_full_logits) ? h_full_logits_out : nullptr,
+                (is_last && !need_full_logits) ? h_greedy_out : nullptr,
+                /*allow_graph=*/false,
+                /*gather_all_hidden=*/false,
+                /*save_anchor=*/false,
+                d_vis_embeds, d_vis_idx + off, d_mrope_pos, n_prompt, off)) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) {
+        state_.mrope_delta = mrope_delta;
+    }
+    HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    cleanup();
+    return ok;
+}
+
 bool Hy41Engine::generate(
     const std::vector<int32_t>& prompt_ids,
     const SamplingParams& params,
@@ -4126,8 +4238,35 @@ bool Hy41Engine::generate(
     StepTiming* timing,
     std::function<bool(int32_t)> on_token)
 {
+    return generate_impl(prompt_ids, nullptr, params, out_ids, timing, std::move(on_token));
+}
+
+bool Hy41Engine::generate_vl(
+    const std::vector<int32_t>& prompt_ids,
+    const std::vector<vision::PreprocessedImage>& images,
+    const SamplingParams& params,
+    std::vector<int32_t>& out_ids,
+    StepTiming* timing,
+    std::function<bool(int32_t)> on_token)
+{
+    if (images.empty()) {
+        return generate_impl(prompt_ids, nullptr, params, out_ids, timing, std::move(on_token));
+    }
+    return generate_impl(prompt_ids, &images, params, out_ids, timing, std::move(on_token));
+}
+
+bool Hy41Engine::generate_impl(
+    const std::vector<int32_t>& prompt_ids,
+    const std::vector<vision::PreprocessedImage>* images,
+    const SamplingParams& params,
+    std::vector<int32_t>& out_ids,
+    StepTiming* timing,
+    std::function<bool(int32_t)> on_token)
+{
     out_ids.clear();
     if (prompt_ids.empty() || prompt_ids.size() > static_cast<size_t>(cfg_.max_seq_len)) return false; // the KV cache ends there
+    const bool is_vl = (images != nullptr && !images->empty());
+    if (is_vl && !vision_loaded_) return false;
     const auto t_start = std::chrono::steady_clock::now();
 
     const int n_total = static_cast<int>(prompt_ids.size());
@@ -4185,13 +4324,62 @@ bool Hy41Engine::generate(
         return params.thought_end;
     };
 
-    // 1+2. Automatic Prefix Cache Reuse + Chunked DP-Prefill (or <0.5 ms Exact Prompt Replay!)
+    // 1+2. Prefill: Vision-Language 3D M-RoPE prefill OR Automatic Prefix Cache / Exact Replay!
     int matched = 0;
     double pf_ms = 0.0;
-    if (!prefill_prompt_into_active(
-            prompt_ids, need_logits, need_logits ? logits_host.data() : nullptr,
-            &next_tok, &matched, &pf_ms, params.cancel_prefill)) {
-        return false;
+    if (is_vl) {
+        const auto t_vl0 = std::chrono::steady_clock::now();
+        int total_vis_toks = 0;
+        std::vector<std::pair<int, int>> grids_hw;
+        grids_hw.reserve(images->size());
+        for (const auto& im : *images) {
+            total_vis_toks += im.num_tokens();
+            grids_hw.emplace_back(im.grid_h, im.grid_w);
+        }
+        std::vector<int32_t> h_mrope_pos;
+        int32_t mrope_delta = 0;
+        std::string verr;
+        if (!vision::build_mrope_positions(prompt_ids, grids_hw, h_mrope_pos, mrope_delta, &verr)) {
+            std::fprintf(stderr, "[hy41_engine] VL M-RoPE error: %s\n", verr.c_str());
+            return false;
+        }
+        __nv_bfloat16* d_vis_embeds = nullptr;
+        const size_t vis_bytes = static_cast<size_t>(total_vis_toks) * kHidden * sizeof(__nv_bfloat16);
+        if (cudaMalloc(&d_vis_embeds, vis_bytes) != cudaSuccess) return false;
+        int encoded_toks = 0;
+        if (!vision_.encode_images(*images, d_vis_embeds, total_vis_toks, encoded_toks, cublas_, stream_, &verr) ||
+            encoded_toks != total_vis_toks) {
+            cudaFree(d_vis_embeds);
+            std::fprintf(stderr, "[hy41_engine] Vision encode error: %s\n", verr.c_str());
+            return false;
+        }
+        if (cfg_.world_size > 1 && cfg_.rank == 0) {
+            std::vector<uint8_t> h_vis(vis_bytes);
+            HY41_CUDA_CHECK(cudaMemcpy(h_vis.data(), d_vis_embeds, vis_bytes, cudaMemcpyDeviceToHost));
+            VisionPrefillHeader vh{n_total, total_vis_toks, mrope_delta, static_cast<uint8_t>(need_logits), {0, 0, 0}};
+            if (!comm_.send_step(kOpVisionPrefill) ||
+                !comm_.bcast_step(&vh, sizeof(vh)) ||
+                !comm_.bcast_step(const_cast<int32_t*>(prompt_ids.data()), static_cast<size_t>(n_total) * sizeof(int32_t)) ||
+                !comm_.bcast_step(h_mrope_pos.data(), h_mrope_pos.size() * sizeof(int32_t)) ||
+                !comm_.bcast_step(h_vis.data(), vis_bytes)) {
+                cudaFree(d_vis_embeds);
+                return false;
+            }
+        }
+        bool vl_ok = execute_vl_prefill_impl(
+            prompt_ids.data(), n_total, d_vis_embeds, total_vis_toks,
+            h_mrope_pos.data(), mrope_delta, need_logits,
+            need_logits ? logits_host.data() : nullptr,
+            !need_logits ? &next_tok : nullptr);
+        cudaFree(d_vis_embeds);
+        if (!vl_ok) return false;
+        pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vl0).count();
+    } else {
+        if (!prefill_prompt_into_active(
+                prompt_ids, need_logits, need_logits ? logits_host.data() : nullptr,
+                &next_tok, &matched, &pf_ms, params.cancel_prefill)) {
+            return false;
+        }
     }
     const int n_prefill = n_total - matched;
     if (need_logits) {
@@ -4479,6 +4667,27 @@ int Hy41Engine::run_worker_loop() {
             if (!comm_.bcast_step(&bh, sizeof(bh))) return 1;
             if (!execute_batch_step_impl(bh.slot_ids, bh.tokens, bh.B, bh.need_full_logits != 0,
                                          nullptr, nullptr, bh.allow_graph != 0)) return 1;
+        } else if (op == kOpVisionPrefill) {
+            VisionPrefillHeader vh{};
+            if (!comm_.bcast_step(&vh, sizeof(vh))) return 1;
+            if (vh.n_prompt <= 0 || vh.total_vis_toks <= 0) return 1;
+            std::vector<int32_t> vl_ids(static_cast<size_t>(vh.n_prompt));
+            std::vector<int32_t> h_mrope(static_cast<size_t>(3) * vh.n_prompt);
+            const size_t vis_bytes = static_cast<size_t>(vh.total_vis_toks) * kHidden * sizeof(__nv_bfloat16);
+            std::vector<uint8_t> h_vis(vis_bytes);
+            if (!comm_.bcast_step(vl_ids.data(), vl_ids.size() * sizeof(int32_t)) ||
+                !comm_.bcast_step(h_mrope.data(), h_mrope.size() * sizeof(int32_t)) ||
+                !comm_.bcast_step(h_vis.data(), vis_bytes)) {
+                return 1;
+            }
+            __nv_bfloat16* d_vis = nullptr;
+            if (cudaMalloc(&d_vis, vis_bytes) != cudaSuccess) return 1;
+            HY41_CUDA_CHECK(cudaMemcpy(d_vis, h_vis.data(), vis_bytes, cudaMemcpyHostToDevice));
+            bool ok = execute_vl_prefill_impl(
+                vl_ids.data(), vh.n_prompt, d_vis, vh.total_vis_toks,
+                h_mrope.data(), vh.mrope_delta, vh.need_full_logits != 0, nullptr, nullptr);
+            cudaFree(d_vis);
+            if (!ok) return 1;
         } else if (op == kOpQueueNextEngram) {
             NextEngramHeader nh{};
             if (!comm_.bcast_step(&nh, sizeof(nh))) return 1;

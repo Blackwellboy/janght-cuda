@@ -58,7 +58,8 @@ class Server:
     def __init__(self, *replies, args=(), delay_ms=0):
         if Server.binary is None:
             Server.binary = compile_cpp(TMP / "serve", ROOT / "src/server/hy41_server.cpp",
-                                        ROOT / "src/server/hy41_tokenizer.cpp", ROOT / "tests/fake_engine.cpp")
+                                        ROOT / "src/server/hy41_tokenizer.cpp", ROOT / "src/server/hy41_image.cpp",
+                                        ROOT / "tests/fake_engine.cpp")
         write_tokenizer(TMP / "tokenizer.json")
         self.prompts_file = TMP / "prompts"
         self.prompts_file.write_text("")

@@ -80,6 +80,7 @@ def test_client_that_stops_reading(timeout=2):
     fast.write_text(text.replace("kClientTimeoutSec = 30;", f"kClientTimeoutSec = {timeout};"))
     old, os.environ["HY41_SSE_PACE_MS"] = Server.binary, "0"
     Server.binary = cpu_server.compile_cpp(cpu_server.TMP / "serve_fast", fast, cpu_server.ROOT / "src/server/hy41_tokenizer.cpp",
+                                           cpu_server.ROOT / "src/server/hy41_image.cpp",
                                            cpu_server.ROOT / "tests/fake_engine.cpp", f"-I{src.parent}")
     try:
         with Server([*b"x" * 60000, EOS], [*b"ok", EOS]) as s, send_only(

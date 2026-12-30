@@ -115,7 +115,7 @@ reviewed, verified on hardware, and merged into `janght-cuda`:
   (`DeepSeek-V4.1-Flash-1214-UNCENSORED-*`, `Ergo-UNCENSORED-JANGHT3.0`,
   `Kimi-K3.1-Pro-CYBER-JANGT`, `Muse-Glimmer-1.5-30B-UNCENSORED-*`,
   `Hy4.1-flash-UNCENSORED-{JANGH2,JANG_4M}`, `Ling-3.3-flash-UNCENSORED-{JANGT1.5,JANGHT3.0}`).
-- **`lyber-ai`** — `lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4` (based on `tencent/Hy4.1-flash`).
+- **`lyber-ai`** — `lyber-ai/Hy4.1-Flash-Cyber-NVFP4` and `lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4` (based on `tencent/Hy4.1-flash`).
 - **`inclusionAI`** — `inclusionAI/Ling-3.3-flash` and `inclusionAI/Ling-3.3-flash-dspark`.
 - **`RadixArk` & `Inferact`** — `RadixArk/GLM-5.4-NVFP4` and `Inferact/GLM-5.4-DFlash2`.
 
@@ -147,3 +147,10 @@ pinned versions):
 - `rayon` (MIT / Apache-2.0) — parallel long-prompt literal tokenization
 - `rand` (MIT / Apache-2.0) — default request seed generation
 - `libc` (MIT / Apache-2.0) — POSIX signal handling and non-blocking socket EOF checks
+
+---
+
+## Open-Source Dependencies (`engines/hy41/include/third_party/`)
+
+- **`stb_image.h` (`v2.34`)** — Sean Barrett & contributors (Public Domain / MIT dual-license):
+  zero-dependency C/C++ PNG/JPEG/BMP/GIF/TGA/PNM image decoder used by `engines/hy41/src/server/hy41_image.cpp` for native Hy4.1 Vision-Language (`VL`) inference.

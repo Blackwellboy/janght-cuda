@@ -276,6 +276,82 @@ static bool extract_json_text(const std::string& body, const std::string& key, s
     return true;
 }
 
+// Text (and optional vision images) given as a string or array of content blocks.
+static bool extract_json_content_vl(
+    const std::string& body, const std::string& key, std::string& out,
+    std::vector<vision::PreprocessedImage>* out_images, int& img_counter, std::string& img_err,
+    size_t p = 0, const char* sep = "", bool tool_result = false)
+{
+    if (extract_json_string(body, key, out, p)) return true;
+    if (!find_json_key(body, key, p) || body[p] != '[') return false;
+    out.clear();
+    for_json_array(body, p, [&](size_t part) {
+        if (!img_err.empty()) return;
+        std::string text;
+        if (json_read_string(body, part, text)) {
+            if (!out.empty()) out += sep;
+            out += text;
+            return;
+        }
+        std::string type;
+        extract_json_string(body, "type", type, part);
+        if (out_images && (type == "image_url" || type == "image" || type == "input_image")) {
+            std::string url_or_b64;
+            if (type == "image") {
+                std::string src_raw;
+                if (extract_json_raw(body, "source", src_raw, part)) {
+                    std::string stype;
+                    extract_json_string(src_raw, "type", stype);
+                    if (stype == "url") {
+                        extract_json_string(src_raw, "url", url_or_b64);
+                    } else {
+                        extract_json_string(src_raw, "data", url_or_b64);
+                    }
+                } else {
+                    extract_json_string(body, "image", url_or_b64, part);
+                }
+            } else {
+                std::string iu_raw;
+                if (extract_json_string(body, "image_url", url_or_b64, part)) {
+                } else if (extract_json_raw(body, "image_url", iu_raw, part)) {
+                    extract_json_string(iu_raw, "url", url_or_b64);
+                } else {
+                    extract_json_string(body, "url", url_or_b64, part);
+                }
+            }
+            if (url_or_b64.empty()) {
+                img_err = "Image content block missing base64 data or data:image/... URI";
+                return;
+            }
+            std::vector<uint8_t> raw_bytes, rgb;
+            int w = 0, h = 0;
+            vision::PreprocessedImage pimg;
+            if (!vision::decode_base64_image_url(url_or_b64, raw_bytes, &img_err) ||
+                !vision::decode_image_bytes_to_rgb(raw_bytes.data(), raw_bytes.size(), w, h, rgb, &img_err) ||
+                !vision::preprocess_image_rgb(rgb.data(), w, h, pimg, &img_err)) {
+                return;
+            }
+            ++img_counter;
+            std::string marker = "Picture " + std::to_string(img_counter) +
+                                 ": <\xef\xbd\x9c" "hy_image\xe2\x96\x81" "start:opensource\xef\xbd\x9c>";
+            marker.reserve(marker.size() + static_cast<size_t>(pimg.num_tokens()) * 32 + 40);
+            for (int t = 0; t < pimg.num_tokens(); ++t) {
+                marker += "<\xef\xbd\x9c" "hy_image\xe2\x96\x81" "pad:opensource\xef\xbd\x9c>";
+            }
+            marker += "<\xef\xbd\x9c" "hy_image\xe2\x96\x81" "end:opensource\xef\xbd\x9c>";
+            if (!out.empty()) out += sep;
+            out += marker;
+            out_images->push_back(std::move(pimg));
+            return;
+        }
+        if (!(tool_result && extract_json_text(body, "output", text, part)) &&
+            !extract_json_string(body, "text", text, part)) return;
+        if (!out.empty()) out += sep;
+        out += text;
+    });
+    return true;
+}
+
 static bool extract_json_bool(const std::string& body, const std::string& key, bool def) {
     size_t p = 0;
     if (!find_json_key(body, key, p)) return def;
@@ -352,14 +428,27 @@ static bool starts_with_thought(const std::string& text) {
     return false;
 }
 
-static std::vector<ChatMessage> extract_messages(const std::string& body) {
+static std::vector<ChatMessage> extract_messages(
+    const std::string& body,
+    std::vector<vision::PreprocessedImage>* out_images = nullptr,
+    std::string* out_img_err = nullptr)
+{
     std::vector<ChatMessage> msgs;
     size_t p = 0;
     if (!find_json_key(body, "messages", p) || body[p] != '[') return msgs;
+    int img_counter = 0;
+    std::string img_err;
     for_json_array(body, p, [&](size_t obj) {
+        if (!img_err.empty()) return;
         ChatMessage m;
         extract_json_string(body, "role", m.role, obj);
-        extract_json_text(body, "content", m.content, obj, "", m.role == "tool");
+        const size_t imgs_before = out_images ? out_images->size() : 0;
+        extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, obj, "", m.role == "tool");
+        if (img_err.empty() && out_images && out_images->size() > imgs_before &&
+            (m.role == "system" || m.role == "developer")) {
+            img_err = "System message cannot contain images.";
+            return;
+        }
         // Text that starts with its own thought keeps it there, or a client that sends the thought in "thinking"
         // or "reasoning" too would get it into the prompt twice.
         const bool given = extract_json_string(body, "reasoning_content", m.reasoning_content, obj);
@@ -401,10 +490,15 @@ static std::vector<ChatMessage> extract_messages(const std::string& body) {
         if (m.role == "developer") m.role = "system"; // OpenAI's newer name for it
         if (!m.role.empty()) msgs.push_back(std::move(m));
     });
+    if (out_img_err && !img_err.empty()) *out_img_err = std::move(img_err);
     return msgs;
 }
 
-static std::vector<ChatMessage> extract_responses_input(const std::string& body) {
+static std::vector<ChatMessage> extract_responses_input(
+    const std::string& body,
+    std::vector<vision::PreprocessedImage>* out_images = nullptr,
+    std::string* out_img_err = nullptr)
+{
     std::vector<ChatMessage> msgs;
     std::string single;
     if (extract_json_string(body, "input", single)) {
@@ -413,7 +507,10 @@ static std::vector<ChatMessage> extract_responses_input(const std::string& body)
     }
     size_t p = 0;
     if (!find_json_key(body, "input", p) || body[p] != '[') return msgs;
+    int img_counter = 0;
+    std::string img_err;
     for_json_array(body, p, [&](size_t elem) {
+        if (!img_err.empty()) return;
         std::string s;
         if (json_read_string(body, elem, s)) {
             msgs.push_back(ChatMessage{"user", std::move(s), "", "", ""});
@@ -436,8 +533,14 @@ static std::vector<ChatMessage> extract_responses_input(const std::string& body)
             return;
         }
         extract_json_string(body, "role", m.role, elem);
-        if (!extract_json_text(body, "content", m.content, elem)) {
+        const size_t imgs_before = out_images ? out_images->size() : 0;
+        if (!extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, elem)) {
             extract_json_string(body, "text", m.content, elem);
+        }
+        if (img_err.empty() && out_images && out_images->size() > imgs_before &&
+            (m.role == "system" || m.role == "developer")) {
+            img_err = "System message cannot contain images.";
+            return;
         }
         if (m.role == "developer") m.role = "system";
         if (m.role.empty() && !m.content.empty()) m.role = "user";
@@ -446,6 +549,7 @@ static std::vector<ChatMessage> extract_responses_input(const std::string& body)
             msgs.back().content += m.content;
         else if (!m.role.empty()) msgs.push_back(std::move(m));
     });
+    if (out_img_err && !img_err.empty()) *out_img_err = std::move(img_err);
     return msgs;
 }
 
@@ -831,10 +935,12 @@ public:
         bool stream,
         bool& interrupted,
         bool& cancelled,
-        OnTokenFn&& on_token)
+        OnTokenFn&& on_token,
+        const std::vector<vision::PreprocessedImage>* images = nullptr)
     {
         auto job = std::make_shared<BatchJob>();
         job->prompt_ids = &prompt_ids;
+        job->images     = images;
         job->sp         = sp;
         job->cfd        = cfd;
         job->stream     = stream;
@@ -882,6 +988,7 @@ public:
 private:
     struct BatchJob {
         const std::vector<int32_t>* prompt_ids = nullptr;
+        const std::vector<vision::PreprocessedImage>* images = nullptr;
         SamplingParams sp;
         int cfd = -1;
         bool stream = false;
@@ -1055,11 +1162,12 @@ private:
                 break;
             }
 
-            // Determine whether to run Mode A (Solo DFly2.1+SAM fast path) or Mode B (Continuous Batching)
+            // Determine whether to run Mode A (Solo DFly2.1+SAM fast path or VL) or Mode B (Continuous Batching)
             std::shared_ptr<BatchJob> solo_job;
             if (active_.empty()) {
                 std::lock_guard<std::mutex> lk(q_mu_);
-                if (queue_.size() == 1 ||
+                const bool front_is_vl = !queue_.empty() && queue_.front()->images && !queue_.front()->images->empty();
+                if (queue_.size() == 1 || front_is_vl ||
                     (!queue_.empty() && static_cast<int>(queue_.front()->prompt_ids->size()) + 2 >= slot_ctx)) {
                     solo_job = std::move(queue_.front());
                     queue_.pop_front();
@@ -1074,6 +1182,7 @@ private:
                     finish_job(solo_job, true, false, true, tm);
                     continue;
                 }
+                const bool is_vl = (solo_job->images != nullptr && !solo_job->images->empty());
                 SamplingParams run_sp = solo_job->sp;
                 bool pf_cancelled = false;
                 run_sp.cancel_prefill = [&]() {
@@ -1084,7 +1193,7 @@ private:
                     }
                     return false;
                 };
-                if (static_cast<int>(solo_job->prompt_ids->size()) + 2 < slot_ctx) {
+                if (!is_vl && static_cast<int>(solo_job->prompt_ids->size()) + 2 < slot_ctx) {
                     run_sp.should_yield = [&]() {
                         std::lock_guard<std::mutex> lk(q_mu_);
                         return !queue_.empty();
@@ -1092,11 +1201,14 @@ private:
                 }
                 std::vector<int32_t> solo_out;
                 StepTiming solo_tm{};
-                bool ok = engine_.generate(*solo_job->prompt_ids, run_sp, solo_out, &solo_tm, [&](int32_t tid) {
+                auto solo_cb = [&](int32_t tid) {
                     push_token(solo_job, tid);
                     return !g_stop.load() && !stopped_ && !solo_job->cancel_req.load(std::memory_order_acquire);
-                });
-                if (ok && solo_tm.yielded && !solo_out.empty() && !g_stop.load() && !stopped_ &&
+                };
+                bool ok = is_vl
+                    ? engine_.generate_vl(*solo_job->prompt_ids, *solo_job->images, run_sp, solo_out, &solo_tm, solo_cb)
+                    : engine_.generate(*solo_job->prompt_ids, run_sp, solo_out, &solo_tm, solo_cb);
+                if (!is_vl && ok && solo_tm.yielded && !solo_out.empty() && !g_stop.load() && !stopped_ &&
                     !solo_job->cancel_req.load(std::memory_order_acquire)) {
                     const int sid = alloc_slot();
                     if (sid >= 0 && engine_.batch_copy_from_active(sid)) {
@@ -1131,8 +1243,9 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(q_mu_);
                     if (queue_.empty()) break;
-                    // Oversized prompt (>= batch_slot_ctx) waits until active batch drains, then runs solo on full max_seq!
-                    if (static_cast<int>(queue_.front()->prompt_ids->size()) + 2 >= slot_ctx) break;
+                    // Oversized or VL prompt waits until active batch drains, then runs solo!
+                    if ((queue_.front()->images && !queue_.front()->images->empty()) ||
+                        static_cast<int>(queue_.front()->prompt_ids->size()) + 2 >= slot_ctx) break;
                     next_job = std::move(queue_.front());
                     queue_.pop_front();
                 }
@@ -1678,6 +1791,8 @@ static void handle_client(int cfd, ServerState& st) {
     std::string prev_resp_id;
     bool resp_store = true;
     std::vector<ChatMessage> resp_clean_msgs, prompt_msgs;
+    std::vector<vision::PreprocessedImage> req_images;
+    std::string img_err;
 
     std::string prompt_str;
     if (is_comp) {
@@ -1704,7 +1819,8 @@ static void handle_client(int cfd, ServerState& st) {
             resp_clean_msgs = prev.clean_messages;
         }
 
-        auto input_msgs = extract_responses_input(body);
+        auto input_msgs = extract_responses_input(body, &req_images, &img_err);
+        if (!img_err.empty()) return refuse(img_err);
         if (has_unknown_role(input_msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
         if (input_msgs.empty()) return refuse("input has no message, or the request is not valid JSON");
         for (auto& m : input_msgs) resp_clean_msgs.push_back(std::move(m));
@@ -1715,7 +1831,8 @@ static void handle_client(int cfd, ServerState& st) {
         prompt_msgs.insert(prompt_msgs.end(), resp_clean_msgs.begin(), resp_clean_msgs.end());
         prompt_str = st.tok.apply_chat_template(prompt_msgs, reasoning_effort, tools.signatures, true, preserved_thinking, tools.required);
     } else {
-        auto msgs = extract_messages(body);
+        auto msgs = extract_messages(body, &req_images, &img_err);
+        if (!img_err.empty()) return refuse(img_err);
         if (has_unknown_role(msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
         if (msgs.empty()) return refuse("messages has no message, or the request is not valid JSON");
         std::string sys_top;
@@ -1723,6 +1840,9 @@ static void handle_client(int cfd, ServerState& st) {
             msgs.insert(msgs.begin(), ChatMessage{"system", sys_top, "", "", ""});
         }
         prompt_str = st.tok.apply_chat_template(msgs, reasoning_effort, tools.signatures, true, preserved_thinking, tools.required);
+    }
+    if (!req_images.empty() && !st.engine.has_vision()) {
+        return refuse("Vision is not enabled (vision.hy41 not loaded or --no-vision set).");
     }
 
     auto prompt_ids = st.tok.encode(prompt_str, false);
@@ -1905,16 +2025,19 @@ static void handle_client(int cfd, ServerState& st) {
             return st.scheduler->run(prompt_ids, sp, out_ids, tm, cfd, stream, interrupted, cancelled, [&](int32_t tid) {
                 pf_guard.mark_done();
                 return on_token(tid);
-            });
+            }, req_images.empty() ? nullptr : &req_images);
         }
-        return st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) {
+        auto cb = [&](int32_t tid) {
             pf_guard.mark_done();
             if (!on_token(tid)) return false;
             if (tid == kEosTokId || (sp.max_tokens > 0 && static_cast<int>(out_ids.size()) >= sp.max_tokens))
                 return true;
             interrupted = g_stop.load();
             return !interrupted;
-        });
+        };
+        return req_images.empty()
+            ? st.engine.generate(prompt_ids, sp, out_ids, &tm, cb)
+            : st.engine.generate_vl(prompt_ids, req_images, sp, out_ids, &tm, cb);
     };
 
     if (stream) {
@@ -2321,9 +2444,10 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
         state.sse_pace_ms = (v > 0) ? v : 0;
     }
 
-    std::fprintf(stderr, "[hy41_serve] Listening on http://%s:%d (model=%s, TP=%d, DFly2.1=%s, batch=%d ctx=%d, pace=%dms)\n",
+    std::fprintf(stderr, "[hy41_serve] Listening on http://%s:%d (model=%s, TP=%d, DFly2.1=%s, Vision=%s, batch=%d ctx=%d, pace=%dms)\n",
                  cfg.host.c_str(), cfg.port, cfg.served_name.c_str(),
                  engine.world_size(), engine.has_dfly2() ? "ON" : "OFF",
+                 engine.has_vision() ? "ON" : "OFF",
                  engine.max_batch(), engine.batch_slot_ctx(), state.sse_pace_ms);
 
     while (!g_stop.load()) {
@@ -2406,6 +2530,7 @@ int main(int argc, char** argv) {
         else if (a == "--conf-stop" && i + 1 < argc)   ecfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
         else if (a == "--no-dfly2")                    ecfg.enable_dfly2 = false;
         else if (a == "--no-engram")                   ecfg.enable_engram = false;
+        else if (a == "--no-vision")                   ecfg.enable_vision = false;
         else if (a == "--no-fuse012")                  ecfg.dfly_fuse012 = false;
         else if (a == "--host" && i + 1 < argc)        scfg.host = argv[++i];
         else if (a == "--port" && i + 1 < argc)        scfg.port = std::atoi(argv[++i]);
