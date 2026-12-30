@@ -1646,7 +1646,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
-                std::string calls, id;
+                std::string calls, id, thinking, reasoning;
                 size_t parts = std::string::npos;
                 while (i < body.size()) {
                     skip_ws(body, i);
@@ -1665,6 +1665,8 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     else if (mk == "id" && i < body.size() && body[i] == '"') parse_jstr(body, i, id);
                     else if (mk == "tool_call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
                     else if (mk == "reasoning_content" && i < body.size() && body[i] == '"') cm.reasoning_parsed = parse_jstr(body, i, cm.reasoning);
+                    else if (mk == "thinking" && i < body.size() && body[i] == '"') parse_jstr(body, i, thinking);
+                    else if (mk == "reasoning" && i < body.size() && body[i] == '"') parse_jstr(body, i, reasoning);
                     else {
                         const size_t at = i;
                         skip_jval(body, i);
@@ -1692,13 +1694,18 @@ static ParsedReq parse_openai_req(const std::string& body) {
                         }
                     }
                 }
-                // Without reasoning_content, only a leading <think> marks thoughts.
+                // Without reasoning_content, a leading <think> marks thoughts. It goes before the other two names,
+                // so a client that sends the same thought twice doesn't get it into the prompt twice.
                 // A later tag can be part of the answer and stays visible.
                 if (cm.role == "assistant" && !cm.reasoning_parsed) {
                     const size_t close = cm.content.find("</think>");
-                    if (cm.content.rfind("<think>", 0) == 0 && close != std::string::npos) {
+                    const size_t open = cm.content.find_first_not_of(" \t\r\n");
+                    const bool tagged = close != std::string::npos && cm.content.compare(open, 7, "<think>") == 0;
+                    if (tagged && open == 0) {
                         cm.reasoning = cm.content.substr(7, close - 7);
                         cm.content.erase(0, close + 8);
+                    } else if (!tagged) {
+                        cm.reasoning = thinking.empty() ? std::move(reasoning) : std::move(thinking);
                     }
                     cm.reasoning_parsed = true;
                 }
