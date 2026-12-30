@@ -1306,6 +1306,23 @@ int main(int argc, char** argv) {
                 include_mtp ? "on" : "off", mtp_nvfp4 ? "nvfp4" : "bf16",
                 include_vision ? "on" : "off", threads);
 
+    // Affine codes can have the same byte count and .weight name as NVFP4.
+    // Stacked expert codes would instead be skipped, leaving empty projections.
+    for (const auto& item : weight_map) {
+        const auto& name = item.first;
+        if (!include_vision && name.rfind("model.visual.", 0) == 0) continue;
+        if (!include_mtp && name.rfind("model.language_model.layers." + std::to_string(kMtpLayerIdx) + ".", 0) == 0) continue;
+        const auto dot = name.rfind('.');
+        if (dot == std::string::npos) continue;
+        const auto field = name.substr(dot + 1);
+        if (field == "jt_packed" || field == "tq2_packed" || field == "mxfp4_packed" ||
+            (field == "biases" && weight_map.count(name.substr(0, dot) + ".scales"))) {
+            std::fprintf(stderr, "Error: unsupported packed weights (%s). Use the original GLM-5.4 NVFP4 checkpoint.\n",
+                         name.c_str());
+            return 1;
+        }
+    }
+
     // Deterministic 32-byte model hash from index weight_map
     uint64_t h0 = 14695981039346656037ULL, h1 = 0x9e3779b97f4a7c15ULL;
     for (const auto& s : shards) {
