@@ -679,10 +679,29 @@ static void append_history(std::vector<ChatMessage>& history, const JsonValue& m
     history.push_back(std::move(msg));
 }
 
+// A wrong value is refused, not replaced by the default in silence. null means the default.
+static std::string bad_number(const JsonValue& j) {
+    auto check = [&](const char* key, double lo, double hi, bool whole) -> std::string {
+        const auto* v = j.find(key);
+        if (!v || v->is_null()) return {};
+        const double x = v->double_val;
+        if (v->is_number() && x >= lo && x <= hi && (!whole || x == std::trunc(x))) return {};
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), hi < 1e9 ? "%s must be a%s number from %g to %g" : "%s must be a%s number of at least %g",
+                      key, whole ? " whole" : "", lo, hi);
+        return msg;
+    };
+    std::string err = check("temperature", 0, 1e30, false);
+    if (err.empty()) err = check("top_p", 0, 1, false);
+    for (const char* key : {"top_k", "max_tokens", "max_completion_tokens", "max_output_tokens"})
+        if (err.empty()) err = check(key, -1, 1e30, true);
+    return err;
+}
+
 static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::vector<std::string>& stop_strs) {
     if (auto* v = j.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("top_p");       v && v->is_number()) sp.top_p = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
-    if (auto* v = j.find("top_k");       v && v->is_int())    sp.top_k = static_cast<int>(v->int_val);
+    if (auto* v = j.find("top_k");       v && v->is_number()) sp.top_k = static_cast<int>(std::clamp(v->double_val, -1.0, double(INT32_MAX)));
     if (auto* v = j.find("seed"); v && v->is_int()) {
         // The signed JSON value saturates above INT64_MAX. Read the original digits.
         const auto& raw = v->str_val;
@@ -691,8 +710,8 @@ static void parse_common_sampling(const JsonValue& j, SamplingParams& sp, std::v
     }
     // Keep large limits from wrapping before the prompt's remaining space is known.
     for (const char* key : {"max_tokens", "max_completion_tokens", "max_output_tokens"}) {
-        if (auto* v = j.find(key); v && v->is_int())
-            sp.max_tokens = static_cast<int>(std::clamp<int64_t>(v->int_val, -1, INT32_MAX));
+        if (auto* v = j.find(key); v && v->is_number())
+            sp.max_tokens = static_cast<int>(std::clamp(v->double_val, -1.0, double(INT32_MAX)));
     }
     if (auto* v = j.find("repetition_penalty"); v && v->is_number()) sp.repetition_penalty = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
     if (auto* v = j.find("presence_penalty");   v && v->is_number()) sp.presence_penalty   = static_cast<float>(v->is_int() ? v->int_val : v->double_val);
@@ -971,6 +990,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         n && !n->is_null() && (!n->is_number() || n->double_val != 1)) {
         send_http(fd, 400, "Bad Request", "application/json",
                   R"({"error":{"type":"invalid_request_error","message":"Only n=1 is supported"}})");
+        ::close(fd); return;
+    }
+
+    if (const auto err = bad_number(req); !err.empty()) {
+        send_http(fd, 400, "Bad Request", "application/json", R"({"error":{"type":"invalid_request_error","message":")" + err + "\"}}");
         ::close(fd); return;
     }
 

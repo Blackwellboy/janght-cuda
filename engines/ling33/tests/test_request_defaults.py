@@ -37,6 +37,37 @@ def test_sampling_seed():
         assert int((srv.path / "seeds").read_text()) == high + 2
 
 
+def test_wrong_numbers():
+    chat = {"messages": [{"role": "user", "content": "Hi"}]}
+    asks = {"/v1/chat/completions": chat, "/v1/messages": chat, "/v1/completions": {"prompt": "Hi"}, "/v1/responses": {"input": "Hi"}}
+    bad = {"temperature": ["hot", -1, [1], True], "top_p": [1.5, -0.1, "0.5"], "top_k": ["all", 1.5, -2],
+           "max_tokens": ["many", -5, 1.5, True, [9]]}
+    good = {"temperature": [(None, "0"), (0, "0"), (2, "2")], "top_p": [(None, "1"), (0, "0"), (1, "1")],
+            "top_k": [(None, "-1"), (-1, "-1"), (0, "0"), (40.0, "40"), (2**70, str(2**31 - 1))],
+            "max_tokens": [(9, "9"), (16.0, "16"), (1e1, "10")]}
+    unlimited = [None, -1, 10**12]
+    n = 2 * len(asks) * (sum(map(len, good.values())) + len(unlimited))
+    with server(*[[*b"hi", EOS]] * n) as srv:
+        for route, ask in asks.items():
+            limit = "max_output_tokens" if route == "/v1/responses" else "max_tokens"
+            for stream in (False, True):
+                def used(key, value):
+                    srv.request(route, dict(ask, stream=stream, **{limit if key == "max_tokens" else key: value}))
+                    return (srv.path / "sampling").read_text().splitlines()[-1].split()[list(good).index(key)]
+
+                for key, values in bad.items():
+                    name = limit if key == "max_tokens" else key
+                    for v in values:
+                        r = srv.request(route, dict(ask, stream=stream, **{name: v}), expected_status=400)
+                        assert name + " must be" in r["error"]["message"], (route, name, v, r)
+                for key, values in good.items():
+                    for v, want in values:
+                        assert used(key, v) == want, (route, key, v)
+                for v in unlimited:
+                    assert int(used("max_tokens", v)) > 1000
+        srv.request("/v1/chat/completions", dict(chat, max_completion_tokens="many"), expected_status=400)
+
+
 def test_stream_usage():
     path = "/v1/chat/completions"
     body = {"messages": [{"role": "user", "content": "Hi"}], "enable_thinking": False}
@@ -75,4 +106,5 @@ if __name__ == "__main__":
     test_null_response_format_keeps_responses_text_format()
     test_defaults()
     test_sampling_seed()
+    test_wrong_numbers()
     test_stream_usage()
