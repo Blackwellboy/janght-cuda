@@ -10,10 +10,10 @@ def counts(usage):
     if "prompt_tokens" in usage:
         assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
         return usage["prompt_tokens"], usage["prompt_tokens_details"]["cached_tokens"], usage["completion_tokens"]
-    if "cache_read_input_tokens" in usage:  # Messages counts the reused part separately
-        reused = usage["cache_read_input_tokens"]
-        return usage["input_tokens"] + reused, reused, usage["output_tokens"]
-    return usage["input_tokens"], usage["input_tokens_details"]["cached_tokens"], usage["output_tokens"]
+    if "total_tokens" in usage:
+        return usage["input_tokens"], usage["input_tokens_details"]["cached_tokens"], usage["output_tokens"]
+    reused = usage.get("cache_read_input_tokens", 0)  # Messages counts the reused part separately
+    return usage["input_tokens"] + reused, reused, usage["output_tokens"]
 
 
 def test_reused_count():

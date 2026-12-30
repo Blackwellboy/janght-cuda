@@ -854,7 +854,7 @@ static std::string completion_usage(const StepTiming& tm) {
 
 static std::string message_usage(const StepTiming& tm) {
     return "\"usage\":{\"input_tokens\":" + std::to_string(tm.prompt_tokens - tm.cached_tokens) +
-           ",\"cache_read_input_tokens\":" + std::to_string(tm.cached_tokens) +
+           (tm.cached_tokens ? ",\"cache_read_input_tokens\":" + std::to_string(tm.cached_tokens) : "") +
            ",\"output_tokens\":" + std::to_string(tm.generated_tokens) + "}";
 }
 
