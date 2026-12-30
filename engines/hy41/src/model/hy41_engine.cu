@@ -201,19 +201,22 @@ struct Hy41Engine::Workspace {
     __nv_bfloat16* d_eng_keys         = nullptr; // [max_m, 4, 3072]
     uint8_t*       d_eng_mask         = nullptr; // [max_m]
 
-    // Attention & Indexer
-    __nv_bfloat16* d_qkvl             = nullptr; // [max_m, 1600 + max_h_loc * 256]
-    __nv_bfloat16* d_q_c              = nullptr; // [max_m, 1024]
-    __nv_bfloat16* d_c_kv_cur         = nullptr; // [max_m, 512]
-    __nv_bfloat16* d_k_pe_cur         = nullptr; // [max_m, 64]
-    __nv_bfloat16* d_gate             = nullptr; // [max_m, max_h_loc * 256]
-    __nv_bfloat16* d_q_b              = nullptr; // [max_m, max_h_loc * 256]
-    __nv_bfloat16* d_q_abs            = nullptr; // [max_m, max_h_loc * 512]
-    __nv_bfloat16* d_q_pe             = nullptr; // [max_m, max_h_loc * 64]
-    __nv_bfloat16* d_out_lat          = nullptr; // [max_m, max_h_loc * 512]
-    __nv_bfloat16* d_attn_out         = nullptr; // [max_m, max_h_loc * 256]
-    __nv_bfloat16* d_mla_tmp1         = nullptr; // [max_h_loc, max_m, 512]
-    __nv_bfloat16* d_mla_tmp2         = nullptr; // [max_h_loc, max_m, 512]
+    // Unified mutually-exclusive Phase Scratch Slab (Phase A Engram | Phase B Attn | Phase C FFN)
+    uint8_t*       d_phase_scratch    = nullptr;
+    size_t         phase_scratch_bytes= 0;
+
+    // Attention & Indexer (aliased inside d_phase_scratch; zero-copy d_gate = d_qkvl + 1600!)
+    __nv_bfloat16* d_qkvl             = nullptr; // [m_work, 1600 + max_h_eff * 256]
+    __nv_bfloat16* d_q_c              = nullptr; // [m_work, 1024]
+    __nv_bfloat16* d_c_kv_cur         = nullptr; // [m_work, 512]
+    __nv_bfloat16* d_k_pe_cur         = nullptr; // [m_work, 64]
+    __nv_bfloat16* d_q_b              = nullptr; // [m_heads, 256]
+    __nv_bfloat16* d_q_abs            = nullptr; // [m_heads_abs, 512]
+    __nv_bfloat16* d_q_pe             = nullptr; // [m_heads_abs, 64]
+    __nv_bfloat16* d_out_lat          = nullptr; // [m_heads_abs, 512] (aliases d_ix_scores)
+    __nv_bfloat16* d_attn_out         = nullptr; // [m_heads, 256]
+    __nv_bfloat16* d_mla_tmp1         = nullptr; // [m_heads_abs, 256] (shared for q_nope[192] & out_tmp[256]!)
+    __nv_bfloat16* d_mla_tmp2         = nullptr; // alias of d_mla_tmp1
     float*         d_mla_split        = nullptr; // [16 * max_h_loc * 16 * 514]
 
     __nv_bfloat16* d_ix_ktok          = nullptr; // [max_m, 128]
@@ -302,29 +305,23 @@ void Hy41Engine::destroy() {
             if (ws_->h_eng_pin[s]) { cudaFreeHost(ws_->h_eng_pin[s]); ws_->h_eng_pin[s] = nullptr; }
             cf(ws_->d_eng_slot_raw[s]);
         }
-        cf(ws_->d_eng_raw); cf(ws_->d_eng_normed); cf(ws_->d_eng_vk); cf(ws_->d_eng_val); cf(ws_->d_eng_keys); cf(ws_->d_eng_mask);
-        cf(ws_->d_qkvl); cf(ws_->d_q_c); cf(ws_->d_c_kv_cur); cf(ws_->d_k_pe_cur); cf(ws_->d_gate);
-        cf(ws_->d_q_b); cf(ws_->d_q_abs); cf(ws_->d_q_pe); cf(ws_->d_out_lat); cf(ws_->d_attn_out);
-        cf(ws_->d_mla_tmp1); cf(ws_->d_mla_tmp2); cf(ws_->d_mla_split);
-        cf(ws_->d_ix_ktok); cf(ws_->d_ix_kfull); cf(ws_->d_ix_q); cf(ws_->d_ix_w);
-        cf(ws_->d_ix_scores); cf(ws_->d_ix_tok_ids);
-        cf(ws_->d_dense_gu); cf(ws_->d_dense_mid); cf(ws_->d_router_logits);
-        cf(ws_->d_route_ids); cf(ws_->d_route_w); cf(ws_->d_latent_in); cf(ws_->d_latent_out);
-        cf(ws_->d_sh_gu); cf(ws_->d_sh_mid); cf(ws_->d_sh_out);
-        cf(ws_->moe_sc.d_mid); cf(ws_->moe_sc.d_exp_counts); cf(ws_->moe_sc.d_exp_offsets);
+        cf(ws_->d_phase_scratch);
+        cf(ws_->d_eng_vk); cf(ws_->d_eng_mask);
+        cf(ws_->d_mla_split);
+        cf(ws_->moe_sc.d_exp_counts); cf(ws_->moe_sc.d_exp_offsets);
         cf(ws_->moe_sc.d_sorted_pairs); cf(ws_->moe_sc.d_active_exps); cf(ws_->moe_sc.d_num_active);
-        cf(ws_->moe_sc.d_act_fp4); cf(ws_->moe_sc.d_act_sf); cf(ws_->moe_sc.d_act_row_s2); cf(ws_->moe_sc.d_out_f32); cf(ws_->moe_sc.d_pair_out);
-        cf(ws_->jang_sc.d_xq); cf(ws_->jang_sc.d_dx); cf(ws_->jang_sc.d_sx); cf(ws_->jang_sc.d_h32_rot);
-        cf(ws_->jang_sc.d_tile_meta); cf(ws_->jang_sc.d_tile_cnt); cf(ws_->jang_sc.d_tile_ctr);
+        cf(ws_->moe_sc.d_pair_out);
+        cf(ws_->jang_sc.d_tile_cnt); cf(ws_->jang_sc.d_tile_ctr);
         cf(ws_->d_logits_loc); cf(ws_->d_logits_all); cf(ws_->d_argmax_loc); cf(ws_->d_argmax_all);
         if (ws_->h_argmax_all) { cudaFreeHost(ws_->h_argmax_all); ws_->h_argmax_all = nullptr; }
         cf(ws_->mx_ws.d_lt_ws); cf(ws_->mx_ws.d_act_fp8); cf(ws_->mx_ws.d_act_sc_swz);
+        cf(ws_->mx_ws.d_sm_act_fp8); cf(ws_->mx_ws.d_sm_act_sc);
         if (ws_->mx_ws.lt) { cublasLtDestroy(ws_->mx_ws.lt); ws_->mx_ws.lt = nullptr; }
-        cf(ws_->cert_sc.d_x_i8); cf(ws_->cert_sc.d_x_sc); cf(ws_->cert_sc.d_x_l2); cf(ws_->cert_sc.d_dx_l2);
+        cf(ws_->cert_sc.d_x_i8); cf(ws_->cert_sc.d_x_sc); cf(ws_->cert_sc.d_x_sum);
+        cf(ws_->cert_sc.d_x_l2); cf(ws_->cert_sc.d_dx_l2);
         cf(ws_->cert_sc.d_lb); cf(ws_->cert_sc.d_approx_am); cf(ws_->cert_sc.d_cand_ids); cf(ws_->cert_sc.d_cand_cnt);
         cf(ws_->d_kv_f8); cf(ws_->d_kv_sc);
         cf(ws_->d_dp_swa_kv_loc); cf(ws_->d_dp_swa_kv_win);
-        cf(ws_->d_dp_swa_ckv); cf(ws_->d_dp_swa_kpe); cf(ws_->d_dp_swa_k_nope); cf(ws_->d_dp_swa_v);
         cf(ws_->d_dp_dsa_pack_loc); cf(ws_->d_dp_dsa_pack_all);
         cf(ws_->d_dp_moe_pack_loc); cf(ws_->d_dp_moe_pack_all);
         cf(ws_->d_dp_latent_loc); cf(ws_->d_dp_hidden_all);
@@ -444,10 +441,12 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
         HY41_CUDA_CHECK(cudaMalloc(&s.d_k_pe, static_cast<size_t>(SwaLayerState::kRingCap) * kQkRopeDim * 2));
     }
 
-    // 6. Allocate target workspace (aligned for both TP-Prefill M_pad16 and DP-Prefill M_loc_pad16!)
+    // 6. Allocate target workspace with Unified Phase-Scratch Slab (saves ~3.0-4.7 GiB UMA losslessly!)
     const int base_chunk = std::max(cfg_.prefill_chunk, 64);
     const int max_m_loc  = ((base_chunk + cfg_.world_size - 1) / cfg_.world_size + 15) & ~15;
     const int max_m      = max_m_loc * cfg_.world_size + 16;
+    const bool has_dp    = (cfg_.world_size > 1) && weights_.has_dp_weights();
+    const int m_work     = has_dp ? std::max(max_m_loc, 256) : max_m;
     const int max_h      = kSwaHeads / cfg_.world_size;
     const int dense_inter_loc = kDenseInter / cfg_.world_size;
     const int moe_inter_loc   = kMoeInter / cfg_.world_size;
@@ -459,72 +458,31 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     auto alloc = [](auto*& p, size_t count) {
         HY41_CUDA_CHECK(cudaMalloc(&p, count * sizeof(*p)));
     };
-    alloc(ws_->d_ids, max_m);
-    alloc(ws_->d_hc_a, static_cast<size_t>(max_m) * 4 * kHidden);
-    alloc(ws_->d_hc_b, static_cast<size_t>(max_m) * 4 * kHidden);
-    alloc(ws_->d_normed, static_cast<size_t>(max_m) * kHidden);
-    alloc(ws_->d_branch, static_cast<size_t>(max_m) * kHidden);
-    alloc(ws_->d_branch_local, static_cast<size_t>(max_m) * kHidden);
-    alloc(ws_->d_post_norm_hidden, static_cast<size_t>(max_m) * kHidden);
-    alloc(ws_->d_post_gates, static_cast<size_t>(max_m) * 4);
-    alloc(ws_->d_ihc_scratch, static_cast<size_t>(max_m) * 9 * 64);
-    alloc(ws_->d_ihc_done, max_m);
-    HY41_CUDA_CHECK(cudaMemset(ws_->d_ihc_done, 0, static_cast<size_t>(max_m) * sizeof(int32_t)));
+    alloc(ws_->d_ids, m_work);
+    alloc(ws_->d_hc_a, static_cast<size_t>(m_work) * 4 * kHidden);
+    alloc(ws_->d_hc_b, static_cast<size_t>(m_work) * 4 * kHidden);
+    alloc(ws_->d_normed, static_cast<size_t>(m_work) * kHidden);
+    alloc(ws_->d_branch, static_cast<size_t>(m_work) * kHidden);
+    alloc(ws_->d_branch_local, static_cast<size_t>(m_work) * kHidden);
+    alloc(ws_->d_post_norm_hidden, static_cast<size_t>(max_m) * kHidden); // max_m for gather_all_hidden NLL gate
+    alloc(ws_->d_post_gates, static_cast<size_t>(m_work) * 4);
+    alloc(ws_->d_ihc_scratch, static_cast<size_t>(m_work) * 9 * 64);
+    alloc(ws_->d_ihc_done, m_work);
+    HY41_CUDA_CHECK(cudaMemset(ws_->d_ihc_done, 0, static_cast<size_t>(m_work) * sizeof(int32_t)));
 
     for (int s = 0; s < kNumEngramLayers; ++s) {
         HY41_CUDA_CHECK(cudaHostAlloc(&ws_->h_eng_pin[s], static_cast<size_t>(max_m) * kEngramDim * 2, cudaHostAllocDefault));
         alloc(ws_->d_eng_slot_raw[s], static_cast<size_t>(16) * kEngramDim);
     }
-    alloc(ws_->d_eng_raw, static_cast<size_t>(max_m) * kEngramDim);
-    alloc(ws_->d_eng_normed, static_cast<size_t>(max_m) * kEngramDim);
     alloc(ws_->d_eng_vk, static_cast<size_t>(16) * 5 * kHidden);
-    alloc(ws_->d_eng_val, static_cast<size_t>(max_m) * kHidden);
-    alloc(ws_->d_eng_keys, static_cast<size_t>(max_m) * 4 * kHidden);
     alloc(ws_->d_eng_mask, max_m);
-
-    alloc(ws_->d_qkvl, static_cast<size_t>(max_m) * (kQLoraRank + kKvLoraRank + kQkRopeDim + max_h * kVHeadDim));
-    alloc(ws_->d_q_c, static_cast<size_t>(max_m) * kQLoraRank);
-    alloc(ws_->d_c_kv_cur, static_cast<size_t>(max_m) * kKvLoraRank);
-    alloc(ws_->d_k_pe_cur, static_cast<size_t>(max_m) * kQkRopeDim);
-    alloc(ws_->d_gate, static_cast<size_t>(max_m) * max_h * kVHeadDim);
-    alloc(ws_->d_q_b, static_cast<size_t>(max_m) * max_h * kQkHeadDim);
-    alloc(ws_->d_q_abs, static_cast<size_t>(max_m) * max_h * kKvLoraRank);
-    alloc(ws_->d_q_pe, static_cast<size_t>(max_m) * max_h * kQkRopeDim);
-    alloc(ws_->d_out_lat, static_cast<size_t>(max_m) * max_h * kKvLoraRank);
-    alloc(ws_->d_attn_out, static_cast<size_t>(max_m) * max_h * kVHeadDim);
-    alloc(ws_->d_mla_tmp1, static_cast<size_t>(max_h) * max_m * kKvLoraRank);
-    alloc(ws_->d_mla_tmp2, static_cast<size_t>(max_h) * max_m * kKvLoraRank);
     alloc(ws_->d_mla_split, static_cast<size_t>(16) * max_h * 16 * 514);
 
-    alloc(ws_->d_ix_ktok, static_cast<size_t>(max_m) * kIdxHeadDim);
-    alloc(ws_->d_ix_kfull, static_cast<size_t>(max_m + 4) * kIdxHeadDim);
-    alloc(ws_->d_ix_q, static_cast<size_t>(max_m) * kIdxNumHeads * kIdxHeadDim);
-    alloc(ws_->d_ix_w, static_cast<size_t>(max_m) * kIdxNumHeads);
-    alloc(ws_->d_ix_scores, static_cast<size_t>(max_m) * max_grps);
-    alloc(ws_->d_ix_tok_ids, static_cast<size_t>(max_m) * kIdxCandidateTopK);
-
-    alloc(ws_->d_dense_gu, static_cast<size_t>(max_m) * 2 * dense_inter_loc);
-    alloc(ws_->d_dense_mid, static_cast<size_t>(max_m) * dense_inter_loc);
-    alloc(ws_->d_router_logits, static_cast<size_t>(max_m) * kNumRoutedExperts);
-    alloc(ws_->d_route_ids, static_cast<size_t>(max_m) * kTopK);
-    alloc(ws_->d_route_w, static_cast<size_t>(max_m) * kTopK);
-    alloc(ws_->d_latent_in, static_cast<size_t>(max_m) * kLatentDim);
-    alloc(ws_->d_latent_out, static_cast<size_t>(max_m) * kLatentDim);
-    alloc(ws_->d_sh_gu, static_cast<size_t>(max_m) * 2 * moe_inter_loc);
-    alloc(ws_->d_sh_mid, static_cast<size_t>(max_m) * moe_inter_loc);
-    alloc(ws_->d_sh_out, static_cast<size_t>(max_m) * kHidden);
-
-    alloc(ws_->moe_sc.d_mid, static_cast<size_t>(max_m) * kTopK * moe_inter_loc);
     alloc(ws_->moe_sc.d_exp_counts, kNumRoutedExperts);
     alloc(ws_->moe_sc.d_exp_offsets, kNumRoutedExperts + 1);
     alloc(ws_->moe_sc.d_sorted_pairs, static_cast<size_t>(max_m) * kTopK);
     alloc(ws_->moe_sc.d_active_exps, kNumRoutedExperts);
     alloc(ws_->moe_sc.d_num_active, 1);
-    const size_t max_act_k = std::max<size_t>(kLatentDim, moe_inter_loc);
-    alloc(ws_->moe_sc.d_act_fp4, static_cast<size_t>(max_m) * kTopK * (max_act_k / 2));
-    alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
-    alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
-    alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
 
     ws_->has_jang_moe = false;
     for (int l = 1; l < kNumLayers; ++l) {
@@ -537,16 +495,122 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     ws_->moe_sc.pair_out_cap = ws_->has_jang_moe ? max_m : std::min(max_m, 256);
     alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(ws_->moe_sc.pair_out_cap) * kTopK * kLatentDim);
     if (ws_->has_jang_moe) {
-        const size_t max_pairs = static_cast<size_t>(max_m) * kTopK;
-        alloc(ws_->jang_sc.d_xq, max_pairs * max_act_k);
-        alloc(ws_->jang_sc.d_dx, max_pairs * (max_act_k / 32));
-        alloc(ws_->jang_sc.d_sx, max_pairs * (max_act_k / 32));
-        alloc(ws_->jang_sc.d_h32_rot, static_cast<size_t>(16) * kTopK * max_act_k);
-        ws_->jang_sc.max_tiles = (static_cast<size_t>(kNumRoutedExperts) + max_pairs / 32 + 16) * ((max_act_k + 63) / 64);
-        alloc(ws_->jang_sc.d_tile_meta, ws_->jang_sc.max_tiles * 4);
         alloc(ws_->jang_sc.d_tile_cnt, 1);
         alloc(ws_->jang_sc.d_tile_ctr, 1);
     }
+
+    // Unified Phase Scratch Slab: Phase A (Engram) | Phase B (Attn: DSA/MLA vs Unabsorbed SWA) | Phase C (Dense vs MoE)
+    const int max_swa_kv = std::max(max_m_loc + kSlidingWindow,
+                                    std::min(max_m, kSlidingWindow * cfg_.world_size) + kSlidingWindow) + 16;
+    const char* swa_unab_cfg_env = std::getenv("HY41_SWA_UNABSORBED");
+    const bool swa_unab_active = want_mxfp8 && (swa_unab_cfg_env == nullptr || std::atoi(swa_unab_cfg_env) != 0) &&
+                                 ((cfg_.world_size == 1) || has_dp);
+    const size_t qkvl_elems = std::max<size_t>(
+        static_cast<size_t>(m_work) * (kQLoraRank + kKvLoraRank + kQkRopeDim + max_h * kVHeadDim),
+        has_dp ? static_cast<size_t>(max_m_loc) * (kQLoraRank + kKvLoraRank + kQkRopeDim + kSwaHeads * kVHeadDim) : size_t(0));
+    const size_t m_heads = std::max<size_t>(
+        static_cast<size_t>(m_work) * max_h,
+        has_dp ? static_cast<size_t>(max_m_loc) * kSwaHeads : size_t(0));
+    const size_t m_heads_dsa = std::max<size_t>({
+        static_cast<size_t>(m_work) * (kDsaHeads / cfg_.world_size),
+        has_dp ? static_cast<size_t>(max_m_loc) * kDsaHeads : size_t(0),
+        static_cast<size_t>(16) * max_h});
+    const size_t m_heads_abs = swa_unab_active ? m_heads_dsa : m_heads;
+    const size_t max_act_k   = std::max<size_t>(kLatentDim, moe_inter_loc);
+    const size_t dense_gu_elems = std::max<size_t>(
+        static_cast<size_t>(m_work) * 2 * dense_inter_loc,
+        has_dp ? static_cast<size_t>(max_m_loc) * 2 * kDenseInter : size_t(0));
+    const size_t dense_mid_elems = std::max<size_t>(
+        static_cast<size_t>(m_work) * dense_inter_loc,
+        has_dp ? static_cast<size_t>(max_m_loc) * kDenseInter : size_t(0));
+    const size_t sh_gu_elems = std::max<size_t>(
+        static_cast<size_t>(m_work) * 2 * moe_inter_loc,
+        has_dp ? static_cast<size_t>(max_m_loc) * 2 * kMoeInter : size_t(0));
+    const size_t sh_mid_elems = std::max<size_t>(
+        static_cast<size_t>(m_work) * moe_inter_loc,
+        has_dp ? static_cast<size_t>(max_m_loc) * kMoeInter : size_t(0));
+
+    auto align256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
+    auto plan_phase_scratch = [&](uint8_t* base) -> size_t {
+        auto bind = [&](size_t& cur, auto*& ptr, size_t count) {
+            cur = align256(cur);
+            if (base) ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(base + cur);
+            cur += count * sizeof(*ptr);
+        };
+        // Phase A: Engram
+        size_t pa = 0;
+        bind(pa, ws_->d_eng_raw,    static_cast<size_t>(max_m) * kEngramDim);
+        bind(pa, ws_->d_eng_normed, static_cast<size_t>(m_work) * kEngramDim);
+        bind(pa, ws_->d_eng_val,    static_cast<size_t>(m_work) * kHidden);
+        bind(pa, ws_->d_eng_keys,   static_cast<size_t>(m_work) * 4 * kHidden);
+
+        // Phase B: Attention (Common + mutually-exclusive DSA/Absorbed vs Unabsorbed SWA!)
+        size_t pb = 0;
+        bind(pb, ws_->d_qkvl,     qkvl_elems);
+        bind(pb, ws_->d_q_c,      static_cast<size_t>(m_work) * kQLoraRank);
+        bind(pb, ws_->d_c_kv_cur, static_cast<size_t>(m_work) * kKvLoraRank);
+        bind(pb, ws_->d_k_pe_cur, static_cast<size_t>(m_work) * kQkRopeDim);
+        bind(pb, ws_->d_q_b,      m_heads * kQkHeadDim);
+        bind(pb, ws_->d_attn_out, m_heads * kVHeadDim);
+
+        size_t pb_dsa = pb;
+        bind(pb_dsa, ws_->d_q_abs,      m_heads_abs * kKvLoraRank);
+        bind(pb_dsa, ws_->d_q_pe,       m_heads_abs * kQkRopeDim);
+        bind(pb_dsa, ws_->d_mla_tmp1,   m_heads_abs * kKvLoraRank);
+        bind(pb_dsa, ws_->d_mla_tmp2,   m_heads_abs * kVHeadDim);
+        bind(pb_dsa, ws_->d_ix_ktok,    static_cast<size_t>(max_m) * kIdxHeadDim);
+        bind(pb_dsa, ws_->d_ix_kfull,   static_cast<size_t>(max_m + 4) * kIdxHeadDim);
+        bind(pb_dsa, ws_->d_ix_q,       static_cast<size_t>(m_work) * kIdxNumHeads * kIdxHeadDim);
+        bind(pb_dsa, ws_->d_ix_w,       static_cast<size_t>(m_work) * kIdxNumHeads);
+        bind(pb_dsa, ws_->d_ix_tok_ids, static_cast<size_t>(m_work) * kIdxCandidateTopK);
+        // d_ix_scores finishes in k_indexer_topk_expand BEFORE FlashMLA writes d_out_lat -> exact union!
+        size_t pb_out_lat = pb_dsa;
+        bind(pb_out_lat, ws_->d_out_lat, m_heads_abs * kKvLoraRank);
+        size_t pb_ix_sc = pb_dsa;
+        bind(pb_ix_sc, ws_->d_ix_scores, static_cast<size_t>(m_work) * max_grps);
+        pb_dsa = std::max(pb_out_lat, pb_ix_sc);
+
+        size_t pb_swa = pb;
+        bind(pb_swa, ws_->d_dp_swa_ckv,    static_cast<size_t>(max_swa_kv) * kKvLoraRank);
+        bind(pb_swa, ws_->d_dp_swa_kpe,    static_cast<size_t>(max_swa_kv) * kQkRopeDim);
+        bind(pb_swa, ws_->d_dp_swa_k_nope, static_cast<size_t>(max_swa_kv) * kSwaHeads * kQkNopeDim);
+        bind(pb_swa, ws_->d_dp_swa_v,      static_cast<size_t>(max_swa_kv) * kSwaHeads * kVHeadDim);
+        pb = std::max(pb_dsa, pb_swa);
+
+        // Phase C: FFN (mutually-exclusive Dense L0 vs MoE L1..41!)
+        size_t pc_dense = 0;
+        bind(pc_dense, ws_->d_dense_gu,  dense_gu_elems);
+        bind(pc_dense, ws_->d_dense_mid, dense_mid_elems);
+
+        size_t pc_moe = 0;
+        bind(pc_moe, ws_->d_router_logits, static_cast<size_t>(m_work) * kNumRoutedExperts);
+        bind(pc_moe, ws_->d_route_ids,     static_cast<size_t>(max_m) * kTopK);
+        bind(pc_moe, ws_->d_route_w,       static_cast<size_t>(max_m) * kTopK);
+        bind(pc_moe, ws_->d_latent_in,     static_cast<size_t>(max_m) * kLatentDim);
+        bind(pc_moe, ws_->d_latent_out,    static_cast<size_t>(max_m) * kLatentDim);
+        bind(pc_moe, ws_->d_sh_gu,         sh_gu_elems);
+        bind(pc_moe, ws_->d_sh_mid,        sh_mid_elems);
+        bind(pc_moe, ws_->d_sh_out,        static_cast<size_t>(m_work) * kHidden);
+        bind(pc_moe, ws_->moe_sc.d_mid,        static_cast<size_t>(max_m) * kTopK * moe_inter_loc);
+        bind(pc_moe, ws_->moe_sc.d_act_fp4,    static_cast<size_t>(max_m) * kTopK * (max_act_k / 2));
+        bind(pc_moe, ws_->moe_sc.d_act_sf,     static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
+        bind(pc_moe, ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
+        bind(pc_moe, ws_->moe_sc.d_out_f32,    static_cast<size_t>(max_m) * kLatentDim);
+        if (ws_->has_jang_moe) {
+            const size_t max_pairs = static_cast<size_t>(max_m) * kTopK;
+            bind(pc_moe, ws_->jang_sc.d_xq,      max_pairs * max_act_k);
+            bind(pc_moe, ws_->jang_sc.d_dx,      max_pairs * (max_act_k / 32));
+            bind(pc_moe, ws_->jang_sc.d_sx,      max_pairs * (max_act_k / 32));
+            bind(pc_moe, ws_->jang_sc.d_h32_rot, static_cast<size_t>(16) * kTopK * max_act_k);
+            ws_->jang_sc.max_tiles = (static_cast<size_t>(kNumRoutedExperts) + max_pairs / 32 + 16) * ((max_act_k + 63) / 64);
+            bind(pc_moe, ws_->jang_sc.d_tile_meta, ws_->jang_sc.max_tiles * 4);
+        }
+        const size_t pc = std::max(pc_dense, pc_moe);
+        return align256(std::max({pa, pb, pc}));
+    };
+    ws_->phase_scratch_bytes = plan_phase_scratch(nullptr);
+    HY41_CUDA_CHECK(cudaMalloc(&ws_->d_phase_scratch, ws_->phase_scratch_bytes));
+    plan_phase_scratch(ws_->d_phase_scratch);
 
     alloc(ws_->d_logits_loc, static_cast<size_t>(16) * weights_.vocab_loc());
     alloc(ws_->d_logits_all, static_cast<size_t>(16) * kVocab);
@@ -561,27 +625,24 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     HY41_CUDA_CHECK(cudaMalloc(&ws_->mx_ws.d_lt_ws, ws_->mx_ws.lt_ws_bytes));
     const int max_k_mx = std::max({kHidden, max_h * kVHeadDim, dense_inter_loc});
     const int max_k_dp = kSwaHeads * kVHeadDim; // 16384 (full-head SWA o_proj_full_mx!)
-    const int max_swa_kv = std::max(max_m_loc + kSlidingWindow,
-                                    std::min(max_m, kSlidingWindow * cfg_.world_size) + kSlidingWindow) + 16;
     ws_->mx_ws.act_fp8_bytes = std::max({
-        static_cast<size_t>(max_m) * max_k_mx,
+        static_cast<size_t>(m_work) * max_k_mx,
         static_cast<size_t>(max_m_loc) * max_k_dp,
         static_cast<size_t>((max_swa_kv + 15) & ~15) * kKvLoraRank});
     HY41_CUDA_CHECK(cudaMalloc(&ws_->mx_ws.d_act_fp8, ws_->mx_ws.act_fp8_bytes));
     const size_t act_sc_bytes = std::max({
-        kernels::mxfp8_swz_scale_bytes(max_m, max_k_mx),
+        kernels::mxfp8_swz_scale_bytes(m_work, max_k_mx),
         kernels::mxfp8_swz_scale_bytes(max_m_loc, max_k_dp),
         kernels::mxfp8_swz_scale_bytes(max_swa_kv, kKvLoraRank)});
     HY41_CUDA_CHECK(cudaMalloc(&ws_->mx_ws.d_act_sc_swz, act_sc_bytes));
+    // Small-M (M=1..16) linear activation staging for native Blackwell QMMA.SF (~264 KiB!)
+    HY41_CUDA_CHECK(cudaMalloc(&ws_->mx_ws.d_sm_act_fp8, 16ULL * 16384ULL));
+    HY41_CUDA_CHECK(cudaMalloc(&ws_->mx_ws.d_sm_act_sc,  16ULL * 512ULL));
 
-    // Wave 6C DP-Prefill & Blackwell FP8 FlashMLA + Unabsorbed SWA workspace (enabled on TP=1/2/4!)
+    // Wave 6C DP-Prefill & Blackwell FP8 FlashMLA persistent comm staging (kept outside d_phase_scratch for Overlap #2B!)
     alloc(ws_->d_kv_f8, static_cast<size_t>(max_seq) * (kKvLoraRank + kQkRopeDim));
     alloc(ws_->d_kv_sc, static_cast<size_t>(max_seq));
     alloc(ws_->d_dp_swa_kv_win, static_cast<size_t>(max_m + kSlidingWindow) * (kKvLoraRank + kQkRopeDim));
-    alloc(ws_->d_dp_swa_ckv, static_cast<size_t>(max_swa_kv) * kKvLoraRank);
-    alloc(ws_->d_dp_swa_kpe, static_cast<size_t>(max_swa_kv) * kQkRopeDim);
-    alloc(ws_->d_dp_swa_k_nope, static_cast<size_t>(max_swa_kv) * kSwaHeads * kQkNopeDim);
-    alloc(ws_->d_dp_swa_v, static_cast<size_t>(max_swa_kv) * kSwaHeads * kVHeadDim);
     if (cfg_.world_size > 1) {
         alloc(ws_->d_dp_swa_kv_loc, static_cast<size_t>(max_m_loc) * (kKvLoraRank + kQkRopeDim));
         alloc(ws_->d_dp_dsa_pack_loc, static_cast<size_t>(max_m_loc) * (kKvLoraRank + kQkRopeDim + kIdxHeadDim));
@@ -594,6 +655,7 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     }
     alloc(ws_->cert_sc.d_x_i8, 16 * kHidden);
     alloc(ws_->cert_sc.d_x_sc, 16 * (kHidden >> 5));
+    alloc(ws_->cert_sc.d_x_sum, 16 * (kHidden >> 5));
     alloc(ws_->cert_sc.d_x_l2, 16 * 8);
     alloc(ws_->cert_sc.d_dx_l2, 16 * 8);
     alloc(ws_->cert_sc.d_lb, 16);
@@ -612,17 +674,18 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
         constexpr int kMaxPrewarm = 48;
         int32_t my_idx[kMaxPrewarm]{};
         int cnt = 0;
-        const size_t tmp_b = static_cast<size_t>(max_m) * 4 * kHidden * sizeof(__nv_bfloat16);
+        __nv_bfloat16* warm_tmp = reinterpret_cast<__nv_bfloat16*>(ws_->d_phase_scratch);
+        const size_t tmp_b = ws_->phase_scratch_bytes;
         if (cfg_.world_size <= 1 || cfg_.rank == 0) {
             kernels::prewarm_cublaslt_mxfp8(
-                ws_->mx_ws, weights_, ws_->d_eng_keys, tmp_b, stream_,
+                ws_->mx_ws, weights_, warm_tmp, tmp_b, stream_,
                 my_idx, kMaxPrewarm, &cnt, /*tune_here=*/true);
         }
         if (cfg_.world_size > 1) {
             int32_t all_idx[comm::kMaxWorld * kMaxPrewarm]{};
             if (comm_.allgather_small(my_idx, all_idx, sizeof(my_idx)) && cfg_.rank != 0) {
                 kernels::prewarm_cublaslt_mxfp8(
-                    ws_->mx_ws, weights_, ws_->d_eng_keys, tmp_b, stream_,
+                    ws_->mx_ws, weights_, warm_tmp, tmp_b, stream_,
                     all_idx, kMaxPrewarm, &cnt, /*tune_here=*/false);
             }
         }
@@ -1123,12 +1186,13 @@ bool Hy41Engine::execute_dp_prefill_impl(
                 ws_->d_normed, ix.tok_k_mx, reinterpret_cast<const __nv_bfloat16*>(ix.tok_k_proj_w), nullptr,
                 ws_->d_ix_ktok, M_loc, kIdxHeadDim, kHidden, ws_->mx_ws, cublas_, stream_, reuse_normed_attn);
         }
+        const __nv_bfloat16* d_gate_zc = ws_->d_qkvl + (kQLoraRank + kKvLoraRank + kQkRopeDim);
         kernels::launch_split_qkvl_norm_rope(
             ws_->d_qkvl,
             reinterpret_cast<const __nv_bfloat16*>(L.attn.q_a_norm_w),
             reinterpret_cast<const __nv_bfloat16*>(L.attn.kv_a_norm_w),
             L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
-            ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, ws_->d_gate,
+            ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, nullptr,
             M_loc, H_full, prev_len + m_beg, kRmsNormEps, stream_);
         const bool do_swa_unab = (!L.attn.is_dsa) && use_swa_unab &&
                                  L.attn.w_uk_t_full_mx.valid() && L.attn.w_uv_full_mx.valid();
@@ -1271,8 +1335,8 @@ bool Hy41Engine::execute_dp_prefill_impl(
                     ws_->d_dp_swa_v, kv_rows, H_full * kVHeadDim, kKvLoraRank, ws_->mx_ws, cublas_, stream_, true);
                 kernels::launch_swa_unabsorbed_fa_bf16(
                     ws_->d_q_b, ws_->d_dp_swa_k_nope, ws_->d_dp_swa_kpe, ws_->d_dp_swa_v,
-                    reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks_full), ws_->d_gate, ws_->d_attn_out,
-                    M_loc, H_full, q_start_in_kv, kv_rows, kSlidingWindow, kMlaSoftmaxScale, stream_);
+                    reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks_full), d_gate_zc, ws_->d_attn_out,
+                    M_loc, H_full, q_start_in_kv, kv_rows, kSlidingWindow, kMlaSoftmaxScale, stream_, qkvl_n_full);
             };
 
             if (swa_shift_path) {
@@ -1359,8 +1423,8 @@ bool Hy41Engine::execute_dp_prefill_impl(
 
         if (!do_swa_unab) {
             kernels::launch_mla_v_unembed_gate(
-                ws_->d_out_lat, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv_full), ws_->d_gate,
-                ws_->d_attn_out, M_loc, H_full, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+                ws_->d_out_lat, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv_full), d_gate_zc,
+                ws_->d_attn_out, M_loc, H_full, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, qkvl_n_full);
         }
         kernels::launch_mxfp8_linear(
             ws_->d_attn_out, L.attn.o_proj_full_mx, nullptr, nullptr,
@@ -1554,11 +1618,18 @@ bool Hy41Engine::execute_dp_prefill_impl(
     // 3. Vocab-sharded LM Head (only trailing 1 row via d_last_post_norm_!)
     if (logit_rows == 1) {
         mark_start();
-        if (!need_full_logits && weights_.cert_lm_head.valid()) {
-            kernels::launch_cert_i8_lm_head_argmax(
-                d_last_post_norm_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
-                weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
-                ws_->cert_sc, 1, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+        if (!need_full_logits && (weights_.cert_lm_head_i4.valid() || weights_.cert_lm_head.valid())) {
+            if (weights_.cert_lm_head_i4.valid()) {
+                kernels::launch_cert_i4_lm_head_argmax(
+                    d_last_post_norm_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                    weights_.cert_lm_head_i4, ws_->d_logits_loc, ws_->d_argmax_loc,
+                    ws_->cert_sc, 1, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+            } else {
+                kernels::launch_cert_i8_lm_head_argmax(
+                    d_last_post_norm_, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                    weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
+                    ws_->cert_sc, 1, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+            }
             const size_t pbytes = sizeof(kernels::ArgmaxPair);
             comm_.ring_allgather_raw(ws_->d_argmax_loc, ws_->d_argmax_all, pbytes, stream_);
             HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->h_argmax_all, ws_->d_argmax_all, pbytes * world, cudaMemcpyDeviceToHost, stream_));
@@ -1776,12 +1847,13 @@ bool Hy41Engine::execute_forward_impl(
                     kernels::launch_mxfp8_linear(
                         ws_->d_normed, L.attn.qkvl_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.qkvl_w), nullptr,
                         ws_->d_qkvl, n, qkvl_n, kHidden, ws_->mx_ws, cublas_, stream_);
+                    const __nv_bfloat16* d_gate_zc = ws_->d_qkvl + (kQLoraRank + kKvLoraRank + kQkRopeDim);
                     kernels::launch_split_qkvl_norm_rope(
                         ws_->d_qkvl,
                         reinterpret_cast<const __nv_bfloat16*>(L.attn.q_a_norm_w),
                         reinterpret_cast<const __nv_bfloat16*>(L.attn.kv_a_norm_w),
                         L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
-                        ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, ws_->d_gate,
+                        ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, nullptr,
                         n, H_loc, 0, kRmsNormEps, stream_, d_pos_ptr);
                     kernels::launch_mxfp8_linear(
                         ws_->d_q_c, L.attn.q_b_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.q_b_w), nullptr,
@@ -1852,8 +1924,8 @@ bool Hy41Engine::execute_forward_impl(
                     }
 
                     kernels::launch_mla_v_unembed_gate_mxfp8(
-                        ws_->d_out_lat, L.attn.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), ws_->d_gate,
-                        ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+                        ws_->d_out_lat, L.attn.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), d_gate_zc,
+                        ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, qkvl_n);
                     kernels::launch_mxfp8_linear(
                         ws_->d_attn_out, L.attn.o_proj_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.o_proj_w), nullptr,
                         ws_->d_branch_local, n, kHidden, H_loc * kVHeadDim, ws_->mx_ws, cublas_, stream_);
@@ -1979,7 +2051,12 @@ bool Hy41Engine::execute_forward_impl(
                     if (logit_rows > 0) {
                         const int first = n - logit_rows;
                         const __nv_bfloat16* h_tail = ws_->d_post_norm_hidden + static_cast<size_t>(first) * kHidden;
-                        if (weights_.cert_lm_head.valid() && logit_rows <= 16) {
+                        if (weights_.cert_lm_head_i4.valid() && logit_rows <= 16) {
+                            kernels::launch_cert_i4_lm_head_argmax(
+                                h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                                weights_.cert_lm_head_i4, ws_->d_logits_loc, ws_->d_argmax_loc,
+                                ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+                        } else if (weights_.cert_lm_head.valid() && logit_rows <= 16) {
                             kernels::launch_cert_i8_lm_head_argmax(
                                 h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
                                 weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
@@ -2217,12 +2294,13 @@ bool Hy41Engine::execute_forward_impl(
                 ws_->d_normed, ix.tok_k_mx, reinterpret_cast<const __nv_bfloat16*>(ix.tok_k_proj_w), nullptr,
                 ws_->d_ix_ktok, n, kIdxHeadDim, kHidden, ws_->mx_ws, cublas_, stream_, reuse_normed_attn);
         }
+        const __nv_bfloat16* d_gate_zc = ws_->d_qkvl + (kQLoraRank + kKvLoraRank + kQkRopeDim);
         kernels::launch_split_qkvl_norm_rope(
             ws_->d_qkvl,
             reinterpret_cast<const __nv_bfloat16*>(L.attn.q_a_norm_w),
             reinterpret_cast<const __nv_bfloat16*>(L.attn.kv_a_norm_w),
             L.attn.is_dsa ? d_inv_freq_dsa_ : d_inv_freq_swa_,
-            ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, ws_->d_gate,
+            ws_->d_q_c, ws_->d_c_kv_cur, ws_->d_k_pe_cur, nullptr,
             n, H_loc, prev_len, kRmsNormEps, stream_);
         kernels::launch_mxfp8_linear(
             ws_->d_q_c, L.attn.q_b_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.q_b_w), nullptr,
@@ -2360,8 +2438,8 @@ bool Hy41Engine::execute_forward_impl(
                     ws_->d_dp_swa_v, kv_rows, H_loc * kVHeadDim, kKvLoraRank, ws_->mx_ws, cublas_, stream_, true);
                 kernels::launch_swa_unabsorbed_fa_bf16(
                     ws_->d_q_b, ws_->d_dp_swa_k_nope, ws_->d_dp_swa_kpe, ws_->d_dp_swa_v,
-                    reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks), ws_->d_gate, ws_->d_attn_out,
-                    n, H_loc, win_pre, kv_rows, kSlidingWindow, kMlaSoftmaxScale, stream_);
+                    reinterpret_cast<const __nv_bfloat16*>(L.attn.sinks), d_gate_zc, ws_->d_attn_out,
+                    n, H_loc, win_pre, kv_rows, kSlidingWindow, kMlaSoftmaxScale, stream_, qkvl_n);
             } else if (use_mla_fp8) {
                 const int win_pre = std::min(prev_len, kSlidingWindow);
                 kernels::launch_quant_kv_bf16_to_fp8(
@@ -2383,8 +2461,8 @@ bool Hy41Engine::execute_forward_impl(
 
         if (!do_swa_unab) {
             kernels::launch_mla_v_unembed_gate_mxfp8(
-                ws_->d_out_lat, L.attn.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), ws_->d_gate,
-                ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_);
+                ws_->d_out_lat, L.attn.w_uv_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), d_gate_zc,
+                ws_->d_attn_out, n, H_loc, cublas_, ws_->d_mla_tmp1, ws_->d_mla_tmp2, stream_, qkvl_n);
         }
         kernels::launch_mxfp8_linear(
             ws_->d_attn_out, L.attn.o_proj_mx, reinterpret_cast<const __nv_bfloat16*>(L.attn.o_proj_w), nullptr,
@@ -2546,11 +2624,18 @@ bool Hy41Engine::execute_forward_impl(
         const int first = n - logit_rows;
         const __nv_bfloat16* h_tail = ws_->d_post_norm_hidden + static_cast<size_t>(first) * kHidden;
 
-        if (!need_full_logits && weights_.cert_lm_head.valid() && logit_rows <= 16) {
-            kernels::launch_cert_i8_lm_head_argmax(
-                h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
-                weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
-                ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+        if (!need_full_logits && (weights_.cert_lm_head_i4.valid() || weights_.cert_lm_head.valid()) && logit_rows <= 16) {
+            if (weights_.cert_lm_head_i4.valid()) {
+                kernels::launch_cert_i4_lm_head_argmax(
+                    h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                    weights_.cert_lm_head_i4, ws_->d_logits_loc, ws_->d_argmax_loc,
+                    ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+            } else {
+                kernels::launch_cert_i8_lm_head_argmax(
+                    h_tail, reinterpret_cast<const __nv_bfloat16*>(weights_.lm_head_w),
+                    weights_.cert_lm_head, ws_->d_logits_loc, ws_->d_argmax_loc,
+                    ws_->cert_sc, logit_rows, weights_.vocab_loc(), weights_.vocab_off(), stream_);
+            }
             const size_t pbytes = static_cast<size_t>(logit_rows) * sizeof(kernels::ArgmaxPair);
             if (cfg_.world_size > 1) {
                 comm_.ring_allgather_raw(ws_->d_argmax_loc, ws_->d_argmax_all, pbytes, stream_);

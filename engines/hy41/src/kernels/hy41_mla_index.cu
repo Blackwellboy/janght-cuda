@@ -2658,9 +2658,9 @@ void k_swa_unabsorbed_fa_bf16_tc(
     const __nv_bfloat16* __restrict__ d_k_pe,     // [kv_rows, 64]
     const __nv_bfloat16* __restrict__ d_v,        // [kv_rows, H, 256]
     const __nv_bfloat16* __restrict__ d_sinks,    // [H]
-    const __nv_bfloat16* __restrict__ d_gate,     // [M, H, 256]
+    const __nv_bfloat16* __restrict__ d_gate,     // [M, gate_stride]
     __nv_bfloat16*       __restrict__ d_attn_out, // [M, H, 256]
-    int M, int H, int q_start_in_kv, int kv_rows, int window, float scale)
+    int M, int H, int q_start_in_kv, int kv_rows, int window, float scale, int gate_stride)
 {
     const int m0 = blockIdx.x * 32;
     const int h  = blockIdx.y;
@@ -2855,13 +2855,15 @@ void k_swa_unabsorbed_fa_bf16_tc(
         const int col0 = d_base + dn * 8 + t * 2;
         if (rm0 < M) {
             const size_t idx0 = (static_cast<size_t>(rm0) * H + h) * 256 + col0;
-            const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d_gate + idx0));
+            const size_t gidx0 = static_cast<size_t>(rm0) * gate_stride + static_cast<size_t>(h) * 256 + col0;
+            const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d_gate + gidx0));
             *reinterpret_cast<__nv_bfloat162*>(d_attn_out + idx0) =
                 __floats2bfloat162_rn((o0[dn] * inv0) * sig(gf.x), (o1[dn] * inv0) * sig(gf.y));
         }
         if (rm8 < M) {
             const size_t idx8 = (static_cast<size_t>(rm8) * H + h) * 256 + col0;
-            const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d_gate + idx8));
+            const size_t gidx8 = static_cast<size_t>(rm8) * gate_stride + static_cast<size_t>(h) * 256 + col0;
+            const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d_gate + gidx8));
             *reinterpret_cast<__nv_bfloat162*>(d_attn_out + idx8) =
                 __floats2bfloat162_rn((o2[dn] * inv8) * sig(gf.x), (o3[dn] * inv8) * sig(gf.y));
         }
@@ -3192,13 +3194,15 @@ void launch_swa_unabsorbed_fa_bf16(
     const __nv_bfloat16* d_sinks, const __nv_bfloat16* d_gate,
     __nv_bfloat16* d_attn_out,
     int M, int H, int q_start_in_kv, int kv_rows, int window,
-    float scale, cudaStream_t stream)
+    float scale, cudaStream_t stream,
+    int gate_stride)
 {
     if (M <= 0 || H <= 0) return;
+    const int gs = (gate_stride > 0) ? gate_stride : (H * 256);
     // Query-major grid (blockIdx.x=m0/32, blockIdx.y=h) -> all m0 tiles of head h share its 2.3 MB K_nope+V in 24 MB L2!
     k_swa_unabsorbed_fa_bf16_tc<<<dim3((M + 31) / 32, H), 256, 0, stream>>>(
         d_q, d_k_nope, d_k_pe, d_v, d_sinks, d_gate, d_attn_out,
-        M, H, q_start_in_kv, kv_rows, window, scale);
+        M, H, q_start_in_kv, kv_rows, window, scale, gs);
 }
 
 void launch_pack_swa_kv(

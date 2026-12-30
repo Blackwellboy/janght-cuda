@@ -43,6 +43,16 @@ struct CertI8LmHead {
     bool valid() const noexcept { return w_i8 != nullptr && s_i8 != nullptr && err_l2 != nullptr && w_l2 != nullptr; }
 };
 
+struct CertI4LmHead {
+    const uint32_t* w_i4   = nullptr; // [N/8, K/128, 32, 4] pre-swizzled biased-8 INT4 for m16n8k32.s8.s8 TC
+    const void*     s_i4   = nullptr; // __half [N/8, K/128, 32] pre-swizzled group-32 scales
+    const void*     err_l2 = nullptr; // __half [N, 8] 8-chunk Cauchy-Schwarz ||w-w_hat||_2 (rounded UP)
+    const void*     w_l2   = nullptr; // __half [N, 8] 8-chunk ||w_hat||_2 (rounded UP)
+    int N = 0;
+    int K = 0;
+    bool valid() const noexcept { return w_i4 != nullptr && s_i4 != nullptr && err_l2 != nullptr && w_l2 != nullptr; }
+};
+
 struct IhcWeights {
     const float*    fn      = nullptr; // F32 [8, 4*3072] (or [4, 4*3072] for hc_head)
     const uint16_t* fn_bf16 = nullptr; // Optional exact BF16 shadow (2x less DRAM!)
@@ -279,6 +289,7 @@ public:
     const uint16_t* embed_tokens = nullptr; // BF16 [120832, 3072]
     const uint16_t* lm_head_w    = nullptr; // BF16 [vocab_loc, 3072] (vocab-sharded!)
     CertI8LmHead    cert_lm_head;           // Optional 100% 0-ULP Certified INT8-g32 LM Head shadow
+    CertI4LmHead    cert_lm_head_i4;        // Optional 100% 0-ULP Certified INT4-g32 TC LM Head shadow (2x less DRAM!)
     const uint16_t* final_norm_w = nullptr; // BF16 [3072]
     IhcWeights      hc_head;
 

@@ -220,16 +220,17 @@ void launch_mla_q_absorb_rope(
 void launch_mla_v_unembed_gate(
     const __nv_bfloat16* d_out_lat,  // [M, H, 512]
     const __nv_bfloat16* d_w_uv,     // [H, 256, 512]
-    const __nv_bfloat16* d_gate,     // [M, H, 256]
+    const __nv_bfloat16* d_gate,     // [M, gate_stride] (default H*256)
     __nv_bfloat16*       d_attn_out, // [M, H, 256]
     int M, int H,
     cublasHandle_t cublas,
     __nv_bfloat16* d_lat_tmp,        // [H, M, 512] scratch
     __nv_bfloat16* d_out_tmp,        // [H, M, 256] scratch
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int gate_stride = 0);
 
 // ============================================================================
-// 2B. Blackwell Block-32 OCP MXFP8 (UE8M0) Linear Engine + Certified INT8 LM Head
+// 2B. Blackwell Block-32 OCP MXFP8 (UE8M0) Linear Engine + Certified INT8/INT4 LM Head
 // ============================================================================
 
 struct MxFp8Workspace {
@@ -239,12 +240,16 @@ struct MxFp8Workspace {
     uint8_t*         d_act_fp8     = nullptr;
     uint8_t*         d_act_sc_swz  = nullptr;
     size_t           act_fp8_bytes = 0;
+    // Small-M (M=1..16) linear activation staging for native Blackwell QMMA.SF (~264 KiB)
+    uint8_t*         d_sm_act_fp8  = nullptr;
+    uint8_t*         d_sm_act_sc   = nullptr;
 };
 
 struct CertLmScratch {
     static constexpr int kMaxCands = 4096;
     int8_t*     d_x_i8      = nullptr; // [16, 3072]
     float*      d_x_sc      = nullptr; // [16, 96]
+    int32_t*    d_x_sum     = nullptr; // [16, 96] biased-8 sum for Certified INT4-g32 TC LM head
     float*      d_x_l2      = nullptr; // [16, 8]
     float*      d_dx_l2     = nullptr; // [16, 8]
     float*      d_lb        = nullptr; // [16]
@@ -422,7 +427,8 @@ void launch_mla_v_unembed_gate_mxfp8(
     cublasHandle_t cublas,
     __nv_bfloat16* d_lat_tmp,
     __nv_bfloat16* d_out_tmp,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int gate_stride = 0);
 
 void build_cert_i8_lm_head_gpu(
     const __nv_bfloat16* d_w_bf16,
@@ -438,6 +444,29 @@ void launch_cert_i8_lm_head_argmax(
     CertLmScratch&       sc,
     int M, int vocab_loc, int vocab_off,
     cudaStream_t stream);
+
+// 100% 0-ULP Certified INT4-g32 m16n8k32.s8.s8 Blackwell TC Target & Draft LM Head (2x less DRAM!)
+void build_cert_i4_lm_head_gpu(
+    const __nv_bfloat16* d_w_bf16,
+    uint32_t* d_w_i4, void* d_s_i4, void* d_err_l2, void* d_w_l2,
+    int N, int K, cudaStream_t stream);
+
+void launch_cert_i4_lm_head_argmax(
+    const __nv_bfloat16* d_x,
+    const __nv_bfloat16* d_w_bf16,
+    const CertI4LmHead&  cert_w,
+    float*               d_approx_logits,
+    ArgmaxPair*          d_argmax_loc,
+    CertLmScratch&       sc,
+    int M, int vocab_loc, int vocab_off,
+    cudaStream_t stream);
+
+void launch_cert_i4_lm_head_logits(
+    const __nv_bfloat16* d_x,
+    const CertI4LmHead&  cert_w,
+    float*               d_logits_out,
+    Int4ActScratch&      sc,
+    int M, int vocab_loc, cudaStream_t stream);
 
 // Exact FP32 Router Top-16 from precomputed FP32 logits (for MXFP8 router!)
 void launch_moe_router_topk16_from_logits(
@@ -594,10 +623,11 @@ void launch_swa_unabsorbed_fa_bf16(
     const __nv_bfloat16* d_k_pe,     // [kv_rows, 64] (shared across all H heads!)
     const __nv_bfloat16* d_v,        // [kv_rows, H, 256]
     const __nv_bfloat16* d_sinks,    // [H]
-    const __nv_bfloat16* d_gate,     // [M, H, 256]
+    const __nv_bfloat16* d_gate,     // [M, gate_stride] (default H*256)
     __nv_bfloat16*       d_attn_out, // [M, H, 256] (fused * sigmoid(gate)!)
     int M, int H, int q_start_in_kv, int kv_rows, int window,
-    float scale, cudaStream_t stream);
+    float scale, cudaStream_t stream,
+    int gate_stride = 0);
 
 // ============================================================================
 // 4. Blackwell NVFP4 LatentMoE (Exact W4A16 M=1..16 + W4A4 TC m16n8k64 Prefill)

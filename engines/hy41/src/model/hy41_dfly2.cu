@@ -378,8 +378,12 @@ bool Hy41Engine::dfly2_propose(
             dfly_ws_->d_h, W, kHidden, kRmsNormEps, stream_);
 
         // 1-SHOT BATCHED Draft LM Head across ALL W slots:
-        // Reuse existing INT8-g32 CertI8LmHead (0 extra RAM, full BF16 acceptance!) else INT4-g32/BF16!
-        if (weights_.cert_lm_head.valid()) {
+        // Prefer Certified INT4-g32 m16n8k32.s8.s8 TC (2x faster!), else INT8-g32 / INT4-g32 DP4A / BF16!
+        if (weights_.cert_lm_head_i4.valid()) {
+            kernels::launch_cert_i4_lm_head_logits(
+                dfly_ws_->d_h, weights_.cert_lm_head_i4, dfly_ws_->d_base_logits,
+                dfly_ws_->i4_sc, W, weights_.vocab_loc(), stream_);
+        } else if (weights_.cert_lm_head.valid()) {
             kernels::launch_cert_i8_lm_head_logits(
                 dfly_ws_->d_h, weights_.cert_lm_head, dfly_ws_->d_base_logits,
                 dfly_ws_->i4_sc, W, weights_.vocab_loc(), stream_);

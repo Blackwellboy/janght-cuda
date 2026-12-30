@@ -240,90 +240,70 @@ void k_split_qkvl_norm_rope(
     const int total_cols = kQLoraRank + kKvLoraRank + kQkRopeDim + gate_dim;
     const __nv_bfloat16* src = qkvl + static_cast<size_t>(row) * total_cols;
 
-    // 1. q_c RMSNorm [1024]
-    {
+    // Parallelize q_c RMSNorm (warps 0..3), c_kv RMSNorm (warps 4..5), and k_pe RoPE (warp 6)
+    // in ONE single barrier instead of 5! Bit-exact identical partial sums and rounding!
+    uint4 tmp = make_uint4(0u, 0u, 0u, 0u);
+    float sq = 0.0f;
+    if (warp < 4) {
+        // Warps 0..3: q_c [1024] -> 128 uint4s
         const uint4* sp = reinterpret_cast<const uint4*>(src);
-        const uint4* wp = reinterpret_cast<const uint4*>(qa_norm_w);
-        uint4* dp = reinterpret_cast<uint4*>(q_c) + static_cast<size_t>(row) * (kQLoraRank >> 3);
-        float sq = 0.0f;
-        uint4 tmp;
-        bool valid = (tid < (kQLoraRank >> 3)); // 128
-        if (valid) {
-            tmp = sp[tid];
-            float xv[8]; unpack8(tmp, xv);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) sq = fmaf(xv[k], xv[k], sq);
-        }
+        tmp = sp[tid];
+        float xv[8]; unpack8(tmp, xv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sq = fmaf(xv[k], xv[k], sq);
         sq = warp_sum(sq);
         if (lane == 0) sm[warp] = sq;
-        __syncthreads();
-        if (tid == 0) {
-            float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
-            sm[0] = rsqrtf(tot / static_cast<float>(kQLoraRank) + eps);
-        }
-        __syncthreads();
-        if (valid) {
-            float xv[8], wv[8], ov[8];
-            unpack8(tmp, xv);
-            unpack8(__ldg(&wp[tid]), wv);
-            const float inv = sm[0];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) ov[k] = __bfloat162float(__float2bfloat16_rn(xv[k] * inv)) * wv[k];
-            dp[tid] = pack8(ov);
-        }
-    }
-    __syncthreads();
-
-    // 2. c_kv RMSNorm [512]
-    {
+    } else if (warp < 6) {
+        // Warps 4..5: c_kv [512] -> 64 uint4s
+        const int idx = tid - 128;
         const uint4* sp = reinterpret_cast<const uint4*>(src + kQLoraRank);
-        const uint4* wp = reinterpret_cast<const uint4*>(kva_norm_w);
-        uint4* dp = reinterpret_cast<uint4*>(c_kv) + static_cast<size_t>(row) * (kKvLoraRank >> 3);
-        float sq = 0.0f;
-        uint4 tmp;
-        bool valid = (tid < (kKvLoraRank >> 3)); // 64
-        if (valid) {
-            tmp = sp[tid];
-            float xv[8]; unpack8(tmp, xv);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) sq = fmaf(xv[k], xv[k], sq);
-        }
+        tmp = sp[idx];
+        float xv[8]; unpack8(tmp, xv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sq = fmaf(xv[k], xv[k], sq);
         sq = warp_sum(sq);
         if (lane == 0) sm[warp] = sq;
-        __syncthreads();
-        if (tid == 0) {
-            float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
-            sm[0] = rsqrtf(tot / static_cast<float>(kKvLoraRank) + eps);
-        }
-        __syncthreads();
-        if (valid) {
-            float xv[8], wv[8], ov[8];
-            unpack8(tmp, xv);
-            unpack8(__ldg(&wp[tid]), wv);
-            const float inv = sm[0];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) ov[k] = __bfloat162float(__float2bfloat16_rn(xv[k] * inv)) * wv[k];
-            dp[tid] = pack8(ov);
-        }
-    }
-
-    // 3. k_pe interleaved RoPE [64] (32 pairs)
-    if (tid < (kQkRopeDim >> 1)) {
+    } else if (warp == 6) {
+        // Warp 6: k_pe interleaved RoPE [64] (32 pairs)
         const __nv_bfloat16* kp = src + kQLoraRank + kKvLoraRank;
         __nv_bfloat16* dp = k_pe + static_cast<size_t>(row) * kQkRopeDim;
         const int eff_pos = d_pos_ptr ? d_pos_ptr[0] : pos_offset;
         const float pos = static_cast<float>(eff_pos + row);
-        const float ang = pos * __ldg(&inv_freq[tid]);
+        const float ang = pos * __ldg(&inv_freq[lane]);
         float s, c;
         sincosf(ang, &s, &c);
-        const float xe = __bfloat162float(kp[tid * 2]);
-        const float xo = __bfloat162float(kp[tid * 2 + 1]);
-        dp[tid * 2]     = __float2bfloat16_rn(xe * c - xo * s);
-        dp[tid * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
+        const float xe = __bfloat162float(kp[lane * 2]);
+        const float xo = __bfloat162float(kp[lane * 2 + 1]);
+        dp[lane * 2]     = __float2bfloat16_rn(xe * c - xo * s);
+        dp[lane * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
+    }
+    __syncthreads();
+
+    if (warp < 4) {
+        const float inv = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) / static_cast<float>(kQLoraRank) + eps);
+        const uint4* wp = reinterpret_cast<const uint4*>(qa_norm_w);
+        uint4* dp = reinterpret_cast<uint4*>(q_c) + static_cast<size_t>(row) * (kQLoraRank >> 3);
+        float xv[8], wv[8], ov[8];
+        unpack8(tmp, xv);
+        unpack8(__ldg(&wp[tid]), wv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) ov[k] = __bfloat162float(__float2bfloat16_rn(xv[k] * inv)) * wv[k];
+        dp[tid] = pack8(ov);
+    } else if (warp < 6) {
+        const int idx = tid - 128;
+        const float inv = rsqrtf((sm[4] + sm[5]) / static_cast<float>(kKvLoraRank) + eps);
+        const uint4* wp = reinterpret_cast<const uint4*>(kva_norm_w);
+        uint4* dp = reinterpret_cast<uint4*>(c_kv) + static_cast<size_t>(row) * (kKvLoraRank >> 3);
+        float xv[8], wv[8], ov[8];
+        unpack8(tmp, xv);
+        unpack8(__ldg(&wp[idx]), wv);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) ov[k] = __bfloat162float(__float2bfloat16_rn(xv[k] * inv)) * wv[k];
+        dp[idx] = pack8(ov);
     }
 
-    // 4. Copy gate [H_loc * 256]
-    {
+    // 4. Optional copy gate [H_loc * 256] (skipped when gate == nullptr for zero-copy d_qkvl+1600!)
+    if (gate) {
         const int g8 = gate_dim >> 3;
         const uint4* sp = reinterpret_cast<const uint4*>(src + kQLoraRank + kKvLoraRank + kQkRopeDim);
         uint4* dp = reinterpret_cast<uint4*>(gate) + static_cast<size_t>(row) * g8;
@@ -424,13 +404,13 @@ void k_mla_split_q_rope_hm(
     dst_pe[lane * 2 + 1] = __float2bfloat16_rn(xo * c + xe * s);
 }
 
-// Transpose [H, M, 256] -> [M, H, 256] fused with * sigmoid(gate[M, H, 256]) (4 warps = 4 heads/CTA!)
+// Transpose [H, M, 256] -> [M, H, 256] fused with * sigmoid(gate[M, gate_stride]) (4 warps = 4 heads/CTA!)
 __global__ __launch_bounds__(128)
 void k_transpose_hm_gate_mh(
     const __nv_bfloat16* __restrict__ src_hm,
     const __nv_bfloat16* __restrict__ gate_mh,
     __nv_bfloat16* __restrict__ dst_mh,
-    int M, int H)
+    int M, int H, int gate_stride)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -438,7 +418,7 @@ void k_transpose_hm_gate_mh(
     const int m = blockIdx.y;
     if (h >= H || m >= M) return; // 256/8 = 32 lanes exact!
     const uint4 sv = reinterpret_cast<const uint4*>(src_hm)[(static_cast<size_t>(h) * M + m) * 32 + lane];
-    const uint4 gv = reinterpret_cast<const uint4*>(gate_mh)[(static_cast<size_t>(m) * H + h) * 32 + lane];
+    const uint4 gv = reinterpret_cast<const uint4*>(gate_mh + static_cast<size_t>(m) * gate_stride + static_cast<size_t>(h) * kVHeadDim)[lane];
     float sf[8], gf[8], ov[8];
     unpack8(sv, sf); unpack8(gv, gf);
     #pragma unroll
@@ -446,7 +426,7 @@ void k_transpose_hm_gate_mh(
     reinterpret_cast<uint4*>(dst_mh)[(static_cast<size_t>(m) * H + h) * 32 + lane] = pack8(ov);
 }
 
-// Small-M (M <= 16) fused Out_lat[M, H, 512] @ W_UV[H, 256, 512]^T * sigmoid(gate[M, H, 256]) -> Attn_out[M, H, 256]
+// Small-M (M <= 16) fused Out_lat[M, H, 512] @ W_UV[H, 256, 512]^T * sigmoid(gate[M, gate_stride]) -> Attn_out[M, H, 256]
 // 2 output dims per warp (8 dims/CTA) -> 2x fewer out_lat loads & 2x higher MLP!
 __global__ __launch_bounds__(128, 6)
 void k_mla_v_unembed_gate_small(
@@ -454,7 +434,7 @@ void k_mla_v_unembed_gate_small(
     const __nv_bfloat16* __restrict__ w_uv,
     const __nv_bfloat16* __restrict__ gate,
     __nv_bfloat16* __restrict__ attn_out,
-    int M, int H)
+    int M, int H, int gate_stride)
 {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -492,8 +472,9 @@ void k_mla_v_unembed_gate_small(
     acc1 = warp_sum(acc1);
     if (lane == 0) {
         size_t oidx = (static_cast<size_t>(m) * H + h) * kVHeadDim + d0;
-        attn_out[oidx]     = __float2bfloat16_rn(acc0 * sigmoid_f32(__bfloat162float(gate[oidx])));
-        attn_out[oidx + 1] = __float2bfloat16_rn(acc1 * sigmoid_f32(__bfloat162float(gate[oidx + 1])));
+        size_t gidx = static_cast<size_t>(m) * gate_stride + static_cast<size_t>(h) * kVHeadDim + d0;
+        attn_out[oidx]     = __float2bfloat16_rn(acc0 * sigmoid_f32(__bfloat162float(gate[gidx])));
+        attn_out[oidx + 1] = __float2bfloat16_rn(acc1 * sigmoid_f32(__bfloat162float(gate[gidx + 1])));
     }
 }
 
@@ -522,9 +503,15 @@ void launch_bf16_linear(
         dim3 grid((N + 3) / 4, 1);
         if (d_bias) k_bf16_gemm_small_m<MT, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, M, N, K);
         else        k_bf16_gemm_small_m<MT, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, M, N, K);
-    } else if (M <= 16) {
+    } else if (M <= 8) {
         constexpr int MT = 8;
-        dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
+        dim3 grid((N + 3) / 4, 1);
+        if (d_bias) k_bf16_gemm_small_m<MT, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, M, N, K);
+        else        k_bf16_gemm_small_m<MT, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, M, N, K);
+    } else if (M <= 16) {
+        // Single-pass MT=16 eliminates 2x weight re-read on M=9..16 SAM verify!
+        constexpr int MT = 16;
+        dim3 grid((N + 3) / 4, 1);
         if (d_bias) k_bf16_gemm_small_m<MT, __nv_bfloat16, true><<<grid, 128, 0, stream>>>(d_x, d_w, d_bias, d_y, M, N, K);
         else        k_bf16_gemm_small_m<MT, __nv_bfloat16, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y, M, N, K);
     } else {
@@ -555,10 +542,10 @@ void launch_bf16_linear_f32_out(
         k_bf16_gemm_small_m<4, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
     } else if (M == 5) {
         k_bf16_gemm_small_m<5, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
+    } else if (M <= 8) {
+        k_bf16_gemm_small_m<8, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
     } else if (M <= 16) {
-        constexpr int MT = 8;
-        dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
-        k_bf16_gemm_small_m<MT, float, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
+        k_bf16_gemm_small_m<16, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
     } else {
         float alpha = 1.0f, beta = 0.0f;
         cublasSetStream(cublas, stream);
@@ -626,11 +613,12 @@ void launch_mla_v_unembed_gate(
     const __nv_bfloat16* d_out_lat, const __nv_bfloat16* d_w_uv, const __nv_bfloat16* d_gate,
     __nv_bfloat16* d_attn_out, int M, int H,
     cublasHandle_t cublas, __nv_bfloat16* d_lat_tmp, __nv_bfloat16* d_out_tmp,
-    cudaStream_t stream)
+    cudaStream_t stream, int gate_stride)
 {
+    const int gs = (gate_stride > 0) ? gate_stride : (H * kVHeadDim);
     if (M <= 16) {
         k_mla_v_unembed_gate_small<<<dim3(kVHeadDim / 8, H, M), 128, 0, stream>>>(
-            d_out_lat, d_w_uv, d_gate, d_attn_out, M, H);
+            d_out_lat, d_w_uv, d_gate, d_attn_out, M, H, gs);
     } else {
         // Native [H, M, 512] input straight from FlashMLA -> cuBLAS StridedBatched -> fused transpose+gate!
         float alpha = 1.0f, beta = 0.0f;
@@ -644,7 +632,7 @@ void launch_mla_v_unembed_gate(
             &beta,
             d_out_tmp, CUDA_R_16BF, kVHeadDim, static_cast<long long>(M) * kVHeadDim,
             H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        k_transpose_hm_gate_mh<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(d_out_tmp, d_gate, d_attn_out, M, H);
+        k_transpose_hm_gate_mh<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(d_out_tmp, d_gate, d_attn_out, M, H, gs);
         (void)d_lat_tmp;
     }
 }

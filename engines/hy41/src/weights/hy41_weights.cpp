@@ -223,7 +223,9 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
     const bool  split_tmp_bf16 = (tp_world_ <= 2) && !(ex_env && std::atoi(ex_env) != 0);
     const bool  reclaim_dfly   = split_tmp_bf16 && (dfly_i4_env == nullptr || std::atoi(dfly_i4_env) != 0);
-    const bool  reclaim_swa_uv = split_tmp_bf16 && (tp_world_ == 1) && (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+    const bool  swa_unab_on    = (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+    const bool  reclaim_swa_uk = split_tmp_bf16 && (tp_world_ == 1) && swa_unab_on;
+    const bool  reclaim_swa_uv = split_tmp_bf16 && (tp_world_ == 1) && swa_unab_on;
 
     auto ends_with = [](const std::string& s, const char* suf) {
         size_t sl = std::strlen(suf);
@@ -243,8 +245,9 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
                     ends_with(n, ".moe.sh_gu_w") || ends_with(n, ".moe.sh_dn_w")) {
                     return true;
                 }
-                if (reclaim_swa_uv && !is_dsa_layer(lid) &&
-                    (ends_with(n, ".attn.w_uk") || ends_with(n, ".attn.w_uv"))) {
+                if (!is_dsa_layer(lid) &&
+                    ((reclaim_swa_uk && ends_with(n, ".attn.w_uk")) ||
+                     (reclaim_swa_uv && ends_with(n, ".attn.w_uv")))) {
                     return true;
                 }
             }
@@ -588,6 +591,10 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
     std::vector<MxJob> jobs;
     jobs.reserve(kNumLayers * 12);
 
+    const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
+    const bool build_tp1_swa_unab = enable_mxfp8 && (tp_world_ == 1) &&
+                                    (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+
     if (enable_mxfp8) {
         for (int i = 0; i < kNumLayers; ++i) {
             LayerWeights& L = layers[i];
@@ -596,7 +603,9 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
             jobs.push_back({L.attn.qkvl_w,   &L.attn.qkvl_mx,   qkvl_n,               kHidden,          true});
             jobs.push_back({L.attn.q_b_w,    &L.attn.q_b_mx,    H_loc * kQkHeadDim,   kQLoraRank,       true});
             jobs.push_back({L.attn.w_uk,     &L.attn.w_uk_mx,   H_loc * kKvLoraRank,  kQkNopeDim,       false});
-            jobs.push_back({L.attn.w_uv,     &L.attn.w_uv_mx,   H_loc * kVHeadDim,    kKvLoraRank,      false});
+            // On TP=1 with Unabsorbed SWA, build swizzled scales on w_uv_mx directly and alias w_uv_full_mx (-260 MiB!)
+            const bool uv_need_swz = build_tp1_swa_unab && !L.attn.is_dsa;
+            jobs.push_back({L.attn.w_uv,     &L.attn.w_uv_mx,   H_loc * kVHeadDim,    kKvLoraRank,      uv_need_swz});
             jobs.push_back({L.attn.o_proj_w, &L.attn.o_proj_mx, kHidden,              H_loc * kVHeadDim,true});
             if (L.attn.is_dsa) {
                 jobs.push_back({L.attn.indexer.q_proj_w,    &L.attn.indexer.q_proj_mx, kIdxNumHeads * kIdxHeadDim, kQLoraRank, true});
@@ -708,11 +717,7 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
         }
     }
 
-    // On TP=1, also build Unabsorbed SWA MXFP8 weights (w_uk_t_full_mx & w_uv_full_mx, +2.06 GiB)
-    // so 1x DGX Spark runs lossless Unabsorbed BF16 TC SWA prefill instead of Absorbed FP8 SWA!
-    const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
-    const bool build_tp1_swa_unab = enable_mxfp8 && (tp_world_ == 1) &&
-                                    (swa_unab_env == nullptr || std::atoi(swa_unab_env) != 0);
+    // On TP=1, also build Unabsorbed SWA MXFP8 w_uk_t_full_mx (w_uv_full_mx aliases w_uv_mx -> saves 260 MiB!)
     if (build_tp1_swa_unab) {
         for (int i = 0; i < kNumLayers; ++i) {
             if (layers[i].attn.is_dsa) continue;
@@ -720,13 +725,16 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
             tot = align256(tot) + static_cast<size_t>(H * kQkNopeDim) * kKvLoraRank;
             tot = align256(tot) + static_cast<size_t>(H * kQkNopeDim) * (kKvLoraRank >> 5);
             tot = align256(tot) + kernels::mxfp8_swz_scale_bytes(H * kQkNopeDim, kKvLoraRank);
-            tot = align256(tot) + static_cast<size_t>(H * kVHeadDim) * kKvLoraRank;
-            tot = align256(tot) + static_cast<size_t>(H * kVHeadDim) * (kKvLoraRank >> 5);
-            tot = align256(tot) + kernels::mxfp8_swz_scale_bytes(H * kVHeadDim, kKvLoraRank);
         }
     }
 
-    const size_t cert_w_bytes   = static_cast<size_t>(vocab_loc_) * kHidden;
+    const char* cert_i4_env = std::getenv("HY41_CERT_I4");
+    const bool use_cert_i4  = enable_cert_head && (lm_head_w != nullptr) &&
+                              ((vocab_loc_ & 7) == 0) && ((kHidden & 127) == 0) &&
+                              (cert_i4_env != nullptr && std::atoi(cert_i4_env) != 0);
+    const size_t cert_w_bytes   = use_cert_i4
+        ? (static_cast<size_t>(vocab_loc_) * (kHidden >> 1))
+        : (static_cast<size_t>(vocab_loc_) * kHidden);
     const size_t cert_s_bytes   = static_cast<size_t>(vocab_loc_) * (kHidden >> 5) * 2ULL;
     const size_t cert_l2_bytes  = static_cast<size_t>(vocab_loc_) * 8ULL * 2ULL;
     if (enable_cert_head && lm_head_w) {
@@ -899,24 +907,17 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
                     reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uk), wf, sr, ss, H, kKvLoraRank, kQkNopeDim, 0);
                 L.attn.w_uk_t_full_mx = {wf, sr, ss, N, kKvLoraRank};
             }
-            {
-                const int N = H * kVHeadDim;
-                cur = align256(cur); uint8_t* wf = base + cur; cur += static_cast<size_t>(N) * kKvLoraRank;
-                cur = align256(cur); uint8_t* sr = base + cur; cur += static_cast<size_t>(N) * (kKvLoraRank >> 5);
-                cur = align256(cur); uint8_t* ss = base + cur; cur += kernels::mxfp8_swz_scale_bytes(N, kKvLoraRank);
-                kernels::quantize_bf16_to_mxfp8_weight_gpu(
-                    reinterpret_cast<const __nv_bfloat16*>(L.attn.w_uv), wf, sr, ss, N, kKvLoraRank, 0);
-                L.attn.w_uv_full_mx = {wf, sr, ss, N, kKvLoraRank};
-            }
+            // Alias w_uv_mx (already built with swizzled scales above!) -> saves 260 MiB on TP=1!
+            L.attn.w_uv_full_mx = L.attn.w_uv_mx;
         }
     }
 
     if (enable_cert_head && lm_head_w) {
         cur = align256(cur);
-        int8_t* w_i8 = reinterpret_cast<int8_t*>(base + cur);
+        uint8_t* w_ptr = base + cur;
         cur += cert_w_bytes;
         cur = align256(cur);
-        void* s_i8 = base + cur;
+        void* s_ptr = base + cur;
         cur += cert_s_bytes;
         cur = align256(cur);
         void* err_l2 = base + cur;
@@ -925,15 +926,29 @@ bool ModelWeights::build_runtime_shadows(bool enable_mxfp8, bool enable_cert_hea
         void* w_l2 = base + cur;
         cur += cert_l2_bytes;
 
-        kernels::build_cert_i8_lm_head_gpu(
-            reinterpret_cast<const __nv_bfloat16*>(lm_head_w),
-            w_i8, s_i8, err_l2, w_l2, vocab_loc_, kHidden, 0);
-        cert_lm_head.w_i8   = w_i8;
-        cert_lm_head.s_i8   = s_i8;
-        cert_lm_head.err_l2 = err_l2;
-        cert_lm_head.w_l2   = w_l2;
-        cert_lm_head.N      = vocab_loc_;
-        cert_lm_head.K      = kHidden;
+        if (use_cert_i4) {
+            uint32_t* w_i4 = reinterpret_cast<uint32_t*>(w_ptr);
+            kernels::build_cert_i4_lm_head_gpu(
+                reinterpret_cast<const __nv_bfloat16*>(lm_head_w),
+                w_i4, s_ptr, err_l2, w_l2, vocab_loc_, kHidden, 0);
+            cert_lm_head_i4.w_i4   = w_i4;
+            cert_lm_head_i4.s_i4   = s_ptr;
+            cert_lm_head_i4.err_l2 = err_l2;
+            cert_lm_head_i4.w_l2   = w_l2;
+            cert_lm_head_i4.N      = vocab_loc_;
+            cert_lm_head_i4.K      = kHidden;
+        } else {
+            int8_t* w_i8 = reinterpret_cast<int8_t*>(w_ptr);
+            kernels::build_cert_i8_lm_head_gpu(
+                reinterpret_cast<const __nv_bfloat16*>(lm_head_w),
+                w_i8, s_ptr, err_l2, w_l2, vocab_loc_, kHidden, 0);
+            cert_lm_head.w_i8   = w_i8;
+            cert_lm_head.s_i8   = s_ptr;
+            cert_lm_head.err_l2 = err_l2;
+            cert_lm_head.w_l2   = w_l2;
+            cert_lm_head.N      = vocab_loc_;
+            cert_lm_head.K      = kHidden;
+        }
     }
 
     cudaDeviceSynchronize();
@@ -999,7 +1014,9 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
     const auto t0 = std::chrono::steady_clock::now();
     auto align256 = [](size_t x) -> size_t { return (x + 255ULL) & ~255ULL; };
 
-    // 1. Compute exact arena byte size (~6.5 GiB)
+    // 1. Compute exact arena byte size (~5.64 GiB when SWA uses Unabsorbed MXFP8, -880 MiB vs keeping BF16 SWA!)
+    const char* swa_unab_env = std::getenv("HY41_SWA_UNABSORBED");
+    const bool keep_swa_bf16 = (swa_unab_env != nullptr && std::atoi(swa_unab_env) == 0);
     size_t tot = 0;
     size_t max_tmp_fp8 = 0, max_tmp_sc = 0;
     auto add_mx = [&](int N, int K) {
@@ -1017,13 +1034,16 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
         max_tmp_fp8 = std::max(max_tmp_fp8, static_cast<size_t>(kHidden) * H_full * kVHeadDim);
         max_tmp_sc  = std::max(max_tmp_sc,  static_cast<size_t>(kHidden) * ((H_full * kVHeadDim) >> 5));
 
-        tot = align256(tot) + static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL; // w_uk_full
-        tot = align256(tot) + static_cast<size_t>(H_full) * kVHeadDim * kKvLoraRank * 2ULL;  // w_uv_full
-        tot = align256(tot) + static_cast<size_t>(H_full) * 2ULL;                            // sinks_full
+        if (L.attn.is_dsa || keep_swa_bf16) {
+            tot = align256(tot) + static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL; // w_uk_full
+            tot = align256(tot) + static_cast<size_t>(H_full) * kVHeadDim * kKvLoraRank * 2ULL;  // w_uv_full
+        }
+        tot = align256(tot) + static_cast<size_t>(H_full) * 2ULL;                                // sinks_full
         if (!L.attn.is_dsa) {
             // Wave 6C.2: Unabsorbed MXFP8 SWA projections (K_nope = c_kv @ W_uk_T^T, V = c_kv @ W_uv^T!)
             add_mx(H_full * kQkNopeDim, kKvLoraRank);
             add_mx(H_full * kVHeadDim,  kKvLoraRank);
+            max_tmp_fp8 = std::max<size_t>(max_tmp_fp8, static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL);
         }
 
         if (!L.is_moe) {
@@ -1138,19 +1158,23 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
             kernels::swizzle_mxfp8_scales_gpu(sr, ss, kHidden, H_full * kVHeadDim, 0);
         }
 
-        // 4. w_uk_full, w_uv_full, sinks_full (BF16 head-sharded)
+        // 4. w_uk_full, w_uv_full, sinks_full (drop dead BF16 SWA w_uk_full/w_uv_full -> saves 880 MiB!)
         {
-            cur = align256(cur);
-            uint16_t* dst_uk = reinterpret_cast<uint16_t*>(base + cur);
-            cur += static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL;
-            comm.ring_allgather_bulk(L.attn.w_uk, dst_uk, static_cast<size_t>(H_loc) * kKvLoraRank * kQkNopeDim * 2ULL, 0);
-            L.attn.w_uk_full = dst_uk;
+            uint16_t* dst_uk = nullptr;
+            uint16_t* dst_uv = nullptr;
+            if (L.attn.is_dsa || keep_swa_bf16) {
+                cur = align256(cur);
+                dst_uk = reinterpret_cast<uint16_t*>(base + cur);
+                cur += static_cast<size_t>(H_full) * kKvLoraRank * kQkNopeDim * 2ULL;
+                comm.ring_allgather_bulk(L.attn.w_uk, dst_uk, static_cast<size_t>(H_loc) * kKvLoraRank * kQkNopeDim * 2ULL, 0);
+                L.attn.w_uk_full = dst_uk;
 
-            cur = align256(cur);
-            uint16_t* dst_uv = reinterpret_cast<uint16_t*>(base + cur);
-            cur += static_cast<size_t>(H_full) * kVHeadDim * kKvLoraRank * 2ULL;
-            comm.ring_allgather_bulk(L.attn.w_uv, dst_uv, static_cast<size_t>(H_loc) * kVHeadDim * kKvLoraRank * 2ULL, 0);
-            L.attn.w_uv_full = dst_uv;
+                cur = align256(cur);
+                dst_uv = reinterpret_cast<uint16_t*>(base + cur);
+                cur += static_cast<size_t>(H_full) * kVHeadDim * kKvLoraRank * 2ULL;
+                comm.ring_allgather_bulk(L.attn.w_uv, dst_uv, static_cast<size_t>(H_loc) * kVHeadDim * kKvLoraRank * 2ULL, 0);
+                L.attn.w_uv_full = dst_uv;
+            }
 
             cur = align256(cur);
             uint16_t* dst_sk = reinterpret_cast<uint16_t*>(base + cur);
@@ -1160,13 +1184,26 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
 
             if (!L.attn.is_dsa) {
                 uint8_t *wf, *sr, *ss;
+                const uint16_t* uk_src = dst_uk;
+                if (!uk_src) {
+                    // Reuse d_tmp_fp8 (>= 82.9 MB >> 12.6 MB w_uk_full) as staging buffer -> 0 extra allocs!
+                    comm.ring_allgather_bulk(L.attn.w_uk, d_tmp_fp8, static_cast<size_t>(H_loc) * kKvLoraRank * kQkNopeDim * 2ULL, 0);
+                    uk_src = reinterpret_cast<const uint16_t*>(d_tmp_fp8);
+                }
                 alloc_mx(L.attn.w_uk_t_full_mx, H_full * kQkNopeDim, kKvLoraRank, wf, sr, ss);
                 kernels::transpose_heads_bf16_to_mxfp8_gpu(
-                    reinterpret_cast<const __nv_bfloat16*>(dst_uk), wf, sr, ss, H_full, kKvLoraRank, kQkNopeDim, 0);
+                    reinterpret_cast<const __nv_bfloat16*>(uk_src), wf, sr, ss, H_full, kKvLoraRank, kQkNopeDim, 0);
 
+                // Assemble w_uv_full_mx directly by row-gathering existing w_uv_mx (2x less RoCEv2, works even with w_uv freed!)
                 alloc_mx(L.attn.w_uv_full_mx, H_full * kVHeadDim, kKvLoraRank, wf, sr, ss);
-                kernels::quantize_bf16_to_mxfp8_weight_gpu(
-                    reinterpret_cast<const __nv_bfloat16*>(dst_uv), wf, sr, ss, H_full * kVHeadDim, kKvLoraRank, 0);
+                if (L.attn.w_uv_mx.valid()) {
+                    comm.ring_allgather_bulk(L.attn.w_uv_mx.w_fp8,  wf, static_cast<size_t>(H_loc * kVHeadDim) * kKvLoraRank,        0);
+                    comm.ring_allgather_bulk(L.attn.w_uv_mx.sc_raw, sr, static_cast<size_t>(H_loc * kVHeadDim) * (kKvLoraRank >> 5), 0);
+                    kernels::swizzle_mxfp8_scales_gpu(sr, ss, H_full * kVHeadDim, kKvLoraRank, 0);
+                } else {
+                    kernels::quantize_bf16_to_mxfp8_weight_gpu(
+                        reinterpret_cast<const __nv_bfloat16*>(dst_uv), wf, sr, ss, H_full * kVHeadDim, kKvLoraRank, 0);
+                }
             }
         }
 
