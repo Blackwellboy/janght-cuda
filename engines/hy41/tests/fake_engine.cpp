@@ -20,9 +20,14 @@ namespace engram { struct EngramProvider::Impl {}; EngramProvider::EngramProvide
 ModelWeights::~ModelWeights() {}
 Hy41Engine::Hy41Engine() {}
 Hy41Engine::~Hy41Engine() {}
-bool Hy41Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; return true; }
+bool Hy41Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; cfg_.max_batch = 1; return true; }
 static std::atomic<bool> busy{false};
 void Hy41Engine::stop_workers() { if (busy) std::abort(); } // the real one would talk to the workers in the middle of a step
+bool Hy41Engine::prefill_prompt_into_active(
+    const std::vector<int32_t>&, bool, float*, int32_t*, int*, double*, std::function<bool()>) { return false; }
+bool Hy41Engine::batch_copy_from_active(int) { return false; }
+bool Hy41Engine::batch_copy_to_active(int) { return false; }
+bool Hy41Engine::forward_batch_step(const int32_t*, const int32_t*, int, float*, int32_t*) { return false; }
 
 bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingParams& sp,
                           std::vector<int32_t>& out, StepTiming* tm, std::function<bool(int32_t)> on_token) {

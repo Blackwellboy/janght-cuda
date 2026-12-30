@@ -57,6 +57,9 @@ int main(int argc, char** argv) {
     bool run_prefill = false;
     bool run_niah = false;
     bool run_nll = false;
+    int  bench_batch = 0;
+    int  batch_tokens = 128;
+    int  batch_prompt_pad = 0;
     int niah_len = 32768;
     std::vector<int> prefill_lens = {4096, 8192, 16384, 32768};
 
@@ -94,6 +97,10 @@ int main(int argc, char** argv) {
         else if (a == "--only-prefill")               { run_ar = false; run_dfly = false; run_parity = false; run_prefill = true; }
         else if (a == "--nll")                        run_nll = true;
         else if (a == "--nll-only")                   { run_ar = false; run_dfly = false; run_parity = false; run_prefill = false; run_niah = false; run_nll = true; }
+        else if (a == "--batch" && i + 1 < argc)      { bench_batch = std::atoi(argv[++i]); cfg.max_batch = std::max(cfg.max_batch, bench_batch); run_ar = false; run_dfly = false; run_parity = false; }
+        else if (a == "--batch-tokens" && i + 1 < argc) batch_tokens = std::atoi(argv[++i]);
+        else if (a == "--batch-ctx" && i + 1 < argc)  cfg.batch_slot_ctx = std::atoi(argv[++i]);
+        else if (a == "--batch-pad" && i + 1 < argc)  batch_prompt_pad = std::atoi(argv[++i]);
         else if (a == "--all")                        { run_ar = true; run_dfly = true; run_parity = true; run_prefill = true; run_niah = true; run_nll = true; }
     }
 
@@ -326,6 +333,122 @@ int main(int argc, char** argv) {
         bool ok = (ans.find(code) != std::string::npos);
         std::printf("[NIAH %zu tok] %s | Prefill=%.1f tok/s (TTFT=%.2fs) | Decode=%.2f tok/s | Ans: %s\n",
                     nids.size(), ok ? "PASS" : "FAIL", nt.prefill_tps, nt.ttft_ms / 1000.0, nt.decode_tps, ans.c_str());
+    }
+
+    // 4. Wave H4: Continuous Batching Benchmark & 0-ULP Exact Parity Gate (B=2..16!)
+    if (bench_batch >= 2) {
+        if (engine.max_batch() < bench_batch) {
+            std::fprintf(stderr, "[Batch] Requested B=%d but engine max_batch=%d\n", bench_batch, engine.max_batch());
+            engine.stop_workers();
+            engine.destroy();
+            return 1;
+        }
+        std::printf("\n--- Wave H4 Multi-Slot Continuous Batching (B=%d, %d tok/slot, pad=%d) ---\n",
+                    bench_batch, batch_tokens, batch_prompt_pad);
+
+        const std::vector<std::string> base_qs = {
+            "Explain the physics of superconducting Josephson junctions and how they enable SQUID magnetometers in clear detail.",
+            "Write a complete, clean C++17 lock-free single-producer single-consumer ring buffer class with acquire/release memory ordering.",
+            "Summarize the key differences between RDMA RoCEv2, InfiniBand, and TCP/IP for low-latency GPU collective communication.",
+            "Design a deterministic cache-coherent LRU eviction table in C++20 for fixed-size 192-byte blocks with 64-way striping.",
+            "Describe how sliding-window attention combines with dynamic sparse attention to bound KV cache memory at 128K context.",
+            "Explain the numerical structure of OCP MXFP8 (E4M3 with UE8M0 block-32 scales) versus NVFP4 (E2M1 with E4M3 block-16 scales).",
+            "Write a concise Python async client that streams Server-Sent Events from an OpenAI-compatible /v1/chat/completions endpoint.",
+            "Explain how speculative decoding with exact rejection sampling preserves the exact target distribution with zero quality loss.",
+        };
+        std::vector<std::vector<int32_t>> b_prompts(bench_batch);
+        for (int b = 0; b < bench_batch; ++b) {
+            std::string body = base_qs[b % base_qs.size()];
+            if (batch_prompt_pad > 0 && b % 2 == 1) {
+                // Mix long sparse (>2048) & short dense (<2048) slots in the SAME batch!
+                std::string pad;
+                while (static_cast<int>(pad.size()) < batch_prompt_pad * 4) {
+                    pad += "Context archival block " + std::to_string(b) + ": distributed Blackwell tensor-core pipelines sustain bandwidth. ";
+                }
+                body = pad + "\n" + body;
+            }
+            std::string templ = tok.apply_chat_template(make_user_msg(body), "no_think", "", true);
+            b_prompts[b] = tok.encode(templ, false);
+        }
+
+        // Reference standalone B=1 AR on slot 0 and slot 1 for 0-ULP parity check!
+        SamplingParams sp_ref;
+        sp_ref.temperature = 0.0f;
+        sp_ref.max_tokens = batch_tokens;
+        sp_ref.use_dfly2 = false;
+        std::vector<int32_t> ref0, ref1;
+        engine.reset_sequence();
+        engine.generate(b_prompts[0], sp_ref, ref0);
+        engine.reset_sequence();
+        engine.generate(b_prompts[1], sp_ref, ref1);
+
+        // Prefill all B prompts into active SeqState and copy each into BatchPool slot b
+        std::vector<int32_t> slot_ids(bench_batch);
+        std::vector<int32_t> cur_toks(bench_batch);
+        std::vector<int32_t> next_toks(bench_batch);
+        std::vector<std::vector<int32_t>> batch_outs(bench_batch);
+        for (int b = 0; b < bench_batch; ++b) {
+            slot_ids[b] = b;
+            int32_t first_tok = 0;
+            engine.reset_sequence();
+            if (!engine.prefill_prompt_into_active(b_prompts[b], false, nullptr, &first_tok)) {
+                std::fprintf(stderr, "[Batch] Prefill failed on slot %d\n", b);
+                engine.stop_workers(); engine.destroy(); return 1;
+            }
+            if (!engine.batch_copy_from_active(b)) {
+                std::fprintf(stderr, "[Batch] batch_copy_from_active failed on slot %d\n", b);
+                engine.stop_workers(); engine.destroy(); return 1;
+            }
+            cur_toks[b] = first_tok;
+            batch_outs[b].push_back(first_tok);
+        }
+
+        // Warmup 1 step (captures BatchGraphPlan!) so steady-state timing is pure decode!
+        if (batch_tokens > 1) {
+            if (!engine.forward_batch_step(slot_ids.data(), cur_toks.data(), bench_batch, nullptr, next_toks.data())) {
+                std::fprintf(stderr, "[Batch] Warmup forward_batch_step failed\n");
+                engine.stop_workers(); engine.destroy(); return 1;
+            }
+            for (int b = 0; b < bench_batch; ++b) {
+                cur_toks[b] = next_toks[b];
+                batch_outs[b].push_back(cur_toks[b]);
+            }
+        }
+
+        const int timed_steps = std::max(0, batch_tokens - 2);
+        const auto t_b0 = std::chrono::steady_clock::now();
+        for (int step = 0; step < timed_steps; ++step) {
+            if (!engine.forward_batch_step(slot_ids.data(), cur_toks.data(), bench_batch, nullptr, next_toks.data())) {
+                std::fprintf(stderr, "[Batch] forward_batch_step failed at step %d\n", step);
+                engine.stop_workers(); engine.destroy(); return 1;
+            }
+            for (int b = 0; b < bench_batch; ++b) {
+                cur_toks[b] = next_toks[b];
+                batch_outs[b].push_back(cur_toks[b]);
+            }
+        }
+        const auto t_b1 = std::chrono::steady_clock::now();
+        const double b_ms = std::chrono::duration<double, std::milli>(t_b1 - t_b0).count();
+        const double step_ms = (timed_steps > 0) ? (b_ms / timed_steps) : 0.0;
+        const double per_slot_tps = (step_ms > 0.0) ? (1000.0 / step_ms) : 0.0;
+        const double agg_tps = per_slot_tps * bench_batch;
+
+        auto first_diff = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+            const size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i) {
+                if (a[i] != b[i]) return static_cast<int>(i);
+                if (a[i] == kEosTokId) return -1;
+            }
+            return -1;
+        };
+        const int d0 = first_diff(ref0, batch_outs[0]);
+        const int d1 = first_diff(ref1, batch_outs[1]);
+        std::printf("[Batch B=%2d] Agg=%.2f tok/s | Per-Stream=%.2f tok/s | Step=%.2f ms (%d steps)\n",
+                    bench_batch, agg_tps, per_slot_tps, step_ms, timed_steps);
+        std::printf("[Batch 0-ULP Parity] Slot0=%s (diff=%d, len=%zu) | Slot1=%s (diff=%d, len=%zu)\n",
+                    (d0 < 0) ? "EXACT PASS" : "DIFF", d0, b_prompts[0].size(),
+                    (d1 < 0) ? "EXACT PASS" : "DIFF", d1, b_prompts[1].size());
+        std::printf("  Slot0 sample: %.140s...\n", tok.decode(batch_outs[0], true).c_str());
     }
 
     auto es = engine.engram().stats();

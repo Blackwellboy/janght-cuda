@@ -199,7 +199,8 @@ void launch_split_qkvl_norm_rope(
     __nv_bfloat16*       d_gate,
     int M, int H_loc, int pos_offset, float eps,
     cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    bool per_row_pos = false);
 
 // Batched Head Matmul for Absorbed MLA:
 // 1. q_b [M, H, 256] -> split + RoPE on q_pe[M, H, 64] + q_abs[M, H, 512] = q_nope @ W_UK[H, 512, 192]^T
@@ -214,7 +215,8 @@ void launch_mla_q_absorb_rope(
     __nv_bfloat16* d_q_nope_tmp,     // [H, M, 192] scratch (for M>16 cuBLAS)
     __nv_bfloat16* d_q_abs_tmp,      // [H, M, 512] scratch (for M>16 cuBLAS)
     cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    bool per_row_pos = false);
 
 // 2. out_lat [M, H, 512] -> attn_out [M, H, 256] = (out_lat @ W_UV[H, 256, 512]^T) * sigmoid(gate[M, H, 256])
 void launch_mla_v_unembed_gate(
@@ -415,7 +417,8 @@ void launch_mla_q_absorb_rope_mxfp8(
     __nv_bfloat16* d_q_nope_tmp,
     __nv_bfloat16* d_q_abs_tmp,
     cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    bool per_row_pos = false);
 
 void launch_mla_v_unembed_gate_mxfp8(
     const __nv_bfloat16* d_out_lat,
@@ -489,11 +492,22 @@ void launch_index_pool_r4(
     __nv_bfloat16*       d_grp_out,   // [groups, 128]
     int groups, int base_pos, float eps, cudaStream_t stream);
 
+// Wave H4: Per-slot metadata uploaded once per continuous-batching step (100% CUDA-Graph safe!)
+struct alignas(16) BatchStepMeta {
+    int32_t slot_ids[16];       // physical slot id in [0..max_batch-1]
+    int32_t slot_pos[16];       // current token position for each row b in [0..B-1]
+    int32_t slot_dsa_gc[16];    // DSA group_count BEFORE this step
+    int32_t slot_dsa_tl[16];    // DSA tail_len BEFORE this step (0..3)
+    int32_t slot_dsa_tbase[16]; // DSA tail_base_pos BEFORE this step
+    int32_t slot_topk[16];      // 2048 if (slot_pos[b]+1 > 2048 && new_gc > 0) else 0
+};
+
 // In-place interleaved RoPE on Indexer Q [M, 16, 128] (trailing 64 dims)
 void launch_indexer_q_rope(
     __nv_bfloat16* d_q, const float* d_inv_freq,
     int M, int pos_offset, cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    bool per_row_pos = false);
 
 // Compressed Indexer ReLU-MQA Scoring + Top-511 Historical Groups + Expand to 2048 Token IDs
 void launch_indexer_score_topk_expand(
@@ -531,6 +545,37 @@ void launch_dsa_tail_and_pool_meta(
     const GraphStepMeta* d_meta,
     int M, float eps, cudaStream_t stream);
 
+// Wave H4: Batched multi-slot DSA tail append + conditional 4:1 IndexPool (1 CTA per slot, CUDA-Graph safe!)
+void launch_dsa_tail_and_pool_batched(
+    const __nv_bfloat16* d_ix_ktok,        // [B, 128]
+    __nv_bfloat16*       d_tail_keys_pool, // [max_slots * 4, 128]
+    const float*         d_val_w,
+    const float*         d_gate_w,
+    const float*         d_ape,
+    const float*         d_key_norm_w,
+    const float*         d_inv_freq,
+    __nv_bfloat16*       d_grp_keys_pool,  // [max_slots * grp_stride, 128]
+    const BatchStepMeta* d_bmeta,
+    int B, int grp_stride, float eps, cudaStream_t stream);
+
+// Wave H4: Batched multi-slot Compressed Indexer Scoring + Top-511 + Expand (CUDA-Graph safe!)
+void launch_indexer_score_topk_batched(
+    const __nv_bfloat16* d_ix_q,          // [B, 16, 128]
+    const __nv_bfloat16* d_ix_w,          // [B, 16]
+    const __nv_bfloat16* d_grp_keys_pool, // [max_slots * grp_stride, 128]
+    float*               d_scores,        // [B, grp_stride] F32 scratch
+    int32_t*             d_tok_ids,       // [B, kIdxCandidateTopK] output token indices
+    const BatchStepMeta* d_bmeta,
+    int B, int grp_stride,
+    cudaStream_t stream);
+
+// Wave H4: Scatter [B, hidden] BF16 post-norm hidden rows into per-slot pool [max_slots, hidden] (CUDA-Graph safe!)
+void launch_scatter_slot_hidden(
+    const __nv_bfloat16* d_src,      // [B, hidden]
+    __nv_bfloat16*       d_dst_pool, // [max_slots, hidden]
+    const int32_t*       d_slot_ids, // [B]
+    int B, int hidden, cudaStream_t stream);
+
 // Absorbed FlashMLA with Learnable Sinks:
 // Supports BOTH:
 //  - Dense/SWA mode (`d_sparse_ids == nullptr`): attends to [max(0, q_pos - window + 1) .. q_pos]
@@ -548,14 +593,18 @@ void launch_absorbed_flash_mla(
     int M, int H, int prev_len, int topk, int window, int ring_cap,
     float scale, cudaStream_t stream,
     const int32_t* d_pos_ptr = nullptr,
-    const int32_t* d_topk_ptr = nullptr);
+    const int32_t* d_topk_ptr = nullptr,
+    const int32_t* d_slot_ids = nullptr,
+    int kv_slot_stride = 0);
 
 // Append [M, 512] & [M, 64] into KV cache (linear when ring_cap==0, modulo ring_cap when ring_cap>0)
 void launch_kv_append(
     const __nv_bfloat16* d_c_kv_cur, const __nv_bfloat16* d_k_pe_cur,
     __nv_bfloat16* d_c_kv_cache, __nv_bfloat16* d_k_pe_cache,
     int M, int prev_len, int ring_cap, cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    const int32_t* d_slot_ids = nullptr,
+    int kv_slot_stride = 0);
 
 // Wave 6C: Dual-scale E4M3 FP8 KV quantization + Blackwell FP8 m16n8k32 Absorbed FlashMLA Prefill!
 void launch_quant_kv_bf16_to_fp8(

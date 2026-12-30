@@ -61,7 +61,7 @@ void launch_bf16_linear_f32_out(const __nv_bfloat16*, const __nv_bfloat16*, floa
     }
 }
 
-void launch_kv_append(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16* c_kv, __nv_bfloat16*, int M, int prev, int ring, cudaStream_t, const int32_t* d_pos) {
+void launch_kv_append(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16* c_kv, __nv_bfloat16*, int M, int prev, int ring, cudaStream_t, const int32_t* d_pos, const int32_t*, int) {
     if (d_pos) prev = *d_pos;
     text.resize(prev); text.insert(text.end(), words.begin(), words.end());
     for (int m = 0; m < M; ++m) {
@@ -73,7 +73,7 @@ void launch_kv_append(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*
 }
 
 void launch_absorbed_flash_mla(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16* c_kv, const __nv_bfloat16*, const __nv_bfloat16*,
-                               const int32_t* sparse, __nv_bfloat16*, float*, int M, int, int prev, int, int window, int ring, float, cudaStream_t, const int32_t* d_pos MLA_MORE) {
+                               const int32_t* sparse, __nv_bfloat16*, float*, int M, int, int prev, int, int window, int ring, float, cudaStream_t, const int32_t* d_pos MLA_MORE, const int32_t*, int) {
     if (sparse) return;
     if (d_pos) prev = *d_pos;
     for (int p = window > 0 ? std::max(0, prev + 1 - window) : 0; p < prev + M; ++p) {

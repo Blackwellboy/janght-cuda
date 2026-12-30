@@ -30,6 +30,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--tcp-port" && i + 1 < argc)   cfg.comm_cfg.tcp_port = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc)    cfg.max_seq_len = std::atoi(argv[++i]);
+        else if (a == "--max-batch" && i + 1 < argc)  cfg.max_batch = std::atoi(argv[++i]);
+        else if (a == "--batch-ctx" && i + 1 < argc)  cfg.batch_slot_ctx = std::atoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc)    cfg.dfly_draft_k = std::atoi(argv[++i]);
         else if (a == "--conf-stop" && i + 1 < argc)  cfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
         else if (a == "--no-fuse012")                 cfg.dfly_fuse012 = false;

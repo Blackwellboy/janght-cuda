@@ -1035,6 +1035,34 @@ EngramHashSpan EngramProvider::hash_tokens(const int32_t* ids, int n, EngramTail
     return span;
 }
 
+EngramHashSpan EngramProvider::hash_batch_slots(
+    const int32_t* ids, const EngramTail* prev_tails, int B, EngramTail* out_new_tails) const
+{
+    EngramHashSpan span;
+    span.n_tokens = B;
+    span.mask.resize(B);
+    for (int s = 0; s < kNumEngramLayers; ++s) span.rows[s].resize(static_cast<size_t>(B) * kEngramHeads);
+
+    for (int b = 0; b < B; ++b) {
+        const int32_t tok = ids[b];
+        const EngramTail tail = prev_tails[b];
+        const int64_t c = (tok >= 0 && tok < kVocab) ? impl_->lookup[tok] : pad_compressed_;
+        span.mask[b] = (tok != kEngramPadId && tok != kImageTokId && tok != kVideoTokId) ? 1u : 0u;
+
+        for (int s = 0; s < kNumEngramLayers; ++s) {
+            const int64_t z2 = (c * kMultipliers[s][0]) ^ (tail.prev[1] * kMultipliers[s][1]);
+            const int64_t z3 = z2 ^ (tail.prev[0] * kMultipliers[s][2]);
+            uint32_t* dst = span.rows[s].data() + static_cast<size_t>(b) * kEngramHeads;
+            const auto& fp = impl_->fast_primes[s];
+            const auto& of = impl_->offsets[s];
+            for (int h = 0; h < 8; ++h)  dst[h] = fp[h].rem_euclid(z2) + of[h];
+            for (int h = 8; h < 16; ++h) dst[h] = fp[h].rem_euclid(z3) + of[h];
+        }
+        if (out_new_tails) out_new_tails[b] = EngramTail{{tail.prev[1], c}};
+    }
+    return span;
+}
+
 uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
     if (!active_) return 0;
     // Only tables on the SSD need a job: nobody waits for the ones in RAM, so nobody would free it

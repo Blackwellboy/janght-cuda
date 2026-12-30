@@ -96,6 +96,10 @@ public:
     // Pure CPU hashing (deterministic across all ranks!)
     EngramHashSpan hash_tokens(const int32_t* ids, int n, EngramTail prev_tail) const;
 
+    // Multi-slot batched decode hashing: B independent slots, each advancing its own EngramTail by 1 token!
+    EngramHashSpan hash_batch_slots(const int32_t* ids, const EngramTail* prev_tails, int B,
+                                    EngramTail* out_new_tails) const;
+
     // O(1) Engram tail after prefix ids[0..len-1] (bit-exact with hash_tokens from initial_tail!)
     EngramTail tail_at(const int32_t* ids, int len) const noexcept;
 

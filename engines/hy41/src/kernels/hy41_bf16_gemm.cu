@@ -227,7 +227,8 @@ void k_split_qkvl_norm_rope(
     __nv_bfloat16* __restrict__ k_pe,
     __nv_bfloat16* __restrict__ gate,
     int M, int H_loc, int pos_offset, float eps,
-    const int32_t* __restrict__ d_pos_ptr)
+    const int32_t* __restrict__ d_pos_ptr,
+    bool per_row_pos)
 {
     const int row = blockIdx.x;
     if (row >= M) return;
@@ -267,8 +268,8 @@ void k_split_qkvl_norm_rope(
         // Warp 6: k_pe interleaved RoPE [64] (32 pairs)
         const __nv_bfloat16* kp = src + kQLoraRank + kKvLoraRank;
         __nv_bfloat16* dp = k_pe + static_cast<size_t>(row) * kQkRopeDim;
-        const int eff_pos = d_pos_ptr ? d_pos_ptr[0] : pos_offset;
-        const float pos = static_cast<float>(eff_pos + row);
+        const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[row] : (d_pos_ptr[0] + row)) : (pos_offset + row);
+        const float pos = static_cast<float>(eff_pos);
         const float ang = pos * __ldg(&inv_freq[lane]);
         float s, c;
         sincosf(ang, &s, &c);
@@ -325,7 +326,8 @@ void k_mla_q_absorb_rope_small(
     __nv_bfloat16* __restrict__ q_abs,          // [M, H, 512]
     __nv_bfloat16* __restrict__ q_pe,           // [M, H, 64]
     int M, int H, int pos_offset,
-    const int32_t* __restrict__ d_pos_ptr)
+    const int32_t* __restrict__ d_pos_ptr,
+    bool per_row_pos)
 {
     // Grid: (512 / 8 = 64, H, M) -> 8 rank outputs per CTA (4 warps x 2 ranks)
     const int warp = threadIdx.x >> 5;
@@ -339,8 +341,8 @@ void k_mla_q_absorb_rope_small(
 
     if (blockIdx.x == 0 && threadIdx.x < 32) {
         const int pair = threadIdx.x;
-        const int eff_pos = d_pos_ptr ? d_pos_ptr[0] : pos_offset;
-        const float pos = static_cast<float>(eff_pos + m);
+        const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m] : (d_pos_ptr[0] + m)) : (pos_offset + m);
+        const float pos = static_cast<float>(eff_pos);
         float s, c;
         sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
         const float xe = __bfloat162float(q_row[kQkNopeDim + pair * 2]);
@@ -573,11 +575,11 @@ void launch_split_qkvl_norm_rope(
     const __nv_bfloat16* d_kva_norm_w, const float* d_inv_freq,
     __nv_bfloat16* d_q_c, __nv_bfloat16* d_c_kv, __nv_bfloat16* d_k_pe, __nv_bfloat16* d_gate,
     int M, int H_loc, int pos_offset, float eps, cudaStream_t stream,
-    const int32_t* d_pos_ptr)
+    const int32_t* d_pos_ptr, bool per_row_pos)
 {
     k_split_qkvl_norm_rope<<<M, 256, 0, stream>>>(
         d_qkvl, d_qa_norm_w, d_kva_norm_w, d_inv_freq, d_q_c, d_c_kv, d_k_pe, d_gate,
-        M, H_loc, pos_offset, eps, d_pos_ptr);
+        M, H_loc, pos_offset, eps, d_pos_ptr, per_row_pos);
 }
 
 void launch_mla_q_absorb_rope(
@@ -585,11 +587,11 @@ void launch_mla_q_absorb_rope(
     __nv_bfloat16* d_q_abs, __nv_bfloat16* d_q_pe,
     int M, int H, int pos_offset,
     cublasHandle_t cublas, __nv_bfloat16* d_q_nope_tmp, __nv_bfloat16* d_q_abs_tmp,
-    cudaStream_t stream, const int32_t* d_pos_ptr)
+    cudaStream_t stream, const int32_t* d_pos_ptr, bool per_row_pos)
 {
     if (M <= 16) {
         k_mla_q_absorb_rope_small<<<dim3(kKvLoraRank / 8, H, M), 128, 0, stream>>>(
-            d_q_b, d_w_uk, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr);
+            d_q_b, d_w_uk, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
     } else {
         // Native [H, M, D] prefill layout — ZERO transposes needed before FlashMLA!
         k_mla_split_q_rope_hm<<<dim3((H + 3) / 4, M), 128, 0, stream>>>(

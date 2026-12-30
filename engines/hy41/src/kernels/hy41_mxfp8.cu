@@ -629,12 +629,13 @@ void k_mxfp8_tc_bf16_small_m(
     }
 }
 
-static inline bool mxfp8_tc_bf16_enabled() noexcept {
-    static const bool en = []() {
+static inline int mxfp8_tc_bf16_mode() noexcept {
+    static const int mode = []() {
         const char* s = std::getenv("HY41_MXFP8_TC_BF16");
-        return (s != nullptr) && (std::atoi(s) != 0);
+        if (s == nullptr) return -1; // auto: Blackwell BF16 TC for M = 9..16 (zero activation quant, +23% at B=16!)
+        return (std::atoi(s) != 0) ? 1 : 0;
     }();
-    return en;
+    return mode;
 }
 
 template <typename OutT>
@@ -642,7 +643,9 @@ static bool try_launch_mxfp8_tc_bf16(
     const __nv_bfloat16* d_x, const MxFp8Weight& w_mx, const __nv_bfloat16* d_bias,
     OutT* d_y, int M, int N, int K, cudaStream_t stream)
 {
-    if (!mxfp8_tc_bf16_enabled() || M < 1 || M > 16 || (K & 31) != 0) return false;
+    const int mode = mxfp8_tc_bf16_mode();
+    const bool use = (mode > 0) ? (M >= 1 && M <= 16) : (mode < 0 && M >= 9 && M <= 16);
+    if (!use || (K & 31) != 0) return false;
     const int blocks = (N + 15) / 16;
     if (M <= 8) {
         if (d_bias) k_mxfp8_tc_bf16_small_m<false, OutT, true><<<blocks, 32, 0, stream>>>(d_x, w_mx.w_fp8, w_mx.sc_raw, d_bias, d_y, M, N, K);
@@ -890,7 +893,8 @@ void k_mla_q_absorb_rope_mxfp8_small(
     __nv_bfloat16*       __restrict__ q_abs,
     __nv_bfloat16*       __restrict__ q_pe,
     int M, int H, int pos_offset,
-    const int32_t*       __restrict__ d_pos_ptr)
+    const int32_t*       __restrict__ d_pos_ptr,
+    bool per_row_pos)
 {
     const int tid   = threadIdx.x;
     const int sub   = tid >> 1; // 0..63 (64 ranks per CTA, 0% idle lanes!)
@@ -908,8 +912,8 @@ void k_mla_q_absorb_rope_mxfp8_small(
 
     if (blockIdx.x == 0 && tid >= 32 && tid < 64) {
         const int pair = tid - 32;
-        const int eff_pos = d_pos_ptr ? d_pos_ptr[0] : pos_offset;
-        const float pos = static_cast<float>(eff_pos + m);
+        const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m] : (d_pos_ptr[0] + m)) : (pos_offset + m);
+        const float pos = static_cast<float>(eff_pos);
         float s, c;
         sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
         const float xe = __bfloat162float(q_row[kQkNopeDim + pair * 2]);
@@ -1009,7 +1013,8 @@ void k_mla_q_absorb_rope_mxfp8_batched(
     __nv_bfloat16*       __restrict__ q_abs,
     __nv_bfloat16*       __restrict__ q_pe,
     int M, int H, int pos_offset,
-    const int32_t*       __restrict__ d_pos_ptr)
+    const int32_t*       __restrict__ d_pos_ptr,
+    bool per_row_pos)
 {
     const int tid   = threadIdx.x;
     const int sub   = tid >> 1; // 0..63 (64 ranks per CTA, 0% idle lanes!)
@@ -1029,11 +1034,11 @@ void k_mla_q_absorb_rope_mxfp8_batched(
     }
 
     if (blockIdx.x == 0) {
-        const int eff_pos = d_pos_ptr ? d_pos_ptr[0] : pos_offset;
         for (int idx = tid; idx < m_cnt * 32; idx += 128) {
             const int ml   = idx >> 5;
             const int pair = idx & 31;
-            const float pos = static_cast<float>(eff_pos + m0 + ml);
+            const int eff_pos = d_pos_ptr ? (per_row_pos ? d_pos_ptr[m0 + ml] : (d_pos_ptr[0] + m0 + ml)) : (pos_offset + m0 + ml);
+            const float pos = static_cast<float>(eff_pos);
             float s, c;
             sincosf(pos * __ldg(&inv_freq[pair]), &s, &c);
             const __nv_bfloat16* q_row = q_b + (static_cast<size_t>(m0 + ml) * H + h) * kQkHeadDim;
@@ -2361,6 +2366,9 @@ void launch_mxfp8_linear_f32_out(
         return;
     }
 #if defined(__CUDACC__)
+    if (M <= 16 && try_launch_mxfp8_tc_bf16<float>(d_x, w_mx, nullptr, d_y_f32, M, N, K, stream)) {
+        return;
+    }
     if (M <= 16 && try_launch_mxfp8_qmma<float>(d_x, w_mx, nullptr, d_y_f32, M, N, K, ws, stream)) {
         return;
     }
@@ -2420,23 +2428,24 @@ void launch_mla_q_absorb_rope_mxfp8(
     __nv_bfloat16* d_q_nope_tmp,
     __nv_bfloat16* d_q_abs_tmp,
     cudaStream_t stream,
-    const int32_t* d_pos_ptr)
+    const int32_t* d_pos_ptr,
+    bool per_row_pos)
 {
     if (M == 1 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_small<<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
     } else if (M <= 4 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_batched<4><<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
     } else if (M <= 8 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_batched<8><<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
     } else if (M <= 16 && w_uk_mx.valid()) {
         k_mla_q_absorb_rope_mxfp8_batched<16><<<dim3(kKvLoraRank / 64, H, 1), 128, 0, stream>>>(
-            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr);
+            d_q_b, w_uk_mx.w_fp8, w_uk_mx.sc_raw, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset, d_pos_ptr, per_row_pos);
     } else {
         launch_mla_q_absorb_rope(d_q_b, d_w_uk_bf16, d_inv_freq, d_q_abs, d_q_pe, M, H, pos_offset,
-                                 cublas, d_q_nope_tmp, d_q_abs_tmp, stream, d_pos_ptr);
+                                 cublas, d_q_nope_tmp, d_q_abs_tmp, stream, d_pos_ptr, per_row_pos);
     }
 }
 

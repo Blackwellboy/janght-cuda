@@ -40,6 +40,8 @@ struct EngineConfig {
     bool        enable_cert_lm = true;  // 100% 0-ULP Certified INT8-g32 Target LM head (override: HY41_CERT_HEAD=0)
     size_t      engram_lru_mb  = 512;
     int         chat_cache_mb  = 0;    // memory per rank for the KV of earlier chats, so a chat that comes back is not read again (0 = off)
+    int         max_batch      = 1;    // Wave H4: continuous batching slots (1 = single-stream only; 2..16 allocates BatchPool)
+    int         batch_slot_ctx = 16384;// Wave H4: max context length per continuous-batching slot (<= max_seq_len)
     bool        profile_layers = false;
     comm::CommConfig comm_cfg;
 };
@@ -60,6 +62,7 @@ struct SamplingParams {
     float    frequency_penalty  = 0.0f;
     int32_t  thought_end = -1; // >= 0: the reply starts inside a thought, which this token ends. An EOS in there ends only the thought.
     std::function<bool()> cancel_prefill; // checked by rank 0 between completed chunks
+    std::function<bool()> should_yield;   // Wave H4: checked before next decode step to hand off solo stream to continuous batching
 };
 
 struct StepTiming {
@@ -75,6 +78,7 @@ struct StepTiming {
     double avg_accept_len    = 0.0;
     double prefill_tps       = 0.0;
     double decode_tps        = 0.0;
+    bool   yielded           = false;
 };
 
 struct LayerProfile {
@@ -179,6 +183,8 @@ public:
     int  rank() const noexcept { return cfg_.rank; }
     int  world_size() const noexcept { return cfg_.world_size; }
     int  max_seq_len() const noexcept { return cfg_.max_seq_len; } // longest prompt generate() takes
+    int  max_batch() const noexcept { return cfg_.max_batch; }
+    int  batch_slot_ctx() const noexcept { return cfg_.batch_slot_ctx; }
     bool has_dfly2() const noexcept { return weights_.dfly.present && cfg_.enable_dfly2; }
     const ModelWeights& weights() const noexcept { return weights_; }
     const comm::DirectComm& comm() const noexcept { return comm_; }
@@ -201,6 +207,24 @@ public:
     // Commit `retained` tokens (`1..verify_n`) from the last `record_rollback=true` forward,
     // rolling back KV/Indexer/Engram tail in O(1) GPU time!
     bool rollback_verify(int retained, int verify_n);
+
+    // Prefill prompt into active SeqState (full Wave H3 DP-Prefill + SavedChat + <0.5 ms Exact Replay!).
+    // Writes raw pre-penalty/pre-mask FP32 logits (when need_full_logits) OR greedy first token (when !need_full_logits).
+    bool prefill_prompt_into_active(
+        const std::vector<int32_t>& prompt_ids,
+        bool need_full_logits,
+        float* out_logits_f32_host,
+        int32_t* out_greedy_tok,
+        int* out_cached_tokens = nullptr,
+        double* out_prefill_ms = nullptr,
+        std::function<bool()> cancel_prefill = {});
+
+    // Wave H4: Zero-ULP Multi-Slot Continuous Batching API (100% CUDA-Graphed across TP=1/2/4!)
+    bool batch_copy_from_active(int slot_id);
+    bool batch_copy_to_active(int slot_id);
+    bool forward_batch_step(
+        const int32_t* slot_ids, const int32_t* tokens, int B,
+        float* out_logits_f32_host, int32_t* out_greedy_toks);
 
     // High-level generation (Rank 0 drives; ranks 1..TP-1 run `run_worker_loop()`).
     // Supports automatic prefix-cache reuse (exact Replay TTFT!) + DFly2.1 speculative decoding!
@@ -334,6 +358,14 @@ private:
         bool gather_all_hidden, bool need_full_logits,
         float* h_full_logits_out, int32_t* h_greedy_out,
         bool save_anchor = false);
+
+    // Wave H4: Multi-slot BatchPool copy & CUDA-Graphed 1-token batched decode step (0-ULP == M=1!)
+    bool batch_copy_from_active_impl(int slot_id);
+    bool batch_copy_to_active_impl(int slot_id);
+    bool execute_batch_step_impl(
+        const int32_t* slot_ids, const int32_t* tokens, int B,
+        bool need_full_logits, float* h_full_logits_out, int32_t* h_greedy_out,
+        bool allow_graph = true);
 
     bool sample_token_from_logits(
         const float* logits, int vocab,
