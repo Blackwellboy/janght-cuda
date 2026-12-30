@@ -2,6 +2,7 @@
 import http.client
 import json
 import socket
+import time
 
 from cpu_server import EOS, THINK_END, Server, run
 
@@ -28,6 +29,34 @@ def test_disconnect_while_thinking():
         code, raw = s.request("/v1/responses", {"input": "question"}, timeout=1.5)
         assert code == 200 and json.loads(raw)["output_text"] == "next"
         assert s.request("/v1/responses/" + rid)[0] == 404
+
+
+def test_cancelled_whole_reply_does_not_evict_a_saved_chat():
+    path = "/v1/responses"
+    saved = [THINK_END, *b"saved", EOS]
+    slow = [THINK_END, *b"writing " * 500, EOS]
+    with Server(saved, *([[EOS]] * 255), slow, [THINK_END, *b"again", EOS], delay_ms=2) as s:
+        first = s.post(path, {"input": "Remember this."})
+        for i in range(255):
+            s.post(path, {"input": str(i)})
+
+        # Wait for generation to start before closing the reader.
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=60)
+        try:
+            c.request("POST", path, json.dumps({"input": "Write a story.", "max_output_tokens": 4096}))
+            deadline = time.monotonic() + 60
+            while len(s.prompts_file.read_bytes().splitlines()) < 257:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        finally:
+            c.close()
+
+        # Another generation waits for the cancelled one, without adding to the store.
+        reply = s.post(path, {"input": "Write a story.", "store": False})
+        assert reply["output_text"] == "again"
+        code, raw = s.request(path + "/" + first["id"])
+        assert code == 200, (code, raw)
+        assert json.loads(raw) == first
 
 
 def test_reader_still_waiting():

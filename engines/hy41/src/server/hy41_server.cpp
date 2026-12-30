@@ -2312,7 +2312,7 @@ static void handle_client(int cfd, ServerState& st) {
         ParsedOutput parsed;
         bool in_think = thinking;
         engine_ok = generate([&](int32_t tid) -> bool {
-            if (client_gone(cfd)) return false;
+            if (client_gone(cfd)) { cancelled = true; return false; }
             if (tid == kEosTokId) return true;
             const auto piece = st.tok.decode_token(tid);
             if (!in_think) return stop_filter.feed(piece, parsed.content);
