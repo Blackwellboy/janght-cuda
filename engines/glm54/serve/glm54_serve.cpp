@@ -1449,8 +1449,9 @@ static std::string tool_call_text(const std::string& name, const std::string& ar
     V a;
     if (!json_fsm::detail::JsonParser(args).parse(a)) out += args;
     for (const auto& kv : a.obj) {
+        // The chat template uses the default JSON separators inside lists and objects.
         out += "<arg_key>" + kv.first + "</arg_key><arg_value>" +
-               (kv.second.kind == V::kString ? kv.second.sval : kv.second.to_canonical_json()) + "</arg_value>";
+               (kv.second.kind == V::kString ? kv.second.sval : kv.second.to_canonical_json(/*spaced=*/true)) + "</arg_value>";
     }
     return out + "</tool_call>";
 }
