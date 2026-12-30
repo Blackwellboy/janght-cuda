@@ -27,7 +27,7 @@ struct KvTag { int32_t pos, word; };
 static bool drafting = false;
 std::function<void(const int32_t*, int, float*, int)> target_logits;
 std::function<void(int, float*, int)> draft_logits;
-std::function<int32_t(int32_t)> draft_word;
+std::function<int32_t(int32_t)> draft_word, best_word;
 
 static bool inside(const void* p, size_t n) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -109,7 +109,10 @@ void launch_absorbed_flash_mla_fp8(const __nv_bfloat16*, const __nv_bfloat16*, c
 }
 
 void launch_local_argmax_f32(const float*, ArgmaxPair* out, int M, int, int, cudaStream_t) {
-    for (int m = 0; m < M && !words.empty(); ++m) out[m] = {1.0f, next_word(words[words.size() - M + m]), 0, 0};
+    for (int m = 0; m < M && !words.empty(); ++m) {
+        const int32_t last = words[words.size() - M + m];
+        out[m] = {1.0f, best_word ? best_word(last) : next_word(last), 0, 0};
+    }
 }
 
 // The drafter's INT4 layers put their input into a shared scratch first: M rows of K bytes, with a scale and a sum per 32 of them
