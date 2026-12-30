@@ -34,8 +34,12 @@ def test_reused_count():
                 whole = s.post(path, body)["usage"]
                 prompt = len(s.prompts_file.read_text().splitlines()[-1].split())
                 assert counts(whole) == (prompt, reused, 4), (path, whole)
-                last = [e for e in s.stream(path, dict(body, stream_options={"include_usage": True}))
-                        if "usage" in e or "usage" in e.get("response", {})][-1]
+                events = s.stream(path, dict(body, stream_options={"include_usage": True}))
+                if path == "/v1/messages":  # the first event comes before the reuse is known: same count to the end
+                    assert events[0]["message"]["usage"] == {"input_tokens": prompt, "output_tokens": 0}
+                    assert events[-2]["usage"] == {"input_tokens": prompt, "output_tokens": 4}
+                    continue
+                last = [e for e in events if "usage" in e or "usage" in e.get("response", {})][-1]
                 assert last.get("usage", last.get("response", {}).get("usage")) == whole, (path, last)
 
 

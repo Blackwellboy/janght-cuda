@@ -843,7 +843,8 @@ struct ResponseItems {
     }
 };
 
-// The prompt count includes the reused tokens in the OpenAI APIs, but not in Messages.
+// The prompt count includes the reused tokens in the OpenAI APIs, but not in Messages. A streamed
+// message gives its prompt count before the reuse is known, so there it stays the whole prompt.
 static std::string completion_usage(const StepTiming& tm) {
     return "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
            ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
@@ -2275,7 +2276,8 @@ static void handle_client(int cfd, ServerState& st) {
             const std::string stop_seq_json = stopped_by_seq ? ("\"" + json_escape(stop_filter.matched) + "\"") : "null";
             std::string end_ev = (message_tools ? blocks.data : block_stop()) +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" +
-                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json + "}," + message_usage(tm) + "}\n\n"
+                                 stop_reason + "\",\"stop_sequence\":" + stop_seq_json + "},\"usage\":{\"input_tokens\":" +
+                                 std::to_string(prompt_ids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
         } else if (response_tools) {
