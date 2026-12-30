@@ -3525,7 +3525,12 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         if (!ready_to_generate(cfd)) { ::close(cfd); return; }
         if (pr.stream) {
             SseTokenPacer pacer(cfd);
-            if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
+            std::string opening = shdr;
+            if (is_chat) {
+                opening += "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
+                           json_escape(model_name) + "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+            }
+            if (!pacer.send_immediate(opening)) { ::close(cfd); return; }
 
             ActivePrefillGuard prefill_guard(g_active_prefills);
             struct StreamCtx {
