@@ -842,7 +842,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string* err) {
                                 save_checkpoint_current(nullptr);
                             }
                             const int save_len = std::min(j->params.save_len, plen - 1);
-                            if (save_len > 0 && can_save && save_len - matched >= 64) {
+                            // The line also ends the live chat, so what counts is how much of this chat is saved, not how much is live.
+                            if (save_len >= matched && can_save && save_len - ckpt_match >= 64) {
                                 if (!read_in_pieces(*j, seq_len_, save_len, [&](int, int end) { read_to_s0(end, false); })) continue;
                                 if (comm_.is_distributed()) {
                                     SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
@@ -2320,7 +2321,8 @@ bool Ling33Engine::generate_solo(
         save_checkpoint_current(nullptr);
     }
     const int save_len = std::min(params.save_len, prompt_len - 1);
-    if (save_len > 0 && can_save && save_len - matched >= 64) {
+    // The line also ends the live chat, so what counts is how much of this chat is saved, not how much is live.
+    if (save_len >= matched && can_save && save_len - ckpt_match >= 64) {
         if (!read_pieces(save_len, false)) return false;
         if (comm_.is_distributed()) {
             SmallStepMsg msg{}; msg.op = kOpSaveCkpt;
