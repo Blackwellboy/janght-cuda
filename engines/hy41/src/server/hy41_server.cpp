@@ -1066,9 +1066,13 @@ public:
                 lk.lock();
             }
             if (job->check_stream) {
+                // The probe sends, and a slow reader can block it: never hold the lock meanwhile.
+                lk.unlock();
                 if (!client_stopped && sp.cancel_prefill()) job->cancel_req.store(true, std::memory_order_release);
+                lk.lock();
                 job->check_stream = false;
                 job->cv.notify_one();
+                continue; // tokens may have arrived
             }
             if (job->done) break;
         }

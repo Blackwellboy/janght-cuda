@@ -7,7 +7,7 @@ import socket
 import time
 from unittest import mock
 
-from cpu_server import EOS, THINK_END, TMP, Server, run
+from cpu_server import EOS, ROOT, THINK_END, TMP, Server, compile_cpp, run
 from test_concurrent_clients import send_only
 
 LOOK = {"type": "object", "properties": {}}
@@ -184,6 +184,32 @@ def test_reader_that_stops_reading_at_the_slot_limit():
         start = time.time()
         assert text_of(CHAT, s.post(CHAT, SHORT)) == "ok"
         assert time.time() - start < 10
+
+
+def test_slow_probe_of_a_waiting_reader():
+    # Asking whether the reader is still there may block for seconds. The others keep writing.
+    src = ROOT / "src/server"
+    probe = 'if (!send_sse(fd, http11, ":\\n\\n")) return true;'
+    server = (src / "hy41_server.cpp").read_text()
+    assert server.count(probe) == 1
+    slow = TMP / "slow_probe.cpp"
+    slow.write_text(server.replace(probe, "::sleep(5); " + probe))
+    binary = compile_cpp(TMP / "serve_slow_probe", "-I" + str(src), slow, src / "hy41_tokenizer.cpp",
+                         src / "hy41_image.cpp", ROOT / "tests/fake_engine.cpp")
+    with mock.patch.object(Server, "binary", binary), mock.patch.dict(os.environ, HY41_SSE_PACE_MS="0"), \
+            slots([*b"p" * 1000, EOS], [*b"x" * 160, EOS], delay_ms=2) as s, ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(s.post, CHAT, dict(SHORT, max_tokens=1200))
+        wait_for(lambda: s.prompts_file.stat().st_size)
+        with send_only(s.port, dict(LONG, stream=True)) as client, http.client.HTTPResponse(client) as response:
+            client.settimeout(20)
+            response.begin()
+            lines = [next(x for x in response if b'"content":"x' in x)]
+            client.shutdown(socket.SHUT_WR)
+            start = time.time()
+            assert text_of(CHAT, pending.result()) == "p" * 1000
+            assert time.time() - start < 4.5
+            lines += [x for x in response if x.startswith(b"data: {")]
+        assert text_of(CHAT, [json.loads(x[6:]) for x in lines]) == "x" * 160
 
 
 def test_whole_reply_the_client_left():
