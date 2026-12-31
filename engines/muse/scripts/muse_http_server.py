@@ -1901,7 +1901,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     for tc in tool_calls
                 ]
             limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
-            finish_reason = "tool_calls" if tool_calls else ("length" if limited else "stop")
+            finish_reason = "length" if limited else ("tool_calls" if tool_calls else "stop")
 
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
@@ -2035,7 +2035,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         pacer.flush()
 
         limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
-        finish_reason = "tool_calls" if has_tool_calls else ("length" if limited else "stop")
+        finish_reason = "length" if limited else ("tool_calls" if has_tool_calls else "stop")
         final_chunk: Dict[str, Any] = {
             "id": req_id,
             "object": "chat.completion.chunk",
@@ -2472,7 +2472,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             collect(parser.finish())
             full_text = "".join(text_parts)
             full_reason = "".join(reason_parts)
-            is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
+            is_incomplete = _hit_token_limit(parser, payload, stats, tok_count)
             status = "incomplete" if is_incomplete else "completed"
             resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_index)
             if store_flag:
@@ -2596,7 +2596,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         full_text = "".join(text_parts)
         full_reason = "".join(reason_parts)
 
-        is_incomplete = _hit_token_limit(parser, payload, stats, tok_count) and not tool_calls
+        is_incomplete = _hit_token_limit(parser, payload, stats, tok_count)
         status = "incomplete" if is_incomplete else "completed"
 
         def finish_reason_item() -> None:
@@ -2761,8 +2761,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             if not blocks:
                 blocks.append({"type": "text", "text": ""})
 
-            limited = _hit_token_limit(parser, payload, stats, tok_count)
-            stop_reason = "tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))
+            limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
+            stop_reason = "max_tokens" if limited else ("tool_use" if tool_calls else ("stop_sequence" if stopped_by_seq else "end_turn"))
             prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
             cached_n = int(stats.get("cached_tokens", 0))
             comp_n = int(stats.get("completion_tokens", tok_count))
@@ -2901,8 +2901,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         pacer.flush()
         close_block()
 
-        limited = _hit_token_limit(parser, payload, stats, tok_count)
-        stop_reason = "tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else ("max_tokens" if limited else "end_turn"))
+        limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
+        stop_reason = "max_tokens" if limited else ("tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else "end_turn"))
         prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
         cached_n = int(stats.get("cached_tokens", 0))
         comp_n = int(stats.get("completion_tokens", tok_count))

@@ -9,8 +9,8 @@ CUT = '<atem:invoke name="save"><atem:parameter name="text">a long unfinished fi
 
 
 class TestCutToolCall(AgentApiTestCase):
-    def texts_and_calls(self, value):
-        """All answer text in a reply or its events, and whether a tool call is in it."""
+    def answer_text(self, value):
+        """All answer text in a reply or its events."""
         texts = []
 
         def walk(v):
@@ -24,8 +24,7 @@ class TestCutToolCall(AgentApiTestCase):
                     walk(item)
 
         walk(value)
-        raw = json.dumps(value)
-        return "".join(texts), any(f'"type": "{t}"' in raw for t in ("function", "function_call", "tool_use"))
+        return "".join(texts)
 
     def test_inline_tag_boundaries(self):
         opening = "<atem:function_calls>"
@@ -59,17 +58,21 @@ class TestCutToolCall(AgentApiTestCase):
             "messages": dict(messages=messages, tools=[{"name": "save", "input_schema": schema}]),
         }
         opened = "<atem:function_calls>"
-        cases = [  # recipient, reply, has a finished call, text shown
-            ("save", opened + CUT, False, CUT),
-            ("save", opened + FULL + CUT, True, CUT),
-            ("save", '{"text": "a long unf', False, '{"text": "a long unf'),
-            ("save", opened + FULL, True, ""),
-            ("user", opened + FULL + "</atem:function_calls>", True, ""),
-            ("user", opened + CUT, False, CUT),
-            ("user", "Use <atem:example> or <atem:func", False, "Use <atem:example> or <atem:func"),
+        # Calls can also come in separate messages to the same recipient.
+        first = [*b" to=save", SPECIAL["<|message|>"], *(opened + FULL + "</atem:function_calls>").encode(),
+                 SPECIAL["<|eom|>"], SPECIAL["<|start|>"], *b"assistant"]
+        cases = [  # recipient, reply, has a finished call, text shown, previous message
+            ("save", opened + CUT, False, CUT, []),
+            ("save", opened + FULL + CUT, True, CUT, []),
+            ("save", '{"text": "a long unf', False, '{"text": "a long unf', []),
+            ("save", opened + FULL, True, "", []),
+            ("user", opened + FULL + "</atem:function_calls>", True, "", []),
+            ("user", opened + CUT, False, CUT, []),
+            ("user", "Use <atem:example> or <atem:func", False, "Use <atem:example> or <atem:func", []),
+            ("save", opened + CUT, True, CUT, first),
         ]
-        for recipient, reply, has_call, shown in cases:
-            self.TOKENS = [*f" to={recipient}".encode(), SPECIAL["<|message|>"], *reply.encode()]
+        for recipient, reply, has_call, shown, prefix in cases:
+            self.TOKENS = prefix + [*f" to={recipient}".encode(), SPECIAL["<|message|>"], *reply.encode()]
             if reply.endswith("</atem:function_calls>"):
                 self.TOKENS.append(SPECIAL["<|eot|>"])
             for route, request in routes.items():
@@ -80,13 +83,34 @@ class TestCutToolCall(AgentApiTestCase):
                                                    {**request, "stream": stream, limit: len(self.TOKENS)})
                         self.assertEqual(status, 200, raw)
                         got = [e for _, e in self.sse_events(raw)] if stream else json.loads(raw)
-                        text, call = self.texts_and_calls(got)
-                        self.assertEqual(call, has_call, raw)
+                        text = self.answer_text(got)
                         self.assertIn(shown, text)
                         if not shown:
                             self.assertNotIn("atem", text)
-                        if not has_call:
-                            self.assertRegex(raw, '"(length|incomplete|max_tokens)"')
+                        cut = self.TOKENS[-1] != SPECIAL["<|eot|>"]
+                        if route == "chat/completions":
+                            rows = [e["choices"][0]["delta"] for e in got] if stream else [got["choices"][0]["message"]]
+                            args = [json.loads(c["function"]["arguments"]) for r in rows for c in r.get("tool_calls", [])]
+                            reason = (got[-1] if stream else got)["choices"][0]["finish_reason"]
+                            self.assertEqual(reason, "length" if cut else "tool_calls")
+                        elif route == "responses":
+                            response = got[-1]["response"] if stream else got
+                            args = [json.loads(i["arguments"]) for i in response["output"] if i["type"] == "function_call"]
+                            self.assertEqual(response["status"], "incomplete" if cut else "completed")
+                            if cut:
+                                self.assertEqual(response["incomplete_details"]["reason"], "max_output_tokens")
+                            if stream:
+                                self.assertEqual(got[-1]["type"], "response." + response["status"])
+                        else:
+                            if stream:
+                                args = [json.loads(e["delta"]["partial_json"]) for e in got
+                                        if "partial_json" in e.get("delta", {})]
+                                reason = got[-2]["delta"]["stop_reason"]
+                            else:
+                                args = [b["input"] for b in got["content"] if b["type"] == "tool_use"]
+                                reason = got["stop_reason"]
+                            self.assertEqual(reason, "max_tokens" if cut else "tool_use")
+                        self.assertEqual(args, [{"text": "one"}] if has_call else [])
 
 
 if __name__ == "__main__":
