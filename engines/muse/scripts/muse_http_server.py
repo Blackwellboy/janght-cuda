@@ -1531,6 +1531,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
     def _begin_sse(self) -> None:
         self._streaming = True
+        path = urllib.parse.urlsplit(self.path).path
+        self._response_sequence = itertools.count() if path == "/v1/responses" else None
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1550,6 +1552,8 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             if isinstance(data_obj, str):
                 out += f"data: {data_obj}\n\n"
             else:
+                if self._response_sequence is not None:
+                    data_obj = {**data_obj, "sequence_number": next(self._response_sequence)}
                 out += f"data: {json.dumps(data_obj, ensure_ascii=False, separators=(',', ':'))}\n\n"
             data = out.encode("utf-8")
             if self.request_version == "HTTP/1.1":
