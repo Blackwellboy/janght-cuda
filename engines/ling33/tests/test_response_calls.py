@@ -63,6 +63,46 @@ def test_response_calls():
             assert "<tools>" not in s.prompts()[-1]
 
 
+def test_message_needs_answer_text():
+    thought = b"check the sum"
+    reply = [*thought, *b" twice", THINK_END, *b"Done", EOS]
+    for tokens, options, status, text in [
+            (reply, {"max_output_tokens": len(thought)}, "incomplete", ""),
+            (reply, {"max_output_tokens": len(reply) - 3}, "incomplete", "Do"),
+            (reply, {}, "completed", "Done"),
+            ([THINK_END, *b"\n\nDone", EOS], {"max_output_tokens": 3}, "incomplete", "\n\n"),
+            ([EOS], {}, "completed", "")]:
+        with server(tokens, tokens, *[[EOS]] * 4) as s:
+            body = dict(input="Check", **options)
+            whole = s.request(ROUTE, body)
+            events = s.request(ROUTE, dict(body, stream=True))
+            final = events[-1]["response"]
+            items = final["output"]
+            assert [len(whole["output"]), len(items)] == [int(bool(text))] * 2
+            assert events[-1]["type"] == "response." + status
+            added = [(e["output_index"], e["item"]["id"]) for e in events if e["type"] == "response.output_item.added"]
+            done = [(e["output_index"], e["item"]) for e in events if e["type"] == "response.output_item.done"]
+            assert added == [(i, item["id"]) for i, item in enumerate(items)]
+            assert done == list(enumerate(items))
+            assert "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta") == text
+            for result in (whole, final):
+                assert result["status"] == status and thought.decode() not in json.dumps(result)
+                assert s.request(ROUTE + "/" + result["id"]) == result
+                if text:
+                    item, = result["output"]
+                    assert item == dict(items[0], id="msg_" + result["id"] + "_0")
+                    assert item["status"] == status and item["content"][0]["text"] == text
+                    continue
+                follow = dict(input="Continue", previous_response_id=result["id"])
+                s.request(ROUTE, dict(follow, chat_template_kwargs={"preserve_thinking": False}))
+                s.request(ROUTE, follow)
+                short, kept = s.prompts()[-2:]
+                assert short.count("<role>ASSISTANT</role>") == 1
+                present = int(status == "incomplete")
+                assert kept.count("<role>ASSISTANT</role>") == 1 + present
+                assert kept.count(thought.decode()) == present
+
+
 def test_replay_incomplete_call():
     first = dict(type="function_call", name="add", call_id="a", status="completed", arguments='{"id":"123"}')
     second = dict(first, call_id="b", arguments='{"id":"456"}')
@@ -186,6 +226,7 @@ def test_add_string_labels():
 
 if __name__ == "__main__":
     test_response_calls()
+    test_message_needs_answer_text()
     test_replay_incomplete_call()
     test_add_string_labels()
     test_saved_thinking_with_tools()

@@ -56,16 +56,8 @@ constexpr int kClientTimeoutSec = 30; // no bytes read or accepted by the client
 
 struct StoredResponse {
     std::string id;
-    std::string model;
-    int64_t created_at = 0;
     std::vector<Tokenizer::ChatMessage> history;
     std::string serialized;
-    std::string output_text;
-    std::string reasoning_text;
-    std::string status = "completed";
-    int prompt_tokens = 0;
-    int cached_tokens = 0;
-    int completion_tokens = 0;
     size_t bytes = 0;
 };
 
@@ -161,8 +153,7 @@ static size_t g_response_bytes = 0;
 static void save_response(const std::string& id, StoredResponse r) {
     r.id = id;
     constexpr size_t max_bytes = 32 * 1024 * 1024;
-    r.bytes = sizeof(r) + r.id.size() + r.model.size() + r.serialized.size() +
-              r.output_text.size() + r.reasoning_text.size() + r.status.size() +
+    r.bytes = sizeof(r) + r.id.size() + r.serialized.size() +
               r.history.capacity() * sizeof(Tokenizer::ChatMessage);
     for (const auto& m : r.history) {
         r.bytes += m.role.size() + m.content.size() + m.reasoning_content.size() +
@@ -909,11 +900,6 @@ struct ResponseItems {
         }
         if (text.empty()) return;
         if (stream) delta(text.substr(sent));
-        finish_text(text, cut);
-    }
-
-    void finish_text(const std::string& text, bool cut) {
-        if (stream && !sent) start_text(); // An empty plain reply still has a message.
         const auto escaped = json_escape_str(text);
         const auto part = "{\"type\":\"output_text\",\"text\":\"" + escaped + "\",\"annotations\":[]}";
         event("output_text.done", text_ref() + ",\"logprobs\":[],\"text\":\"" + escaped + "\"");
@@ -979,19 +965,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             send_http(fd, 200, "OK", "application/json", "{\"id\":\"" + json_escape_str(rid) + "\",\"deleted\":true}");
             ::close(fd); return;
         }
-        const auto& r = *saved;
-        if (!r.serialized.empty()) {
-            send_http(fd, 200, "OK", "application/json", r.serialized);
-            ::close(fd); return;
-        }
-        std::string inc = (r.status == "incomplete") ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
-        std::string resp = "{\"id\":\"" + json_escape_str(r.id) + "\",\"object\":\"response\",\"status\":\"" +
-                           json_escape_str(r.status) + "\"" + inc + ",\"model\":\"" +
-                           json_escape_str(r.model) + "\",\"created_at\":" + std::to_string(r.created_at) +
-                           ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                           json_escape_str(r.output_text) + "\"}]}]," +
-                           response_usage(r.prompt_tokens, r.cached_tokens, r.completion_tokens) + "}";
-        send_http(fd, 200, "OK", "application/json", resp);
+        send_http(fd, 200, "OK", "application/json", saved->serialized);
         ::close(fd); return;
     }
 
@@ -1477,7 +1451,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
     ResponseItems items(req_id, stream);
     std::string head;
-    if (is_responses && (chat_tools || stream)) {
+    if (is_responses) {
         head = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"created_at\":" +
             std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
             "\",\"tools\":" + (chat_tools ? req.find("tools")->to_json_literal() : "[]") + ",\"status\":\"";
@@ -1486,9 +1460,14 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         items.event("in_progress", started);
     }
 
-    if (is_responses && chat_tools) {
-        if (!generate_items(items)) { ::close(fd); return; }
-        const bool cut = cut_by_limit();
+    auto finish_response = [&](bool cut) {
+        std::string content;
+        if (!chat_tools) {
+            // Use the same boundary as the stream. Even a leading newline can have opened an item.
+            items.reasoning = full_raw.substr(0, content_start);
+            content = full_raw.substr(items.reasoning.size());
+            items.text(content, false, cut);
+        }
         const std::string status = cut ? "incomplete" : "completed";
         const auto response = head + status + "\",\"incomplete_details\":" +
             (cut ? "{\"reason\":\"max_output_tokens\"}" : "null") + ",\"output\":[" + items.output +
@@ -1500,7 +1479,9 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             // The public items omit the thought that belongs to this assistant turn.
             JsonValue output;
             const size_t earlier = saved.history.size();
-            if (parse_json("[" + items.output + "]", output))
+            if (!content.empty())
+                saved.history.push_back({"assistant", std::move(content), "", ""});
+            else if (chat_tools && parse_json("[" + items.output + "]", output))
                 for (const auto& item : output.arr_val) append_history(saved.history, item, false);
             // A stop or token limit can end the thought before the first public item.
             if (items.output.empty() && !items.reasoning.empty())
@@ -1516,6 +1497,10 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             items.event(status, "\"response\":" + response);
             sse.send(items.events, true);
         } else send_json(response);
+    };
+
+    if (is_responses && chat_tools) {
+        if (generate_items(items)) finish_response(cut_by_limit());
         ::close(fd); return;
     }
 
@@ -1627,22 +1612,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             sse.send(end_ev, true);
         } else if (is_responses) {
-            std::string rc, ct; std::vector<ParsedToolCall> tcs;
-            parse_think_and_tools(full_raw, content_start, false, rc, ct, tcs);
-            const std::string st_str = cut_by_len ? "incomplete" : "completed";
-            const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
-            items.finish_text(ct, cut_by_len);
-            const auto response = head + st_str + "\"" + inc_j + ",\"output\":[" + items.output +
-                "]," + response_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
-            if (store_resp) {
-                StoredResponse sr;
-                sr.serialized = response;
-                sr.history = std::move(history_msgs);
-                sr.history.push_back({"assistant", ct, rc, "", {}, "", true, !rc.empty()});
-                save_response(req_id, std::move(sr));
-            }
-            items.event(st_str, "\"response\":" + response);
-            sse.send(items.events, true);
+            finish_response(cut_by_len);
         } else {
             for (size_t i = 0; i < tools.size(); ++i) {
                 const auto& tc = tools[i];
@@ -1691,33 +1661,15 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
 
         const bool cut_by_len = cut_by_limit();
         full_raw.resize(finished_utf8_size(full_raw));
+        if (is_responses) {
+            finish_response(cut_by_len);
+            ::close(fd); return;
+        }
         std::string reasoning, content;
         // Real calls were read as they came. Without tools, call markup is the model's own text.
         parse_think_and_tools(full_raw, content_start, false, reasoning, content, tools);
 
-        if (is_responses) {
-            const std::string st_str = cut_by_len ? "incomplete" : "completed";
-            const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
-            const int64_t now_ts = std::time(nullptr);
-            if (store_resp) {
-                StoredResponse sr;
-                sr.model = cfg.model_name; sr.created_at = now_ts;
-                sr.history = history_msgs;
-                sr.history.push_back({"assistant", content, reasoning, "", {}, "", true, !reasoning.empty()});
-                sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
-                sr.prompt_tokens = static_cast<int>(pids.size());
-                sr.cached_tokens = tm.cached_tokens;
-                sr.completion_tokens = static_cast<int>(out_ids.size());
-                save_response(req_id, std::move(sr));
-            }
-
-            std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"status\":\"" + st_str + "\"" + inc_j +
-                               ",\"model\":\"" + json_escape_str(cfg.model_name) + "\",\"created_at\":" + std::to_string(now_ts) +
-                               ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                               json_escape_str(content) + "\"}]}]," +
-                               response_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
-            send_json(resp);
-        } else if (is_anthropic) {
+        if (is_anthropic) {
             std::string stop_r = !tools.empty() ? "tool_use" : (cut_by_len ? "max_tokens" : (!matched_stop.empty() ? "stop_sequence" : "end_turn"));
             std::string ss_j = matched_stop.empty() ? "null" : ("\"" + json_escape_str(matched_stop) + "\"");
             std::string cblocks = "[";
