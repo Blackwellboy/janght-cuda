@@ -1145,8 +1145,12 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     }
 
     // Build messages list for /v1/chat/completions, /v1/responses, /v1/messages
-    const bool count_tokens = path == "/v1/messages/count_tokens";
-    const bool is_anthropic = count_tokens || path == "/v1/messages";
+    std::string_view messages_path = path;
+    constexpr std::string_view prefix = "/anthropic";
+    if (messages_path.substr(0, prefix.size()) == prefix) messages_path.remove_prefix(prefix.size());
+    if (!messages_path.empty() && messages_path.back() == '/') messages_path.remove_suffix(1);
+    const bool count_tokens = messages_path == "/v1/messages/count_tokens";
+    const bool is_anthropic = count_tokens || messages_path == "/v1/messages";
     const bool is_responses = (path == "/v1/responses");
     const bool store_resp   = !(req.find("store") && req.find("store")->is_bool() && !req.find("store")->bool_val);
     std::vector<Tokenizer::ChatMessage> msgs;
