@@ -1368,7 +1368,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             call_text = pending_call.size();
         } else {
             append_piece(pending_call, tok.decode_token(id), stop_strs, matched_stop, call_text);
-            if (!matched_stop.empty()) pending_call.clear(); // an unfinished call is not reported
+            if (!matched_stop.empty()) return true; // keep the prefix as text, just like a token limit
         }
         if (call_end.scan(pending_call) == std::string::npos) return true;
         if (id == kToolCallCloseId) {
