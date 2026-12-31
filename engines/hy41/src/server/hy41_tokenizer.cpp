@@ -579,6 +579,22 @@ static void render_calls(const std::string& raw, std::string& s, std::vector<std
     s += "</tool_calls:opensource>";
 }
 
+std::vector<size_t> tool_result_order(const std::vector<ChatMessage>& messages, size_t first, size_t end,
+                                      const std::vector<std::string>& ids) {
+    if (end - first < 2 || ids.size() != end - first) return {};
+    std::unordered_map<std::string, size_t> by_id;
+    for (size_t i = first; i < end; ++i)
+        if (!by_id.emplace(messages[i].tool_call_id, i).second) return {};
+    std::vector<size_t> order;
+    for (const auto& id : ids) {
+        auto it = by_id.find(id);
+        if (id.empty() || it == by_id.end()) return {};
+        order.push_back(it->second);
+        by_id.erase(it);
+    }
+    return order;
+}
+
 std::string Hy41Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     const std::string& reasoning_effort,
@@ -661,20 +677,10 @@ std::string Hy41Tokenizer::apply_chat_template(
             // unambiguous match with the call IDs of the assistant messages before it.
             size_t end = idx + 1;
             while (end < messages.size() && messages[end].role == "tool") ++end;
-            std::unordered_map<std::string, size_t> by_id;
-            bool match = ids.size() == end - idx;
-            for (size_t i = idx; match && i < end; ++i)
-                match = by_id.emplace(messages[i].tool_call_id, i).second;
-            std::vector<size_t> order;
-            if (match) for (const auto& id : ids) {
-                auto it = by_id.find(id);
-                if (id.empty() || it == by_id.end()) { match = false; break; }
-                order.push_back(it->second);
-                by_id.erase(it);
-            }
+            const auto order = tool_result_order(messages, idx, end, ids);
             s += hy_start + "tool" + hy_mid;
             for (size_t i = idx; i < end; ++i)
-                s += tr_b + messages[match ? order[i - idx] : i].content + tr_e;
+                s += tr_b + messages[order.empty() ? i : order[i - idx]].content + tr_e;
             s += hy_end;
             ids.clear();
             idx = end - 1;

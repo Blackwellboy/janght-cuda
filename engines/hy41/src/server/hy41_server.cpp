@@ -439,12 +439,72 @@ static std::vector<ChatMessage> extract_messages(
     if (!find_json_key(body, "messages", p) || body[p] != '[') return msgs;
     int img_counter = 0;
     std::string img_err;
+    // Decode pictures only once the template order of the results is known.
+    std::vector<size_t> results;
+    std::vector<std::string> ids;
+    auto finish_results = [&] {
+        if (results.empty()) return;
+        const size_t first = msgs.size() - results.size();
+        const auto order = tool_result_order(msgs, first, msgs.size(), ids);
+        for (size_t i = first; i < msgs.size(); ++i) {
+            const size_t j = order.empty() ? i : order[i - first];
+            extract_json_content_vl(body, "content", msgs[j].content, out_images, img_counter,
+                                    img_err, results[j - first], "", true);
+        }
+        results.clear();
+        ids.clear();
+    };
     for_json_array(body, p, [&](size_t obj) {
         if (!img_err.empty()) return;
         ChatMessage m;
         extract_json_string(body, "role", m.role, obj);
+        if (m.role == "tool") {
+            if (!extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
+                extract_json_string(body, "id", m.tool_call_id, obj);
+            msgs.push_back(std::move(m));
+            results.push_back(obj);
+            return;
+        }
+        auto add_call = [&](size_t call) {
+            append_call(m, body, call);
+            std::string id;
+            if (!extract_json_string(body, "call_id", id, call)) extract_json_string(body, "id", id, call);
+            if (id.empty()) extract_json_string(body, "tool_call_id", id, call);
+            ids.push_back(std::move(id));
+        };
+        if (m.role == "assistant") finish_results();
+        size_t calls = obj;
+        if (m.role == "assistant" && find_json_key(body, "tool_calls", calls) && body[calls] == '[')
+            for_json_array(body, calls, add_call);
+
+        // Messages can mix tool blocks with text. Keep the user's text after
+        // the results, without inventing an empty user turn for results alone.
+        std::string reasoning;
+        const size_t before = msgs.size();
+        size_t parts = obj;
+        if (find_json_key(body, "content", parts) && body[parts] == '[') {
+            for_json_array(body, parts, [&](size_t part) {
+                std::string type;
+                extract_json_string(body, "type", type, part);
+                if (m.role == "assistant" && type == "thinking") {
+                    std::string text;
+                    if (extract_json_string(body, "thinking", text, part)) reasoning += text;
+                }
+                if (m.role == "assistant" && type == "tool_use") add_call(part);
+                if (m.role == "user" && type == "tool_result") {
+                    ChatMessage result;
+                    result.role = "tool";
+                    extract_json_string(body, "tool_use_id", result.tool_call_id, part);
+                    results.push_back(part);
+                    msgs.push_back(std::move(result));
+                }
+            });
+        }
+        finish_results();
+        if (m.role != "assistant") ids.clear();
         const size_t imgs_before = out_images ? out_images->size() : 0;
-        extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, obj, "", m.role == "tool");
+        extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, obj);
+        if (msgs.size() != before && m.content.empty()) return;
         if (img_err.empty() && out_images && out_images->size() > imgs_before &&
             (m.role == "system" || m.role == "developer")) {
             img_err = "System message cannot contain images.";
@@ -457,40 +517,11 @@ static std::vector<ChatMessage> extract_messages(
             extract_json_string(body, "thinking", m.reasoning_content, obj);
             if (m.reasoning_content.empty()) extract_json_string(body, "reasoning", m.reasoning_content, obj);
         }
-        if (m.role == "tool" && !extract_json_string(body, "tool_call_id", m.tool_call_id, obj))
-            extract_json_string(body, "id", m.tool_call_id, obj);
-        size_t calls = obj;
-        if (m.role == "assistant" && find_json_key(body, "tool_calls", calls) && body[calls] == '[')
-            for_json_array(body, calls, [&](size_t call) { append_call(m, body, call); });
-
-        // Messages can mix tool blocks with text. Keep the user's text after
-        // the results, without inventing an empty user turn for results alone.
-        std::string reasoning;
-        size_t parts = obj;
-        if (find_json_key(body, "content", parts) && body[parts] == '[') {
-            const size_t before = msgs.size();
-            for_json_array(body, parts, [&](size_t part) {
-                std::string type;
-                extract_json_string(body, "type", type, part);
-                if (m.role == "assistant" && type == "thinking") {
-                    std::string text;
-                    if (extract_json_string(body, "thinking", text, part)) reasoning += text;
-                }
-                if (m.role == "assistant" && type == "tool_use") append_call(m, body, part);
-                if (m.role == "user" && type == "tool_result") {
-                    ChatMessage result;
-                    result.role = "tool";
-                    extract_json_string(body, "tool_use_id", result.tool_call_id, part);
-                    extract_json_text(body, "content", result.content, part, "", true);
-                    msgs.push_back(std::move(result));
-                }
-            });
-            if (msgs.size() != before && m.content.empty()) return;
-        }
         if (!given && !reasoning.empty()) m.reasoning_content = std::move(reasoning);
         if (m.role == "developer") m.role = "system"; // OpenAI's newer name for it
         if (!m.role.empty()) msgs.push_back(std::move(m));
     });
+    finish_results();
     if (out_img_err && !img_err.empty()) *out_img_err = std::move(img_err);
     return msgs;
 }
