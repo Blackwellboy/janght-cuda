@@ -10,6 +10,7 @@
 // ============================================================================
 
 #include "hy41_pack_layout.h"
+#include "hy41_json_fsm.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -797,11 +798,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // A reused output directory must not give new weights the previous tokenizer.
-    std::string tokenizer = read_whole_file(model_dir + "/tokenizer.json");
-    if (tokenizer.empty() && ::access((out_dir + "/tokenizer.json").c_str(), F_OK) == 0) {
-        std::fprintf(stderr, "[hy41_pack] ERROR: no source tokenizer.json to replace the one in %s. Use a fresh output directory or supply the tokenizer.\n", out_dir.c_str());
-        return 1;
+    // Validate the exact bytes we will copy, before opening any rank for writing.
+    const std::string tok_path = model_dir + "/tokenizer.json";
+    std::string tokenizer;
+    struct stat tok_stat{};
+    if (::lstat(tok_path.c_str(), &tok_stat) != 0 && errno == ENOENT) {
+        // A separate --tokenizer is fine, but never silently reuse an old one.
+        if (::lstat((out_dir + "/tokenizer.json").c_str(), &tok_stat) == 0 || errno != ENOENT) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: no source tokenizer.json to replace the one in %s. "
+                                 "Use a fresh output directory or supply the tokenizer.\n", out_dir.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[hy41_pack] WARNING: no tokenizer.json in %s: hy41_serve will need --tokenizer\n", model_dir.c_str());
+    } else {
+        tokenizer = read_whole_file(tok_path);
+        json_fsm::JsonValue root;
+        const auto* model = json_fsm::parse_json(tokenizer, root) ? root.find("model") : nullptr;
+        const auto* vocab = model ? model->find("vocab") : nullptr;
+        if (!vocab || !vocab->is_object() || vocab->obj_val.empty()) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: unreadable or incomplete %s/tokenizer.json. "
+                                 "Supply the full tokenizer with model.vocab before packing.\n", model_dir.c_str());
+            return 1;
+        }
     }
 
     std::unordered_map<std::string, std::string> weight_map;
@@ -1488,11 +1506,7 @@ int main(int argc, char** argv) {
     for (const char* fname : {"tokenizer.json", "config.json", "chat_template.jinja", "tokenizer_config.json"}) {
         const std::string dst = out_dir + "/" + fname;
         std::string src = std::strcmp(fname, "tokenizer.json") == 0 ? std::move(tokenizer) : read_whole_file(model_dir + "/" + fname);
-        if (src.empty()) {
-            if (std::strcmp(fname, "tokenizer.json") == 0)
-                std::fprintf(stderr, "[hy41_pack] WARNING: no tokenizer.json in %s: hy41_serve will need --tokenizer\n", model_dir.c_str());
-            continue;
-        }
+        if (src.empty()) continue;
         // Packing in place or through a link must never truncate the source.
         struct stat a{}, b{};
         if (::stat((model_dir + "/" + fname).c_str(), &a) == 0 && ::stat(dst.c_str(), &b) == 0 &&

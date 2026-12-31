@@ -32,6 +32,7 @@ def test_dfly2():
         (d / "hy41_config.h").write_text(cfg)
         subprocess.run(["g++", "-std=c++17", "-pthread", "-I", d, "-I", ROOT / "include",
                         ROOT / "src/packer/hy41_pack.cpp", "-o", d / "pack"], check=True)
+        (d / "tokenizer.json").write_text('{"model":{"vocab":{"a":0}}}')
         (d / "config.json").write_text(json.dumps({
             "engram_layer_head_vocab_sizes": {str(i): [101] * 16 for i in (2, 12, 22, 32)}}))
         main = {}
