@@ -3,9 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+import time
 from unittest import mock
 
-from cpu_server import EOS, THINK_END, Server, run
+from cpu_server import EOS, THINK_END, TMP, Server, run
+from test_concurrent_clients import send_only
 
 LOOK = {"type": "object", "properties": {}}
 ROUTES = {
@@ -15,6 +17,10 @@ ROUTES = {
     "/v1/responses": ({"input": "Count."}, {"type": "function", "name": "look", "parameters": LOOK}),
 }
 COUNT = b"one two three four five six"
+CHAT = "/v1/chat/completions"
+SHORT = dict(messages=[dict(role="user", content="Briefly.")], reasoning_effort="no_think")
+LONG = dict(SHORT, messages=[dict(role="user", content="x" * 16250)])  # 79 tokens left
+STEPS = TMP / "steps"
 
 
 def text_of(path, value):
@@ -50,6 +56,99 @@ def test_stop_text():
                     replies = [send(path, body), *pool.map(lambda _: send(path, body), range(3))]
                     for r in replies:
                         assert text_of(path, r) == "one two three four", (path, stream, "tools" in body, r)
+
+
+def wait_for(check):
+    for _ in range(1000):
+        if check():
+            return
+        time.sleep(.002)
+    raise AssertionError("request did not reach the expected step")
+
+
+def test_prompt_fits_but_reply_needs_more_room():
+    answer = COUNT * 6
+    with slots([*answer, EOS], delay_ms=2) as s, ThreadPoolExecutor(2) as pool:
+        solo = s.post(CHAT, LONG)
+        n = solo["usage"]["prompt_tokens"]
+        assert n + 2 < 16384 < n + len(answer)
+        assert text_of(CHAT, solo) == answer.decode()
+        for first, second in [(LONG, SHORT), (SHORT, LONG)]:
+            s.prompts_file.write_text("")
+            pending = pool.submit(s.stream, CHAT, first)
+            wait_for(lambda: s.prompts_file.stat().st_size)
+            assert not pending.done()
+            whole = s.post(CHAT, second)
+            events = pending.result()
+            prompts = s.prompts_file.read_text().splitlines()
+            assert len(prompts) == 2
+            for reply, prompt in zip((events, whole), prompts):
+                text = text_of(CHAT, reply)
+                assert text == answer.decode(), (len(text), len(answer))
+                last = reply[-1] if isinstance(reply, list) else reply
+                assert last["choices"][0]["finish_reason"] == "stop"
+                assert last["usage"]["prompt_tokens"] == len(prompt.split())
+                assert last["usage"]["completion_tokens"] == len(answer) + 1
+
+
+def test_shared_steps_and_two_full_slots():
+    # Widths of real batch steps, with a zero for each restore into the full context.
+    for ask in (dict(SHORT, max_tokens=32000), dict(SHORT, max_tokens=-1), LONG):
+        STEPS.write_text("")
+        first, second = b"a" * 120, b"b" * 99
+        with mock.patch.dict(os.environ, FAKE_STEPS=str(STEPS)), \
+                slots([*first, EOS], [*second, EOS], delay_ms=3) as s, ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(s.stream, CHAT, ask)
+            wait_for(lambda: s.prompts_file.stat().st_size)
+            whole = s.post(CHAT, ask)
+            assert text_of(CHAT, whole) == second.decode()
+            assert text_of(CHAT, pending.result()) == first.decode()
+            steps = STEPS.read_text().split()
+            assert steps.count("2") > 0, "the replies never shared a batch step"
+            assert steps.count("0") == (2 if ask is LONG else 0)
+
+
+def test_thought_and_stop_across_slot_limit():
+    # Both slots fill. The first end token should close the thought. In the
+    # other reply, EN fits in the slot, and D is the first token after it.
+    thought = [*b"r" * 100, EOS, *b"ok", EOS]
+    stopped = [*b"x" * 77, *b"ENDignored", EOS]
+    with slots(thought, stopped, delay_ms=3) as s, ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(s.stream, CHAT, dict(LONG, reasoning_effort="high"))
+        wait_for(lambda: s.prompts_file.stat().st_size)
+        whole = s.post(CHAT, dict(LONG, stop=["END"]))
+        events = pending.result()
+        assert "".join(e["choices"][0]["delta"].get("reasoning_content", "") for e in events) == "r" * 100
+        assert text_of(CHAT, events) == "ok"
+        assert text_of(CHAT, whole) == "x" * 77
+        for last, count in ((events[-1], 104), (whole, 80)):
+            assert last["choices"][0]["finish_reason"] == "stop"
+            assert last["usage"]["completion_tokens"] == count
+
+
+def test_disconnect_at_slot_limit():
+    # The other chat keeps decoding while the reader closes at the last slot token.
+    STEPS.write_text("")
+    peer = b"p" * 240
+    with mock.patch.dict(os.environ, FAKE_STEPS=str(STEPS), HY41_SSE_PACE_MS="0"), \
+            slots([*peer, EOS], [*b"x" * 160, EOS], [*b"ok", EOS], delay_ms=2) as s, ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(s.post, CHAT, SHORT)
+        wait_for(lambda: s.prompts_file.stat().st_size)
+        with send_only(s.port, dict(LONG, stream=True)) as client, http.client.HTTPResponse(client) as response:
+            client.settimeout(10)
+            response.begin()
+            text = ""
+            for line in response:
+                if line.startswith(b"data: {"):
+                    text += json.loads(line[6:])["choices"][0]["delta"].get("content", "")
+                    if len(text) == 79:
+                        break
+            assert text == "x" * 79 and not pending.done()
+        assert text_of(CHAT, pending.result()) == peer.decode()
+        assert text_of(CHAT, s.post(CHAT, SHORT)) == "ok"
+        steps = STEPS.read_text().split()
+        assert steps.count("2") == 78 and "1" in steps
+        assert "0" not in steps
 
 
 def test_whole_reply_the_client_left():

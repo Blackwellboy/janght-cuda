@@ -66,9 +66,24 @@ bool Hy41Engine::prefill_prompt_into_active(const std::vector<int32_t>& prompt, 
     return true;
 }
 bool Hy41Engine::batch_copy_from_active(int slot) { slots[slot] = active; return true; }
-bool Hy41Engine::batch_copy_to_active(int) { return false; }
+static void log_step(int width) {
+    if (const char* path = std::getenv("FAKE_STEPS")) std::ofstream(path, std::ios::app) << width << '\n';
+}
+bool Hy41Engine::batch_copy_to_active(int slot) {
+    log_step(0);  // switching to the full context
+    active = std::move(slots.at(slot));
+    return true;
+}
+bool Hy41Engine::forward_tokens(const int32_t*, int n, int, float*, bool, int32_t* out, bool, bool) {
+    if (n != 1 || !out) return false;
+    wait_a_token();
+    *out = active.empty() ? kEosTokId : active.front();
+    if (!active.empty()) active.erase(active.begin());
+    return true;
+}
 bool Hy41Engine::forward_batch_step(const int32_t* ids, const int32_t*, int n, float*, int32_t* out) {
     wait_a_token();
+    log_step(n);
     for (int i = 0; i < n; ++i) {
         auto& left = slots[ids[i]];
         out[i] = left.empty() ? kEosTokId : left.front();

@@ -1048,7 +1048,7 @@ public:
         bool client_stopped = false;
         std::unique_lock<std::mutex> lk(job->mu);
         for (;;) {
-            job->cv.wait(lk, [&]() { return !job->pending_toks.empty() || job->done; });
+            job->cv.wait(lk, [&]() { return !job->pending_toks.empty() || job->check_stream || job->done; });
             while (!job->pending_toks.empty()) {
                 int32_t tid = job->pending_toks.front();
                 job->pending_toks.pop_front();
@@ -1064,6 +1064,11 @@ public:
                     if (!reached_end && g_stop.load()) interrupted = true;
                 }
                 lk.lock();
+            }
+            if (job->check_stream) {
+                if (!client_stopped && sp.cancel_prefill()) job->cancel_req.store(true, std::memory_order_release);
+                job->check_stream = false;
+                job->cv.notify_one();
             }
             if (job->done) break;
         }
@@ -1087,6 +1092,7 @@ private:
         std::mutex mu;
         std::condition_variable cv;
         std::deque<int32_t> pending_toks;
+        bool check_stream = false;
         bool done = false;
         bool engine_ok = true;
         bool interrupted = false;
@@ -1135,6 +1141,20 @@ private:
             return ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
         }
         return false;
+    }
+
+    static bool cancelled_before_resume(BatchJob& job) {
+        if (job.cancel_req.load(std::memory_order_acquire)) return true;
+        if (sock_gone_readonly(job.cfd)) {
+            if (!job.stream || !job.sp.cancel_prefill) return true;
+            // A stream reader may have closed only its writing side. Have the
+            // HTTP thread probe it so the probe cannot split an SSE chunk.
+            std::unique_lock<std::mutex> lk(job.mu);
+            job.check_stream = true;
+            job.cv.notify_one();
+            job.cv.wait(lk, [&] { return !job.check_stream; });
+        }
+        return job.cancel_req.load(std::memory_order_acquire);
     }
 
     static bool is_stop_tok(const SamplingParams& sp, int32_t tok) {
@@ -1220,9 +1240,13 @@ private:
         std::vector<uint64_t> mask_bitset;
         std::vector<int32_t> step_sids(max_b), step_in(max_b), step_greedy(max_b);
 
+        // Full slots keep their cache and sampling state. Drain their peers, then
+        // finish them in the order they filled before admitting new work.
+        std::deque<ActiveSlot> overflow;
+        bool full_context = false;
         for (;;) {
             // Wait for work when idle
-            if (active_.empty()) {
+            if (active_.empty() && overflow.empty()) {
                 std::unique_lock<std::mutex> lk(q_mu_);
                 q_cv_.wait(lk, [&]() { return !queue_.empty() || stopped_ || g_stop.load(); });
                 if ((stopped_ || g_stop.load()) && queue_.empty()) break;
@@ -1230,6 +1254,7 @@ private:
 
             if (stopped_ || g_stop.load()) {
                 // Drain remaining active & queued jobs cleanly on shutdown
+                for (auto& sl : overflow) active_.push_back(std::move(sl));
                 for (auto& sl : active_) {
                     StepTiming tm{};
                     tm.prompt_tokens    = static_cast<int>(sl.job->prompt_ids->size());
@@ -1250,6 +1275,24 @@ private:
                     finish_job(j, false, true, false, tm);
                 }
                 break;
+            }
+
+            if (active_.empty() && !overflow.empty()) {
+                ActiveSlot sl = std::move(overflow.front());
+                overflow.pop_front();
+                const bool canc = cancelled_before_resume(*sl.job);
+                if (canc || !engine_.batch_copy_to_active(sl.sid)) {
+                    slot_used_[sl.sid] = false;
+                    StepTiming tm{};
+                    tm.prompt_tokens = static_cast<int>(sl.job->prompt_ids->size());
+                    tm.cached_tokens = sl.cached_tokens;
+                    finish_job(sl.job, canc, g_stop.load() || stopped_, canc, tm);
+                    continue;
+                }
+                active_.push_back(std::move(sl));
+                full_context = true;
+            } else if (active_.empty()) {
+                full_context = false;
             }
 
             // Determine whether to run Mode A (Solo DFly2.1+SAM fast path or VL) or Mode B (Continuous Batching)
@@ -1329,7 +1372,8 @@ private:
             }
 
             // Mode B — Step 1: Admit queued requests up to max_batch slots!
-            while (static_cast<int>(active_.size()) < max_b && !stopped_ && !g_stop.load()) {
+            while (!full_context && overflow.empty() &&
+                   static_cast<int>(active_.size()) < max_b && !stopped_ && !g_stop.load()) {
                 std::shared_ptr<BatchJob> next_job;
                 {
                     std::lock_guard<std::mutex> lk(q_mu_);
@@ -1416,7 +1460,8 @@ private:
 
             if (active_.empty()) continue;
 
-            // Mode B — Step 2: Execute ONE 0-ULP CUDA-Graphed Batched Decode Step across all B active slots!
+            // The slot holds every input except the last token sent to the
+            // client. Feed it exactly once after restoring the full context.
             const int B = static_cast<int>(active_.size());
             bool any_need_logits = false;
             for (int b = 0; b < B; ++b) {
@@ -1424,10 +1469,11 @@ private:
                 step_in[b]   = active_[b].next_input_tok;
                 if (active_[b].need_logits) any_need_logits = true;
             }
-            const bool ok = engine_.forward_batch_step(
-                step_sids.data(), step_in.data(), B,
-                any_need_logits ? batch_logits.data() : nullptr,
-                any_need_logits ? nullptr : step_greedy.data());
+            float* logits = any_need_logits ? batch_logits.data() : nullptr;
+            int32_t* greedy = any_need_logits ? nullptr : step_greedy.data();
+            const bool ok = full_context
+                ? engine_.forward_tokens(step_in.data(), 1, 1, logits, false, greedy)
+                : engine_.forward_batch_step(step_sids.data(), step_in.data(), B, logits, greedy);
             if (!ok) {
                 for (auto& sl : active_) {
                     StepTiming tm{};
@@ -1468,9 +1514,12 @@ private:
 
                 const bool canc = sl.job->cancel_req.load(std::memory_order_acquire) ||
                                   (!sl.job->stream && sock_gone_readonly(sl.job->cfd));
+                const bool slot_full = sl.seq_len + 1 >= slot_ctx;
+                // Keep the same context reserve as generate() for solo decode.
                 const bool done = is_stop_tok(sl.job->sp, tok) ||
                                   static_cast<int>(sl.generated.size()) >= sl.job->sp.max_tokens ||
-                                  sl.seq_len + 1 >= slot_ctx || canc || g_stop.load() || stopped_;
+                                  (slot_full && sl.seq_len + 16 >= engine_.max_seq_len()) ||
+                                  canc || g_stop.load() || stopped_;
                 if (done) {
                     const int n_prompt = static_cast<int>(sl.job->prompt_ids->size());
                     const int n_gen    = static_cast<int>(sl.generated.size());
@@ -1486,6 +1535,8 @@ private:
                     tm.decode_tps       = (n_gen > 1 && tm.decode_ms > 0.0) ? ((n_gen - 1) * 1000.0 / tm.decode_ms) : 0.0;
                     finish_job(sl.job, true, g_stop.load() || stopped_, canc && !g_stop.load() && !stopped_, tm);
                     slot_used_[sl.sid] = false;
+                } else if (slot_full && !full_context) {
+                    overflow.push_back(std::move(sl));
                 } else {
                     survivors.push_back(std::move(sl));
                 }
