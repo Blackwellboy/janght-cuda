@@ -436,6 +436,36 @@ static bool starts_with_thought(const std::string& text) {
     return false;
 }
 
+// Decode a run of results in template order so the picture numbers, pixels
+// and stored files all refer to the same calls, even on a saved turn.
+static void decode_results(const std::string& body, const char* key, std::vector<ChatMessage>& msgs,
+                           std::vector<size_t>& results, std::vector<vision::PreprocessedImage>* images,
+                           int& counter, std::string& err, ImageFiles* files = nullptr) {
+    if (results.empty()) return;
+    const size_t first = msgs.size() - results.size();
+    std::vector<std::string> ids;
+    if (results.size() > 1) {
+        size_t start = first;
+        while (start && msgs[start - 1].role == "assistant") --start;
+        for (size_t i = start; i < first; ++i) {
+            const auto& calls = msgs[i].tool_calls_json;
+            if (calls.empty()) continue;
+            for_json_array(calls, 0, [&](size_t call) {
+                std::string id;
+                if (!extract_json_string(calls, "call_id", id, call)) extract_json_string(calls, "id", id, call);
+                if (id.empty()) extract_json_string(calls, "tool_call_id", id, call);
+                ids.push_back(std::move(id));
+            });
+        }
+    }
+    const auto order = tool_result_order(msgs, first, msgs.size(), ids);
+    for (size_t i = first; i < msgs.size(); ++i) {
+        const size_t j = order.empty() ? i : order[i - first];
+        extract_json_content_vl(body, key, msgs[j].content, images, counter, err, results[j - first], "", true, files);
+    }
+    results.clear();
+}
+
 static std::vector<ChatMessage> extract_messages(
     const std::string& body,
     std::vector<vision::PreprocessedImage>* out_images = nullptr,
@@ -446,20 +476,9 @@ static std::vector<ChatMessage> extract_messages(
     if (!find_json_key(body, "messages", p) || body[p] != '[') return msgs;
     int img_counter = 0;
     std::string img_err;
-    // Decode pictures only once the template order of the results is known.
     std::vector<size_t> results;
-    std::vector<std::string> ids;
     auto finish_results = [&] {
-        if (results.empty()) return;
-        const size_t first = msgs.size() - results.size();
-        const auto order = tool_result_order(msgs, first, msgs.size(), ids);
-        for (size_t i = first; i < msgs.size(); ++i) {
-            const size_t j = order.empty() ? i : order[i - first];
-            extract_json_content_vl(body, "content", msgs[j].content, out_images, img_counter,
-                                    img_err, results[j - first], "", true);
-        }
-        results.clear();
-        ids.clear();
+        decode_results(body, "content", msgs, results, out_images, img_counter, img_err);
     };
     for_json_array(body, p, [&](size_t obj) {
         if (!img_err.empty()) return;
@@ -474,10 +493,6 @@ static std::vector<ChatMessage> extract_messages(
         }
         auto add_call = [&](size_t call) {
             append_call(m, body, call);
-            std::string id;
-            if (!extract_json_string(body, "call_id", id, call)) extract_json_string(body, "id", id, call);
-            if (id.empty()) extract_json_string(body, "tool_call_id", id, call);
-            ids.push_back(std::move(id));
         };
         if (m.role == "assistant") finish_results();
         size_t calls = obj;
@@ -515,7 +530,6 @@ static std::vector<ChatMessage> extract_messages(
         // The template orders all results up to the next visible turn together.
         if (only_results && !other) return;
         finish_results();
-        if (m.role != "assistant") ids.clear();
         const size_t imgs_before = out_images ? out_images->size() : 0;
         extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, obj);
         if (img_err.empty() && out_images && out_images->size() > imgs_before &&
@@ -539,21 +553,25 @@ static std::vector<ChatMessage> extract_messages(
     return msgs;
 }
 
-static std::vector<ChatMessage> extract_responses_input(
-    const std::string& body,
+static void append_responses_input(
+    const std::string& body, std::vector<ChatMessage>& msgs,
     std::vector<vision::PreprocessedImage>* out_images = nullptr,
     std::string* out_img_err = nullptr, ImageFiles* files = nullptr)
 {
-    std::vector<ChatMessage> msgs;
+    const size_t previous = msgs.size();
     std::string single;
     if (extract_json_string(body, "input", single)) {
         msgs.push_back(ChatMessage{"user", std::move(single), "", "", ""});
-        return msgs;
+        return;
     }
     size_t p = 0;
-    if (!find_json_key(body, "input", p) || body[p] != '[') return msgs;
+    if (!find_json_key(body, "input", p) || body[p] != '[') return;
     int img_counter = out_images ? static_cast<int>(out_images->size()) : 0;
     std::string img_err;
+    std::vector<size_t> results;
+    auto finish_results = [&] {
+        decode_results(body, "output", msgs, results, out_images, img_counter, img_err, files);
+    };
     std::unordered_set<std::string> answered;
     for_json_array(body, p, [&](size_t elem) {
         std::string type, id;
@@ -565,6 +583,7 @@ static std::vector<ChatMessage> extract_responses_input(
         if (!img_err.empty()) return;
         std::string s;
         if (json_read_string(body, elem, s)) {
+            finish_results();
             msgs.push_back(ChatMessage{"user", std::move(s), "", "", ""});
             return;
         }
@@ -585,7 +604,8 @@ static std::vector<ChatMessage> extract_responses_input(
                 if (extract_json_string(body, "status", status, elem) && status == "incomplete" &&
                     (!extract_json_string(body, "call_id", id, elem) || !answered.count(id))) return;
             }
-            if (msgs.empty() || msgs.back().role != "assistant")
+            finish_results();
+            if (msgs.size() == previous || msgs.back().role != "assistant")
                 msgs.push_back(ChatMessage{"assistant", "", "", "", ""});
             if (type == "function_call") append_call(msgs.back(), body, elem);
             else msgs.back().reasoning_content += m.reasoning_content;
@@ -594,10 +614,11 @@ static std::vector<ChatMessage> extract_responses_input(
         if (type == "function_call_output") {
             m.role = "tool";
             extract_json_string(body, "call_id", m.tool_call_id, elem);
-            extract_json_text(body, "output", m.content, elem, "", true);
+            results.push_back(elem);
             msgs.push_back(std::move(m));
             return;
         }
+        finish_results();
         extract_json_string(body, "role", m.role, elem);
         const size_t imgs_before = out_images ? out_images->size() : 0;
         if (!extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, elem, "", false, files)) {
@@ -611,14 +632,14 @@ static std::vector<ChatMessage> extract_responses_input(
         if (m.role == "developer") m.role = "system";
         if (m.role.empty() && !m.content.empty()) m.role = "user";
         // Text following a call or a thought is part of the same assistant turn.
-        if (m.role == "assistant" && !msgs.empty() &&
+        if (m.role == "assistant" && msgs.size() != previous &&
             (!msgs.back().tool_calls_json.empty() ||
              (msgs.back().content.empty() && !msgs.back().reasoning_content.empty())))
             msgs.back().content += m.content;
         else if (!m.role.empty()) msgs.push_back(std::move(m));
     });
+    finish_results();
     if (out_img_err && !img_err.empty()) *out_img_err = std::move(img_err);
-    return msgs;
 }
 
 // ============================================================================
@@ -1916,11 +1937,11 @@ static void handle_client(int cfd, ServerState& st) {
             }
         }
 
-        auto input_msgs = extract_responses_input(body, &req_images, &img_err, resp_store ? &resp_images : nullptr);
+        const size_t previous = resp_clean_msgs.size();
+        append_responses_input(body, resp_clean_msgs, &req_images, &img_err, resp_store ? &resp_images : nullptr);
         if (!img_err.empty()) return refuse(img_err);
-        if (has_unknown_role(input_msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
-        if (input_msgs.empty()) return refuse("input has no message, or the request is not valid JSON");
-        for (auto& m : input_msgs) resp_clean_msgs.push_back(std::move(m));
+        if (has_unknown_role(resp_clean_msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
+        if (resp_clean_msgs.size() == previous) return refuse("input has no message, or the request is not valid JSON");
 
         if (!resp_instructions.empty()) {
             prompt_msgs.push_back(ChatMessage{"system", resp_instructions, "", "", ""});
