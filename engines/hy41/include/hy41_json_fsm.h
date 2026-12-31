@@ -463,6 +463,7 @@ struct SchemaNode {
 
     // For Object
     std::vector<ObjectPropSpec> properties;
+    std::vector<uint64_t> required_choices;
     uint64_t required_mask = 0;
     std::vector<uint32_t> required_high;
     // For closed objects only, higher property indices reachable at each trie prefix.
@@ -479,6 +480,21 @@ struct SchemaNode {
 
     // For Union (anyOf / oneOf / type arrays)
     std::vector<uint32_t> branches;
+
+    // Resolve anyOf groups after the required fields have moved to the front.
+    bool set_required_choices(const JsonValue& choices) {
+        for (const auto& branch : choices.arr_val) {
+            uint64_t mask = 0;
+            for (const auto& key : branch.find("required")->arr_val) {
+                size_t i = 0;
+                while (i < properties.size() && i < 64 && properties[i].name != key.str_val) ++i;
+                if (!key.is_string() || i == properties.size() || i == 64) return false;
+                mask |= 1ULL << i;
+            }
+            required_choices.push_back(mask);
+        }
+        return true;
+    }
 };
 
 class CompiledSchema {
@@ -977,6 +993,23 @@ private:
 
         // 4. anyOf / oneOf
         const JsonValue* comb = schema.find("anyOf");
+        if (comb && !comb->arr_val.empty() && schema.find("type") &&
+            schema.find("type")->str_val == "object" && schema.find("properties") &&
+            std::all_of(comb->arr_val.begin(), comb->arr_val.end(), [](const JsonValue& branch) {
+                const auto* required = branch.find("required");
+                return branch.obj_val.size() == 1 && required && required->is_array();
+            })) {
+            // Compile the shared fields once. Keep the old union path if a
+            // previously ignored field cannot compile or has no mask bit.
+            const size_t start = nodes.size();
+            auto refs = ref_cache;
+            if (compile_single_type("object", schema, root, refs, depth, out_id, nullptr) &&
+                nodes[out_id].set_required_choices(*comb)) {
+                ref_cache = std::move(refs);
+                return true;
+            }
+            nodes.resize(start);
+        }
         if (!comb) comb = schema.find("oneOf");
         if (comb && comb->is_array() && !comb->arr_val.empty()) {
             std::vector<uint32_t> br;
@@ -1583,7 +1616,9 @@ private:
                 auto all_required_seen = [&]() noexcept -> bool {
                     if ((f.seen_mask & nd.required_mask) != nd.required_mask) return false;
                     for (auto i : nd.required_high) if (!f.seen(i)) return false;
-                    return true;
+                    return nd.required_choices.empty() ||
+                           std::any_of(nd.required_choices.begin(), nd.required_choices.end(),
+                                       [&](uint64_t mask) { return (f.seen_mask & mask) == mask; });
                 };
 
                 if (f.substate == kSubStart) {
