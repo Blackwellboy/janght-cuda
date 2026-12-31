@@ -843,6 +843,21 @@ struct ResponseItems {
     }
 };
 
+// The prompt count includes the reused tokens in the OpenAI APIs, but not in Messages. A streamed
+// message gives its prompt count before the reuse is known, so there it stays the whole prompt.
+static std::string completion_usage(const StepTiming& tm) {
+    return "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
+           ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
+           ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(tm.cached_tokens) + "}}";
+}
+
+static std::string message_usage(const StepTiming& tm) {
+    return "\"usage\":{\"input_tokens\":" + std::to_string(tm.prompt_tokens - tm.cached_tokens) +
+           (tm.cached_tokens ? ",\"cache_read_input_tokens\":" + std::to_string(tm.cached_tokens) : "") +
+           ",\"output_tokens\":" + std::to_string(tm.generated_tokens) + "}";
+}
+
 static std::string build_responses_json(const std::string& rid, int64_t created_at,
                                         const std::string& model,
                                         const std::string& instructions,
@@ -856,9 +871,8 @@ static std::string build_responses_json(const std::string& rid, int64_t created_
     const std::string prev_json  = prev_id.empty() ? "null" : ("\"" + json_escape(prev_id) + "\"");
     const std::string incomp_json = cut ? "{\"reason\":\"max_output_tokens\"}" : "null";
     const std::string esc_text = json_escape(output_text);
-    const std::string details = items ?
-        ",\"input_tokens_details\":{\"cached_tokens\":" + std::to_string(tm.cached_tokens) +
-        "},\"output_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) + "}" : "";
+    const std::string details = ",\"input_tokens_details\":{\"cached_tokens\":" + std::to_string(tm.cached_tokens) + "}" +
+        (items ? ",\"output_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) + "}" : "");
     const auto output = items ? *items : "{\"id\":\"msg_" + rid + "\",\"type\":\"message\",\"status\":\"" + status +
            "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + esc_text +
            "\",\"annotations\":[]}]}";
@@ -2300,9 +2314,7 @@ static void handle_client(int cfd, ServerState& st) {
                                ",\"finish_reason\":\"" + (calls.empty() ? finish : "tool_calls") + "\"}]";
             std::string options;
             if (is_comp || !extract_json_raw(body, "stream_options", options) || extract_json_bool(options, "include_usage", true)) {
-                done += ",\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
-                        ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
-                        ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}";
+                done += "," + completion_usage(tm);
             }
             done += "}\n\ndata: [DONE]\n\n";
             pacer.emit_terminal(done, raw_send);
@@ -2345,10 +2357,7 @@ static void handle_client(int cfd, ServerState& st) {
             if (echo) parsed.content.insert(0, prompt_str);
             std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"text_completion\",\"model\":\"" +
                                json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
-                               json_escape(parsed.content) + "\",\"finish_reason\":\"" + finish + "\"}],"
-                               "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
-                               ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
-                               ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
+                               json_escape(parsed.content) + "\",\"finish_reason\":\"" + finish + "\"}]," + completion_usage(tm) + "}";
             send_http(cfd, 200, "application/json", resp);
         } else if (is_anth) {
             if (thinking) blocks.text(parsed.reasoning, true);
@@ -2364,9 +2373,7 @@ static void handle_client(int cfd, ServerState& st) {
             std::string resp = "{\"id\":\"" + rid + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
                                json_escape(st.cfg.served_name) + "\",\"content\":[" + blocks.data +
                                "],\"stop_reason\":\"" + stop_reason +
-                               "\",\"stop_sequence\":" + stop_seq_json + ","
-                               "\"usage\":{\"input_tokens\":" + std::to_string(tm.prompt_tokens) +
-                               ",\"output_tokens\":" + std::to_string(tm.generated_tokens) + "}}";
+                               "\",\"stop_sequence\":" + stop_seq_json + "," + message_usage(tm) + "}";
             send_http(cfd, 200, "application/json", resp);
         } else if (response_tools) {
             auto text = tools.take_text(parsed.content);
@@ -2397,10 +2404,7 @@ static void handle_client(int cfd, ServerState& st) {
             }
             std::string resp = "{\"id\":\"" + rid + "\",\"object\":\"chat.completion\",\"model\":\"" +
                                json_escape(st.cfg.served_name) + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"," +
-                               fields + ",\"reasoning_content\":\"" + json_escape(parsed.reasoning) + "\"},\"finish_reason\":\"" + finish + "\"}],"
-                               "\"usage\":{\"prompt_tokens\":" + std::to_string(tm.prompt_tokens) +
-                               ",\"completion_tokens\":" + std::to_string(tm.generated_tokens) +
-                               ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + "}}";
+                               fields + ",\"reasoning_content\":\"" + json_escape(parsed.reasoning) + "\"},\"finish_reason\":\"" + finish + "\"}]," + completion_usage(tm) + "}";
             send_http(cfd, 200, "application/json", resp);
         }
     }
