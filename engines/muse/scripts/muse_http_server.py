@@ -1055,6 +1055,15 @@ def _responses_input_to_messages(inp: Any) -> List[Dict[str, Any]]:
         return [{"role": "user", "content": inp}]
     if not isinstance(inp, list):
         return []
+    # Drop unanswered cuts before matching reasoning to the next message or call.
+    answered = {
+        str(item["call_id"]) for item in inp
+        if isinstance(item, dict) and item.get("type") == "function_call_output" and item.get("call_id")
+    }
+    inp = [item for item in inp if not (
+        isinstance(item, dict) and item.get("type") == "function_call"
+        and item.get("status") == "incomplete" and str(item.get("call_id") or "") not in answered
+    )]
     messages: List[Dict[str, Any]] = []
 
     def join_reasoning() -> None:
