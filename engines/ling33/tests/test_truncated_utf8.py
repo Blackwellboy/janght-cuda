@@ -16,7 +16,7 @@ def text(route, result):
             return "".join(e["delta"]["text"] for e in result if e["type"] == "content_block_delta")
         return "".join(e["delta"] for e in result if e["type"] == "response.output_text.delta")
     if route == "responses":
-        return result["output"][0]["content"][0]["text"]
+        return result["output"][0]["content"][0]["text"] if result["output"] else ""
     if route == "messages":
         return result["content"][0]["text"]
     return result["choices"][0]["message"]["content"]
