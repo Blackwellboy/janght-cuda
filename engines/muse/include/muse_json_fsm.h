@@ -711,6 +711,7 @@ struct SchemaNode {
 
     // Object fields
     std::vector<int32_t> prop_schemas;
+    std::vector<uint64_t> required_choices;
     uint64_t required_mask    = 0ULL;
     uint64_t all_props_mask   = 0ULL;
     bool     allow_additional = true;
@@ -732,6 +733,12 @@ struct SchemaNode {
 
     // Union (anyOf / oneOf / type array)
     std::vector<int32_t> branches;
+
+    bool choice_met(uint64_t seen) const {
+        return required_choices.empty() ||
+               std::any_of(required_choices.begin(), required_choices.end(),
+                           [&](uint64_t mask) { return (seen & mask) == mask; });
+    }
 };
 
 struct CompiledSchema {
@@ -945,6 +952,25 @@ private:
             return id;
         }
 
+        // In an object, anyOf can list alternative groups of required fields.
+        // Only the first 64 declared fields have bits in seen_mask.
+        static std::vector<uint64_t> required_choices(const JsonValue& props, const JsonValue& choices) {
+            std::vector<uint64_t> masks;
+            for (const auto& branch : choices.arr_val) {
+                const auto* required = branch.find("required");
+                if (branch.obj_val.size() != 1 || !required || !required->is_array()) return {};
+                uint64_t mask = 0;
+                for (const auto& key : required->arr_val) {
+                    size_t i = 0;
+                    while (i < props.obj_val.size() && i < 64 && props.obj_val[i].first != key.str_val) ++i;
+                    if (!key.is_string() || i == props.obj_val.size() || i == 64) return {};
+                    mask |= 1ULL << i;
+                }
+                masks.push_back(mask);
+            }
+            return masks;
+        }
+
         int32_t compile_object(const JsonValue& s, int depth) {
             int32_t id = alloc_node(NodeKind::Object);
 
@@ -1086,6 +1112,22 @@ private:
 
             // 4. anyOf / oneOf
             const JsonValue* union_arr = s.find("anyOf");
+            if (union_arr && !union_arr->arr_val.empty() && s.find("type") &&
+                s.find("type")->str_val == "object" && s.find("properties")) {
+                auto choices = required_choices(*s.find("properties"), *union_arr);
+                if (!choices.empty()) {
+                    // Keep the old union path if a previously ignored field cannot compile.
+                    const size_t start = out->nodes.size();
+                    Compiler trial{root_doc, out, ref_cache, nullptr};
+                    const int32_t id = trial.compile_object(s, depth);
+                    if (id >= 0) {
+                        out->nodes[id].required_choices = std::move(choices);
+                        ref_cache = std::move(trial.ref_cache);
+                        return id;
+                    }
+                    out->nodes.resize(start);
+                }
+            }
             if (!union_arr) union_arr = s.find("oneOf");
             if (union_arr && union_arr->is_array() && !union_arr->arr_val.empty()) {
                 int32_t id = alloc_node(NodeKind::Union);
@@ -1686,7 +1728,7 @@ private:
                 const bool allow_add = is_any ? true : node.allow_additional;
                 const uint64_t all_mask = is_any ? 0ULL : node.all_props_mask;
                 if (ch == '}') {
-                    if ((f.seen_mask & req_mask) == req_mask) {
+                    if ((f.seen_mask & req_mask) == req_mask && node.choice_met(f.seen_mask)) {
                         if (!node.late_keys.empty() && !br.wide.back().complete(node)) return;
                         Branch nb = br;
                         if (!node.late_keys.empty()) nb.wide.pop_back();
@@ -1835,7 +1877,7 @@ private:
                 const bool allow_add = is_any ? true : node.allow_additional;
                 const uint64_t all_mask = is_any ? 0ULL : node.all_props_mask;
                 if (ch == '}') {
-                    if ((f.seen_mask & req_mask) == req_mask) {
+                    if ((f.seen_mask & req_mask) == req_mask && node.choice_met(f.seen_mask)) {
                         if (!node.late_keys.empty() && !br.wide.back().complete(node)) return;
                         Branch nb = br;
                         if (!node.late_keys.empty()) nb.wide.pop_back();
