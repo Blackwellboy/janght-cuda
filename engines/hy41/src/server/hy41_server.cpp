@@ -519,10 +519,18 @@ static std::vector<ChatMessage> extract_responses_input(
         ChatMessage m;
         std::string type;
         extract_json_string(body, "type", type, elem);
-        if (type == "function_call") {
+        if (type == "function_call" || type == "reasoning") {
+            // A thought between calls belongs to the assistant. A new user turn
+            // here would also break the match between call IDs and results.
+            if (type == "reasoning") {
+                if (!extract_json_text(body, "content", m.reasoning_content, elem))
+                    extract_json_string(body, "text", m.reasoning_content, elem);
+                if (m.reasoning_content.empty()) return;
+            }
             if (msgs.empty() || msgs.back().role != "assistant")
                 msgs.push_back(ChatMessage{"assistant", "", "", "", ""});
-            append_call(msgs.back(), body, elem);
+            if (type == "function_call") append_call(msgs.back(), body, elem);
+            else msgs.back().reasoning_content += m.reasoning_content;
             return;
         }
         if (type == "function_call_output") {
@@ -544,8 +552,10 @@ static std::vector<ChatMessage> extract_responses_input(
         }
         if (m.role == "developer") m.role = "system";
         if (m.role.empty() && !m.content.empty()) m.role = "user";
-        // Text following a function_call is part of the same assistant turn.
-        if (m.role == "assistant" && !msgs.empty() && !msgs.back().tool_calls_json.empty())
+        // Text following a call or a thought is part of the same assistant turn.
+        if (m.role == "assistant" && !msgs.empty() &&
+            (!msgs.back().tool_calls_json.empty() ||
+             (msgs.back().content.empty() && !msgs.back().reasoning_content.empty())))
             msgs.back().content += m.content;
         else if (!m.role.empty()) msgs.push_back(std::move(m));
     });
