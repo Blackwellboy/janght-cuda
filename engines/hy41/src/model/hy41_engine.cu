@@ -1292,6 +1292,7 @@ bool Hy41Engine::run_chat_step(int op, int arg, bool* room) {
             copy_chat(c, false);
             state_.seq_len = state_.written_len = len;
             state_.swa_valid_from = c.swa_from;
+            state_.mrope_delta = 0; // only text chats are saved; a prompt with a picture may have run before
             state_.token_history = std::move(c.tokens);
             state_.engram_tail = c.engram_tail;
             for (auto& s : state_.swa) s.len = len;
@@ -4328,6 +4329,7 @@ bool Hy41Engine::generate_impl(
     int matched = 0;
     double pf_ms = 0.0;
     if (is_vl) {
+        if (cfg_.chat_cache_mb > 0 && !switch_chat({})) return false; // starts from nothing: put the current chat aside first
         const auto t_vl0 = std::chrono::steady_clock::now();
         int total_vis_toks = 0;
         std::vector<std::pair<int, int>> grids_hw;
