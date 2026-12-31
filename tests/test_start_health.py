@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as folder, HTTPServer(("localhost", 0), Healt
         "ssh": r'''case "${!#}" in
     *setsid*|*nohup*) touch "$HOME/launched" ;;
     *"IPC server listening"*) echo 1 ;;
+    curl*) eval "${!#}" ;;
 esac''',
         "scp": "exit 0", "sleep": "exit 0",
     }.items():
@@ -43,26 +44,33 @@ esac''',
         for family, cli in (("kimi", "k3spark"), ("ergo", "ergospark"), ("muse", "musespark")):
             shutil.copy(engines / family / cli, root)
             shutil.copy(engines / family / "scripts/start_cluster.sh", root / "scripts")
-            for busy in (True, False):
-                for wait in (True, False):
-                    launched.unlink(missing_ok=True)
-                    probes = []
-                    args = ["bash", cli, "start", "--model", "model", "--port", port]
-                    if not wait:
-                        args.append("--no-wait")
-                    run = subprocess.run(args, cwd=root, text=True, capture_output=True, timeout=10,
-                                         env=dict(HOME=folder, PATH=folder + os.pathsep + os.defpath))
-                    expected = [("/health", False)]
-                    if wait and not busy:
-                        expected.append(("/health", True))
-                    details = (family, busy, wait, probes, run.stderr)
-                    assert probes == expected, details
-                    if busy:
-                        assert run.returncode and not launched.exists(), details
-                        assert port in run.stderr and "/health" in run.stderr, details
-                    else:
-                        assert run.returncode == 0 and launched.exists(), details
-                    assert ("READY" in run.stdout) == (wait and not busy), details
+            listens = [None] if family == "muse" else [None, "127.0.0.1", "127.0.0.2"]
+            cases = [(listen, busy, wait) for listen in listens for busy in (True, False) for wait in (True, False)]
+            for listen, busy, wait in cases:
+                # The server is on 127.0.0.1, so a start on 127.0.0.2 must ignore it.
+                other = listen == "127.0.0.2"
+                if other and (wait or not busy):
+                    continue
+                launched.unlink(missing_ok=True)
+                probes = []
+                args = ["bash", cli, "start", "--model", "model", "--port", port]
+                if listen:
+                    args[-2:] = ["--listen", f"{listen}:{port}"]
+                if not wait:
+                    args.append("--no-wait")
+                run = subprocess.run(args, cwd=root, text=True, capture_output=True, timeout=10,
+                                     env=dict(HOME=folder, PATH=folder + os.pathsep + os.defpath))
+                expected = [] if other else [("/health", False)]
+                if wait and not busy:
+                    expected.append(("/health", True))
+                details = (family, listen, busy, wait, probes, run.stderr)
+                assert probes == expected, details
+                if busy and not other:
+                    assert run.returncode and not launched.exists(), details
+                    assert port in run.stderr and "/health" in run.stderr, details
+                else:
+                    assert run.returncode == 0 and launched.exists(), details
+                assert ("READY" in run.stdout) == (wait and not busy), details
     finally:
         server.shutdown()
         worker.join()

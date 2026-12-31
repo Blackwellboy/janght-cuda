@@ -93,7 +93,11 @@ for p in "${SYNC_PIDS[@]}"; do wait "$p"; done
 
 # Check after stopping the old ranks so a restart can use the same port.
 api_ready() {
-  curl -fsS --noproxy '*' --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" >/dev/null 2>&1
+  case "${HTTP_LISTEN%:*}" in
+    ""|0.0.0.0|"[::]") curl -fsS --noproxy '*' --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" ;;
+    # Another address may belong to a different server, so ask this one from rank 0.
+    *) ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no "$RANK0_SSH" "curl -fsS --noproxy '*' --max-time 2 'http://$HTTP_LISTEN/health'" ;;
+  esac >/dev/null 2>&1
 }
 if api_ready; then
   echo "Port $HTTP_PORT already answers /health. Stop the existing server or choose another --port." >&2
