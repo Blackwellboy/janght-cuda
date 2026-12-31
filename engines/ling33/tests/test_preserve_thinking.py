@@ -72,7 +72,41 @@ def test_plain_saved_thinking_leaves_room_for_the_next_answer():
             assert before == again and "<think>check the arithmetic</think>42" in again
 
 
+def test_replayed_reasoning():
+    first, follow = ({"role": "user", "content": s} for s in ("Start", "Next"))
+    thought = {"type": "reasoning", "id": "rs_1", "summary": [],
+               "content": [{"type": "reasoning_text", "text": t} for t in ("pl", "an")]}
+    call = {"type": "function_call", "call_id": "a", "name": "lookup", "arguments": "{}"}
+    other = dict(call, call_id="b", name="next")
+    result = {"type": "function_call_output", "call_id": "a", "output": "First"}
+    opaque = {"type": "reasoning", "summary": [], "encrypted_content": "hidden"}
+    reply = [*b"plan", SPECIAL["</think>"], *b"OK", EOS]
+    for stream in (False, True):
+        with server(reply, *([[EOS]] * 5)) as s:
+            def ask(items, **kw):
+                r = s.request("/v1/responses", dict(input=items, stream=stream, **kw))
+                return r[-1]["response"] if stream else r
+
+            parent = ask([first])
+            ask([follow], previous_response_id=parent["id"])
+            replay = [first, thought, *parent["output"], follow]
+            ask(replay)
+            ask(replay, chat_template_kwargs={"preserve_thinking": False})
+            results = [dict(result, call_id="b", output="Second"), result]
+            more = dict(thought, id="rs_2", content=[{"type": "reasoning_text", "text": " more"}])
+            ask([first, thought, call, opaque, more, other, *results])
+            ask([first, dict(role="assistant", content="", reasoning_content="plan more"),
+                 call, other, *results])
+            _, saved, explicit, cleared, calls, expected = s.prompts()
+            assert "<think>plan</think>OK" in saved
+            assert explicit == saved
+            assert cleared == saved.replace(">plan<", "><")
+            assert "<think>plan more</think>" in calls
+            assert calls == expected and calls.index("First") < calls.index("Second")
+
+
 if __name__ == "__main__":
     test_preserve_thinking()
     test_saved_response()
+    test_replayed_reasoning()
     test_plain_saved_thinking_leaves_room_for_the_next_answer()

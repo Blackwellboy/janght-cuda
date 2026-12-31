@@ -1157,14 +1157,23 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                     const auto id = call_id(it, "call_id");
                     if (!id.empty()) answered.insert(id);
                 }
+                std::string reasoning;
                 for (const auto& it : inp->arr_val) {
-                    // A replayed reasoning item is not a user turn between parallel calls.
+                    if (!it.is_object()) continue;
                     const auto type = field(it, "type");
-                    if (!it.is_object() || type == "reasoning") continue;
+                    // Join explicit thought text to the next answer or call. An opaque
+                    // item between parallel calls must not start a new turn.
+                    if (type == "reasoning") {
+                        reasoning += extract_msg_text(it.find("content"));
+                        continue;
+                    }
                     // Keep a cut call only if the client sent a result for it.
                     if (type == "function_call" && field(it, "status") == "incomplete" &&
                         !answered.count(call_id(it, "call_id"))) continue;
                     append_history(history_msgs, it, false);
+                    auto& turn = history_msgs.back();
+                    if (turn.role == "assistant") turn.reasoning_content += reasoning;
+                    reasoning.clear();
                 }
             }
         }
