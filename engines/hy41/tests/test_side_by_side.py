@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+import socket
 import time
 from unittest import mock
 
@@ -165,6 +166,24 @@ def test_new_chats_after_a_waiting_client_left():
             assert text_of(CHAT, s.post(CHAT, SHORT)) == "ok"
             assert not pending.done(), "the new chat waited for the peer"
             assert text_of(CHAT, pending.result()) == peer.decode()
+
+
+def test_reader_that_stops_reading_at_the_slot_limit():
+    # Its HTTP thread is stuck sending, so it can't say whether the client is still there. Nobody may wait for it.
+    ask = dict(LONG, messages=[dict(role="user", content="x" * 12000)], stream=True, max_tokens=16000)
+    with mock.patch.dict(os.environ, HY41_SSE_PACE_MS="0"), \
+            slots([*b"x" * 8000, EOS], [*b"p" * 6000, EOS], [*b"ok", EOS]) as s, socket.socket() as client:
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 536)  # keeps the server's send buffer small too
+        client.connect(("127.0.0.1", s.port))
+        raw = json.dumps(ask).encode()
+        client.sendall(b"POST %s HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" % (CHAT.encode(), len(raw), raw))
+        client.shutdown(socket.SHUT_WR)
+        wait_for(lambda: s.prompts_file.stat().st_size)
+        assert len(text_of(CHAT, s.post(CHAT, dict(SHORT, max_tokens=7000)))) == 6000
+        start = time.time()
+        assert text_of(CHAT, s.post(CHAT, SHORT)) == "ok"
+        assert time.time() - start < 10
 
 
 def test_whole_reply_the_client_left():

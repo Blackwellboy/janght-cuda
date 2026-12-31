@@ -1149,10 +1149,12 @@ private:
             if (!job.stream || !job.sp.cancel_prefill) return true;
             // A stream reader may have closed only its writing side. Have the
             // HTTP thread probe it so the probe cannot split an SSE chunk.
+            // That thread may be stuck sending to a slow reader: the others don't
+            // wait for it, and a late answer still ends the reply.
             std::unique_lock<std::mutex> lk(job.mu);
             job.check_stream = true;
             job.cv.notify_one();
-            job.cv.wait(lk, [&] { return !job.check_stream; });
+            job.cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return !job.check_stream; });
         }
         return job.cancel_req.load(std::memory_order_acquire);
     }
