@@ -1138,6 +1138,9 @@ bool Hy41Engine::truncate_sequence_to(int keep_len) {
 
 void Hy41Engine::save_active_replay_anchor(int seq_len) {
     if (!ws_ || !ws_->d_anchor_post_norm || seq_len <= 0) return;
+    // The new prompt can be cancelled before its first token and scores are ready.
+    active_anchor_.has_greedy        = false;
+    active_anchor_.has_logits        = false;
     active_anchor_.valid             = true;
     active_anchor_.seq_len           = seq_len;
     active_anchor_.prompt_ids        = state_.token_history;
