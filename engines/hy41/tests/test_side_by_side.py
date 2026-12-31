@@ -151,6 +151,22 @@ def test_disconnect_at_slot_limit():
         assert "0" not in steps
 
 
+def test_new_chats_after_a_waiting_client_left():
+    # The full chat waits for its peer. Once its reader is gone, a new chat may join the peer.
+    peer = b"p" * 1000
+    for stream in (True, False):
+        with mock.patch.dict(os.environ, HY41_SSE_PACE_MS="0"), \
+                slots([*peer, EOS], [*b"x" * 160, EOS], [*b"ok", EOS], delay_ms=2) as s, ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(s.post, CHAT, dict(SHORT, max_tokens=1200))
+            wait_for(lambda: s.prompts_file.stat().st_size)
+            with send_only(s.port, dict(LONG, stream=stream)):
+                wait_for(lambda: len(s.prompts_file.read_text().splitlines()) == 2)
+                time.sleep(.5)  # 79 steps fill the slot
+            assert text_of(CHAT, s.post(CHAT, SHORT)) == "ok"
+            assert not pending.done(), "the new chat waited for the peer"
+            assert text_of(CHAT, pending.result()) == peer.decode()
+
+
 def test_whole_reply_the_client_left():
     with slots([THINK_END, *b"slow" * 100, EOS], [THINK_END, *b"next", EOS], delay_ms=5) as s:
         c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)

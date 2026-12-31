@@ -1157,6 +1157,18 @@ private:
         return job.cancel_req.load(std::memory_order_acquire);
     }
 
+    // The same question while other chats are writing: ask the HTTP thread, but
+    // don't wait. Its answer is seen at the next look.
+    static bool left_while_waiting(BatchJob& job) {
+        if (job.cancel_req.load(std::memory_order_acquire)) return true;
+        if (!sock_gone_readonly(job.cfd)) return false;
+        if (!job.stream || !job.sp.cancel_prefill) return true;
+        std::lock_guard<std::mutex> lk(job.mu);
+        job.check_stream = true;
+        job.cv.notify_one();
+        return false;
+    }
+
     static bool is_stop_tok(const SamplingParams& sp, int32_t tok) {
         if (tok == kEosTokId) return true;
         for (int32_t s : sp.stop_tokens) if (s == tok) return true;
@@ -1244,6 +1256,14 @@ private:
         // finish them in the order they filled before admitting new work.
         std::deque<ActiveSlot> overflow;
         bool full_context = false;
+        auto next_look = std::chrono::steady_clock::now();
+        auto drop_waiting = [&](ActiveSlot& sl, bool canc) {
+            slot_used_[sl.sid] = false;
+            StepTiming tm{};
+            tm.prompt_tokens = static_cast<int>(sl.job->prompt_ids->size());
+            tm.cached_tokens = sl.cached_tokens;
+            finish_job(sl.job, canc, g_stop.load() || stopped_, canc, tm);
+        };
         for (;;) {
             // Wait for work when idle
             if (active_.empty() && overflow.empty()) {
@@ -1277,16 +1297,25 @@ private:
                 break;
             }
 
+            // New chats wait for full slots, so a client that has left must not keep its place.
+            if (!overflow.empty() && std::chrono::steady_clock::now() >= next_look) {
+                next_look = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+                for (auto it = overflow.begin(); it != overflow.end();) {
+                    if (left_while_waiting(*it->job)) {
+                        drop_waiting(*it, true);
+                        it = overflow.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+
             if (active_.empty() && !overflow.empty()) {
                 ActiveSlot sl = std::move(overflow.front());
                 overflow.pop_front();
                 const bool canc = cancelled_before_resume(*sl.job);
                 if (canc || !engine_.batch_copy_to_active(sl.sid)) {
-                    slot_used_[sl.sid] = false;
-                    StepTiming tm{};
-                    tm.prompt_tokens = static_cast<int>(sl.job->prompt_ids->size());
-                    tm.cached_tokens = sl.cached_tokens;
-                    finish_job(sl.job, canc, g_stop.load() || stopped_, canc, tm);
+                    drop_waiting(sl, canc);
                     continue;
                 }
                 active_.push_back(std::move(sl));
@@ -2099,7 +2128,8 @@ static void handle_client(int cfd, ServerState& st) {
         interrupted = g_stop.load();
         if (interrupted) return true;
         cancelled = stream ? stream_client_gone(cfd) : client_gone(cfd);
-        if (cancelled) st.engine.discard_incomplete_replay();
+        // The batch thread asks between steps. It has no unfinished prompt, and the engine is its own.
+        if (cancelled && !use_batch_sched) st.engine.discard_incomplete_replay();
         return cancelled;
     };
 
