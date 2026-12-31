@@ -2904,17 +2904,13 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         limited = not stopped_by_seq and _hit_token_limit(parser, payload, stats, tok_count)
         stop_reason = "max_tokens" if limited else ("tool_use" if has_tools else ("stop_sequence" if stopped_by_seq else "end_turn"))
         prompt_n = int(stats.get("prompt_tokens", len(prompt_ids)))
-        cached_n = int(stats.get("cached_tokens", 0))
         comp_n = int(stats.get("completion_tokens", tok_count))
         self._write_sse(
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": matched_stop if stop_reason == "stop_sequence" else None},
-                "usage": {
-                    "input_tokens": max(0, prompt_n - cached_n),
-                    "cache_read_input_tokens": cached_n,
-                    "output_tokens": comp_n,
-                },
+                # message_start already counted the full prompt before reuse was known.
+                "usage": {"input_tokens": prompt_n, "output_tokens": comp_n},
             },
             event="message_delta",
         )
