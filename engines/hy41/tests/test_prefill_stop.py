@@ -69,6 +69,56 @@ def test_disconnect_or_stop_during_prompt():
         Server.binary = old
 
 
+def test_retry_after_last_chunk():
+    # The CPU shims cannot replay graphs. Give the scheduler room for the
+    # default slots and make the first token depend on the length of the chat.
+    src = ROOT / "src/server"
+    server = (src / "hy41_server.cpp").read_text()
+    init = "hy41::EngineConfig ecfg;"
+    assert server.count(init) == 1
+    server = server.replace(init, init + """
+    ecfg.enable_graphs = false;
+    fake::memory = 100ULL << 30;
+    fake::best_word = [](int32_t) { return fake::text.size() > 6000 ? 'B' : 'A'; };
+    """)
+    # Hold the final chunk of the follow-up until the client closes.
+    code = hook.replace("n == 8192", "n > 3000 && n < 5000").replace("EMBED", embed)
+    old = Server.binary
+    Server.binary = build(TMP, code + server, ("-I" + str(src), src / "hy41_tokenizer.cpp", "-Wl,--wrap=" + embed))
+    path = "/v1/chat/completions"
+    first = dict(messages=[dict(role="user", content="x" * 5000)], max_tokens=8,
+                 temperature=0, reasoning_effort="no_think")
+    try:
+        for args in [("--no-engram",), ("--no-engram", "--max-batch", "1")]:
+            for stream in (False, True):
+                with Server(args=args) as s:
+                    msg = s.post(path, first)["choices"][0]["message"]
+                    assert msg["content"].startswith("A"), msg
+                    follow = dict(first, messages=first["messages"] + [msg, dict(role="user", content="y" * 4000)])
+                    gate = Path(str(s.prompts_file) + ".go")
+                    gate.unlink(missing_ok=True)
+                    s.prompts_file.write_text("")
+                    with send_only(s.port, dict(follow, stream=stream)) as client:
+                        if stream:
+                            assert b"200" in client.recv(4096)
+                        for _ in range(500):
+                            if s.prompts_file.read_text().strip():
+                                break
+                            time.sleep(.01)
+                        assert 3000 < int(s.prompts_file.read_text()) < 5000
+                    # Let the close reach the server before completing that chunk.
+                    assert s.request("/health")[0] == 200
+                    gate.touch()
+                    retry = s.post(path, follow)
+                with Server(args=args) as fresh:
+                    full = fresh.post(path, follow)
+                assert full["choices"][0]["message"]["content"].startswith("B"), full
+                assert retry["choices"] == full["choices"], (retry, full)
+                assert retry["usage"]["prompt_tokens_details"]["cached_tokens"] > 9000
+    finally:
+        Server.binary = old
+
+
 def test_half_closed_stream_keeps_its_answer():
     # This client has only finished sending. It still reads its answer.
     old = Server.binary

@@ -1278,6 +1278,7 @@ private:
                 run_sp.cancel_prefill = [&]() {
                     if (g_stop.load() || stopped_) return true;
                     if (solo_job->cancel_req.load(std::memory_order_acquire) || sock_gone_readonly(solo_job->cfd)) {
+                        engine_.discard_incomplete_replay();
                         pf_cancelled = true;
                         return true;
                     }
@@ -1358,6 +1359,7 @@ private:
                     [&]() {
                         if (g_stop.load() || stopped_) return true;
                         if (next_job->cancel_req.load(std::memory_order_acquire) || sock_gone_readonly(next_job->cfd)) {
+                            engine_.discard_incomplete_replay();
                             pf_cancelled = true;
                             return true;
                         }
@@ -2046,6 +2048,7 @@ static void handle_client(int cfd, ServerState& st) {
         interrupted = g_stop.load();
         if (interrupted) return true;
         cancelled = stream ? stream_client_gone(cfd) : client_gone(cfd);
+        if (cancelled) st.engine.discard_incomplete_replay();
         return cancelled;
     };
 
