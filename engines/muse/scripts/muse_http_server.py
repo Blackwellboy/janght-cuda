@@ -2415,7 +2415,7 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             reason_index: int = 0,
         ) -> Dict[str, Any]:
             output_items: List[Dict[str, Any]] = []
-            if full_text or not tool_calls:
+            if full_text:
                 output_items.append(
                     {
                         "id": msg_item_id,
