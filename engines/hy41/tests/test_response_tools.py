@@ -237,6 +237,32 @@ def test_follow_up():
             assert tuple(hashlib.sha256(p.encode()).hexdigest() for p in (initial, stored)) == digests
 
 
+def test_replayed_reasoning_between_calls():
+    thought = {"type": "reasoning", "summary": [],
+               "content": [{"type": "reasoning_text", "text": "Check both."}]}
+    user = {"role": "user", "content": "Check"}
+    for stream in (False, True):
+        calls = BEGIN + call("lookup", {"code": "003"}) + PING + END
+        with Server([*b"Check both.", THINK_END, *("Checking." + calls).encode(), EOS], [EOS]) as s:
+            first = request(s, dict(input="Check", tools=TOOLS), stream)
+            text, one, two = first["output"]
+            # The second call finished first. Only the first one failed.
+            results = [dict(type="function_call_output", call_id=two["call_id"], output="Online"),
+                       dict(type="function_call_output", call_id=one["call_id"], output="Lookup failed")]
+            follow = dict(input=results, tools=TOOLS, previous_response_id=first["id"])
+            request(s, follow, stream)
+            saved = s.prompts()[-1]
+            assert "<think:opensource>Check both.</think:opensource>Checking." in saved
+            assert saved.index("Lookup failed") < saved.index("Online")
+            for items in ([text, one, thought, two], [thought, text, one, two]):
+                body = dict(input=[user, *items, *results], tools=TOOLS)
+                request(s, body, stream)
+                assert s.prompts()[-1] == saved, s.prompts()[-1]
+                request(s, dict(body, reasoning={"effort": "none"}), stream)
+                prompt = s.prompts()[-1]
+                assert "Check both." not in prompt and prompt.index("Lookup failed") < prompt.index("Online")
+
+
 def test_saved_thinking():
     thought = "check the stock"
     for stream in (False, True):
