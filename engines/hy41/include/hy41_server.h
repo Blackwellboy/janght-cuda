@@ -232,6 +232,10 @@ struct ChatMessage {
     std::string tool_calls_json;
 };
 
+// Indices for a run of parallel results. Empty means keep the input order.
+std::vector<size_t> tool_result_order(const std::vector<ChatMessage>& messages, size_t first, size_t end,
+                                      const std::vector<std::string>& ids);
+
 struct ParsedOutput {
     std::string reasoning;
     std::string content;
