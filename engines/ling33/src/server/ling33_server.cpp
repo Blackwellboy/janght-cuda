@@ -260,8 +260,15 @@ struct ParsedToolCall {
 struct LingTools {
     using Value = JsonValue;
     std::unordered_map<std::string, Value> params;
-    std::unordered_set<std::string> selected;
+    std::unordered_set<std::string> selected, offered;
     bool parallel = true;
+
+    // For a call without arguments the model sometimes writes a stray brace after the name.
+    void trim_name(std::string& name) const {
+        if (name.empty() || name.back() != '}' || offered.count(name)) return;
+        const auto plain = name.substr(0, name.size() - 1);
+        if (offered.count(plain)) name = plain;
+    }
 
     // As in glm54_serve, use the schema to recover types, not to validate
     // the model's choice of function, required fields or argument values.
@@ -427,6 +434,7 @@ static void parse_think_and_tools(
             size_t nl = inner.find_first_of("\r\n<");
             tc.name = (nl == std::string::npos) ? inner : inner.substr(0, nl);
             while (!tc.name.empty() && (tc.name.back() == ' ' || tc.name.back() == '\t')) tc.name.pop_back();
+            if (spec) spec->trim_name(tc.name);
             std::string args = "{";
             size_t kp = (nl == std::string::npos) ? inner.size() : nl;
             bool first = true;
@@ -1230,6 +1238,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 if (is_anthropic ? !tool.find("input_schema") : field(tool, "type") != "function") continue;
                 const auto n = field(tool, "name");
                 if (n.empty() || (!name.empty() && name != n)) continue;
+                spec.offered.insert(n);
                 auto fn = tool;
                 auto& fields = fn.obj_val;
                 fields.erase(std::remove_if(fields.begin(), fields.end(),
@@ -1248,6 +1257,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             if (const auto* fn = tool.find("function")) {
                 auto n = field(*fn, "name");
                 if (!name.empty() && name != n) continue;
+                spec.offered.insert(n);
                 if (const auto* p = fn->find("parameters")) spec.params[n] = *p;
             }
             if (!tools_json.empty()) tools_json += '\n';
@@ -1372,6 +1382,20 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         return true;
     };
 
+    // The model can also end its reply right after that stray brace, without the closing token.
+    auto end_open_call = [&] {
+        if (pending_call.empty() || !matched_stop.empty() || out_ids.empty() || !is_stop_token(out_ids.back())) return false;
+        auto name = pending_call.substr(std::strlen("<tool_call>"));
+        name.resize(name.find_last_not_of(" \t\r\n") + 1);
+        const auto written = name;
+        spec.trim_name(name);
+        if (name == written || (!spec.selected.empty() && !spec.selected.count(name)) ||
+            (!spec.parallel && !tools.empty())) return false;
+        tools.push_back({gen_id("call"), name, "{}"});
+        pending_call.clear();
+        return true;
+    };
+
     // Finish the current span at each real delimiter. Text can stream
     // immediately, while a call is emitted only once its closing token arrives.
     auto generate_items = [&](auto& items) {
@@ -1420,6 +1444,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return !aborted_disconnect && matched_stop.empty();
             });
         }
+        if (end_open_call()) items.tool(tools.back());
         if (!pending_call.empty()) span = std::move(pending_call); // the reply ended inside a call: show it as text
         if (aborted_disconnect) return false;
         finish(cut_by_limit());
@@ -1589,6 +1614,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 size_t safe = append_piece(full_raw, tok.decode_token(id), stop_strs, matched_stop, released, true);
                 return release_to(safe) && matched_stop.empty();
             });
+            end_open_call();
             full_raw += pending_call; // the reply ended inside a call: show it as text
             if (!aborted_disconnect && released < full_raw.size()) release_to(full_raw.size());
             // The pending bytes are an unfinished code point at the token limit.
@@ -1656,6 +1682,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 return matched_stop.empty();
             });
         }
+        end_open_call();
         full_raw += pending_call; // the reply ended inside a call: show it as text
         if (aborted_disconnect) { ::close(fd); return; }
 
