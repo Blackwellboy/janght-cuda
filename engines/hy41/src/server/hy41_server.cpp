@@ -277,11 +277,21 @@ static bool extract_json_text(const std::string& body, const std::string& key, s
     return true;
 }
 
+// Save the original image files so later turns can rebuild the vision inputs.
+using ImageFiles = std::vector<std::vector<uint8_t>>;
+
+static bool prepare_image(const std::vector<uint8_t>& file, vision::PreprocessedImage& image, std::string& err) {
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgb;
+    return vision::decode_image_bytes_to_rgb(file.data(), file.size(), w, h, rgb, &err) &&
+           vision::preprocess_image_rgb(rgb.data(), w, h, image, &err);
+}
+
 // Text (and optional vision images) given as a string or array of content blocks.
 static bool extract_json_content_vl(
     const std::string& body, const std::string& key, std::string& out,
     std::vector<vision::PreprocessedImage>* out_images, int& img_counter, std::string& img_err,
-    size_t p = 0, const char* sep = "", bool tool_result = false)
+    size_t p = 0, const char* sep = "", bool tool_result = false, ImageFiles* files = nullptr)
 {
     if (extract_json_string(body, key, out, p)) return true;
     if (!find_json_key(body, key, p) || body[p] != '[') return false;
@@ -324,14 +334,11 @@ static bool extract_json_content_vl(
                 img_err = "Image content block missing base64 data or data:image/... URI";
                 return;
             }
-            std::vector<uint8_t> raw_bytes, rgb;
-            int w = 0, h = 0;
+            std::vector<uint8_t> raw_bytes;
             vision::PreprocessedImage pimg;
             if (!vision::decode_base64_image_url(url_or_b64, raw_bytes, &img_err) ||
-                !vision::decode_image_bytes_to_rgb(raw_bytes.data(), raw_bytes.size(), w, h, rgb, &img_err) ||
-                !vision::preprocess_image_rgb(rgb.data(), w, h, pimg, &img_err)) {
-                return;
-            }
+                !prepare_image(raw_bytes, pimg, img_err)) return;
+            if (files) files->push_back(std::move(raw_bytes));
             ++img_counter;
             std::string marker = "Picture " + std::to_string(img_counter) +
                                  ": <\xef\xbd\x9c" "hy_image\xe2\x96\x81" "start:opensource\xef\xbd\x9c>";
@@ -498,7 +505,7 @@ static std::vector<ChatMessage> extract_messages(
 static std::vector<ChatMessage> extract_responses_input(
     const std::string& body,
     std::vector<vision::PreprocessedImage>* out_images = nullptr,
-    std::string* out_img_err = nullptr)
+    std::string* out_img_err = nullptr, ImageFiles* files = nullptr)
 {
     std::vector<ChatMessage> msgs;
     std::string single;
@@ -508,7 +515,7 @@ static std::vector<ChatMessage> extract_responses_input(
     }
     size_t p = 0;
     if (!find_json_key(body, "input", p) || body[p] != '[') return msgs;
-    int img_counter = 0;
+    int img_counter = out_images ? static_cast<int>(out_images->size()) : 0;
     std::string img_err;
     std::unordered_set<std::string> answered;
     for_json_array(body, p, [&](size_t elem) {
@@ -556,7 +563,7 @@ static std::vector<ChatMessage> extract_responses_input(
         }
         extract_json_string(body, "role", m.role, elem);
         const size_t imgs_before = out_images ? out_images->size() : 0;
-        if (!extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, elem)) {
+        if (!extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, elem, "", false, files)) {
             extract_json_string(body, "text", m.content, elem);
         }
         if (img_err.empty() && out_images && out_images->size() > imgs_before &&
@@ -651,6 +658,7 @@ struct StoredResponse {
     std::string instructions;
     int64_t created_at = 0;
     size_t approx_bytes = 0;
+    ImageFiles images;
 };
 
 class ResponseStore {
@@ -664,6 +672,8 @@ public:
             bytes += m.role.size() + m.content.size() + m.reasoning_content.size() +
                      m.tool_call_id.size() + m.tool_calls_json.size() + 64;
         }
+        bytes += entry.images.capacity() * sizeof(ImageFiles::value_type);
+        for (const auto& file : entry.images) bytes += file.capacity();
         entry.approx_bytes = bytes;
         if (entry.approx_bytes > kMaxBytes) return;
 
@@ -1835,6 +1845,7 @@ static void handle_client(int cfd, ServerState& st) {
     bool resp_store = true;
     std::vector<ChatMessage> resp_clean_msgs, prompt_msgs;
     std::vector<vision::PreprocessedImage> req_images;
+    ImageFiles resp_images;
     std::string img_err;
 
     std::string prompt_str;
@@ -1859,10 +1870,14 @@ static void handle_client(int cfd, ServerState& st) {
                           "\"message\":\"Previous response '" + json_escape(prev_resp_id) + "' not found\"}}");
                 return;
             }
-            resp_clean_msgs = prev.clean_messages;
+            resp_clean_msgs = std::move(prev.clean_messages);
+            resp_images = std::move(prev.images);
+            for (const auto& file : resp_images) {
+                if (!prepare_image(file, req_images.emplace_back(), img_err)) return refuse(img_err);
+            }
         }
 
-        auto input_msgs = extract_responses_input(body, &req_images, &img_err);
+        auto input_msgs = extract_responses_input(body, &req_images, &img_err, resp_store ? &resp_images : nullptr);
         if (!img_err.empty()) return refuse(img_err);
         if (has_unknown_role(input_msgs)) return refuse("Unsupported message role. Use system, developer, user, assistant or tool");
         if (input_msgs.empty()) return refuse("input has no message, or the request is not valid JSON");
@@ -2044,7 +2059,7 @@ static void handle_client(int cfd, ServerState& st) {
         if (resp_store) {
             resp_clean_msgs.push_back(std::move(assistant));
             st.response_store.put(StoredResponse{
-                rid, json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
+                rid, json, std::move(resp_clean_msgs), resp_instructions, created_at, 0, std::move(resp_images)});
         }
         return json;
     };
@@ -2321,7 +2336,7 @@ static void handle_client(int cfd, ServerState& st) {
             if (resp_store) {
                 resp_clean_msgs.push_back(ChatMessage{"assistant", resp_acc_text, saved_thinking, "", ""});
                 st.response_store.put(StoredResponse{
-                    rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
+                    rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0, std::move(resp_images)});
             }
             const std::string part = "{\"type\":\"output_text\",\"text\":\"" + json_escape(resp_acc_text) + "\",\"annotations\":[]}";
             items.event("output_text.done", plain_text_ref + ",\"text\":\"" + json_escape(resp_acc_text) + "\"");
@@ -2411,7 +2426,7 @@ static void handle_client(int cfd, ServerState& st) {
             if (resp_store) {
                 resp_clean_msgs.push_back(ChatMessage{"assistant", parsed.content, parsed.reasoning, "", ""});
                 st.response_store.put(StoredResponse{
-                    rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
+                    rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0, std::move(resp_images)});
             }
             send_http(cfd, 200, "application/json", resp_json);
         } else {

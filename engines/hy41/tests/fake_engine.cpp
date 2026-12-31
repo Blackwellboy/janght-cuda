@@ -30,6 +30,7 @@ Hy41Engine::Hy41Engine() {}
 Hy41Engine::~Hy41Engine() {}
 // $FAKE_SLOTS is the number of requests answered side by side. Without it they come one after the other.
 bool Hy41Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; cfg_.max_batch = 1;
+    vision_loaded_ = std::getenv("FAKE_PICTURES") != nullptr;
     if (const char* slots = std::getenv("FAKE_SLOTS")) cfg_.max_batch = std::atoi(slots);
     return true;
 }
@@ -75,8 +76,16 @@ bool Hy41Engine::forward_batch_step(const int32_t* ids, const int32_t*, int n, f
     }
     return true;
 }
-bool Hy41Engine::generate_vl(const std::vector<int32_t>&, const std::vector<vision::PreprocessedImage>&,
-                             const SamplingParams&, std::vector<int32_t>&, StepTiming*, std::function<bool(int32_t)>) { return false; }
+// Record what the vision encoder would see, including the order of equal-sized pictures.
+bool Hy41Engine::generate_vl(const std::vector<int32_t>& prompt, const std::vector<vision::PreprocessedImage>& images,
+                             const SamplingParams& sp, std::vector<int32_t>& out, StepTiming* tm,
+                             std::function<bool(int32_t)> on_token) {
+    if (!vision_loaded_) return false;
+    std::ofstream log(std::getenv("FAKE_PICTURES"), std::ios::app);
+    for (const auto& im : images) log << im.num_tokens() << ' ' << im.patches_bf16.front() << ' ';
+    log << std::endl;
+    return generate(prompt, sp, out, tm, on_token);
+}
 
 bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingParams& sp,
                           std::vector<int32_t>& out, StepTiming* tm, std::function<bool(int32_t)> on_token) {
