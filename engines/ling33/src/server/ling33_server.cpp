@@ -1610,7 +1610,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                     "\"}}]},\"finish_reason\":null}]}\n\n";
                 if (!sse.send(ev)) { ::close(fd); return; }
             }
-            const char* fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
+            const char* fr = cut_by_len ? "length" : (!tools.empty() ? "tool_calls" : "stop");
             std::string end_ev = "data: {\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                  std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
                                  "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]";
@@ -1698,7 +1698,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                                ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}";
             send_json(resp);
         } else {
-            std::string fr = !tools.empty() ? "tool_calls" : (cut_by_len ? "length" : "stop");
+            std::string fr = cut_by_len ? "length" : (!tools.empty() ? "tool_calls" : "stop");
             std::string msg_j = "{\"role\":\"assistant\",\"content\":\"" + json_escape_str(content) + "\"";
             if (!reasoning.empty()) msg_j += ",\"reasoning_content\":\"" + json_escape_str(reasoning) + "\"";
             if (!tools.empty()) {

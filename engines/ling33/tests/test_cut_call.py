@@ -30,6 +30,7 @@ def test_cut_call():
                     calls = [d["partial_json"] for d in deltas if "partial_json" in d]
                     assert got[-2]["delta"]["stop_reason"] == "max_tokens", got
                 else:
+                    assert last["choices"][0]["finish_reason"] == "length", last
                     rows = [e["choices"][0]["delta"] for e in got] if stream else [got["choices"][0]["message"]]
                     parts = ["".join(r.get("content", "") for r in rows)]
                     calls = [c["function"]["arguments"] for r in rows for c in r.get("tool_calls", [])]
