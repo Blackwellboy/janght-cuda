@@ -263,6 +263,34 @@ def test_replayed_reasoning_between_calls():
                 assert "Check both." not in prompt and prompt.index("Lookup failed") < prompt.index("Online")
 
 
+def test_replay_incomplete_call():
+    for stream in (False, True):
+        with Server([*("Checking." + BOTH).encode(), EOS], [EOS]) as s:
+            text, one, two = request(s, ASK, stream)["output"]
+            cut = dict(two, status="incomplete")
+            result = dict(type="function_call_output", call_id=one["call_id"], output="Found")
+            error = dict(result, call_id=two["call_id"], output="Ping failed")
+            user = dict(role="user", content=ASK["input"])
+
+            def replay(*items):
+                return request(s, dict(ASK, input=[user, text, one, *items]), stream)
+
+            replay(result)
+            replay(dict(cut, arguments="{"), result)
+            replay(cut, result)
+            clean, partial, actual = s.prompts()[-3:]
+            assert "Checking." in clean and call("lookup", ARGS) in clean and "Found" in clean
+            assert partial == actual == clean
+
+            # Keep a call with an error result, and a finished call still waiting for its result.
+            replay(cut, error, result)
+            answered = s.prompts()[-1]
+            assert BOTH in answered and answered.index("Found") < answered.index("Ping failed")
+            pending = replay(two, result)
+            request(s, dict(ASK, input=[error], previous_response_id=pending["id"]), stream)
+            assert BOTH in s.prompts()[-1] and "Ping failed" in s.prompts()[-1]
+
+
 def test_saved_thinking():
     thought = "check the stock"
     for stream in (False, True):

@@ -44,6 +44,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hy41::server {
@@ -509,6 +510,13 @@ static std::vector<ChatMessage> extract_responses_input(
     if (!find_json_key(body, "input", p) || body[p] != '[') return msgs;
     int img_counter = 0;
     std::string img_err;
+    std::unordered_set<std::string> answered;
+    for_json_array(body, p, [&](size_t elem) {
+        std::string type, id;
+        if (extract_json_string(body, "type", type, elem) && type == "function_call_output" &&
+            extract_json_string(body, "call_id", id, elem) && !id.empty())
+            answered.insert(id);
+    });
     for_json_array(body, p, [&](size_t elem) {
         if (!img_err.empty()) return;
         std::string s;
@@ -526,6 +534,12 @@ static std::vector<ChatMessage> extract_responses_input(
                 if (!extract_json_text(body, "content", m.reasoning_content, elem))
                     extract_json_string(body, "text", m.reasoning_content, elem);
                 if (m.reasoning_content.empty()) return;
+            }
+            if (type == "function_call") {
+                // Keep a cut call only if the client sent a result for it.
+                std::string status, id;
+                if (extract_json_string(body, "status", status, elem) && status == "incomplete" &&
+                    (!extract_json_string(body, "call_id", id, elem) || !answered.count(id))) return;
             }
             if (msgs.empty() || msgs.back().role != "assistant")
                 msgs.push_back(ChatMessage{"assistant", "", "", "", ""});
