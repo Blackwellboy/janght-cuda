@@ -14,9 +14,10 @@ with tempfile.TemporaryDirectory() as folder:
     for name in ("musespark", "scripts/start_cluster.sh", "scripts/stop_cluster.sh"):
         shutil.copy(engine / name, root / name)
     for name, body in {
-        "ssh": "exit 0", "scp": "exit 0",
+        "ssh": 'case "$*" in *setsid*) touch "$HOME/launched" ;; esac', "scp": "exit 0",
         "pkill": 'echo "$*" >> "$HOME/stops"', "pgrep": "exit 1", "sleep": "exit 0",
-        "curl": "exit 0", "setsid": "exit 0", "build/muse_server": "exit 0", "python": "exit 0",
+        "curl": 'test ! -f "$HOME/fleet.conf" || test -f "$HOME/launched"',
+        "setsid": "exit 0", "build/muse_server": "exit 0", "python": "exit 0",
     }.items():
         (root / name).write_text("#!/bin/sh\n" + body + "\n")
         (root / name).chmod(0o700)
@@ -53,6 +54,7 @@ with tempfile.TemporaryDirectory() as folder:
     (root / "fleet.conf").write_text("RANK0_SSH=0\n")
     stops.write_text("")
     for cmd in ("start", "restart"):
+        (root / "launched").unlink(missing_ok=True)
         remote = run("musespark", cmd, "--model", "remote", "--model-name", "--local")
         assert remote.returncode == 0 and "READY" in remote.stdout, remote.stderr
         assert not stops.read_text(), "a cluster " + cmd + " stopped the local server"

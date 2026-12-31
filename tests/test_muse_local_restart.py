@@ -17,6 +17,8 @@ with tempfile.TemporaryDirectory() as folder:
         (root / tool).chmod(0o700)
     (root / "pkill").write_text("#!/bin/sh\n")
     (root / "pkill").chmod(0o700)
+    (root / "curl").write_text("#!/bin/sh\nexit 1\n")
+    (root / "curl").chmod(0o700)
     # The recorded number may belong to another program by now.
     other = sp.Popen(["sleep", "60"])
     record = root / "http.pid"

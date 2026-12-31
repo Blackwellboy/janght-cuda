@@ -31,7 +31,7 @@ case "${!#}" in
         echo "$rank" >> "$HOME/actions" ;;
     *"IPC server listening"*) echo 1 ;;
 esac''',
-        "nvidia-smi": "echo 0", "curl": "exit 0", "timeout": "exit 1", "scp": "exit 0",
+        "nvidia-smi": "echo 0", "curl": '[[ -z "$OLD" || $(wc -l < "$HOME/actions") -gt 4 ]]', "timeout": "exit 1", "scp": "exit 0",
     }.items():
         (home / tool).write_text("#!/bin/bash\n" + body + "\n")
         (home / tool).chmod(0o700)

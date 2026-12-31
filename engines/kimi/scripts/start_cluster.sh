@@ -34,6 +34,7 @@ fi
 
 source "$FLEET_CONF"
 HTTP_PORT="${HTTP_LISTEN##*:}"
+RANK0_HOST="${RANK0_SSH##*@}"
 
 # Check the whole fleet before any rank stops a running server.
 for host in "$RANK0_SSH" "$RANK1_SSH" "$RANK2_SSH" "$RANK3_SSH"; do
@@ -69,6 +70,15 @@ for r in 0 1 2 3; do
 done
 for p in "${SYNC_PIDS[@]}"; do wait "$p"; done
 
+# Check after stopping the old ranks so a restart can use the same port.
+api_ready() {
+  curl -fsS --noproxy '*' --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" >/dev/null 2>&1
+}
+if api_ready; then
+  echo "Port $HTTP_PORT already answers /health. Stop the existing server or choose another --port." >&2
+  exit 1
+fi
+
 T0=$SECONDS
 for r in 0 1 2 3; do
   ssh_var="RANK${r}_SSH"
@@ -88,7 +98,7 @@ if [[ "$WAIT_READY" == "1" ]]; then
   echo -n "[k3spark] Loading 406 GB weights via O_DIRECT NVMe & initializing dual-200GbE RDMA ring"
   for _ in $(seq 1 45); do
     READY=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no "$RANK0_SSH" "grep -q 'IPC server listening' $LOG_DIR/rank0.out 2>/dev/null && echo 1 || echo 0" 2>/dev/null || echo 0)
-    if [[ "$READY" == "1" ]] && curl -fsS --max-time 2 "http://${RANK0_SSH}:${HTTP_PORT}/health" >/dev/null 2>&1; then
+    if [[ "$READY" == "1" ]] && api_ready; then
       ELAPSED=$((SECONDS - T0))
       echo " done (${ELAPSED}s)!"
       echo ""

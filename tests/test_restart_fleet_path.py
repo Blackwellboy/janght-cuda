@@ -20,7 +20,7 @@ for family in ("muse", "ergo"):
     *setsid*) echo "start ${@: -2:1}" >> "$HOME/actions" ;;
     *"IPC server listening"*) echo 1 ;;
 esac''',
-            "scp": "exit 0", "curl": "exit 0", "sleep": "exit 0",
+            "scp": "exit 0", "curl": 'grep -q "^start " "$HOME/actions"', "sleep": "exit 0",
         }.items():
             (root / tool).write_text("#!/bin/bash\n" + body + "\n")
             (root / tool).chmod(0o700)

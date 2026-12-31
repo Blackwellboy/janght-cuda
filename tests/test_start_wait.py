@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as folder:
         "".join(f"RANK{i}_SSH={i}\nRANK{i}_WEIGHTS=w{i}\n" for i in range(4)))
     for name, body in {
         "ssh": 'if [[ $* == *"IPC server listening"* ]]; then echo q >> "$HOME/polls"; echo "$RANK_OK"; fi',
-        "curl": 'echo q >> "$HOME/api"; [[ $API_OK == 1 && $(wc -l < "$HOME/api") -ge 2 ]]',
+        "curl": '[[ -s "$HOME/polls" ]] || exit 1; echo q >> "$HOME/api"; [[ $API_OK == 1 && $(wc -l < "$HOME/api") -ge 2 ]]',
         "scp": "exit 0", "sleep": "exit 0",
     }.items():
         tool = root / name

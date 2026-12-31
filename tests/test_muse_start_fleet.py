@@ -19,7 +19,7 @@ case "$cmd" in
     *pkill*) echo "stop $rank" >> "$HOME/log" ;;
     *setsid*) echo "start $rank" >> "$HOME/log" ;;
 esac''',
-        "scp": "exit 0", "curl": "exit 0", "sleep": "exit 0", "pkill": "exit 1",
+        "scp": "exit 0", "curl": 'grep -q "^start " "$HOME/log"', "sleep": "exit 0", "pkill": "exit 1",
     }.items():
         (root / name).write_text("#!/bin/bash\n" + body + "\n")
         (root / name).chmod(0o700)
