@@ -92,7 +92,8 @@ def _schema_types(schema: Any, root: Optional[Dict[str, Any]] = None, seen: Opti
     choices = [schema["const"]] if "const" in schema else schema.get("enum")
     if isinstance(choices, list) and choices and all(v is None or isinstance(v, str) for v in choices):
         literals = {"null" if v is None else "string" for v in choices}
-        return literals & types if types else literals
+        types = _schema_types({k: v for k, v in schema.items() if k not in ("const", "enum")}, root, set(seen or ()))
+        return literals & types if types and "any" not in types else literals
     seen = set() if seen is None else seen
     for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
         ref = sub.get("$ref") if root and isinstance(sub, dict) else None

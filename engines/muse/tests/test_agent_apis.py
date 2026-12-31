@@ -600,9 +600,12 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         params = {"type": "object", "properties": {
             "region": codes, "backup": codes,
             "label": {"oneOf": [{"const": "true"}, {"const": "false"}, {"const": None}]},
-            "version": {"const": "3"}, "limit": {"enum": ["auto", 10]}}}
-        values = {"region": "123", "backup": "null", "label": "true", "version": "3", "limit": "10"}
-        self.check_tool_arguments(values, params, dict(values, backup=None, limit=10))
+            "version": {"const": "3"}, "limit": {"enum": ["auto", 10]},
+            "word": {"enum": ["null", None], "anyOf": [{"type": "string"}]},
+            "spare": {"enum": ["1", None], "anyOf": [{"type": "string"}, {"type": "null"}]}}}
+        values = {"region": "123", "backup": "null", "label": "true", "version": "3", "limit": "10",
+                  "word": "null", "spare": "null"}
+        self.check_tool_arguments(values, params, dict(values, backup=None, spare=None, limit=10))
 
     def test_shared_tool_argument_choices(self):
         def ref(name):
