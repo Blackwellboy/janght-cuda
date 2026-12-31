@@ -1165,9 +1165,20 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         if (auto* inp = req.find("input")) {
             if (inp->is_string()) history_msgs.push_back({"user", inp->str_val, "", ""});
             else if (inp->is_array()) {
+                std::unordered_set<std::string> answered;
+                for (const auto& it : inp->arr_val) {
+                    if (field(it, "type") != "function_call_output") continue;
+                    const auto id = call_id(it, "call_id");
+                    if (!id.empty()) answered.insert(id);
+                }
                 for (const auto& it : inp->arr_val) {
                     // A replayed reasoning item is not a user turn between parallel calls.
-                    if (it.is_object() && field(it, "type") != "reasoning") append_history(history_msgs, it, false);
+                    const auto type = field(it, "type");
+                    if (!it.is_object() || type == "reasoning") continue;
+                    // Keep a cut call only if the client sent a result for it.
+                    if (type == "function_call" && field(it, "status") == "incomplete" &&
+                        !answered.count(call_id(it, "call_id"))) continue;
+                    append_history(history_msgs, it, false);
                 }
             }
         }

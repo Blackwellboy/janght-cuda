@@ -63,6 +63,34 @@ def test_response_calls():
             assert "<tools>" not in s.prompts()[-1]
 
 
+def test_replay_incomplete_call():
+    first = dict(type="function_call", name="add", call_id="a", status="completed", arguments='{"id":"123"}')
+    second = dict(first, call_id="b", arguments='{"id":"456"}')
+    cut = dict(second, status="incomplete")
+    result = dict(type="function_call_output", call_id="a", output="Added")
+    error = dict(result, call_id="b", output="Bad arguments")
+    for stream in (False, True):
+        with server(*[[EOS]] * 6) as s:
+            def replay(*items):
+                r = s.request(ROUTE, dict(input=[USER, first, *items], tools=TOOLS, stream=stream))
+                return r[-1]["response"] if stream else r
+
+            replay(result)
+            replay(dict(cut, arguments='{"id":"4'), result)
+            replay(cut, result)
+            clean, partial, actual = s.prompts()[-3:]
+            assert "<arg_value>123</arg_value>" in clean and "Added" in clean
+            assert partial == actual == clean
+
+            # An error result still needs its call. A finished call can be answered later.
+            replay(cut, result, error)
+            answered = s.prompts()[-1]
+            assert "<arg_value>456</arg_value>" in answered and "Bad arguments" in answered
+            pending = replay(second, result)
+            s.request(ROUTE, dict(previous_response_id=pending["id"], input=[error], tools=TOOLS))
+            assert s.prompts()[-1] == answered
+
+
 def test_saved_thinking_with_tools():
     reply = [*b"check the stock", THINK_END, *b"Checking.", *call({"id": "123"}), EOS]
     plain = [*b"check the stock", THINK_END, *b"Checking.", EOS]
@@ -158,6 +186,7 @@ def test_add_string_labels():
 
 if __name__ == "__main__":
     test_response_calls()
+    test_replay_incomplete_call()
     test_add_string_labels()
     test_saved_thinking_with_tools()
     test_saved_thinking_before_first_item()
