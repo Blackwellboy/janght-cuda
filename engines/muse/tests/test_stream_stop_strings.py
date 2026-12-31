@@ -33,6 +33,7 @@ import muse_http_server as front  # noqa: E402
 
 class FrontEndCase(unittest.TestCase):
     TOKENS = []
+    CACHED = 1
     FINISH = True  # False: the backend process dies before the "done" line
 
     def setUp(self):
@@ -49,10 +50,10 @@ class FrontEndCase(unittest.TestCase):
                 for i, t in enumerate(case.TOKENS):
                     event = {"t": t}
                     if i == 0 and case.payload.get("include_prefill"):
-                        event["cached_tokens"] = 1
+                        event["cached_tokens"] = case.CACHED
                     self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
                 if case.FINISH:
-                    self.wfile.write(b'data: {"done":true,"cached_tokens":1}\n\ndata: [DONE]\n\n')
+                    self.wfile.write(b'data: {"done":true,"cached_tokens":%d}\n\ndata: [DONE]\n\n' % case.CACHED)
 
         self.backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         self.front = ThreadingHTTPServer(("127.0.0.1", 0), front.MuseHTTPHandler)
@@ -112,26 +113,36 @@ class StopStrings(FrontEndCase):
 
     def test_cached_prompt_with_and_without_a_stop(self):
         self.TOKENS = chat_tokens("OKSTOPmore")
-        for chat in (True, False):
+        messages = [{"role": "user", "content": "hi"}]
+        total = len(self.front.muse_state.render_chat_prompt(messages))
+        for chat, cached in ((True, 1), (False, 0), (False, 1), (False, total)):
+            self.CACHED = cached
             for stream in (False, True):
                 for stop in ("STOP", "absent"):
-                    with self.subTest(chat=chat, stream=stream, stop=stop):
-                        body = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+                    with self.subTest(chat=chat, cached=cached, stream=stream, stop=stop):
+                        body = {"messages": messages, "stream": stream}
                         body["stop" if chat else "stop_sequences"] = [stop]
                         if chat and stream:
                             body["stream_options"] = {"include_usage": True}
                         code, raw = self.post("/v1/chat/completions" if chat else "/v1/messages", body)
                         self.assertEqual(code, 200)
-                        usage = (next(e["usage"] for e in self.events(raw) if "usage" in e)
-                                 if stream else json.loads(raw)["usage"])
+                        events = self.events(raw) if stream else []
                         prompt = len(self.payload["prompt_tokens"])
                         count = 1 + len("OKSTOP") if stop == "STOP" else len(self.TOKENS)
                         if chat:
+                            usage = (next(e["usage"] for e in events if "usage" in e)
+                                     if stream else json.loads(raw)["usage"])
                             self.assertEqual(usage["prompt_tokens_details"]["cached_tokens"], 1)
                             self.assertEqual(usage["total_tokens"], prompt + count)
+                        elif stream:
+                            start = next(e["message"]["usage"] for e in events if e["type"] == "message_start")
+                            usage = next(e["usage"] for e in events if e["type"] == "message_delta")
+                            self.assertEqual(start, {"input_tokens": prompt, "output_tokens": 0})
+                            self.assertEqual(usage, {"input_tokens": prompt, "output_tokens": count})
                         else:
-                            self.assertEqual(usage, {"input_tokens": prompt - 1, "cache_read_input_tokens": 1,
-                                                     "output_tokens": count})
+                            self.assertEqual(json.loads(raw)["usage"], {
+                                "input_tokens": prompt - cached, "cache_read_input_tokens": cached, "output_tokens": count,
+                            })
 
     def test_near_misses_and_the_end_of_the_text_are_kept(self):
         for path in ("/v1/chat/completions", "/v1/completions", "/v1/messages"):
