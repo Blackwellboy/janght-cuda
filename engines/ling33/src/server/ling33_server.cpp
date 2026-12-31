@@ -64,9 +64,32 @@ struct StoredResponse {
     std::string reasoning_text;
     std::string status = "completed";
     int prompt_tokens = 0;
+    int cached_tokens = 0;
     int completion_tokens = 0;
     size_t bytes = 0;
 };
+
+// The prompt count includes the reused tokens in the OpenAI APIs, but not in Messages. A streamed
+// message gives its prompt count before the reuse is known, so there it stays the whole prompt.
+static std::string completion_usage(size_t prompt, int reused, size_t written) {
+    return "\"usage\":{\"prompt_tokens\":" + std::to_string(prompt) +
+           ",\"completion_tokens\":" + std::to_string(written) +
+           ",\"total_tokens\":" + std::to_string(prompt + written) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused) + "}}";
+}
+
+static std::string response_usage(size_t prompt, int reused, size_t written) {
+    return "\"usage\":{\"input_tokens\":" + std::to_string(prompt) +
+           ",\"output_tokens\":" + std::to_string(written) +
+           ",\"total_tokens\":" + std::to_string(prompt + written) +
+           ",\"input_tokens_details\":{\"cached_tokens\":" + std::to_string(reused) + "}}";
+}
+
+static std::string message_usage(size_t prompt, int reused, size_t written, bool stream) {
+    const auto input = stream || !reused ? std::to_string(prompt) :
+        std::to_string(prompt - reused) + ",\"cache_read_input_tokens\":" + std::to_string(reused);
+    return "\"usage\":{\"input_tokens\":" + input + ",\"output_tokens\":" + std::to_string(written) + "}";
+}
 
 // Keep whole UTF-8 code points across streaming chunks (PR #163 parity)
 static size_t finished_utf8_size(const std::string& buf) {
@@ -966,9 +989,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                            json_escape_str(r.status) + "\"" + inc + ",\"model\":\"" +
                            json_escape_str(r.model) + "\",\"created_at\":" + std::to_string(r.created_at) +
                            ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                           json_escape_str(r.output_text) + "\"}]}],\"usage\":{\"input_tokens\":" +
-                           std::to_string(r.prompt_tokens) + ",\"output_tokens\":" + std::to_string(r.completion_tokens) +
-                           ",\"total_tokens\":" + std::to_string(r.prompt_tokens + r.completion_tokens) + "}}";
+                           json_escape_str(r.output_text) + "\"}]}]," +
+                           response_usage(r.prompt_tokens, r.cached_tokens, r.completion_tokens) + "}";
         send_http(fd, 200, "OK", "application/json", resp);
         ::close(fd); return;
     }
@@ -1113,10 +1135,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             txt.resize(finished_utf8_size(txt));
             txt = valid_utf8(txt);
         }
-        std::string resp = head + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}],"
-                           "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
-                           ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
-                           ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+        std::string resp = head + json_escape_str(txt) + "\",\"index\":0,\"finish_reason\":\"" + (cut ? "length" : "stop") + "\"}]," +
+                           completion_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
         if (stream) {
             resp = "data: " + resp + "\n\ndata: [DONE]\n\n";
             sse.send(resp, true);
@@ -1405,25 +1425,22 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     if (is_anthropic && chat_tools) {
         MessageBlocks blocks(req_id, stream);
         const auto head = "{\"id\":\"" + req_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
-            json_escape_str(cfg.model_name) + "\",\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-            ",\"output_tokens\":";
+            json_escape_str(cfg.model_name) + "\",";
         if (stream) blocks.events = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":" + head +
-            "0},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n";
+            "\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) + ",\"output_tokens\":0},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null}}\n\n";
         if (!generate_items(blocks)) { ::close(fd); return; }
         const bool cut = cut_by_limit();
         const std::string reason = cut ? "max_tokens" : !matched_stop.empty() ? "stop_sequence" :
                                    !tools.empty() ? "tool_use" : "end_turn";
         const auto stop = "\"stop_reason\":\"" + reason + "\",\"stop_sequence\":" +
             (matched_stop.empty() ? "null" : "\"" + json_escape_str(matched_stop) + "\"");
-        const auto count = std::to_string(out_ids.size());
+        const auto usage = message_usage(pids.size(), tm.cached_tokens, out_ids.size(), stream);
         if (stream) {
-            const auto end = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" + stop +
-                "},\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-                ",\"output_tokens\":" + count + "}}\n\n"
+            const auto end = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{" + stop + "}," + usage + "}\n\n"
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             sse.send(end, true);
         } else {
-            send_json(head + count + "},\"content\":[" + blocks.output + "]," + stop + "}");
+            send_json(head + usage + ",\"content\":[" + blocks.output + "]," + stop + "}");
         }
         ::close(fd); return;
     }
@@ -1445,9 +1462,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const std::string status = cut ? "incomplete" : "completed";
         const auto response = head + status + "\",\"incomplete_details\":" +
             (cut ? "{\"reason\":\"max_output_tokens\"}" : "null") + ",\"output\":[" + items.output +
-            "],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-            ",\"output_tokens\":" + std::to_string(out_ids.size()) +
-            ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+            "]," + response_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
         if (store_resp) {
             StoredResponse saved;
             saved.serialized = response;
@@ -1577,8 +1592,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             blocks.event("stop");
             std::string end_ev = blocks.events +
                                  "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + sr +
-                                 "\",\"stop_sequence\":" + ss_j + "},\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-                                 ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
+                                 "\",\"stop_sequence\":" + ss_j + "}," +
+                                 message_usage(pids.size(), tm.cached_tokens, out_ids.size(), stream) + "}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             sse.send(end_ev, true);
         } else if (is_responses) {
@@ -1588,9 +1603,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             const std::string inc_j  = cut_by_len ? ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" : ",\"incomplete_details\":null";
             items.finish_text(ct, cut_by_len);
             const auto response = head + st_str + "\"" + inc_j + ",\"output\":[" + items.output +
-                "],\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-                ",\"output_tokens\":" + std::to_string(out_ids.size()) +
-                ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+                "]," + response_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
             if (store_resp) {
                 StoredResponse sr;
                 sr.serialized = response;
@@ -1618,9 +1631,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             const auto* options = req.find("stream_options");
             const auto* usage = options ? options->find("include_usage") : nullptr;
             if (!usage || !usage->is_bool() || usage->bool_val) {
-                end_ev += ",\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
-                          ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
-                          ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}";
+                end_ev += "," + completion_usage(pids.size(), tm.cached_tokens, out_ids.size());
             }
             end_ev += "}\n\ndata: [DONE]\n\n";
             sse.send(end_ev, true);
@@ -1665,6 +1676,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
                 sr.history.push_back({"assistant", content, reasoning, "", {}, "", true, !reasoning.empty()});
                 sr.output_text = content; sr.reasoning_text = reasoning; sr.status = st_str;
                 sr.prompt_tokens = static_cast<int>(pids.size());
+                sr.cached_tokens = tm.cached_tokens;
                 sr.completion_tokens = static_cast<int>(out_ids.size());
                 save_response(req_id, std::move(sr));
             }
@@ -1672,9 +1684,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"response\",\"status\":\"" + st_str + "\"" + inc_j +
                                ",\"model\":\"" + json_escape_str(cfg.model_name) + "\",\"created_at\":" + std::to_string(now_ts) +
                                ",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                               json_escape_str(content) + "\"}]}],\"usage\":{\"input_tokens\":" +
-                               std::to_string(pids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) +
-                               ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+                               json_escape_str(content) + "\"}]}]," +
+                               response_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
             send_json(resp);
         } else if (is_anthropic) {
             std::string stop_r = !tools.empty() ? "tool_use" : (cut_by_len ? "max_tokens" : (!matched_stop.empty() ? "stop_sequence" : "end_turn"));
@@ -1694,9 +1705,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             cblocks.push_back(']');
             std::string resp = "{\"id\":\"" + req_id + "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" +
                                json_escape_str(cfg.model_name) + "\",\"content\":" + cblocks +
-                               ",\"stop_reason\":\"" + stop_r + "\",\"stop_sequence\":" + ss_j +
-                               ",\"usage\":{\"input_tokens\":" + std::to_string(pids.size()) +
-                               ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}";
+                               ",\"stop_reason\":\"" + stop_r + "\",\"stop_sequence\":" + ss_j + "," +
+                               message_usage(pids.size(), tm.cached_tokens, out_ids.size(), stream) + "}";
             send_json(resp);
         } else {
             std::string fr = cut_by_len ? "length" : (!tools.empty() ? "tool_calls" : "stop");
@@ -1714,10 +1724,8 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
             msg_j.push_back('}');
             std::string resp = "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion\",\"created\":" +
                                std::to_string(std::time(nullptr)) + ",\"model\":\"" + json_escape_str(cfg.model_name) +
-                               "\",\"choices\":[{\"index\":0,\"message\":" + msg_j + ",\"finish_reason\":\"" + fr + "\"}],"
-                               "\"usage\":{\"prompt_tokens\":" + std::to_string(pids.size()) +
-                               ",\"completion_tokens\":" + std::to_string(out_ids.size()) +
-                               ",\"total_tokens\":" + std::to_string(pids.size() + out_ids.size()) + "}}";
+                               "\",\"choices\":[{\"index\":0,\"message\":" + msg_j + ",\"finish_reason\":\"" + fr + "\"}]," +
+                               completion_usage(pids.size(), tm.cached_tokens, out_ids.size()) + "}";
             send_json(resp);
         }
     }

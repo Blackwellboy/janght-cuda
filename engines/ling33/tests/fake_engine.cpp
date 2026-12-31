@@ -1,5 +1,6 @@
 // Replay one line of token IDs per request, using the real engine's callback order.
-// A negative ID pauses for that many milliseconds.
+// A negative ID pauses for that many milliseconds. $FAKE_REUSED is the number of prompt
+// tokens it says it took from an earlier turn.
 #include "ling33_engine.h"
 
 #include <chrono>
@@ -33,7 +34,8 @@ bool Ling33Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; ret
 void Ling33Engine::stop_workers() {}
 
 bool Ling33Engine::generate(const std::vector<int32_t>& prompt, const SamplingParams& sp,
-                            std::vector<int32_t>& out, StepTiming*, std::function<bool(int32_t)> cb) {
+                            std::vector<int32_t>& out, StepTiming* tm, std::function<bool(int32_t)> cb) {
+    if (const char* reused = std::getenv("FAKE_REUSED"); reused && tm) tm->cached_tokens = std::atoi(reused);
     std::ofstream log(cfg_.pack_dir + "/prompts", std::ios::app);
     for (auto id : prompt) log << id << ' ';
     log << std::endl;
