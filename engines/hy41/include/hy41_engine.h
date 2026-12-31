@@ -197,6 +197,13 @@ public:
     // Reset active sequence state (chats kept by chat_cache_mb stay)
     void reset_sequence();
 
+    // The last chunk saves the prompt before the cancellation check. Its first
+    // token and scores still belong to the old prompt until prefill returns.
+    // Keep the completed KV rows, and keep an earlier anchor on a partial read.
+    void discard_incomplete_replay() {
+        if (active_anchor_.seq_len == state_.seq_len) active_anchor_ = {};
+    }
+
     // Forward `n` tokens, updating KV/Indexer/Engram state, writing FP32 logits for the last
     // `logit_rows` tokens (`1..n`) into `out_logits_f32` (on rank 0 if non-null, full vocab [logit_rows, 120832]).
     // When `record_rollback` is true, records O(1) DFly2.1 verify journal so caller can call `commit_verify(accepted)`.
