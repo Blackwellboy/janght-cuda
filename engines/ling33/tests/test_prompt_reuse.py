@@ -6,5 +6,10 @@ def test_prompt_reuse():
     run_check("prompt-reuse")
 
 
+def test_one_turn_line():
+    run_check("one-turn-line")
+
+
 if __name__ == "__main__":
     test_prompt_reuse()
+    test_one_turn_line()

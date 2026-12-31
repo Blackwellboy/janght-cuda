@@ -42,6 +42,7 @@ bool Ling33Engine::generate(const std::vector<int32_t>& prompt, const SamplingPa
     std::ofstream(cfg_.pack_dir + "/seeds", std::ios::app) << sp.seed << std::endl;
     std::ofstream(cfg_.pack_dir + "/sampling", std::ios::app)
         << sp.temperature << ' ' << sp.top_p << ' ' << sp.top_k << ' ' << sp.max_tokens << std::endl;
+    std::ofstream(cfg_.pack_dir + "/save_lens", std::ios::app) << sp.save_len << std::endl;
     std::ofstream first(cfg_.pack_dir + "/first_bytes", std::ios::app);
     if (sp.logit_mask_fn) {
         std::vector<uint64_t> bits;

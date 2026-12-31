@@ -1195,6 +1195,7 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     LingTools spec;
     if (const auto* p = req.find("parallel_tool_calls"); p && p->is_bool()) spec.parallel = p->bool_val;
     std::string tools_json;
+    bool must_call = false;
     if (allow_tools) {
         const auto* choice = req.find("tool_choice");
         if (is_anthropic && choice) {
@@ -1205,12 +1206,16 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         const auto name = selected ? field(*selected, "name") : (choice ? field(*choice, "name") : "");
         if (!name.empty() && (field(*choice, "type") == "function" || field(*choice, "type") == "tool"))
             spec.selected.insert(name);
+        must_call = !spec.selected.empty();
+        if (choice) must_call |= choice->str_val == "required" || (is_anthropic && field(*choice, "type") == "any");
         const auto* allowed = choice && field(*choice, "type") == "allowed_tools" ? choice->find("tools") : nullptr;
         // Chat wraps the list in allowed_tools. Responses puts it on the choice itself.
         if (!allowed && choice && field(*choice, "type") == "allowed_tools") {
             if (const auto* nested = choice->find("allowed_tools")) allowed = nested->find("tools");
         }
         if (allowed && allowed->is_array() && !is_anthropic) {
+            const auto* nested = choice->find("allowed_tools");
+            must_call = field(nested ? *nested : *choice, "mode") == "required";
             auto function_name = [](const JsonValue& tool) -> std::string {
                 if (const auto type = field(tool, "type"); !type.empty() && type != "function") return {};
                 const auto* fn = tool.find("function");
@@ -1261,6 +1266,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
     }
 
+    // The template has no word for a required call. Said last, so that the saved chat before it can be reused.
+    must_call = must_call && !tools_json.empty();
+    if (must_call)
+        msgs.push_back({"system", "You MUST call at least one tool in your next response.", "", ""});
+
     const auto* kwargs = req.find("chat_template_kwargs");
     const auto* keep = kwargs ? kwargs->find("preserve_thinking") : nullptr;
     const bool preserve_thinking = !keep || !keep->is_bool() || keep->bool_val;
@@ -1289,6 +1299,11 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     }
     const int rem_ctx = engine.max_seq_len() - static_cast<int>(pids.size());
     sp.max_tokens = (sp.max_tokens < 0) ? rem_ctx : std::min(sp.max_tokens, rem_ctx);
+    if (must_call) { // the next turn leaves that line out, so the chat is saved up to it
+        const auto line_end = std::find(pids.rbegin(), pids.rend(), kEosTokId);
+        if (line_end != pids.rend())
+            sp.save_len = static_cast<int>(pids.rend() - std::find(line_end + 1, pids.rend(), kEosTokId));
+    }
 
     // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
     std::unique_ptr<JsonSchemaConstrainedSession> fsm;
