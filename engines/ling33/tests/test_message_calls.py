@@ -76,14 +76,22 @@ def test_message_calls():
 def test_message_usage():
     plain = [*b"plan", THINK_END, *b"answer", EOS]
     tool = [*b"plan", THINK_END, *call({}), EOS]
-    with server(plain, plain, tool, tool) as s:
+    routes = (ROUTE, ROUTE + "/", "/anthropic" + ROUTE, "/anthropic" + ROUTE + "/")
+    with server(*([plain, plain] * len(routes) + [tool, tool] * len(routes))) as s:
         for extra in ({}, {"tools": TOOLS}):
-            body = dict(messages=[USER], max_tokens=1024, **extra)
-            usage = s.request(ROUTE, body)["usage"]
-            events = s.request(ROUTE, dict(body, stream=True))
-            assert events[0]["message"]["usage"]["input_tokens"] == usage["input_tokens"] > 0
-            assert events[-2]["type"] == "message_delta"
-            assert events[-2]["usage"] == usage
+            body = dict(messages=[USER], system="Be brief", max_tokens=1024, **extra)
+            for route in routes:
+                answer = s.request(route, body)
+                assert answer.get("type") == "message", route
+                if route == ROUTE:
+                    prompt, usage = s.prompts()[-1], answer["usage"]
+                events = s.request(route, dict(body, stream=True))
+                blocks, end = unpack(events)
+                assert [b["type"] for b in blocks] == ["thinking", "tool_use" if extra else "text"]
+                assert end["stop_reason"] == answer["stop_reason"]
+                assert events[0]["message"]["usage"]["input_tokens"] == usage["input_tokens"] > 0
+                assert events[-2]["usage"] == answer["usage"] == usage
+                assert s.prompts()[-2:] == [prompt, prompt]
 
 
 def test_count_tokens():
@@ -93,9 +101,11 @@ def test_count_tokens():
                  tools=TOOLS, thinking={"type": "enabled", "budget_tokens": 1024})
     with server(reply, reply) as s:
         for i, body in enumerate((plain, agent)):
-            count = s.request(ROUTE + "/count_tokens", body)
             answer = s.request(ROUTE, dict(body, max_tokens=2048))
-            assert count == {"input_tokens": answer["usage"]["input_tokens"]}, count
+            for suffix in ("/count_tokens", "/count_tokens/"):
+                for route in (ROUTE, "/anthropic" + ROUTE):
+                    count = s.request(route + suffix, body)
+                    assert count == {"input_tokens": answer["usage"]["input_tokens"]}, (route + suffix, count)
             assert len(s.prompts()) == i + 1  # Only the answer used the engine.
 
 
