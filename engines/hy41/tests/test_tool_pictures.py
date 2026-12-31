@@ -43,6 +43,9 @@ def test_tool_pictures():
             assert send(results[:1])[1] == expected[:2]
             unpaired = [dict(results[1], tool_use_id="unknown"), results[0]]
             assert send(unpaired)[1] == expected[2:] + expected[:2]
+            split = [dict(role="user", content=[r]) for r in results[::-1]]
+            split[0]["content"].append(dict(type="text", text=""))
+            assert ask(path, [user, dict(role="assistant", content=calls), *split], stream, tools=tools) == (prompt, pixels)
             more, three = send(results[::-1] + [picture(255), dict(type="text", text="Compare with this.")])
             assert three == expected + expected[:2] and "Picture 3:" in more and "Compare with this." in more
 

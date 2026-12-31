@@ -480,7 +480,7 @@ static std::vector<ChatMessage> extract_messages(
         // Messages can mix tool blocks with text. Keep the user's text after
         // the results, without inventing an empty user turn for results alone.
         std::string reasoning;
-        const size_t before = msgs.size();
+        bool only_results = false, other = false;
         size_t parts = obj;
         if (find_json_key(body, "content", parts) && body[parts] == '[') {
             for_json_array(body, parts, [&](size_t part) {
@@ -497,14 +497,20 @@ static std::vector<ChatMessage> extract_messages(
                     extract_json_string(body, "tool_use_id", result.tool_call_id, part);
                     results.push_back(part);
                     msgs.push_back(std::move(result));
+                    only_results = true;
+                    return;
                 }
+                std::string text;
+                if (!json_read_string(body, part, text)) extract_json_string(body, "text", text, part);
+                other |= !text.empty() || (out_images && (type == "image" || type == "image_url" || type == "input_image"));
             });
         }
+        // The template orders all results up to the next visible turn together.
+        if (only_results && !other) return;
         finish_results();
         if (m.role != "assistant") ids.clear();
         const size_t imgs_before = out_images ? out_images->size() : 0;
         extract_json_content_vl(body, "content", m.content, out_images, img_counter, img_err, obj);
-        if (msgs.size() != before && m.content.empty()) return;
         if (img_err.empty() && out_images && out_images->size() > imgs_before &&
             (m.role == "system" || m.role == "developer")) {
             img_err = "System message cannot contain images.";
