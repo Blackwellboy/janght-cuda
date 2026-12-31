@@ -2599,7 +2599,6 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
             return True
 
         gen = self.state.backend.stream_tokens(payload, self._check_reader)
-        client_ok = True
         for kind, val in gen:
             if kind == "error":
                 pacer.flush()
@@ -2610,12 +2609,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 continue
             tok_count += 1
             if not emit_resp_events(parser.feed(val)):
-                client_ok = False
                 gen.close()
-                break
+                return
 
-        if client_ok:
-            emit_resp_events(parser.finish())
+        if not emit_resp_events(parser.finish()):
+            return
         pacer.flush()
 
         full_text = "".join(text_parts)
@@ -2624,16 +2622,16 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
         is_incomplete = _hit_token_limit(parser, payload, stats, tok_count)
         status = "incomplete" if is_incomplete else "completed"
 
-        def finish_reason_item() -> None:
-            self._write_sse(
+        def finish_reason_item() -> bool:
+            return self._write_sse(
                 {"type": "response.output_item.done", "output_index": reason_output_index, "item": reasoning_item(full_reason)},
                 event="response.output_item.done",
             )
 
-        if full_reason and not reason_output_index:
-            finish_reason_item()
+        if full_reason and not reason_output_index and not finish_reason_item():
+            return
         if text_item_opened:
-            self._write_sse(
+            if not self._write_sse(
                 {
                     "type": "response.output_text.done",
                     "item_id": msg_item_id,
@@ -2642,8 +2640,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     "text": full_text,
                 },
                 event="response.output_text.done",
-            )
-            self._write_sse(
+            ):
+                return
+            if not self._write_sse(
                 {
                     "type": "response.content_part.done",
                     "item_id": msg_item_id,
@@ -2652,8 +2651,9 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     "part": {"type": "output_text", "text": full_text, "annotations": []},
                 },
                 event="response.content_part.done",
-            )
-            self._write_sse(
+            ):
+                return
+            if not self._write_sse(
                 {
                     "type": "response.output_item.done",
                     "output_index": msg_output_index,
@@ -2666,11 +2666,12 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                     },
                 },
                 event="response.output_item.done",
-            )
+            ):
+                return
 
         # Clients read tool calls from their own items, not from response.completed
-        if reason_output_index:
-            finish_reason_item()
+        if reason_output_index and not finish_reason_item():
+            return
         for output_index, tc in enumerate(tool_calls, int(text_item_opened) + int(bool(full_reason))):
             item = function_call_item(tc)
             ref = {"item_id": item["id"], "output_index": output_index}
@@ -2680,9 +2681,11 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
                 ("response.function_call_arguments.done", {**ref, "name": item["name"], "arguments": item["arguments"]}),
                 ("response.output_item.done", {"output_index": output_index, "item": item}),
             ):
-                self._write_sse({"type": event, **fields}, event=event)
+                if not self._write_sse({"type": event, **fields}, event=event):
+                    return
 
         resp_obj = build_response_obj(status, full_text, full_reason, tool_calls, stats, tok_count, reason_output_index)
+        # Save first: a client may continue as soon as it reads the last event.
         if store_flag:
             self.state.response_store.put(
                 resp_id, resp_obj, build_clean_messages(full_text, full_reason, tool_calls), instructions, created
