@@ -647,21 +647,36 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         thought = "é?".encode()
         think = [*b" to=self", msg, *thought]
         answer = [eom, start, *b"assistant to=user", msg, *b"Done", eot]
-        for tail in (answer, []):
+        partial = '{"city":"Par'
+        call = [eom, start, *b"assistant to=weather", msg, *partial.encode()]
+        tool = {"type": "function", "name": "weather", "parameters": {"type": "object"}}
+        for tail, text, status in (([], "", "incomplete"), (answer[:-3], "Do", "incomplete"),
+                                   (call, partial, "incomplete"), (answer, "Done", "completed")):
             self.TOKENS = think + tail
             for stream in (False, True):
-                with self.subTest(stream=stream, cut=not tail):
-                    code, raw = self.request("POST", "/v1/responses", {
-                        "input": "Check", "stream": stream, "max_output_tokens": len(self.TOKENS)})
+                with self.subTest(stream=stream, text=text):
+                    body = dict(input="Check", stream=stream, max_output_tokens=len(self.TOKENS))
+                    if tail == call:
+                        body["tools"] = [tool]
+                    code, raw = self.request("POST", "/v1/responses", body)
                     self.assertEqual(code, 200)
-                    result = self.sse_events(raw)[-1][1]["response"] if stream else json.loads(raw)
-                    self.assertEqual(result["status"], "completed" if tail else "incomplete")
+                    events = self.sse_events(raw) if stream else []
+                    result = events[-1][1]["response"] if stream else json.loads(raw)
+                    self.assertEqual(result["status"], status)
+                    self.assertEqual(result["output_text"], text)
+                    items = result["output"]
+                    if stream:
+                        added = [(d["output_index"], d["item"]["id"]) for t, d in events if t == "response.output_item.added"]
+                        self.assertEqual(added, [(i, item["id"]) for i, item in enumerate(items)])
+                        self.assertEqual([d["item"] for t, d in events if t == "response.output_item.done"], items)
+                    self.assertEqual([i["type"] for i in items], ["reasoning", "message"] if text else ["reasoning"])
+                    self.assertEqual(items[0]["summary"][0]["text"], thought.decode())
                     usage = result["usage"]
                     self.assertEqual(usage["output_tokens"], len(self.TOKENS))
                     self.assertEqual(usage["output_tokens_details"]["reasoning_tokens"], len(thought))
                     code, saved = self.request("GET", "/v1/responses/" + result["id"])
                     self.assertEqual(code, 200)
-                    self.assertEqual(json.loads(saved)["usage"], usage)
+                    self.assertEqual(json.loads(saved), result)
 
     def test_streaming_responses_sends_tool_calls_as_items(self):
         def segment(to, body):
