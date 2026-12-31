@@ -1311,11 +1311,15 @@ private:
                         sl.cached_tokens  = solo_tm.cached_tokens;
                         sl.t_pf1          = std::chrono::steady_clock::now();
                         sl.t_dec0         = sl.t_pf1;
+                        const bool sampled = solo_job->sp.temperature > 1e-6f;
                         for (int32_t t : sl.generated) {
+                            // Plain sampling consumes one draw per emitted token.
+                            if (sampled && !solo_tm.dfly_steps) splitmix64(sl.rng);
                             if (sl.has_pen) sl.penalties.note(t);
                             if (t == solo_job->sp.thought_end) sl.in_thought = false;
                         }
-                        if (solo_job->sp.temperature > 1e-6f) {
+                        // Draft verification consumes extra draws. Keep its existing handoff.
+                        if (sampled && solo_tm.dfly_steps) {
                             sl.rng ^= static_cast<uint64_t>(sl.generated.size()) * 0x9E3779B97F4A7C15ULL;
                         }
                         active_.push_back(std::move(sl));
