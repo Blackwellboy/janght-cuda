@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory() as t:
     m.mkdir()
     experts = nvfp4(t, m)
     sp.run(["g++", "-std=c++17", "-O2", f"-I{t}", f"-I{root}/include", str(root / "src/packer/hy41_pack.cpp"), "-o", str(packer), "-lpthread"], check=True)
+    (m / "tokenizer.json").write_text('{"model":{"vocab":{"a":0}}}')
     json.dump({"engram_layer_head_vocab_sizes": {str(i): [101] * 16 for i in (2, 12, 22, 32)}}, open(m / "config.json", "w"))
     # First shard: a small norm. Second: the embedding, sparse. A fifo as the second shard holds the packer mid-way.
     shards = {"a.safetensors": ("model.norm.weight", [HIDDEN]), "b.safetensors": ("model.embed_tokens.weight", [VOCAB, HIDDEN])}
