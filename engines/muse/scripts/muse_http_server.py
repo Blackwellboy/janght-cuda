@@ -647,7 +647,7 @@ def _anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Op
                         {
                             "role": "tool",
                             "tool_call_id": blk.get("tool_use_id", ""),
-                            "content": str(tcontent),
+                            "content": "" if tcontent is None else str(tcontent),
                         }
                     )
             for tm in tool_msgs:
