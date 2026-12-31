@@ -899,6 +899,27 @@ class TestStopsAcrossChannels(AgentApiTestCase):
                                              before + "wait" + ("" if hit else tail))
 
 
+class TestMessagesToolResults(AgentApiTestCase):
+    def test_null_tool_result(self):
+        self.TOKENS = chat_tokens("Done")
+        calls = [{"type": "tool_use", "id": key, "name": "lookup", "input": {}} for key in ("a", "b")]
+        results = [{"type": "tool_result", "tool_use_id": "a"},
+                   {"type": "tool_result", "tool_use_id": "b", "content": "None"}]
+        body = {"max_tokens": 32, "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Check both."},
+                             {"role": "assistant", "content": calls},
+                             {"role": "user", "content": results}]}
+        self.assertEqual(self.request("POST", "/v1/messages", body)[0], 200)
+        omitted = self.payload["prompt_tokens"]
+        results[0]["content"] = None
+        self.assertEqual(self.request("POST", "/v1/messages", body)[0], 200)
+        self.assertEqual(RecordingByteTokenizer.last_messages[-2:], [
+            {"role": "tool", "tool_call_id": "a", "content": ""},
+            {"role": "tool", "tool_call_id": "b", "content": "None"},
+        ])
+        self.assertEqual(self.payload["prompt_tokens"], omitted)
+
+
 class TestExactAnthropicStopSequence(AgentApiTestCase):
     def test_non_streaming_exact_stop_sequence(self):
         self.TOKENS = chat_tokens("Answer: 42STOP_B trailing")
