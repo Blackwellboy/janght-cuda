@@ -91,6 +91,19 @@ for r in 0 1 2 3; do
 done
 for p in "${SYNC_PIDS[@]}"; do wait "$p"; done
 
+# Check after stopping the old ranks so a restart can use the same port.
+api_ready() {
+  case "${HTTP_LISTEN%:*}" in
+    ""|0.0.0.0|"[::]") curl -fsS --noproxy '*' --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" ;;
+    # Another address may belong to a different server, so ask this one from rank 0.
+    *) ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no "$RANK0_SSH" "curl -fsS --noproxy '*' --max-time 2 'http://$HTTP_LISTEN/health'" ;;
+  esac >/dev/null 2>&1
+}
+if api_ready; then
+  echo "Port $HTTP_PORT already answers /health. Stop the existing server or choose another --port." >&2
+  exit 1
+fi
+
 T0=$SECONDS
 for r in 0 1 2 3; do
   ssh_var="RANK${r}_SSH"
@@ -111,7 +124,7 @@ if [[ "$WAIT_READY" == "1" ]]; then
   echo -n "[ergospark] Loading 391.1 GiB weights from NVMe & initializing 4-Spark ring"
   for _ in $(seq 1 60); do
     READY=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no "$RANK0_SSH" "grep -q 'IPC server listening' $LOG_DIR/rank0.log 2>/dev/null && echo 1 || echo 0" 2>/dev/null || echo 0)
-    if [[ "$READY" == "1" ]] && curl -fsS --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" >/dev/null 2>&1; then
+    if [[ "$READY" == "1" ]] && api_ready; then
       ELAPSED=$((SECONDS - T0))
       echo " done (${ELAPSED}s)!"
       echo ""

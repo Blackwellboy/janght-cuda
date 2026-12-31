@@ -240,6 +240,15 @@ for idx in "${!HOSTS[@]}"; do
 done
 for p in "${PIDS[@]}"; do wait "$p"; done
 
+# Check after stopping the old ranks so a restart can use the same port.
+api_ready() {
+  curl -fsS --noproxy '*' --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" >/dev/null 2>&1
+}
+if api_ready; then
+  echo "Port $HTTP_PORT already answers /health. Stop the existing server or choose another --port." >&2
+  exit 1
+fi
+
 T0=$SECONDS
 if [[ "$TP" == "4" ]]; then
   R0_IP="${RANK0_CTRL_IP:-${RANK1_PEER_IP:-$RANK0_HOST}}"
@@ -274,7 +283,7 @@ ssh -n -f -o StrictHostKeyChecking=no "$RANK0_SSH" \
 if [[ "$WAIT_READY" == "1" ]]; then
   echo -n "[musespark] Loading $MODEL_NAME (TP=${TP}, max_ctx=${MAX_CTX})"
   for _ in $(seq 1 90); do
-    if curl -fsS --max-time 2 "http://${RANK0_HOST}:${HTTP_PORT}/health" >/dev/null 2>&1; then
+    if api_ready; then
       ELAPSED=$((SECONDS - T0))
       echo " done (${ELAPSED}s)!"
       echo ""

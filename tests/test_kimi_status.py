@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as folder:
         shutil.copy(engine / "scripts" / filename, root / "scripts")
     for name, body in {
         "ssh": 'echo "${@: -2:1}" >> "$HOME/targets"; echo "rank|up|-|-|ok"',
-        "curl": 'echo "${!#}" >> "$HOME/url"',
+        "curl": 'echo "${!#}" >> "$HOME/url"; [[ $COMMAND == status ]]',
         "scp": "exit 0",
     }.items():
         stub = root / name
@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as folder:
     def run(*args, ok=True):
         for name in ("targets", "url"):
             (root / name).write_text("")
-        r = sp.run(["bash", "k3spark", *args], cwd=root, env=dict(HOME=folder, PATH=folder + ":/usr/bin:/bin"),
+        r = sp.run(["bash", "k3spark", *args], cwd=root, env=dict(COMMAND=args[0], HOME=folder, PATH=folder + ":/usr/bin:/bin"),
                    capture_output=True, text=True, timeout=5)
         assert (r.returncode == 0) == ok, (args, r.stderr)
         return (root / "targets").read_text().splitlines(), (root / "url").read_text().strip()
@@ -36,9 +36,10 @@ with tempfile.TemporaryDirectory() as folder:
             ([], 0, 8000), (["--port", "9101"], 0, 9101),
             (["--fleet", "other fleet"], 4, 8000),
             (["--fleet", "other fleet", "--port", "9101"], 4, 9101)):
-        run("start", "--model", "model", "--no-wait", *opts)
+        _, checked = run("start", "--model", "model", "--no-wait", *opts)
         targets, url = run("status", *opts)
         assert targets == list(map(str, range(first, first+4))), targets
+        assert checked == url, (checked, url)
         assert url.endswith(f":{port}/health"), url
     assert run("status", "--fleet", "missing", ok=False) == ([], "")
     print("status checked the selected fleet and port")

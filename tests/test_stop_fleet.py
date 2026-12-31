@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory() as folder:
                         'if [[ ${!#} == *pkill* || ${!#} == *killall* ]]; then\n'
                         '    echo "${@: -2:1}" >> "$HOME/targets"\nfi\n')
         stub.chmod(0o700)
+    (tmp / "curl").write_text("#!/bin/sh\nexit 1\n")
+    (tmp / "curl").chmod(0o700)
     fleet(tmp / "fleet.conf", "default")
     chosen = tmp / "other fleet.conf"
     fleet(chosen, "chosen")

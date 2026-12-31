@@ -21,7 +21,7 @@ case "$cmd" in
     *nohup*) echo "start $rank" >> "$HOME/log" ;;
     *"IPC server listening"*) echo 1 ;;
 esac''',
-        "scp": "exit 0", "curl": "exit 0", "sleep": "exit 0",
+        "scp": "exit 0", "curl": 'grep -q "^start " "$HOME/log"', "sleep": "exit 0",
     }.items():
         (root / name).write_text("#!/bin/bash\n" + body + "\n")
         (root / name).chmod(0o700)
