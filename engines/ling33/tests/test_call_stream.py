@@ -36,16 +36,34 @@ def generated(srv, count):
 
 def test_stop_in_call():
     first = weather("Oslo")
-    second = weather("aSTOPb")
+    prefix = "Montr\u00e9al \U0001f30e"
+    second = weather(prefix + "STOPafter")
+    expected = "Hi<tool_call>" + bytes(second[1:-1]).decode().split("STOP")[0]
     reply = [*b"Hi", *first, *second, *b"more", EOS]
     until = 2 + len(first) + bytes(second[1:-1]).index(b"STOP") + 1 + 4
     with server(*([reply] * 6)) as srv:
         for n, (route, stream) in enumerate(((r, s) for r in ROUTES for s in (False, True)), 1):
             body = dict(ROUTES[route], stream=stream, enable_thinking=False)
             body["stop_sequences" if route == "messages" else "stop"] = ["STOP"]
-            text = json.dumps(srv.request("/v1/" + route, body))
+            got = srv.request("/v1/" + route, body)
+            text = json.dumps(got)
             assert generated(srv, n) == until, (route, stream, "went on after the stop string")
-            assert "Oslo" in text and "aSTOP" not in text and "more" not in text, (route, stream, text)
+            assert "Oslo" in text and "STOPafter" not in text and "more" not in text, (route, stream, text)
+            if route == "chat/completions":
+                rows = [e["choices"][0]["delta"] for e in got] if stream else [got["choices"][0]["message"]]
+                visible = "".join(row.get("content") or "" for row in rows)
+                assert sum(len(row.get("tool_calls", [])) for row in rows) == 1
+            elif route == "messages":
+                blocks = [e["delta"] for e in got if e["type"] == "content_block_delta"] if stream else got["content"]
+                visible = "".join(b.get("text", "") for b in blocks)
+                assert sum("partial_json" in b or "input" in b for b in blocks) == 1
+            else:
+                items = (got[-1]["response"] if stream else got)["output"]
+                visible = "".join(i["content"][0]["text"] for i in items if i["type"] == "message")
+                assert sum(i["type"] == "function_call" for i in items) == 1
+                if stream:
+                    assert "".join(e["delta"] for e in got if e["type"] == "response.output_text.delta") == visible
+            assert visible == expected, (route, stream, visible)
 
 
 def test_client_leaves_during_call():
