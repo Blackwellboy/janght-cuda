@@ -663,9 +663,11 @@ std::string Hy41Tokenizer::apply_chat_template(
         } else if (m.role == "user") {
             s += hy_start + "user" + hy_mid + m.content + hy_end;
         } else if (m.role == "assistant") {
+            const bool show_thought = effort != "no_think" && !m.reasoning_content.empty() &&
+                                      (keep_history || idx >= after_user);
+            if (m.saved_thought_only && !show_thought) continue;
             s += hy_start + "assistant" + hy_mid;
-            if (effort != "no_think" && !m.reasoning_content.empty() &&
-                (keep_history || idx >= after_user)) {
+            if (show_thought) {
                 s += think_b + m.reasoning_content + think_e + m.content;
             } else {
                 s += think_b + think_e + m.content;
