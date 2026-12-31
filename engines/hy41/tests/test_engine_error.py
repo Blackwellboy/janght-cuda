@@ -20,6 +20,8 @@ def check(after):
                     assert status == 500 and json.loads(raw)["error"]["message"], (path, status, raw)
                 events = s.stream(path, ASK)
                 assert events[-1]["error"]["message"], (path, events)
+                if path == "/v1/responses":
+                    assert [e.get("sequence_number") for e in events] == list(range(len(events)))
                 assert not any(e.get("type") in ("message_stop", "response.completed") for e in events), events
                 assert not any(c.get("finish_reason") for e in events for c in e.get("choices", [])), events
     finally:

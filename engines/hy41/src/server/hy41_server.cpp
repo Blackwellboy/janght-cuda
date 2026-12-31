@@ -808,10 +808,14 @@ struct ResponseItems {
     size_t index = 0, sequence = 0, sent = 0;
     std::string output, events;
 
+    std::string sequence_field() {
+        return "\"sequence_number\":" + std::to_string(sequence++) + ",";
+    }
+
     void event(const std::string& type, const std::string& fields) {
         if (!stream) return;
         events += "event: response." + type + "\ndata: {\"type\":\"response." + type +
-                  "\",\"sequence_number\":" + std::to_string(sequence++) + "," + fields + "}\n\n";
+                  "\"," + sequence_field() + fields + "}\n\n";
     }
 
     std::string position() const { return "\"output_index\":" + std::to_string(index); }
@@ -2089,6 +2093,12 @@ static void handle_client(int cfd, ServerState& st) {
             return !stream_lost;
         };
 
+        auto stream_error = [&](std::string body) {
+            if (is_resp) body.insert(1, items.sequence_field());
+            pacer.emit_terminal("event: error\ndata: " + body + "\n\n", raw_send);
+        };
+
+        std::string plain_text_ref;
         bool in_think = thinking;
         std::string pending;
         std::string resp_acc_text; // text split into items once tool calls are safe to dispatch
@@ -2111,22 +2121,19 @@ static void handle_client(int cfd, ServerState& st) {
                              "\",\"content\":[],\"usage\":{\"input_tokens\":" + std::to_string(prompt_ids.size()) +
                              ",\"output_tokens\":0}}}\n\n" + (message_tools ? "" : block_start());
             raw_send(ev);
-        } else if (response_tools) {
+        } else if (is_resp) {
             items.event("created", "\"response\":{\"id\":\"" + rid + "\",\"object\":\"response\",\"created_at\":" +
                         std::to_string(created_at) + ",\"status\":\"in_progress\",\"model\":\"" +
                         json_escape(st.cfg.served_name) + "\",\"output\":[]" + options + "}");
+            if (!response_tools) {
+                plain_text_ref = "\"item_id\":\"msg_" + rid + "\",\"output_index\":0,\"content_index\":0";
+                items.event("output_item.added", "\"output_index\":0,\"item\":{\"id\":\"msg_" + rid +
+                            "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}");
+                items.event("content_part.added", plain_text_ref +
+                            ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+            }
             if (!raw_send(items.events)) return;
             items.events.clear();
-        } else if (is_resp) {
-            std::string ev = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"" + rid +
-                             "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) +
-                             ",\"status\":\"in_progress\",\"model\":\"" + json_escape(st.cfg.served_name) +
-                             "\",\"output\":[]" + options + "}}\n\n"
-                             "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
-                             "\"item\":{\"id\":\"msg_" + rid + "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n"
-                             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" + rid +
-                             "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n";
-            raw_send(ev);
         }
 
         auto chat_delta = [&](const std::string& fields) {
@@ -2182,15 +2189,13 @@ static void handle_client(int cfd, ServerState& st) {
                     if (text.empty() || !tools.blocks.empty())
                         return out_ids.size() % 8 != 1 || !client_gone(cfd) || raw_send(":\n\n");
                     items.delta(text);
-                    const bool ok = pacer.emit(items.events, raw_send);
-                    items.events.clear();
-                    return ok;
+                } else {
+                    resp_acc_text += piece;
+                    items.event("output_text.delta", plain_text_ref + ",\"delta\":\"" + json_escape(piece) + "\"");
                 }
-                resp_acc_text += piece;
-                std::string chunk = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                    rid + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
-                                    json_escape(piece) + "\"}\n\n";
-                return pacer.emit(chunk, raw_send);
+                const bool ok = pacer.emit(items.events, raw_send);
+                items.events.clear();
+                return ok;
             } else {
                 std::string chunk = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" + std::to_string(block) +
                                     ",\"delta\":" + (is_think_piece ? "{\"type\":\"thinking_delta\",\"thinking\":\"" : "{\"type\":\"text_delta\",\"text\":\"") +
@@ -2262,7 +2267,7 @@ static void handle_client(int cfd, ServerState& st) {
         pf_guard.mark_done();
         if (stream_lost || cancelled) return; // Do not save a partial answer for the next turn.
         if (interrupted) {
-            pacer.emit_terminal("event: error\ndata: " + kShutdown + "\n\n", raw_send);
+            stream_error(kShutdown);
             return;
         }
 
@@ -2276,7 +2281,7 @@ static void handle_client(int cfd, ServerState& st) {
             pending.clear();
         }
         if (!engine_ok) {
-            pacer.emit_terminal("event: error\ndata: " + kEngineError + "\n\n", raw_send);
+            stream_error(kEngineError);
             return;
         }
 
@@ -2319,17 +2324,13 @@ static void handle_client(int cfd, ServerState& st) {
                     rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
             }
             const std::string part = "{\"type\":\"output_text\",\"text\":\"" + json_escape(resp_acc_text) + "\",\"annotations\":[]}";
-            const std::string terminal = cut ? "response.incomplete" : "response.completed";
-            std::string end_ev =
-                "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
-                rid + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" + json_escape(resp_acc_text) + "\"}\n\n"
-                "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_" +
-                rid + "\",\"output_index\":0,\"content_index\":0,\"part\":" + part + "}\n\n"
-                "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_" +
-                rid + "\",\"type\":\"message\",\"status\":\"" + (cut ? "incomplete" : "completed") +
-                "\",\"role\":\"assistant\",\"content\":[" + part + "]}}\n\n"
-                "event: " + terminal + "\ndata: {\"type\":\"" + terminal + "\",\"response\":" + resp_json + "}\n\n";
-            pacer.emit_terminal(end_ev, raw_send);
+            items.event("output_text.done", plain_text_ref + ",\"text\":\"" + json_escape(resp_acc_text) + "\"");
+            items.event("content_part.done", plain_text_ref + ",\"part\":" + part);
+            items.event("output_item.done", "\"output_index\":0,\"item\":{\"id\":\"msg_" + rid +
+                        "\",\"type\":\"message\",\"status\":\"" + (cut ? "incomplete" : "completed") +
+                        "\",\"role\":\"assistant\",\"content\":[" + part + "]}");
+            items.event(cut ? "incomplete" : "completed", "\"response\":" + resp_json);
+            pacer.emit_terminal(items.events, raw_send);
         } else {
             const std::string finish = stopped_by_seq ? "stop" : (cut ? "length" : "stop");
             std::string done = "data: {\"id\":\"" + rid + "\",";

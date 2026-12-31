@@ -13,8 +13,11 @@ def test_response_limit_event():
             whole = s.post(path, req)
             code, raw = s.request(path, dict(req, stream=True))
             assert code == 200
-            event, data = raw.decode().strip().split("\n\n")[-1].splitlines()
-            last = json.loads(data[len("data: "):])
+            frames = raw.decode().strip().split("\n\n")
+            for number, frame in enumerate(frames):
+                event, data = frame.splitlines()
+                last = json.loads(data[len("data: "):])
+                assert last.get("sequence_number") == number, last
             reply = last["response"]
             assert reply["output_text"] == whole["output_text"] == text
             assert reply["status"] == whole["status"] == status
