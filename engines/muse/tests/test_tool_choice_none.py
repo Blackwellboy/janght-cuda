@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from test_agent_apis import AgentApiTestCase, RecordingByteTokenizer, SPECIAL
+from test_agent_apis import AgentApiTestCase, RecordingByteTokenizer, SPECIAL, front
 
 
 class TestToolChoice(AgentApiTestCase):
@@ -161,6 +161,51 @@ class TestToolChoice(AgentApiTestCase):
                     self.assertEqual(status, 200, raw)
                     self.assertEqual(self.names(raw, stream), set())
                     self.assertFalse(RecordingByteTokenizer.last_kwargs.get("tools"))
+
+    def test_required_call(self):
+        user = [{"role": "user", "content": "Hello"}]
+        chat_fn = {"type": "function", "function": {"name": "lookup"}}
+        flat_fn = {"type": "function", "name": "lookup"}
+        line = {"role": "developer", "content": "You MUST call at least one tool in your next response."}
+        self.TOKENS = [SPECIAL["<|message|>"], *b"Hi", SPECIAL["<|eot|>"]]
+        for route, body, required, free in [
+            ("chat/completions", dict(messages=user, tools=[chat_fn]),
+             ["required", chat_fn, {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": [chat_fn]}}],
+             ["auto", "none", {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [chat_fn]}}]),
+            ("responses", dict(input="Hello", tools=[flat_fn]),
+             ["required", flat_fn, {"type": "allowed_tools", "mode": "required", "tools": [flat_fn]}],
+             ["auto", "none", {"type": "allowed_tools", "mode": "auto", "tools": [flat_fn]}]),
+            ("messages", dict(messages=user, tools=[{"name": "lookup", "input_schema": {"type": "object"}}]),
+             [{"type": "any"}, {"type": "tool", "name": "lookup"}], [{"type": "auto"}, {"type": "none"}]),
+        ]:
+            for stream in (False, True):
+                for choice in [None] + free + required:
+                    with self.subTest(route=route, stream=stream, choice=choice):
+                        request = dict(body, stream=stream, **({"tool_choice": choice} if choice else {}))
+                        status, raw = self.request("POST", "/v1/" + route, request)
+                        self.assertEqual(status, 200, raw)
+                        msgs = RecordingByteTokenizer.last_messages
+                        self.assertEqual(msgs[0]["content"], "Hello")
+                        self.assertEqual(msgs[1:], [line] if choice in required else [])
+                # Without tools there is nothing to call.
+                request = dict({k: v for k, v in body.items() if k != "tools"}, tool_choice=required[0], stream=stream)
+                self.assertEqual(self.request("POST", "/v1/" + route, request)[0], 200)
+                self.assertEqual(len(RecordingByteTokenizer.last_messages), 1)
+
+    def test_required_call_in_a_long_chat(self):
+        # Every prompt of a long chat must continue the one before it, or the engine reads all of it again.
+        tools = [{"type": "function", "function": {"name": "lookup"}}]
+        self.TOKENS = [SPECIAL["<|message|>"], *b"Hi", SPECIAL["<|eot|>"]]
+
+        def prompt(text, choice):
+            body = dict(messages=[{"role": "user", "content": text}], tools=tools, tool_choice=choice)
+            self.assertEqual(self.request("POST", "/v1/chat/completions", body)[0], 200)
+            return self.payload["prompt_tokens"], len(RecordingByteTokenizer.last_messages)
+
+        room = front.REQUIRED_LINE_MAX_PROMPT - len(prompt("", "auto")[0])
+        self.assertEqual(prompt("x" * room, "required")[1], 2)
+        text = "x" * (room + 1)
+        self.assertEqual(prompt(text, "required"), prompt(text, "auto"))
 
     def test_none_and_auto(self):
         messages = [{"role": "user", "content": "Explain how lookup works."}]
