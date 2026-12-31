@@ -595,6 +595,15 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                   "code": "3.0", "fraction": "1.5"}
         self.check_tool_arguments(values, params, dict(values, units=3, size=1000, boxes=7, spares=None))
 
+    def test_literal_tool_argument_choices(self):
+        codes = {"enum": ["123", "456", None]}
+        params = {"type": "object", "properties": {
+            "region": codes, "backup": codes,
+            "label": {"oneOf": [{"const": "true"}, {"const": "false"}, {"const": None}]},
+            "version": {"const": "3"}, "limit": {"enum": ["auto", 10]}}}
+        values = {"region": "123", "backup": "null", "label": "true", "version": "3", "limit": "10"}
+        self.check_tool_arguments(values, params, dict(values, backup=None, limit=10))
+
     def test_shared_tool_argument_choices(self):
         def ref(name):
             return {"$ref": "#/$defs/" + name}
