@@ -230,6 +230,7 @@ struct ChatMessage {
     std::string reasoning_content;
     std::string tool_call_id;
     std::string tool_calls_json;
+    bool saved_thought_only = false;
 };
 
 // Indices for a run of parallel results. Empty means keep the input order.

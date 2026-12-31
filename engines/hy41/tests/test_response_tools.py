@@ -163,6 +163,34 @@ def test_hidden_and_cut():
             check(request(s, dict(ask, stop=END), stream), [shown])
 
 
+def test_message_needs_answer_text():
+    thought = b"check the sum"
+    reply = [*thought, *b" twice", THINK_END, *b"Done", EOS]
+    for tokens, options, status, expected in [
+            (reply, {}, "completed", ["Done"]),
+            (reply, {"max_output_tokens": len(reply) - 3}, "incomplete", ["Do"]),
+            ([THINK_END, *PING.encode(), EOS], {"tools": TOOLS}, "completed", [("ping", {})]),
+            (reply, {"max_output_tokens": len(thought)}, "incomplete", []),
+            (reply, {"max_output_tokens": len(thought), "tools": TOOLS}, "incomplete", []),
+            ([EOS], {}, "completed", [])]:
+        with Server(tokens, tokens, [EOS]) as s:
+            body = dict(input="Check", **options)
+            results = [request(s, body, stream) for stream in (False, True)]
+            assert [len(r["output"]) for r in results] == [len(expected)] * 2
+            for result in results:
+                check(result, expected)
+                assert result["status"] == status and thought.decode() not in json.dumps(result)
+                if expected:
+                    continue
+                follow = dict(input="Continue", previous_response_id=result["id"])
+                s.post(PATH, follow)
+                assert s.prompts()[-1].count("<think:opensource>") == 1
+                s.post(PATH, dict(follow, chat_template_kwargs={"preserved_thinking": True}))
+                kept = int(status == "incomplete")
+                assert s.prompts()[-1].count("<think:opensource>") == 1 + kept
+                assert s.prompts()[-1].count(thought.decode()) == kept
+
+
 def test_string_labels():
     # Only the record number has a fixed key. All label values are strings.
     params = {"type": "object", "properties": {"record": {"type": "integer"}},

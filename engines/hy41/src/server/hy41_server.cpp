@@ -870,9 +870,9 @@ struct MessageBlocks {
 // Responses items have the same IDs and order on the wire, in the final
 // object and in storage. A message starts only when there is visible text.
 struct ResponseItems {
-    ResponseItems(const std::string& id, bool streaming) : rid(id), stream(streaming) {}
+    ResponseItems(const std::string& id, bool streaming, bool tools) : rid(id), stream(streaming), with_tools(tools) {}
     const std::string& rid;
-    bool stream;
+    bool stream, with_tools;
     size_t index = 0, sequence = 0, sent = 0;
     std::string output, events;
 
@@ -887,10 +887,11 @@ struct ResponseItems {
     }
 
     std::string position() const { return "\"output_index\":" + std::to_string(index); }
-    std::string message_id() const { return "msg_" + rid + "_" + std::to_string(index); }
+    std::string message_id() const { return "msg_" + rid + (with_tools ? "_" + std::to_string(index) : ""); }
     std::string text_ref() const {
         return position() + ",\"item_id\":\"" + message_id() + "\",\"content_index\":0";
     }
+    std::string text_event_ref() const { return text_ref() + (with_tools ? ",\"logprobs\":[]" : ""); }
     void done(const std::string& item) {
         event("output_item.done", position() + ",\"item\":" + item);
         if (index) output += ',';
@@ -906,7 +907,7 @@ struct ResponseItems {
             event("content_part.added", text_ref() +
                   ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
         }
-        event("output_text.delta", text_ref() + ",\"logprobs\":[],\"delta\":\"" + json_escape(text) + "\"");
+        event("output_text.delta", text_event_ref() + ",\"delta\":\"" + json_escape(text) + "\"");
         sent += text.size();
     }
 
@@ -915,7 +916,7 @@ struct ResponseItems {
         if (stream) delta(text.substr(sent));
         const auto escaped = json_escape(text);
         const auto part = "{\"type\":\"output_text\",\"text\":\"" + escaped + "\",\"annotations\":[]}";
-        event("output_text.done", text_ref() + ",\"logprobs\":[],\"text\":\"" + escaped + "\"");
+        event("output_text.done", text_event_ref() + ",\"text\":\"" + escaped + "\"");
         event("content_part.done", text_ref() + ",\"part\":" + part);
         done("{\"id\":\"" + message_id() + "\",\"type\":\"message\",\"status\":\"" +
              (cut ? "incomplete" : "completed") + "\",\"role\":\"assistant\",\"content\":[" + part + "]}");
@@ -960,23 +961,20 @@ static std::string build_responses_json(const std::string& rid, int64_t created_
                                         const std::string& prev_id,
                                         const std::string& output_text,
                                         bool cut, const StepTiming& tm,
-                                        const std::string* items = nullptr,
-                                        const std::string& options = {}, int reasoning_tokens = 0) {
+                                        const ResponseItems& items,
+                                        const std::string& options, int reasoning_tokens) {
     const std::string status = cut ? "incomplete" : "completed";
     const std::string instr_json = instructions.empty() ? "null" : ("\"" + json_escape(instructions) + "\"");
     const std::string prev_json  = prev_id.empty() ? "null" : ("\"" + json_escape(prev_id) + "\"");
     const std::string incomp_json = cut ? "{\"reason\":\"max_output_tokens\"}" : "null";
     const std::string esc_text = json_escape(output_text);
     const std::string details = ",\"input_tokens_details\":{\"cached_tokens\":" + std::to_string(tm.cached_tokens) + "}" +
-        (items ? ",\"output_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) + "}" : "");
-    const auto output = items ? *items : "{\"id\":\"msg_" + rid + "\",\"type\":\"message\",\"status\":\"" + status +
-           "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" + esc_text +
-           "\",\"annotations\":[]}]}";
+        (items.with_tools ? ",\"output_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) + "}" : "");
     return "{\"id\":\"" + rid + "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) +
            ",\"status\":\"" + status + "\",\"incomplete_details\":" + incomp_json +
            ",\"model\":\"" + json_escape(model) + "\",\"instructions\":" + instr_json +
            ",\"previous_response_id\":" + prev_json +
-           options + ",\"output\":[" + output + "],\"output_text\":\"" + esc_text +
+           options + ",\"output\":[" + items.output + "],\"output_text\":\"" + esc_text +
            "\",\"usage\":{\"input_tokens\":" + std::to_string(tm.prompt_tokens) +
            ",\"output_tokens\":" + std::to_string(tm.generated_tokens) +
            ",\"total_tokens\":" + std::to_string(tm.prompt_tokens + tm.generated_tokens) + details + "}}";
@@ -2096,7 +2094,7 @@ static void handle_client(int cfd, ServerState& st) {
     };
 
     const bool response_tools = is_resp && tools.active();
-    ResponseItems items{rid, stream};
+    ResponseItems items{rid, stream, response_tools};
     int reasoning_tokens = 0;
     std::string saved_thinking;  // for the next turn only, not in the reply
     std::string options;
@@ -2108,8 +2106,8 @@ static void handle_client(int cfd, ServerState& st) {
     if (!output_limit.empty() && output_limit.front() != '0' &&
         output_limit.find_first_not_of("0123456789") == std::string::npos)
         options += ",\"max_output_tokens\":" + output_limit;
-    auto tool_response = [&](std::string& text, bool cut, bool stopped) {
-        finish_tools(text, cut || stopped);
+    auto finish_response = [&](std::string& text, bool cut, bool stopped) {
+        if (response_tools) finish_tools(text, cut || stopped);
         ChatMessage assistant{"assistant", text, saved_thinking, "", ""};
         size_t pos = 0;
         for (const auto& call : calls) {
@@ -2120,9 +2118,12 @@ static void handle_client(int cfd, ServerState& st) {
         items.message(text.substr(pos), cut);
         auto json = build_responses_json(rid, created_at, st.cfg.served_name, resp_instructions,
                                          prev_resp_id, text, cut, tm,
-                                         &items.output, options, reasoning_tokens);
+                                         items, options, reasoning_tokens);
         if (resp_store) {
-            resp_clean_msgs.push_back(std::move(assistant));
+            if (!items.output.empty() || !saved_thinking.empty()) {
+                assistant.saved_thought_only = items.output.empty();
+                resp_clean_msgs.push_back(std::move(assistant));
+            }
             st.response_store.put(StoredResponse{
                 rid, json, std::move(resp_clean_msgs), resp_instructions, created_at, 0, std::move(resp_images)});
         }
@@ -2178,7 +2179,6 @@ static void handle_client(int cfd, ServerState& st) {
             pacer.emit_terminal("event: error\ndata: " + body + "\n\n", raw_send);
         };
 
-        std::string plain_text_ref;
         bool in_think = thinking;
         std::string pending;
         std::string resp_acc_text; // text split into items once tool calls are safe to dispatch
@@ -2205,13 +2205,6 @@ static void handle_client(int cfd, ServerState& st) {
             items.event("created", "\"response\":{\"id\":\"" + rid + "\",\"object\":\"response\",\"created_at\":" +
                         std::to_string(created_at) + ",\"status\":\"in_progress\",\"model\":\"" +
                         json_escape(st.cfg.served_name) + "\",\"output\":[]" + options + "}");
-            if (!response_tools) {
-                plain_text_ref = "\"item_id\":\"msg_" + rid + "\",\"output_index\":0,\"content_index\":0";
-                items.event("output_item.added", "\"output_index\":0,\"item\":{\"id\":\"msg_" + rid +
-                            "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}");
-                items.event("content_part.added", plain_text_ref +
-                            ",\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
-            }
             if (!raw_send(items.events)) return;
             items.events.clear();
         }
@@ -2271,7 +2264,7 @@ static void handle_client(int cfd, ServerState& st) {
                     items.delta(text);
                 } else {
                     resp_acc_text += piece;
-                    items.event("output_text.delta", plain_text_ref + ",\"delta\":\"" + json_escape(piece) + "\"");
+                    items.delta(piece);
                 }
                 const bool ok = pacer.emit(items.events, raw_send);
                 items.events.clear();
@@ -2390,26 +2383,9 @@ static void handle_client(int cfd, ServerState& st) {
                                  std::to_string(prompt_ids.size()) + ",\"output_tokens\":" + std::to_string(out_ids.size()) + "}}\n\n"
                                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
-        } else if (response_tools) {
-            const auto json = tool_response(resp_acc_text, cut, stopped_by_seq);
-            items.event(cut ? "incomplete" : "completed", "\"response\":" + json);
-            pacer.emit_terminal(items.events, raw_send);
         } else if (is_resp) {
-            const std::string resp_json = build_responses_json(
-                rid, created_at, st.cfg.served_name, resp_instructions, prev_resp_id,
-                resp_acc_text, cut, tm, nullptr, options);
-            if (resp_store) {
-                resp_clean_msgs.push_back(ChatMessage{"assistant", resp_acc_text, saved_thinking, "", ""});
-                st.response_store.put(StoredResponse{
-                    rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0, std::move(resp_images)});
-            }
-            const std::string part = "{\"type\":\"output_text\",\"text\":\"" + json_escape(resp_acc_text) + "\",\"annotations\":[]}";
-            items.event("output_text.done", plain_text_ref + ",\"text\":\"" + json_escape(resp_acc_text) + "\"");
-            items.event("content_part.done", plain_text_ref + ",\"part\":" + part);
-            items.event("output_item.done", "\"output_index\":0,\"item\":{\"id\":\"msg_" + rid +
-                        "\",\"type\":\"message\",\"status\":\"" + (cut ? "incomplete" : "completed") +
-                        "\",\"role\":\"assistant\",\"content\":[" + part + "]}");
-            items.event(cut ? "incomplete" : "completed", "\"response\":" + resp_json);
+            const auto json = finish_response(resp_acc_text, cut, stopped_by_seq);
+            items.event(cut ? "incomplete" : "completed", "\"response\":" + json);
             pacer.emit_terminal(items.events, raw_send);
         } else {
             const std::string finish = stopped_by_seq ? "stop" : (cut ? "length" : "stop");
@@ -2480,20 +2456,10 @@ static void handle_client(int cfd, ServerState& st) {
                                "],\"stop_reason\":\"" + stop_reason +
                                "\",\"stop_sequence\":" + stop_seq_json + "," + message_usage(tm) + "}";
             send_http(cfd, 200, "application/json", resp);
-        } else if (response_tools) {
-            auto text = tools.take_text(parsed.content);
-            saved_thinking = parsed.reasoning;
-            send_http(cfd, 200, "application/json", tool_response(text, cut, stopped_by_seq));
         } else if (is_resp) {
-            const std::string resp_json = build_responses_json(
-                rid, created_at, st.cfg.served_name, resp_instructions, prev_resp_id,
-                parsed.content, cut, tm, nullptr, options);
-            if (resp_store) {
-                resp_clean_msgs.push_back(ChatMessage{"assistant", parsed.content, parsed.reasoning, "", ""});
-                st.response_store.put(StoredResponse{
-                    rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0, std::move(resp_images)});
-            }
-            send_http(cfd, 200, "application/json", resp_json);
+            if (response_tools) parsed.content = tools.take_text(parsed.content);
+            saved_thinking = std::move(parsed.reasoning);
+            send_http(cfd, 200, "application/json", finish_response(parsed.content, cut, stopped_by_seq));
         } else {
             if (tools.active()) {
                 parsed.content = tools.take_text(parsed.content);
