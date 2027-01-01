@@ -503,6 +503,14 @@ bool load_linear(
 
     // 3. Dense BF16 / F16 weight
     if (pw->dtype == "BF16" || pw->dtype == "F16") {
+        // All shard paths below use full_K as the row stride. Extra rows are
+        // harmless, but a different stride silently selects the wrong weights.
+        if ((pw->shape.size() == 2 && pw->shape[1] != full_K) ||
+            pw->data_bytes < static_cast<uint64_t>(full_N) * full_K * sizeof(uint16_t)) {
+            if (err) *err = "Expected at least " + std::to_string(full_N) + " rows of width " +
+                            std::to_string(full_K) + " for " + prefix + ".weight in " + pw->file_path;
+            return false;
+        }
         std::vector<uint16_t> h_w(static_cast<size_t>(n_loc) * k_loc);
         if (is_b16) {
             std::vector<uint8_t> fw;
