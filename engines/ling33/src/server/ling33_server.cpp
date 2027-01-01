@@ -1391,14 +1391,21 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         return true;
     };
 
-    // The model can also end its reply right after that stray brace, without the closing token.
+    // A real opening token followed by just an offered name can end at EOS.
     auto end_open_call = [&] {
         if (pending_call.empty() || !matched_stop.empty() || out_ids.empty() || !is_stop_token(out_ids.back())) return false;
         auto name = pending_call.substr(std::strlen("<tool_call>"));
         name.resize(name.find_last_not_of(" \t\r\n") + 1);
         const auto written = name;
         spec.trim_name(name);
-        if (name == written || (!spec.selected.empty() && !spec.selected.count(name)) ||
+        if (name == written) {
+            name.erase(0, name.find_first_not_of(" \t\r\n"));
+            if (name.empty() || name.back() == '}' || !spec.offered.count(name)) return false;
+            const auto p = spec.params.find(name);
+            const auto* required = p == spec.params.end() ? nullptr : p->second.find("required");
+            if (required && !required->arr_val.empty()) return false;
+        }
+        if ((!spec.selected.empty() && !spec.selected.count(name)) ||
             (!spec.parallel && !tools.empty())) return false;
         tools.push_back({gen_id("call"), name, "{}"});
         pending_call.clear();
