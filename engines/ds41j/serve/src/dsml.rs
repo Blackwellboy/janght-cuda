@@ -403,11 +403,20 @@ impl StreamingDsmlParser {
     }
 
     // Only hold the last open call. Prose, thinking and closed calls still
-    // go out as soon as they are available.
-    pub(crate) fn ready_len(&self, events: &[StreamEvent]) -> usize {
+    // go out as soon as they are available. Join the arguments of a held call,
+    // so that they go out as one delta and not as a burst of small ones.
+    pub(crate) fn ready_len(&self, events: &mut Vec<StreamEvent>) -> usize {
         if self.stop_text.is_none() {
             return events.len();
         }
+        events.dedup_by(|next, held| match (next, held) {
+            (StreamEvent::ToolArgsDelta { index: a, json_delta: more },
+             StreamEvent::ToolArgsDelta { index: b, json_delta }) if a == b => {
+                json_delta.push_str(more);
+                true
+            }
+            _ => false,
+        });
         Self::before_open_call(events)
     }
 

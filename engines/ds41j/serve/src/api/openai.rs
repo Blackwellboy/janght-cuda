@@ -391,7 +391,8 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let mut sse_pacer = SsePacer::from_env();
     macro_rules! flush_events {
         () => {{
-            for ev in events_buf.drain(..parser.ready_len(&events_buf)) {
+            let ready = parser.ready_len(&mut events_buf);
+            for ev in events_buf.drain(..ready) {
                 let chunk_opt = match ev {
                     StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
                         let mut delta = serde_json::Map::new();

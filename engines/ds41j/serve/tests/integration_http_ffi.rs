@@ -2386,6 +2386,10 @@ async fn stop_in_tool_arguments_keeps_only_finished_calls() {
             let req = json!({"input":"Save the notes.", "tools":[tool], "stop":"STOP",
                 "stream":stream, "thinking":{"type":"disabled"}});
             let (_, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+            if stream {
+                // A held call goes out as one delta, not as a burst of small ones.
+                assert_eq!(body.matches("\"type\":\"response.function_call_arguments.delta\"").count(), 1, "{body}");
+            }
             let data = if stream {
                 body.lines().filter_map(|s| s.strip_prefix("data: ")).last().unwrap()
             } else { &body };

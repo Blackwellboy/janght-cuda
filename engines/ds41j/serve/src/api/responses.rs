@@ -744,7 +744,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
 
     macro_rules! flush_events {
         () => {{
-            for ev in events_buf.drain(..parser.ready_len(&events_buf)) {
+            let ready = parser.ready_len(&mut events_buf);
+            for ev in events_buf.drain(..ready) {
                 match ev {
                     StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
                         full_reasoning.push_str(&d);

@@ -696,7 +696,8 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
 
     macro_rules! flush_events {
         () => {{
-            for ev in events_buf.drain(..parser.ready_len(&events_buf)) {
+            let ready = parser.ready_len(&mut events_buf);
+            for ev in events_buf.drain(..ready) {
                 match ev {
                     StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
                         let bidx = match open_block {
