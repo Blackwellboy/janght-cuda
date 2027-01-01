@@ -490,7 +490,7 @@ int main() {
                 const std::string want = !single ? "listreadread" : named ? "read" : unlisted ? "other" : "list";
                 CHECK(has(wire, "200 OK"), "%s refused", label.c_str());
                 if (stream && !chat && !messages) {
-                    for (const std::string kind : {"output_item.added", "output_item.done", "completed"}) {
+                    for (const std::string kind : {"output_item.added", "function_call_arguments.done", "output_item.done", "completed"}) {
                         std::string names;
                         const auto event = "event: response." + kind + "\n";
                         for (size_t i = 0; (i = wire.find(event, i)) != std::string::npos; ++i)
