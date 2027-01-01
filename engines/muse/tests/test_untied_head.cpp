@@ -57,6 +57,34 @@ int main() {
     check(R"(,"tie_word_embeddings":false)", true, true, "language_model.model.");
     check("", true, true, "language_model.model.");
     check(R"(,"tie_word_embeddings":false)", false, false, "language_model.model.");
+    // The config and embedding are current, but the output shard may be
+    // left over from a wider model. Check the row selected on both ranks.
+    std::ofstream(config) << R"({"num_hidden_layers":0,"vocab_size":2,"hidden_size":2,"tie_word_embeddings":false})";
+    for (int width : {2, 4, 1}) {
+        const std::string header = R"({"model.embed_tokens.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},)"
+            R"("model.norm.weight":{"dtype":"BF16","shape":[2],"data_offsets":[8,12]},)"
+            R"("lm_head.weight":{"dtype":"BF16","shape":[2,)" + std::to_string(width) +
+            R"(],"data_offsets":[12,)" + std::to_string(12 + 4 * width) + "]}}";
+        const uint64_t size = header.size();
+        uint16_t data[14] = {};
+        data[6 + width] = 0x3f80;
+        std::ofstream(shard, std::ios::binary).write(reinterpret_cast<const char*>(&size), 8)
+            .write(header.data(), size).write(reinterpret_cast<const char*>(data), 12 + 4 * width);
+        for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+            muse::MuseWeights w;
+            std::string err;
+            bool ok = muse::load_muse_weights(tmp, rank, world, w, &err);
+            if (width == 2) {
+                auto* rows = static_cast<uint16_t*>(w.lm_head.d_weight);
+                passed &= ok && rows[0] == (rank == 1 ? 0x3f80 : 0);
+                if (world == 1) passed &= ok && rows[2] == 0x3f80;
+            } else if (ok || err.find("lm_head.weight") == std::string::npos || err.find(shard) == std::string::npos) {
+                std::fprintf(stderr, "Wrong head width accepted or not identified on rank %d/%d: %s\n", rank, world, err.c_str());
+                passed = false;
+            }
+            w.destroy();
+        }
+    }
     std::remove(shard.c_str());
     std::remove(config.c_str());
     rmdir(tmp);
