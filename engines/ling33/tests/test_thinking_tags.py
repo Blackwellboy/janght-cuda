@@ -116,14 +116,36 @@ def test_chat_history_thinking_names():
 
 def test_thought_sent_twice_keeps_the_whole_answer():
     said = "Use </think> here, </think> too."
-    with server(*([[EOS]] * 9)) as srv:
+    with server(*([[EOS]] * 12)) as srv:
         for thought in ("check", ""):
             for blank in ("", "\n "):
-                for name in ("thinking", "reasoning"):
-                    answer = {"role": "assistant", "content": f"{blank}<think>{thought}</think>\n{said}", name: "check"}
+                for name in ("thinking", "reasoning", None):
+                    answer = {"role": "assistant", "content": f"{blank}<think>{thought}</think>\n{said}"}
+                    if name:
+                        answer[name] = "check"
                     srv.request(ROUTE, dict(messages=[{"role": "user", "content": "How?"}, answer,
                                                       {"role": "user", "content": "And now?"}]))
                     assert f"<think>{thought}</think>{said}<" in srv.prompts()[-1]
+
+
+def test_replayed_answer_keeps_a_quoted_thought():
+    user = {"role": "user", "content": "Show the tags."}
+    follow = {"role": "user", "content": "Repeat the line."}
+    said = "Use <think>example</think> in the file."
+    for route in ("chat/completions", "messages", "responses"):
+        path = "/v1/" + route
+        key = "input" if route == "responses" else "messages"
+        with server([THINK_END, *said.encode(), EOS], [EOS], [EOS]) as srv:
+            reply = srv.request(path, {key: [user]})
+            if route == "chat/completions":
+                answer = reply["choices"][0]["message"]
+            elif route == "messages":
+                answer = {"role": "assistant", "content": reply["content"]}
+            else:
+                answer, = reply["output"]
+            for keep in (True, False):
+                srv.request(path, {key: [user, answer, follow], "chat_template_kwargs": {"preserve_thinking": keep}})
+                assert "<think></think>" + said + "<|role_end|>" in srv.prompts()[-1], (route, keep)
 
 
 def test_quoted_tag_in_a_saved_reply():
@@ -181,6 +203,7 @@ if __name__ == "__main__":
     test_closing_token_in_argument()
     test_chat_history_thinking_names()
     test_thought_sent_twice_keeps_the_whole_answer()
+    test_replayed_answer_keeps_a_quoted_thought()
     test_quoted_tag_in_a_saved_reply()
     test_stop_string_in_a_quoted_tag()
     test_tag_in_argument()

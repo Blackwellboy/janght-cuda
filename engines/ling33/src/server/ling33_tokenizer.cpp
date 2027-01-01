@@ -690,12 +690,17 @@ std::string Tokenizer::format_chat(
         } else if (m.role == "assistant") {
             auto content = m.content;
             auto reasoning = m.reasoning_content;
-            if (!m.split && reasoning.empty() && content.find("</think>") != std::string::npos) {
-                reasoning = content.substr(0, content.find("</think>"));
-                const auto open = reasoning.rfind("<think>");
-                if (open != std::string::npos) reasoning.erase(0, open + 7);
-                content.erase(0, content.rfind("</think>") + 8);
-                content.erase(0, content.find_first_not_of('\n'));
+            const auto close = !m.split && reasoning.empty() ? content.find("</think>") : std::string::npos;
+            if (close != std::string::npos) {
+                // An opening tag after answer text is an example. A thought can
+                // also arrive without its opening tag. Keep everything after its first close.
+                const auto open = content.find("<think>");
+                if (open > close || open == content.find_first_not_of(" \t\r\n")) {
+                    const size_t start = open < close ? open + 7 : 0;
+                    reasoning = content.substr(start, close - start);
+                    content.erase(0, close + 8);
+                    content.erase(0, content.find_first_not_of('\n'));
+                }
             }
             if (i < keep_from) reasoning.clear();
             if (!reasoning.empty()) {
