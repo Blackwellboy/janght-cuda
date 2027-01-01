@@ -1390,25 +1390,34 @@ pub fn parse_responses_input_after<'a>(
                         });
                     }
                     "reasoning" => {
-                        let mut parts = Vec::new();
-                        if let Some(arr) = obj.get("summary").and_then(|v| v.as_array()) {
-                            for s in arr {
-                                if let Some(t) = s.get("text").and_then(|v| v.as_str()) {
-                                    if !t.is_empty() {
-                                        parts.push(t.to_string());
-                                    }
-                                }
-                            }
+                        // Explicit reasoning is part of the answer, even between parallel calls.
+                        // A summary is only a fallback. Encrypted data alone adds no turn.
+                        let mut text: String = match obj.get("content") {
+                            Some(Value::String(t)) => t.clone(),
+                            Some(Value::Array(parts)) => parts.iter()
+                                .filter_map(|p| p.get("text")?.as_str())
+                                .collect(),
+                            _ => String::new(),
+                        };
+                        if text.is_empty() {
+                            text.push_str(obj.get("text").and_then(Value::as_str).unwrap_or(""));
                         }
-                        // Reasoning from other providers is encrypted, with an empty summary. It is not
-                        // a turn: pushing it would put an empty reply before the real one.
-                        if parts.is_empty() {
+                        if text.is_empty() {
+                            text = obj.get("summary").and_then(Value::as_array).into_iter().flatten()
+                                .filter_map(|p| p.get("text")?.as_str())
+                                .filter(|t| !t.is_empty())
+                                .collect::<Vec<_>>().join("\n");
+                            if text.is_empty() {
+                                continue;
+                            }
+                        } else if let Some(last) = messages.last_mut().filter(|m| m.role == ChatRole::Assistant) {
+                            last.reasoning.get_or_insert_with(String::new).push_str(&text);
                             continue;
                         }
                         messages.push(ChatMessage {
                             role: ChatRole::Assistant,
                             blocks: Vec::new(),
-                            reasoning: Some(parts.join("\n")),
+                            reasoning: Some(text),
                             tool_calls: Vec::new(),
                         });
                     }
