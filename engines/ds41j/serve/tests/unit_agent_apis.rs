@@ -1015,6 +1015,17 @@ async fn responses_replay_explicit_reasoning_with_answers_and_parallel_calls() {
             let ids = backend.prompts.lock().unwrap().last().unwrap().clone();
             assert!(tok.decode(&ids).contains("<think>check both</think>Checking."), "{endpoint}");
         }
+        // Two answers in a row keep their own thoughts.
+        let say = |t: &str| json!({"type":"message","role":"assistant","content":t});
+        let think = |t: &str| json!({"type":"reasoning","content":t});
+        for items in [
+            json!([user,think("first"),say("One."),think("second"),say("Two."),next]),
+            json!([user,think("first"),say("One."),think("sec"),opaque,think("ond"),say("Two."),next]),
+        ] {
+            let (_, two) = ask(json!({"input":items})).await;
+            let prompt = tok.decode(&two);
+            assert!(prompt.contains("<think>first</think>One.") && prompt.contains("<think>second</think>Two."), "{prompt}");
+        }
         let (_, cleared) = ask(json!({"input":[user,thought,answer,next],"drop_thinking":true})).await;
         assert!(!tok.decode(&cleared).contains("check both"));
     }

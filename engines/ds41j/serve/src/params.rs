@@ -1320,7 +1320,8 @@ pub fn parse_responses_input_after<'a>(
             if items.is_empty() {
                 return Err("responses 'input' array must not be empty".to_string());
             }
-            for (idx, item) in tool_results_in_call_order(items, earlier_calls).iter().enumerate() {
+            let items = tool_results_in_call_order(items, earlier_calls);
+            for (idx, item) in items.iter().enumerate() {
                 let obj = item
                     .as_object()
                     .ok_or_else(|| format!("input[{idx}] must be an object"))?;
@@ -1402,7 +1403,8 @@ pub fn parse_responses_input_after<'a>(
                         if text.is_empty() {
                             text.push_str(obj.get("text").and_then(Value::as_str).unwrap_or(""));
                         }
-                        if text.is_empty() {
+                        let explicit = !text.is_empty();
+                        if !explicit {
                             text = obj.get("summary").and_then(Value::as_array).into_iter().flatten()
                                 .filter_map(|p| p.get("text")?.as_str())
                                 .filter(|t| !t.is_empty())
@@ -1410,7 +1412,16 @@ pub fn parse_responses_input_after<'a>(
                             if text.is_empty() {
                                 continue;
                             }
-                        } else if let Some(last) = messages.last_mut().filter(|m| m.role == ChatRole::Assistant) {
+                        }
+                        // A thought right before another answer starts a new turn. Any other one
+                        // belongs to the answer or the calls before it.
+                        let starts_answer = items[idx + 1..].iter()
+                            .find(|next| next.get("type").and_then(Value::as_str) != Some("reasoning"))
+                            .is_some_and(|next| next.get("role").and_then(Value::as_str) == Some("assistant")
+                                && !matches!(next.get("type").and_then(Value::as_str),
+                                    Some("function_call" | "function_call_output")));
+                        if let Some(last) = messages.last_mut().filter(|m| explicit && m.role == ChatRole::Assistant
+                            && (!starts_answer || (m.blocks.is_empty() && m.tool_calls.is_empty()))) {
                             last.reasoning.get_or_insert_with(String::new).push_str(&text);
                             continue;
                         }
