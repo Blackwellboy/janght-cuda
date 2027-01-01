@@ -427,6 +427,12 @@ int main() {
                   "replayed reasoning or result order changed: %s", p.c_str());
         }
 
+        // Two answers in a row keep their own thoughts.
+        p = prompt(input + R"({"type":"reasoning","content":"first"},{"role":"assistant","content":"One."},
+            {"type":"reasoning","content":"second"},{"role":"assistant","content":"Two."},{"role":"user","content":"more"}]})", "/v1/responses");
+        CHECK(has(p, "<think>first</think>One.") && has(p, "<think>second</think>Two."),
+              "a thought moved to another answer: %s", p.c_str());
+
         reply("ok");
         const auto first = post("/v1/responses", input + thought + answer + R"({"role":"user","content":"more"}]})");
         const auto at = first.find("\"id\":\"resp_") + 6;
