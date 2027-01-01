@@ -1591,6 +1591,7 @@ static void select_tool(ParsedReq& r) {
         if (r.text_only) r.require_tool = false; // none of the list is offered: answer with text
         return;
     }
+    if (r.tools_json.empty()) r.text_only = true;
     if (r.chosen_tool.empty()) return;
     for (const auto& raw : r.tools_json) {
         json_fsm::detail::JsonValue tool;
